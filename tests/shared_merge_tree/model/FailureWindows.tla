@@ -71,16 +71,23 @@ StopWriter ==
     /\ client' = "down"
     /\ UNCHANGED <<part, blob, swept, pinTime, readResult>>
 
+\* Another thread renews the Keeper session while an upload is in flight.
+Reconnect ==
+    /\ client = "uploading"
+    /\ Session(writer) \notin live
+    /\ Connect(writer)
+    /\ UNCHANGED application
+
 Recover ==
     /\ client \in {"down", "unknown"}
     /\ Connect(writer)
-    /\ client' = "recovering"
+    /\ client' = IF client = "down" THEN "restarted" ELSE "recovering"
     /\ UNCHANGED <<part, blob, swept, pinTime, readResult>>
 
 \* An independent worker can revoke an outstanding reservation. It cannot
 \* revoke a publication that already won the race.
 Revoke ==
-    /\ client = "recovering"
+    /\ client \in {"restarted", "recovering"}
     /\ part = "reserved"
     /\ part' = "aborted"
     /\ UNCHANGED <<env, client, blob, swept, pinTime, readResult>>
@@ -138,7 +145,7 @@ Sweep ==
 
 Next ==
     \/ IssuePut \/ Store \/ Uploaded \/ IssuePublish \/ Commit \/ Acknowledged
-    \/ Timeout \/ StopWriter \/ Recover \/ Revoke \/ RollbackUnknown
+    \/ Timeout \/ StopWriter \/ Reconnect \/ Recover \/ Revoke \/ RollbackUnknown
     \/ Pin \/ Resume \/ StopReader \/ Drop \/ Sweep
     \/ /\ LoseRequest \/ LoseReply \/ Tick \/ (\E s \in live : Expire(s))
        /\ UNCHANGED application
@@ -149,7 +156,7 @@ TypeOK ==
     /\ EnvTypeOK
     /\ requests \subseteq {Put, Publish}
     /\ replies \subseteq ({Put, Publish} \X {"ok", "rejected"})
-    /\ client \in {"new", "uploading", "ready", "publishing", "ack", "unknown", "down", "recovering"}
+    /\ client \in {"new", "uploading", "ready", "publishing", "ack", "unknown", "down", "recovering", "restarted"}
     /\ part \in {"reserved", "active", "retired", "aborted"}
     /\ blob \in BOOLEAN
     /\ swept \in BOOLEAN
@@ -160,5 +167,12 @@ ActiveHasBlob == part = "active" => blob
 PinHasBlob == Protected => blob
 NoMissingRead == readResult # "missing"
 AckWasPublished == client = "ack" => part \in {"active", "retired"}
+CallbackRouting ==
+    /\ (client = "uploading" /\ <<Put, "ok">> \in replies) => ENABLED Receive(Put, "ok")
+    /\ client = "restarted" => ~ENABLED Receive(Put, "ok")
+\* Negate each witness to get a counterexample proving reachability.
+NoCallbackWitness ==
+    /\ Fault = "ReconnectProbe" => ~(client = "ready" /\ epoch[writer] = 2)
+    /\ Fault = "RestartProbe" => ~(client = "restarted" /\ <<Put, "ok">> \in replies)
 EventuallyCollected == Released ~> ~blob
 =============================================================================

@@ -15,6 +15,8 @@ The runner uses one worker and a 768 MiB Java heap. It prints a unique directory
 
 ## Scope of the checks
 
+The callback probes require two reachable states. After a Keeper reconnect, the surviving upload worker receives the S3 reply. After a process restart, the old reply can still be queued. `CallbackRouting` checks that only the surviving worker can receive it. The probes negate the target states so TLC prints a trace for each.
+
 The [configuration](FailureWindows.cfg) has two nodes, one upload, one publication and at most one reconnect of the writer. There is one clock tick with up to one tick of skew in either direction per observation. Any node, packet or reply can stall indefinitely. The one fairness assumption is that a continuously enabled sweep eventually runs. This checks eventual collection after release, with no bound on elapsed time. The fixture has terminal states by design, so deadlock detection is off.
 
 The correct fixture checks that active data and live pins have bytes, a resumed reader never consumes a missing object, an acknowledgement implies publication, and released data is eventually absent. The following broken variants check that the corresponding schedules are reachable. IDs refer to the [failure catalogue](../failure_scenarios.md).
