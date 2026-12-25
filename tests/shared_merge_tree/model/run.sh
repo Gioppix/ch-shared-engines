@@ -10,30 +10,49 @@ jar=$(realpath -e "$1")
 mkdir -p "$2"
 run=$(mktemp -d "$2/tlc.XXXXXXXX")
 src=$(dirname "${BASH_SOURCE[0]}")
-cp "$src"/{Environment.tla,FailureWindows.tla,FailureWindows.cfg} "$run/"
+cp "$src"/*.tla "$src"/*.cfg "$run/"
 cd "$run"
 echo "Logs in $PWD"
 
 check()
 {
     local fault=$1 expected_status=$2 expected_message=$3
-    local status=0 log="test_$1.log"
-    sed "s/Fault = \"None\"/Fault = \"$fault\"/" FailureWindows.cfg > "$fault.cfg"
+    local status=0 log="test_${model}_$fault.log"
+    sed "s/Fault = \"None\"/Fault = \"$fault\"/" "$model.cfg" > "$fault.cfg"
     java -Xmx768m -XX:ActiveProcessorCount=2 -XX:+UseParallelGC -Djava.io.tmpdir="$PWD" \
-        -jar "$jar" -workers 1 -noGenerateSpecTE -config "$fault.cfg" FailureWindows.tla > "$log" 2>&1 || status=$?
+        -jar "$jar" -workers 1 -noGenerateSpecTE -config "$fault.cfg" "$model.tla" > "$log" 2>&1 || status=$?
 
     if [[ $status != "$expected_status" ]] || ! grep -Fq "$expected_message" "$log"; then
         echo "Unexpected TLC result for $fault (exit $status), see $PWD/$log" >&2
         exit 1
     fi
 
-    echo "$fault  $expected_message"
+    echo "$model $fault  $expected_message"
     grep '^[0-9]* states generated,' "$log"
 }
 
+model=FailureWindows
 check None 0 'Model checking completed. No error has been found.'
 check Rollback 12 'Invariant ActiveHasBlob is violated'
 check Unfenced 12 'Invariant ActiveHasBlob is violated'
 check FastClock 12 'Invariant PinHasBlob is violated'
 check StaleReader 12 'Invariant NoMissingRead is violated'
 check OneSweep 13 'Temporal property EventuallyCollected was violated'
+
+model=Partition
+check None 0 'Model checking completed. No error has been found.'
+check Endpoints 12 'Invariant I6 is violated'
+check ReuseUid 12 'Invariant I4 is violated'
+check NoCancel 12 'Invariant I19 is violated'
+check NoSync 12 'Invariant I19 is violated'
+check VersionOnly 12 'Invariant I14 is violated'
+check Regress 12 'Invariant I19 is violated'
+
+model=Ownership
+check None 0 'Model checking completed. No error has been found.'
+check LateRegister 12 'Invariant I9 is violated'
+check IgnoreUse 12 'Invariant I9 is violated'
+check UncheckedSource 12 'Invariant I9 is violated'
+check EarlyUnref 12 'Invariant I9 is violated'
+check ReverseScan 12 'Invariant I1 is violated'
+check EarlyRefs 12 'Invariant I9 is violated'
