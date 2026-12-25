@@ -57,8 +57,8 @@ Release ==
     /\ UNCHANGED <<owner, clone, ref, table, proof, blob, scan, earlyEmpty>>
 
 \* The cross-table multi checks the exact source and creates the global
-\* reference with the destination part. A source drop retires its uid,
-\* even when the entire table name becomes available for reuse.
+\* reference with the destination part. Source retirement leaves its uid,
+\* in the removal log until collection. Table drops are checked separately.
 Clone ==
     /\ clone = "planned"
     /\ owner = "live" \/ Fault = "UncheckedSource"

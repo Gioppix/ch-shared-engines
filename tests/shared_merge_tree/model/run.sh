@@ -18,9 +18,9 @@ check()
 {
     local fault=$1 expected_status=$2 expected_message=$3
     local status=0 log="test_${model}_$fault.log"
-    sed "s/Fault = \"None\"/Fault = \"$fault\"/" "$model.cfg" > "$fault.cfg"
+    sed "s/Fault = \"None\"/Fault = \"$fault\"/" "$model.cfg" > "${model}_$fault.cfg"
     java -Xmx768m -XX:ActiveProcessorCount=2 -XX:+UseParallelGC -Djava.io.tmpdir="$PWD" \
-        -jar "$jar" -workers 1 -noGenerateSpecTE -config "$fault.cfg" "$model.tla" > "$log" 2>&1 || status=$?
+        -jar "$jar" -workers 1 -noGenerateSpecTE -config "${model}_$fault.cfg" "$model.tla" > "$log" 2>&1 || status=$?
 
     if [[ $status != "$expected_status" ]] || ! grep -Fq "$expected_message" "$log"; then
         echo "Unexpected TLC result for $fault (exit $status), see $PWD/$log" >&2
@@ -58,3 +58,19 @@ check UncheckedSource 12 'Invariant I9 is violated'
 check EarlyUnref 12 'Invariant I9 is violated'
 check ReverseScan 12 'Invariant I1 is violated'
 check EarlyRefs 12 'Invariant I9 is violated'
+
+model=DropTable
+check None 0 'Model checking completed. No error has been found.'
+check NoSourceMarker 12 'Invariant I16 is violated'
+check EarlyDropUnref 12 'Invariant I10 is violated'
+check NoFinalMarker 12 'Invariant I1 is violated'
+
+model=Recovery
+check None 0 'Model checking completed. No error has been found.'
+check NoConsume 12 'Invariant I5 is violated'
+check AssumeAbsent 12 'Invariant I5 is violated'
+check SweepOpen 12 'Invariant I1 is violated'
+check TrimHead 12 'Invariant I13 is violated'
+check RecursiveClose 12 'Invariant ActiveNotFenced is violated'
+check NoFloor 12 'Invariant I20 is violated'
+check ReuseFence 12 'Invariant I5 is violated'
