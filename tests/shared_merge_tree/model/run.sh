@@ -32,6 +32,8 @@ check()
 }
 
 check None 0 'Model checking completed. No error has been found.'
+check ReconnectProbe 12 'Invariant NoCallbackWitness is violated'
+check RestartProbe 12 'Invariant NoCallbackWitness is violated'
 check Rollback 12 'Invariant ActiveHasBlob is violated'
 check Unfenced 12 'Invariant ActiveHasBlob is violated'
 check FastClock 12 'Invariant PinHasBlob is violated'
