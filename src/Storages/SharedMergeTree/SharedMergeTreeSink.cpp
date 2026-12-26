@@ -5,6 +5,7 @@
 #include <Interpreters/PartLog.h>
 #include <Interpreters/ProcessList.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMemoryTracker.h>
@@ -29,6 +30,11 @@ namespace ErrorCodes
     extern const int KEEPER_EXCEPTION;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNKNOWN_STATUS_OF_INSERT;
+}
+
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsUInt64 shared_merge_tree_max_bytes_of_small_files_in_log;
 }
 
 namespace FailPoints
@@ -184,6 +190,8 @@ void SharedMergeTreeSink::finishDelayedParts()
         Stopwatch watch;
         {
             ProfileEventsScope counters_scope(&new_part.counters);
+            SharedMergeTreePartAttempt::keepSmallFiles(
+                *new_part.temp_part->part, (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log]);
             new_part.temp_part->finalize();
             new_part.temp_part->part->getDataPartStorage().commitTransaction();
             last_entry = commit(new_part);
@@ -264,7 +272,9 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     entry.id = attempt.uid();
     entry.replica = storage.session->getIdentity().replica;
     entry.created = time(nullptr);
-    entry.added.push_back({attempt.makeRecord(*part), {}});
+    auto & added = entry.added.emplace_back();
+    added.part = attempt.makeRecord(*part);
+    added.small_files = SharedMergeTreePartAttempt::takeSmallFiles(*part, added.part);
     entry.resolved = joined.attempts.getResolved();
 
     /// As soon as the request is sent, only its outcome decides what the client is told.

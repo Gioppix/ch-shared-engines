@@ -61,8 +61,8 @@ void collectBlobs(
     }
 }
 
-/// The archive begins with its index and the small files that are needed to open the part. They are followed by marks and
-/// the primary index, and then by the data. Returns the ends of the first two groups.
+/// The archive begins with its index and the files that are read to open the part. They are followed by the other marks and the
+/// primary index, and then by the data. Returns the ends of the first two groups.
 std::pair<UInt64, UInt64> getHead(const IMergeTreeDataPart & part)
 {
     const auto & storage = assert_cast<const DataPartStorageOnDiskPacked &>(part.getDataPartStorage());
@@ -101,6 +101,14 @@ std::pair<UInt64, UInt64> getHead(const IMergeTreeDataPart & part)
         metadata_end = it->offset + it->size;
     if (!metadata_end)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "The archive of the part {} does not begin with its metadata files", part.name);
+
+    /// `loadIndexGranularity` reads this one when a part is opened. The other marks are read by queries.
+    if (const auto first_column = part.getFirstFileNameForColumn(part.getColumns().front());
+        first_column && it != files.end() && it->name == *first_column + part.getMarksFileExtension())
+    {
+        metadata_end = it->offset + it->size;
+        ++it;
+    }
 
     UInt64 index_end = metadata_end;
     for (; it != files.end() && is_index(it->name); ++it)
@@ -287,6 +295,21 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(const IMergeTreeDataPart & par
 
     record.checkOwnKeys(writer->incarnation, writer->shards);
     return record;
+}
+
+void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, size_t max_bytes)
+{
+    if (auto * storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&part.getDataPartStorage()))
+        storage->keepWrittenHead(max_bytes);
+}
+
+std::optional<String> SharedMergeTreePartAttempt::takeSmallFiles(IMergeTreeDataPart & part, const PartRecord & record)
+{
+    auto head = assert_cast<DataPartStorageOnDiskPacked &>(part.getDataPartStorage()).takeWrittenHead();
+    if (head.size() < record.metadata_end)
+        return {};
+    head.resize(record.metadata_end);
+    return head;
 }
 
 void SharedMergeTreePartAttempt::setSent()

@@ -127,6 +127,8 @@ private:
     {
         MergeTreePartInfo info;
         std::shared_ptr<const SharedMergeTree::PartRecord> record;
+        /// From the log entry, until the part is open. Only used by whoever opens the part.
+        std::optional<String> small_files;
 
         /// Guarded by `opening_mutex`.
         MergeTreeData::DataPartPtr part;
@@ -151,7 +153,7 @@ private:
         TrackedParts parts;
     };
 
-    TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
+    TrackedPartPtr track(const SharedMergeTree::PartRecord & record, std::optional<String> small_files = {}) const;
     static void checkSupported(Int64 number, const SharedMergeTree::LogEntry & entry);
     using LogEntries = VectorWithMemoryTracking<std::pair<Int64, SharedMergeTree::LogEntry>>;
     /// Reads the entries after `last` together with the own epoch. An incomplete batch means that this is the head.
@@ -159,7 +161,8 @@ private:
     static std::optional<LogEntries> readLog(const Joined & current, Int64 last, size_t max_entries);
 
     void run();
-    void applyEntry(Int64 number, const SharedMergeTree::LogEntry & entry);
+    /// Takes the small files out of the entry.
+    void applyEntry(Int64 number, SharedMergeTree::LogEntry & entry);
     /// Everything that belongs to one position changes under one lock.
     void change(TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, Int64 new_position);
     void writePosition(const Joined & current);

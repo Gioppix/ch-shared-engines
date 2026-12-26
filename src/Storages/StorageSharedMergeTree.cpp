@@ -22,6 +22,7 @@
 #include <Processors/Sinks/SinkToStorage.h>
 #include <QueryPipeline/QueryPipeline.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -66,6 +67,7 @@ namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsBool allow_remote_fs_zero_copy_replication;
     extern const MergeTreeSettingsBool leader_election;
+    extern const MergeTreeSettingsUInt64 packed_part_head_size;
     extern const MergeTreeSettingsBool table_disk;
     extern const MergeTreeSettingsBool table_readonly;
 }
@@ -593,7 +595,7 @@ SharedMergeTreePartAttemptPtr StorageSharedMergeTree::startPart(
     return attempt;
 }
 
-MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRecord & record)
+MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRecord & record, const std::optional<String> & small_files)
 {
     Stopwatch watch;
     ProfileEvents::Counters counters;
@@ -617,7 +619,15 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         });
 
         const auto volume = std::make_shared<SingleDiskVolume>("volume_" + record.name, overlay_disk, 0);
-        part = getDataPartBuilder(record.name, volume, record.name, getReadSettings(), PartDirIntent::OpenExisting)
+        PackedPartHead head;
+        head.size_to_try = (*getSettings())[MergeTreeSetting::packed_part_head_size];
+        if (small_files)
+            head.data = PackedFilesHead::create(*small_files);
+        else
+            head.exact_size = record.metadata_end;
+        const auto part_storage = std::make_shared<DataPartStorageOnDiskPacked>(
+            volume, relative_data_path, record.name, getReadSettings(), /*initialize_=*/ true, head);
+        part = MergeTreeDataPartBuilder(*this, record.name, part_storage, getReadSettings(), PartDirIntent::OpenExisting)
             .withPartInfo(MergeTreePartInfo::fromPartName(record.name, format_version))
             .withPartFormatFromDisk()
             .build();
