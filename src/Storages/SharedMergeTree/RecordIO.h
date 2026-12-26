@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Storages/SharedMergeTree/Records.h>
+#include <Storages/SharedMergeTree/RecordValidation.h>
 #include <Common/Exception.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
 #include <IO/Operators.h>
@@ -24,15 +25,6 @@ namespace DB::ErrorCodes
 namespace DB::SharedMergeTree::RecordIO
 {
 
-inline void require(bool valid, std::string_view field)
-{
-    if (!valid)
-        throw Exception(ErrorCodes::CORRUPTED_DATA, "Invalid SharedMergeTree field '{}'", field);
-}
-
-void checkUUID(std::string_view value);
-void checkName(std::string_view value, int error_code = ErrorCodes::CORRUPTED_DATA);
-void checkPartName(std::string_view value);
 String unescape(std::string_view value);
 
 template <typename T>

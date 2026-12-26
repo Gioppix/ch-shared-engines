@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
@@ -21,17 +22,49 @@ namespace
 using JoinMode = SharedMergeTreeKeeper::JoinMode;
 using RemoveResult = SharedMergeTreeKeeper::RemoveResult;
 using DropResult = SharedMergeTreeKeeper::DropResult;
+using OpenState = SharedMergeTreeKeeper::OpenState;
+
+/// Run a competing operation just before a particular multi-read.
+class InterleavedKeeper final : public Coordination::TestKeeper
+{
+public:
+    using TestKeeper::TestKeeper;
+
+    String first_path;
+    std::function<void()> before_read;
+
+    void multi(const Coordination::Requests & requests, Coordination::MultiCallback callback) override
+    {
+        interleave(requests);
+        TestKeeper::multi(requests, std::move(callback));
+    }
+
+    void multi(std::span<const Coordination::RequestPtr> requests, Coordination::MultiCallback callback) override
+    {
+        interleave(requests);
+        TestKeeper::multi(requests, std::move(callback));
+    }
+
+private:
+    void interleave(std::span<const Coordination::RequestPtr> requests)
+    {
+        if (before_read && !requests.empty() && requests.front()->getPath() == first_path
+            && dynamic_cast<const Coordination::GetRequest *>(requests.front().get()))
+            std::exchange(before_read, {})();
+    }
+};
 
 class SharedMergeTreeKeeperTest : public ::testing::Test
 {
 protected:
-    static zkutil::ZooKeeper::Ptr makeKeeper()
+    zkutil::ZooKeeper::Ptr makeKeeper()
     {
-        zkutil::ZooKeeperArgs args;
-        args.implementation = "testkeeper";
-        return zkutil::ZooKeeper::createWithoutKillingPreviousSessions(args);
+        auto impl = std::make_unique<InterleavedKeeper>(zkutil::ZooKeeperArgs{});
+        keeper = impl.get();
+        return zkutil::ZooKeeper::createWithoutKillingPreviousSessions(std::unique_ptr<Coordination::IKeeper>(std::move(impl)));
     }
 
+    InterleavedKeeper * keeper = nullptr;
     zkutil::ZooKeeper::Ptr zk = makeKeeper();
     RootID root = SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", String(32, 'b'));
     SharedMergeTreeKeeper::Creation creation = SharedMergeTreeKeeper::reserveIncarnation(*zk, "/smt", root.root_id);
@@ -913,6 +946,311 @@ TEST_F(SharedMergeTreeKeeperTest, ReleaseFenceOnOverflow)
     EXPECT_EQ(allocate()->blockNumber(), 2147483647);
     EXPECT_THROW(allocate(), Exception);
     EXPECT_TRUE(zk->getChildren("/t/block_numbers/all").empty());
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DiscoverWithoutChangingKeeper)
+{
+    auto discover = [&](const String & path)
+    {
+        return SharedMergeTreeKeeper::tryOpen(*zk, path, marker.root, record.replica);
+    };
+    EXPECT_EQ(discover("/free").state, OpenState::Missing);
+    EXPECT_FALSE(zk->exists("/free"));
+    zk->create("/free", "", zkutil::CreateMode::Persistent);
+    EXPECT_EQ(discover("/free").state, OpenState::Empty);
+    zk->set("/free", "foreign");
+    EXPECT_EQ(discover("/free").state, OpenState::Foreign);
+    zk->set("/free", "");
+    zk->create("/free/x", "", zkutil::CreateMode::Persistent);
+    EXPECT_EQ(discover("/free").state, OpenState::Foreign);
+    EXPECT_TRUE(zk->exists("/free/x"));
+
+    auto result = discover("/t");
+    ASSERT_EQ(result.state, OpenState::Table);
+    ASSERT_TRUE(result.table);
+    EXPECT_EQ(result.table->getRegistry().bucket, registry.bucket);
+    EXPECT_EQ(result.table->getMarker().incarnation, marker.incarnation);
+    ASSERT_TRUE(result.member);
+    EXPECT_EQ(result.member->table_uuid, owner.table_uuid);
+    EXPECT_TRUE(result.member_open);
+    EXPECT_EQ(result.member_cversion, epochChildVersion());
+    EXPECT_TRUE(result.member_active);
+    EXPECT_EQ(result.metadata, "metadata");
+    EXPECT_EQ(result.columns, "columns");
+    EXPECT_EQ(result.metadata_version, 0);
+    EXPECT_FALSE(SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root, "absent").member);
+    EXPECT_EQ(SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/other").state, OpenState::Damaged);
+
+    zk->create("/free/recovering-" + marker.incarnation, "", zkutil::CreateMode::Persistent);
+    EXPECT_EQ(discover("/free").state, OpenState::Recovery);
+    zk->create("/t/abandoning-" + marker.incarnation, "", zkutil::CreateMode::Persistent);
+    result = discover("/t");
+    EXPECT_EQ(result.state, OpenState::Damaged);
+    EXPECT_FALSE(result.table);
+    ASSERT_TRUE(result.error);
+    EXPECT_THROW(std::rethrow_exception(result.error), Exception);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropAfterListingMarkers)
+{
+    keeper->first_path = table.markerPath();
+    keeper->before_read = [&]
+    {
+        ASSERT_EQ(table.dropReplica(*zk, record.replica, owner, closeEntry()), DropResult::Dropping);
+    };
+    auto result = SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root, record.replica);
+    ASSERT_EQ(result.state, OpenState::Dropping);
+    ASSERT_TRUE(result.table);
+    EXPECT_FALSE(result.member);
+    EXPECT_THROW(table.prepareJoin(*zk, owner, record, JoinMode::Create), Coordination::Exception);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropBetweenMemberAndEpoch)
+{
+    keeper->first_path = "/t/closed_epochs";
+    keeper->before_read = [&]
+    {
+        ASSERT_EQ(table.dropReplica(*zk, record.replica, owner, closeEntry()), DropResult::Dropping);
+        table.finishDrop(*zk);
+        createAnother("/t");
+    };
+    auto result = SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root, record.replica);
+    ASSERT_EQ(result.state, OpenState::Table);
+    ASSERT_TRUE(result.table);
+    EXPECT_NE(result.table->getMarker().incarnation, marker.incarnation);
+    EXPECT_FALSE(result.member);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropBeforeReadingDroppingMarker)
+{
+    ASSERT_EQ(table.dropReplica(*zk, record.replica, owner, closeEntry()), DropResult::Dropping);
+    keeper->first_path = "/t/dropping-" + marker.incarnation;
+    keeper->before_read = [&]
+    {
+        table.finishDrop(*zk);
+        createAnother("/t");
+    };
+    table.finishDrop(*zk);
+    EXPECT_FALSE(keeper->before_read);
+    EXPECT_EQ(SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root).state, OpenState::Table);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, ConcurrentLastReplicaLeavesFirst)
+{
+    keeper->first_path = "/t/closed_epochs";
+    keeper->before_read = [&]
+    {
+        ASSERT_EQ(table.dropReplica(*zk, record.replica, owner, closeEntry()), DropResult::Dropping);
+        table.finishDrop(*zk);
+    };
+    EXPECT_EQ(table.dropReplica(*zk, record.replica, owner, closeEntry()), DropResult::NotOwner);
+    EXPECT_FALSE(zk->exists("/t"));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DiscoverMemberState)
+{
+    auto active = table.activePath(owner.epoch);
+    auto bytes = zk->get(active);
+    zk->remove(active);
+    auto result = SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root, record.replica);
+    ASSERT_EQ(result.state, OpenState::Table);
+    EXPECT_TRUE(result.member_open);
+    EXPECT_EQ(result.member_cversion, epochChildVersion());
+    EXPECT_FALSE(result.member_active);
+    zk->create(active, bytes, zkutil::CreateMode::Ephemeral);
+    closeForCleanup();
+    result = SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root, record.replica);
+    ASSERT_EQ(result.state, OpenState::Table);
+    ASSERT_TRUE(result.member);
+    EXPECT_FALSE(result.member_open);
+    EXPECT_EQ(result.member_cversion, -1);
+    EXPECT_FALSE(result.member_active);
+    zk->remove("/t/closed_epochs/" + owner.epoch);
+    result = SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root, record.replica);
+    EXPECT_EQ(result.state, OpenState::Damaged);
+    EXPECT_FALSE(result.table);
+    EXPECT_TRUE(result.error);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DiscoveryPreservesDamage)
+{
+    zk->remove("/t/closed_epochs/" + createEntry().epoch);
+    zk->remove("/t/closed_epochs");
+    auto result = SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root, record.replica);
+    ASSERT_EQ(result.state, OpenState::Damaged);
+    EXPECT_FALSE(result.table);
+    EXPECT_TRUE(result.error);
+    EXPECT_FALSE(zk->exists("/t/closed_epochs"));
+    EXPECT_TRUE(zk->exists(table.activePath(owner.epoch)));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DiscoveryPreservesInvalidEscapes)
+{
+    auto bytes = zk->get(table.markerPath()) + "x-data: trailing\\\n";
+    zk->set(table.markerPath(), bytes);
+    auto result = SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root);
+    ASSERT_EQ(result.state, OpenState::Damaged);
+    EXPECT_FALSE(result.table);
+    EXPECT_TRUE(result.error);
+    EXPECT_EQ(zk->get(table.markerPath()), bytes);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DelayedCreateAfterAnotherTableWasDropped)
+{
+    auto stale = reserve();
+    auto first = anotherTable("/reused", stale);
+    auto delayed = first.prepareCreate(*zk, createEntry(), stale);
+    auto reservation = reserve();
+    auto second = anotherTable("/reused", reservation);
+    second.createTable(*zk, createEntry(), reservation);
+    ASSERT_FALSE(first.resolveCreate(*zk, stale));
+    second.join(*zk, owner, record, JoinMode::Create);
+    ASSERT_EQ(second.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    second.finishDrop(*zk);
+    ASSERT_FALSE(zk->exists(first.tablePath()));
+    EXPECT_THROW(zk->multi(delayed), zkutil::KeeperMultiException);
+    EXPECT_FALSE(zk->exists(first.tablePath()));
+    EXPECT_FALSE(zk->exists("/smt/tables/" + stale.incarnation()));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, ResumeDropInBatches)
+{
+    auto insert = allocate();
+    auto first = insertEntry(insert->blockNumber());
+    ASSERT_EQ(insert->commit(first, 0), 1);
+    for (size_t i = 1; i < zkutil::MULTI_BATCH_SIZE + 2; ++i)
+    {
+        auto part = insertEntry(i, i).added.front().part;
+        zk->create(table.partsPath() + "/" + part.name, serializeRecord(part), zkutil::CreateMode::Persistent);
+    }
+    auto leftover = allocate();
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+
+    /// Cancel between two batches of records. A new process must need no
+    /// memory from the one that started the drop.
+    bool interrupted = false;
+    EXPECT_THROW(table.finishDrop(*zk, [&]
+    {
+        if (zk->exists(table.partsPath()) && zk->getChildren(table.partsPath()).size() == 2)
+        {
+            interrupted = true;
+            throw std::runtime_error("cancelled");
+        }
+    }), std::runtime_error);
+    ASSERT_TRUE(interrupted);
+    ASSERT_TRUE(zk->exists("/t/format"));
+    auto pending = SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root);
+    ASSERT_EQ(pending.state, OpenState::Dropping);
+    ASSERT_TRUE(pending.table);
+    pending.table->finishDrop(*zk);
+    EXPECT_FALSE(zk->exists("/t"));
+    EXPECT_FALSE(zk->exists(leftover->fencePath()));
+    EXPECT_TRUE(zk->exists("/smt/dropped_tables/" + marker.incarnation));
+
+    auto reservation = reserve();
+    auto replacement = anotherTable("/t", reservation);
+    replacement.createTable(*zk, createEntry(), reservation);
+    table.finishDrop(*zk);
+    EXPECT_TRUE(zk->exists(replacement.markerPath()));
+    EXPECT_TRUE(zk->exists(replacement.logPath(0)));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropRequiresOriginalIdentityAndKnownFormat)
+{
+    auto insert = allocate();
+    ASSERT_EQ(insert->commit(insertEntry(0), 0), 1);
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    auto dropped = "/smt/dropped_tables/" + marker.incarnation;
+    auto wrong = registry;
+    wrong.table_path = "/other";
+    zk->set(dropped, serializeRecord(wrong));
+    EXPECT_THROW(table.finishDrop(*zk), Exception);
+    EXPECT_TRUE(zk->exists(table.logPath(1)));
+    zk->set(dropped, serializeRecord(registry));
+    zk->set("/t/format", serializeRecord(Format{}) + "feature: unknown\n");
+    EXPECT_THROW(table.finishDrop(*zk), Exception);
+    EXPECT_TRUE(zk->exists(table.logPath(1)));
+    zk->set("/t/format", serializeRecord(Format{}));
+    zk->set("/t/recovery", "format version: 1\ngeneration: 0\nstate: future\nposition: 0\n");
+    EXPECT_THROW(table.finishDrop(*zk), Exception);
+    EXPECT_TRUE(zk->exists(table.logPath(1)));
+    zk->set("/t/recovery", serializeRecord(Recovery{}));
+
+    bool replaced = false;
+    table.finishDrop(*zk, [&]
+    {
+        if (replaced)
+            return;
+        auto path = "/t/dropping-" + marker.incarnation;
+        zk->remove(path);
+        zk->create(path, serializeRecord(marker), zkutil::CreateMode::Persistent);
+        replaced = true;
+    });
+    EXPECT_TRUE(replaced);
+    EXPECT_TRUE(zk->exists(table.logPath(1)));
+    EXPECT_TRUE(zk->exists("/t/parts/all_0_0_0"));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropRefusesMalformedPartitionAndFenceNames)
+{
+    auto insert = allocate();
+    const auto jobs = table.jobsPath("all");
+    const auto invalid_partition = "/t/jobs/p.q";
+    zk->create(invalid_partition, "", zkutil::CreateMode::Persistent);
+    zk->create(jobs + "/bad", serializeRecord(Job{"merge", AttemptID{owner.epoch, 'm', 0}.toString(), "all_0_1_1",
+        {"all_0_0_0", "all_1_1_0"}, 1, {}}), zkutil::CreateMode::Ephemeral);
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    auto refused = [&](const String & path)
+    {
+        try
+        {
+            table.finishDrop(*zk);
+            FAIL() << "Dropped an unrecognized node";
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_TRUE(e.message().contains(path));
+        }
+        EXPECT_TRUE(zk->exists(path));
+        EXPECT_TRUE(zk->exists("/t/dropping-" + marker.incarnation));
+    };
+    refused(invalid_partition);
+    zk->remove(invalid_partition);
+    refused(jobs + "/bad");
+    zk->remove(jobs + "/bad");
+    table.finishDrop(*zk);
+    EXPECT_FALSE(zk->exists("/t"));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, ConcurrentDropCanFinishFirst)
+{
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    bool completed = false;
+    table.finishDrop(*zk, [&]
+    {
+        if (!completed)
+        {
+            table.finishDrop(*zk);
+            completed = true;
+        }
+    });
+    EXPECT_TRUE(completed);
+    EXPECT_FALSE(zk->exists("/t"));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, NeverDeleteARecordWithReferences)
+{
+    auto part = insertEntry(0).added.front().part;
+    part.deps.push_back({part.uid, marker.incarnation, part.own_blobs, part.own_bytes});
+    part.uid = AttemptID{owner.epoch, 'c', 1}.toString();
+    part.own_blobs = 0;
+    part.own_bytes = 0;
+    const auto path = table.partsPath() + "/" + part.name;
+    zk->create(path, serializeRecord(part), zkutil::CreateMode::Persistent);
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    EXPECT_THROW(table.finishDrop(*zk), Exception);
+    EXPECT_EQ(zk->get(path), serializeRecord(part));
+    EXPECT_TRUE(zk->exists("/t/dropping-" + marker.incarnation));
 }
 
 TEST(SharedMergeTreeSequences, Numbering)

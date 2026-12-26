@@ -7,6 +7,8 @@
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/UUID.h>
 
+#include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -39,6 +41,24 @@ class SharedMergeTreeKeeper
 {
 public:
     SharedMergeTreeKeeper(SharedMergeTree::TableMarker marker_, SharedMergeTree::RegistryEntry registry_);
+
+    enum class OpenState
+    {
+        Missing,
+        Empty,
+        Table,
+        Dropping,
+        Recovery,
+        Foreign,
+        Damaged,
+    };
+
+    struct OpenResult;
+
+    /// Discovery never writes. Only `CREATE` may claim an empty path or finish
+    /// a pending drop. On `ATTACH` a failure to identify the table means readonly.
+    static OpenResult tryOpen(
+        zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica = {});
 
     static SharedMergeTree::RootID initializeRoot(zkutil::ZooKeeper & keeper, const String & root, const String & candidate_id);
 
@@ -134,6 +154,10 @@ public:
     DropResult dropReplica(
         zkutil::ZooKeeper & keeper, const String & replica, const SharedMergeTree::Replica & owner,
         const SharedMergeTree::LogEntry & close) const;
+
+    /// Complete a drop already committed by the last replica. A cancellation
+    /// can interrupt any batch. The next caller starts from the remaining nodes.
+    void finishDrop(zkutil::ZooKeeper & keeper, const std::function<void()> & check_cancelled = {}) const;
 
     enum class RemoveResult
     {
@@ -236,6 +260,23 @@ public:
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const;
 
 private:
+    struct TableState
+    {
+        SharedMergeTree::TableMarker identity;
+        SharedMergeTree::RegistryEntry location;
+        String marker_data;
+        String registry_data;
+        Int64 marker_czxid;
+        Int32 format_version;
+        Coordination::RequestPtr checkMarker(const String & path) const;
+    };
+
+    static OpenResult tryOpenOnce(
+        zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica);
+    static TableState readTableAt(
+        zkutil::ZooKeeper & keeper, const String & path, const String & root, const String & incarnation,
+        bool dropping, const String & replica, OpenResult * result);
+    TableState readTable(zkutil::ZooKeeper & keeper, bool dropping = false) const;
     void checkCreation(const Creation & creation) const;
 
     struct LeaveResult
@@ -248,15 +289,28 @@ private:
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
         const SharedMergeTree::LogEntry & close, const SharedMergeTree::Replica * owner, const JoinedEpoch * author) const;
 
-    struct TableState;
-    TableState readTable(zkutil::ZooKeeper & keeper) const;
-
     Int64 partitionBase(ZooKeeperWithFaultInjection & client, const JoinedEpoch & joined, const String & partition) const;
 
     mutable std::mutex bases_mutex;
     mutable UnorderedMapWithMemoryTracking<String, Int64> bases;
     SharedMergeTree::TableMarker marker;
     SharedMergeTree::RegistryEntry registry;
+};
+
+struct SharedMergeTreeKeeper::OpenResult
+{
+    OpenState state;
+    std::unique_ptr<SharedMergeTreeKeeper> table;
+    /// A damaged result always carries the cause. Surface it before attempting any write.
+    std::exception_ptr error;
+    std::optional<SharedMergeTree::Replica> member;
+    bool member_open = false;
+    bool member_active = false;
+    /// The child version of the open epoch, for the wait before a takeover.
+    Int32 member_cversion = -1;
+    String metadata;
+    String columns;
+    Int32 metadata_version = 0;
 };
 
 }
