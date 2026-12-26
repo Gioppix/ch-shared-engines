@@ -1,0 +1,38 @@
+-- the engine keeps its arguments
+SharedMergeTree	SharedMergeTree(\'/clickhouse/tables/default/06445\', \'r1\')
+-- a second replica, with the structure from Keeper
+k	UInt64
+v	String
+r1	SharedMergeTree	0	\N	0	r1	2	2	{'r1':1,'r2':1}	
+r2	SharedMergeTree	0	\N	0	r2	2	2	{'r1':1,'r2':1}	
+0	0
+-- a replica name belongs to one table
+-- another definition
+2
+r1
+r2
+-- a detached replica keeps its name
+r2	2	1	{'r1':0,'r2':1}
+r1	0	2	2
+r2	0	2	2
+-- rename
+r1_new	r2	0
+r2	r1	0
+-- the last replica drops the table
+r2	1	1
+1
+0
+0
+1
+-- the path is free at once, also for another structure
+0
+-- all engines
+e1	SharedMergeTree	0
+e2	SharedReplacingMergeTree	0
+e3	SharedSummingMergeTree	0
+e4	SharedAggregatingMergeTree	0
+e5	SharedCollapsingMergeTree	0
+e6	SharedVersionedCollapsingMergeTree	0
+e7	SharedCoalescingMergeTree	0
+e8	SharedGraphiteMergeTree	0
+0

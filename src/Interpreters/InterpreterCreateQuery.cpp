@@ -1451,7 +1451,7 @@ void InterpreterCreateQuery::materializeBlockColumnSettings(ASTCreateQuery & cre
     if (has_engine_arguments && !create.storage->isExtendedStorageDefinition() && !has_indices_or_projections)
         return;
 
-    const bool replicated = startsWith(engine.name, "Replicated");
+    const bool replicated = startsWith(engine.name, "Replicated") || startsWith(engine.name, "Shared");
     const auto & server_settings = replicated ? context->getReplicatedMergeTreeSettings() : context->getMergeTreeSettings();
 
     auto add_if_enabled_and_absent = [&](std::string_view name, bool enabled)
@@ -3990,7 +3990,7 @@ void InterpreterCreateQuery::throwIfTooManyEntities(ASTCreateQuery & create) con
     };
 
     String engine_name = create.storage && create.storage->engine ? create.storage->engine->name : "";
-    bool is_replicated = engine_name.starts_with("Replicated") && engine_name.ends_with("MergeTree");
+    bool is_replicated = (engine_name.starts_with("Replicated") || engine_name.starts_with("Shared")) && engine_name.ends_with("MergeTree");
 
     auto global_context = getContext()->getGlobalContext();
     if (create.is_dictionary)
