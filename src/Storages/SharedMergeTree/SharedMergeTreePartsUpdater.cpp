@@ -36,6 +36,7 @@ namespace ErrorCodes
     extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNKNOWN_STATUS_OF_INSERT;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
 namespace FailPoints
@@ -1111,7 +1112,8 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
             }
             catch (...)
             {
-                if (getCurrentExceptionCode() == ErrorCodes::UNKNOWN_STATUS_OF_INSERT)
+                const auto code = getCurrentExceptionCode();
+                if (code == ErrorCodes::UNKNOWN_STATUS_OF_INSERT || code == ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION)
                 {
                     /// The evidence is gone, for example an entry of the log. So the position does not wait for it any more. If the log
                     /// has the entry after all, the part is read from its objects.

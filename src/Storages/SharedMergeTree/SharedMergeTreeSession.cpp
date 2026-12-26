@@ -694,7 +694,7 @@ String SharedMergeTreeSession::describeLostWrites(const String & evidence)
     return fmt::format(
         "Keeper has lost writes that it had confirmed, for example because it was restored from an older snapshot. {}. "
         "Inserts that were acknowledged can be missing. Their objects still exist. The replica goes on by itself if Keeper gets its data "
-        "back. To detach and attach the table accepts the loss, and then these objects can be deleted, so save the data first", evidence);
+        "back. To detach and attach the table, or to drop it, accepts the loss, and then these objects can be deleted, so save the data first", evidence);
 }
 
 std::optional<String> SharedMergeTreeSession::findLostWrites(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table) const
