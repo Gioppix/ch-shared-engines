@@ -910,7 +910,17 @@ std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSha
     res.job.uid = res.attempt->uid();
     res.job.target = res.future_part->name;
     res.job.created = time(nullptr);
-    res.assignment = tryAssign(candidates, partition_id, res.job);
+    try
+    {
+        res.assignment = tryAssign(candidates, partition_id, res.job);
+    }
+    catch (Exception & e)
+    {
+        /// Otherwise the background would select the same parts again and again.
+        merge_hints.onFailed(res.job, SharedMergeTreeMergeHints::getTime());
+        e.addMessage("while the merge of {} into {} ({}) was assigned", fmt::join(res.job.inputs, ", "), res.job.target, res.job.uid);
+        throw;
+    }
     return res;
 }
 
