@@ -351,7 +351,7 @@ If two replicas leave at the same time, one of them changes `cversion`, the othe
 **Whose name is it?** `members/<replica>` always names the **last** epoch of this name, open or closed, with its server and the UUID of the table there. Closing an epoch does not change it, only a join does.
 
 - **It names the own epoch.** Go on. If the epoch is closed already, for example by a cleaner, the multi leaves out closing it, and compares `czxid` and `version` of `members/<replica>` with `CheckStat` instead.
-- **It names another epoch, or does not exist.** Somebody else has joined under this name since, or the name was removed, or this replica has left before a crash. Only the local table is dropped, and nothing in Keeper is touched. A name that is missing gives no right to drop the table.
+- **It names another epoch, or does not exist.** Somebody else has joined under this name since, or the name was removed, or this replica has left before a crash. Only the local table is dropped, and nothing in Keeper is touched. The one exception is a found epoch, see below: a table that was loaded after a restart does not know its own epoch. A name that is missing gives no right to drop the table.
 
 **A copy of this server has the same server and table UUIDs**, and may be using the table right now. Leaving in its place could drop the table under it. So the UUIDs alone never decide. A loaded table remembers two things (section 8, "A closed epoch"): its **own** epochs, which it has tried to create, and the one it has **found** under the name at its first look, with its own UUIDs.
 
