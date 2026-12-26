@@ -50,6 +50,10 @@ function wait_for()
 function create()
 {
     sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$1', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+}
+
+function insert()
+{
     sql "INSERT INTO $1 SELECT number FROM numbers(100)"
 }
 
@@ -96,6 +100,7 @@ function crash_elsewhere()
 
 echo "-- a clean DETACH closes the epoch"
 create t
+insert t
 sql "DETACH TABLE t"
 epochs t
 sql "ATTACH TABLE t"
@@ -104,8 +109,8 @@ sql "SELECT count() FROM t"
 echo "-- not while a query reads the table: the open epoch keeps its parts"
 epoch=$(get_epoch t)
 query_id="${CLICKHOUSE_DATABASE}_reader"
-$CLICKHOUSE_CLIENT --query_id "$query_id" -q "SELECT sleepEachRow(1) FROM t SETTINGS max_block_size = 1, max_threads = 1 FORMAT Null" > /dev/null 2>&1 &
-wait_for "SELECT count() FROM system.processes WHERE query_id = '$query_id' AND read_rows > 0"
+$CLICKHOUSE_CLIENT --query_id "$query_id" --function_sleep_max_microseconds_per_block 0 -q "SELECT sleepEachRow(10) FROM t FORMAT Null" > /dev/null 2>&1 &
+wait_for "SELECT count() FROM system.processes WHERE query_id = '$query_id' AND ProfileEvents['SelectedParts'] = 1"
 sql "DETACH TABLE t"
 epochs t
 sql "KILL QUERY WHERE query_id = '$query_id' SYNC FORMAT Null"
@@ -133,8 +138,10 @@ sql "SYSTEM DISABLE FAILPOINT smt_join_out_of_memory"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
 sql "INSERT INTO t VALUES (1)"
 
-tables="silent sends_signs connected drop_silent drop_sends_signs"
+tables="silent returned connected drop_silent drop_returned"
 for table in $tables; do create $table; done
+# This version does not delete the objects of the parts of a dropped table, so the others have none.
+for table in silent returned connected; do insert $table; done
 for table in $tables; do
     if [[ $table == connected ]]; then crash_elsewhere $table connected; else crash_elsewhere $table; fi
 done
@@ -144,13 +151,15 @@ for table in $tables; do sql "ATTACH TABLE $table"; done
 sql "SELECT table, is_readonly, countSubstrings(zookeeper_exception, 'cannot tell whether its process has ended')
     FROM system.replicas WHERE database = currentDatabase() AND table != 't' ORDER BY table"
 expect TABLE_IS_READ_ONLY "SELECT count() FROM silent"
-for table in drop_silent drop_sends_signs; do sql "DROP TABLE $table SYNC" & done
-for table in sends_signs drop_sends_signs; do
-    keeper "set '$path/$table/epochs/$(get_epoch $table)/alive' ''"
+for table in drop_silent drop_returned; do sql "DROP TABLE $table SYNC" & done
+# It was connected for a moment. Nothing but the version of the parent node shows it.
+for table in returned drop_returned; do
+    active="$path/$table/epochs/$(get_epoch $table)/active"
+    keeper "create '$active' 'returned'; rm '$active'"
 done
 
-echo "-- a process that is connected or has sent a sign of life keeps the name"
-wait_for "SELECT count() = 2 FROM system.replicas WHERE database = currentDatabase() AND table IN ('sends_signs', 'connected')
+echo "-- a process that is connected, or was in the meantime, keeps the name"
+wait_for "SELECT count() = 2 FROM system.replicas WHERE database = currentDatabase() AND table IN ('returned', 'connected')
     AND is_readonly AND zookeeper_exception LIKE '%in use by another process%on the host another-host%'"
 keeper "rm '$path/connected/epochs/$(get_epoch connected)/active'"
 
@@ -163,4 +172,4 @@ sql "SELECT count() FROM connected"
 echo "-- a table is dropped only for a process that has ended"
 wait
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'drop_silent'"
-sql "SELECT count() FROM system.zookeeper WHERE path = '$path/drop_sends_signs/members' AND name = '1'"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path/drop_returned/members' AND name = '1'"

@@ -1,0 +1,31 @@
+-- a clean DETACH closes the epoch
+0
+0
+100
+-- not while a query reads the table: the open epoch keeps its parts
+1
+0
+100
+-- whoever had the same data directory before has ended, so the next process does not wait
+1
+1
+100
+1
+1
+-- while Keeper has no memory for a new epoch, the replica shows that it is alive
+100
+(TABLE_IS_READ_ONLY)
+-- a process in another data directory can be alive
+connected	1	1
+drop_returned	1	1
+drop_silent	1	1
+returned	1	1
+silent	1	1
+(TABLE_IS_READ_ONLY)
+-- a process that is connected, or was in the meantime, keeps the name
+-- if it has ended, the replica joins, without a statement
+100
+100
+-- a table is dropped only for a process that has ended
+0
+1
