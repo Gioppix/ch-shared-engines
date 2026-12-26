@@ -39,6 +39,10 @@ from records import (
 )
 
 
+# Merges of an ordinary, aggregating, replacing, graphite or coalescing table keep at least one row.
+KEEPING_MODES = {"0", "3", "5", "6", "8"}
+
+
 def covered_blocks(blocks, ranges):
     """Find the earliest covering void for each block, even when ranges overlap."""
     remaining = sorted(ranges, reverse=True)
@@ -455,7 +459,34 @@ class Audit:
         require(info.level <= 1 and not info.mutation, f"invalid token part in {path}")
         return uid, name, info, self.k.creation_id(path)
 
-    def tokens(self, inc, table, partitions, entries, closed_in_log, voids):
+    def keeps_rows(self, table, partitions):
+        """Whether no merge can ever have left a part of this table without rows."""
+        paths = f"{table}/metadata", f"{table}/mutations"
+        data, _ = (self.k.get(path) for path in paths)
+        schema = dict(line.partition(": ")[::2] for line in data.decode(errors="surrogateescape").split("\n"))
+        require("mode" in schema, f"invalid schema of {table}")
+        # A former TTL or a mutation may have deleted rows as well.
+        return (
+            schema["mode"] in KEEPING_MODES
+            and "ttl" not in schema
+            and "is_deleted column" not in schema
+            and not any(self.k.was_rewritten(path) for path in paths)
+            and not any(partition.startswith("patch-") for partition in partitions)
+        )
+
+    def merges_without_rows(self, table, partitions, entries):
+        merges = [(seq, entry) for seq, entry in entries.items() if entry.unused_uid]
+        if not merges or not self.keeps_rows(table, partitions):
+            return
+        rows = {part.uid: int(part.metadata["rows"]) for entry in entries.values() for part in entry.additions}
+        for seq, entry in merges:
+            inputs = [rows.get(part.uid) for part in entry.removals]
+            if any(inputs):
+                self.errors.append(f"merge lost all rows without a reason in {table} at {seq}")
+            elif None in inputs:
+                print(f"merge without rows of trimmed inputs in {table} at {seq}")
+
+    def tokens(self, inc, table, partitions, entries, closed_in_log, voids, live):
         folder = f"{table}/deduplication_hashes"
         hashes = self.k.children(folder)
         if not hashes:
@@ -563,6 +594,11 @@ class Audit:
                 )
             missing = dropped.keys() - covered_blocks(dropped, voids[partition]).keys()
             require(not missing, f"missing void for token blocks {sorted(missing)} in {table}/{partition}")
+        if self.keeps_rows(table, partitions):
+            for partition, owners in blocks.items():
+                kept = [(start, end, 0) for start, end, _ in live[partition]] + voids[partition]
+                if lost := owners.keys() - covered_blocks(owners, kept).keys():
+                    self.errors.append(f"no part or void for token blocks {sorted(lost)} in {table}/{partition}")
 
     def read_table(self, inc, table):
         self.check_reserved_children(table, inc)
@@ -652,6 +688,9 @@ class Audit:
             complete = complete and seq + 1 == previous
             previous = seq
             entry = entries[seq]
+            if uid := entry.unused_uid:
+                require(uid not in added | removed.keys() | self.parts.keys(), f"uid reused in log {uid}")
+                added.add(uid)
             for kind, group in (("parts", entry.additions), ("detached", entry.detached)):
                 for part in group:
                     require(part.uid not in added, f"uid reused in log {part.uid}")
@@ -691,7 +730,8 @@ class Audit:
             for uid, (owner, _, _) in self.parts.items():
                 if owner == inc and uid not in added:
                     self.errors.append(f"no addition for {uid} in complete log of {table}")
-        self.tokens(inc, table, set(partitions), entries, closed_in_log, voids)
+        self.merges_without_rows(table, partitions, entries)
+        self.tokens(inc, table, set(partitions), entries, closed_in_log, voids, ranges)
 
     def references(self):
         expected = {}
