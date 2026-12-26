@@ -26,6 +26,7 @@ PART = (
     f"name: p_1_1_1\nuid: {UID}\nrows: 1\nbytes: 4\nuncompressed bytes: 4\nmetadata version: 0\n"
     f"partition: 00\nchecksum: FAFAFAFAFAFAFAFAFAFAFAFAFAFAFAFA\ncreated: 1\nstorage: packed\nhead: 1\t2\nown blobs: 1\nown bytes: 4\nblob: {BLOB}\t4\tdata.packed\n"
 )
+SCHEMA = b"metadata format version: 1\nmode: 0\nsign column: \nprimary key: a\n"
 
 
 def encode(text):
@@ -476,6 +477,8 @@ class AuditTest(unittest.TestCase):
             "/t/block_numbers/p": "base: 0\n",
             "/t/jobs/p": b"",
             "/t/cleaning": "",
+            "/t/metadata": SCHEMA,
+            "/t/mutations": "next: 0\n",
             "/t/closed_epochs": "",
             "/t/format": "layout version: 1\n",
             "/t/recovery": "generation: 0\nstate: off\nposition: 0\n",
@@ -621,6 +624,32 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "token"):
             self.audit()
 
+    def test_token_of_a_lost_part(self):
+        token = "/t/deduplication_hashes/p-1"
+        newer = "/t/log/log-0000000003"
+        self.nodes[token] = f"name: p_0_0_0\nuid: {EPOCH}-i2\nblock: 0\n"
+        self.nodes[newer] = self.nodes.pop("/t/log/log-0000000001")
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 2\nresolved: 3\t0\t0\t0\n"
+        lost = 1, "no part or void for token blocks [0] in /t/p"
+        self.assertEqual(self.audit(late_join=newer), lost)
+        for schema, expected in (
+            (SCHEMA + b"ttl: d + toIntervalDay(1)\n", (0, "")),
+            (SCHEMA + b"is_deleted column: b\n", (0, "")),
+            (SCHEMA + b"constraints: ttl\n", lost),
+            *((SCHEMA.replace(b"mode: 0", f"mode: {mode}".encode()), (0, "")) for mode in (1, 2, 7)),
+            *((SCHEMA.replace(b"mode: 0", f"mode: {mode}".encode()), lost) for mode in (3, 5, 6, 8)),
+        ):
+            with self.subTest(schema=schema), patch.dict(self.nodes, {"/t/metadata": schema}):
+                self.assertEqual(self.audit(late_join=newer), expected)
+        # A former TTL or a lightweight delete can explain it too.
+        for path in ("/t/metadata", "/t/mutations"):
+            with self.subTest(path=path):
+                self.assertEqual(self.audit(late_join=newer, rewritten=path), (0, ""))
+        with patch.dict(self.nodes, {"/t/block_numbers/patch-a-p": "base: 0\n", "/t/jobs/patch-a-p": b""}):
+            self.assertEqual(self.audit(late_join=newer), (0, ""))
+        self.nodes["/t/block_numbers/p"] += "void: 0\t0\n"
+        self.assertEqual(self.audit(late_join=newer), (0, ""))
+
     def test_trimmed_insert(self):
         log = "/t/log/log-0000000001"
         token = "/t/deduplication_hashes/p-1"
@@ -668,6 +697,7 @@ class AuditTest(unittest.TestCase):
         )
         self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 2\napplied: 5\nresolved: 3\t0\t0\t0\n"
         self.nodes[token] = f"name: p_2_2_0\nuid: {EPOCH}-i2\nblock: 2\n"
+        self.nodes["/t/block_numbers/p"] += "void: 2\t2\n"
         with self.assertRaisesRegex(ValueError, "token"):
             self.audit()
         with self.assertRaisesRegex(ValueError, "token"):
@@ -707,6 +737,7 @@ class AuditTest(unittest.TestCase):
         first = "/t/deduplication_hashes/p-1"
         second = "/t/deduplication_hashes/p-2"
         self.nodes[first] = self.nodes[second] = f"name: p_0_0_0\nuid: {EPOCH}-i2\nblock: 0\n"
+        self.nodes["/t/block_numbers/p"] += "void: 0\t0\n"
         start = "/t/log/log-0000000003"
         end = "/t/log/log-0000000004"
         self.nodes[start] = self.nodes.pop("/t/log/log-0000000001")
@@ -732,6 +763,7 @@ class AuditTest(unittest.TestCase):
         four = "/t/log/log-0000000004"
         self.nodes[first] = f"name: p_2_2_0\nuid: {EPOCH}-i2\nblock: 2\n"
         self.nodes[second] = f"name: p_3_3_0\nuid: {EPOCH}-i3\nblock: 3\n"
+        self.nodes["/t/block_numbers/p"] += "void: 2\t3\n"
         self.nodes[three] = (
             f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f4\nresolved: 4\t0\t0\t0\nreplica: r\ncreated: 1\n"
         )
@@ -787,6 +819,7 @@ class AuditTest(unittest.TestCase):
         four = "/t/log/log-0000000004"
         token = "/t/deduplication_hashes/t"
         old = "e" * 32
+        self.nodes["/t/block_numbers/p"] += "void: 2\t2\n"
         self.nodes[zero] = CREATE
         self.nodes[f"/t/closed_epochs/{CREATOR}"] = "created: 1\n"
         self.nodes[f"/t/closed_epochs/{old}"] = "created: 1\n"
