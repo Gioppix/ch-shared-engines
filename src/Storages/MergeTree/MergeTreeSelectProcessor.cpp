@@ -574,11 +574,9 @@ MergeTreeSelectProcessor::readCurrentTask(MergeTreeReadTask & current_task, IMer
             /// apply_mutations_on_fly = 0 query.
             if (!current_task.appliesMutationsBeforePrewhere())
             {
-                String part_name
-                    = data_part_info->isProjectionPart() ? fmt::format("{}:{}", data_part_info->getParentPartName(), data_part_info->getPartName()) : data_part_info->getPartName();
                 chunk.getChunkInfos().add(std::make_shared<MarkRangesInfo>(
                     query_condition_cache_table_id,
-                    part_name,
+                    data_part_info->getNameForCacheKey(),
                     data_part_info->getIndexGranularity().getMarksCount(),
                     data_part_info->getIndexGranularity().hasFinalMark(),
                     res.read_mark_ranges));
@@ -727,12 +725,9 @@ ChunkAndProgress MergeTreeSelectProcessor::read()
                         : Context::getGlobalContextInstance()->getQueryConditionCache();
                     const auto & data_part_info = task->getInfo().data_part_info;
 
-                    String part_name = data_part_info->isProjectionPart()
-                        ? fmt::format("{}:{}", data_part_info->getParentPartName(), data_part_info->getPartName())
-                        : data_part_info->getPartName();
                     query_condition_cache->write(
                         getQueryConditionCacheTableUUID(*data_part_info),
-                        part_name,
+                        data_part_info->getNameForCacheKey(),
                         prewhere_condition_for_query_condition_cache->first,
                         prewhere_condition_for_query_condition_cache->second,
                         task->getPrewhereUnmatchedMarks(),

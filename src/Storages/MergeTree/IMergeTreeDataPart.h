@@ -591,6 +591,12 @@ public:
 
     /// The path that identifies the part in the caches shared between tables.
     String getPathForCacheKey() const;
+    /// The name that identifies the part in the caches of its table. The name of a projection is not unique in the table, so a
+    /// projection part has `parent:projection`.
+    String getNameForCacheKey() const;
+    /// For an engine that can have two parts with the same name and different data. Caches use this name instead of the name of the
+    /// part, so it must be set before the part is used. Projection parts have it from their parent.
+    void setUniqueName(const String & unique_name_);
 
     /// Not `server_owned` for a synthetic part whose index columns are the query's (`EXPLAIN WHATIF`).
     void setIndex(Columns index_columns, bool server_owned);
@@ -672,6 +678,7 @@ public:
     /// the layout of files in packed storage.
     /// The list can be incomplete, in that case the remaining files should be written in any order.
     virtual Strings getPreferredFileOrder() const { return getCommonMetadataFiles(); }
+    static Strings getCommonMetadataFiles() { return Strings(COMMON_METADATA_FILES.begin(), COMMON_METADATA_FILES.end()); }
 
     std::optional<String> getRelativePathForPrefix(const String & prefix, bool detached = false, bool broken = false) const;
 
@@ -935,8 +942,6 @@ protected:
         "ttl.txt",
     };
 
-    static Strings getCommonMetadataFiles() { return Strings(COMMON_METADATA_FILES.begin(), COMMON_METADATA_FILES.end()); }
-
     /// Primary key (correspond to primary.idx file).
     /// Lazily loaded in RAM. Contains each index_granularity-th value of primary key tuple.
     /// Note that marks (also correspond to primary key) are not always in RAM, but cached. See MarkCache.h.
@@ -988,6 +993,9 @@ protected:
     /// Not null when it's a projection part.
     const IMergeTreeDataPart * parent_part;
     String parent_part_name;
+
+    /// Empty if the name of the part is unique. A projection part has the one of its parent. See `setUniqueName`.
+    String unique_name;
 
     mutable std::map<String, std::shared_ptr<IMergeTreeDataPart>> projection_parts;
 

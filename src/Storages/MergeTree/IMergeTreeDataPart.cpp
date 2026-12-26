@@ -1,6 +1,7 @@
 #include <base/pathToString.h>
 #include <Storages/ColumnSize.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/IMergeTreeDataPartInfoForReader.h>
 #include <Storages/MergeTree/PrimaryIndexLoader.h>
 #include <Storages/MergeTree/MergeTreeDataPartCompact.h>
@@ -64,6 +65,7 @@
 #include <Storages/StorageReplicatedMergeTree.h>
 #include <base/JSON.h>
 #include <base/getThreadId.h>
+#include <base/scope_guard.h>
 
 #include <unordered_set>
 
@@ -679,6 +681,7 @@ IMergeTreeDataPart::IMergeTreeDataPart(
     , part_type(part_type_)
     , parent_part(parent_part_)
     , parent_part_name(parent_part ? parent_part->name : "")
+    , unique_name(parent_part ? parent_part->unique_name : "")
     , mutable_name(name_)
 {
     auto component_guard = Coordination::setCurrentComponent("IMergeTreeDataPart::IMergeTreeDataPart");
@@ -1302,7 +1305,7 @@ void IMergeTreeDataPart::clearCaches()
         /// to `detached` may still be held by a running read, which can write entries again after this.
         if (auto columns_cache = storage.getContext()->getColumnsCache())
         {
-            columns_cache->removePart(storage.getStorageID().uuid, getColumnsCachePartName(name, parent_part_name));
+            columns_cache->removePart(storage.getStorageID().uuid, getNameForCacheKey());
         }
     }
 
@@ -1317,7 +1320,7 @@ void IMergeTreeDataPart::clearCaches()
 bool IMergeTreeDataPart::mayStoreColumnsInColumnsCache() const
 {
     /// Only these parts are ever written to the columns cache, see `clearCaches`: the entries are
-    /// keyed by the UUID of the table and the name of the part, see `getColumnsCachePartName`.
+    /// keyed by the UUID of the table and the name of the part, see `getNameForCacheKey`.
     return canUseColumnsCacheForPart(storage.getStorageID().uuid);
 }
 
@@ -1342,14 +1345,14 @@ bool IMergeTreeDataPart::mayStoreDataInCaches() const
     if (!columns_cache)
         return false;
 
-    if (mayStoreColumnsInColumnsCache() && columns_cache->containsPart(storage.getStorageID().uuid, getColumnsCachePartName(name, parent_part_name)))
+    if (mayStoreColumnsInColumnsCache() && columns_cache->containsPart(storage.getStorageID().uuid, getNameForCacheKey()))
         return true;
 
     /// The entries of the projection parts are removed with the caches of this part, see `clearCaches`.
     for (const auto & [_, projection_part] : projection_parts)
     {
         if (projection_part->mayStoreColumnsInColumnsCache()
-            && columns_cache->containsPart(storage.getStorageID().uuid, getColumnsCachePartName(projection_part->name, name)))
+            && columns_cache->containsPart(storage.getStorageID().uuid, projection_part->getNameForCacheKey()))
             return true;
     }
     return false;
@@ -1817,6 +1820,21 @@ String IMergeTreeDataPart::getPathForCacheKey() const
     return getDataPartStorage().getDiskName() + ":" + getRelativePathOfActivePart();
 }
 
+String IMergeTreeDataPart::getNameForCacheKey() const
+{
+    if (!isProjectionPart())
+        return unique_name.empty() ? name : unique_name;
+    return (unique_name.empty() ? parent_part_name : unique_name) + ":" + name;
+}
+
+void IMergeTreeDataPart::setUniqueName(const String & unique_name_)
+{
+    chassert(!isProjectionPart());
+    unique_name = unique_name_;
+    for (const auto & [_, projection_part] : projection_parts)
+        projection_part->unique_name = unique_name_;
+}
+
 Estimates IMergeTreeDataPart::getEstimates(const NameSet & required_columns) const
 {
     return *getEstimatesImpl(required_columns, /* only_from_memory = */ false);
@@ -1984,12 +2002,24 @@ void IMergeTreeDataPart::setEstimates(const Estimates & new_estimates)
     estimates_complete = true;
 }
 
+/// The beginning of a packed archive stays in memory from opening the part until its metadata is loaded, see `PackedPartHead`.
+/// Whatever opens an existing part and keeps it has to call this, also if it does not load all metadata.
+/// The metric `PackedPartHeadBytes` shows if a part was forgotten.
+static void releasePackedPartHead(IMergeTreeDataPart & part)
+{
+    if (auto * packed_storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&part.getDataPartStorage()))
+        packed_storage->releaseHead();
+}
+
 void IMergeTreeDataPart::loadColumnsChecksumsIndexes(bool require_columns_checksums, bool check_consistency, bool load_metadata_version)
 {
     /// Memory should not be limited during ATTACH TABLE query.
     /// This is already true at the server startup but must be also ensured for manual table ATTACH.
     /// Motivation: memory for index is shared between queries - not belong to the query itself.
     ServerOwnedMemoryScope temporarily_disable_memory_tracker;
+
+    /// All small files are read below. Projections have archives and heads of their own.
+    SCOPE_EXIT({ releasePackedPartHead(*this); });
 
     /// Long-lived per-part metadata (columns substreams, checksums, index granularity, patch part
     /// index, primary index, per-column sizes, partition / minmax index, TTL infos, projections)
@@ -2207,6 +2237,9 @@ void IMergeTreeDataPart::loadProjections(
 
                 try
                 {
+                    /// For the metadata alone, and for an exception before the metadata is loaded.
+                    SCOPE_EXIT({ releasePackedPartHead(*part); });
+
                     part->modification_time = part->getDataPartStorage().getLastModified().epochTime();
 
                     if (only_metadata)
@@ -2989,6 +3022,9 @@ void IMergeTreeDataPart::loadChecksums(bool require)
 
 void IMergeTreeDataPart::loadRowsCountFileForUnexpectedPart()
 {
+    /// Nothing else is read from an unexpected part, and all of them are in memory at once.
+    SCOPE_EXIT({ releasePackedPartHead(*this); });
+
     if (storage.format_version >= MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING || part_type == Type::Compact || parent_part)
     {
         if (auto buf = readFileIfExists("count.txt"))
@@ -3704,7 +3740,9 @@ std::optional<String> IMergeTreeDataPart::getRelativePathForDetachedPart(const S
 
 String IMergeTreeDataPart::getRelativePathOfActivePart() const
 {
-    return pathToGenericString(fs::path(getDataPartStorage().getFullRootPath()) / name / "");
+    /// The directory of a projection part is in the one of its parent.
+    const auto & directory_name = isProjectionPart() || unique_name.empty() ? name : unique_name;
+    return pathToGenericString(fs::path(getDataPartStorage().getFullRootPath()) / directory_name / "");
 }
 
 /// The directory of a part can be gone: the disk was lost, or the directory was removed manually.

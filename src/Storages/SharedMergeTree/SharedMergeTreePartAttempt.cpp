@@ -1,0 +1,353 @@
+#include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
+
+#include <DataTypes/IDataType.h>
+#include <DataTypes/Serializations/ISerialization.h>
+#include <Disks/DiskObjectStorage/DiskObjectStorage.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
+#include <Formats/FormatSettings.h>
+#include <IO/HashingWriteBuffer.h>
+#include <IO/ReadHelpers.h>
+#include <IO/WriteBufferFromString.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
+#include <Storages/MergeTree/IMergeTreeDataPart.h>
+#include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/SharedMergeTree/removeObjects.h>
+#include <Storages/Statistics/Statistics.h>
+#include <Common/Exception.h>
+#include <Common/LockMemoryExceptionInThread.h>
+#include <Common/escapeForFileName.h>
+#include <Common/logger_useful.h>
+
+#include <algorithm>
+#include <filesystem>
+
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+    extern const int LOGICAL_ERROR;
+    extern const int NOT_IMPLEMENTED;
+}
+
+using namespace SharedMergeTree;
+
+namespace
+{
+
+constexpr auto partition_file = "partition.dat";
+
+/// Collects the files of a part and of its projections, with their object keys.
+void collectBlobs(
+    const IMetadataStorage & metadata, const std::string & directory, const String & prefix, size_t key_prefix_size,
+    VectorWithMemoryTracking<Blob> & blobs)
+{
+    for (auto it = metadata.iterateDirectory(directory); it->isValid(); it->next())
+    {
+        const auto name = it->name();
+        const auto path = std::filesystem::path(directory) / name;
+        if (metadata.existsDirectory(path))
+        {
+            collectBlobs(metadata, path, prefix + name + "/", key_prefix_size, blobs);
+            continue;
+        }
+
+        const auto objects = metadata.getStorageObjects(path);
+        if (objects.size() != 1)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The file {} of a new part has {} objects instead of one", path.string(), objects.size());
+        blobs.push_back({objects.front().remote_path.substr(key_prefix_size), objects.front().bytes_size, prefix + name});
+    }
+}
+
+/// The archive begins with its index and the files that are read to open the part. They are followed by the other marks and the
+/// primary index, and then by the data. Returns the ends of the first two groups.
+std::pair<UInt64, UInt64> getHead(const IMergeTreeDataPart & part)
+{
+    const auto & storage = assert_cast<const DataPartStorageOnDiskPacked &>(part.getDataPartStorage());
+
+    const auto metadata_files = IMergeTreeDataPart::getCommonMetadataFiles();
+    auto is_metadata = [&](const String & name)
+    {
+        return std::ranges::contains(metadata_files, name) || (name.starts_with("minmax_") && name.ends_with(".idx"));
+    };
+    auto is_index = [&](const String & name)
+    {
+        return name.starts_with("primary.") || name.ends_with(part.getMarksFileExtension()) || name.ends_with(STATS_FILE_SUFFIX);
+    };
+
+    struct File
+    {
+        String name;
+        UInt64 offset;
+        UInt64 size;
+    };
+    VectorWithMemoryTracking<File> files;
+    for (auto it = storage.iterate(); it->isValid(); it->next())
+    {
+        /// A projection is a directory with an archive of its own.
+        if (!it->isFile())
+            continue;
+        const auto position = storage.getFileOffsetAndSize(it->name());
+        files.push_back({it->name(), position.offset, position.size});
+    }
+    /// An empty file has the same offset as the next one.
+    std::ranges::sort(files, {}, [](const auto & file) { return std::pair(file.offset, file.size); });
+
+    auto it = files.begin();
+    UInt64 metadata_end = 0;
+    for (; it != files.end() && is_metadata(it->name); ++it)
+        metadata_end = it->offset + it->size;
+    if (!metadata_end)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The archive of the part {} does not begin with its metadata files", part.name);
+
+    /// `loadIndexGranularity` reads this one when a part is opened. The other marks are read by queries.
+    if (const auto first_column = part.getFirstFileNameForColumn(part.getColumns().front());
+        first_column && it != files.end() && it->name == *first_column + part.getMarksFileExtension())
+    {
+        metadata_end = it->offset + it->size;
+        ++it;
+    }
+
+    UInt64 index_end = metadata_end;
+    for (; it != files.end() && is_index(it->name); ++it)
+        index_end = it->offset + it->size;
+    return {metadata_end, index_end};
+}
+
+/// The record repeats some files, so that parts can be pruned before they are opened. They are written again instead of being
+/// read, because they are in object storage by now. The checksum proves that the bytes are the same.
+String getFileContents(const IMergeTreeDataPart & part, const String & name, const std::function<void(WriteBuffer &)> & write)
+{
+    WriteBufferFromOwnString out;
+    {
+        HashingWriteBuffer hashing_out(out);
+        write(hashing_out);
+        hashing_out.finalize();
+
+        const auto & checksum = part.checksums.files.at(name);
+        if (hashing_out.count() == checksum.file_size && hashing_out.getHash() == checksum.file_hash)
+        {
+            out.finalize();
+            return out.str();
+        }
+    }
+
+    /// With `part_minmax_index_columns = 'with_block_number_offset'`, the index in memory is corrected after it was written.
+    String contents;
+    auto in = part.getDataPartStorage().readFile(name, getReadSettings(), std::nullopt);
+    readStringUntilEOF(contents, *in);
+    return contents;
+}
+
+void fillPartition(const IMergeTreeDataPart & part, PartRecord & record)
+{
+    const auto metadata = part.getMetadataSnapshot();
+    if (!metadata->hasPartitionKey())
+        return;
+
+    const auto partition_key = MergeTreePartition::adjustPartitionKey(metadata, part.storage.getContext());
+    record.partition = getFileContents(part, partition_file, [&](WriteBuffer & out)
+    {
+        for (size_t i = 0; i < part.partition.value.size(); ++i)
+            partition_key.sample_block.getByPosition(i).type->getDefaultSerialization()->serializeBinary(part.partition.value[i], out, {});
+    });
+
+    const auto index = part.getMinMaxIndex();
+    size_t i = 0;
+    for (const auto & [column, type] : MergeTreeData::getMinMaxColumns(*metadata, part.storage.getSettings()))
+    {
+        String name = "minmax_" + escapeForFileName(column) + ".idx";
+        if (!part.checksums.has(name))
+            name = "minmax_" + sipHash128String(escapeForFileName(column)) + ".idx";
+        if (part.checksums.has(name) && i < index->hyperrectangle.size())
+            record.minmax.push_back({name, getFileContents(part, name, [&](WriteBuffer & out)
+            {
+                MergeTreePartMinMaxIndex::writeRange(index->hyperrectangle[i], *type, out);
+            })});
+        ++i;
+    }
+}
+
+}
+
+SharedMergeTreePartDirectories::SharedMergeTreePartDirectories(String table_directory_, String key_prefix_)
+    : table_directory(std::filesystem::path(table_directory_) / ""), key_prefix(std::move(key_prefix_))
+{
+}
+
+ObjectStorageKey SharedMergeTreePartDirectories::createKey(const std::string & path)
+{
+    if (path.starts_with(table_directory))
+    {
+        const auto end = path.find('/', table_directory.size());
+        if (end != std::string::npos)
+        {
+            std::lock_guard lock(mutex);
+            if (auto it = writers.find(path.substr(table_directory.size(), end - table_directory.size())); it != writers.end())
+            {
+                auto & writer = *it->second;
+                auto key = key_prefix + writer.id.blobKey(writer.incarnation, writer.shards, writer.keys.size());
+                writer.keys.push_back(key);
+                return ObjectStorageKey::createAsAbsolute(std::move(key));
+            }
+        }
+    }
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "SharedMergeTree cannot write the file {}, because it does not belong to a new part", path);
+}
+
+void SharedMergeTreePartDirectories::add(const String & directory, const WriterPtr & writer)
+{
+    std::lock_guard lock(mutex);
+    if (!writers.emplace(directory, writer).second)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Two new parts are written to the directory {}", directory);
+}
+
+void SharedMergeTreePartDirectories::remove(const String & directory)
+{
+    std::lock_guard lock(mutex);
+    writers.erase(directory);
+}
+
+VectorWithMemoryTracking<String> SharedMergeTreePartDirectories::getKeys(const Writer & writer) const
+{
+    std::lock_guard lock(mutex);
+    return writer.keys;
+}
+
+SharedMergeTreePartAttempt::SharedMergeTreePartAttempt(
+    std::shared_ptr<SharedMergeTreePartDirectories> directories_, DiskObjectStoragePtr disk_,
+    SharedMergeTreeSession::JoinedPtr joined_, char kind, const String & directory, std::function<void()> on_discard_, LoggerPtr log_)
+    : directories(std::move(directories_))
+    , disk(std::move(disk_))
+    , joined(std::move(joined_))
+    , writing_directory(directory)
+    , on_discard(std::move(on_discard_))
+    , log(std::move(log_))
+    , writer(std::make_shared<SharedMergeTreePartDirectories::Writer>())
+{
+    const auto & marker = joined->table->getMarker();
+    writer->id.epoch = joined->epoch.epoch;
+    writer->id.kind = kind;
+    writer->incarnation = marker.incarnation;
+    writer->shards = marker.shards;
+    writer->id.counter = joined->attempts->open(kind);
+    try
+    {
+        id_string = writer->id.toString();
+        directories->add(writing_directory, writer);
+    }
+    catch (...)
+    {
+        joined->attempts->discard(kind, writer->id.counter);
+        throw;
+    }
+}
+
+SharedMergeTreePartAttempt::~SharedMergeTreePartAttempt()
+{
+    if (state == State::Writing)
+        discard();
+    /// If the outcome of the commit stayed unknown, only the objects are kept.
+    directories->remove(writing_directory);
+}
+
+PartRecord SharedMergeTreePartAttempt::makeRecord(const IMergeTreeDataPart & part) const
+{
+    if (part.getDataPartStorage().getType() != MergeTreeDataPartStorageType::Packed)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "SharedMergeTree cannot write a part with full storage yet");
+
+    PartRecord record;
+    record.uid = id_string;
+    record.name = part.name;
+    record.rows = part.rows_count;
+    record.bytes = part.getBytesOnDisk();
+    record.uncompressed_bytes = part.getBytesUncompressedOnDisk();
+    record.metadata_version = part.getMetadataVersion();
+    record.checksum = part.checksums.getTotalChecksumHex();
+    record.created = time(nullptr);
+    record.storage = "packed";
+    std::tie(record.metadata_end, record.index_end) = getHead(part);
+    fillPartition(part, record);
+
+    collectBlobs(*disk->getMetadataStorage(), part.getDataPartStorage().getRelativePath(), "", directories->key_prefix.size(), record.blobs);
+    std::ranges::sort(record.blobs, {}, &Blob::path);
+
+    const auto keys = directories->getKeys(*writer);
+    record.own_blobs = keys.size();
+    for (const auto & key : keys)
+    {
+        const auto relative = std::string_view(key).substr(directories->key_prefix.size());
+        if (auto it = std::ranges::find(record.blobs, relative, &Blob::key); it != record.blobs.end())
+        {
+            record.own_bytes += it->size;
+            continue;
+        }
+
+        /// A file was written twice, and no file has the first object any more. Whoever deletes the part goes through all
+        /// numbers, so a number without an object would look like lost data.
+        const auto object = disk->getObjectStorage()->tryGetObjectMetadata(key, /*with_tags=*/ false);
+        if (!object)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} of the new part {} was not written", key, part.name);
+        record.own_bytes += object->size_bytes;
+    }
+
+    record.checkOwnKeys(writer->incarnation, writer->shards);
+    return record;
+}
+
+void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, size_t max_bytes)
+{
+    if (auto * storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&part.getDataPartStorage()))
+        storage->keepWrittenHead(max_bytes);
+}
+
+std::optional<String> SharedMergeTreePartAttempt::takeSmallFiles(IMergeTreeDataPart & part, const PartRecord & record)
+{
+    auto head = assert_cast<DataPartStorageOnDiskPacked &>(part.getDataPartStorage()).takeWrittenHead();
+    if (head.size() < record.metadata_end)
+        return {};
+    head.resize(record.metadata_end);
+    return head;
+}
+
+void SharedMergeTreePartAttempt::setSent()
+{
+    if (state != State::Writing)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The part {} was sent already", id_string);
+    state = State::Sent;
+}
+
+void SharedMergeTreePartAttempt::setCommitted()
+{
+    state = State::Committed;
+    directories->remove(writing_directory);
+    joined->attempts->commit(writer->id.kind, writer->id.counter);
+}
+
+void SharedMergeTreePartAttempt::discard() noexcept
+{
+    /// Before the first delete, so that the part can never be sent after it.
+    state = State::Discarded;
+    try
+    {
+        LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
+        const auto keys = directories->getKeys(*writer);
+        directories->remove(writing_directory);
+        joined->attempts->discard(writer->id.kind, writer->id.counter);
+        on_discard();
+
+        StoredObjects objects;
+        for (const auto & key : keys)
+            objects.emplace_back(key);
+        if (const auto removed = removeObjects(disk->getObjectStorage(), objects); removed.size() != objects.size())
+            LOG_WARNING(log, "Deleted only {} of {} objects of the discarded part {}", removed.size(), objects.size(), id_string);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot delete the objects of a discarded part");
+    }
+}
+
+}

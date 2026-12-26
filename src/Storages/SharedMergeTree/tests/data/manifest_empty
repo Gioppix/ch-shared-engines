@@ -1,0 +1,7 @@
+format version: 1
+uid: 0123456789abcdef0123456789abcdef-i0
+blob: 03/01230123012301230123012301230123/0123456789abcdef0123456789abcdef/i0/0	80	data.packed
+file: count.txt	3
+file: empty.bin	0
+
+10

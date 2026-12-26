@@ -267,15 +267,19 @@ std::unique_ptr<WriteBufferFromFileBase> DiskObjectStorageTransaction::writeFile
     if (mode == WriteMode::Append && !metadata_storage->supportWritingWithAppend())
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Disk does not support WriteMode::Append");
 
-    StoredObject object(metadata_transaction->generateObjectKeyForPath(path).serialize(), path);
+    /// Set when the blob write stack is built: a fully inline write does not take a key.
+    auto created_object = std::make_shared<StoredObject>();
     auto enabled_locations = cluster->getEnabledLocations();
 
     /// Does metadata_storage support empty files without actual blobs in the object_storage?
     const bool create_blob_if_empty = !metadata_storage->supportsEmptyFilesWithoutBlobs();
 
     /// Builds the blob write stack; deferred so a fully inline write never touches the object storage.
-    auto create_blob_buffer = [disk_tx = shared_from_this(), path, object, buf_size, write_settings = settings, enabled_locations]() mutable -> std::unique_ptr<WriteBuffer>
+    auto create_blob_buffer = [disk_tx = shared_from_this(), path, created_object, buf_size, write_settings = settings, enabled_locations]() mutable -> std::unique_ptr<WriteBuffer>
     {
+        const StoredObject object(disk_tx->metadata_transaction->generateObjectKeyForPath(path).serialize(), path);
+        *created_object = object;
+
         ForkWriteBuffer::WriteBufferPtrs writers;
         for (const auto & location : enabled_locations)
         {
@@ -332,7 +336,7 @@ std::unique_ptr<WriteBufferFromFileBase> DiskObjectStorageTransaction::writeFile
     /// ...
     /// buf1->finalize() // shouldn't do anything with metadata operations, just memorize what to do
     /// tx->commit()
-    auto create_metadata_callback = [disk_tx = shared_from_this(), path, replicated_locations = enabled_locations, mode, object, autocommit, create_blob_if_empty](FinalizeResult result) mutable
+    auto create_metadata_callback = [disk_tx = shared_from_this(), path, replicated_locations = enabled_locations, mode, created_object, autocommit, create_blob_if_empty](FinalizeResult result) mutable
     {
         if (auto * inline_data = std::get_if<InlineData>(&result))
         {
@@ -347,6 +351,8 @@ std::unique_ptr<WriteBufferFromFileBase> DiskObjectStorageTransaction::writeFile
             return;
         }
 
+        chassert(created_object && !created_object->remote_path.empty());
+        StoredObject object = *created_object;
         object.bytes_size = std::get<WrittenBlob>(result).bytes_count;
 
         /// Locations to which blobs were not originally copied should be marked as missing.

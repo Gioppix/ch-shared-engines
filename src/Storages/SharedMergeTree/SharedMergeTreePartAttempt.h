@@ -1,0 +1,111 @@
+#pragma once
+
+#include <Storages/SharedMergeTree/PartRecord.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Common/Logger_fwd.h>
+#include <Common/ObjectStorageKey.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
+
+#include <boost/noncopyable.hpp>
+
+#include <functional>
+#include <memory>
+#include <mutex>
+
+
+namespace DB
+{
+
+class DiskObjectStorage;
+using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
+class IMergeTreeDataPart;
+
+/// The directories in which parts of a table are written now. The overlay disk asks here for the key of each new object.
+class SharedMergeTreePartDirectories
+{
+public:
+    SharedMergeTreePartDirectories(String table_directory_, String key_prefix_);
+
+    /// Every object belongs to an attempt, so this throws outside of the directories of open attempts.
+    ObjectStorageKey createKey(const std::string & path);
+
+private:
+    friend class SharedMergeTreePartAttempt;
+
+    struct Writer
+    {
+        SharedMergeTree::AttemptID id;
+        String incarnation;
+        UInt64 shards = 0;
+        /// The full key of each object. Its index is the number in the key.
+        VectorWithMemoryTracking<String> keys;
+    };
+    using WriterPtr = std::shared_ptr<Writer>;
+
+    void add(const String & directory, const WriterPtr & writer);
+    void remove(const String & directory);
+    VectorWithMemoryTracking<String> getKeys(const Writer & writer) const;
+
+    const String table_directory;
+    const String key_prefix;
+    mutable std::mutex mutex;
+    UnorderedMapWithMemoryTracking<String, WriterPtr> writers;
+};
+
+/// The objects of one new part, from the first write until the outcome of its commit is known.
+///
+/// It must be created before the part and destroyed after it: the destructor deletes the objects if they were never sent to
+/// Keeper, and until the part is destroyed, uploads can still be running.
+class SharedMergeTreePartAttempt : private boost::noncopyable
+{
+public:
+    /// `kind` is the letter in the uid. `directory` is the name of the temporary directory of the part. `on_discard` is
+    /// called after the marks of the epoch can have changed because of a discarded part.
+    SharedMergeTreePartAttempt(
+        std::shared_ptr<SharedMergeTreePartDirectories> directories_, DiskObjectStoragePtr disk_,
+        SharedMergeTreeSession::JoinedPtr joined_, char kind, const String & directory, std::function<void()> on_discard_, LoggerPtr log_);
+    ~SharedMergeTreePartAttempt();
+
+    const String & uid() const { return id_string; }
+    /// The part belongs to this epoch and cannot be committed under another one.
+    const SharedMergeTreeSession::Joined & getJoined() const { return *joined; }
+
+    /// The record of the finished part under its final name.
+    SharedMergeTree::PartRecord makeRecord(const IMergeTreeDataPart & part) const;
+
+    /// For the log entry: the beginning of the archive up to `metadata_end`. With it, a replica opens the part without a request
+    /// to object storage. `keepSmallFiles` has to be called before the archive is written. Returns nothing if it is longer than
+    /// `max_bytes`.
+    static void keepSmallFiles(IMergeTreeDataPart & part, size_t max_bytes);
+    static std::optional<String> takeSmallFiles(IMergeTreeDataPart & part, const SharedMergeTree::PartRecord & record);
+
+    /// Directly before the request is sent. From here on nothing is deleted, unless `discard` is called.
+    void setSent();
+    void setCommitted();
+    /// The part was never sent, or Keeper has definitely refused it. The uid is never used again.
+    void discard() noexcept;
+
+private:
+    enum class State
+    {
+        Writing,
+        Sent,
+        Committed,
+        Discarded,
+    };
+
+    const std::shared_ptr<SharedMergeTreePartDirectories> directories;
+    const DiskObjectStoragePtr disk;
+    const SharedMergeTreeSession::JoinedPtr joined;
+    const String writing_directory;
+    const std::function<void()> on_discard;
+    const LoggerPtr log;
+    SharedMergeTreePartDirectories::WriterPtr writer;
+    String id_string;
+    State state = State::Writing;
+};
+
+using SharedMergeTreePartAttemptPtr = std::unique_ptr<SharedMergeTreePartAttempt>;
+
+}

@@ -1,0 +1,8 @@
+-- the replica of the insert waits for it, the other one only if it is asked to
+(TIMEOUT_EXCEEDED)
+0
+(TIMEOUT_EXCEEDED)
+(TIMEOUT_EXCEEDED)
+-- all of them go on as soon as the log is read
+1
+1

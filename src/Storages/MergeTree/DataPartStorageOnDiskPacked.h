@@ -2,10 +2,13 @@
 
 #include <Storages/MergeTree/MergeTreeDataPartType.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskFull.h>
+#include <Storages/MergeTree/PackedPartHead.h>
 #include <IO/PackedFilesWriter.h>
 #include <IO/PackedFilesReader.h>
 #include <IO/ReadPipeline.h>
 #include <Common/MultiVersion.h>
+
+#include <utility>
 
 namespace DB
 {
@@ -30,7 +33,8 @@ public:
         std::string root_path_,
         std::string part_dir_,
         const ReadSettings & read_settings_,
-        bool initialize_ = true);
+        bool initialize_ = true,
+        const PackedPartHead & head_ = {});
 
     MergeTreeDataPartStorageType getType() const override { return MergeTreeDataPartStorageType::Packed; }
 
@@ -80,6 +84,15 @@ public:
 
     void setPreferredFileOrder(const Strings & file_names) override { preferred_file_order = file_names; }
 
+    /// From now on the beginning of the archive is kept in memory when it is written, up to the end of a file and at most
+    /// `max_size` bytes, see `PackedFilesWriter::getHead`.
+    void keepWrittenHead(size_t max_size) { max_written_head_size = max_size; }
+    /// The head of the archive that was written last. Empty if it was not kept.
+    String takeWrittenHead() { return std::exchange(written_head, {}); }
+
+    /// Called when all metadata of the part is loaded: frees the beginning of the archive, see `PackedPartHead`.
+    void releaseHead();
+
     /// Finalizes writer and writes buffered data into transaction.
     void precommitTransaction() override;
     void undoTransaction() override;
@@ -120,6 +133,9 @@ private:
     /// Other threads read it while a commit or removal replaces it (e.g. serializeAuxiliaryInfo).
     MultiVersion<PackedFilesReader> reader;
 
+    /// For the projections of the part, whose archives are separate files.
+    const size_t head_size_to_try = 0;
+
     /// Writer is initialized after creating a disk transaction.
     std::optional<PackedFilesWriter> writer;
 
@@ -134,6 +150,9 @@ private:
     bool is_precommitted = false;
 
     Strings preferred_file_order;
+
+    size_t max_written_head_size = 0;
+    String written_head;
 
     String getRelativeDataPath() const;
     bool isWrittenSeparately(const String & file_name) const;
@@ -176,7 +195,7 @@ private:
     /// serve the index substreams instead (via the inner-archive composition).
     std::shared_ptr<const PackedFilesReader> getArchiveReaderForFile(const std::string &) const override { return nullptr; }
 
-    void resetReader(const ReadSettings & read_settings);
+    void resetReader(const ReadSettings & read_settings, const PackedPartHead & known_head = {});
     void resetWriterFromTransaction();
     void finalizeWriter();
     void setTemporaryDataToWriter();
@@ -196,7 +215,8 @@ private:
         std::string part_dir_,
         DiskTransactionPtr transaction_,
         const ReadSettings & read_settings_,
-        bool initialize = true);
+        bool initialize = true,
+        const PackedPartHead & head_ = {});
 
     MutableDataPartStoragePtr create(VolumePtr volume_, std::string root_path_, std::string part_dir_, bool initialize_) const override;
     NameSet getActualFileNamesOnDisk(const NameSet & file_names) const override;

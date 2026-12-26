@@ -416,6 +416,7 @@ std::pair<ResponsePtr, Undo> TestKeeperCreateRequest::process(TestKeeper::Contai
             created_node.seq_num = 0;
             created_node.stat.czxid = zxid;
             created_node.stat.mzxid = zxid;
+            created_node.stat.pzxid = zxid;
             created_node.stat.ctime = std::chrono::system_clock::now().time_since_epoch() / std::chrono::milliseconds(1);
             created_node.stat.mtime = created_node.stat.ctime;
             created_node.stat.numChildren = 0;
@@ -437,17 +438,19 @@ std::pair<ResponsePtr, Undo> TestKeeperCreateRequest::process(TestKeeper::Contai
             response.path_created = path_created;
             container.emplace(path_created, std::move(created_node));
 
-            undo = [&container, path_created, parent_path = it->first]
+            undo = [&container, path_created, parent_path = it->first, previous_pzxid = it->second.stat.pzxid]
             {
                 container.erase(path_created);
                 auto & undo_parent = container.at(parent_path);
                 --undo_parent.stat.cversion;
                 --undo_parent.stat.numChildren;
                 --undo_parent.seq_num;
+                undo_parent.stat.pzxid = previous_pzxid;
             };
 
             ++it->second.stat.cversion;
             ++it->second.stat.numChildren;
+            it->second.stat.pzxid = zxid;
 
             response.error = Error::ZOK;
         }
@@ -711,7 +714,7 @@ std::pair<ResponsePtr, Undo> TestKeeperSetRequest::process(TestKeeper::Container
         ++it->second.stat.version;
         it->second.stat.mzxid = zxid;
         it->second.stat.mtime = std::chrono::system_clock::now().time_since_epoch() / std::chrono::milliseconds(1);
-        it->second.data = data;
+        it->second.stat.dataLength = static_cast<int>(data.size());
         ++container.at(parentPath(path)).stat.cversion;
         response.stat = it->second.stat;
         response.error = Error::ZOK;
