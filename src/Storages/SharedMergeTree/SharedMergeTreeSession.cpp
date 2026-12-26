@@ -17,8 +17,11 @@
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
+#include <Common/thread_local_rng.h>
+#include <base/sleep.h>
 
 #include <algorithm>
+#include <random>
 
 
 namespace CurrentMetrics
@@ -101,6 +104,13 @@ String describeForeignPath(zkutil::ZooKeeper & keeper, const String & path)
 bool belongsTo(const Replica & member, const SharedMergeTreeSession::Identity & identity)
 {
     return member.server == identity.server && member.table_uuid == identity.table_uuid;
+}
+
+/// Somebody else has changed the table at the same time. The pause keeps several of them from disturbing each other for long.
+void pauseBeforeRetry(size_t retries)
+{
+    const UInt64 max_pause_ms = std::min<UInt64>(1000, 10ULL << std::min<size_t>(retries, 7));
+    sleepForMilliseconds(std::uniform_int_distribution<UInt64>(1, max_pause_ms)(thread_local_rng));
 }
 
 }
@@ -700,6 +710,7 @@ bool SharedMergeTreeSession::removeMember(const String & replica, const std::fun
 
     const auto current = getJoined();
     std::optional<String> epoch;
+    size_t retries = 0;
     while (true)
     {
         check_cancelled();
@@ -725,6 +736,7 @@ bool SharedMergeTreeSession::removeMember(const String & replica, const std::fun
             case RemoveResult::Retry:
             case RemoveResult::NotFound:
                 /// Look again: either the name is gone, or it has another epoch.
+                pauseBeforeRetry(retries++);
                 continue;
             case RemoveResult::Active:
                 throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED, "Cannot drop the replica {} of the table at {}, because it is active", replica, identity.table_path);
@@ -750,6 +762,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
 
     auto keeper = getKeeper();
     Stopwatch watch;
+    size_t retries = 0;
     while (true)
     {
         check_cancelled();
@@ -800,6 +813,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             case DropResult::NotOwner:
             case DropResult::Active:
             case DropResult::Retry:
+                pauseBeforeRetry(retries++);
                 continue;
             case DropResult::Left:
                 LOG_INFO(log, "Replica {} has left the table at {}", identity.replica, identity.table_path);

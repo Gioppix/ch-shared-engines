@@ -36,6 +36,9 @@ r1	0	1	1
 1
 r2	0	2	2	
 r2	0	1	1	
+-- an epoch belongs to no name: the drop names it, and goes on when it is removed
+1
+0
 -- all replicas are dropped at the same time
 3	0	3
 0

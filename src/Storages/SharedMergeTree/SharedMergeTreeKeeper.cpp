@@ -954,6 +954,17 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
 
     Responses responses;
     auto code = keeper.tryMulti(ops, responses);
+    if (last && code == Error::ZNOTEMPTY)
+    {
+        /// Names and epochs are created and removed together. So if there is still only this name, an epoch without a name is
+        /// damage, and another attempt would fail in the same way.
+        auto lists = keeper.getChildren(Strings{members, tablePath() + "/epochs"});
+        if (lists[0].stat.czxid == membership.czxid && lists[0].stat.cversion == membership.cversion)
+            for (const auto & epoch : lists[1].names)
+                if (epoch != current.epoch)
+                    throw Exception(ErrorCodes::CORRUPTED_DATA,
+                        "Cannot drop the SharedMergeTree table at {}, because the epoch {} belongs to no replica", tablePath(), epoch);
+    }
     if ((code == Error::ZNOTEMPTY || code == Error::ZBADVERSION || code == Error::ZNONODE)
         && (!author || zkutil::getFailedOpIndex(code, responses) != 0))
         return {RemoveResult::Retry};

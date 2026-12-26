@@ -176,6 +176,17 @@ sql "SYSTEM DROP REPLICA '1' FROM TABLE r2"
 replicas
 sql "DROP TABLE r2 SYNC"
 
+echo "-- an epoch belongs to no name: the drop names it, and goes on when it is removed"
+create r1 1
+orphan=$(sql "SELECT lower(hex(generateUUIDv4()))")
+keeper "create '$path/t/epochs/$orphan' 'orphan'"
+sql "DROP TABLE r1 SYNC" &
+wait_for "SELECT count() FROM system.errors WHERE name = 'CORRUPTED_DATA' AND last_error_message LIKE '%$orphan belongs to no replica%'"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1'"
+keeper "rm '$path/t/epochs/$orphan'"
+wait
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 't'"
+
 echo "-- all replicas are dropped at the same time"
 for _ in {1..5}; do
     for i in 1 2 3; do create "r$i" "$i" & done
