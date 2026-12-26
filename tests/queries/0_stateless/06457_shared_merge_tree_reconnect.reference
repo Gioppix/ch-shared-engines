@@ -1,0 +1,17 @@
+-- an insert that has begun in the last session is committed in the next one
+1
+2
+-- commits whose outcome is unknown at the end of a session are resolved in the next one
+(UNKNOWN_STATUS_OF_INSERT)
+(UNKNOWN_STATUS_OF_INSERT)
+1
+2
+4
+-- Keeper was restored from an older snapshot and has given out the numbers of lost entries again
+(TABLE_IS_READ_ONLY)
+3
+-- as soon as Keeper has its data again, the replica goes on
+1
+2
+4
+6

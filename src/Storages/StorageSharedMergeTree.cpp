@@ -95,6 +95,8 @@ namespace
 
 /// The number of key prefixes over which the objects of a new table are spread.
 constexpr UInt64 shards_of_new_table = 16;
+/// The shutdown of a server must not take long because of commits whose outcome is unknown.
+constexpr UInt64 max_resolve_on_shutdown_ms = 3000;
 
 constexpr size_t max_table_object_size = 1 << 20;
 
@@ -380,7 +382,7 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
 
     /// Afterwards nobody can ask any more, and the objects would stay.
     if (updater)
-        updater->resolveCommits();
+        updater->resolveCommits(max_resolve_on_shutdown_ms);
     /// Everything here can be repeated, because a late `startup` can overtake the first call.
     if (session)
         session->stop();

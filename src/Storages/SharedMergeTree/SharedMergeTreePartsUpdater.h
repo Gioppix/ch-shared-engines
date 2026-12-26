@@ -130,7 +130,7 @@ public:
     /// For a commit that nobody waits for any more. From now on the updater finds out whether it has succeeded.
     void addUnresolved(Unresolved commit);
     /// Asks Keeper about these commits. A task does the same in the background.
-    void resolveCommits();
+    void resolveCommits(std::optional<UInt64> max_ms = {});
     /// For new marks of the attempts.
     void schedulePositionWrite();
 

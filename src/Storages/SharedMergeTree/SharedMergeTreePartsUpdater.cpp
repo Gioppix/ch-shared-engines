@@ -37,6 +37,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_keep_unknown_outcome[];
     extern const char smt_position_write_lose_reply[];
     extern const char smt_updater_pause[];
 }
@@ -998,7 +999,7 @@ bool SharedMergeTreePartsUpdater::keepUnresolved(Unresolved & commit)
     return false;
 }
 
-void SharedMergeTreePartsUpdater::resolveCommits()
+void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreePartsUpdater::resolveCommits");
     std::lock_guard resolving_lock(resolving_mutex);
@@ -1014,14 +1015,20 @@ void SharedMergeTreePartsUpdater::resolveCommits()
         commits.swap(unresolved);
     }
 
+    const Stopwatch watch;
     bool has_failed = false;
     for (auto & commit : commits)
     {
-        if (!has_failed && current->epoch.epoch == commit.attempt->getJoined().epoch.epoch)
+        if (!current->keeper->expired() && (!max_ms || watch.elapsedMilliseconds() < *max_ms)
+            && current->epoch.epoch == commit.attempt->getJoined().epoch.epoch)
         {
             const auto uid = commit.attempt->uid();
             try
             {
+                fiu_do_on(FailPoints::smt_keep_unknown_outcome,
+                {
+                    throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure to ask Keeper about a commit");
+                });
                 if (const auto sequence = commit.insert->resolve(*current->keeper))
                 {
                     LOG_INFO(log, "The insert of the part {} had succeeded with the log entry {}, although its reply was lost", uid, *sequence);
