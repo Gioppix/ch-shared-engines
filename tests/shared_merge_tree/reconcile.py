@@ -175,6 +175,10 @@ class KeeperSnapshot:
     def fields(self, path, *args, ephemeral=False, **kwargs):
         return record(lines(self.get(path, ephemeral=ephemeral)), *args, **kwargs)
 
+    def compare(self, paths):
+        for path in paths:
+            self.remember(path, self.client.exists(path))
+
     def verify(self):
         self.client.sync(self.root)
         for path in self.versions:
@@ -726,6 +730,10 @@ class Audit:
 
         positions, in_use, closed, registered = self.positions(inc, table)
         entries, closed_in_log = self.read_entries(inc, table, closed, registered)
+        # A cleaner can trim an entry as soon as a server has written that it does not need it any more. So what is found
+        # below is only true if the positions were still the same when the log was read. The log cannot be read first,
+        # because a position can be above a head that was read before.
+        self.k.compare(positions)
         head = max(entries)
         require(max(positions.values(), default=0) <= head, f"position above head in {table}")
         # A joining replica with applied = -1 starts from its snapshot.
