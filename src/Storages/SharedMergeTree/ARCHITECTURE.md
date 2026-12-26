@@ -569,7 +569,7 @@ The replica becomes readonly, but still answers ordinary queries from its last p
 - The newest entry has a smaller number than the highest one that was applied or acknowledged.
 - The entry with that number has another `id`.
 
-An entry that is **missing while newer ones exist** is no finding here, other than with an open epoch: after the close nothing held it, and it may have been trimmed. So one case is not noticed: Keeper goes back to a moment within the life of the epoch, somebody closes the epoch then, and the lost numbers are used again and trimmed before this replica returns.
+An entry that is **missing while newer ones exist** is no finding here, other than with an open epoch: after the close nothing held it, and it may have been trimmed. So one case is not noticed: Keeper goes back to a moment within the life of the epoch, somebody closes the epoch then, and the lost numbers are used again and trimmed before this replica returns. Another one does no harm: an epoch that was seen closed is open again and is closed a second time before this replica looks. Then nothing that it has applied or acknowledged is missing.
 
 After a finding the replica does not join, so it writes nothing and closes nothing. It answers no queries, because its epoch does not protect its parts any more, and it looks again from time to time, in case Keeper gets its data back. The message names the first entry that is missing and says that acknowledged inserts are lost, that their objects still exist, and that a recovery (`RECOVERY.md`) has to come **before** anything else. `DETACH` and `ATTACH` accept the loss, since the new process does not know what was there.
 
