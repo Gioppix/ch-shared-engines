@@ -75,6 +75,10 @@ public:
 
     [[nodiscard]] String getParentPartName() const override { return data_part->getParentPartName(); }
 
+    [[nodiscard]] String getNameForCacheKey() const override { return data_part->getNameForCacheKey(); }
+
+    [[nodiscard]] String getPathForCacheKey() const override { return data_part->getPathForCacheKey(); }
+
     [[nodiscard]] ColumnSize getColumnSize(const String & column_name) const override { return data_part->getColumnSize(column_name); }
 
     [[nodiscard]] std::shared_ptr<const std::unordered_map<String, ColumnSize>> getColumnSizes() const override
