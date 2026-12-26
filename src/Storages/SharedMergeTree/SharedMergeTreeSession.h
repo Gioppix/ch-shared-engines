@@ -56,7 +56,7 @@ public:
         String columns;
         /// Object storage has no transaction with Keeper, so this is called before the table is created there.
         std::function<void(const SharedMergeTree::TableObject &)> write_table_object;
-        /// Called only if Keeper has refused to create the table with this object, so nothing can refer to it.
+        /// Called only if Keeper has never created a table with this object, so nothing can refer to it.
         std::function<void(const SharedMergeTree::TableObject &)> remove_table_object;
     };
 
@@ -113,11 +113,12 @@ private:
     zkutil::ZooKeeperPtr getKeeper() const;
     OpenResult open(zkutil::ZooKeeper & keeper) const;
 
-    /// An attempt to create the table that was neither confirmed nor refused by Keeper.
+    /// An attempt to create the table that did not succeed, or for which the reply was lost.
     struct UnfinishedCreation
     {
         std::unique_ptr<SharedMergeTreeKeeper> table;
         SharedMergeTreeKeeper::Creation creation;
+        SharedMergeTree::TableObject object;
     };
 
     void createOrJoin(
@@ -126,7 +127,7 @@ private:
     void createTable(
         zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const;
     /// After this the attempt cannot take effect any more, or it already has.
-    void resolve(zkutil::ZooKeeper & keeper, std::optional<UnfinishedCreation> & unfinished) const;
+    void resolve(zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const;
     /// Throws if the owner of the name connects within one session timeout.
     void waitForInactiveOwner(
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch,

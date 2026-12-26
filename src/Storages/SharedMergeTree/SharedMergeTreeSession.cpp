@@ -202,7 +202,7 @@ void SharedMergeTreeSession::create(const Definition & definition, const ZooKeep
         try
         {
             if (unfinished)
-                resolve(*getKeeper(), unfinished);
+                resolve(*getKeeper(), definition, unfinished);
         }
         catch (...)
         {
@@ -218,11 +218,18 @@ void SharedMergeTreeSession::create(const Definition & definition, const ZooKeep
     });
 }
 
-void SharedMergeTreeSession::resolve(zkutil::ZooKeeper & keeper, std::optional<UnfinishedCreation> & unfinished) const
+void SharedMergeTreeSession::resolve(
+    zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const
 {
     const bool created = unfinished->table->resolveCreate(keeper, unfinished->creation);
     LOG_INFO(log, "The interrupted creation of the table {} at {} {}",
         unfinished->creation.incarnation(), identity.table_path, created ? "had succeeded" : "had no effect");
+
+    /// Only a refusal, or a request that was never sent, allows to delete the object. Otherwise the table can have existed,
+    /// even if Keeper does not show it: a Keeper that was restored from an older snapshot has lost it, and its recovery
+    /// needs the object.
+    if (unfinished->creation.wasRefused())
+        definition.remove_table_object(unfinished->object);
     unfinished.reset();
 }
 
@@ -235,7 +242,7 @@ void SharedMergeTreeSession::createOrJoin(
     {
         check_cancelled();
         if (unfinished)
-            resolve(*keeper, unfinished);
+            resolve(*keeper, definition, unfinished);
 
         auto opened = open(*keeper);
         switch (opened.state)
@@ -348,12 +355,7 @@ void SharedMergeTreeSession::createTable(
     }
     catch (...)
     {
-        /// Only a refusal allows to delete the object. Otherwise the table can have existed, even if Keeper does not
-        /// show it: a Keeper that was restored from an older snapshot has lost it, and its recovery needs the object.
-        if (creation.wasRefused())
-            definition.remove_table_object(object);
-        else
-            unfinished.emplace(std::move(table), std::move(creation));
+        unfinished.emplace(std::move(table), std::move(creation), std::move(object));
 
         if (!Coordination::isUserError(getCurrentKeeperError()))
             throw;

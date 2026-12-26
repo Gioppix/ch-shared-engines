@@ -9,7 +9,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # What `CREATE` and `ATTACH` do with what they find at the path of a table.
 
-path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
+path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 
 function create()
 {
@@ -46,20 +46,20 @@ function wait_for()
 }
 
 echo "-- a node with foreign children, and one without children"
-keeper "touch '$path'; touch '$path/foreign'; touch '$path/foreign/child'; touch '$path/empty'"
+keeper "touch '/clickhouse'; touch '/clickhouse/tables'; touch '$path'; touch '$path/foreign'; touch '$path/foreign/child'; touch '$path/empty'"
 expect BAD_ARGUMENTS create t "$path/foreign" 1
 create t "$path/empty" 1
 sql "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase()"
 
 echo "-- a table inside a table or inside the registry"
 expect BAD_ARGUMENTS create inner "$path/empty/inner" 1
-expect BAD_ARGUMENTS create inner "/clickhouse/shared_merge_tree/tables/$CLICKHOUSE_DATABASE" 1
+expect BAD_ARGUMENTS create inner "/clickhouse/shared_merge_tree/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX" 1
 expect BAD_ARGUMENTS create inner "/clickhouse" 1
 
 echo "-- ReplicatedMergeTree and its statements do not touch the table"
-sql "CREATE TABLE replicated (k UInt64) ENGINE = ReplicatedMergeTree('$path/empty', '1') ORDER BY k" | grep -c "DB::Exception"
+expect REPLICA_ALREADY_EXISTS sql "CREATE TABLE replicated (k UInt64) ENGINE = ReplicatedMergeTree('$path/empty', '1') ORDER BY k"
 expect TABLE_WAS_NOT_DROPPED sql "SYSTEM DROP REPLICA '1' FROM ZKPATH '$path/empty'"
-sql "CREATE TABLE replicated (k UInt64) ENGINE = ReplicatedMergeTree('$path/replicated', '1') ORDER BY k"
+sql "CREATE TABLE replicated (k UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/replicated', '1') ORDER BY k"
 expect BAD_ARGUMENTS create inner "$path/replicated" 1
 expect BAD_ARGUMENTS create inner "$path/replicated/inner" 1
 sql "DROP TABLE replicated SYNC"
@@ -83,11 +83,11 @@ sql "SELECT is_readonly, total_replicas, active_replicas FROM system.replicas WH
 sql "DROP TABLE t SYNC"
 
 echo "-- CREATE finishes an interrupted drop"
-create t "$path/dropped" 1
+create t "$path/interrupted" 1
 sql "SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_cleanup"
 sql "DROP TABLE t SYNC" &
-wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/dropped' AND name LIKE 'dropping-%'"
-create t2 "$path/dropped" 1
+wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/interrupted' AND name LIKE 'dropping-%'"
+create t2 "$path/interrupted" 1
 sql "SELECT is_readonly, total_replicas, active_replicas FROM system.replicas WHERE database = currentDatabase()"
 sql "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_cleanup"
 wait
@@ -96,7 +96,8 @@ sql "SELECT is_readonly, total_replicas, active_replicas FROM system.replicas WH
 sql "DROP TABLE t2 SYNC"
 
 echo "-- a database without UUIDs"
-sql "CREATE DATABASE ${CLICKHOUSE_DATABASE}_ordinary ENGINE = Ordinary SETTINGS allow_deprecated_database_ordinary = 1"
+# The server warns about the deprecated engine.
+$CLICKHOUSE_CLIENT --allow_deprecated_database_ordinary 1 --send_logs_level fatal -q "CREATE DATABASE ${CLICKHOUSE_DATABASE}_ordinary ENGINE = Ordinary"
 expect BAD_ARGUMENTS create "${CLICKHOUSE_DATABASE}_ordinary.t" "$path/ordinary" 1
 create t "$path/ordinary" 1
 expect BAD_ARGUMENTS sql "RENAME TABLE t TO ${CLICKHOUSE_DATABASE}_ordinary.t"

@@ -7,8 +7,9 @@
 namespace DB::SharedMergeTree
 {
 
-/// Deletes the objects and their cache entries. A storage with a cache, which `IDisk::getObjectStorage` returns
-/// for a disk with a cache, forgets only the cache entries of a removed object and keeps the object itself.
-void removeObjects(ObjectStoragePtr storage, const StoredObjects & objects);
+/// Deletes the objects and their cache entries. A storage with a cache, which `IDisk::getObjectStorage` returns for a
+/// disk with a cache, forgets only the cache entries, keeps the objects and reports success for all of them.
+/// Returns the objects for which the storage behind all caches has confirmed that they do not exist any more.
+StoredObjects removeObjects(ObjectStoragePtr storage, const StoredObjects & objects);
 
 }

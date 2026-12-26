@@ -5170,15 +5170,18 @@ If the data in ClickHouse Keeper was lost or damaged, you can save data by movin
         .syntax = "ENGINE = ReplicatedVersionedCollapsingMergeTree('zoo_path', 'replica_name', sign, version) ORDER BY expr",
         .related = {"VersionedCollapsingMergeTree"}});
 
-    for (const auto & [variant, arguments] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
-            {"", ""},
-            {"Replacing", "[, ver [, is_deleted]]"},
-            {"Summing", "[, columns]"},
-            {"Aggregating", ""},
-            {"Coalescing", "[, columns]"},
-            {"Collapsing", ", sign"},
-            {"VersionedCollapsing", ", sign, version"},
-            {"Graphite", ", config_section"}})
+    const std::initializer_list<std::pair<std::string_view, std::string_view>> variants =
+    {
+        {"", ""},
+        {"Replacing", "[, ver [, is_deleted]]"},
+        {"Summing", "[, columns]"},
+        {"Aggregating", ""},
+        {"Coalescing", "[, columns]"},
+        {"Collapsing", ", sign"},
+        {"VersionedCollapsing", ", sign, version"},
+        {"Graphite", ", config_section"},
+    };
+    for (const auto & [variant, arguments] : variants)
     {
         const auto base = fmt::format("{}MergeTree", variant);
         factory.registerStorage("Shared" + base, create, SecretArgumentsSpec{}, features, Documentation{

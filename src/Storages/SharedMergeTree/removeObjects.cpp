@@ -6,10 +6,15 @@
 namespace DB::SharedMergeTree
 {
 
-void removeObjects(ObjectStoragePtr storage, const StoredObjects & objects)
+StoredObjects removeObjects(ObjectStoragePtr storage, const StoredObjects & objects)
 {
+    StoredObjects removed;
     for (; storage; storage = storage->getUnderlying())
-        storage->removeObjectsIfExist(objects);
+    {
+        removed.clear();
+        storage->removeObjectsIfExist(objects, &removed);
+    }
+    return removed;
 }
 
 }

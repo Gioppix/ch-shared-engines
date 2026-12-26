@@ -29,10 +29,10 @@
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
+#include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
 
 #include <boost/algorithm/string/case_conv.hpp>
-#include <magic_enum.hpp>
 
 
 namespace DB
@@ -173,11 +173,14 @@ void StorageSharedMergeTree::checkDefinition(const StorageInMemoryMetadata & met
     if (metadata_.hasAnyMoveTTL())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "{} has only one disk, so it does not support TTL ... TO DISK and TTL ... TO VOLUME", getName());
 
-    for (const auto & [enabled, name] : std::initializer_list<std::pair<bool, std::string_view>>{
-            {(*settings)[MergeTreeSetting::allow_remote_fs_zero_copy_replication], "allow_remote_fs_zero_copy_replication"},
-            {(*settings)[MergeTreeSetting::leader_election], "leader_election"},
-            {(*settings)[MergeTreeSetting::table_disk], "table_disk"},
-            {(*settings)[MergeTreeSetting::table_readonly], "table_readonly"}})
+    const std::initializer_list<std::pair<bool, std::string_view>> unsupported_settings =
+    {
+        {(*settings)[MergeTreeSetting::allow_remote_fs_zero_copy_replication], "allow_remote_fs_zero_copy_replication"},
+        {(*settings)[MergeTreeSetting::leader_election], "leader_election"},
+        {(*settings)[MergeTreeSetting::table_disk], "table_disk"},
+        {(*settings)[MergeTreeSetting::table_readonly], "table_readonly"},
+    };
+    for (const auto & [enabled, name] : unsupported_settings)
     {
         if (enabled)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "{} does not support the setting `{}`", getName(), name);

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tags: zookeeper, no-fasttest, long
+# Tags: zookeeper, no-fasttest, no-parallel, long
 # no-fasttest: needs S3
+# no-parallel: SYSTEM DROP REPLICA. The style check asks for it, also if only one table is concerned
 # long: waits for the timeout of a session
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
