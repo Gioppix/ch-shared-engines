@@ -96,6 +96,7 @@ namespace DB
     ONCE(smt_write_part_object_twice) \
     ONCE(smt_lose_part_object) \
     REGULAR(smt_keep_unknown_outcome) \
+    REGULAR(smt_insert_memory_limit_after_commit) \
     PAUSEABLE(smt_session_pause) \
     PAUSEABLE(smt_updater_pause) \
     ONCE(smt_position_write_lose_reply) \
