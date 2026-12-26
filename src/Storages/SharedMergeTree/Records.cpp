@@ -1,4 +1,5 @@
 #include <Storages/SharedMergeTree/RecordIO.h>
+#include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Common/quoteString.h>
 #include <IO/Deflate/Checksums.h>
 
@@ -241,8 +242,10 @@ template <> struct Codec<Token>
         io.field("name", r.name);
         io.field("uid", r.uid);
         io.field("block", r.block);
-        checkPartName(r.name);
-        require(!AttemptID::parse(r.uid).isFence(), "uid");
+        /// A merge leaves the deduplication token of the original insert intact.
+        const auto info = parsePartName(r.name);
+        require(AttemptID::parse(r.uid).kind == 'i' && !info.isPatch(), "token owner");
+        require(info.min_block == r.block && info.max_block == r.block && info.level <= 1 && !info.mutation, "token block");
     }
 };
 

@@ -21,6 +21,9 @@ struct Job
     VectorWithMemoryTracking<String> inputs;
     Int64 created = 0;
     Extensions extensions;
+
+    /// After parsing a job, also verify the identity supplied by its path.
+    void checkNode(std::string_view partition, std::string_view fence_id) const;
 };
 
 struct VoidRange : BlockRange
@@ -62,6 +65,10 @@ struct LogEntry
     VectorWithMemoryTracking<PartRecord> detached;
     VectorWithMemoryTracking<AddedPart> added;
     Extensions extensions;
+
+    /// A detached record is addressed by uid. A live part with the same
+    /// name may exist at the same time.
+    bool isDetachedRemoval(const RemovedPart & part) const;
 };
 
 template <> LogEntry parseRecord<LogEntry>(std::string_view text);

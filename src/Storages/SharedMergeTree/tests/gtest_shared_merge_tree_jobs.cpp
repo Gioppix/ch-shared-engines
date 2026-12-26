@@ -166,7 +166,8 @@ protected:
         auto entry = makeEntry(first, "insert", 'i', first.inserts++);
         const auto name = fmt::format("all_{}_{}_0", insert.blockNumber(), insert.blockNumber());
         addPart(entry, name);
-        insert.commit(entry, 0);
+        const auto result = insert.send(entry, {0, std::make_shared<Int64>(0)});
+        EXPECT_TRUE(std::holds_alternative<SharedMergeTreeKeeper::Committed>(result));
         return name;
     }
 
