@@ -165,7 +165,9 @@ A fence id is `<epoch>-f<counter>`. Each kind of an epoch has its own counter.
 
 **Block numbers.** The number of a block is `base` plus the suffix of its node. Allocation, the merge predicate, mutations, lightweight updates and drops use only this number. One class converts it, and the node path is kept separately for removing the fence. `getCommittingBlocks` and `EphemeralLockInZooKeeper` return the suffix today, so they get the base as a parameter.
 
-**Rule P0.** A path that a commit checks or removes either never recurs, or is never deleted during the incarnation, or is compared by `czxid` with `CheckStat`. A znode version alone is not enough, since a recreated node starts at version 0 again. A multi that relies on the second case also checks `epochs/<e>` or `table-<incarnation>`.
+**Rule P0.** A path that a commit checks or removes either never recurs, or is never deleted during the incarnation, or is compared by `czxid` with `CheckStat`. A znode version alone is not enough, since a recreated node starts at version 0 again. A multi that relies on the second case also checks `epochs/<e>` or the marker.
+
+**Marker and own epoch are always checked by identity.** Their names contain random identifiers, but after a `DROP` the path `T` belongs to everybody, and a later `CREATE` below it, or another program, can create a node with exactly such a name as an ordinary ancestor. So wherever this document says that a multi checks or removes `table-<incarnation>`, `dropping-<incarnation>` or the own `epochs/<e>`, it also contains `CheckStat` with the `czxid` of that node. The process has read this `czxid` together with the content, and has verified the content. If the check fails, the process knows nothing about the path any more and looks at it again from the start (section 8, "Finding a table at a path").
 
 **Limits of the numbers.** Suffixes are `Int64`. They are read as numbers, may have more than 10 digits, and are never compared as strings. Block numbers end at `MergeTreePartInfo::MAX_BLOCK_NUMBER`, which is 2^31 - 1. An allocation above it throws. With 100 inserts a second into one partition that is after about 8 months, so a warning comes at half of it. The way out is a new table and `ATTACH PARTITION FROM`, which gives new numbers. It copies every blob in the first version, so there has to be enough time for it after the warning.
 
@@ -337,17 +339,19 @@ After a restart in the middle of a `DROP TABLE`, the process does not know its e
 2. **Release references to other tables.** For each record in `parts`, `detached`, `retired` and the log: one multi removes `refs/<d>/<uid>` for its `deps` together with the record. Many records share a multi. This is safe at once, because no epoch is open that could read them.
 3. **Remove the rest of `T`.** The last multi removes `dropping-<incarnation>` and `T`. `DROP TABLE ... SYNC` returns after this step. If the process stops before that, whoever comes next goes on: a repeated `DROP TABLE`, a cleaner, or `CREATE` at the same path, which finishes steps 2 and 3 itself instead of only waiting. This is safe for several processes at once, and it deletes no blob.
 
+   **Whoever goes on first proves what it found.** In one session, after `sync`, one multi-read returns `dropping-<incarnation>` with its `czxid`, `T/format`, `<root>/id` and `<root>/dropped/<incarnation>`. Incarnation, `T`, `root`, `root id` and `shards` have to agree wherever they occur (section 20), and `root` has to be the configured one. If something is missing or different, throw and remove nothing.
+
    **Rules for removing the tree**, for the first process and for everybody who goes on:
 
    - `dropping-<incarnation>` and `format` stay until the last multi. So whoever goes on can see the version and the features first. It throws if it does not know one of them.
-   - The **names** of the children of each parent are listed once and completely, as a join does. That is about 10 MB for 100,000 parts and needs no further feature flag of Keeper: a list with `max_results` has no position to go on from. **Reading the records and removing the nodes** happens in batches of limited size. Every multi checks `dropping-<incarnation>`. There is no recursive removal.
-   - One list is enough, because nothing is added any more: **every multi that creates a node under `T` checks `epochs/<e>` or `table-<incarnation>`**. Nodes can only disappear, by another process that does the same work, or because the session of an old fence ends. If a batch fails with `ZNONODE`, it is read again and sent without the missing nodes. If `dropping-<incarnation>` itself is missing, somebody else has finished, and `CREATE` looks at the path again from the start.
+   - The **names** of the children of each parent are listed once and completely, as a join does. That is about 10 MB for 100,000 parts and needs no further feature flag of Keeper: a list with `max_results` has no position to go on from. **Reading the records and removing the nodes** happens in batches of limited size. Every multi, the last one included, checks `dropping-<incarnation>` with the `czxid` from that proof. There is no recursive removal.
+   - One list is enough, because nothing is added any more: **every multi that creates a node under `T` checks `epochs/<e>` or `table-<incarnation>`**. Nodes can only disappear, by another process that does the same work, or because the session of an old fence ends. If a batch fails with `ZNONODE`, it is read again and sent without the missing nodes. If the check of `dropping-<incarnation>` fails, somebody else has finished, and the path may already belong to others. The process then stops removing, forgets its list, and looks at the path again from the start.
    - `CREATE` stops at the time limit of its query with an exception that names the incarnation. The next one goes on from there.
    - A record is read before it is removed, and its references go in the same multi. Until M8, a record with `dep` cannot exist, so finding one throws, and nothing of it is removed.
    - The last multi removes `format`, `dropping-<incarnation>` and `T`. Keeper refuses it if anything else is left.
-4. **Delete blobs in the background**, from `<root>/dropped/<incarnation>` alone: `LIST` the prefix of the incarnation and delete each uid without children in `<root>/refs/<uid>`. Uids that another table still uses stay until their last reference is gone. The node is removed when no blob is left and the quiet period of section 10 has passed.
+4. **Delete blobs in the background**, from `<root>/dropped/<incarnation>` alone: `LIST` the prefix of the incarnation and delete each uid without children in `<root>/refs/<uid>`. Uids that another table still uses stay until their last reference is gone. The node is removed when no blob is left, the quiet period of section 10 has passed, and `T/dropping-<incarnation>` is gone, because step 3 needs it as proof.
 
-Every multi in steps 2 and 3 checks `dropping-<incarnation>`, so a delayed one cannot touch a new table at the same path. After a crash, any server that uses the same `<root>` continues from `<root>/dropped`.
+Every multi in steps 2 and 3 checks `dropping-<incarnation>`, with its `czxid`, so a delayed one cannot touch a new table at the same path, or nodes of others. After a crash, any server that uses the same `<root>` continues from `<root>/dropped`.
 
 **For the reconciler:** `<root>/tables` and `<root>/dropped` together list every incarnation that may own objects. An object whose key contains any other incarnation is an orphan, unless that incarnation still has a `table` object. Then Keeper may have been lost, and the audit reports the incarnation as **waiting**, never as something to delete. `<root>/refs` lists all sharing.
 
@@ -375,19 +379,24 @@ So one unreadable part costs the queries that need it, and nothing else.
 
 `CREATE` and `ATTACH` read, in one session, `sync` and then the children of `T`:
 
-| `T` | Meaning |
-|---|---|
-| does not exist, or has no children at all | the path is free. Somebody may have created the node as an ancestor or by hand. It must be persistent and its data empty, otherwise it belongs to something else, and `CREATE` throws, because `DROP TABLE` would remove it one day. The multi of `CREATE` requires that `T` is still the same node (`CheckStat` on `czxid`, `version` and `cversion`) |
-| exactly one `table-<incarnation>` | a table. Read marker, `format`, registry entry and `metadata` in one multi-read, compare the identity records (section 20), then join |
-| exactly one `dropping-<incarnation>` | a table that is being dropped, see above |
-| `recovering-<...>` or `abandoning-<...>` | reserved for recovery. A server that does not support recovery throws and changes nothing |
-| anything else, also several markers | not a table of this engine, or damaged: throw |
+| `T` | `CREATE` | `ATTACH` |
+|---|---|---|
+| does not exist | the path is free. The multi **creates** `T` and fails if somebody else was faster | the table is **missing**, see below |
+| exists without any children | Somebody may have created it as an ancestor or by hand. If it is persistent and its data is empty, the path is free, and the multi requires that `T` is still the same node (`CheckStat` on `czxid`, `version` and `cversion`). Otherwise it belongs to something else: throw, because `DROP TABLE` would remove it one day | the table is **missing**, see below |
+| exactly one `table-<incarnation>` | a table. Read marker, `format`, registry entry and `metadata` in one multi-read, compare the identity records (section 20), then join | the same |
+| exactly one `dropping-<incarnation>` | finish the drop (section 7), then look again | readonly, changes nothing |
+| `recovering-<...>` or `abandoning-<...>` | reserved for recovery. A server that does not support recovery throws and changes nothing | readonly, changes nothing |
+| anything else, also several markers | not a table of this engine, or damaged: throw | readonly, changes nothing |
+
+**`ATTACH` never creates a table in Keeper**, removes nothing there, and does not fail because of what it finds, since one damaged table must not stop a server from starting. The table is loaded readonly and reports the reason. "Missing" may mean that Keeper has lost its data. To create an empty table instead would hide that. From there, only `DROP TABLE`, which then drops just the local table, and `SYSTEM RESTORE REPLICA` (M15) go on.
 
 **Paths must not overlap.** All of these are refused with `BAD_ARGUMENTS` at `CREATE`:
 
 - `T` is `<root>`, inside it, or an ancestor of it.
 - `T` is inside another table. The multi that creates the table contains `CheckNotExists` for `A/format` of **every ancestor** `A`, and also creates the ancestors that are missing. Checking or creating them beforehand would leave time for another `CREATE` at `A`. The opposite case, a table that would contain an existing one, is found by the table above, since `T` has children but no marker, and by comparing `cversion` if both are created at the same time.
-- A component of `T` is called `format`. Its parent would look like a table.
+- A component of `T` is called `format`, or begins with `table-`, `dropping-`, `recovering-` or `abandoning-`. Its parent would look like a table. Safety does not depend on this rule, because other programs do not know it (see "Marker and own epoch" in section 5).
+
+**`T/format` shows that a path is occupied.** The first multi that takes a path creates it, and only the last one that frees the path removes it, for a recovery too. So there is no moment in which a nested `CREATE` could slip in.
 
 `<root>` is in the same Keeper as `T`, also for auxiliary Keepers (`name:/path`). Each Keeper has its own `<root>` with its own `root id`.
 
