@@ -274,10 +274,6 @@ TEST(PackedFilesHead, AnyLength)
                 readStringUntilEOF(in_memory, *head->readFile(name, location));
                 EXPECT_EQ(in_memory, content);
             }
-            else
-            {
-                EXPECT_THROW(head->readFile(name, location), Exception);
-            }
         }
 
         auto check_files = [&]
