@@ -1,0 +1,251 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
+
+#include <Core/Settings.h>
+#include <Interpreters/Context.h>
+#include <Interpreters/PartLog.h>
+#include <Interpreters/ProcessList.h>
+#include <Storages/MergeTree/MergeTreeDataWriter.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
+#include <Storages/StorageSharedMergeTree.h>
+#include <Common/Exception.h>
+#include <Common/ProfileEventsScope.h>
+#include <Common/Stopwatch.h>
+#include <Common/ZooKeeper/IKeeper.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Common/logger_useful.h>
+#include <Common/scope_guard_safe.h>
+
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int TABLE_IS_READ_ONLY;
+    extern const int UNKNOWN_STATUS_OF_INSERT;
+}
+
+namespace Setting
+{
+    extern const SettingsUInt64 max_insert_delayed_streams_for_parallel_write;
+}
+
+using namespace SharedMergeTree;
+
+namespace
+{
+
+/// An insert is successful as soon as its entry is in the log. It waits a moment, so that statements that do not wait for the
+/// log, such as reads from `system.parts`, see its part.
+constexpr UInt64 max_wait_for_own_entry_ms = 1000;
+
+}
+
+SharedMergeTreeSink::SharedMergeTreeSink(
+    StorageSharedMergeTree & storage_, StorageMetadataPtr metadata_snapshot_, size_t max_parts_per_block_, ContextPtr context_)
+    : SinkToStorage(std::make_shared<const Block>(metadata_snapshot_->getSampleBlock()))
+    , storage(storage_)
+    , metadata_snapshot(std::move(metadata_snapshot_))
+    , max_parts_per_block(max_parts_per_block_)
+    , context(std::move(context_))
+{
+    try
+    {
+        storage.delayInsertOrThrowIfNeeded(nullptr, context, /*allow_throw=*/ true, /*allow_delay=*/ false);
+    }
+    catch (...)
+    {
+        too_many_parts_exception = std::current_exception();
+    }
+}
+
+SharedMergeTreeSink::~SharedMergeTreeSink()
+{
+    /// Uploads that still run belong to parts that will not be committed.
+    for (auto & new_part : delayed_parts)
+        if (new_part.temp_part)
+            new_part.temp_part->cancel();
+}
+
+void SharedMergeTreeSink::onStart()
+{
+    if (too_many_parts_exception)
+        std::rethrow_exception(too_many_parts_exception);
+    storage.delayInsertOrThrowIfNeeded(nullptr, context, /*allow_throw=*/ false);
+}
+
+void SharedMergeTreeSink::onFinish()
+{
+    if (!isCancelled())
+        finishDelayedParts();
+}
+
+void SharedMergeTreeSink::consume(Chunk & chunk)
+{
+    if (has_consumed)
+        storage.delayInsertOrThrowIfNeeded(nullptr, context, /*allow_throw=*/ false);
+    has_consumed = true;
+
+    auto blocks = MergeTreeDataWriter::splitBlockIntoParts(
+        getHeader().cloneWithColumns(chunk.getColumns()), max_parts_per_block, metadata_snapshot, context);
+
+    const auto & max_streams_setting = context->getSettingsRef()[Setting::max_insert_delayed_streams_for_parallel_write];
+    const size_t max_streams = max_streams_setting.changed ? max_streams_setting.value : DEFAULT_DELAYED_STREAMS_FOR_PARALLEL_WRITE;
+
+    /// The parts of the previous block have been uploaded while this one was read.
+    finishDelayedParts();
+
+    const auto query_status = context->getProcessListElement();
+    size_t streams = 0;
+    for (auto & block : blocks)
+    {
+        if (query_status)
+            query_status->checkTimeLimit();
+
+        NewPart new_part;
+        new_part.block = std::move(block);
+        {
+            ProfileEventsScope counters_scope(&new_part.counters);
+            Stopwatch watch;
+            /// The epoch is the one from the beginning of the upload. If it is closed before the commit, the commit is refused.
+            new_part.temp_part = storage.writer.writeTempPart(
+                new_part.block, metadata_snapshot, context, /*may_have_leftover=*/ true, /*defer_fsync=*/ false, /*txn=*/ nullptr,
+                [&](const String & directory) { new_part.attempt = storage.startPart(storage.session->getJoined(), 'i', directory); });
+            new_part.elapsed_ns = watch.elapsed();
+        }
+
+        /// With `optimize_on_insert` no row may be left.
+        if (!new_part.temp_part->part)
+            continue;
+
+        size_t part_streams = 0;
+        for (const auto & stream : new_part.temp_part->streams)
+            part_streams += stream.stream->getNumberOfOpenStreams();
+        if (streams + part_streams > max_streams)
+        {
+            finishDelayedParts();
+            streams = 0;
+        }
+
+        delayed_parts.push_back(std::move(new_part));
+        streams += part_streams;
+    }
+
+    if (max_streams == 0)
+        finishDelayedParts();
+}
+
+void SharedMergeTreeSink::finishDelayedParts()
+{
+    /// If one part fails, the rest is destroyed without a commit.
+    auto new_parts = std::exchange(delayed_parts, {});
+    SCOPE_EXIT({
+        for (auto & new_part : new_parts)
+            if (new_part.temp_part)
+                new_part.temp_part->cancel();
+    });
+
+    const auto query_status = context->getProcessListElement();
+    std::optional<Int64> last_entry;
+    for (auto & new_part : new_parts)
+    {
+        if (query_status)
+            query_status->checkTimeLimit();
+
+        Stopwatch watch;
+        {
+            ProfileEventsScope counters_scope(&new_part.counters);
+            new_part.temp_part->finalize();
+            new_part.temp_part->part->getDataPartStorage().commitTransaction();
+            last_entry = commit(new_part);
+        }
+        new_part.elapsed_ns += watch.elapsed();
+
+        const auto & part = new_part.temp_part->part;
+        PartLog::addNewPart(
+            storage.getContext(),
+            PartLog::PartLogEntry(
+                part, new_part.elapsed_ns, std::make_shared<ProfileEvents::Counters::Snapshot>(new_part.counters.getPartiallyAtomicSnapshot())),
+            /*deduplication_block_ids=*/ {});
+        StorageSharedMergeTree::incrementInsertedPartsProfileEvent(part->getType());
+    }
+
+    if (last_entry)
+        storage.updater->tryWaitForEntry(*last_entry, max_wait_for_own_entry_ms);
+
+    for (auto & new_part : new_parts)
+    {
+        new_part.temp_part->prewarmCaches();
+        new_part.temp_part.reset();
+    }
+}
+
+Int64 SharedMergeTreeSink::commit(NewPart & new_part)
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSink::commit");
+    auto & part = new_part.temp_part->part;
+    auto & attempt = *new_part.attempt;
+    const auto & joined = attempt.getJoined();
+
+    auto insert = joined.table->allocateInsert(
+        std::make_shared<ZooKeeperWithFaultInjection>(joined.keeper), joined.epoch, part->info.getPartitionId());
+
+    /// The level stays: with `optimize_on_insert` the engines that merge rows create parts of the level 1.
+    part->info.min_block = insert->blockNumber();
+    part->info.max_block = insert->blockNumber();
+    part->setName(part->getNewName(part->info));
+
+    bool is_used = false;
+    part->is_temp = false;
+    part->renameTo(part->name, /*remove_new_dir_if_exists=*/ false);
+    SCOPE_EXIT_SAFE({
+        if (!is_used)
+            storage.forgetPart(std::exchange(part, nullptr));
+    });
+
+    LogEntry entry;
+    entry.type = "insert";
+    entry.epoch = joined.epoch.epoch;
+    entry.id = attempt.uid();
+    entry.replica = storage.session->getIdentity().replica;
+    entry.created = time(nullptr);
+    entry.added.push_back({attempt.makeRecord(*part), {}});
+    entry.resolved = joined.attempts.getResolved();
+
+    /// The entry can be applied before the reply arrives, so all of this comes before the request.
+    storage.updater->addLocalPart(attempt.uid(), part);
+    attempt.setSent();
+    auto result = insert->send(entry, storage.updater->pinFloor());
+
+    if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
+    {
+        is_used = true;
+        storage.updater->acknowledge(committed->sequence);
+        attempt.setCommitted();
+        LOG_DEBUG(storage.log, "Inserted the part {} ({}) with the log entry {}", part->name, attempt.uid(), committed->sequence);
+        return committed->sequence;
+    }
+
+    if (const auto * unknown = std::get_if<SharedMergeTreeKeeper::Unknown>(&result))
+    {
+        /// Nobody knows whether the part exists, so nothing is deleted. If its entry appears in the log, the part is used.
+        is_used = true;
+        const auto uid = attempt.uid();
+        storage.updater->addUnresolved({std::move(insert), std::move(new_part.attempt)});
+        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
+            "Unknown whether the part {} ({}) was inserted, because the reply of Keeper was lost: {}. "
+            "Either all of its rows will be visible, or none of them",
+            part->name, uid, getExceptionMessage(unknown->error, /*with_stacktrace=*/ false));
+    }
+
+    const auto & refused = std::get<SharedMergeTreeKeeper::Refused>(result);
+    storage.updater->removeLocalPart(attempt.uid());
+    attempt.discard();
+    if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Epoch)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+            "The part {} was not inserted, because the replica has lost its epoch {}", part->name, joined.epoch.epoch);
+    throw Coordination::Exception(refused.code, "The part {} was not inserted, because Keeper has refused it at the path {}", part->name, refused.path);
+}
+
+}

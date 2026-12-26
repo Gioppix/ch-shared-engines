@@ -1,0 +1,58 @@
+#pragma once
+
+#include <Processors/Sinks/SinkToStorage.h>
+#include <Storages/MergeTree/InsertBlockInfo.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
+#include <Storages/StorageInMemoryMetadata.h>
+#include <Common/ProfileEvents.h>
+
+
+namespace DB
+{
+
+class StorageSharedMergeTree;
+struct MergeTreeTemporaryPart;
+using MergeTreeTemporaryPartPtr = std::unique_ptr<MergeTreeTemporaryPart>;
+
+/// Uploads the parts of an insert and commits each of them with one transaction in Keeper. The parts of one insert in
+/// several partitions, or of several blocks, become visible one after the other, as for `MergeTree`.
+class SharedMergeTreeSink final : public SinkToStorage
+{
+public:
+    SharedMergeTreeSink(
+        StorageSharedMergeTree & storage_, StorageMetadataPtr metadata_snapshot_, size_t max_parts_per_block_, ContextPtr context_);
+    ~SharedMergeTreeSink() override;
+
+    String getName() const override { return "SharedMergeTreeSink"; }
+
+private:
+    struct NewPart
+    {
+        /// Declared first: it deletes the objects, so it must outlive the part and its uploads.
+        SharedMergeTreePartAttemptPtr attempt;
+        BlockWithPartition block;
+        MergeTreeTemporaryPartPtr temp_part;
+        UInt64 elapsed_ns = 0;
+        ProfileEvents::Counters counters;
+    };
+
+    void onStart() override;
+    void consume(Chunk & chunk) override;
+    void onFinish() override;
+
+    /// Object storage writes in the background, so the parts of one block are finished while the next one is prepared.
+    void finishDelayedParts();
+    /// Returns the number of the log entry.
+    Int64 commit(NewPart & new_part);
+
+    StorageSharedMergeTree & storage;
+    const StorageMetadataPtr metadata_snapshot;
+    const size_t max_parts_per_block;
+    const ContextPtr context;
+    /// Evaluated on the thread of the query, and thrown when the sink starts.
+    std::exception_ptr too_many_parts_exception;
+    bool has_consumed = false;
+    std::vector<NewPart> delayed_parts;
+};
+
+}

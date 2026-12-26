@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
@@ -62,22 +63,30 @@ public:
         std::function<void(const SharedMergeTree::TableObject &)> remove_table_object;
     };
 
-    /// Throws if the definition or the disk of this server does not fit the table.
-    using CheckTable = std::function<void(const SharedMergeTreeKeeper::OpenResult &)>;
-
     struct Joined
     {
         zkutil::ZooKeeperPtr keeper;
         std::shared_ptr<const SharedMergeTreeKeeper> table;
         SharedMergeTreeKeeper::JoinedEpoch epoch;
-        /// The newest entry of the log when the replica joined.
-        Int64 head = 0;
-        /// The next number for an entry that this epoch writes without a block number. Joining has used 0.
-        mutable std::atomic<UInt64> next_fence = 1;
+        /// The parts that this epoch writes.
+        mutable SharedMergeTreeAttempts attempts;
     };
     using JoinedPtr = std::shared_ptr<const Joined>;
 
-    SharedMergeTreeSession(ContextPtr context_, const StorageID & table_id, Identity identity_, CheckTable check_table_);
+    /// How the storage takes part in joining.
+    struct Callbacks
+    {
+        /// Throws if the definition or the disk of this server does not fit the table.
+        std::function<void(const SharedMergeTreeKeeper::OpenResult &)> check_table;
+        /// Reads the parts in the new epoch. Returns the number of the last entry of the log that they contain.
+        std::function<Int64(const Joined &)> load;
+        /// The parts that were loaded become the parts of the table. Called before anybody else gets the new epoch.
+        std::function<void(const JoinedPtr &)> activate;
+        /// `can_read` is false if other replicas do not have to keep the data of this one any more.
+        std::function<void(bool can_read)> deactivate;
+    };
+
+    SharedMergeTreeSession(ContextPtr context_, const StorageID & table_id, Identity identity_, Callbacks callbacks_);
     ~SharedMergeTreeSession();
 
     /// For `CREATE`: creates the table if there is none, and joins it.
@@ -138,8 +147,13 @@ private:
 
     /// Two processes can have the same identity, for example after a server was copied. If each took the name back from the
     /// other one, this would never end. So the first look at the name goes by the identity, and from then on the name must
-    /// have an epoch that this process has found there or has tried to create.
+    /// have the epoch that was found then, or one that this process has tried to create.
     bool mayTakeBack(const String & epoch);
+
+    /// Whether the epoch has no connection any more. Waits for that until `watch` has reached the timeout of a session.
+    static bool waitForDisconnect(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const Stopwatch & watch,
+        const std::function<void()> & check_cancelled);
     String describeOtherOwner(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch) const;
 
     /// Returns why the replica must stay readonly, or nothing if it has joined.
@@ -147,16 +161,20 @@ private:
     void join(const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode, std::optional<Int32> inactive_cversion = {});
 
     void run();
-    /// The name of an epoch is random and used once, so the node of another process is never removed.
-    void removeLivenessNode(zkutil::ZooKeeper & keeper, const String & path) const;
+    /// The liveness node is removed only together with a check that the epoch is still the one of this process.
+    void removeLivenessNode(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const SharedMergeTreeKeeper::JoinedEpoch & epoch) const;
+    /// The same if it is not known whether the epoch was created. `record` is what the request would have stored.
+    void removeUnconfirmedLivenessNode(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const SharedMergeTree::Epoch & record) const;
     void setJoined(JoinedPtr joined_);
-    void setReadonly(const String & reason);
+    void setReadonly(const String & reason, bool can_read);
 
     SharedMergeTree::LogEntry closeEntry(const String & author, UInt64 fence, const String & closed) const;
 
     const ContextPtr context;
     const Identity identity;
-    const CheckTable check_table;
+    const Callbacks callbacks;
     const LoggerPtr log;
     /// A table in a database without UUIDs cannot be told apart from another one, so it never joins.
     const bool has_uuid;
@@ -167,13 +185,20 @@ private:
     time_t readonly_start_time = 0;
     std::optional<CurrentMetrics::Increment> readonly_metric;
 
+    /// The number for the next entry that an own epoch writes without a block number. Joining uses 0.
+    std::atomic<UInt64> next_fence = 1;
+
     /// Set once the first attempt to join has ended.
     std::condition_variable first_attempt;
     bool attempted = false;
     bool stopped = false;
 
-    /// Both are used only by `create` and by the task, which starts later.
-    UnorderedSetWithMemoryTracking<String> known_epochs;
+    /// These are used by `create`, by the task, which starts later, and by `leave`, after the task has ended.
+    ///
+    /// The epochs that this process has tried to create. They are its own, also if the reply was lost.
+    UnorderedSetWithMemoryTracking<String> own_epochs;
+    /// The epoch that the name had at the first look. It can be the own one from before a restart, or the one of a copy.
+    String found_epoch;
     size_t failures = 0;
     BackgroundSchedulePoolTaskHolder task;
 };

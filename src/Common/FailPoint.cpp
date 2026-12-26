@@ -89,6 +89,9 @@ namespace DB
     ONCE(smt_sleep_in_constructor) \
     ONCE(smt_create_table_throw_after_join) \
     ONCE(smt_join_throw_before_confirmation) \
+    REGULAR(smt_open_part_fail) \
+    ONCE(smt_write_part_object_twice) \
+    ONCE(smt_lose_part_object) \
     PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \
     ONCE(cache_dictionary_update_sleep) \
