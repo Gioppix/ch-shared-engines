@@ -102,7 +102,7 @@ class HistoryTest(unittest.TestCase):
         for data in (
             history(final=[]),
             history(self.insert, self.read, dict(self.read, start=4, end=9, rows=A)),
-            history(self.insert, dict(self.other, rows=A)),
+            history(self.insert, dict(self.other, rows=A[:-1])),
             history(self.insert, dict(self.read, start=1)),
             history(self.insert, dict(self.read, start=8)),
             history(self.insert, dict(self.read, start=-1)),
@@ -163,6 +163,52 @@ class HistoryTest(unittest.TestCase):
         for change in (dict(rows=A), dict(outcome="unknown")):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 check(**history(self.insert, dict(merge, **change)))
+
+    def test_retry(self):
+        # All attempts with one block are one insert, on whatever replica they run.
+        retry = op("again", "right", "insert", 3, 5, A[::-1])
+        stale = dict(self.read, replica="left")
+        for ops in (
+            [self.insert, retry, dict(self.read, rows=A)],
+            [self.unknown, retry, dict(self.read, rows=A)],
+            [self.insert, dict(retry, outcome="unknown"), self.read],
+            [self.insert, dict(retry, outcome="rejected"), self.read],
+            [dict(self.insert, outcome="rejected"), retry, dict(self.read, rows=A)],
+            # The first attempt has told nobody that it committed.
+            [self.unknown, retry, stale],
+            [self.unknown, retry, op("q", "left", "sequential", 0, 4, [])],
+            # The block was there before the retry, so the first attempt committed it.
+            [dict(self.insert, start=0, end=8), op("q", "right", "read", 1, 2, A), retry],
+        ):
+            with self.subTest(ops=ops):
+                check(**history(*ops))
+        check(**history(self.unknown, dict(retry, outcome="unknown"), final=[]))
+        for ops in (
+            [self.insert, retry, dict(self.read, rows=A + A)],
+            # The acknowledged retry binds the replica that has answered it, and every sequential read.
+            [self.insert, retry, self.read],
+            [self.unknown, retry, self.read],
+            [self.unknown, retry, dict(stale, kind="sequential")],
+            # The first attempt still runs, but the retry has proved the commit.
+            [dict(self.insert, end=8), retry, dict(stale, kind="sequential")],
+            # A rejected attempt has not committed, so the block is not older than the retry.
+            [
+                dict(self.insert, start=0, end=1, outcome="rejected"),
+                op("q", "left", "read", 2, 4, A),
+                dict(retry, start=5, end=6),
+            ],
+        ):
+            with self.subTest(ops=ops), self.assertRaises(Violation):
+                check(**history(*ops))
+        with self.assertRaises(Violation):
+            check(**history(self.unknown, retry, final=[]))
+        with self.assertRaises(Violation):
+            check(**history(dict(self.insert, outcome="rejected"), dict(retry, outcome="rejected")))
+        # A repeated insert has read the log to its end, not only to its own block.
+        both = [self.insert, self.other, op("again", "left", "insert", 6, 7, A)]
+        check(**history(*both, op("r", "right", "read", 8, 9, A + B), final=A + B))
+        with self.assertRaises(Violation):
+            check(**history(*both, op("r", "left", "read", 8, 9, A), final=A + B))
 
     def test_long(self):
         blocks = [[[i, 0], [i, 0], [i, 1]] for i in range(300)]
