@@ -346,6 +346,43 @@ A mutation is done when no live part and no fence below its number is left in th
 
 `alter_sync = 2` waits until the position of every active replica has passed the entry. A replica publishes its position at once after such an entry.
 
+### `ALTER` of the schema
+
+**Keeper has the schema, the definition on each server is a copy.** An `ALTER` is committed once for the table. Each replica takes the new schema from the log, or from Keeper when it joins.
+
+**Which statements this is about.** `MODIFY SETTING`, `RESET SETTING` and the comment of the table stay local on each server, as in `ReplicatedMergeTree` (`AlterCommands::areNonReplicatedAlterCommands`). They are not in the text of `T/metadata`, and the routing of `ON CLUSTER` statements relies on it. Everything else is an `alter` entry, comments of columns included.
+
+**The statement:**
+
+1. It applies the log to the head, after `sync`. If the metadata version is not the one against which the interpreter has validated the commands (`getInMemoryMetadataPtr` with the cache of the query), it throws `CANNOT_ASSIGN_ALTER`, and the client can repeat it. Several `ALTER` statements at the same time are rare, and commands must not be applied to a schema for which nobody has checked them.
+2. It calculates the new schema and checks it like the one of a `CREATE`, so an `ALTER` cannot bring in what the engine refuses there.
+3. The commit has a fence of the kind `attempt`. One multi: the checks of every commit, `set metadata` at the version from step 1, `set columns`, and the entry with the full schema and the new version. If the `ALTER` needs a mutation, the entry and the multi contain it too (see above). `ZBADVERSION` for `metadata`: `CANNOT_ASSIGN_ALTER`. Inserts and merges that are committed in between are no conflict.
+4. **It releases the lock for `ALTER` and the `DDLGuard` before it waits for anything**, then waits as `alter_sync` says.
+
+An unknown outcome is resolved like that of every commit (section 6). If it stays unknown, the error is `UNKNOWN_STATUS_OF_TRANSACTION`.
+
+**A replica applies an `alter` entry in memory, in the order of the log**, before the next entry. So no part is visible before the schema it was written with. The new version has to be the current one plus one, anything else is damage.
+
+- **It waits for no lock of a statement.** An `ALTER` holds the `DDLGuard` and the lock for `ALTER` while it waits in step 1 for exactly this position. If the entry of another `ALTER` needed one of these locks, both would wait until the time limit, and every query that waits for a later entry with them. So only one short mutex protects the change in memory: read the current metadata, change it, publish it. **The local statements (settings, comment) take the same mutex**, and calculate their result from the current metadata inside it. Otherwise they would publish a schema from before the entry.
+- **The definition on disk is written later**, by a task of its own that takes the `DDLGuard` and writes the newest state in memory, and repeats this until it has succeeded. The log does not wait for it. Until then `SHOW CREATE TABLE` on this server can show the old schema. The statement itself waits for the file of its own server, unless `alter_sync` is 0. If the server stops before the file is written, the next join corrects it.
+- If a server cannot read the new schema, for example because it does not know a function in it, it stays at the position before, says so in `system.replicas`, and tries again. It never skips the entry. `T/format` prevents the ordinary case, an older version (section 14).
+
+**A join takes the schema with the state.** `metadata` and `columns` belong to the multi-read that decides about the position, so the parts and the schema are from one moment.
+
+- *`CREATE`*: the definition has to be equal, otherwise it throws, as today.
+- *`ATTACH`, a restart, and a join after a closed epoch*: the replica may have missed an `ALTER`. What no `ALTER` can change has to be equal (`checkImmutableFieldsEquals`), otherwise the table stays readonly with the reason. Everything else is taken from Keeper, in memory and before the parts. The file is written by the task, not by the join: `ATTACH TABLE` holds the `DDLGuard` while it waits for the first join, and the two would wait for each other.
+
+**Inserts.** The commit checks the version of `metadata` with which the part was written. If it is refused, the replica applies the log to the head and compares the two schemas:
+
+- *Only something was added* (columns, indexes, projections, statistics, constraints, comments), and the keys and the TTL are the same: the part is as good as every older part, which does not have these things either. It is committed as it is, under a new fence. The multi checks the **new** version, and the record keeps the version **with which the part was written**. So `ADD COLUMN` does not fail the inserts that are running.
+- *Everything else*, for example a column that was dropped, renamed or has another type, or another TTL: the attempt is discarded, and the insert throws `METADATA_MISMATCH`, which can be repeated. A mutation does not reach such a part, because its block number is above the one of the mutation. A dropped column would come back with old values as soon as somebody adds one with this name, and rows would be deleted by the old TTL.
+
+**Merges and mutations that are running** are committed with the version of their beginning, without a check, except after a TTL (section 9). The mutation of the `ALTER` reaches their result, because it covers only blocks below it.
+
+**Queries** take the schema first and the parts later, as in `ReplicatedMergeTree`. A part can be newer than the schema of the query, and columns that the query does not know are not read. A query directly after an `ALTER` on another server may not know a new column. `alter_sync = 2` is for that.
+
+**Open:** how the definition gets into a `Replicated` database, which has its own copy in Keeper (M13).
+
 ### Lightweight updates and deletes
 
 Same protocol and paths as `ReplicatedMergeTree` (`lightweight_updates/lock`, `lightweight_updates/in_progress`). Patch parts are ordinary parts in their own partitions. Their commit also checks that the block number of the update is still fenced.
@@ -612,7 +649,7 @@ Two replicas that choose overlapping inputs also conflict on the version, so onl
 - `shared_merge_tree_disable_merges_and_mutations_assignment` stops background assignment. `OPTIMIZE` still works.
 - **`OPTIMIZE ... FINAL` merges all live parts of a partition whose blocks are at most `M`**, the highest block of a live part when the statement begins, after `sync` and the log to its head. So every insert that was acknowledged before the statement is included, on whatever server. Newer parts are left alone. Under steady inserts there is nearly always an open block or a job among the newest parts, so "all parts of this moment" would never be free. Without inserts the result is one part for each partition, as in `MergeTree`.
   - If a part up to `M` belongs to a job, or a block up to `M` is still open, the statement waits for the next log entry, at most one second, and looks again, since the log does not say that a job was lost. It holds no job and no slot of the pool meanwhile, and only its query limits it. For parts with different mutation versions it does not wait, because a mutation can take hours: they cannot be merged together, so the statement ends with the name of the unfinished mutation, as in `ReplicatedMergeTree` (an exception with `optimize_throw_if_noop`). If the result of another merge reaches over `M`, then `M` rises to its last block.
-  - **It is done without a merge of its own** if one live part is left up to `M`, a `merge` entry has added it after the statement began, and its metadata version is not older than the one at the beginning. Otherwise `OPTIMIZE ... FINAL` with `ON CLUSTER` would rewrite the whole partition once for each replica. This does not hold for `DEDUPLICATE` and `CLEANUP`, because the entry does not say whether they were applied.
+  - **It is done without a merge of its own** if one live part is left up to `M`, a `merge` entry has added it after the statement began, its metadata version is not older than the one at the beginning, and the merge did not miss anything. A merge decides with the time of its own beginning which rows have expired, and which patches and marks of a lightweight delete it applies. So either its job was not in the list yet when the statement looked for the first time, or the table has no TTL that deletes rows, no patch parts and no unfinished mutation. Otherwise `OPTIMIZE ... FINAL` with `ON CLUSTER` would rewrite the whole partition once for each replica. This does not hold for `DEDUPLICATE` and `CLEANUP`, because the entry does not say whether they were applied.
   - `CLEANUP` may treat this merge as one of the whole partition. An older version of a removed row can come back only from an insert that ran at the same time as the statement or later, as in `MergeTree`. What counts is that the range begins with the first live part of the partition.
 - **A merge that leaves no rows adds no part.** Its entry removes exactly the inputs of the job, and that is all. Otherwise each expired partition would keep an empty part, or need a second entry. The hole is like the one after `DROP PART`: all its blocks are resolved, the gap check looks only for fences and parts in it, and a later merge may span it. The cleaner works with the `remove` lines and not with ranges. **No `void` range is written**, because a repeated insert has to stay suppressed after a TTL (section 7).
   - **It has to be explained.** A merge that reads nothing because of a bug would look the same. If the inputs have rows and the result has none, only these are a reason: a TTL that deletes rows, rows that a lightweight delete or a patch part has marked (also in the table from which a part was attached), `CollapsingMergeTree` and `VersionedCollapsingMergeTree`, `SummingMergeTree` (a row whose sums are all zero is removed), and a merge of `ReplacingMergeTree` with cleanup, by the statement or by the setting for the background. Without one of them the merge throws, and nothing is committed. If nothing can reduce the rows at all (`MergeTask::RowsReduction::None`), the number of rows has to be the same before and after. The audit checks the same, as far as the log still has the schema and the entry of the mutation or patch part.
