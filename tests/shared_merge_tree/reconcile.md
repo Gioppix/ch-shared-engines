@@ -61,7 +61,13 @@ The registration, epoch and position must persist across session expiry. If `act
 
 Each live part needs its partition parents. The partition lists under `jobs` and `block_numbers` must match, even for empty partitions. Their corresponding nodes must have the same creation transaction id and the jobs parent must have empty data. These checks detect a missing parent or a separate recreation. They cannot detect simultaneous replacement of both nodes.
 
-The checker reads ephemeral merge and mutation jobs in `jobs/<partition>`. It checks the fence and output identifiers, the target partition and the input names. A merge has at least one input and a mutation has exactly one. It cannot establish that the selector considered every competing operation. A job may lose its inputs before it commits.
+The checker reads ephemeral merge and mutation jobs in `jobs/<partition>`. It checks the fence and output identifiers and compares the inputs with the target, both in a job and in a retained log entry. A merge consumes one or more disjoint parts in block order in one partition, keeps the two outer endpoints, raises the level and preserves or raises the mutation version. A mutation consumes one part, preserves its blocks and level and raises the mutation version. A job may lose its inputs before it commits. The checker cannot establish that the selector considered every competing operation.
+
+An insert adds one block at level 0 or 1. A lightweight update adds one patch block at level 0. Its mutation suffix is the nonzero block number of the update in the original partition. These names stay with their uids through removal and retirement, even after the original addition leaves the log.
+
+An attach, replacement or move into a table gives each added regular part a single block with no mutation suffix. The audit checks this shape for live clones and removals from the live set. A detach pairs distinct source names with clones in order. A detached part keeps its original name even in retirement, so it may span several blocks or have a mutation suffix.
+
+The prefix `patch-` identifies a patch part. In every part record, including removal and retirement summaries, a uid of kind `u` requires this prefix and kind `i` excludes it. A merge or mutation (`m`) may produce either kind of part. A detached part cannot be a patch. Only recovery can give a patch a new uid of kind `c`, and this audit requires recovery to be off.
 
 Each list of closed epochs, cleaned identifiers, features, job inputs, pinned entries, tokens or forgotten mutations must have distinct members in its own record. Void ranges can repeat or overlap. Extension keys must match `x-[a-z0-9]([a-z0-9 -]*[a-z0-9])?` and their fields follow the same escaping rules as known fields.
 
@@ -73,6 +79,8 @@ A retained addition supplies the full immutable part record, including individua
 
 When the log is complete from entry zero, every recorded part and removal must have an addition. A trimmed log must contain the head, each pinned entry and all entries after the lowest nonnegative applied position. A joining epoch at `-1` provides no evidence about the start of the retained log.
 
-Live parts of the same partition must have disjoint ranges. A merge can span a void block. Neither endpoint of a live part may be void, even for zero rows. The endpoint check excludes patch partitions until lightweight updates define their void ranges. Checking row membership inside a wider range needs the row history.
+Live parts of the same partition must have disjoint ranges. A merge can span a void block. Neither endpoint of a live part may be void, even for zero rows. Patch partitions have no void ranges. Checking row membership inside a wider range needs the row history.
+
+For `detach`, `replace`, `move out` and `drop`, each removed regular part must fit in one void range of its partition. The exception is `DROP DETACHED`. Its source must be a clone, with a uid of kind `c`. When the log still contains the original addition, the audit checks whether the removed part came from `parts` or `detached`. Without that entry a clone's uid alone cannot establish its origin.
 
 The checker compares two S3 inventories and rechecks the creation, data and child transaction ids and child versions of the Keeper nodes it read. This detects changes during an audit but cannot create an atomic cross-service snapshot. The audit excludes deduplication tokens, mutation state and empty `refs/<owner>` directories. Bulk data checksums, row history and recovery after loss of Keeper require separate tests. A successful audit cannot rule out a transient missing blob that was restored before inspection.

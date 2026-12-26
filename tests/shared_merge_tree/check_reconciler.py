@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from reconcile import Audit, Bucket, KeeperSnapshot, main
-from records import lines, part_range, read_log, read_manifest, read_part, read_retired, record
+from records import lines, part_name, read_log, read_manifest, read_part, read_retired, record
 
 ROOT = "/root"
 INC = "a" * 32
@@ -23,7 +23,7 @@ BLOB = f"00/{INC}/{EPOCH}/i0/0"
 TABLE = f"recovery/{INC}/table"
 IDENTITY = f"incarnation: {INC}\nroot id: {EPOCH}\nshards: 1\n"
 PART = (
-    f"name: p_1_2_1\nuid: {UID}\nrows: 1\nbytes: 4\nuncompressed bytes: 4\nmetadata version: 0\n"
+    f"name: p_1_1_1\nuid: {UID}\nrows: 1\nbytes: 4\nuncompressed bytes: 4\nmetadata version: 0\n"
     f"partition: 00\nchecksum: FAFAFAFAFAFAFAFAFAFAFAFAFAFAFAFA\ncreated: 1\nstorage: packed\nhead: 1\t2\nown blobs: 1\nown bytes: 4\nblob: {BLOB}\t4\tdata.packed\n"
 )
 
@@ -35,8 +35,8 @@ def encode(text):
 class RecordTest(unittest.TestCase):
     def test_part_limits(self):
         last = (1 << 31) - 1
-        self.assertEqual(part_range(f"p-A3_0_{last}_999999998_{last}"), ("p-A3", 0, last))
-        self.assertEqual(part_range("all_3_5_1_4"), ("all", 3, 5))
+        self.assertEqual(part_name(f"p-A3_0_{last}_999999998_{last}"), ("p-A3", 0, last, 999999998, last))
+        self.assertEqual(part_name("all_3_5_1_4"), ("all", 3, 5, 1, 4))
         for name in (
             "p.q_1_1_0",
             "p_1_0_0",
@@ -50,7 +50,7 @@ class RecordTest(unittest.TestCase):
             f"p_0_1_0_{last + 1}",
         ):
             with self.subTest(name=name), self.assertRaises(ValueError):
-                part_range(name)
+                part_name(name)
         for data in (PART.replace("partition: 00\n", ""), PART + "minmax: minmax_p.idx\tab\n"):
             read_part(lines(encode(data)))
 
@@ -101,7 +101,7 @@ class RecordTest(unittest.TestCase):
         for before, after in (
             ("rows: 1", "rows: 01"),
             ("rows: 1", f"rows: {1 << 64}"),
-            ("p_1_2_1", "p_2_1_1"),
+            ("p_1_1_1", "p_2_1_1"),
             ("-i0", "-z0"),
             ("own blobs: 1", "own blobs: 0"),
             ("partition: 00", "partition: 0"),
@@ -134,6 +134,30 @@ class RecordTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_retired(encode(f"uid: {EPOCH}-c5\nname: all_1_1_0\nown blobs: 0\nown bytes: 4\n"))
 
+    def test_patch_kind(self):
+        for name, valid in (("p_1_1_0", "imc"), ("patch-a-p_1_1_0_2", "um")):
+            for kind in "iumc":
+                uid = f"{EPOCH}-{kind}0"
+                data = encode(f"uid: {uid}\nname: {name}\nown blobs: 1\nown bytes: 4\n")
+                with self.subTest(name=name, kind=kind):
+                    if kind in valid:
+                        read_retired(data)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "patch"):
+                            read_retired(data)
+
+    def test_retired_names(self):
+        for kind, good, invalid in (
+            ("i", "p_1_1_1", ("p_1_2_1", "p_1_1_2", "p_1_1_0_3")),
+            ("u", "patch-a-p_1_1_0_2", ("patch-a-p_1_2_0_2", "patch-a-p_1_1_1_2", "patch-a-p_1_1_0")),
+            ("c", "p_1_2_3_4", ()),
+        ):
+            data = f"uid: {EPOCH}-{kind}0\nname: {good}\nown blobs: 1\nown bytes: 4\n"
+            read_retired(encode(data))
+            for name in invalid:
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    read_retired(encode(data.replace(good, name)))
+
     def test_manifest(self):
         header = f"uid: {UID}\nfile: x\t1\n"
         self.assertEqual(read_manifest(encode(header + "file: y\t0\n\n") + b"\0", UID), [])
@@ -154,7 +178,7 @@ class RecordTest(unittest.TestCase):
                 f"resolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n{extra}"
             )
 
-        add = f"add: p_1_2_1\n{PART}\n"
+        add = f"add: p_1_1_1\n{PART}\n"
         read_log(entry("drop", "void: p\t1\t1\n"), 1)
         read_log(entry("drop", "void: p\t1\t2\nvoid: p\t1\t2\nvoid: p\t2\t3\n"), 1)
         read_log(entry("insert", add + "token: t\ntoken: u\n", UID), 1)
@@ -208,6 +232,80 @@ class RecordTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid 'invalid'"):
             read_log(entry("empty").replace(EPOCH.encode(), b"invalid"), 1)
 
+    def test_log_ranges(self):
+        def log(kind, name, extra=""):
+            suffix = {"merge": "m", "mutate": "m", "insert": "i", "update": "u"}.get(kind, "c") + "7"
+            uid = f"{EPOCH}-{suffix}"
+            identity = f"{EPOCH}-f8" if kind in {"move in", "replace"} else uid
+            part = PART.replace("p_1_1_1", name).replace(UID, uid).replace("/i0/", f"/{suffix}/")
+            if kind == "move in":
+                extra += f"cross: {EPOCH}-f9\t{INC}\n"
+            return encode(
+                f"type: {kind}\nepoch: {EPOCH}\nid: {identity}\nresolved: 2\t0\t0\t0\nreplica: r\ncreated: 1\n"
+                f"{extra}add: {name}\n{part}\n"
+            )
+
+        remove = f"remove: p_1_1_0\t{UID}\t1\t4\n"
+        for kind in ("insert", "attach", "replace", "move in"):
+            read_log(log(kind, "p_1_1_1"), 1)
+            for name in ("p_1_2_1", "p_1_1_0_1"):
+                with self.subTest(kind=kind, name=name), self.assertRaises(ValueError):
+                    read_log(log(kind, name), 1)
+        for kind in ("attach", "replace", "move in"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "patch"):
+                read_log(log(kind, "patch-a-p_1_1_0"), 1)
+        read_log(log("insert", "p_0_0_0"), 1)
+        read_log(log("attach", "p_1_1_9"), 1)
+        detached = remove.replace(UID, EPOCH + "-c1")
+        read_log(log("attach", "p_2_2_1", detached), 1)
+        read_log(log("attach", "p_4_4_0", detached.replace("p_1_1_0", "p_1_2_2_3")), 1)
+        read_log(log("update", "patch-a-p_1_1_0_2"), 1)
+        read_log(log("update", "patch-a-p_0_0_0_1"), 1)
+        read_log(log("merge", "p_1_1_1", remove), 1)
+        read_log(log("mutate", "p_1_1_0_2", remove), 1)
+        with self.assertRaisesRegex(ValueError, "unexpected uid kind"):
+            read_log(log("insert", "p_1_1_1").replace(b"-i7", b"-m7").replace(b"/i7/", b"/m7/"), 1)
+        for data in (
+            log("insert", "p_1_1_2"),
+            log("insert", "patch-a-p_1_1_0"),
+            log("attach", "p_2_2_1", remove),
+            log("attach", "p_2_2_1", detached + detached.replace("-c1", "-c2")),
+            log("attach", "p_2_2_1", detached.replace("p_1_1_0", "patch-a-p_1_1_0")),
+            log("update", "p_1_1_0_2"),
+            log("update", "patch-a-p_1_1_0"),
+            log("update", "patch-a-p_1_2_0_2"),
+            log("update", "patch-a-p_1_1_1_2"),
+            log("merge", "p_1_1_0", remove),
+            log("mutate", "p_1_2_0_3", remove),
+        ):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                read_log(data, 1)
+
+    def test_void_ranges(self):
+        def log(kind, ranges="", name="p_1_2_1", uid=EPOCH + "-m0"):
+            extra = f"cross: {EPOCH}-f9\t{INC}\n" if kind == "move out" else ""
+            return encode(
+                f"type: {kind}\nepoch: {EPOCH}\nid: {EPOCH}-f8\nresolved: 2\t0\t0\t0\nreplica: r\ncreated: 1\n"
+                f"{ranges}{extra}remove: {name}\t{uid}\t1\t4\n"
+            )
+
+        read_log(log("drop", name="patch-a-p_1_1_0_2", uid=EPOCH + "-u0"), 1)
+        with self.assertRaisesRegex(ValueError, "patch"):
+            read_log(log("drop", name="patch-a-p_1_1_0_2", uid=UID), 1)
+        read_log(log("drop", uid=EPOCH + "-c1"), 1)
+        for uid in (UID, EPOCH + "-c1"):
+            for name in ("p_1_2_1", "p_1_1_1_2"):
+                with self.subTest(uid=uid, name=name), self.assertRaises(ValueError):
+                    read_log(log("drop", "void: p\t1\t2\n", name, uid), 1)
+        read_log(log("replace", "void: p\t0\t2\nvoid: p\t1\t1\n"), 1)
+        for kind in ("drop", "replace", "move out"):
+            read_log(log(kind, "void: p\t1\t2\n"), 1)
+            for ranges in ("", "void: p\t1\t1\nvoid: p\t2\t2\n", "void: q\t1\t2\n", "void: p\t2\t2\n"):
+                with self.subTest(kind=kind, ranges=ranges), self.assertRaises(ValueError):
+                    read_log(log(kind, ranges), 1)
+        with self.assertRaises(ValueError):
+            read_log(log("drop", "void: patch-a-p\t1\t2\n", "patch-a-p_1_1_0_2", EPOCH + "-u0"), 1)
+
     def test_detach(self):
         clone = EPOCH + "-c1"
         part = (
@@ -217,9 +315,11 @@ class RecordTest(unittest.TestCase):
         )
         entry = (
             f"type: detach\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 2\t0\t0\t0\nreplica: r\ncreated: 1\n"
-            f"void: p\t1\t2\nremove: p_1_2_1\t{UID}\t1\t4\ndetach: {clone}\n{part}dep: {UID}\t{INC}\t1\t4\n\n"
+            f"void: p\t1\t2\nremove: p_1_1_1\t{UID}\t1\t4\ndetach: {clone}\n{part}dep: {UID}\t{INC}\t1\t4\n\n"
         )
         read_log(encode(entry), 1)
+        with self.assertRaisesRegex(ValueError, "patch"):
+            read_log(encode(entry.replace("p_1_1_1", "patch-a-p_1_1_1")), 1)
         for before, after in (
             ("void: p\t1\t2\n", ""),
             (entry.split("created: 1\n", 1)[1], ""),
@@ -231,9 +331,18 @@ class RecordTest(unittest.TestCase):
         ):
             with self.subTest(after=after), self.assertRaises(ValueError):
                 read_log(encode(entry.replace(before, after)), 1)
+        other = entry.split("void: ")[1].split("\n", 1)[1]
+        other = other.replace("p_1_1_1", "p_2_2_1").replace(clone, EPOCH + "-c2").replace("-i0", "-i2")
+        read_log(encode(entry + other), 1)
+        with self.assertRaisesRegex(ValueError, "duplicate detach source"):
+            read_log(encode(entry + other.replace("p_2_2_1", "p_1_1_1")), 1)
+        first = "detach: " + entry.split("detach: ")[1]
+        second = "detach: " + other.split("detach: ")[1]
+        with self.assertRaisesRegex(ValueError, "detach name"):
+            read_log(encode(entry.split("detach: ")[0] + second + other.split("detach: ")[0] + first), 1)
         second = entry.split("detach: ")[1].replace(clone, EPOCH + "-c2")
         replace = entry.split("remove:")[0].replace("type: detach", "type: replace")
-        add = "add: p_1_2_1\n" + second.split("\n", 1)[1]
+        add = "add: p_1_1_1\n" + second.split("\n", 1)[1]
         with self.assertRaises(ValueError):
             read_log(encode(replace + add + add.replace("-c2", "-c3")), 1)
 
@@ -321,7 +430,7 @@ class AuditTest(unittest.TestCase):
             "/root/id": f"root id: {EPOCH}\n",
             f"/root/tables/{INC}": IDENTITY + "T: /t\nobject storage: s3\nendpoint: test\nbucket: b\nprefix: \n",
             f"/t/table-{INC}": IDENTITY + "root: /root\n",
-            "/t/parts/p_1_2_1": PART,
+            "/t/parts/p_1_1_1": PART,
             "/t/block_numbers/p": "base: 0\n",
             "/t/jobs/p": b"",
             "/t/cleaning": "",
@@ -333,7 +442,7 @@ class AuditTest(unittest.TestCase):
             f"/t/epochs/{EPOCH}/position": "writes: 0\napplied: 0\nresolved: 1\t0\t0\t0\n",
             "/t/log/log-0000000001": (
                 f"type: insert\nepoch: {EPOCH}\nid: {UID}\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
-                f"add: p_1_2_1\n{PART}\n"
+                f"add: p_1_1_1\n{PART}\n"
             ),
         }
         self.objects = {TABLE: encode(IDENTITY + "root: /root\nT: /t\ncreated: 1\n"), BLOB: b"data"}
@@ -438,7 +547,63 @@ class AuditTest(unittest.TestCase):
             with patch.dict(self.nodes, {f"/t/jobs/p/{fence}": job}), self.assertRaises(ValueError):
                 self.audit()
 
+    def test_drop_of_live_clone(self):
+        uid = EPOCH + "-c1"
+        addition = "/t/log/log-0000000001"
+        removal = "/t/log/log-0000000002"
+        self.nodes.pop("/t/parts/p_1_1_1")
+        self.nodes[addition] = (
+            self.nodes[addition].replace("type: insert", "type: attach").replace(UID, uid).replace("/i0/", "/c1/")
+        )
+        self.objects[BLOB.replace("/i0/", "/c1/")] = self.objects.pop(BLOB)
+        self.nodes[removal] = (
+            f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
+            f"remove: p_1_1_1\t{uid}\t1\t4\n"
+        )
+        with self.assertRaisesRegex(ValueError, "removal source"):
+            self.audit()
+        self.nodes[removal] += "void: p\t1\t1\n"
+        self.assertEqual(self.audit(), (0, ""))
+
+    def test_job_ranges(self):
+        path = f"/t/jobs/p/{EPOCH}-f1"
+
+        def run(kind, target, *inputs):
+            sources = "".join(f"input: {name}\n" for name in inputs)
+            self.nodes[path] = f"type: {kind}\nuid: {EPOCH}-m1\ntarget: {target}\n{sources}created: 1\n"
+            self.assertEqual(self.audit(), (0, ""))
+
+        run("merge", "p_1_1_1", "p_1_1_0")
+        run("merge", "p_1_3_2_2", "p_1_1_1_2", "p_3_3_0")
+        run("merge", "p_1_2_1", "p_1_1_0", "p_2_2_0")
+        run("mutate", "p_1_1_0_2", "p_1_1_0_1")
+        for args in (
+            ("drop", "p_1_1_1", "p_1_1_0"),
+            ("merge", "q_1_1_1", "q_1_1_0"),
+            ("merge", "p_1_1_1"),
+            ("merge", "p_1_1_1", "q_1_1_0"),
+            ("merge", "p_1_2_1", "p_1_1_0"),
+            ("merge", "p_1_2_1", "p_2_2_0"),
+            ("merge", "p_1_2_3", "p_1_2_1", "p_2_2_0"),
+            ("merge", "p_1_3_3", "p_1_1_0", "p_3_3_0", "p_2_2_0", "p_3_3_1"),
+            ("merge", "p_1_2_1", "p_1_1_0", "p_2_2_1"),
+            ("merge", "p_1_3_2_1", "p_1_1_1_2", "p_3_3_0"),
+            ("mutate", "p_1_1_0_1"),
+            ("mutate", "p_1_2_0_1", "p_1_1_0", "p_2_2_0"),
+            ("mutate", "p_1_1_0_1", "q_1_1_0"),
+            ("mutate", "p_1_1_1_2", "p_1_1_0"),
+            ("mutate", "p_1_1_0_2", "p_1_1_0_2"),
+            ("mutate", "p_1_1_0_2", "p_1_1_0_3"),
+        ):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                run(*args)
+
     def test_partition_parents(self):
+        with patch.dict(
+            self.nodes, {"/t/jobs/patch-a-p": b"", "/t/block_numbers/patch-a-p": "base: 1\nvoid: 0\t0\n"}
+        ):
+            with self.assertRaisesRegex(ValueError, "void in patch"):
+                self.audit()
         with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, "missing partition parents"):
             self.nodes.pop("/t/jobs/p")
             self.nodes.pop("/t/block_numbers/p")
@@ -515,8 +680,8 @@ class AuditTest(unittest.TestCase):
         merged = BLOB.replace("/i0/", "/m0/")
         self.objects[merged] = self.objects.pop(BLOB)
         self.nodes["/t/parts/p_1_3_1"] = (
-            self.nodes.pop("/t/parts/p_1_2_1")
-            .replace("p_1_2_1", "p_1_3_1")
+            self.nodes.pop("/t/parts/p_1_1_1")
+            .replace("p_1_1_1", "p_1_3_1")
             .replace("-i0", "-m0")
             .replace(BLOB, merged)
         )
@@ -539,20 +704,20 @@ class AuditTest(unittest.TestCase):
             ("metadata version: 0", "metadata version: 1"),
         ):
             with self.subTest(field=field):
-                self.nodes["/t/parts/p_1_2_1"] = PART.replace(field, change)
+                self.nodes["/t/parts/p_1_1_1"] = PART.replace(field, change)
                 self.assertIn("unexplained", self.audit()[1])
 
     def test_head_out_of_bounds(self):
-        for key in ("/t/parts/p_1_2_1", "/t/log/log-0000000001"):
+        for key in ("/t/parts/p_1_1_1", "/t/log/log-0000000001"):
             self.nodes[key] = self.nodes[key].replace("head: 1\t2", "head: 1\t4")
         self.assertEqual(self.audit(), (0, ""))
-        for key in ("/t/parts/p_1_2_1", "/t/log/log-0000000001"):
+        for key in ("/t/parts/p_1_1_1", "/t/log/log-0000000001"):
             self.nodes[key] = self.nodes[key].replace("head: 1\t4", "head: 1\t5")
         self.assertIn("packed head outside", self.audit()[1])
 
     def test_removal_keeps_per_object_sizes(self):
         second = BLOB[:-1] + "1"
-        self.nodes.pop("/t/parts/p_1_2_1")
+        self.nodes.pop("/t/parts/p_1_1_1")
         log = "/t/log/log-0000000001"
         self.nodes[log] = (
             self.nodes[log].replace("own blobs: 1", "own blobs: 2").replace("own bytes: 4", "own bytes: 10")[:-1]
@@ -560,7 +725,7 @@ class AuditTest(unittest.TestCase):
         )
         self.nodes["/t/log/log-0000000002"] = (
             f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
-            f"remove: p_1_2_1\t{UID}\t2\t10\nvoid: p\t1\t2\n"
+            f"remove: p_1_1_1\t{UID}\t2\t10\nvoid: p\t1\t2\n"
         )
         self.objects[second] = b"123456"
         self.assertEqual(self.audit(), (0, ""))
@@ -587,11 +752,11 @@ class AuditTest(unittest.TestCase):
             self.nodes.pop(path)
 
     def test_log(self):
-        self.nodes.pop("/t/parts/p_1_2_1")
+        self.nodes.pop("/t/parts/p_1_1_1")
         self.assertIn("unexplained", self.audit()[1])
         self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 1\nresolved: 1\t0\t0\t0\n"
         self.nodes["/t/cleaning"] = f"uid: {UID}\n"
-        self.nodes[f"/t/retired/{UID}"] = f"uid: {UID}\nname: p_1_2_1\nown blobs: 1\nown bytes: 4\n"
+        self.nodes[f"/t/retired/{UID}"] = f"uid: {UID}\nname: p_1_1_1\nown blobs: 1\nown bytes: 4\n"
         self.objects.pop(BLOB)
         self.assertIn("unexplained", self.audit()[1])
         # A drained removal may have been trimmed between these entries.
@@ -606,7 +771,7 @@ class AuditTest(unittest.TestCase):
         manifest = encode(f"uid: {UID}\nblob: {BLOB}\t4\tx.bin\n\n")
         self.objects[manifest_key] = manifest
         total = len(manifest) + 4
-        self.nodes.pop("/t/parts/p_1_2_1")
+        self.nodes.pop("/t/parts/p_1_1_1")
         log = "/t/log/log-0000000001"
         self.nodes[log] = (
             self.nodes[log].split("storage:")[0]
@@ -614,7 +779,7 @@ class AuditTest(unittest.TestCase):
         )
         self.nodes["/t/log/log-0000000002"] = (
             f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
-            f"remove: p_1_2_1\t{UID}\t2\t{total}\n"
+            f"remove: p_1_1_1\t{UID}\t2\t{total}\nvoid: p\t1\t1\n"
         )
         self.assertEqual(self.audit(), (0, ""))
         other = manifest.decode().replace("x.bin", "y.bin").replace("\n", "\\n").replace("\t", "\\t")
@@ -631,7 +796,7 @@ class AuditTest(unittest.TestCase):
         self.nodes[f"/root/refs/{owner}/{removal}"] = f"incarnation: {INC}\nT: /t\nown blobs: 2\nown bytes: 10\n"
         self.nodes["/t/log/log-0000000002"] = (
             f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f5\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
-            f"remove: p_0_0_0_1\t{removal}\t0\t0\t{owner}\t{INC}\t2\t10\n"
+            f"remove: p_0_0_0_1\t{removal}\t0\t0\t{owner}\t{INC}\t2\t10\nvoid: p\t0\t0\n"
         )
         prefix = f"00/{INC}/{EPOCH}/i1/"
         self.objects[prefix + "0"] = b"data"
@@ -737,7 +902,7 @@ class AuditTest(unittest.TestCase):
             self.audit()
 
     def test_rewritten_file(self):
-        for key in ("/t/parts/p_1_2_1", "/t/log/log-0000000001"):
+        for key in ("/t/parts/p_1_1_1", "/t/log/log-0000000001"):
             self.nodes[key] = (
                 self.nodes[key].replace("own blobs: 1", "own blobs: 2").replace("own bytes: 4", "own bytes: 9")
             )
@@ -843,11 +1008,11 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(), (0, ""))
 
     def test_join_after_cleaning(self):
-        self.nodes.pop("/t/parts/p_1_2_1")
+        self.nodes.pop("/t/parts/p_1_1_1")
         self.objects.pop(BLOB)
         self.nodes["/t/log/log-0000000002"] = (
             f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 2\t0\t0\t0\nreplica: r\ncreated: 1\n"
-            f"remove: p_1_2_1\t{UID}\t1\t4\n"
+            f"remove: p_1_1_1\t{UID}\t1\t4\nvoid: p\t1\t1\n"
         )
         self.nodes["/t/log/log-0000000003"] = (
             f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 2\t0\t0\t0\nreplica: r\ncreated: 2\n"
@@ -868,11 +1033,11 @@ class AuditTest(unittest.TestCase):
         self.assertIn("cleaning undrained", self.audit(late_join=position)[1])
 
     def test_gc_age(self):
-        self.nodes.pop("/t/parts/p_1_2_1")
+        self.nodes.pop("/t/parts/p_1_1_1")
         log = "/t/log/log-0000000001"
         self.nodes[log] = (
             f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 2\t0\t0\t0\nreplica: r\ncreated: 1\n"
-            f"remove: p_1_2_1\t{UID}\t1\t4\n"
+            f"remove: p_1_1_1\t{UID}\t1\t4\nvoid: p\t1\t1\n"
         )
         pos = f"/t/epochs/{EPOCH}/position"
         self.assertEqual(self.audit(age=120, gc_seconds=60), (0, ""))
@@ -881,7 +1046,7 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(self.audit(age=120, gc_seconds=60), (0, ""))
         self.assertIn("reclaimable remove", self.audit(age=120, gc_seconds=60)[1])
         self.nodes[log] = self.nodes[log].split("remove:")[0].replace("type: drop", "type: empty")
-        self.nodes[f"/t/retired/{UID}"] = f"uid: {UID}\nname: p_1_2_1\nown blobs: 1\nown bytes: 4\n"
+        self.nodes[f"/t/retired/{UID}"] = f"uid: {UID}\nname: p_1_1_1\nown blobs: 1\nown bytes: 4\n"
         self.assertIn("reclaimable retired", self.audit(age=120, gc_seconds=60)[1])
         self.assertEqual(self.audit(age=120), (0, ""))
         self.objects["stray"] = b"data"
@@ -964,10 +1129,10 @@ class AuditTest(unittest.TestCase):
             f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
         )
         self.assertIn("no addition", self.audit()[1])
-        self.nodes.pop("/t/parts/p_1_2_1")
+        self.nodes.pop("/t/parts/p_1_1_1")
         self.nodes["/t/log/log-0000000002"] = (
             f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
-            f"remove: p_1_2_1\t{UID}\t1\t4\n"
+            f"remove: p_1_1_1\t{UID}\t1\t4\nvoid: p\t1\t1\n"
         )
         self.assertIn("no addition", self.audit()[1])
 
@@ -1033,7 +1198,7 @@ class AuditTest(unittest.TestCase):
     def test_reused_name_or_uid(self):
         log = self.nodes["/t/log/log-0000000001"]
         later = "/t/log/log-0000000002"
-        self.nodes[later] = log.replace("p_1_2_1", "p_2_3_1")
+        self.nodes[later] = log.replace("p_1_1_1", "p_2_2_1")
         with self.assertRaisesRegex(ValueError, "uid reused"):
             self.audit()
         self.nodes[later] = log.replace("-i0", "-i1")
@@ -1042,12 +1207,41 @@ class AuditTest(unittest.TestCase):
         self.nodes[later] = log
         self.nodes["/t/log/log-0000000001"] = (
             f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
-            f"remove: p_1_2_1\t{UID}\t1\t4\n"
+            f"remove: p_1_1_1\t{UID}\t1\t4\nvoid: p\t1\t1\n"
         )
         with self.assertRaisesRegex(ValueError, "removal before addition"):
             self.audit()
 
+    def test_trimmed_clone(self):
+        self.nodes.pop("/t/parts/p_1_1_1")
+        self.nodes.pop("/t/log/log-0000000001")
+        self.nodes["/t/log/log-0000000002"] = (
+            f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 1\t0\t0\t1\nreplica: r\ncreated: 1\n"
+        )
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 1\nresolved: 1\t0\t0\t1\n"
+        key = BLOB.replace("i0", "c0")
+        self.objects[key] = self.objects.pop(BLOB)
+        part = PART.replace("-i0", "-c0").replace(BLOB, key)
+        for name in ("p_1_2_1", "p_1_1_1_2"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "live clone"):
+                self.nodes[f"/t/parts/{name}"] = part.replace("p_1_1_1", name)
+                self.audit()
+            self.nodes.pop(f"/t/parts/{name}")
+        self.nodes["/t/parts/p_1_1_1"] = part
+        self.assertEqual(self.audit(), (0, ""))
+
     def test_void_endpoints(self):
+        key = BLOB.replace("i0", "m0")
+        self.objects[key] = self.objects.pop(BLOB)
+        self.nodes["/t/parts/p_1_2_1"] = (
+            self.nodes.pop("/t/parts/p_1_1_1")
+            .replace("p_1_1_1", "p_1_2_1")
+            .replace("-i0", "-m0")
+            .replace(BLOB, key)
+        )
+        self.nodes["/t/log/log-0000000001"] = (
+            f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
+        )
         for block in (1, 2):
             self.nodes["/t/block_numbers/p"] = f"base: 0\nvoid: {block}\t{block}\n"
             self.assertIn("void ranges cover", self.audit()[1])
@@ -1059,7 +1253,7 @@ class AuditTest(unittest.TestCase):
         manifest = encode(f"uid: {UID}\nfile: data.packed\t4\n\n") + b"Zabc"
         self.objects[BLOB] = manifest
         part = PART.split("own bytes:")[0] + f"own bytes: {len(manifest)}\nmanifest: {BLOB}\t{len(manifest)}\n"
-        self.nodes["/t/parts/p_1_2_1"] = part
+        self.nodes["/t/parts/p_1_1_1"] = part
         self.nodes[log] = self.nodes[log].replace(PART, part)
         with self.assertRaisesRegex(ValueError, "inline data.packed"):
             self.audit()
@@ -1067,9 +1261,9 @@ class AuditTest(unittest.TestCase):
         self.assertIn("missing manifest", self.audit()[1])
 
     def test_overlap(self):
-        uid = EPOCH + "-i1"
-        key = BLOB.replace("i0", "i1")
-        self.nodes["/t/parts/p_2_3_1"] = PART.replace(UID, uid).replace(BLOB, key).replace("1_2_1", "2_3_1")
+        uid = EPOCH + "-m1"
+        key = BLOB.replace("i0", "m1")
+        self.nodes["/t/parts/p_0_1_1"] = PART.replace(UID, uid).replace(BLOB, key).replace("1_1_1", "0_1_1")
         self.objects[key] = b"data"
         self.assertIn("overlap", self.audit()[1])
 
@@ -1082,12 +1276,12 @@ class AuditTest(unittest.TestCase):
             (f"dep: {EPOCH}-i5\t{INC}\t1\t4", "dependency list disagrees"),
         ):
             with self.subTest(line=line), self.assertRaisesRegex(ValueError, message):
-                self.nodes["/t/parts/p_1_2_1"] = PART + line + "\n"
+                self.nodes["/t/parts/p_1_1_1"] = PART + line + "\n"
                 self.audit()
-        self.nodes["/t/parts/p_1_2_1"] = PART.replace("data.packed", "other")
+        self.nodes["/t/parts/p_1_1_1"] = PART.replace("data.packed", "other")
         with self.assertRaisesRegex(ValueError, "expected one data.packed"):
             self.audit()
-        self.nodes["/t/parts/p_1_2_1"] = PART
+        self.nodes["/t/parts/p_1_1_1"] = PART
         self.objects.pop(BLOB)
         self.assertIn(f"missing blob {BLOB}", self.audit()[1])
 
@@ -1105,13 +1299,16 @@ class AuditTest(unittest.TestCase):
         self.nodes[f"/root/refs/{UID}"] = ""
         self.nodes[f"/root/refs/{UID}/{clone}"] = f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"
         self.assertEqual(self.audit(), (0, ""))
+        self.nodes[path] = part.replace("p_1_1_1", "patch-a-p_1_1_0_2")
+        with self.assertRaisesRegex(ValueError, "patch"):
+            self.audit()
         self.nodes[path] = part.replace(BLOB, BLOB[:-1] + "1")
         with self.assertRaisesRegex(ValueError, "invalid dependency key"):
             self.audit()
         self.nodes[path] = part.replace("\t1\t4\n", "\t1\t5\n")
         self.assertIn("owner metadata mismatch", self.audit()[1])
         self.nodes[path] = part
-        self.nodes.pop("/t/parts/p_1_2_1")
+        self.nodes.pop("/t/parts/p_1_1_1")
         self.assertIn("missing dependency", self.audit()[1])
 
     def test_foreign_keys(self):
@@ -1130,16 +1327,24 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "multiple incarnations"):
             self.audit()
 
+    def test_detached_kind(self):
+        key = BLOB.replace("/i0/", "/m1/")
+        self.nodes[f"/t/detached/{EPOCH}-m1"] = PART.replace(UID, EPOCH + "-m1").replace(BLOB, key)
+        self.objects[key] = b"data"
+        with self.assertRaisesRegex(ValueError, "invalid detached uid"):
+            self.audit()
+
     def test_mutation_fraction(self):
         mutation = EPOCH + "-m1"
-        path = f"/t/detached/{mutation}"
+        path = "/t/parts/p_2_2_1_3"
         self.nodes[path] = (
             PART.replace(UID, mutation)
+            .replace("p_1_1_1", "p_2_2_1_3")
             .replace("own blobs: 1", "own blobs: 0")
             .replace("own bytes: 4", "own bytes: 0")
             + f"dep: {UID}\t{INC}\t2\t9\n"
         )
-        for name in ("/t/parts/p_1_2_1", "/t/log/log-0000000001"):
+        for name in ("/t/parts/p_1_1_1", "/t/log/log-0000000001"):
             self.nodes[name] = (
                 self.nodes[name].replace("own blobs: 1", "own blobs: 2").replace("own bytes: 4", "own bytes: 9")
             )
@@ -1147,7 +1352,7 @@ class AuditTest(unittest.TestCase):
         self.assertIn("under half the bytes", self.audit()[1])
         self.nodes[f"/root/refs/{UID}"] = ""
         self.nodes[f"/root/refs/{UID}/{mutation}"] = f"T: /t\nincarnation: {INC}\nown blobs: 2\nown bytes: 8\n"
-        for name in ("/t/parts/p_1_2_1", "/t/log/log-0000000001", path):
+        for name in ("/t/parts/p_1_1_1", "/t/log/log-0000000001", path):
             self.nodes[name] = self.nodes[name].replace("own bytes: 9", "own bytes: 8").replace("\t2\t9", "\t2\t8")
         self.objects[BLOB[:-1] + "1"] = b"more"
         self.assertEqual(self.audit(), (0, ""))
@@ -1162,9 +1367,9 @@ class AuditTest(unittest.TestCase):
             (f"manifest: {key}\t4\ndep: {EPOCH}-i5\t{INC}\t1\t4\n", "own blobs with borrowed manifest"),
         ):
             with self.assertRaisesRegex(ValueError, message):
-                self.nodes["/t/parts/p_1_2_1"] = source + extra
+                self.nodes["/t/parts/p_1_1_1"] = source + extra
                 self.audit()
-        self.nodes["/t/parts/p_1_2_1"] = source.replace("own blobs: 1", "own blobs: 2") + f"manifest: {BLOB}\t4\n"
+        self.nodes["/t/parts/p_1_1_1"] = source.replace("own blobs: 1", "own blobs: 2") + f"manifest: {BLOB}\t4\n"
         with self.assertRaisesRegex(ValueError, "manifest is not last"):
             self.audit()
 
