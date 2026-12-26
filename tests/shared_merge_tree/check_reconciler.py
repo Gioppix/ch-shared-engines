@@ -480,10 +480,9 @@ class InventoryTest(unittest.TestCase):
             patch("reconcile.Bucket"),
             patch("reconcile.Audit.run", side_effect=lambda: 0 if renewed.wait(5) else 1),
         ):
-            client = factory.return_value
-            client.connected = True
-            client.sync_async.side_effect = lambda path: renewed.set()
-            client.stop.side_effect = lambda: setattr(client, "connected", False)
+            # An interruption of the connection must not end it.
+            factory.return_value.connected = False
+            factory.return_value.sync_async.side_effect = lambda path: renewed.set()
             self.assertEqual(main(), 0)
 
 
