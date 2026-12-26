@@ -350,7 +350,7 @@ A mutation is done when no live part and no fence below its number is left in th
 
 **Keeper has the schema, the definition on each server is a copy.** An `ALTER` is committed once for the table. Each replica takes the new schema from the log, or from Keeper when it joins.
 
-**Which statements this is about.** `MODIFY SETTING`, `RESET SETTING` and the comment of the table stay local on each server, as in `ReplicatedMergeTree` (`AlterCommands::areNonReplicatedAlterCommands`). They are not in the text of `T/metadata`, and the routing of `ON CLUSTER` statements relies on it. Everything else is an `alter` entry, comments of columns included.
+**Which statements this is about.** `MODIFY SETTING`, `RESET SETTING` and comments, of the table and of columns, stay local on each server, as in `ReplicatedMergeTree` (`AlterCommands::areNonReplicatedAlterCommands`). The routing of `ON CLUSTER` statements relies on it. Everything else is an `alter` entry. Its text of the columns contains the comments of the server that wrote it, and they replace the ones of the other servers, as in `ReplicatedMergeTree`.
 
 **The statement:**
 
@@ -370,11 +370,11 @@ An unknown outcome is resolved like that of every commit (section 6). If it stay
 **A join takes the schema with the state.** `metadata` and `columns` belong to the multi-read that decides about the position, so the parts and the schema are from one moment.
 
 - *`CREATE`*: the definition has to be equal, otherwise it throws, as today.
-- *`ATTACH`, a restart, and a join after a closed epoch*: the replica may have missed an `ALTER`. What no `ALTER` can change has to be equal (`checkImmutableFieldsEquals`), otherwise the table stays readonly with the reason. Everything else is taken from Keeper, in memory and before the parts. The file is written by the task, not by the join: `ATTACH TABLE` holds the `DDLGuard` while it waits for the first join, and the two would wait for each other.
+- *`ATTACH`, a restart, and a join after a closed epoch*: the replica may have missed an `ALTER`. What no `ALTER` can change has to be equal (`checkImmutableFieldsEquals`), otherwise the table stays readonly with the reason. Everything else is taken from Keeper, in memory and before the parts. If only comments differ (`ColumnsDescription::operator==` ignores them), nothing is taken, or each restart would undo a local comment. The file is written by the task, not by the join: `ATTACH TABLE` holds the `DDLGuard` while it waits for the first join, and the two would wait for each other.
 
 **Inserts.** The commit checks the version of `metadata` with which the part was written. If it is refused, the replica applies the log to the head and compares the two schemas:
 
-- *Only something was added* (columns, indexes, projections, statistics, constraints, comments), and the keys and the TTL are the same: the part is as good as every older part, which does not have these things either. It is committed as it is, under a new fence. The multi checks the **new** version, and the record keeps the version **with which the part was written**. So `ADD COLUMN` does not fail the inserts that are running.
+- *Only something was added* (columns, indexes, projections, statistics, constraints), and the keys and the TTL are the same: the part is as good as every older part, which does not have these things either. It is committed as it is, under a new fence. The multi checks the **new** version, and the record keeps the version **with which the part was written**. So `ADD COLUMN` does not fail the inserts that are running.
 - *Everything else*, for example a column that was dropped, renamed or has another type, or another TTL: the attempt is discarded, and the insert throws `METADATA_MISMATCH`, which can be repeated. A mutation does not reach such a part, because its block number is above the one of the mutation. A dropped column would come back with old values as soon as somebody adds one with this name, and rows would be deleted by the old TTL.
 
 **Merges and mutations that are running** are committed with the version of their beginning, without a check, except after a TTL (section 9). The mutation of the `ALTER` reaches their result, because it covers only blocks below it.
