@@ -1147,6 +1147,11 @@ public:
     void removePartsFromWorkingSetImmediatelyAndSetTemporaryState(const DataPartsVector & remove);
     void removePartsFromWorkingSetImmediatelyAndSetTemporaryState(const DataPartsVector & remove, DataPartsLock & lock);
 
+    /// Adds and removes parts in one step. Somebody else has decided about this change, for example the log of a shared table,
+    /// so it must fit exactly: the added parts replace nothing except the removed ones. If it throws, nothing has changed.
+    /// The added parts have their final names and directories already.
+    void applyPartChanges(MutableDataPartsVector & added, const DataPartsVector & removed, DataPartsLock & lock);
+
     /// Removes parts from the working set parts.
     /// Parts in add must already be in data_parts with PreActive, Active, or Outdated states.
     /// If clear_without_timeout is true, the parts will be deleted at once, or during the next call to

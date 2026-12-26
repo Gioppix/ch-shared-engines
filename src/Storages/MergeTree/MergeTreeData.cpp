@@ -197,6 +197,7 @@
 #include <Common/JemallocMergeTreeArena.h>
 #include <Common/LocalDate.h>
 #include <Common/LocalDateTime.h>
+#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/ProfileEventsScope.h>
 #include <Common/SetWithMemoryTracking.h>
@@ -10096,6 +10097,73 @@ void MergeTreeData::removePartsFromWorkingSetImmediatelyAndSetTemporaryState(con
         LOG_TEST(log, "removePartsFromWorkingSetImmediatelyAndSetTemporaryState: removing {} from data_parts_indexes", part->getNameWithState());
         data_parts_indexes.erase(it_part);
     }
+}
+
+void MergeTreeData::applyPartChanges(MutableDataPartsVector & added, const DataPartsVector & removed, DataPartsLock & lock)
+{
+    UnorderedSetWithMemoryTracking<const IMergeTreeDataPart *> removed_parts;
+    for (const auto & part : removed)
+    {
+        const auto it = data_parts_by_info.find(part->info);
+        if (it == data_parts_by_info.end() || *it != part || part->getState() != DataPartState::Active)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot remove the part {}, because it is not active", part->getNameWithState());
+        removed_parts.insert(part.get());
+    }
+
+    Transaction transaction(*this, /*txn_=*/ nullptr);
+    VectorWithMemoryTracking<MergeTreePartInfo> added_infos;
+    for (auto & part : added)
+    {
+        part->assertState({DataPartState::Temporary});
+        checkPartPartition(part, lock);
+        checkPartDuplicate(part, transaction, lock);
+
+        DataPartPtr covering_part;
+        for (const auto & covered_part : getActivePartsToReplace(part->info, part->name, covering_part, lock))
+            if (!removed_parts.contains(covered_part.get()))
+                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                    "The added part {} covers the part {}, which is not removed", part->name, covered_part->getNameWithState());
+        if (covering_part)
+            throw Exception(ErrorCodes::LOGICAL_ERROR,
+                "The added part {} is covered by the part {}", part->name, covering_part->getNameWithState());
+        added_infos.push_back(part->info);
+    }
+
+    /// The parts of one partition are sorted by their blocks, so if any two overlap, two neighbours do.
+    std::ranges::sort(added_infos);
+    for (size_t i = 1; i < added_infos.size(); ++i)
+        if (!added_infos[i - 1].isDisjoint(added_infos[i]))
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The added parts {} and {} overlap",
+                added_infos[i - 1].getPartNameForLogs(), added_infos[i].getPartNameForLogs());
+
+    /// The memory limit must not stop this halfway.
+    LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
+    try
+    {
+        for (auto & part : added)
+        {
+            if (part->hasLightweightDelete())
+                has_lightweight_delete_parts.store(true);
+            preparePartForCommit(part, transaction, lock, /*need_rename=*/ false);
+        }
+        transaction.commit(lock);
+    }
+    catch (...)
+    {
+        /// Not `rollback`: it would leave outdated parts behind, and they would refuse the next attempt with the same parts.
+        removePartsFromWorkingSetImmediatelyAndSetTemporaryState(
+            DataPartsVector(transaction.precommitted_parts.begin(), transaction.precommitted_parts.end()), lock);
+        transaction.clear();
+        throw;
+    }
+
+    /// The covered ones are outdated by now.
+    DataPartsVector rest;
+    for (const auto & part : removed)
+        if (part->getState() == DataPartState::Active)
+            rest.push_back(part);
+    if (!rest.empty())
+        removePartsFromWorkingSet(/*txn=*/ nullptr, rest, /*clear_without_timeout=*/ false, lock);
 }
 
 void MergeTreeData::removePartsFromWorkingSet(
