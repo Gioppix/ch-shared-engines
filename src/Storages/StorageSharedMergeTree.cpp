@@ -1,6 +1,7 @@
 #include <Storages/StorageSharedMergeTree.h>
 
 #include <Backups/RestorerFromBackup.h>
+#include <Core/BackgroundSchedulePool.h>
 #include <Core/ServerSettings.h>
 #include <Core/ServerUUID.h>
 #include <Core/Settings.h>
@@ -189,12 +190,15 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     initializeDirectoriesAndFormatVersion(relative_data_path_, /*attach=*/ true, /*date_column_name=*/ "");
     loadDataParts(/*skip_sanity_checks=*/ false, /*expected_parts=*/ {});
 
+    definition_task = getContext()->getSchedulePool()->createTask(
+        table_id_, table_id_.getFullTableName() + " (StorageSharedMergeTree, definition)", [this] { writeDefinition(); });
+    definition_task->deactivate();
     updater = std::make_unique<SharedMergeTreePartsUpdater>(*this, table_id_, getContext());
     session = std::make_unique<SharedMergeTreeSession>(
         getContext(), table_id_, getIdentity(zookeeper_info, table_id_, getContext()),
         SharedMergeTreeSession::Callbacks
         {
-            .check_table = [this](const auto & table) { checkTable(table); },
+            .check_table = [this](const auto & table, bool is_create) { checkTable(table, is_create); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
             .resume = [this](const auto & joined) { return updater->resume(joined); },
@@ -317,7 +321,7 @@ SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
     return definition;
 }
 
-void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult & table) const
+void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult & table, bool is_create) const
 {
     const auto & marker = table.table->getMarker();
     const auto & registry = table.table->getRegistry();
@@ -348,7 +352,10 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
         || object.root_id != marker.root_id || object.shards != marker.shards)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} describes another table than the one at {}", path, zookeeper_info.path);
 
-    /// Strict, since the structure of a table cannot change yet.
+    /// An older replica can have missed an `ALTER`. It takes the structure from Keeper, see `applySchema`.
+    if (!is_create)
+        return;
+
     const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
     const auto columns = ColumnsDescription::parse(table.columns);
     const auto metadata = ReplicatedMergeTreeTableMetadata::parseAndNormalize(
@@ -379,6 +386,8 @@ void StorageSharedMergeTree::startup()
 
     updater->start();
     session->start();
+    /// A join can have changed the definition already.
+    definition_task->activateAndSchedule();
     background_operations_assignee.start();
 }
 
@@ -386,6 +395,9 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
 {
     std::lock_guard lock(shutdown_mutex);
     shutdown_called = true;
+    /// Whoever stops the table holds its `DDLGuard`. The task sees the flag while it waits for that.
+    if (definition_task)
+        definition_task->deactivate();
 
     merger_mutator.merges_blocker.cancelForever();
     stopMerges([](const auto &) { return true; });

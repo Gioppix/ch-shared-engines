@@ -1389,6 +1389,22 @@ SharedMergeTreeKeeper::TokenView SharedMergeTreeKeeper::readTokens(
     return result;
 }
 
+std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::createAttempt(
+    std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const AttemptID & fence, const String & type) const
+{
+    auto session = client->getKeeper();
+    if (!session || session->expired())
+        throw Coordination::Exception(Error::ZSESSIONEXPIRED);
+    const auto path = joinZooKeeperPath(tablePath(), "attempts", fence.toString());
+    Requests ops{
+        checkEpoch(joined),
+        makeCreateRequest(path, serializeRecord(SharedMergeTree::Attempt{type, time(nullptr), {}}), zkutil::CreateMode::Ephemeral)};
+    Responses responses;
+    auto code = tryWrite(*session, ops, responses);
+    zkutil::KeeperMultiException::check(code, ops, responses);
+    return adoptFence(std::move(client), std::move(session), joined, path);
+}
+
 std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, SharedMergeTreeKeeper::ExistingToken> SharedMergeTreeKeeper::allocateInsert(
     std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition,
     const TokenHashes & absent) const
@@ -1481,7 +1497,7 @@ SharedMergeTreeKeeper::Commit::~Commit() noexcept
 }
 
 SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
-    const LogEntry & entry, Floor floor_, const Requests & extra, const TokenView * tokens)
+    const LogEntry & entry, Floor floor_, const Requests & extra, const TokenView * tokens, std::optional<Int32> metadata_version)
 {
     if (state != State::Allocated || floor_.position < -1 || !floor_.pin)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid SharedMergeTree commit state or floor");
@@ -1520,7 +1536,15 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
     const size_t fence_index = ops.size();
     ops.emplace_back(makeRemoveRequest(fence, -1));
     if (kind == Kind::Block)
-        ops.emplace_back(makeCheckRequest(table + "/metadata", entry.added.front().part.metadata_version));
+    {
+        const auto written_version = entry.added.front().part.metadata_version;
+        if (metadata_version && *metadata_version < written_version)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "The part {} was written with the metadata version {}, which is newer than {}",
+                entry.added.front().part.name, written_version, *metadata_version);
+        metadata_version = metadata_version.value_or(written_version);
+    }
+    if (metadata_version)
+        ops.emplace_back(makeCheckRequest(table + "/metadata", *metadata_version));
 
     const size_t first_input = ops.size();
     for (const auto & part : entry.removed)

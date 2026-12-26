@@ -306,8 +306,9 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
             /// Keeper was restored from an older snapshot, the entry can be missing there, and this proves nothing.
             if (insert && insert->mayBeCommitted())
                 sequence = resolve(*insert, *joined->keeper);
-            if (!sequence)
-                sequence = send(new_part, *joined, record, small_files, insert);
+            /// Again only if the table was altered in the meantime and the part is good all the same.
+            while (!sequence)
+                sequence = send(new_part, joined, record, small_files, insert);
         });
     }
     catch (...)
@@ -347,10 +348,11 @@ std::optional<Int64> SharedMergeTreeSink::resolve(SharedMergeTreeKeeper::Insert 
     return insert.resolve(keeper);
 }
 
-Int64 SharedMergeTreeSink::send(
-    NewPart & new_part, const SharedMergeTreeSession::Joined & joined, PartRecord & record, const std::optional<String> & small_files,
+std::optional<Int64> SharedMergeTreeSink::send(
+    NewPart & new_part, const SharedMergeTreeSession::JoinedPtr & joined_ptr, PartRecord & record, const std::optional<String> & small_files,
     std::unique_ptr<SharedMergeTreeKeeper::Insert> & insert)
 {
+    const auto & joined = *joined_ptr;
     auto & part = new_part.temp_part->part;
     auto & attempt = *new_part.attempt;
 
@@ -394,7 +396,7 @@ Int64 SharedMergeTreeSink::send(
     storage.updater->addLocalPart(attempt.uid(), part);
     attempt.setSent();
     /// Throws only if nothing was sent.
-    const auto result = insert->send(entry, storage.updater->pinFloor());
+    const auto result = insert->send(entry, storage.updater->pinFloor(), /*extra=*/ {}, /*tokens=*/ nullptr, checked_metadata_version);
     fiu_do_on(FailPoints::smt_insert_memory_limit_after_commit, { CurrentMemoryTracker::injectFault(); });
 
     if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
@@ -416,6 +418,18 @@ Int64 SharedMergeTreeSink::send(
     /// The fence is gone together with the session that has created it, so the next one gets a new fence.
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Fence)
         throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED, "The block number at {} is not reserved any more", refused.path);
+    if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Metadata)
+    {
+        const auto query_status = context->getProcessListElement();
+        checked_metadata_version = storage.getMetadataVersionForCommit(joined_ptr, *metadata_snapshot, [&]
+        {
+            if (query_status)
+                query_status->checkTimeLimit();
+        });
+        LOG_DEBUG(storage.log, "The table was altered while the part {} was written. It is committed with the metadata version {}",
+            part->name, *checked_metadata_version);
+        return {};
+    }
     throw Coordination::Exception(refused.code, "Keeper has refused it at the path {}", refused.path);
 }
 

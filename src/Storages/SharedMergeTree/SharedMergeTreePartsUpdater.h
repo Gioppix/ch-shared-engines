@@ -46,6 +46,14 @@ public:
         MergeTreeData::DataPartPtr part;
     };
 
+    /// The structure of the table as it is written in Keeper. The definition on each server is a copy.
+    struct Schema
+    {
+        String metadata;
+        String columns;
+        Int32 version = 0;
+    };
+
     /// The parts of the table after the entry `position`.
     struct Snapshot
     {
@@ -188,6 +196,7 @@ private:
     {
         Int64 position = -1;
         String last_entry_id;
+        Schema schema;
         TrackedParts parts;
     };
 

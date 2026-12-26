@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <IO/PackedFilesHead.h>
 #include <Storages/MergeTree/IReplicatedMergeTree.h>
 #include <Storages/MergeTree/MergeTreeData.h>
@@ -158,8 +159,37 @@ private:
     void checkDefinition(const StorageInMemoryMetadata & metadata_, const MergeTreeSettings & settings) const;
 
     SharedMergeTreeSession::Definition getDefinition() const;
-    /// Throws if this server would read another place than the other replicas, or with another structure.
-    void checkTable(const SharedMergeTreeKeeper::OpenResult & table) const;
+    /// Throws if this server would read another place than the other replicas, or if a new replica has another structure.
+    void checkTable(const SharedMergeTreeKeeper::OpenResult & table, bool is_create) const;
+
+    using CheckCancelled = SharedMergeTreePartsUpdater::CheckCancelled;
+    using Schema = SharedMergeTreePartsUpdater::Schema;
+    struct SchemaChange
+    {
+        StorageInMemoryMetadata metadata;
+        /// False if only comments differ.
+        bool has_changed = false;
+    };
+    /// The metadata in memory after `schema` is applied. The settings and the comment of the table stay. Throws if this server
+    /// cannot read it, or if it differs in something that no `ALTER` can change.
+    SchemaChange getMetadataWithSchema(const Schema & schema, const StorageMetadataPtr & current) const;
+    void checkSchema(const Schema & schema) const;
+    /// Called only by the updater, in the order of the log. With `is_new` it comes from an `alter` entry, otherwise from a join.
+    void applySchema(const Schema & schema, bool is_new);
+    /// Writes the definition of the table on this server after it was changed in memory by `applySchema`.
+    void writeDefinition();
+
+    /// Settings and comments belong to this server only.
+    void alterLocally(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder);
+    void alterSchema(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard);
+    /// Commits the entry and returns its number.
+    Int64 commitAlter(const SharedMergeTreeSession::JoinedPtr & joined, const Schema & schema, const CheckCancelled & check_cancelled);
+    /// For `alter_sync = 2`: until all replicas that are alive have applied the entry.
+    void waitForActiveReplicas(Int64 entry, const CheckCancelled & check_cancelled) const;
+    /// For a part that was written with `written_with`, if the table was altered since. Returns the version with which it can be
+    /// committed all the same, or throws.
+    Int32 getMetadataVersionForCommit(
+        const SharedMergeTreeSession::JoinedPtr & joined, const StorageInMemoryMetadata & written_with, const CheckCancelled & check_cancelled);
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
 
@@ -188,7 +218,6 @@ private:
     /// meaning here, because a part never comes back. Returns whether there are removed parts that are still used.
     bool removeUnusedParts();
 
-    using CheckCancelled = SharedMergeTreePartsUpdater::CheckCancelled;
 
     /// What a merge in one partition can be selected from. All of it was read in the session of `joined`, see section 9 of
     /// `ARCHITECTURE.md` for the order.
@@ -277,6 +306,15 @@ private:
     StoragePolicyPtr overlay_policy;
     DiskObjectStoragePtr overlay_disk;
     std::shared_ptr<SharedMergeTreePartDirectories> part_directories;
+
+    /// Whoever changes the metadata in memory reads the current one, changes it and publishes it under this mutex. Taken before the
+    /// lock of the parts. An `ALTER` of another replica must not wait for a lock of a statement, because the statement can wait for it.
+    std::mutex metadata_mutex;
+    std::condition_variable definition_written;
+    /// Raised by each change that has to be written to the definition on this server.
+    UInt64 schema_generation = 0;
+    UInt64 written_generation = 0;
+    BackgroundSchedulePoolTaskHolder definition_task;
 
     std::mutex shutdown_mutex;
     std::atomic<bool> shutdown_called = false;

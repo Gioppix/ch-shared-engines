@@ -155,7 +155,8 @@ SharedMergeTreePartsUpdater::TrackedPartPtr SharedMergeTreePartsUpdater::track(c
 
 void SharedMergeTreePartsUpdater::checkSupported(Int64 number, const LogEntry & entry)
 {
-    if (entry.metadata || entry.columns || entry.mutation || !entry.forget_mutations.empty() || entry.cross || !entry.detached.empty())
+    /// The codec has checked that only an `alter` entry has a structure.
+    if (entry.mutation || !entry.forget_mutations.empty() || entry.cross || !entry.detached.empty())
         throw Exception(ErrorCodes::NOT_IMPLEMENTED,
             "The log entry {} of the type '{}' was written by a newer version, and this version cannot apply it", number, entry.type);
 }
@@ -198,18 +199,27 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
     const auto & table = *joined_.table;
 
     /// All of these are read under one lock of Keeper, so they show one state.
-    auto lists = joined_.keeper->getChildren(Strings{table.partsPath(), table.logPath(), table.detachedPath(), table.mutationsPath()});
-    if (!lists[2].names.empty() || !lists[3].names.empty())
+    const auto responses = joined_.keeper->multi({
+        zkutil::makeListRequest(table.partsPath()),
+        zkutil::makeListRequest(table.logPath()),
+        zkutil::makeListRequest(table.detachedPath()),
+        zkutil::makeListRequest(table.mutationsPath()),
+        zkutil::makeGetRequest(table.metadataPath()),
+        zkutil::makeGetRequest(table.columnsPath())});
+    auto get_names = [&](size_t i) -> const auto & { return dynamic_cast<const Coordination::ListResponse &>(*responses.at(i)).names; };
+    auto get_node = [&](size_t i) -> const auto & { return dynamic_cast<const Coordination::GetResponse &>(*responses.at(i)); };
+    if (!get_names(2).empty() || !get_names(3).empty())
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The table at {} has detached parts or mutations, which this version cannot read", table.tablePath());
-    if (lists[1].names.empty())
+    if (get_names(1).empty())
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The log of the table at {} is empty", table.tablePath());
 
     LoadedState state;
-    for (const auto & name : lists[1].names)
+    state.schema = {get_node(4).data, get_node(5).data, get_node(4).stat.version};
+    for (const auto & name : get_names(1))
         state.position = std::max(state.position, SharedMergeTreeKeeper::parseLogName(name));
     state.last_entry_id = parseRecord<LogEntry>(joined_.keeper->get(table.logPath(state.position))).id;
 
-    const auto & names = lists[0].names;
+    const auto & names = get_names(0);
     NameSet missing;
     for (size_t begin = 0; begin < names.size(); begin += parts_in_one_read)
     {
@@ -218,10 +228,10 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
         for (size_t i = begin; i < end; ++i)
             paths.push_back(table.partsPath() + "/" + names[i]);
 
-        auto responses = joined_.keeper->tryGet(paths);
+        auto records = joined_.keeper->tryGet(paths);
         for (size_t i = begin; i < end; ++i)
         {
-            const auto & response = responses[i - begin];
+            const auto & response = records[i - begin];
             if (response.error == Error::ZNONODE)
             {
                 missing.insert(names[i]);
@@ -263,6 +273,8 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
                 if (!state.parts.emplace(info, std::move(part)).second)
                     throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} adds the part {} again", number, added.part.name);
             }
+            if (entry.type == "alter")
+                state.schema = {*entry.metadata, *entry.columns, *entry.metadata_version};
             state.position = number;
             state.last_entry_id = entry.id;
         }
@@ -272,6 +284,9 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
     if (!missing.empty())
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "{} parts, for example {}, have disappeared from the table at {} without a log entry", missing.size(), *missing.begin(), table.tablePath());
+
+    /// If this server cannot read the structure, the table stays readonly with this reason.
+    storage.checkSchema(state.schema);
 
     std::lock_guard apply_lock(apply_mutex);
     loaded = std::move(state);
@@ -304,6 +319,8 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         LOG_DEBUG(log, "Read {} parts at the log entry {}: {} are new, {} are gone",
             loaded.parts.size(), loaded.position, added.size(), removed.size());
 
+        /// No part becomes visible before the structure that it was written with.
+        storage.applySchema(loaded.schema, /*is_new=*/ false);
         change(std::move(added), removed, {loaded.position, loaded.last_entry_id});
         /// These belong to the earlier epoch, and that one does not protect anything any more.
         removed_parts_in_use.clear();
@@ -584,6 +601,12 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
 
     LOG_TRACE(log, "Applying the log entry {} of the type '{}' from the replica {}: {} parts are added, {} are removed",
         number, entry.type, entry.replica, added.size(), removed.size());
+    if (entry.type == "alter")
+    {
+        storage.applySchema({*entry.metadata, *entry.columns, *entry.metadata_version}, /*is_new=*/ true);
+        /// A statement can wait until all replicas have applied it.
+        next_position_write = 0;
+    }
     change(std::move(added), removed, {number, entry.id});
     /// Nothing can fail between these two, so no running merge misses that its sources are gone.
     storage.onApplied(entry);

@@ -397,9 +397,12 @@ public:
         /// Raise the acknowledged minimum to the committed sequence before
         /// returning success. An unknown outcome keeps the floor pinned.
         /// Creates each token of the entry. One that is `Void` in `tokens` is replaced.
+        /// The commit is refused with the reason `Metadata` if the table does not have `metadata_version`. Without it, an insert
+        /// checks the version of its part, and nothing else is checked. A higher version than the one of the part means that the
+        /// caller has looked at everything that has happened in between, which this function cannot know.
         CommitResult send(
             const SharedMergeTree::LogEntry & entry, Floor floor_, const Coordination::Requests & extra = {},
-            const TokenView * tokens = nullptr);
+            const TokenView * tokens = nullptr, std::optional<Int32> metadata_version = {});
 
         /// Only after an unknown send. Hand off this object, even on query
         /// cancellation. Returns the sequence if committed, nullopt if absent,
@@ -452,6 +455,11 @@ public:
         String id;
         Floor floor{-1, {}};
     };
+
+    /// The fence of a commit without a block number.
+    std::unique_ptr<Commit> createAttempt(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,
+        const String & type) const;
 
     /// Adopt a confirmed fence together with the session that created it.
     /// The caller owns it until this returns. For a job the caller must compare

@@ -84,8 +84,8 @@ public:
     /// How the storage takes part in joining.
     struct Callbacks
     {
-        /// Throws if the definition or the disk of this server does not fit the table.
-        std::function<void(const SharedMergeTreeKeeper::OpenResult &)> check_table;
+        /// Throws if the disk of this server does not fit the table, or for a new replica its definition.
+        std::function<void(const SharedMergeTreeKeeper::OpenResult &, bool is_create)> check_table;
         /// Reads the parts in the new epoch. Returns the number of the last entry of the log that they contain.
         std::function<Int64(const Joined &)> load;
         /// The parts that were loaded become the parts of the table. Called before anybody else gets the new epoch.

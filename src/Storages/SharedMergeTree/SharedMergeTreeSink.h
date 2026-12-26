@@ -47,9 +47,10 @@ private:
     /// Returns the number of the log entry.
     Int64 commit(NewPart & new_part);
     /// Sends the part once, with a new block number, and returns the number of its log entry. Throws if it was not inserted, and also
-    /// if nobody knows. In that case `insert` has to be resolved before anything else is sent.
-    Int64 send(
-        NewPart & new_part, const SharedMergeTreeSession::Joined & joined, SharedMergeTree::PartRecord & record,
+    /// if nobody knows. In that case `insert` has to be resolved before anything else is sent. Returns nothing if the table was altered
+    /// since the part was written, but the part is still good: then it can be sent again.
+    std::optional<Int64> send(
+        NewPart & new_part, const SharedMergeTreeSession::JoinedPtr & joined, SharedMergeTree::PartRecord & record,
         const std::optional<String> & small_files, std::unique_ptr<SharedMergeTreeKeeper::Insert> & insert);
     /// Returns nothing if the request was not committed and never will be. Throws if this is still unknown.
     static std::optional<Int64> resolve(SharedMergeTreeKeeper::Insert & insert, zkutil::ZooKeeper & keeper);
@@ -70,6 +71,8 @@ private:
     /// Evaluated on the thread of the query, and thrown when the sink starts.
     std::exception_ptr too_many_parts_exception;
     bool has_consumed = false;
+    /// If the table was altered since the query has begun: the newest version for which the parts of this query were found good.
+    std::optional<Int32> checked_metadata_version;
     std::vector<NewPart> delayed_parts;
 };
 

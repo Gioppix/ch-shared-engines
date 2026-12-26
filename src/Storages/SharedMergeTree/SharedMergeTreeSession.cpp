@@ -375,7 +375,7 @@ void SharedMergeTreeSession::createOrJoin(
                 std::rethrow_exception(opened.error);
         }
 
-        callbacks.check_table(opened);
+        callbacks.check_table(opened, /*is_create=*/ true);
         rememberFirstLook(opened);
 
         auto mode = JoinMode::Create;
@@ -850,7 +850,7 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
                 .ends_by_itself = true};
     }
 
-    callbacks.check_table(opened);
+    callbacks.check_table(opened, /*is_create=*/ false);
     if (const auto pause_ms = join(keeper, std::move(opened), mode, ownership.observation))
         return describePause(*pause_ms);
     return {};

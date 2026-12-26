@@ -1,17 +1,27 @@
 #include <Storages/StorageSharedMergeTree.h>
 
+#include <Core/BackgroundSchedulePool.h>
+#include <Core/Settings.h>
 #include <Databases/DatabasesCommon.h>
 #include <Databases/IDatabase.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/ProcessList.h>
 #include <Parsers/ASTSetQuery.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
+#include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/Statistics/Statistics.h>
+#include <base/sleep.h>
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/Jemalloc.h>
 #include <Common/JemallocMergeTreeArena.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Common/logger_useful.h>
 
 
 /// `ALTER` of a `SharedMergeTree`.
@@ -21,8 +31,20 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
+    extern const int CANNOT_ASSIGN_ALTER;
+    extern const int CORRUPTED_DATA;
+    extern const int KEEPER_EXCEPTION;
+    extern const int METADATA_MISMATCH;
     extern const int READONLY_SETTING;
+    extern const int TABLE_IS_READ_ONLY;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
+}
+
+namespace FailPoints
+{
+    extern const char smt_alter_pause_before_commit[];
 }
 
 namespace MergeTreeSetting
@@ -30,20 +52,65 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsString disk;
     extern const MergeTreeSettingsUInt64 index_granularity;
     extern const MergeTreeSettingsUInt64 index_granularity_bytes;
+    extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
     extern const MergeTreeSettingsBool share_nested_offsets;
     extern const MergeTreeSettingsString storage_policy;
 }
 
+namespace Setting
+{
+    extern const SettingsBool allow_suspicious_primary_key;
+    extern const SettingsUInt64 alter_sync;
+    extern const SettingsBool materialize_ttl_after_modify;
+}
+
+using SharedMergeTree::LogEntry;
+using SharedMergeTree::Position;
+
+namespace
+{
+
+constexpr UInt64 min_retry_ms = 100;
+constexpr UInt64 max_retry_ms = 1000;
+constexpr UInt64 definition_retry_ms = 1000;
+
+/// All TTL expressions of the table and of its columns.
+Strings getTTLs(const StorageInMemoryMetadata & metadata)
+{
+    Strings result;
+    if (const auto & ttl = metadata.getTableTTLs().definition_ast)
+        result.push_back(" " + ttl->formatWithSecretsOneLine());
+    for (const auto & [column, ttl] : metadata.getColumns().getColumnTTLs())
+        result.push_back(column + " " + ttl->formatWithSecretsOneLine());
+    std::ranges::sort(result);
+    return result;
+}
+
+bool isLocal(const AlterCommand & command)
+{
+    return command.isSettingsAlter() || command.isCommentAlter();
+}
+
+}
+
 void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const
 {
-    if (!commands.areNonReplicatedAlterCommands())
-        throwNotImplemented("ALTER, except of settings and comments,");
-
     MergeTreeData::checkAlterIsPossible(commands, query_context);
 
     const auto old_settings = getSettings();
-    auto new_settings = getDefaultSettings();
     const auto old_metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    if (!commands.areNonReplicatedAlterCommands())
+    {
+        if (query_context->getZooKeeperMetadataTransaction())
+            throwNotImplemented("ALTER of the structure in a Replicated database");
+        const auto mutation_commands = commands.getMutationCommands(
+            *old_metadata, query_context->getSettingsRef()[Setting::materialize_ttl_after_modify], query_context,
+            /*with_alters=*/ false, (*old_settings)[MergeTreeSetting::share_nested_offsets]);
+        if (!mutation_commands.empty())
+            throwNotImplemented("ALTER that changes existing parts");
+    }
+
+    auto new_settings = getDefaultSettings();
     StorageInMemoryMetadata new_metadata = *old_metadata;
     commands.apply(new_metadata, query_context, (*old_settings)[MergeTreeSetting::share_nested_offsets], new_settings.get());
     if (const auto changes = new_metadata.getSettingsChanges())
@@ -64,26 +131,20 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands
 }
 
 void StorageSharedMergeTree::alter(
-    const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & /*ddl_guard*/)
+    const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::alter");
+    if (commands.areNonReplicatedAlterCommands())
+        alterLocally(commands, query_context, table_lock_holder);
+    else
+        alterSchema(commands, query_context, table_lock_holder, ddl_guard);
+}
 
-    /// Settings and comments belong to this server only, as in `ReplicatedMergeTree`. So this works without Keeper too.
-    if (!commands.areNonReplicatedAlterCommands())
-        throwNotImplemented("ALTER, except of settings and comments,");
-
+void StorageSharedMergeTree::alterLocally(
+    const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder)
+{
+    /// As in `ReplicatedMergeTree`. So this works without Keeper too.
     const auto table_id = getStorageID();
-    const auto old_settings = getSettings();
-    const auto old_metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
-    StorageInMemoryMetadata new_metadata = *old_metadata;
-
-    removeImplicitStatistics(new_metadata.columns);
-    const auto default_settings = getDefaultSettings();
-    commands.apply(new_metadata, query_context, (*old_settings)[MergeTreeSetting::share_nested_offsets], default_settings.get());
-    const auto statistics_types = getNewImplicitStatisticsTypes(new_metadata, *old_settings).first;
-    addImplicitStatistics(new_metadata.columns, statistics_types);
-    checkMetadataDoesNotExceedMaxQuerySize(table_id, new_metadata, query_context);
-
     auto publish = [&](const StorageInMemoryMetadata & metadata, bool run_sanity_checks)
     {
         {
@@ -94,20 +155,377 @@ void StorageSharedMergeTree::alter(
         changeSettings(metadata.getSettingsChanges(), table_lock_holder, run_sanity_checks);
     };
 
+    StorageInMemoryMetadata old_metadata;
+    StorageInMemoryMetadata new_metadata;
+    bool is_published = false;
     try
     {
-        publish(new_metadata, /*run_sanity_checks=*/ true);
+        {
+            std::lock_guard lock(metadata_mutex);
+            const auto old_settings = getSettings();
+            const auto current = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+            old_metadata = *current;
+            new_metadata = old_metadata;
+            removeImplicitStatistics(new_metadata.columns);
+            const auto default_settings = getDefaultSettings();
+            commands.apply(new_metadata, query_context, (*old_settings)[MergeTreeSetting::share_nested_offsets], default_settings.get());
+            const auto statistics_types = getNewImplicitStatisticsTypes(new_metadata, *old_settings).first;
+            addImplicitStatistics(new_metadata.columns, statistics_types);
+            checkMetadataDoesNotExceedMaxQuerySize(table_id, new_metadata, query_context);
+
+            is_published = true;
+            publish(new_metadata, /*run_sanity_checks=*/ true);
+        }
+        /// If an `ALTER` of another replica was applied since, `writeDefinition` writes the newer structure after this.
         DatabaseCatalog::instance().getDatabase(table_id.database_name)->alterTable(
             query_context, table_id, new_metadata, /*validate_new_create_query=*/ true);
     }
     catch (...)
     {
-        publish(*old_metadata, /*run_sanity_checks=*/ false);
+        if (is_published)
+        {
+            std::lock_guard lock(metadata_mutex);
+            const auto current = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+            /// The structure of a newer entry stays.
+            if (current->getMetadataVersion() != old_metadata.getMetadataVersion())
+            {
+                const auto old_changes = old_metadata.getSettingsChanges();
+                const auto old_comment = old_metadata.comment;
+                old_metadata = *current;
+                old_metadata.setComment(old_comment);
+                old_metadata.setSettingsChanges(old_changes);
+            }
+            publish(old_metadata, /*run_sanity_checks=*/ false);
+        }
         throw;
     }
 
     /// The settings can have allowed merges, or other ones.
     background_operations_assignee.trigger();
+}
+
+void StorageSharedMergeTree::alterSchema(
+    const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard)
+{
+    const auto & query_settings = query_context->getSettingsRef();
+    const auto query_status = query_context->getProcessListElementSafe();
+    auto check_cancelled = [&]
+    {
+        if (query_status)
+            query_status->checkTimeLimit(OverflowMode::THROW);
+        if (shutdown_called)
+            throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
+    };
+
+    const auto joined = session->getJoined();
+    updater->waitForHead(joined, check_cancelled);
+
+    /// The interpreter has checked the commands against the metadata that the query saw first. They must not be applied to another one.
+    const auto checked_metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ false);
+    const auto old_metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    if (checked_metadata->getMetadataVersion() != old_metadata->getMetadataVersion())
+        throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
+            "The table was altered by another query in the meantime (metadata version {}, but this query was checked against {}). Repeat the query",
+            old_metadata->getMetadataVersion(), checked_metadata->getMetadataVersion());
+
+    /// Both keep that they are prepared.
+    auto schema_commands = commands;
+    std::erase_if(schema_commands, isLocal);
+    auto local_commands = commands;
+    std::erase_if(local_commands, std::not_fn(isLocal));
+
+    const auto settings = getSettings();
+    const auto default_settings = getDefaultSettings();
+    auto new_metadata = std::make_shared<StorageInMemoryMetadata>(*old_metadata);
+    /// What depends on the settings of this server is not in Keeper.
+    removeImplicitStatistics(new_metadata->columns);
+    const auto old_columns = new_metadata->columns.toString(/*include_comments=*/ true);
+    schema_commands.apply(*new_metadata, query_context, (*settings)[MergeTreeSetting::share_nested_offsets], default_settings.get());
+    if (!query_settings[Setting::allow_suspicious_primary_key] && sortingKeyChanged(old_metadata->sorting_key, new_metadata->sorting_key))
+        verifySortingKey(new_metadata->sorting_key);
+
+    const ReplicatedMergeTreeTableMetadata old_text(*this, old_metadata);
+    ReplicatedMergeTreeTableMetadata new_text(*this, new_metadata);
+    /// No `ALTER` changes these. The text of the primary key would be another one after `MODIFY ORDER BY`, although the key is the same.
+    new_text.primary_key = old_text.primary_key;
+    new_text.partition_key = old_text.partition_key;
+    const Schema schema{
+        .metadata = new_text.toString(),
+        .columns = new_metadata->columns.toString(/*include_comments=*/ true),
+        .version = old_metadata->getMetadataVersion() + 1};
+
+    /// For example, `ADD COLUMN IF NOT EXISTS` can have nothing to do.
+    std::optional<Int64> entry;
+    if (schema.metadata != old_text.toString() || schema.columns != old_columns)
+    {
+        /// This is what every replica will do with it. Nobody could apply an entry that cannot be read.
+        const auto change = getMetadataWithSchema(schema, old_metadata);
+        checkDefinition(change.metadata, *settings);
+        checkMetadataDoesNotExceedMaxQuerySize(getStorageID(), change.metadata, query_context);
+        entry = commitAlter(joined, schema, check_cancelled);
+    }
+
+    if (!local_commands.empty())
+    {
+        /// They can name a new column.
+        if (entry)
+            updater->waitForEntry(*entry, check_cancelled);
+        alterLocally(local_commands, query_context, table_lock_holder);
+    }
+
+    /// `writeDefinition` needs the guard, and other statements do not have to wait for the rest.
+    table_lock_holder.unlock();
+    ddl_guard.reset();
+    if (!entry)
+        return;
+
+    updater->waitForEntry(*entry, check_cancelled);
+    const auto alter_sync = query_settings[Setting::alter_sync].value;
+    if (alter_sync)
+    {
+        std::unique_lock lock(metadata_mutex);
+        const auto generation = schema_generation;
+        while (written_generation < generation)
+        {
+            check_cancelled();
+            definition_written.wait_for(lock, std::chrono::milliseconds(definition_retry_ms));
+        }
+    }
+    if (alter_sync == 2)
+        waitForActiveReplicas(*entry, check_cancelled);
+}
+
+Int64 StorageSharedMergeTree::commitAlter(
+    const SharedMergeTreeSession::JoinedPtr & joined, const Schema & schema, const CheckCancelled & check_cancelled)
+{
+    const auto fence = session->makeFence(*joined);
+    LogEntry entry;
+    entry.type = "alter";
+    entry.epoch = joined->epoch.epoch;
+    entry.id = fence.toString();
+    entry.replica = session->getIdentity().replica;
+    entry.created = time(nullptr);
+    entry.metadata = schema.metadata;
+    entry.columns = schema.columns;
+    entry.metadata_version = schema.version;
+    entry.resolved = joined->attempts->getResolved();
+
+    const auto & table = *joined->table;
+    const auto commit = table.createAttempt(std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper), joined->epoch, fence, entry.type);
+    FailPointInjection::pauseFailPoint(FailPoints::smt_alter_pause_before_commit);
+    const auto result = commit->send(entry, updater->pinFloor(), {
+        zkutil::makeSetRequest(table.metadataPath(), schema.metadata, schema.version - 1),
+        zkutil::makeSetRequest(table.columnsPath(), schema.columns, -1)});
+
+    auto finish = [&](Int64 sequence)
+    {
+        updater->acknowledge(sequence, entry.id);
+        LOG_INFO(log, "Altered the table to the metadata version {} with the log entry {}", schema.version, sequence);
+        return sequence;
+    };
+
+    if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
+        return finish(committed->sequence);
+
+    if (const auto * refused = std::get_if<SharedMergeTreeKeeper::Refused>(&result))
+    {
+        if (refused->extra_index == 0 && refused->code == Coordination::Error::ZBADVERSION)
+            throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER, "Another ALTER of the table was faster. Repeat the query");
+        if (refused->reason == SharedMergeTreeKeeper::Refused::Reason::Epoch)
+        {
+            updater->handleClosedEpoch(*joined);
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                "The table was not altered, because the replica has lost its epoch {}", joined->epoch.epoch);
+        }
+        throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The table was not altered, because Keeper has refused it at the path {}: {}",
+            refused->path, Coordination::errorMessage(refused->code));
+    }
+
+    const auto error = getExceptionMessage(std::get<SharedMergeTreeKeeper::Unknown>(result).error, /*with_stacktrace=*/ false);
+    LOG_INFO(log, "The reply to an ALTER to the metadata version {} was lost: {}", schema.version, error);
+    for (UInt64 retry_ms = min_retry_ms;; retry_ms = std::min(2 * retry_ms, max_retry_ms))
+    {
+        std::optional<Int64> sequence;
+        bool is_known = false;
+        try
+        {
+            check_cancelled();
+            const auto current = session->tryGetJoined();
+            /// After another join, nobody can prove anything about the old epoch any more.
+            if (current && current->epoch.epoch != joined->epoch.epoch)
+                throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The replica has lost its epoch {}", joined->epoch.epoch);
+            if (current)
+            {
+                sequence = commit->resolve(*current->keeper);
+                is_known = true;
+            }
+        }
+        catch (const Coordination::Exception &)
+        {
+            tryLogCurrentException(log, "Still unknown whether an ALTER was committed", LogsLevel::information);
+        }
+        catch (...)
+        {
+            throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+                "Unknown whether the table was altered, because the reply of Keeper was lost: {}. It is not asked any more: {}",
+                error, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+        }
+        if (sequence)
+            return finish(*sequence);
+        if (is_known)
+            throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The table was not altered, because the request to Keeper has failed: {}", error);
+        sleepForMilliseconds(retry_ms);
+    }
+}
+
+void StorageSharedMergeTree::waitForActiveReplicas(Int64 entry, const CheckCancelled & check_cancelled) const
+{
+    while (true)
+    {
+        check_cancelled();
+        const auto joined = session->getJoined();
+        const auto & table = *joined->table;
+        const auto epochs = joined->keeper->getChildren(zkutil::parentZooKeeperPath(table.epochPath(joined->epoch.epoch)));
+
+        Strings paths;
+        for (const auto & epoch : epochs)
+        {
+            paths.push_back(table.activePath(epoch));
+            paths.push_back(table.positionPath(epoch));
+        }
+        /// A replica that is gone, or has no session at the moment, is not waited for.
+        std::optional<String> waits_for;
+        auto nodes = joined->keeper->tryGet(paths);
+        for (size_t i = 0; i < paths.size() && !waits_for; i += 2)
+            if (nodes[i].error == Coordination::Error::ZOK && nodes[i + 1].error == Coordination::Error::ZOK
+                && SharedMergeTree::parseRecord<Position>(nodes[i + 1].data).applied < entry)
+                waits_for = paths[i + 1];
+        if (!waits_for)
+            return;
+
+        /// The watch fires when the position is written or removed. If it was written since, there is no need to wait.
+        const auto event = std::make_shared<Poco::Event>();
+        String data;
+        if (joined->keeper->tryGet(*waits_for, data, /*stat=*/ nullptr, event)
+            && SharedMergeTree::parseRecord<Position>(data).applied < entry)
+            event->tryWait(max_retry_ms);
+    }
+}
+
+StorageSharedMergeTree::SchemaChange StorageSharedMergeTree::getMetadataWithSchema(
+    const Schema & schema, const StorageMetadataPtr & current) const
+{
+    const auto columns = ColumnsDescription::parse(schema.columns);
+    const auto metadata = ReplicatedMergeTreeTableMetadata::parseAndNormalize(
+        schema.metadata, columns, current->add_minmax_index_for_numeric_columns, current->add_minmax_index_for_string_columns, getContext());
+    const auto diff = ReplicatedMergeTreeTableMetadata(*this, current).checkAndFindDiff(
+        metadata, current->columns, current->virtuals, getStorageID().getNameForLogs(), getContext());
+
+    auto current_columns = current->columns;
+    removeImplicitStatistics(current_columns);
+
+    SchemaChange result{
+        .metadata = diff.getNewMetadata(columns, current->virtuals, getContext(), *current),
+        .has_changed = !diff.empty() || columns != current_columns};
+    result.metadata.setMetadataVersion(schema.version);
+    const auto statistics_types = getNewImplicitStatisticsTypes(result.metadata, *getSettings()).first;
+    addImplicitStatistics(result.metadata.columns, statistics_types);
+    return result;
+}
+
+void StorageSharedMergeTree::checkSchema(const Schema & schema) const
+{
+    const auto current = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+    getMetadataWithSchema(schema, current);
+}
+
+void StorageSharedMergeTree::applySchema(const Schema & schema, bool is_new)
+{
+    {
+        std::lock_guard lock(metadata_mutex);
+        const auto current = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+        const auto version = current->getMetadataVersion();
+        /// The structure was applied before, but the rest of the entry has failed.
+        if (is_new && schema.version == version)
+            return;
+        if (is_new && schema.version != version + 1)
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "An ALTER to the metadata version {} follows the version {}", schema.version, version);
+
+        auto change = getMetadataWithSchema(schema, current);
+        if (!is_new && !change.has_changed)
+        {
+            /// Otherwise each restart would undo the comments that were changed only on this server.
+            if (schema.version != version)
+            {
+                change.metadata = *current;
+                change.metadata.setMetadataVersion(schema.version);
+                setInMemoryMetadata(change.metadata);
+            }
+            return;
+        }
+
+        /// It was checked by whoever has written it. A replica must not refuse it because of its own settings.
+        setPropertiesAndResetSerializationHints(change.metadata, *current, /*attach=*/ true);
+        ++schema_generation;
+        LOG_INFO(log, "Changed the metadata version from {} to {}", version, schema.version);
+    }
+    definition_task->schedule();
+}
+
+void StorageSharedMergeTree::writeDefinition()
+{
+    {
+        std::lock_guard lock(metadata_mutex);
+        if (written_generation == schema_generation)
+            return;
+    }
+
+    try
+    {
+        const auto guard = DatabaseCatalog::instance().tryGetDDLGuardForStorage(
+            shared_from_this(), (*getSettings())[MergeTreeSetting::lock_acquire_timeout_for_background_operations],
+            [this] { return !shutdown_called; });
+        if (guard)
+        {
+            StorageInMemoryMetadata metadata;
+            UInt64 generation = 0;
+            {
+                std::lock_guard lock(metadata_mutex);
+                const auto current = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+                metadata = *current;
+                generation = schema_generation;
+            }
+            const auto table_id = getStorageID();
+            DatabaseCatalog::instance().getDatabase(table_id.database_name)->alterTable(
+                getContext(), table_id, metadata, /*validate_new_create_query=*/ false);
+            {
+                std::lock_guard lock(metadata_mutex);
+                written_generation = generation;
+            }
+            definition_written.notify_all();
+            return;
+        }
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot write the definition of the table after an ALTER");
+    }
+    /// After `shutdown` this does nothing. The next start takes the structure from Keeper again.
+    definition_task->scheduleAfter(definition_retry_ms);
+}
+
+Int32 StorageSharedMergeTree::getMetadataVersionForCommit(
+    const SharedMergeTreeSession::JoinedPtr & joined, const StorageInMemoryMetadata & written_with, const CheckCancelled & check_cancelled)
+{
+    updater->waitForHead(joined, check_cancelled);
+    const auto current = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+    /// There is no `ALTER` with a mutation yet. So the part is as good as every older one, except that nobody would apply a new TTL
+    /// to it, and rows can have been removed by the old one.
+    if (getTTLs(written_with) != getTTLs(*current))
+        throw Exception(ErrorCodes::METADATA_MISMATCH,
+            "The TTL of the table was changed during the insert. Repeat the query");
+    return current->getMetadataVersion();
 }
 
 }
