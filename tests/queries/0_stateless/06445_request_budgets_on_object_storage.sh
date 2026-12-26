@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Tags: no-fasttest
-# no-fasttest: needs S3 and Keeper.
+# Tags: zookeeper, no-fasttest, no-shared-merge-tree, no-replicated-database
+# no-fasttest: needs S3.
+# no-shared-merge-tree: the runner would replace the engine here, but each engine has budgets of its own.
+# no-replicated-database: DETACH TABLE and explicit replica names are not allowed there.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -9,7 +11,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # Each request to object storage takes tens of milliseconds and costs money, and all replicas of a table share one
 # Keeper. So the number of requests decides how fast a replicated table on object storage is, but an additional request
 # goes unnoticed on a local S3 server. This test compares the numbers with a budget for each engine. If a change exceeds
-# a budget on purpose, change the budget in the same commit.
+# a budget on purpose, change the budget in the same commit. A change that saves requests should lower the budget.
 
 INSERTS=5
 PARTS=$((INSERTS + 2))
@@ -17,7 +19,8 @@ PARTS=$((INSERTS + 2))
 # Usage: check <table> <engine, with REPLICA for the name of the replica>
 # Reads lines "<step> <writes> <reads> <HEAD and LIST> <Keeper>" with the largest allowed number of requests of all
 # queries of the step together, or "-" for a number that is not checked. HEAD and LIST also count as reads. A budget
-# above 0 also requires at least one request. Otherwise a counter that misses the requests, for example of another thread, would look like a success.
+# above 0 also requires at least one request. Otherwise a counter that misses the requests, for example of another
+# thread, would look like a success.
 function check()
 {
     local table=$1
