@@ -63,7 +63,9 @@ Each live part needs its partition parents. The partition lists under `jobs` and
 
 The checker reads ephemeral merge and mutation jobs in `jobs/<partition>`. It checks the fence and output identifiers and compares the inputs with the target, both in a job and in a retained log entry. A merge consumes one or more disjoint parts in block order in one partition, keeps the two outer endpoints, raises the level and preserves or raises the mutation version. A mutation consumes one part, preserves its blocks and level and raises the mutation version. A job may lose its inputs before it commits. The checker cannot establish that the selector considered every competing operation.
 
-An insert adds one block at level 0 or 1. A lightweight update adds one patch block at level 0. Its mutation suffix is the nonzero block number of the update in the original partition. An attach, replacement or move into a table gives each added regular part a single block with no mutation suffix. A detached part keeps its original name, even if it spans several blocks or has a mutation suffix.
+An insert adds one block at level 0 or 1. A lightweight update adds one patch block at level 0. Its mutation suffix is the nonzero block number of the update in the original partition. These names stay with their uids through removal and retirement, even after the original addition leaves the log.
+
+An attach, replacement or move into a table gives each added regular part a single block with no mutation suffix. The audit checks this shape for live clones and removals from the live set. A detach pairs distinct source names with clones in order. A detached part keeps its original name even in retirement, so it may span several blocks or have a mutation suffix.
 
 The prefix `patch-` identifies a patch part. In every part record, including removal and retirement summaries, a uid of kind `u` requires this prefix and kind `i` excludes it. A merge or mutation (`m`) may produce either kind of part. A detached part cannot be a patch. Only recovery can give a patch a new uid of kind `c`, and this audit requires recovery to be off.
 

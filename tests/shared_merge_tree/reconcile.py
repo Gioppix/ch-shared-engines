@@ -409,6 +409,7 @@ class Audit:
                 if kind == "retired":
                     self.reclaimable[part.uid] = self.k.created[path]
                 if kind == "parts":
+                    part.check_live()
                     ranges[part.info.partition].append((part.info.first, part.info.last, name))
         voids = defaultdict(list)
         partitions = self.k.children(f"{table}/block_numbers")
