@@ -336,9 +336,10 @@ After a restart in the middle of a `DROP TABLE`, the process does not know its e
 
 **Who writes the entry then?** Such a process has no open epoch, but the `close epoch` entry needs an author. It takes a **fresh epoch that never joins**, with the fence id `<fresh>-f0`, and creates `closed_epochs/<fresh>` **in the same multi**, with the checks against repetition of a join (section 8). At most one such multi succeeds, because it removes `epochs/<e>` and `members/<replica>` with their `czxid`. After a lost reply the process reads both again, and takes another fresh epoch if it has to send again. If the earlier epoch is closed already, there is no entry and no author.
 
-**The rule for every log entry:** its author is an epoch that is open or proven closed, so nothing looks like lost writes of Keeper. The multi that appends the entry does one of two things:
+**The rule for every log entry:** its author is an epoch that is open or proven closed, so nothing looks like lost writes of Keeper. The multi that appends the entry does one of three things:
 
 - It checks the own open epoch by `czxid`, like every commit. A process that has joined always does this, also for `SYSTEM DROP REPLICA`, so it cannot write after its epoch was closed.
+- It opens the author's epoch itself. This is a join that closes the earlier epoch of its name: the author is the **new** epoch, whose `epochs/<e>` the same multi creates.
 - It creates `closed_epochs/<author>` for a fresh epoch that never joins. This is for a process without an open epoch: `CREATE` with entry 0, the end of a drop after a restart, and `SYSTEM DROP REPLICA` from a table that is not joined. The epoch with which `CREATE` joins afterwards is another one, because an epoch that is proven closed can never join.
 
 **`SYSTEM DROP REPLICA`** for a replica that is gone removes its name with step 2, also if it is the only one, and refuses if its `active` exists. It never drops the table. A table without replicas can still be joined, and is dropped by joining it and then dropping it. Losing or removing compute nodes, even all of them, never drops a table.
