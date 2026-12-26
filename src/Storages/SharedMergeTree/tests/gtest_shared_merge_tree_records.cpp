@@ -681,12 +681,14 @@ TEST(SharedMergeTreeRecords, MetadataHashOfSmallFiles)
     const auto packed = serializeRecord(checkFixture<LogEntry>(insert_record));
     auto change = [](String text, std::string_view from, std::string_view to)
     {
+        /// Otherwise it could change another line, for example the epoch.
+        EXPECT_EQ(text.find(from), text.rfind(from)) << from;
         return text.replace(text.find(from), from.size(), to);
     };
     /// One damaged copy must not stop the log, because the part can be opened without it. But nobody writes such an entry.
     EXPECT_NO_THROW(checkFixture<LogEntry>(insert_record).added.front().checkSmallFiles());
     for (const auto & [from, to] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
-             {"cdef\n", "cdeg\n"}, {"cdef\n", "cde\n"}, {"metadata hash: 4", "metadata hash: 5"}})
+             {"\\0cdef\n", "\\0cdeg\n"}, {"\\0cdef\n", "\\0cde\n"}, {"metadata hash: 4", "metadata hash: 5"}})
     {
         const auto damaged = parseRecord<LogEntry>(change(packed, from, to));
         EXPECT_THROW(damaged.added.front().checkSmallFiles(), Exception);
