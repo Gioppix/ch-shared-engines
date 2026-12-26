@@ -98,7 +98,7 @@ The table takes the disk of its storage policy, which must be backed by object s
 - **Every record is marked when it is created**, also for files that this server is writing. Whoever chooses the keys owns the deletion, so this belongs to the function from path to key. No local removal ever releases a blob, before or after the commit, and no caller can forget to set the mark.
 - A failed upload still deletes its own blobs: `DiskObjectStorageTransaction::undo` uses its list of written blobs and does not look at the mark. The attempt is then discarded and its uid is never used again. After the disk transaction was committed, a failed attempt is discarded explicitly by key.
 - Blob numbers are given out one after the other. A file that is written twice within one attempt leaves its first blob behind, which no record names. So `own blobs` counts the numbers given out, and deletes go through all numbers, not through the manifest. An attempt with a number whose object was not written must not be committed: the sink compares the numbers given out with the objects written.
-- A file that is stored inline takes no number. The engine always sets `inline_file_max_bytes` to at least 1, so that an empty file is inline too.
+- A file that is stored inline takes no number. The engine always sets `inline_file_max_bytes` to at least 1, so that an empty file is inline too (`WriteBufferInlineOrBlob`). With 0, a key would be taken as soon as the file is opened. Appending is never inline, so the engine does not append to files.
 - `supportZeroCopyReplication` is already `false` for this metadata type, so zero-copy code stays inactive.
 
 ### Keys
@@ -167,7 +167,7 @@ A fence id is `<epoch>-f<counter>`. Each kind of an epoch has its own counter.
 
 **Rule P0.** A path that a commit checks or removes either never recurs, or is never deleted during the incarnation, or is compared by `czxid` with `CheckStat`. A znode version alone is not enough, since a recreated node starts at version 0 again. A multi that relies on the second case also checks `epochs/<e>` or `table-<incarnation>`.
 
-**Limits of the numbers.** Suffixes are `Int64`. They are read as numbers, may have more than 10 digits, and are never compared as strings. Block numbers end at `MergeTreePartInfo::MAX_BLOCK_NUMBER`, which is 2^31 - 1. An allocation above it throws. With 100 inserts a second into one partition that is after about 8 months, so a warning comes at half of it. The way out is a new table and `ATTACH PARTITION FROM`, which gives new numbers.
+**Limits of the numbers.** Suffixes are `Int64`. They are read as numbers, may have more than 10 digits, and are never compared as strings. Block numbers end at `MergeTreePartInfo::MAX_BLOCK_NUMBER`, which is 2^31 - 1. An allocation above it throws. With 100 inserts a second into one partition that is after about 8 months, so a warning comes at half of it. The way out is a new table and `ATTACH PARTITION FROM`, which gives new numbers. It copies every blob in the first version, so there has to be enough time for it after the warning.
 
 **A lost reply to an allocation** leaves a fence that nobody knows. The client ends its session after every lost reply, so the node disappears with the session. Until then it only holds back merges across this gap. The writer takes a new session and allocates again with the same uid.
 
@@ -282,7 +282,9 @@ A token suppresses an insert as long as its rows are in the table. A statement t
 
 Exact for all blocks below its own number:
 
-1. Read the version of `block_numbers/<partition>` and allocate block number `W`. While this fence exists, the merge predicate refuses a range that spans `W`.
+1. Read the version of `block_numbers/<partition>` and allocate block number `W`. While this fence exists, the merge predicate refuses a range that spans `W`. If `W` is 0, with `base` added, nothing can be below it: release the fence and succeed without a commit. After a recovery the first suffix is 0 as well, but `W` is not, and the drop goes on.
+
+   If the partition has no node in `block_numbers`, there may be nothing to drop, or this Keeper node may lag behind. Only a fresh view decides: `sync`, then read the partition node, `table-<incarnation>` and the own epoch in one multi-read of the same session. If the node is still missing, succeed without creating it. If the session changes, start again. `TRUNCATE` lists the partitions in the same way, after `sync`.
 2. Remove each fence below `W` whose operation can add a part: inserts, attached and cloned parts, lightweight updates. Each removal is a multi that checks `table-<incarnation>`. Inserts and clones take a new number above `W` and retry without another upload. A lightweight update runs again, since the rows it read are going away. Fences of mutations and of other drops stay: they add no part, and step 4 decides between drops.
 3. `sync` and apply the log to the head. The list of live parts below `W` is now complete and only merges can change it.
 4. Commit: remove those parts, the patch parts that belong to them, and the fence. Add the void range 0 to `W - 1` at the version from step 1. `ZNONODE` for a part: a merge won, go to 3. `ZBADVERSION`: another drop won, go to 1.
@@ -312,7 +314,7 @@ A backup holds its parts in memory on the replica that reads them, and that repl
 1. **Read** `replicas` with its children and `cversion`, and `replicas/<replica>`. Decide whose name it is, see below.
 2. **Other replicas exist.** One multi: check `table-<incarnation>`, compare the `cversion` of `replicas` with `CheckStat`, close the own epoch (remove `active`, `position` and `epochs/<e>`, create `closed_epochs/<e>`, append a `close epoch` entry), and remove `replicas/<replica>`.
 3. **No other replica exists.** One multi: the same without the comparison, and in addition everything from step 1 of "the table itself is dropped" below. It removes the nodes `replicas` and `epochs`, which Keeper refuses if a join has added a child.
-4. If the multi fails because something changed, start again at 1.
+4. If the multi fails because something changed, start again at 1. Each multi is built only from what step 1 has read: `active` is removed only if it was there, since it is missing after a lost session until the replica has reconnected. Otherwise the same multi would fail again and again.
 
 If two replicas leave at the same time, one of them changes `cversion`, the other fails, reads again and finds that it is the last one. The node `replicas` exists as long as the incarnation, so its `cversion` never starts again.
 
@@ -324,6 +326,8 @@ If two replicas leave at the same time, one of them changes `cversion`, the othe
 After a restart in the middle of a `DROP TABLE`, the process does not know its earlier epoch. Then the epoch in the node is the own one if server **and** table UUID are the own ones. The UUID is needed because a new table can use the same path and name on the same server while the old one still waits to be dropped. A UUID of zeros, as in an `Ordinary` database, proves nothing and never counts as equal.
 
 **`SYSTEM DROP REPLICA`** for a replica that is gone removes its name with step 2, also if it is the only one, and refuses if its `active` exists. It never drops the table. A table without replicas can still be joined, and is dropped by joining it and then dropping it. Losing or removing compute nodes, even all of them, never drops a table.
+
+**An epoch is open or proven closed.** Leaving, `SYSTEM DROP REPLICA` and joining read `epochs/<e>` of the name together with `closed_epochs/<e>` and the list in `closed_epochs`, in one multi-read. If the epoch is in neither, Keeper has lost writes, because every multi that removes the first creates the second. Then the statement throws and changes nothing.
 
 **Closing the epoch of somebody else** (`SYSTEM DROP REPLICA`, a join that takes over a name, a cleaner) never removes `active`. If the owner has reconnected in the meantime, `epochs/<e>` has the child `active` again, and Keeper refuses to remove it. So a replica that is alive always wins. Only a replica that closes its own epoch removes its own `active`.
 
@@ -366,6 +370,10 @@ All in one session. If the session changes, start again.
 
    - The same table on the same server (server and table UUID are equal, and the UUID is not zeros), after a restart or `ATTACH`: always. An `active` node left by the earlier process is then removed in the same multi.
    - Anyone else, `CREATE` included: only if the epoch in the node has no `active` node, after waiting for one session timeout. This lets a new server with an empty disk take the name of one that is gone. Otherwise the statement fails with `REPLICA_ALREADY_EXISTS`, also for a second table on the same server.
+
+   Whoever takes a name whose epoch is **closed** compares `czxid` and `version` of `replicas/<replica>` with `CheckStat` in the same multi. If the epoch is open, removing it already has this effect. So if two servers take the same name at the same time, exactly one succeeds.
+
+   **The new epoch** is made for each join as `sipHash128` of the incarnation and a fresh random UUID, written as 32 hex digits like any other. The incarnation is part of it because `<root>/refs` is global and has no incarnation in its paths. Even if the random part repeats, two tables never get the same epoch. Within one table the following checks find a repetition. The multi also contains `CheckNotExists` for `closed_epochs/<e>`, the list that was read must not contain it, and the version of `closed_epochs` must be the one that was read. The last check is needed because the cleaner may move a node into the list in between, and then neither of the other two would see it. This is meant for cloned virtual machines, whose random generators can repeat. In that case the replica takes another UUID.
 
    So a join either comes before a `DROP TABLE` or a new format, and is seen by it, or fails.
 2. Read `parts`, `detached`, `log`, `mutations`, `metadata` and `epochs/<e>` in one multi-read. Keeper executes the reads of a multi-read under one lock, so they show one state.
@@ -753,9 +761,11 @@ Required: all except `partition` and `minmax` (both absent without a partition k
 **Details of entries**
 
 - `id`: its epoch equals `epoch`. For `insert`, `update`, `attach`, `merge` and `mutate` it is the uid of the one added part. For all others it is a fence id, which is taken from the counter `f` even if the fence is a block number node.
+- Kinds of added parts: `i` in `insert`, `u` in `update`, `m` in `merge` and `mutate`, and `c` in `attach`, `replace`, `move in` and `detach`. `RESTORE` writes `attach` entries, so its parts have the kind `c` with own blobs.
+- A `drop` has at least one `remove` or one `void`.
 - Lists may be empty where the operation allows it: no `token` without deduplication, no `remove` and `void` for `replace` into an empty partition, no `remove` for `DROP PARTITION` of an empty partition (the `void` range is still written), no `void` for `DROP DETACHED`.
 - The id of a mutation is the name of its node, always with 10 digits, also in log entries.
-- All UUIDs are 32 lower-case hex digits: incarnation, epoch, `root id` and `server`.
+- All UUIDs are 32 lower-case hex digits without hyphens: incarnation, epoch, `root id`, `server` and `table uuid`.
 - A `blob` line has the full key, so its shard does not have to be computed. Only the keys of removed or referenced uids are computed, and the number of shards then comes from `<root>/tables` or `<root>/dropped` of the owner's incarnation, which exists as long as it owns a blob. A codec checks the structure of a key. Whether the shard is right is a separate check against that number.
 
 A removal needs no manifest: the keys of the uid are its prefix and the blob numbers from 0 to `own blobs` - 1. That keeps the entry of a merge with 100 sources at about 15 KB (*estimate*).
@@ -773,7 +783,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 
 **Whose keys a record names**
 
-- A file without an object, because it is empty or stored inline, has no `blob` line. It is a `file` line of the manifest, with size 0 or with its bytes. So a part with such a file always has a manifest, also in packed storage.
+- A file without an object, because it is empty or stored inline, has no `blob` line. It is a `file` line of the manifest, with size 0 or with its bytes. So a part with such a file always has a manifest, also in packed storage. An ordinary insert in packed storage is not affected, since all its files are in `data.packed`. Only the files that packed storage writes separately (`files_written_separately` in `DataPartStorageOnDiskPacked.h`) and projections lead to more than one object.
 - The `blob` lines, in the record or in its manifest, name **every** object that holds data of the part, whoever owns it. A clone or a mutation therefore lists the keys of other uids too.
 - A manifest is itself an object of the uid that wrote it. It is written last and has the highest number, `own blobs` - 1. It is counted in `own blobs`, but no `blob` line names it.
 - A clone needs no manifest of its own. Its record may point to the manifest of another uid and then has `own blobs: 0`. The `uid` line inside a manifest is the uid that wrote it, which can differ from the uid of the record.
