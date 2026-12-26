@@ -383,7 +383,8 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
     std::lock_guard lock(shutdown_mutex);
     shutdown_called = true;
 
-    /// Afterwards nobody can ask any more, and the objects would stay.
+    /// Afterwards nobody can ask any more, and the objects would stay. After the time limit no new question begins, but one that has
+    /// begun can still take as long as Keeper needs.
     if (updater)
         updater->resolveCommits(max_resolve_on_shutdown_ms);
     /// Everything here can be repeated, because a late `startup` can overtake the first call.

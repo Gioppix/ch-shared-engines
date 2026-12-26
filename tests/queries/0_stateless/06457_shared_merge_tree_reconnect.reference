@@ -18,7 +18,15 @@
 -- a replica never closes the epoch whose parts it shows. Otherwise it could show them for long after it has lost a reply
 4
 1
+-- if an entry is missing in the log, nobody can ever tell the outcome. The position does not wait for it
+(UNKNOWN_STATUS_OF_INSERT)
+1
+2
+4
+6
+7
+8
 -- a replica that has found lost writes does not close its epoch, because this would make the loss final
 1
 0
-4
+6
