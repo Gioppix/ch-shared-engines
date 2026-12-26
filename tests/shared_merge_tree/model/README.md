@@ -53,18 +53,18 @@ The [design](../../../src/Storages/SharedMergeTree/ARCHITECTURE.md) requires mod
 | Milestone | Default checks | Still needed |
 | --- | --- | --- |
 | M1 and M2, disk and Keeper records | Models assume the specified storage and commit primitives. | Verify key routing, record codecs, transactional guards and version handling against real services. |
-| M3, create and join | `Join`, `ReadFence`, `ReplicaLog`, `LastReplica` | Compare the actual join and restart paths with a consistent log prefix. |
-| M4, sessions and uncertain outcomes | `FailureWindows`, `Recovery`, `Discard`, `LogIdentity` | A commit with several block numbers and a separate `attempts` fence. Race an outstanding position write with resolution and trimming. |
+| M3, create and join | `Join`, `ReadFence`, `ReplicaLog`, `LastReplica`, `TakeName`, `EpochReuse`, `AttachName`, `GuardIdentity` | Compare the actual join and restart paths with a consistent log prefix. |
+| M4, sessions and uncertain outcomes | `FailureWindows`, `Recovery`, `Discard`, `LogIdentity`, `MultiFence`, `PositionOrder` | Compare recovery from unknown outcomes with the real commit builders. |
 | M5, deduplication | `Partition`, `VoidRange`, `TokenRead` | Several tokens in one asynchronous insert and expiry by count or time. |
 | M6 and M9, merges and mutations | `MergeGap`, `Partition`, `Recovery`, `ReplicaLog` | TTL, whole mutation queues, cancellation and schema changes. |
-| M7, cleaning | `LastReplica`, `DropTable`, `Ownership`, `OpenSweep`, `SweepJoin`, `IdleMark`, `CleanSession`, `LogIdentity`, `Drain` | Combine late position writes, a deferred merge, its `in_use` entry and a cleaner. Test the real deletion path with the audit. |
+| M7, cleaning | `LastReplica`, `DropTable`, `Ownership`, `OpenSweep`, `SweepJoin`, `IdleMark`, `CleanSession`, `LogIdentity`, `Drain`, `PositionOrder` | Combine positions with replacement of an epoch in flight. Test the real deletion path with the audit. |
 | M8, references | `Ownership`, `DropTable`, `Drain`, `CleanSession` | Multi-owner parts and mixed copied and referenced files. |
-| M10, partition operations | `Partition`, `VoidRange`, `MergeGap`, `ReplicaLog` | Chunked drops, full attach and replace, cross-table moves with copies and stale reads. |
+| M10, partition operations | `Partition`, `VoidRange`, `MergeGap`, `ReplicaLog`, `DropMissing`, `MultiFence` | Chunked drops, full attach and replace, cross-table moves with copies and stale reads. |
 | M11 and M12, patches and deferred reads | `ReplicaLog`, `ReadFence`, `Drain` | Patch-part dependencies, cache and deferred-switch behavior under load. |
 | M13 and M14, compatibility and operations | `Join` checks the format feature barrier. | Backup, restore, conversion and rolling upgrade tests. |
 | M15, recovery from lost Keeper | Separate experimental suite below | Match the accepted recovery protocol, including repeated losses and concurrent recovery workers. |
 
-Only `FailureWindows` and `Recovery` use the shared fault environment. The other models isolate specific interleavings. A combined check of those protocols under process failures, lost replies, session expiry and slow workers remains open.
+`FailureWindows`, `Recovery` and `MultiFence` use the shared fault environment. The other models isolate specific interleavings. A combined check of those protocols under process failures, lost replies, session expiry and slow workers remains open.
 
 ## Protocol checks
 
@@ -94,6 +94,13 @@ These results do not authorize recovery in layout version 1. The default `Recove
 | [OpenSweep](OpenSweep.tla) | One counter in a continuously open epoch. The sweep lists the candidate before reading the mark. A delayed duplicate upload can arrive after deletion. Is every scheduled deletion safe (I1, I9)? A discarded object must eventually stay absent given weak fairness for mark publication and repeated sweeps (I18). |
 | [Join](Join.tla) | An older binary tries to register while the final replica leaves, a new format feature is enabled or the path is reused (I16). |
 | [LastReplica](LastReplica.tla) | Two original replicas leave and one name may be reused by a different table. Does the last replica drop the table in the same multi, and do the other departures check the parent child version? A delayed second step races a join, insert and administrative removal of the replacement. Its session can reconnect after observation. A closed owner is represented by its last epoch, and a replacement always changes its stat. |
+| [TakeName](TakeName.tla) | Two servers observed the same closed registration. A new owner takes it in place or recreates it at version zero. Does the losing server test both version and creation id? |
+| [EpochReuse](EpochReuse.tla) | One generated epoch id may be a repeat. Can a join miss a closure moving from its own node into the compacted list? |
+| [AttachName](AttachName.tla) | A local restart races removal of its name and a replacement with the same server or the same table UUID. Can `ATTACH` restore a removed registration or mount a different table? |
+| [GuardIdentity](GuardIdentity.tla) | After a drop, nested paths recreate a guard and target at version zero. Can a delayed position write, table operation or cleanup batch affect those paths (P0)? The guard is respectively the epoch, live marker or dropping marker. |
+| [MultiFence](MultiFence.tla) | Two block numbers and a separate attempt fence. A drop can revoke a single block. Test publication, timeout, lost messages, expiry and recovery with at most one reconnect (I5, I19). A retained log is scanned in one step. |
+| [DropMissing](DropMissing.tla) | A partition may be missing, present or restored with a nonzero block base. Can an acknowledged row survive `DROP PARTITION` if a stale node reports absence, including across reconnect (I19)? |
+| [PositionOrder](PositionOrder.tla) | A position request can arrive after a new session reads the position and writes again. Entry 1 merges without changing rows, entry 2 drops the output. The replica can keep serving the inputs. A query may retain either part across the switch. Can a cleaner lose a pin or an unresolved outcome (I1, I12, I13, I20)? |
 | [MergeGap](MergeGap.tla) | Two new allocations above base 10. Can a merged range span an unresolved block (I3)? A probe requires a successful merge after cancellation. |
 | [Discard](Discard.tla) | After proving absence, can the writer both discard and resend the same uid (I5)? A second run of that fault checks for a delete landing after the new commit. |
 | [SweepJoin](SweepJoin.tla) | A new writer joins and publishes during the sweep, or an older detached part exists before the sweeper joins. Can relying on a cached set of detached parts lose data (I1)? The two legacy controls also accept absence as evidence of closure and either list keys late or read a stale epoch list. |
@@ -106,6 +113,8 @@ These results do not authorize recovery in layout version 1. The default `Recove
 | [LogIdentity](LogIdentity.tla) | A Keeper snapshot can lose the tail of a three-entry log. New writes may reuse lost sequence numbers. When the applied and acknowledged positions differ, does comparing both entry identities detect loss before cleaning resumes (I30)? Entries required for comparison are retained here. |
 
 In `Recovery` a worker reads the log in two steps after it tries to remove the job fence. A replacement can close its epoch and allow trimming in between. `SkipFinalEpoch` trusts a negative scan even after closure. `BlindScan` treats a missing batch as proof of absence. Its two checks show both the wrong discard decision and the later deletion of committed data. In `Partition`, a retry must add a row when no previous attempt remains in the expected history. `IgnoreVoid` suppresses the retry after a partition drop.
+
+In `PositionOrder`, the timeout leaves the first write outstanding. `NoCAS` lets it overwrite a newer position after trimming. One check catches a position below an already trimmed entry. Another catches a pin on an entry that is gone. An older atomic snapshot that lacks a needed pin would also have a lower applied position, which still blocks deletion. `SplitLock` instead samples the pins before applying the removal and the position afterwards. This can delete bytes still in use. `NoDeferredPin` omits the protection needed while the replica still serves the merge inputs.
 
 The searches omit simultaneous crashes during chains of moves, multiple generation resets, premature local application, exact time bounds on cleanup, marker storage failures and C++ implementation behavior. The environment fixture, `OpenSweep` and `IdleMark` check eventual collection under weak fairness. Finite terminal schedules are allowed.
 

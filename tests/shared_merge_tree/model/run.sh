@@ -248,3 +248,19 @@ check None 0 'Model checking completed. No error has been found.'
 check NoCAS 12 'Invariant I13 is violated'
 check NoFloor 12 'Invariant I20 is violated'
 check SplitLock 12 'Invariant I1 is violated'
+check NoCAS 12 'Invariant PinRetained is violated' Fault PositionPins
+check NoDeferredPin 12 'Invariant I1 is violated'
+check SkipSwitch 12 'Invariant I12 is violated'
+
+model=GuardIdentity
+check None 0 'Model checking completed. No error has been found.'
+check table 12 'Invariant P0 is violated'
+check epoch 12 'Invariant P0 is violated'
+check dropping 12 'Invariant P0 is violated'
+
+model=AttachName
+check None 0 'Model checking completed. No error has been found.'
+check Recreate 12 'Invariant OwnName is violated'
+check ServerAlone 12 'Invariant OwnName is violated'
+check UUIDAlone 12 'Invariant OwnName is violated'
+check NoRecheck 12 'Invariant OwnName is violated'
