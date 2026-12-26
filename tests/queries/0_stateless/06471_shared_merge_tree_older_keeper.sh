@@ -114,13 +114,14 @@ sql "SELECT count() FROM t"
 echo "-- the epoch was closed after Keeper was restored, and the number of an acknowledged insert was given out again"
 entry=$(get_last_entry t)
 record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/log' AND name = '$entry'")
-another=$(sql "SELECT replaceRegexpOne(value, '\nid: [^\n]*', '\nid: another') FROM system.zookeeper WHERE path = '$path/t/log' AND name = '$entry'")
+# Any other entry will do, but it must be a valid one.
+another=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/log' ORDER BY name DESC LIMIT 1 OFFSET 1")
 [[ $another != "$record" ]] || echo "the entry is the same"
 restore_earlier_epoch t
 prove_that_epoch_was_closed t
 keeper "set '$path/t/log/$entry' '$another'"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
-wait_for_reason t "The log entry % was % and is another now"
+wait_for_reason t "The log entry % was % and is % now"
 expect TABLE_IS_READ_ONLY "INSERT INTO t VALUES (100)"
 expect TABLE_IS_READ_ONLY "SELECT count() FROM t"
 keeper "set '$path/t/log/$entry' '$record'"

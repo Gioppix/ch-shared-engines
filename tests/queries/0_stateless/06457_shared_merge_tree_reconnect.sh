@@ -96,11 +96,12 @@ sql "SELECT k FROM t ORDER BY k"
 echo "-- Keeper was restored from an older snapshot and has given out the numbers of lost entries again"
 last=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
 record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' AND name = '$last'")
-changed=$(sql "SELECT replaceRegexpOne(value, '\nid: [^\n]*', '\nid: another') FROM system.zookeeper WHERE path = '$path/log' AND name = '$last'")
+# Any other entry will do, but it must be a valid one.
+changed=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' ORDER BY name DESC LIMIT 1 OFFSET 1")
 [[ $changed != "$record" ]] || echo "the entry is the same"
 $CLICKHOUSE_KEEPER_CLIENT -q "set '$path/log/$last' '$changed'"
 reconnect
-wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%The log entry % was % and is another now%'
+wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%The log entry % was % and is % now%'
     FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
 expect TABLE_IS_READ_ONLY "INSERT INTO t VALUES (5)"
 sql "SELECT count() FROM t"
