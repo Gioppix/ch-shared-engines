@@ -246,7 +246,7 @@ void SharedMergeTreeMergeTask::keepSmallFiles()
     if (std::exchange(keeps_small_files, true))
         return;
     if (const auto part = merge_task->getUnfinishedPart())
-        selected.attempt->keepSmallFiles(*part, *storage.getSettings());
+        selected.attempt->keepSmallFiles(*part, storage.getMaxBytesOfSmallFiles());
 }
 
 void SharedMergeTreeMergeTask::checkRows() const

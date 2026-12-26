@@ -57,10 +57,17 @@ private:
     /// Returns the number of the log entry. If the rows of some tokens are already in the table, it inserts nothing and returns
     /// these tokens. Then the part is gone, and the other rows need a new one.
     std::variant<Int64, Strings> commit(NewPart & new_part);
-    /// Sends the part once, with a new block number, and returns the number of its log entry. Returns nothing if Keeper has refused
-    /// it because of a token. This proves no duplicate. Throws if it was not inserted for another reason, and also if nobody knows.
-    /// In that case `insert` has to be resolved before anything else is sent.
-    std::optional<Int64> send(
+    enum class Refusal
+    {
+        /// This proves no duplicate.
+        Token,
+        /// `DROP PARTITION` has taken the block number away. With the next one, the part comes after the drop.
+        BlockNumber,
+    };
+    /// Sends the part once, with a new block number, and returns the number of its log entry, or why it can be sent again. Throws if
+    /// it was not inserted for another reason, and also if nobody knows. In that case `insert` has to be resolved before anything
+    /// else is sent.
+    std::variant<Int64, Refusal> send(
         NewPart & new_part, const SharedMergeTreeSession::Joined & joined, SharedMergeTree::PartRecord & record,
         const std::optional<String> & small_files, const TokenHashes & tokens, const TokenView & view,
         std::unique_ptr<SharedMergeTreeKeeper::Insert> & insert);
@@ -76,11 +83,14 @@ private:
     TokenHashes getTokens(const NewPart & new_part) const;
     /// Saves the upload if the rows are already in the table, usually because a client repeats an insert.
     void removeKnownDuplicates(std::vector<NewPart> & new_parts) const;
-    /// Only this decides what is a duplicate. If there is one, this replica has applied the entry with its rows, so that the next
-    /// query sees them. Returns nothing if the session or the epoch has changed, and then `retries` tries again.
+    /// Only this decides what is a duplicate, and only together with `waitForDuplicates` after it. Returns nothing if the epoch was
+    /// closed, and then `retries` tries again.
     std::optional<TokenView> readTokens(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const TokenHashes & tokens, const String & uid,
         ZooKeeperRetriesControl & retries) const;
+    /// Waits until this replica has applied the entries with the rows of all duplicates that were read before, so that the next query
+    /// sees them. Returns false if the session or the epoch has changed, and then `retries` tries again.
+    bool waitForDuplicates(const SharedMergeTreeSession::JoinedPtr & joined, ZooKeeperRetriesControl & retries) const;
     /// Removes the rows of these tokens from the block. Returns false if none is left.
     bool removeDuplicates(NewPart & new_part, const Strings & duplicates) const;
 

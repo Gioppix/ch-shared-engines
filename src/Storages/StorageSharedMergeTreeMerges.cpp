@@ -72,6 +72,7 @@ namespace MergeTreeSetting
 
 namespace ActionLocks
 {
+    extern const StorageActionBlockType Cleanup;
     extern const StorageActionBlockType PartsMerge;
     extern const StorageActionBlockType PartsTTLMerge;
 }
@@ -349,6 +350,8 @@ ActionLock StorageSharedMergeTree::getActionLock(StorageActionBlockType action_t
         return merger_mutator.merges_blocker.cancel();
     if (action_type == ActionLocks::PartsTTLMerge)
         return merger_mutator.ttl_merges_blocker.cancel();
+    if (action_type == ActionLocks::Cleanup)
+        return cleaner->getCleanupLock();
     return {};
 }
 
@@ -356,6 +359,8 @@ void StorageSharedMergeTree::onActionLockRemove(StorageActionBlockType action_ty
 {
     if (action_type == ActionLocks::PartsMerge || action_type == ActionLocks::PartsTTLMerge)
         background_operations_assignee.trigger();
+    else if (action_type == ActionLocks::Cleanup)
+        cleaner->wakeup();
 }
 
 std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartition(

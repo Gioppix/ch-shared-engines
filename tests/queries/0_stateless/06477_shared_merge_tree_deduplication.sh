@@ -15,10 +15,11 @@ function sql()
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 "${@:2}" -q "$1"
 }
 
+# Each part is one object, so that the test can count the uploads.
 function create()
 {
     sql "CREATE TABLE $1 (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path/$2', '$1') PARTITION BY p ORDER BY k
-        SETTINGS storage_policy = 's3_cache' ${3:-}"
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0 ${3:-}"
 }
 
 echo "-- a repeated insert is not uploaded again, on any replica, and the next query on this replica sees the rows"
