@@ -5,6 +5,7 @@ import argparse
 import os
 import re
 import sys
+import threading
 import time
 import zlib
 from bisect import bisect_right
@@ -17,6 +18,7 @@ import boto3
 from botocore import UNSIGNED
 from botocore.config import Config
 from kazoo.client import KazooClient
+from kazoo.exceptions import NoNodeError
 
 from records import (
     FENCE,
@@ -40,7 +42,28 @@ from records import (
 
 
 # Merges of an ordinary, aggregating, replacing, graphite or coalescing table keep at least one row.
+# Any other line in the schema, such as `ttl` or `is_deleted column`, can be a reason to remove them all.
 KEEPING_MODES = {"0", "3", "5", "6", "8"}
+KEEPING_KEYS = {
+    "metadata format version",
+    "date column",
+    "sampling expression",
+    "index granularity",
+    "mode",
+    "sign column",
+    "primary key",
+    "data format version",
+    "partition key",
+    "sorting key",
+    "indices",
+    "projections",
+    "granularity bytes",
+    "constraints",
+    "merge parameters format version",
+    "version column",
+    "columns to sum",
+    "graphite hash",
+}
 
 
 def covered_blocks(blocks, ranges):
@@ -59,6 +82,12 @@ def covered_blocks(blocks, ranges):
     return covered
 
 
+def keep_session(client, stop):
+    """`kazoo` sends no ping while it is busy, and the leader does not see the reads that a follower answers."""
+    while not stop.wait(2):
+        client.sync_async("/")
+
+
 class KeeperSnapshot:
     def __init__(self, client, root):
         self.client = client
@@ -66,6 +95,8 @@ class KeeperSnapshot:
         self.versions = {}
         self.created = {}
         self.absent = set()
+        self.cleaned = {}
+        self.removable = set()
 
     def missing(self, path):
         if self.client.exists(path) is not None:
@@ -76,13 +107,41 @@ class KeeperSnapshot:
     def remember(self, path, stat):
         require(stat is not None, f"node disappeared {path}")
         version = stat.czxid, stat.mzxid, stat.pzxid, stat.cversion
-        require(self.versions.setdefault(path, version) == version, f"changed node {path}")
+        known = self.versions.setdefault(path, version)
+        # The children of these nodes are compared one by one at the end.
+        same = known[:2] == version[:2] if path in self.cleaned else known == version
+        require(same, f"changed node {path}")
 
     def children(self, path, *, allow_ephemeral=False):
         names, stat = self.client.get_children(path, include_data=True)
         self.remember(path, stat)
         require(allow_ephemeral or stat.ephemeralOwner == 0, f"wrong Keeper lifetime for {path}")
         return sorted(names)
+
+    def cleaned_children(self, path, allowed):
+        """List children that a cleaner can change meanwhile. `allowed` compares them with those at the end."""
+        self.cleaned[path] = None
+        names = self.children(path)
+        self.cleaned[path] = set(names), allowed
+        return names
+
+    def removable_fields(self, path, *args):
+        """Read a record that a cleaner can remove at any time. If it is gone, return nothing."""
+        try:
+            fields = self.fields(path, *args)
+        except NoNodeError:
+            return None
+        self.removable.add(path)
+        return fields
+
+    def lease(self, path):
+        """Read the epoch of the present cleaner. It can go, and another one can come, at any time."""
+        try:
+            data, stat = self.client.get(path)
+        except NoNodeError:
+            return None
+        require(stat.ephemeralOwner != 0, f"wrong Keeper lifetime for {path}")
+        return record(lines(data), {"epoch": 1})["epoch"]
 
     def created_after_update(self, path, other):
         created, _, _, _ = self.versions[path]
@@ -117,7 +176,11 @@ class KeeperSnapshot:
     def verify(self):
         self.client.sync(self.root)
         for path in self.versions:
-            self.remember(path, self.client.exists(path))
+            stat = self.client.exists(path)
+            if stat is not None or path not in self.removable:
+                self.remember(path, stat)
+        for path, (names, allowed) in self.cleaned.items():
+            require(allowed(names, set(self.client.get_children(path))), f"changed children of {path}")
         for path in self.absent:
             require(self.client.exists(path) is None, f"node appeared {path}")
 
@@ -226,7 +289,12 @@ class Audit:
 
     def check_reserved_children(self, path, inc=None):
         # These names let `ReplicatedMergeTree` mistake the directory for its own table.
-        for name in self.k.children(path):
+        names = (
+            self.k.cleaned_children(path, lambda old, new: old ^ new <= {"cleaner"})
+            if inc
+            else self.k.children(path)
+        )
+        for name in names:
             if name in {"replicas", "dropped"}:
                 self.errors.append(f"reserved node {path}/{name}")
             if inc and name.startswith(MARKER_PREFIXES) and name != f"table-{inc}":
@@ -445,7 +513,9 @@ class Audit:
         return entries, closed_in_log
 
     def read_token(self, path, inc, partitions):
-        fields = self.k.fields(path, {"name": 1, "uid": 1, "block": 1})
+        fields = self.k.removable_fields(path, {"name": 1, "uid": 1, "block": 1})
+        if fields is None:
+            return None
         require(not self.k.was_rewritten(path), f"rewritten token {path}")
         # Recovery is off. Only an insert in this incarnation can own a token.
         uid = fields["uid"]
@@ -463,13 +533,13 @@ class Audit:
         """Whether no merge can ever have left a part of this table without rows."""
         paths = f"{table}/metadata", f"{table}/mutations"
         data, _ = (self.k.get(path) for path in paths)
-        schema = dict(line.partition(": ")[::2] for line in data.decode(errors="surrogateescape").split("\n"))
+        text = data.decode(errors="surrogateescape")
+        schema = dict(line.partition(": ")[::2] for line in text.removesuffix("\n").split("\n"))
         require("mode" in schema, f"invalid schema of {table}")
         # A former TTL or a mutation may have deleted rows as well.
         return (
             schema["mode"] in KEEPING_MODES
-            and "ttl" not in schema
-            and "is_deleted column" not in schema
+            and schema.keys() <= KEEPING_KEYS
             and not any(self.k.was_rewritten(path) for path in paths)
             and not any(partition.startswith("patch-") for partition in partitions)
         )
@@ -491,7 +561,7 @@ class Audit:
 
     def tokens(self, inc, table, partitions, entries, closed_in_log, voids, live):
         folder = f"{table}/deduplication_hashes"
-        hashes = self.k.children(folder)
+        hashes = self.k.cleaned_children(folder, set.issuperset)
         if not hashes:
             return
 
@@ -530,7 +600,9 @@ class Audit:
         births = {}
         for token in hashes:
             path = f"{folder}/{token}"
-            uid, name, info, birth = self.read_token(path, inc, partitions)
+            if (fields := self.read_token(path, inc, partitions)) is None:
+                continue
+            uid, name, info, birth = fields
             births[uid] = birth
             owners = blocks[info.partition]
             require(owners.setdefault(info.first, uid) == uid, f"conflicting token block in {path}")
@@ -661,6 +733,8 @@ class Audit:
                         break
 
         positions, in_use, closed, registered = self.positions(inc, table)
+        if (holder := self.k.lease(f"{table}/cleaner")) is not None:
+            require(holder in self.epochs[inc], f"unknown cleaner {holder} of {table}")
         entries, closed_in_log = self.read_entries(inc, table, closed, registered)
         head = max(entries)
         require(max(positions.values(), default=0) <= head, f"position above head in {table}")
@@ -1041,14 +1115,17 @@ def main():
     endpoints = {endpoint, os.environ["SMT_S3_ENDPOINT"].rstrip("/")}
     hosts = os.environ["SMT_KEEPER_ENDPOINTS"] + os.environ["SMT_KEEPER_ROOT"].rstrip("/")
     client = KazooClient(hosts=hosts)
+    stop = threading.Event()
     try:
         client.start(timeout=10)
+        threading.Thread(target=keep_session, args=(client, stop), daemon=True).start()
         keeper = KeeperSnapshot(client, args.root)
         bucket = Bucket(endpoint, os.environ["SMT_BUCKET"])
         return Audit(
             keeper, bucket, endpoints, prefix, args.gc_seconds, args.allow_waiting, args.expect_retained_drops
         ).run()
     finally:
+        stop.set()
         client.stop()
         client.close()
 

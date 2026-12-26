@@ -8,6 +8,8 @@
 #include <IO/ReadPipeline.h>
 #include <Common/MultiVersion.h>
 
+#include <utility>
+
 namespace DB
 {
 
@@ -82,6 +84,12 @@ public:
 
     void setPreferredFileOrder(const Strings & file_names) override { preferred_file_order = file_names; }
 
+    /// From now on the beginning of the archive is kept in memory when it is written, up to the end of a file and at most
+    /// `max_size` bytes, see `PackedFilesWriter::getHead`.
+    void keepWrittenHead(size_t max_size) { max_written_head_size = max_size; }
+    /// The head of the archive that was written last. Empty if it was not kept.
+    String takeWrittenHead() { return std::exchange(written_head, {}); }
+
     /// Called when all metadata of the part is loaded: frees the beginning of the archive, see `PackedPartHead`.
     void releaseHead();
 
@@ -142,6 +150,9 @@ private:
     bool is_precommitted = false;
 
     Strings preferred_file_order;
+
+    size_t max_written_head_size = 0;
+    String written_head;
 
     String getRelativeDataPath() const;
     bool isWrittenSeparately(const String & file_name) const;
