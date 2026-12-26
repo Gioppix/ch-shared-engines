@@ -309,16 +309,18 @@ class RecordTest(unittest.TestCase):
         read_log(log("update", "patch-a-p_1_1_0_2"), 1)
         read_log(log("update", "patch-a-p_0_0_0_1"), 1)
 
-        def update(count):
+        def update(count, uid=lambda i: i + 6):
             data = log("update", "patch-a-p_1_1_0_2")
             for i in range(2, count + 1):
                 part = log("update", f"patch-a-p_{i}_{i}_0_2").split(b"add: ")[1]
-                data += b"add: " + part.replace(b"u7", f"u{i + 6}".encode())
+                data += b"add: " + part.replace(b"u7", f"u{uid(i)}".encode())
             return data
 
         read_log(update(1000), 1)
         with self.assertRaisesRegex(ValueError, "wrong number of patch parts"):
             read_log(update(1001), 1)
+        with self.assertRaisesRegex(ValueError, "duplicate addition uid"):
+            read_log(update(2, lambda i: 7), 1)
         read_log(log("merge", "p_1_1_1", remove), 1)
         read_log(log("mutate", "p_1_1_0_2", remove), 1)
         with self.assertRaisesRegex(ValueError, "unexpected uid kind"):

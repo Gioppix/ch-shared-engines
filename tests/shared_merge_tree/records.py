@@ -459,6 +459,7 @@ def read_log(data, sequence):
         removals.append(Part(name, uid, number(count), number(size), pairs))
     additions, detached = fields["add"], fields["detach"]
     require(len({part.name for part in additions}) == len(additions), "duplicate addition name")
+    require(len({part.uid for part in additions}) == len(additions), "duplicate addition uid")
     if kind == "detach":
         require(detached and removals and fields["void"], "incomplete detach")
         require(len({part.name for part in removals}) == len(removals), "duplicate detach source")
