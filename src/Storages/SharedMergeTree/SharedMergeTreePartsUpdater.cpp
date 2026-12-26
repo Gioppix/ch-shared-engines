@@ -1138,7 +1138,9 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
     resolving_failures = has_failed ? resolving_failures + 1 : 0;
     if (has_failed)
         resolving_task->scheduleAfter(getRetryDelay(resolving_failures));
-    /// Without its floor, the position can go on.
+    /// Without its floor, the position can go on. A commit whose outcome nobody can tell keeps its floor until it is destroyed. So
+    /// this comes first: the task would still see the floor, and nothing would wake it up again.
+    commits.clear();
     task->schedule();
 }
 
