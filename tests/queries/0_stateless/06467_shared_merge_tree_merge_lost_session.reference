@@ -16,3 +16,16 @@ r1	3	6	['3_0_2_1']
 r2	3	6	['3_0_2_1']
 merges	1
 jobs	0
+-- the request is lost, and the table is detached before the merge knows that. The table still finds it out and deletes the objects
+UNKNOWN_STATUS_OF_TRANSACTION
+1
+r1	3	6	['4_0_2_1']
+r2	3	6	['4_0_2_1']
+merges	1
+jobs	0
+-- the reply is lost, and then the entry disappears from Keeper. Nobody can say what has happened, so the query does not go on asking
+UNKNOWN_STATUS_OF_TRANSACTION
+r1	3	6	['5_0_2_1']
+r2	3	6	['5_0_2_1']
+merges	1
+jobs	0

@@ -399,6 +399,11 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
 
     merger_mutator.merges_blocker.cancelForever();
     stopMerges([](const auto &) { return true; });
+    {
+        /// An `OPTIMIZE` can still hand over a commit with an unknown outcome when it ends.
+        std::unique_lock merges_lock(merges_mutex);
+        merge_ended.wait(merges_lock, [this] { return running_merges.empty(); });
+    }
 
     /// Afterwards nobody can ask any more, and the objects would stay.
     if (updater)
@@ -750,7 +755,9 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::readMergeCandida
     MergeCandidates res;
     res.joined = joined;
 
-    /// These parts are at least as new as the join, because it replaces them before it hands out `joined`.
+    /// This session has seen all entries that these parts come from, so what is read in it from now on is newer. A join reads the
+    /// parts in the new session. If a new session goes on with the epoch, `SharedMergeTreePartsUpdater::resume` has checked that its
+    /// log reaches as far as the parts. If the session changes now, `applyToHead` throws.
     const NameSet partition_ids{partition_id};
     auto before = to_set(updater->getSnapshot(partition_ids));
     auto apply_log = [&](zkutil::ZooKeeper &, const Strings &)
@@ -910,6 +917,7 @@ scope_guard StorageSharedMergeTree::registerMerge(SharedMergeTreeMergeTask & mer
     {
         std::lock_guard unregister_lock(merges_mutex);
         running_merges.erase(&merge);
+        merge_ended.notify_all();
     };
 }
 
