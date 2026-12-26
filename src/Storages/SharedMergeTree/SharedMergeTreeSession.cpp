@@ -1017,6 +1017,8 @@ bool SharedMergeTreeSession::removeMember(const String & replica, const std::fun
     {
         check_cancelled();
         const auto opened = SharedMergeTreeKeeper::tryOpen(keeper, identity.table_path, identity.root, replica);
+        if (opened.state == SharedMergeTreeKeeper::OpenState::Damaged)
+            std::rethrow_exception(opened.error);
         if (opened.state != SharedMergeTreeKeeper::OpenState::Table || opened.table->getMarker().incarnation != current->table->getMarker().incarnation)
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table at {} is not the one that this replica has joined", identity.table_path);
         if (!opened.member)

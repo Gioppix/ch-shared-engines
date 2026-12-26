@@ -32,6 +32,12 @@ function keeper()
     $CLICKHOUSE_KEEPER_CLIENT -q "$1"
 }
 
+# The same as a real sign of life. The client of Keeper does not parse an empty value.
+function sign_of_life()
+{
+    sql "INSERT INTO system.zookeeper (path, name, value) VALUES ('$path/epochs/$epoch', 'alive', '')"
+}
+
 function create()
 {
     sql "CREATE TABLE r$1 (k UInt64) ENGINE = SharedMergeTree('$path', '$1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
@@ -105,14 +111,19 @@ keeper "create '$path/epochs/$epoch/active' 'returned'; rm '$path/epochs/$epoch/
 wait
 members
 
+echo "-- damage is reported as such, and nothing is removed"
+keeper "set '$path/epochs/$epoch/alive' 'damaged'"
+drop_replica damaged 2 CORRUPTED_DATA
+sign_of_life
+members
+
 echo "-- the process gives a sign of life just before the name is removed"
 # Without the name, the statement would not get to the failpoint.
 [[ $(members) == *$'\n2\t1' ]] || exit 1
 sql "SYSTEM ENABLE FAILPOINT smt_drop_replica_pause_before_removal"
 drop_replica sign 2 TABLE_WAS_NOT_DROPPED &
 sql "SYSTEM WAIT FAILPOINT smt_drop_replica_pause_before_removal PAUSE"
-# A real sign writes empty data, which the client cannot parse. Only the version of the node counts.
-keeper "set '$path/epochs/$epoch/alive' 'sign'"
+sign_of_life
 sql "SYSTEM NOTIFY FAILPOINT smt_drop_replica_pause_before_removal"
 wait
 sql "SYSTEM DISABLE FAILPOINT smt_drop_replica_pause_before_removal"
