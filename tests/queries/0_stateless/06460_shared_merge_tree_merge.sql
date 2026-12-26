@@ -52,7 +52,3 @@ DETACH TABLE r2;
 ATTACH TABLE r2;
 SELECT _part, k, v FROM r2 ORDER BY _part, k;
 CHECK TABLE r2 SETTINGS check_query_single_value_result = 1;
-
-SELECT 'not supported yet';
-OPTIMIZE TABLE r1 FINAL; -- { serverError NOT_IMPLEMENTED }
-OPTIMIZE TABLE r1 DEDUPLICATE; -- { serverError NOT_IMPLEMENTED }

@@ -1,0 +1,13 @@
+-- both replicas run the same query: one merge is enough, and the new part is left alone
+1_0_1_1	20
+1_2_2_0	10
+merges	1
+-- the log does not say whether the other merge has removed duplicates, so there is another one
+2_0_1_2	15
+2_2_2_0	10
+merges	2
+-- only the query limits the time that it waits
+stopped
+QUERY_WAS_CANCELLED
+3_0_1_1	20
+merges	1
