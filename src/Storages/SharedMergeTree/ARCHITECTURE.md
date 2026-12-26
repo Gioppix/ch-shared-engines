@@ -34,7 +34,7 @@ Four ideas carry the design:
 
 1. **The commit is one Keeper multi.** Blobs are uploaded first, under keys that nothing else uses. The multi then makes the part live, or nothing happened.
 2. **A log for discovery, a set for truth.** `parts` holds the live set and decides conflicts. Each commit also appends one `log` entry, so a replica learns about a change by reading that entry and never lists `parts` again after it joined.
-3. **Every attempt has a fence.** The commit consumes an ephemeral node whose path never recurs. Whoever removes that node first decides, once and for all, whether the attempt is committed or abandoned.
+3. **Every attempt has a fence.** The commit consumes an ephemeral node whose path never recurs. Whoever removes that node first decides, once and for all, whether this send is committed or can never be.
 4. **Blobs are deleted by proof, not by age.** Replicas publish which removed parts they still use. A blob is deleted when no replica holds or can ever again acquire it.
 
 ### Terms
@@ -94,6 +94,8 @@ The table takes the disk of its storage policy, which must be backed by object s
 
 - **Mounting** a part creates its directory in that tree from the manifest. After that, all code that reads parts works unchanged.
 - Mounted files are marked as shared (`ref_count > 0`). `MetadataStorageFromMemory` never releases the blobs of such a file. So no local cleanup path of `MergeTreeData` can delete shared data. Only `SharedMergeTreeCleaner` deletes blobs, by key.
+- Mounting inserts all files of a part in one call, already marked. `incrementBlobRefCount` is not used: it scans the whole tree for each blob and assumes that a blob has one path. Here a blob may have several, so each record carries its own mark. `createHardLink`, which throws today, adds a second marked record.
+- Files written by this server are marked after the upload and **before** the commit is sent. From then on, removing them locally deletes nothing, and discarding a failed attempt is an explicit delete by key.
 - `supportZeroCopyReplication` is already `false` for this metadata type, so zero-copy code stays inactive.
 
 ### Keys
@@ -132,7 +134,7 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/metadata`, `T/columns` | persistent | as in `ReplicatedMergeTree`. The version of `metadata` is the metadata version |
 | `T/parts/<name>` | persistent | record of each **live** part |
 | `T/log/log-<seq>` | persistent sequential | one entry for each commit |
-| `T/block_numbers/<partition>` | persistent, never deleted | `base` (0, except after a recovery) and `drop_watermark`. A block number is `base` plus the suffix of its node |
+| `T/block_numbers/<partition>` | persistent, never deleted | `base` (0, except after a recovery) and `void`, a list of block ranges whose rows were removed by a statement |
 | `T/block_numbers/<partition>/block-<n>` | ephemeral sequential | fence of an insert, a mutation or a partition operation |
 | `T/jobs/<partition>` | persistent, never deleted | its version serializes assignment |
 | `T/jobs/<partition>/<fence id>` | ephemeral | fence of a merge or part mutation: `{uid, target, inputs, replica}` |
@@ -140,21 +142,23 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/mutations/<n>` | persistent sequential | as in `ReplicatedMergeTree` |
 | `T/deduplication_hashes/<hash>` | persistent | `{part name, uid, block number}` |
 | `T/replicas/<replica>` | persistent | current epoch, host |
-| `T/epochs/<e>` | persistent | `{replica, server, supported format}`. Exists while the epoch is open |
+| `T/epochs` | persistent | its version is raised by every join |
+| `T/epochs/<e>` | persistent | `{replica, server, supported format}`. Exists while the epoch is open. An epoch without this node is closed for good |
 | `T/epochs/<e>/active` | ephemeral | liveness |
-| `T/epochs/<e>/position` | persistent | `{applied, in_use: [seq...]}` |
-| `T/closed_epochs/<e>` | persistent | epochs that wait for sweeps |
+| `T/epochs/<e>/position` | persistent | `{applied, in_use: [seq...], resolved}` |
 | `T/detached/<uid>` | persistent | record of a detached part |
 | `T/retired/<uid>` | persistent | retired parts whose blobs are still referenced |
-| `T/cleaning` | persistent, never deleted | log entries and retired uids whose blobs may already be partly deleted |
-| `T/recovery` | persistent | position up to which the table can be recovered from object storage (section 19) |
+| `T/cleaning` | persistent, never deleted | uids whose blobs may already be partly deleted |
+| `T/recovery` | persistent, never deleted | `{generation, state, position}`: how far the table can be recovered from object storage (section 19) |
 | `<root>/refs/<owner uid>/<referrer uid>` | persistent | blob sharing between parts |
 | `<root>/tables/<incarnation>` | persistent | every existing table: `T`, bucket and prefix, number of shards |
 | `<root>/dropped/<incarnation>` | persistent | the same data for dropped tables whose blobs are not all deleted |
 
-A fence id is `<epoch>-<counter>` from the same counter as uids, so it is unique too.
+A fence id is `<epoch>-f<counter>`. Each kind of an epoch has its own counter.
 
-**Rule P0.** A path that a commit checks or removes either never recurs, or is never deleted during the incarnation, or is compared by `czxid` with `CheckStat`. A znode version alone is not enough, since a recreated node starts at version 0 again.
+**Block numbers.** The number of a block is `base` plus the suffix of its node. Allocation, the merge predicate, mutations, lightweight updates and drops use only this number. One class converts it, and the node path is kept separately for removing the fence. `getCommittingBlocks` and `EphemeralLockInZooKeeper` return the suffix today, so they get the base as a parameter.
+
+**Rule P0.** A path that a commit checks or removes either never recurs, or is never deleted during the incarnation, or is compared by `czxid` with `CheckStat`. A znode version alone is not enough, since a recreated node starts at version 0 again. A multi that relies on the second case also checks `epochs/<e>` or `table-<incarnation>`.
 
 **Log sequence numbers are dense.** Keeper takes the suffix from a counter of the parent that only creates advance, and a failed multi leaves it unchanged (`KeeperStorageImpl.cpp`). Only sequential children are ever created in `log`. So entry `N + 1` either exists, does not exist yet, or was trimmed after all replicas had passed it.
 
@@ -184,7 +188,7 @@ A commit is one multi. Operations that do not apply are left out.
 4. `remove T/parts/<s>` for **every exact input** `s`.
 5. `create T/parts/<new>`.
 6. `create T/deduplication_hashes/<hash>`.
-7. For each `d` in `deps(new)`: `create <root>/refs/<d>/<uid>`. The same multi must remove or check a live `parts/<s>` whose uid is `d` or whose `deps` contain `d`. If `s` belongs to another table, it also checks `table-<incarnation>` of that table, because the records of a dropped table exist for a while longer.
+7. For each `d` in `deps(new)`: `create <root>/refs/<d>/<uid>`. The same multi must remove or check a source record, `parts/<s>` or `detached/<s>`, whose uid is `d` or whose `deps` contain `d`. If `s` belongs to another table, it also checks `table-<incarnation>` of that table, because the records of a dropped table exist for a while longer.
 8. `create T/log/log-`, sequential: type, epoch, uid, added records, removed records.
 
 Before it is sent, all blobs and the manifest are durable, and the creation of the fence was confirmed.
@@ -193,24 +197,26 @@ Before it is sent, all blobs and the manifest are durable, and the creation of t
 
 | Response | Meaning | Action |
 |---|---|---|
-| `ZOK` | committed | apply locally, return |
+| `ZOK` | committed | apply the log through the own entry, return |
 | user error, and no earlier send of this attempt is unresolved | not committed | handle by operation, see section 7 |
 | connection loss, timeout, session expiry | unknown | resolve |
 
 **Resolving an unknown outcome:**
 
 1. From a live session, one multi checks `T/table-<incarnation>` and removes the fence. The check matters because block numbers start again when the path is reused. If it fails, go to 4.
-2. The removal succeeded: the attempt can never commit. It is **abandoned**, and its blobs may be deleted.
-3. `ZNONODE`: it was committed, or the fence was lost through session expiry or `DROP PARTITION`. Either way it cannot commit later. `sync`, then read each log entry from the **floor** of the attempt to the head. The uid is there: committed, even if the part was merged or dropped since. It is absent: never committed. Take a new fence and send again with the same blobs.
-4. A gap in that range, a closed epoch or another incarnation: the evidence is gone. Throw `UNKNOWN_STATUS_OF_INSERT` and leave the blobs to the epoch sweep.
+2. The removal succeeded: this send can never commit. The outcome is **absent**.
+3. `ZNONODE`: it was committed, or the fence was lost through session expiry or `DROP PARTITION`. Either way it cannot commit later. `sync`, then read each log entry from the **floor** of the attempt to the head. The uid is there: committed, even if the part was merged or dropped since. It is not there: **absent**.
+4. A gap in that range, a closed epoch or another incarnation: the evidence is gone. Throw `UNKNOWN_STATUS_OF_INSERT` and leave the blobs to the sweep.
+
+**After "absent", one of two, never both:** send the same uid again under a new fence, or **discard** it. Discarding is final: it is recorded in memory before the first delete is sent, and a discarded uid is never sent again. Otherwise a delete that is still on its way could hit a part that was committed later. Only the process that owns the epoch makes this choice. If it dies, the epoch is closed and nobody can send the uid again.
 
 **Floor.** Before it sends a multi, an attempt records the applied position in memory. A replica publishes the minimum of its applied position and all floors of unresolved attempts. The commit lands above the floor, so its entry is not trimmed before the attempt is resolved.
 
-Cancelling the query or reaching its deadline does not skip these steps. Resolution then continues in the background, and the client gets `UNKNOWN_STATUS_OF_INSERT`. **Without a proof from step 2 or 3, no code path deletes a blob.**
+Cancelling the query or reaching its deadline does not skip these steps. Resolution then continues in the background, and the client gets `UNKNOWN_STATUS_OF_INSERT`. **Without the outcome "absent" and a discard, no code path deletes a blob of an attempt.**
 
 ### Lost responses of object storage
 
-A `PUT` whose response was lost is repeated with the same key and content, which is harmless. An attempt that gives up during the upload never sent a multi, so it is abandoned by definition. A `PUT` that lands after that is found by a sweep (section 10).
+A `PUT` whose response was lost is repeated with the same key and content, which is harmless. An attempt that gives up during the upload never sent a multi, so it can be discarded at once. A `PUT` that lands after the delete is found by a sweep (section 10), also while the writer is healthy.
 
 ## 7. Operations
 
@@ -219,12 +225,12 @@ A `PUT` whose response was lost is repeated with the same key and content, which
 | insert, for each partition | block number | none | part, tokens |
 | merge, TTL merge | job | all sources | merged part, `refs` for shared blobs |
 | part mutation | job | the part | new version, `refs` for unchanged files |
-| `DROP / TRUNCATE PARTITION` | block number | all parts below it | watermark |
-| `DROP PART` | attempt | the part | none |
-| `DETACH` | block number or attempt | the parts | `detached/<uid>` with a new uid and `refs` |
+| `DROP / TRUNCATE PARTITION` | block number `W` | all parts below it | void range 0 to `W - 1` |
+| `DROP PART` | attempt | the part | void range of its blocks |
+| `DETACH` | block number or attempt | the parts | `detached/<uid>` with a new uid and `refs`, void ranges |
 | `ATTACH PART` | block number | the detached record | part with a new uid and `refs` |
-| `REPLACE / ATTACH PARTITION FROM` | block numbers | replaced parts | clones with `refs` |
-| `MOVE PARTITION TO TABLE` | block numbers in both tables | source parts | clones, one log entry in **each** table, one multi |
+| `REPLACE / ATTACH PARTITION FROM` | block numbers | replaced parts | clones with `refs`, void ranges of replaced parts |
+| `MOVE PARTITION TO TABLE` | block numbers in both tables | source parts | clones, void ranges in the source, one log entry in **each** table, one multi (recovery: section 19) |
 | `ALTER` | attempt | none | `metadata`, `columns`, mutation if needed |
 | `ALTER ... UPDATE / DELETE` | block numbers | none | `mutations/<n>` |
 
@@ -236,10 +242,18 @@ A `uid` has one life. `DETACH` and `ATTACH` create a new uid that refers to the 
 2. Allocate a block number, with a check of `epochs/<e>` and that the token does not exist. This may overlap with step 1.
 3. Commit.
 
-- **Token exists.** Read the token and `block_numbers/<partition>` in one multi-read. Same uid: it is our own commit. Block number below `drop_watermark`: the token is void, and the retry replaces it, checking the `czxid` of the token and the version of `block_numbers/<partition>`. Otherwise the block is a duplicate and the insert succeeds without adding rows. A cache may suggest a duplicate, but only Keeper decides.
+- **Token exists.** Read the token and `block_numbers/<partition>` in one multi-read. Same uid: it is our own commit. Block number inside a void range: the token is void, and the retry replaces it, checking the `czxid` of the token and the version of `block_numbers/<partition>`. Otherwise the block is a duplicate and the insert succeeds without adding rows. A cache may suggest a duplicate, but only Keeper decides.
 - **Async inserts** carry one token for each source insert. On a conflict only the duplicate rows are filtered and the part is written again, as in `ReplicatedMergeTree`.
 - **Metadata changed.** Apply the log up to the change, then retry. If the change affects how the block is written, the insert throws a retryable exception.
 - **Quorum.** The commit is durable without any other replica, so `insert_quorum` is satisfied by the commit itself.
+
+### Void ranges
+
+A token suppresses an insert as long as its rows are in the table. A statement that takes rows out of the table must therefore void their tokens **in the same multi**, as `ReplicatedMergeTree` does for `DROP PART`. A part covers the blocks from its first to its last, also when it was merged. All these blocks are resolved, and their rows are in this part or were removed before. So the range of the part is added to `void` in `block_numbers/<partition>`, at the version that was read, and `ZBADVERSION` means read again. No other block is affected.
+
+- This applies to `DROP`, `TRUNCATE`, `DETACH`, `REPLACE` and the source of `MOVE`. It does not apply to merges, mutations, deletes and TTL, where a repeated insert stays suppressed.
+- Adjacent ranges are joined. The cleaner of old tokens removes a range when no token of the partition has a block in it. No new one can appear, because all its blocks are resolved.
+- The log entry contains the ranges, so that recovery voids the same tokens.
 
 ### `DROP PARTITION`
 
@@ -248,9 +262,9 @@ Exact for all blocks below its own number:
 1. Read the version of `block_numbers/<partition>` and allocate block number `W`. While this fence exists, the merge predicate refuses a range that spans `W`.
 2. Remove each fence below `W` whose operation can add a part: inserts, attached and cloned parts, lightweight updates. Each removal is a multi that checks `table-<incarnation>`. Inserts and clones take a new number above `W` and retry without another upload. A lightweight update runs again, since the rows it read are going away. Fences of mutations and of other drops stay: they add no part, and step 4 decides between drops.
 3. `sync` and apply the log to the head. The list of live parts below `W` is now complete and only merges can change it.
-4. Commit: remove those parts and the fence, set `drop_watermark = W` at the version from step 1. `ZNONODE` for a part: a merge won, go to 3. `ZBADVERSION`: another drop won, go to 1.
+4. Commit: remove those parts, the patch parts that belong to them, and the fence. Add the void range 0 to `W - 1` at the version from step 1. `ZNONODE` for a part: a merge won, go to 3. `ZBADVERSION`: another drop won, go to 1.
 
-A large multi delays every other client of the same Keeper. Measured on 2026-12-25 with 3 Keepers on one busy machine, median: 22 ms for 1,000 removes and 125 ms for 10,000, during which small writes of other clients waited about as long. So the statement is atomic up to 10,000 parts, well above the default `parts_to_throw_insert` of 3,000 for a partition. Above that it drops in chunks from the oldest block, each with its own watermark, and is not atomic. The user documentation has to say so.
+A large multi delays every other client of the same Keeper. Measured on 2026-12-25 with 3 Keepers on one busy machine, median: 22 ms for 1,000 removes and 125 ms for 10,000, during which small writes of other clients waited about as long. So the statement is atomic up to 10,000 parts, well above the default `parts_to_throw_insert` of 3,000 for a partition. Above that it drops in chunks from the oldest block, each with its own void range, and is not atomic. The user documentation has to say so.
 
 ### Mutations and `ALTER`
 
@@ -274,7 +288,7 @@ A backup holds its parts in memory on the replica that reads them, and that repl
 
 If no replica is left, the table itself is dropped:
 
-1. **One multi** removes the node `replicas`, which fails if it still has children, replaces `table-<incarnation>` with `dropping-<incarnation>`, and moves `<root>/tables/<incarnation>` to `<root>/dropped/<incarnation>`. From here on no replica can join, no epoch is open, and no other table can clone a part. Then, **in this order**, the object `dropped` is written for this incarnation (section 19), and the replica looks for a claim. If there is one, a recovery has taken over the incarnation: stop, release no reference and delete nothing, until that recovery is marked as aborted.
+1. **One multi** removes the nodes `replicas` and `epochs`, which fails if either still has children, replaces `table-<incarnation>` with `dropping-<incarnation>`, and moves `<root>/tables/<incarnation>` to `<root>/dropped/<incarnation>`. From here on no replica can join, since a join creates nodes under both. No epoch is open, not even one of an earlier process that lost its connection, and no other table can clone a part. Then, **in this order**, the object `dropped` is written for this incarnation (section 19), and the replica looks for a claim. If there is one, a recovery has taken over the incarnation: stop, release no reference and delete nothing, until that recovery is marked as aborted.
 2. **Release references to other tables.** For each record in `parts`, `detached`, `retired` and the log: one multi removes `refs/<d>/<uid>` for its `deps` together with the record. Many records share a multi. This is safe at once, because no epoch is open that could read them.
 3. **Remove the rest of `T`.** The last multi removes `dropping-<incarnation>` and `T`. Until then `CREATE` at the same path waits. `DROP TABLE ... SYNC` returns after this step.
 4. **Delete blobs in the background**, from `<root>/dropped/<incarnation>` alone: `LIST` the prefix of the incarnation and delete each uid without children in `<root>/refs/<uid>`. Uids that another table still uses stay until their last reference is gone. The node is removed when no blob is left and the quiet period of section 10 has passed.
@@ -287,10 +301,10 @@ Every multi in steps 2 and 3 checks `dropping-<incarnation>`, so a delayed one c
 
 ### Applying the log
 
-A replica holds one `exists` watch, on the entry after its position. When it fires, the replica reads following entries in batches with multi-read until `ZNONODE`, and applies them **in order**. An entry contains the added records, so the only other read is one `GET` to open each new part. If a part cannot be opened, the position does not advance: the replica retries and reports the error.
+A replica reads entries after its position in batches with multi-read until `ZNONODE`, and applies them **in order**. Then it calls `exists` with a watch on the next entry. Keeper sets the watch and answers in one step. If the entry exists by now, the replica goes on reading at once instead of waiting, so no commit can be missed between the read and the watch. An entry contains the added records, so the only other read is one `GET` to open each new part. If a part cannot be opened, the position does not advance: the replica retries and reports the error.
 
-- **Read-your-writes on one node.** A writer applies its own commit before the statement returns, possibly ahead of earlier entries of other replicas. This is safe because all inputs of the commit are already applied locally. Applying an entry a second time changes nothing.
-- **Snapshots.** A query takes its part list, schema and mutations under the parts lock. They equal the state at one position, plus possibly own early commits.
+- **Read-your-writes on one node.** A statement returns after its replica has applied the log **through its own entry, without a gap**. Applying only the own entry first would be faster, but shows states that never existed: another replica drops a row, this one inserts it again, and a query would see both.
+- **Snapshots.** A query takes its part list, schema and mutations under the parts lock. They equal the state at exactly one position.
 - **Other replicas** are eventually consistent. The delay is one watch notification, one Keeper read and one `GET`.
 - **`select_sequential_consistency = 1`** and **`SYSTEM SYNC REPLICA`**: `sync`, read the log to the head, apply it, then take the snapshot. The result contains every commit acknowledged before the statement started. The existing `shared_merge_tree_sequential_consistency_*` settings bound the retries.
 
@@ -298,7 +312,7 @@ A replica holds one `exists` watch, on the entry after its position. When it fir
 
 All in one session. If the session changes, start again.
 
-1. Create `epochs/<e>` with `active` and a conservative `position`.
+1. **One multi:** check `table-<incarnation>` and the version of `format`, raise the version of `epochs`, create `epochs/<e>` with `active` and a conservative `position`, and create or take over `replicas/<replica>`. A taken over replica name closes its earlier epoch in the same multi. So a join either comes before a `DROP TABLE` or a new format, and is seen by it, or fails.
 2. Read `parts`, `log`, `mutations`, `metadata` and `epochs/<e>` in one multi-read. Keeper executes the reads of a multi-read under one lock, so they show one state.
 3. Read the records in batches and mount the parts.
 4. Apply the log to the head.
@@ -314,11 +328,17 @@ The replica becomes readonly, but still answers ordinary queries from its last p
 
 Every replica selects work **for itself** when it has a free slot. No coordinator exists, so there is no single point of failure, and load follows free capacity.
 
-1. Read the version of `jobs/<partition>`, then list its jobs, then read the committing blocks. Apply the log to the head.
-2. Select with the existing selectors and `DistributedMergePredicate`. Inputs of listed jobs count as taken.
-3. One multi: check `epochs/<e>`, `set jobs/<partition>` at the version from step 1 and `create jobs/<partition>/<fence id>`.
+The order of these steps matters. It is the order of `ReplicatedMergeTreeZooKeeperMergePredicate`, whose proof is in `DistributedMergePredicate`.
 
-Two replicas that choose overlapping inputs also conflict on the version, so only one assignment succeeds. **The job is a reservation that avoids duplicate work. Safety does not depend on it**, because the commit removes its exact inputs.
+1. Apply the log to the head and keep this part set as `before`.
+2. Read the version of `jobs/<partition>`, then its jobs, then the fences in `block_numbers/<partition>`, as block numbers with the base added.
+3. Apply the log to the head again. This part set is `now`.
+4. Select with the existing selectors and `DistributedMergePredicate`. Only parts that are in `before` **and** in `now` are candidates. Inputs of listed jobs count as taken. A range is refused if a fence or a part of `now` lies in a gap of it.
+5. One multi: check `epochs/<e>`, `set jobs/<partition>` at the version from step 2 and `create jobs/<partition>/<fence id>`.
+
+Without step 1, two blocks could be allocated after the fences were listed, and the higher one could become a candidate in step 3 while the lower one is still open and invisible.
+
+Two replicas that choose overlapping inputs also conflict on the version, so only one assignment succeeds. Two things protect the data, and the reservation is neither of them: the commit removes its **exact inputs**, and the **gap check** in step 4 proves that no block can appear later inside the merged range. A gap that was free once stays free, since new blocks get higher numbers. The reservation only avoids duplicate work.
 
 - **A crashed worker** loses its session. Its jobs disappear and other replicas take the parts.
 - **A worker that only lost its session** keeps working. If it already sent its commit, it first resolves that outcome (section 6). Only when the commit is proven absent does it take a new fence with a new id, in the same way as above, if its inputs are still live and free. The uid and its blobs stay the same. A long merge survives a short Keeper outage.
@@ -335,21 +355,26 @@ A log entry with removed records is itself the work item. No other list can get 
 
 - every open epoch has `applied >= N` and does not list `N` in `in_use`, and
 - `<root>/refs/<uid>` has no children, and
-- `T/recovery` has a position at or above `N`, once section 19 is implemented.
+- `T/recovery` has a position at or above `N`, if recovery is on for this table (section 19).
 
 The cleaner evaluates this in one session, and reads positions and refs only after it saw entry `N` in that session. Under these conditions the observation proves that the uid is **unreachable**: no open epoch holds the part or can acquire it, and no new reference can appear. The reasons:
 
 - A replica removes `N` from `in_use` only after its local part left memory through the `Deleting` state, under the parts lock. No query can take it after that.
 - A replica that joins later registers before it reads `parts`, and so never sees the part.
-- A new reference needs a live part that uses the blobs, checked in the same multi. With the owner retired and no references left, no such part exists.
+- A new reference needs a source record, live or detached, that uses the blobs, checked in the same multi. With the owner retired and no references left, no such record exists.
 
 **Fail closed.** Every decision to delete ends by reading `T/table-<incarnation>` in the same session. If it is missing, or any listed node is missing, nothing is deleted. An empty or reused path is never taken as proof that nobody uses a blob.
 
 Being unreachable is permanent. So a cleaner may pause for any time between the check and the delete. The lease on cleaning avoids duplicate work and has no role in safety.
 
-Steps: record the entries and uids of this cycle in the node `T/cleaning`, with one versioned write. Only then delete the blobs of each uid, the manifest last. Then one multi removes `refs/<d>/<uid>` for each `d` in its `deps` and the log entry. If the uid is still referenced, its record moves to `retired/<uid>` instead, and is checked again later. Each step can be repeated after a crash.
+Steps of one cycle:
 
-Entries without removed records are deleted once every open epoch has passed them.
+1. A retired uid that is still referenced moves to `retired/<uid>`, in one multi with the removal from its log entry. It is checked again later.
+2. The reclaimable uids are recorded in `T/cleaning`, with one versioned write. Exactly these, never a whole log entry, so that an audit still protects every other uid of the entry.
+3. The blobs of these uids are deleted, the manifest last.
+4. One multi removes `refs/<d>/<uid>` for each `d` in their `deps`, and the log entry or the `retired` node.
+
+Each step can be repeated after a crash. Entries without removed records are deleted once every open epoch has passed them.
 
 **The newest entry always stays**, also when it has removed records and they are reclaimable, because joining needs the head. If such an entry stays the newest, the cleaner appends an empty entry and then processes it.
 
@@ -357,13 +382,20 @@ Entries without removed records are deleted once every open epoch has passed the
 
 **Cost of positions.** A replica writes its position only if entries wait for cleaning and its answer changed, at most once in each period with jitter. An idle table causes no writes.
 
+### Slow replicas
+
+A replica that is alive but does not advance keeps log entries and blobs from being cleaned. This is bounded:
+
+- A replica that is more than `shared_merge_tree_max_log_entries` (100,000) behind closes its own epoch and joins again from the part set.
+- If the log still grows beyond that number, because positions or recovery objects cannot be written, inserts are first delayed and then rejected, with the reason in the message. Nothing is trimmed or deleted instead.
+
 ### Lost and paused replicas
 
-If `epochs/<e>/active` is missing for the whole cutoff (`shared_merge_tree_inactive_replica_cutoff_seconds`, where 0 means two session timeouts), measured by the cleaner's own monotonic clock, one multi:
+A cleaner reads `active` of an epoch together with the `cversion` of `epochs/<e>`. If `active` is missing, and after the whole cutoff (`shared_merge_tree_inactive_replica_cutoff_seconds`, where 0 means two session timeouts, on the cleaner's own monotonic clock) nothing has changed, one multi:
 
-1. checks that `epochs/<e>/active` does not exist,
+1. checks that `cversion` of `epochs/<e>` is still the one read at the beginning, with `CheckStat`. Any reconnect in between, even a short one, creates `active` and changes it,
 2. removes `epochs/<e>/position` and `epochs/<e>`,
-3. creates `closed_epochs/<e>` and appends an `epoch closed` entry.
+3. appends an `epoch closed` entry.
 
 From then on nothing written under that epoch can be committed, and cleaning no longer waits for the replica.
 
@@ -371,14 +403,18 @@ From then on nothing written under that epoch can be committed, and cleaning no 
 
 ### Orphans
 
-Orphans are blobs of attempts that never committed. A live process deletes the blobs of its own abandoned attempts. The rest is found through closed epochs:
+Orphans are blobs that no record names: of failed attempts, and of a `PUT` that landed after its key was deleted. The second kind also appears under a healthy writer whose epoch stays open for months. So the sweep does not depend on closed epochs alone.
 
-1. After `epoch closed` at entry `C`, no commit of that epoch can succeed.
-2. In one session: take the local state at a position at or after `C`, then list `log`, then `retired`. Records only move in that direction, so a uid of the epoch that is in none of them has no owner, now and forever.
-3. `LIST` the prefix of the epoch in each shard.
-4. Read `T/table-<incarnation>` in the same session. If it still exists, delete the uids found without an owner. If not, stop: a `DROP TABLE` may already have removed records that step 2 did not see, and its own cleanup, which consults `<root>/refs`, takes over.
+**Resolved mark.** For each kind, the mark of a process is the lowest counter it has given out whose attempt is neither committed nor discarded. An attempt enters this set in the same critical section that gives out its counter, and an attempt with unknown outcome stays in it. The marks are in every log entry and in the position node.
 
-Sweeps repeat at growing intervals until none has found an object for a quiet period, 7 days by default. Any object found restarts the period. This catches a `PUT` that lands late. Dropped tables are swept the same way through `<root>/dropped`. A bucket lifecycle rule should abort incomplete multipart uploads. The reconciler, a separate tool, compares the whole bucket with Keeper.
+A uid is **final** if its epoch is closed or its counter is below the mark of its epoch and kind. No commit of a final uid can still succeed. A sweep:
+
+1. In one session, read `epochs` with all marks, then apply the log to the head. It now contains every commit of every final uid.
+2. List `log`, then `retired`. Records only move from the part set to the log and then to `retired`, so a final uid that is in none of them has no owner, now and forever.
+3. `LIST` the prefix of the incarnation in each shard.
+4. Read `T/table-<incarnation>` in the same session. If it still exists, delete the final uids without an owner. If not, stop: a `DROP TABLE` may have removed records that step 2 did not see, and its own cleanup, which consults `<root>/refs`, takes over.
+
+A sweep runs once a day while the table is written to, and for a quiet period of 7 days after the last commit, discard or found orphan. It costs one `LIST` for each 1,000 objects of the table. Dropped tables are swept the same way through `<root>/dropped`. A bucket lifecycle rule should abort incomplete multipart uploads. The reconciler, a separate tool, compares the whole bucket with Keeper.
 
 ## 11. Read path
 
@@ -391,7 +427,7 @@ Sweeps repeat at growing intervals until none has found an object for a quiet pe
 | Data | the filesystem cache of the disk, prefetching and range reads as for any S3 disk |
 | Restart | heads and manifests come from the filesystem cache on local disk, if it survived |
 
-**After a merge.** The merged part is a new blob, and cold on every replica. Today this includes the replica that merged, unless the disk **and** the default profile of the server enable write-through. `SharedMergeTree` decides this itself through a table setting: the writer fills its cache while writing, without depending on the profile. For the others, a replica may apply a merge entry late: it keeps reading the sources, warms the merged part, then switches. Meanwhile it reports the entry in `in_use`, so nothing is deleted. This is allowed only while no later entry consumes the merged part, and for a limited time. It is a later milestone, but the protocol already supports it.
+**After a merge.** The merged part is a new blob, and cold on every replica. Today this includes the replica that merged, unless the disk **and** the default profile of the server enable write-through. `SharedMergeTree` decides this itself through a table setting: the writer fills its cache while writing, without depending on the profile. For the others, a replica may apply a merge entry late: it keeps reading the sources, warms the merged part, then switches. Meanwhile it reports the entry in `in_use`, so nothing is deleted. This is allowed only if the merge kept every row (no TTL, and no engine that combines rows), only while no later entry consumes the merged part, and for a limited time. A read with a fence (`SYSTEM SYNC REPLICA` or sequential consistency) switches first. It is a later milestone.
 
 **Many replicas reading.** `isSharedStorage` lets parallel replicas and distributed index analysis treat all nodes as holding the same data.
 
@@ -402,11 +438,17 @@ Counts from the design, for one partition and a packed part. To be verified by c
 | Action | Object storage | Keeper |
 |---|---|---|
 | Insert | 1 `PUT` (multipart when large) | 2 writes, of which 1 after the upload |
-| New part on another replica | 1 `GET` | 1 notification, 1 read |
+| New part on another replica | 1 `GET` | 1 notification, 1 read, 1 `exists` with a new watch |
 | Merge | reads of the sources, 1 `PUT` | 1 assignment, 1 commit |
+| Position of a replica | 0 | at most 1 write for each period, only if entries wait for cleaning |
+| Cleaning cycle | bulk deletes, 1 `GET` with recovery | 1 write, and 1 multi for each group of entries |
+| Recovery, for each period with commits | 1 `PUT`, 1 `GET` | 1 write |
+| Sweep, once a day | 1 `LIST` for each 1,000 objects | a few reads |
 | Remove a merged source | 1 key in a bulk delete | shares 1 multi for each log entry |
 | Hot query | 0 | 0 |
 | Insert, select or merge commit | 0 `LIST`, 0 `HEAD` | |
+
+An insert returns after its replica has applied all entries before its own. With many writers on other replicas it therefore also waits until their latest parts are opened, about one `GET`. This has to be measured.
 
 Joining a table with 100,000 parts: about 40 MB from Keeper and 100,000 `GET` requests. *Estimate:* about 5 s with 512 requests in flight at 26 ms each. If measurements miss the target, the next step is a checkpoint object with the heads of many parts. It would only be a cache, so it does not affect the protocol.
 
@@ -438,7 +480,7 @@ Joining a table with 100,000 parts: about 40 MB from Keeper and 100,000 `GET` re
 | Cache is full or lost | reads go to object storage |
 | Too many parts | the existing delay and throw limits, counted on the live set |
 
-**Versions.** `T/format` holds a version and a list of required features. A server that does not know a listed feature refuses to attach the table and names the feature. Every epoch publishes the format its server supports. A new feature is written only after it was added to `T/format`, which requires that all open epochs support it **and** that an operator or a setting allows it. Until then a downgrade is possible. Records and entries start with their own version, and unknown optional fields are kept.
+**Versions.** `T/format` holds a version and a list of required features. A server that does not know a listed feature refuses to attach the table and names the feature. Every epoch publishes the format its server supports. A new feature is written only after it was added to `T/format`, which requires that all open epochs support it **and** that an operator or a setting allows it. The multi that adds it checks the version of `epochs` from before the epochs were read. A join raises that version and checks the version of `format`, so no old server can slip in between. Until then a downgrade is possible. Records and entries start with their own version, and unknown optional fields are kept.
 
 **Loss of Keeper.** Without the live set the blobs are not a table. Section 19 describes how the engine keeps a recoverable copy of it.
 
@@ -452,21 +494,21 @@ The numbers are permanent. A dropped invariant leaves a gap.
 | I2 | An acknowledged insert is live, or covered by a chain of commits that starts from it, until a delete, drop or TTL removes it. |
 | I3 | Each inserted row is in at most one live part. Live parts of a partition have disjoint block ranges. |
 | I4 | A uid is created at most once and retired at most once. It has at most one record among `parts`, `detached`, `retired` and removals in the log. |
-| I5 | For an attempt, at most one of committed and abandoned is ever true, and it never changes. |
+| I5 | Each send of a commit is either committed or absent, and this never changes. A uid is committed at most once. A discarded uid is never sent again, and only a discarded uid is deleted as a failed attempt. |
 | I6 | A merge or mutation commits only if exactly its inputs are live at that moment. |
 | I7 | Part names never recur in an incarnation. Object keys never recur at all. |
-| I8 | A blob is deleted only if its uid is reclaimable, or abandoned with proof, or without owner under a closed epoch, or belongs to a dropped incarnation and has no reference. |
-| I9 | "Unreachable" and "without owner under a closed epoch" are permanent, and observing `reclaimable` as described in section 10 implies unreachable. |
+| I8 | A blob is deleted only if its uid is reclaimable, or discarded, or final and without owner, or belongs to a dropped incarnation and has no reference. |
+| I9 | "Unreachable" and "final and without owner" are permanent, and observing `reclaimable` as described in section 10 implies unreachable. |
 | I10 | A uid whose blobs another part uses has a reference from that part. No reference outlives its referrer. |
 | I11 | The live set equals the fold of the log to the head. |
-| I12 | A snapshot equals the fold of the log to one position, apart from own early commits and merges that are applied late. |
+| I12 | A snapshot equals the fold of the log to one position, apart from merges that keep every row and are applied late. |
 | I13 | Entries above the position of an open epoch are never trimmed. |
-| I14 | A token and its part appear in one commit. A token suppresses an insert only if its part was committed and not dropped. |
+| I14 | A token and its part appear in one commit. A token suppresses an insert only if its rows were committed and no statement has taken them out of the table since. |
 | I15 | A block number below the number of a mutation is committed, still fenced, or never usable. |
-| I16 | No commit from a closed epoch or an old incarnation succeeds. |
+| I16 | No commit from a closed epoch or an old incarnation succeeds. No epoch is open after the last drop, and every open epoch supports the format of the table. |
 | I17 | An error while reading, 404 included, never changes shared state. |
 | I18 | Liveness: when faults have healed and no request arrives later than the quiet period, every orphan and every reclaimable blob is deleted. |
-| I19 | After `DROP PARTITION` with number `W`, no live part of the partition has a block below `W`, and none can appear. The watermark never decreases. |
+| I19 | After `DROP PARTITION` with number `W`, no live part of the partition has a block below `W`, and none can appear. A block inside a void range is in no live part. A void range is removed only when no token of the partition is inside it. |
 | I20 | The log evidence of an unresolved attempt is not trimmed. |
 
 ## 16. Rejected alternatives
@@ -494,20 +536,21 @@ Each item is one or a few pull requests, leaves `master` working, and brings its
 |---|---|---|---|
 | M1 | S | Seams: path-aware keys and mounting in the overlay disk, adding and retiring a given list of parts | |
 | M2 | C | Keeper layout, records and log entries with versions, commit builder | |
-| M3 | S | **Thin slice:** create, insert, select on a second replica, `SYSTEM SYNC REPLICA`, restart, drop. No merges, no deduplication. Packed parts only | M1, M2 |
-| M4 | S | Sessions and faults: epochs, readonly state, resolving unknown outcomes, failpoints at every step | M3 |
+| M3 | S | **Thin slice:** create, join with an epoch, insert, select on a second replica, `SYSTEM SYNC REPLICA`, restart, drop. No merges, no deduplication. Packed parts only. An unknown outcome throws and keeps the blobs. Nothing is deleted except by `DROP TABLE` | M1, M2 |
+| M4 | S | Sessions and faults: readonly state, reconnecting, resolving unknown outcomes, fences and discards, failpoints at every step | M3 |
 | M5 | S | Deduplication, sync and async | M4 |
-| M6 | B | Jobs, merges, `OPTIMIZE`, TTL | M3 |
-| M7 | C | Positions, cleaning, closed epochs, sweeps, dropped tables | M4 |
-| M15 | C | Recovery after loss of Keeper (section 19), and joining from the same objects. Follows M7 | M7 |
+| M6 | B | Jobs, merges, `OPTIMIZE`, TTL | M4 |
+| M7 | C | Positions, cleaning, closing epochs, sweeps, dropped tables. Tested with real merges | M4, M6, **gate** |
 | M8 | C | References: full storage, hard links in mutations | M7 |
 | M9 | B | `ALTER`, mutations, lightweight deletes, `KILL MUTATION` | M6; full parts are copied until M8 |
 | M10 | C | Partition operations: drop, truncate, detach, attach, then replace and move between tables | M8 |
+| M15 | C | Recovery after loss of Keeper (section 19), and joining from the same objects | M7, M8, M10, **gate** |
 | M11 | B | Lightweight updates | M9 |
 | M12 | S | Speed: overlapped allocation, one `GET` to open a part, parallel index loading, switching to merged parts when warm | M6, measurements |
 | M13 | S | `Replicated` databases, `BACKUP` and `RESTORE`, conversion | M10 |
 | M14 | all | Introspection, settings, user documentation, runbook, upgrade and downgrade tests | grows from M3 |
 
+- **Gate:** no change that deletes blobs is merged before the reconciler runs in the tests, understands the formats of section 20, and has shown in a test that it finds a missing blob and an orphan.
 - **In parallel from the start:** M1 and M2 touch different directories. After M3, the tracks work in different files of `src/Storages/SharedMergeTree/`. The common file is `StorageSharedMergeTree.cpp`, so M3 creates all its overrides, with `NOT_IMPLEMENTED` where the feature is missing.
 - **Between M6 and M7 merged sources are not deleted**, so tables only grow. The engine is documented as unfinished until M10.
 - **Independent of the engine:** the fix of the replacer in `tests/clickhouse-test`, the TLA+ model and the reconciler.
@@ -520,6 +563,8 @@ Each item is one or a few pull requests, leaves `master` working, and brings its
 4. Answered by section 19.
 5. Should small manifests and heads travel in the log entry? It saves the `GET` but every replica then loads them from Keeper.
 6. Encrypted disks: the overlay has to be placed below `DiskEncrypted`.
+7. How long inserts wait for earlier entries of other replicas (section 12). If it matters, the wait can move from the insert to the next query on the same node.
+8. Joining when segments cover only a part of the live set, and hot reads on a replica that did not merge. The local figures so far do not show that the speed of ClickHouse Cloud is reached.
 
 ## 19. Recovery after a loss of Keeper
 
@@ -543,28 +588,52 @@ Objects under `<disk prefix>/recovery/<incarnation>/`. None is ever rewritten.
 | Object | Content | Written |
 |---|---|---|
 | `table` | `T`, `<root>`, shards, creation time. This is the marker of section 4 | at `CREATE` |
-| `delta-<from>-<to>-<id>` | the log entries after `from` up to `to`, as they are in Keeper | every period if there are new entries (`shared_merge_tree_recovery_period_seconds`, 30 by default), and by each statement in the third row above before it returns |
-| `base-<position>-<id>` | state at `position`: schema, names of live parts, detached parts, removals not yet cleaned, unfinished mutations, watermarks, tokens | when the deltas exceed a tenth of the live parts, or 1,000 objects |
+| `delta-<generation>-<from>-<to>-<id>` | the log entries after `from` up to `to`, as they are in Keeper | every period if there are new entries (`shared_merge_tree_recovery_period_seconds`, 30 by default), and by each statement in the third row above before it returns |
+| `base-<generation>-<position>-<id>` | state at `position`: schema, names of live parts, detached parts, removals not yet cleaned, unfinished mutations, tokens, epochs with their marks | when the deltas exceed a tenth of the live parts, or 1,000 objects |
 | `segment-<id>` | records of up to 1,000 parts and the small metadata files of each | with a base. Reused while at least half of its parts live |
 | `claim-<n>` | the incarnation that recovered this one | by recovery |
 | `dropped` | empty | by `DROP TABLE`, always, also when recovery is off |
-| `disabled-<position>` | empty | when recovery is turned off. Void once a base with a higher position exists |
+| `disabled-<generation>` | empty | when recovery is turned off. Ends this generation |
 
-A log entry must therefore describe its change completely: `ALTER` contains the new schema, a mutation its commands and block numbers, a drop its watermark, an insert its tokens. A new base is folded from the last base and the deltas, not read from Keeper, so comparing the two is a real test.
+A log entry must therefore describe its change completely: `ALTER` contains the new schema, a mutation its commands and block numbers, a drop its void ranges, an insert its tokens. A new base is folded from the last base and the deltas, not read from Keeper, so comparing the two is a real test.
 
-**Resolved mark.** The mark of a process is the lowest counter it has given out whose attempt is not proven committed or abandoned. An attempt enters this set in the same critical section that gives out its counter, and an attempt with unknown outcome stays in it. Each log entry carries the mark at the time it was sent. All commits below that mark then have earlier entries, so a state that contains the entry contains them too. A base keeps, for **every** epoch the table ever had, the highest mark, whether the epoch is closed, and the committed uids at or above the mark. That is one short line for each start of a replica, and it is never forgotten.
+**Use of the resolved mark** (section 10). A base keeps, for **every** epoch the table ever had, whether it is closed, its highest mark for kind `i`, and the committed uids of kind `i` at or above that mark. All commits below the mark have earlier entries, so a state that contains the entry contains them too. The marks are separate for each kind because a merge can run for hours: with a common mark, every insert of those hours would be listed. An epoch needs one short line, which is never forgotten.
 
 This closes a gap: the blob of an insert that was committed, dropped and cleaned can appear again when a delayed duplicate `PUT` lands. By then no removal record is left. But its counter is below the mark, or it is listed as committed, so recovery does not offer it.
 
-"Resolved" always means *according to the recovered state*. An attempt that was abandoned at or above the mark is not recorded, so recovery may offer its blob if it still exists. That is allowed: it was never acknowledged, no statement removed it, and the operator decides. The opposite mistake, a mark that is too high, would hide an acknowledged insert, and I27 forbids it.
+An insert that was discarded at or above the mark is not recorded, so recovery may offer its blob if it still exists. That is allowed: it was never acknowledged, no statement removed it, and the operator decides. The opposite mistake, a mark that is too high, would hide an acknowledged insert, and I27 forbids it.
 
 Any replica may write a delta. Normally the holder of the cleaning lease does:
 
 1. Read `T/recovery` with its version. Write the delta that starts at its position.
 2. Read whether a `claim` object exists. If yes, this incarnation has been replaced: the replica becomes readonly for good and deletes nothing.
-3. Set `T/recovery` to the new position at the version from step 1.
+3. One multi: check `table-<incarnation>`, and set `T/recovery` to the new position at the version from step 1.
+
+`T/recovery` is created with the table and never deleted. Turning recovery on or off changes its `state`, and turning it on raises its `generation`. So its version never starts again, and a delayed step 3 fails after any change of state, and after `DROP` and `CREATE`. The names of bases, deltas and `disabled` objects contain the generation. Recovery uses only the newest generation.
 
 The log is trimmed only up to `T/recovery`.
+
+### Moves between two tables
+
+`MOVE PARTITION TO TABLE` changes two tables in one multi, but their recovery positions advance separately. If only the source were durable, the rows would be in neither table after a recovery. If only the destination were, they would be in both. So when recovery is on for both tables, one object decides for both.
+
+Every `<root>` has a random `root id`. Under `<disk prefix>/recovery_cross/<root id>/`:
+
+| Object | Content |
+|---|---|
+| `op-<fence id>` | the log entries of both tables, with their sequence numbers |
+| `closed` | empty. Written once, by the first recovery of any table of this root |
+| `cut` | the ids of all moves that count. Written once, after `closed` |
+
+**After the commit of a move**, before the statement returns, or later by any writer of deltas that meets its entry:
+
+1. Write the deltas of both tables up to the entry just before the move. A normal delta never contains the entry of a move that has no `op` object.
+2. Write `op-<fence id>`.
+3. Look for `closed`. If it exists, stop: this Keeper has been replaced, and neither position ever passes the move. If not, the move is durable for both tables, and later deltas may contain its entries.
+
+**Recovery** of any table of that root first writes `closed`, then lists the `op` objects, then writes `cut`, both with a condition that lets only the first writer win. Every recovery uses the `cut` that exists. So all tables of a root agree on which moves count. For each move in `cut`, a table whose state ends just before its entry applies that entry. If a writer saw no `closed`, its object was written before the list was taken, so the move is in `cut`. If it saw `closed`, the move may or may not be in `cut`, but it was never acknowledged, and both tables decide in the same way.
+
+An `op` object is deleted when the bases of both tables include its entries. If only one of the tables has recovery on, there is no `op` object: rows are protected by the table they are in. Two tables on different disks can be moved between only if at most one has recovery on. The multi of the move checks the versions of both `T/recovery` nodes, so the mode cannot change in between. Until this is implemented, a move between two tables with recovery is rejected.
 
 ### Interaction with garbage collection
 
@@ -574,8 +643,8 @@ The rule in section 10 has one more condition: a part retired by entry `N` is de
 
 **Recovery on or off** is a property of each table, and both kinds may share blobs, because the rule above needs only references.
 
-- *Turning on:* a commit creates `T/recovery` in the state `starting` and appends an entry `E`. From then on the condition applies. The first base must have a position at or above `E`. A cleaner that decided without seeing `T/recovery` had only parts retired before `E`, and that base does not contain them as live.
-- *Turning off:* write `disabled-<position>`, look for a claim, then remove `T/recovery`. With a claim, stop.
+- *Turning on:* a commit sets `T/recovery` to `starting` with a new generation and appends an entry `E`. From then on the condition applies. The first base must have a position at or above `E`. A cleaner that decided while recovery was off had only parts retired before `E`, and that base does not contain them as live.
+- *Turning off:* write `disabled-<generation>`, look for a claim, then set `T/recovery` to `off`. With a claim, stop.
 
 Steps 1 and 2 above also protect against a Keeper that was believed lost and comes back. Recovery first creates the claim and then lists the states. The old side first writes its state and then looks for the claim. Object storage is strongly consistent, so at least one of them sees the other: either recovery uses the newer state, or the old side stops before it deletes anything based on it.
 
@@ -587,8 +656,10 @@ Steps 1 and 2 above also protect against a Keeper that was believed lost and com
 2. **Claim** it: create `claim-1`, with the new incarnation as content, by a write that fails if the object exists. Before that, the statement proves with a scratch object that the service really refuses the second write, because some S3-compatible services ignore the condition. **So one incarnation cannot be attached twice.** After the claim, look for `dropped` and `disabled` **again**. If one exists, write `claim-1-aborted` and throw. `DROP TABLE` writes first and then looks for the claim, recovery claims first and then looks for `dropped`, so they cannot both continue.
 3. **Read** the newest base and all following deltas without a gap.
 4. **Create** `T` with `recovering-<new incarnation>` instead of `table-<...>`, so no replica can join. Set `metadata` until its version equals the recovered one, as `RESTORE REPLICA` of `ReplicatedMergeTree` does. Set `base` in `block_numbers/<partition>` above every known block number.
-5. **Attach** each part under its old name as a clone: a new uid with a reference to the old one. No blob is copied. Unfinished mutations are created again with their old block numbers.
+5. **Attach** each part under its old name as a clone: a new uid with a reference to the old one. No blob is copied. The source record that a new reference needs is here the claimed state: the claim stops all deletes of the old side, and the new side deletes nothing of an incarnation that is not in `<root>/dropped`. Unfinished mutations are created again with their old block numbers.
 6. **Offer** what is newer than the state: a uid of kind `i` with blobs becomes a detached part with the reason `unconfirmed` if its epoch was not closed in the state, its counter is at or above the **resolved mark** of that epoch, and the state does not list it as committed. A blob may also belong to an insert that failed. Parts with equal checksums are marked, since they can be a retried insert.
+
+   **Such a part is checked and copied before it is offered.** The old side may have sent a delete for it that is still on its way, and a claim cannot call that back. So its blobs are copied to fresh keys, and only the copy gets a record. A packed part must have a readable index and matching sizes. A full part must have its manifest, which is written last, and every blob the manifest names. An incomplete part is reported, never offered.
 7. **Write** the first base of the new incarnation. Then one multi replaces `recovering-<...>` with `table-<...>`.
 
 A crash in between leaves the claim and `recovering-<...>`. The same statement continues from there on any server. If the new Keeper is lost too before step 7, `claim-2` is allowed only when the operator names the failed incarnation.
@@ -609,7 +680,7 @@ A joining replica may read `segment` objects instead of single parts: list the n
 1. Make sure Keeper cannot be repaired. Stop all servers that use the bucket.
 2. Start a new, empty Keeper, then one server.
 3. Read `system.shared_merge_tree_recoverable`: position, time, rows, and whether other tables share blobs.
-4. For each table: `SYSTEM RESTORE REPLICA`. If the local table definition is lost too, create the table first from the definition in that system table.
+4. For each table: `SYSTEM RESTORE REPLICA`. If the local definition is lost too, first run `ATTACH TABLE` with the full definition from that system table. `ATTACH` never creates anything in Keeper: the table is readonly until it is restored. `CREATE` would be refused by the check above.
 5. Compare the row counts. Look at `system.detached_parts` with the reason `unconfirmed` and attach or drop them.
 6. Start the other servers.
 7. Release the old incarnations.
@@ -619,12 +690,13 @@ A joining replica may read `segment` objects instead of single parts: list the n
 | ID | Statement |
 |---|---|
 | I21 | Every blob named by the newest recoverable state of an incarnation that is not dropped exists. |
-| I22 | The recoverable state equals the fold of the log up to its position, and the position never decreases. |
+| I22 | The recoverable state equals the fold of the log up to its position, and the position never decreases within a generation. Nothing is trimmed or deleted because of a position of another generation or incarnation. |
 | I23 | An acknowledged statement other than an insert is contained in the recoverable state. |
 | I24 | At most one incarnation takes over another. After a claim, the old side neither deletes a blob that the recovered state names nor releases a reference it needs. |
 | I25 | Recovery attaches only what the state contains. Everything else is offered as detached, comes from an insert that the state shows neither as committed nor as below the mark, and was not removed by any acknowledged statement. It may be an insert that failed. |
 | I26 | `CREATE` with a path that can be recovered fails instead of creating an empty table. |
 | I27 | Completeness: each acknowledged insert that is not in the state, and whose rows no acknowledged statement removed, is offered. |
+| I28 | After recovery, a move between two tables with recovery has happened in both or in neither. An acknowledged move has happened in both. |
 
 **Not protected:** loss of the bucket. Inserts that servers with a returned old Keeper accept before they see the claim: they stay in the old incarnation and can be read from its blobs.
 
@@ -637,7 +709,7 @@ Text, in the style of the log entries of `ReplicatedMergeTree`: the first line i
 - A line is split at the first `": "`. A value with several fields separates them by one tab. Since strings are escaped, a raw tab or newline is always a separator.
 - A repeated key is a list in the order of the lines. A list without lines is empty.
 - A missing required key, a second line for a key that is not a list, or an unknown version makes the record invalid. An invalid or unreadable record makes an audit incomplete. It never counts as "no reference".
-- A uid matches `^[0-9a-f]{32}-[iumc](0|[1-9][0-9]*)$`. A fence id has the kind `f`. All kinds of an epoch share one counter.
+- A uid matches `^[0-9a-f]{32}-[iumc](0|[1-9][0-9]*)$`. A fence id has the kind `f`. Each kind of an epoch has its own counter.
 
 | Kind | Origin | Own blobs |
 |---|---|---|
@@ -667,12 +739,13 @@ Text, in the style of the log entries of `ReplicatedMergeTree`: the first line i
 
 Required: all except `minmax` (absent without a partition key), `blob` and `manifest` (exactly one kind of them), and `dep`.
 
-**Log entry:** `type`, `epoch`, `id` (uid or fence id of the commit), `resolved` (the mark of section 19), `replica`, `created`, all required, then as needed:
+**Log entry:** `type`, `epoch`, `id` (uid or fence id of the commit), `resolved` (four fields: the marks for `i`, `u`, `m` and `c`), `replica`, `created`, all required, then as needed:
 
 | Key | Value |
 |---|---|
 | `token` | repeated: deduplication hash |
-| `watermark` | partition, block number |
+| `void` | repeated: partition, first block, last block |
+| `cross` | fence id of a move between two tables, incarnation of the other table |
 | `metadata`, `columns`, `metadata version` | the full new schema |
 | `mutation` | id and the full content of the mutation entry |
 | `remove` | repeated: part name, uid, `own blobs`, then the uid of each `dep` as further fields |
@@ -686,13 +759,14 @@ A removal needs no manifest: the keys of the uid are its prefix and the blob num
 | Object | Key |
 |---|---|
 | Blob | `<shard>/<incarnation>/<epoch>/<kind><counter>/<number>` |
-| Recovery object | `recovery/<incarnation>/<name>`, names as in section 19, positions with 20 digits |
+| Recovery object | `recovery/<incarnation>/<name>`, names as in section 19, generations with 10 and positions with 20 digits |
+| Decision about moves | `recovery_cross/<root id>/<name>` |
 | Index by path | `recovery_index/<crc32(T)>/<incarnation>`, content `T`. Readers compare the content, since hashes can collide |
 
 Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) % shards` as two lower-case hex digits, `crc32(T)` has eight. Both use the CRC-32 of zlib over the UTF-8 text.
 
 **Manifest object:** `format version`, `uid`, the `blob` lines, one `file` line (name, size) for each small file, one empty line, then the bytes of the small files in the same order without separators.
 
-`position`: `applied`, and `in use` for each entry. `cleaning`: repeated `entry` (sequence number) and `retired` (uid). Numbers of entries that no longer exist mean nothing and are dropped at the next write. `refs/<owner>/<referrer>`: incarnation and `T` of the referrer. `tables/<incarnation>` and `dropped/<incarnation>`: `T`, `object storage` (type, such as `s3`), `endpoint` (without the bucket), `bucket`, `prefix`, `shards`, all required.
+`position`: `applied`, and `in use` for each entry. `resolved` as in log entries. `cleaning`: repeated `uid`. Uids without a record mean nothing and are dropped at the next write. `block_numbers/<partition>`: `base`, repeated `void` (first block, last block). `recovery`: `generation`, `state` (`off`, `starting`, `on`), `position`. `refs/<owner>/<referrer>`: incarnation and `T` of the referrer. `tables/<incarnation>` and `dropped/<incarnation>`: `T`, `object storage` (type, such as `s3`), `endpoint` (without the bucket), `bucket`, `prefix`, `shards`, all required.
 
-**What must exist**, for an audit with no traffic: each blob of a live, detached or retired record and of a removal in the log, except entries and uids listed in `T/cleaning`, whose blobs may be missing; a reference for each `dep` of those records; a referrer for each reference. A node that disappears while the audit reads means that the audit has to start again.
+**What must exist**, for an audit with no traffic: each blob of a live, detached or retired record and of a removal in the log, except uids listed in `T/cleaning`, whose blobs may be missing; a reference for each `dep` of those records; a referrer for each reference. A node that disappears while the audit reads means that the audit has to start again.
