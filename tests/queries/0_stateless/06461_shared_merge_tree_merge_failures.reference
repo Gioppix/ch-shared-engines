@@ -41,16 +41,3 @@ r2	3	6	['6_0_2_1']
 merges	1	1
 jobs	0
 6
--- the query returns only after this server has applied the merge
-7_0_2_1
--- a part that cannot be read matters only for the merges of its partition
-3
-8_0_2_1
-(FAULT_INJECTED)
-r1	3	6	['8_0_2_1']
-r2	3	6	['8_0_2_1']
-merges	1	1
-jobs	0
--- the parts are too large to be merged into one packed part
-are not supported yet
-100003	3

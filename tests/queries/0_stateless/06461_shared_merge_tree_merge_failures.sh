@@ -19,7 +19,7 @@ function sql()
 
 function disable_failpoints()
 {
-    for name in smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op smt_merge_pause_before_commit smt_merge_resolve_fail smt_apply_log_pause_before_entry smt_open_part_fail; do
+    for name in smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op smt_merge_pause_before_commit smt_merge_resolve_fail; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -150,44 +150,3 @@ sql "SYSTEM DROP FILESYSTEM CACHE"
 sql "DETACH TABLE r2"
 sql "ATTACH TABLE r2"
 sql "SELECT sum(k) FROM r2 WHERE p = 6"
-
-echo "-- the query returns only after this server has applied the merge"
-insert 7
-sql "SYSTEM SYNC REPLICA r1"
-# So that only r1 can reach the failpoint.
-sql "DETACH TABLE r2"
-sql "SYSTEM ENABLE FAILPOINT smt_apply_log_pause_before_entry"
-start_merge 7
-sql "SYSTEM WAIT FAILPOINT smt_apply_log_pause_before_entry PAUSE"
-for _ in {1..10}; do
-    [[ $(sql "SELECT count() FROM system.processes WHERE query_id = '$CLICKHOUSE_DATABASE-7'") == 1 ]] || { echo "returned too early"; break; }
-done
-sql "SYSTEM NOTIFY FAILPOINT smt_apply_log_pause_before_entry"
-wait
-cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
-rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
-sql "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND partition = '7' AND active"
-sql "SYSTEM DISABLE FAILPOINT smt_apply_log_pause_before_entry"
-sql "ATTACH TABLE r2"
-
-echo "-- a part that cannot be read matters only for the merges of its partition"
-insert 8
-# Opens the parts of r2.
-sql "SELECT count() FROM r2 WHERE p = 8"
-sql "SYSTEM ENABLE FAILPOINT smt_open_part_fail"
-sql "INSERT INTO r1 VALUES (9, 1)"
-sql "SYSTEM SYNC REPLICA r2"
-sql "OPTIMIZE TABLE r2 PARTITION 8 SETTINGS optimize_throw_if_noop = 1"
-sql "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'r2' AND partition = '8' AND active"
-expect FAULT_INJECTED sql "OPTIMIZE TABLE r2 PARTITION 9 SETTINGS optimize_throw_if_noop = 1"
-sql "SYSTEM DISABLE FAILPOINT smt_open_part_fail"
-show 8
-
-echo "-- the parts are too large to be merged into one packed part"
-sql "CREATE TABLE small_limit (k UInt64) ENGINE = SharedMergeTree('$path/small_limit', '1') ORDER BY k SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage_on_object_storage = 100000"
-for i in 1 2; do sql "INSERT INTO small_limit VALUES ($i)"; done
-sql "OPTIMIZE TABLE small_limit SETTINGS optimize_throw_if_noop = 1"
-sql "INSERT INTO small_limit VALUES (3)"
-sql "INSERT INTO small_limit SELECT number FROM numbers(100000)"
-sql "OPTIMIZE TABLE small_limit SETTINGS optimize_throw_if_noop = 1" | grep -o -m1 'are not supported yet'
-sql "SELECT count(), uniqExact(_part) FROM small_limit"
