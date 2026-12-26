@@ -1,0 +1,24 @@
+-- the block numbers of a partition do not start at 0, as after a recovery
+['1_100_100_0','1_101_101_0','1_102_102_0']	3
+-- an insert that is still open above the parts does not matter
+block-0000000003
+['1_100_102_1']	3
+-- but no merge goes over it
+(CANNOT_ASSIGN_OPTIMIZE)
+['1_100_102_1','1_104_104_0']	4
+['1_100_104_2']	4
+-- merges are stopped by a statement
+(ABORTED)
+['4_0_2_1']	3
+-- the query returns only after this server has applied the merge
+7_0_2_1
+-- the query is killed while it waits for that, but the merge is committed, so this is no error
+['5_0_2_1']	3
+-- a part that cannot be read matters only for the merges of its partition
+3
+8_0_2_1
+(FAULT_INJECTED)
+['8_0_2_1']	3
+-- the parts are too large to be merged into one packed part
+are not supported yet
+100003	3
