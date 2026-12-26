@@ -168,7 +168,7 @@ A fence id is `<epoch>-f<counter>`. Each kind of an epoch has its own counter.
 - `SYSTEM DROP REPLICA ... FROM ZKPATH` takes a path with `replicas` for one of its tables. It protects a replica only if it finds `is_active`, which does not exist here. With the name of the only replica it would remove all of `T` recursively, while the table is in use.
 - `CREATE` with `ReplicatedMergeTree` at the same path would add its replica under `replicas`. With a node `dropped`, it would take the rest for leftovers of an incomplete drop and remove it recursively.
 
-With other names both statements fail and change nothing. A check in new code would not be enough, because servers of older versions can use the same Keeper.
+With other names both statements fail and change nothing. A check in new code would not be enough, because servers of older versions can use the same Keeper. The rules for paths and replica names in section 8 ("Paths must not overlap") keep the two names away from the ancestors of `T` and from the nodes that users name.
 
 **Block numbers.** The number of a block is `base` plus the suffix of its node. Allocation, the merge predicate, mutations, lightweight updates and drops use only this number. One class converts it, and the node path is kept separately for removing the fence. `getCommittingBlocks` and `EphemeralLockInZooKeeper` return the suffix today, so they get the base as a parameter.
 
@@ -332,7 +332,7 @@ If two replicas leave at the same time, one of them changes `cversion`, the othe
 - **It names the own epoch.** Go on. If the epoch is closed already, for example by a cleaner, the multi leaves out closing it, and compares `czxid` and `version` of `members/<replica>` with `CheckStat` instead.
 - **It names another epoch, or does not exist.** Somebody else has joined under this name since, or the name was removed, or this replica has left before a crash. Only the local table is dropped, and nothing in Keeper is touched. A name that is missing gives no right to drop the table.
 
-After a restart in the middle of a `DROP TABLE`, the process does not know its earlier epoch. Then the epoch in the node is the own one if server **and** table UUID are the own ones. The UUID is needed because a new table can use the same path and name on the same server while the old one still waits to be dropped. A UUID of zeros, as in an `Ordinary` database, proves nothing and never counts as equal.
+After a restart in the middle of a `DROP TABLE`, the process does not know its earlier epoch. Then the epoch in the node is the own one if server **and** table UUID are the own ones. The UUID is needed because a new table can use the same path and name on the same server while the old one still waits to be dropped. Every table has a UUID, because databases without UUIDs are refused (section 13). A UUID of zeros proves nothing and never counts as equal.
 
 **`SYSTEM DROP REPLICA`** for a replica that is gone removes its name with step 2, also if it is the only one, and refuses if its `active` exists. It never drops the table. A table without replicas can still be joined, and is dropped by joining it and then dropping it. Losing or removing compute nodes, even all of them, never drops a table.
 
@@ -393,17 +393,20 @@ So one unreadable part costs the queries that need it, and nothing else.
 | exactly one `table-<incarnation>` | a table. Read marker, `format`, registry entry and `metadata` in one multi-read, compare the identity records (section 20), then join | the same |
 | exactly one `dropping-<incarnation>` | finish the drop (section 7), then look again | readonly, changes nothing |
 | `recovering-<...>` or `abandoning-<...>` | reserved for recovery. A server that does not support recovery throws and changes nothing | readonly, changes nothing |
-| anything else, also several markers | not a table of this engine, or damaged: throw. If all children are persistent nodes without data, the message says that they can be left over from the paths of dropped tables, and which of them to remove | readonly, changes nothing |
+| anything else, also several markers | not a table of this engine, or damaged: throw. The message names the children. Only for those that were verified as persistent, without data **and without children of their own**, it adds that they can be left over from the path of a dropped table, and that they can be removed one by one, not recursively, after making sure that nobody uses them. It never suggests this for a node with children, since a whole table can lie below | readonly, changes nothing |
 
 **`ATTACH` never creates a table in Keeper.** If it finds the table, it joins, which writes to Keeper like every join and may close the previous epoch of the same replica. **In every other case it writes and removes nothing there.** It also does not fail because of what it finds, since one damaged table must not stop a server from starting. The table is then loaded readonly and reports the reason. "Missing" may mean that Keeper has lost its data. To create an empty table instead would hide that. From there, only `DROP TABLE`, which then drops just the local table, and `SYSTEM RESTORE REPLICA` (M15) go on. If the table was loaded at `dropping-<incarnation>`, `DROP TABLE` also finishes the drop in Keeper (section 7), like `CREATE`. After a restart in the middle of a drop, nobody else may ever come.
 
-**`ATTACH` joins only under its own name.** `members/<replica>` has to exist with the own server and table UUID. If the name is missing or belongs to somebody else, the replica was removed by `SYSTEM DROP REPLICA`, or the table was dropped and another one was created at the same path. The table is then loaded readonly with this reason, as it stays readonly while a process runs (see "A closed epoch"). To join by itself would undo a decision of the operator, or show the rows of another table under the old name. The way back is `DROP TABLE`, which drops only the local table, and `CREATE`. No data has to be copied. In an `Ordinary` database the table UUID is zeros on both sides. There only the server is compared, and the rule for "anyone else" below applies: the name can be taken only if its epoch has no `active`.
+**`ATTACH` joins only under its own name.** `members/<replica>` has to exist with the own server and table UUID. If the name is missing or belongs to somebody else, the replica was removed by `SYSTEM DROP REPLICA`, or the table was dropped and another one was created at the same path. The table is then loaded readonly with this reason, as it stays readonly while a process runs (see "A closed epoch"). To join by itself would undo a decision of the operator, or show the rows of another table under the old name. The way back is `DROP TABLE`, which drops only the local table, and `CREATE`. No data has to be copied. The server alone is not enough as proof, and neither is a missing `active`: it only says that nobody is connected.
 
 **Paths must not overlap.** All of these are refused with `BAD_ARGUMENTS` at `CREATE`:
 
 - `T` is `<root>`, inside it, or an ancestor of it.
-- `T` is inside another table. The multi that creates the table contains `CheckNotExists` for `A/format` of **every ancestor** `A`, and also creates the ancestors that are missing. Checking or creating them beforehand would leave time for another `CREATE` at `A`. The opposite case, a table that would contain an existing one, is found by the table above, since `T` has children but no marker, and by comparing `cversion` if both are created at the same time.
+- `T` is inside another table, **ours or one of `ReplicatedMergeTree`**, or inside another tree with that layout, such as a `Replicated` database. Whoever drops it removes everything below. The multi that creates the table contains `CheckNotExists` for `A/format`, `A/replicas` and `A/dropped` of **every ancestor** `A`, and also creates the ancestors that are missing. Checking or creating them beforehand would leave time for another `CREATE` at `A`. The opposite case, a table that would contain an existing one, is found by the table above, since `T` has children but no marker, and by comparing `cversion` if both are created at the same time. `ReplicatedMergeTree` fails in this case too, because it has to create `A` itself.
 - A component of `T` is called `format`, or begins with `table-`, `dropping-`, `recovering-` or `abandoning-`. Its parent would look like a table. Safety does not depend on this rule, because other programs do not know it (see "Marker and own epoch" in section 5).
+- A component of `T` is called `replicas` or `dropped`. **Safety does depend on this.** For `T` = `/a/replicas/r`, the statement `SYSTEM DROP REPLICA 'r' FROM ZKPATH '/a'` would remove the whole table.
+
+**The same rules hold for `<root>`**, in the multi that creates it, and for the reservation of a recovery. **A replica must not be called `replicas` or `dropped` either**, since its name becomes a node under `T/members`. All other names of nodes are made by the engine and cannot be one of the two.
 
 **`T/format` shows that a path is occupied.** The first multi that takes a path creates it, and only the last one that frees the path removes it, for a recovery too. So there is no moment in which a nested `CREATE` could slip in.
 
@@ -416,7 +419,7 @@ All in one session. If the session changes, start again.
 1. **One multi:** check `table-<incarnation>` and the version of `format`, raise the version of `epochs`, create `epochs/<e>` with `active` and a conservative `position`, and create `members/<replica>` or set it to the new epoch. If the name has an open epoch, the same multi closes that one. Who may take a name that exists:
 
    - The same table on the same server (server and table UUID are equal, and the UUID is not zeros), after a restart or `ATTACH`: always. An `active` node left by the earlier process is then removed in the same multi.
-   - Anyone else, that is, `CREATE`, and `ATTACH` in an `Ordinary` database: only if the epoch in the node has no `active` node, after waiting for one session timeout. This lets a new server with an empty disk take the name of one that is gone. Otherwise the statement fails with `REPLICA_ALREADY_EXISTS`, also for a second table on the same server.
+   - Anyone else, only by `CREATE`: only if the epoch in the node has no `active` node, after waiting for one session timeout. This lets a new server with an empty disk take the name of one that is gone. Otherwise the statement fails with `REPLICA_ALREADY_EXISTS`, also for a second table on the same server.
 
    Whoever takes a name whose epoch is **closed** compares `czxid` and `version` of `members/<replica>` with `CheckStat` in the same multi. If the epoch is open, removing it already has this effect. So if two servers take the same name at the same time, exactly one succeeds.
 
@@ -592,7 +595,7 @@ Joining a table with 100,000 parts: about 40 MB from Keeper and 100,000 `GET` re
 
 - **Engines:** `SharedMergeTree` and the `Replacing`, `Summing`, `Aggregating`, `Collapsing`, `VersionedCollapsing`, `Coalescing` and `Graphite` variants, for example `SharedReplacingMergeTree`.
 - **Arguments:** `('path', 'replica'[, engine arguments])` or only the engine arguments. The defaults come from `default_replica_path` and `default_replica_name`. Macros are the same as for `ReplicatedMergeTree`.
-- **Databases:** `Atomic` and `Replicated`. In a `Replicated` database the arguments are filled in as for `ReplicatedMergeTree`. `ON CLUSTER` needs nothing special. `RENAME TABLE` changes only local metadata.
+- **Databases:** `Atomic` and `Replicated`. Others, such as `Ordinary`, give a table no UUID. Then nothing would tell an old local table from a new one with the same path and name. `CREATE` and a `RENAME` into such a database throw `BAD_ARGUMENTS`, and `ATTACH` loads the table readonly. In a `Replicated` database the arguments are filled in as for `ReplicatedMergeTree`. `ON CLUSTER` needs nothing special. `RENAME TABLE` changes only local metadata.
 - **`system.replicas`**, `SYSTEM SYNC / RESTART / DROP REPLICA` and `/replicas_status` work. Commands that only make sense with copies on each replica (`FETCH` from a replica) throw. `SYSTEM RESTORE REPLICA` is reserved for recovery (section 19).
 - **Conversion** from `MergeTree` or `ReplicatedMergeTree`: `ATTACH PARTITION FROM` or `RESTORE` with `restore_replicated_merge_tree_to_shared_merge_tree`. Data is copied by the object storage when both tables use the same service, otherwise through the server. There is no conversion in place.
 
@@ -852,7 +855,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `closed_epochs` | repeated `epoch`, empty at first |
 | `closed_epochs/<e>` | `created` |
 | `epochs/<e>/position` | `writes` (raised by each write, starts at 0), `applied`, repeated `in use` (sequence number), `resolved` (four fields, as in log entries) |
-| `members/<name>` | `epoch` (the last one, open or closed), `server`, `table uuid` (zeros in an `Ordinary` database, which never count as equal) |
+| `members/<name>` | `epoch` (the last one, open or closed), `server`, `table uuid` (never zeros. A record with zeros names nobody) |
 | `deduplication_hashes/<hash>` | `name` (part), `uid`, `block` |
 | `jobs/<partition>`, `epochs`, `parts`, `log`, `members`, `detached`, `retired`, `attempts`, `block_numbers` | empty |
 | `jobs/<partition>/<fence id>` | `type` (`merge` or `mutate`), `uid`, `target` (part name), repeated `input` (part name), `created` |
