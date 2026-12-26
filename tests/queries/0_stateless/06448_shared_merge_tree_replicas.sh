@@ -8,6 +8,14 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_drop_replica_pause_before_removal;
+    "
+}
+trap disable_failpoints EXIT
+
 # Who may use the name of a replica, and what happens to a replica whose name was removed.
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE"

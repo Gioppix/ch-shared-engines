@@ -8,6 +8,17 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_create_table_throw_after_join;
+        SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_cleanup;
+        SYSTEM DISABLE FAILPOINT smt_join_throw_before_confirmation;
+        SYSTEM DISABLE FAILPOINT smt_join_throw_before_request;
+    "
+}
+trap disable_failpoints EXIT
+
 # What `CREATE` and `ATTACH` do with what they find at the path of a table.
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
