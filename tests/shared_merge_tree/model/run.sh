@@ -237,7 +237,21 @@ model=MergeGap
 check None 0 'Model checking completed. No error has been found.'
 check FencesFirst 12 'Invariant I3 is violated'
 check RawSuffix 12 'Invariant I3 is violated'
+check OldConnection 12 'Invariant I3 is violated'
+check StaleNow 12 'Invariant I3 is violated'
 check MergeProbe 12 'Invariant NoMergeWitness is violated'
+
+model=Assignment
+check None 0 'Model checking completed. No error has been found.'
+check Targets 12 'Invariant NoCrossing is violated'
+check IgnoreMap 12 'Invariant NoConflict is violated'
+check SplitList 12 'Invariant NoConflict is violated'
+check SkipVersion 12 'Invariant NoConflict is violated'
+check LateContent 12 'Invariant InputsLive is violated'
+check StaleHead 12 'Invariant InputsLive is violated'
+check OvertakeProbe 12 'Invariant NoOvertakeWitness is violated'
+check CancelProbe 12 'Invariant NoCancelWitness is violated'
+check CommitProbe 12 'Invariant NoCommitWitness is violated'
 
 model=Discard
 check None 0 'Model checking completed. No error has been found.'

@@ -35,14 +35,19 @@ Snapshot ==
 
 ListFences ==
     /\ phase = "fences"
-    /\ listed' = IF Fault = "RawSuffix" THEN fences ELSE {Base+i : i \in fences}
+    \* A second connection can see the empty list from before allocation.
+    /\ listed' = CASE Fault = "OldConnection" -> {}
+                   [] Fault = "RawSuffix" -> fences
+                   [] OTHER -> {Base+i : i \in fences}
     /\ phase' = IF First = "before" THEN "now" ELSE "before"
     /\ UNCHANGED <<next, fences, live, before, merged>>
 
+Now == IF Fault = "StaleNow" THEN before ELSE live
+
 Select ==
     /\ phase = "now"
-    /\ {10, 12} \subseteq live \cap before
-    /\ 11 \notin live \cup listed
+    /\ {10, 12} \subseteq Now \cap before
+    /\ 11 \notin Now \cup listed
     /\ phase' = "ready"
     /\ UNCHANGED <<next, fences, live, before, listed, merged>>
 
