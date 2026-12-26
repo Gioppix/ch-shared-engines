@@ -243,6 +243,12 @@ The maximum number of jobs that can be scheduled on the prefixes deserialization
 A value of `0` means unlimited.
 </Note>
 )", 0) \
+    DECLARE(NonZeroUInt64, max_primary_index_loading_thread_pool_size, 128, R"(
+The maximum number of threads that load primary indexes of MergeTree parts from remote disks ahead of the index analysis, shared by all queries (see the setting `load_primary_index_asynchronously`). These threads mostly wait for the remote disk, so their number does not depend on the number of CPU cores.
+)", 0) \
+    DECLARE(UInt64, max_primary_index_loading_thread_pool_free_size, 0, R"(
+If the number of **idle** threads that load primary indexes exceeds `max_primary_index_loading_thread_pool_free_size`, ClickHouse will release resources occupied by idling threads and decrease the pool size. Threads can be created again if necessary.
+)", 0) \
     DECLARE(UInt64, max_index_analysis_thread_pool_size, 0, R"(
 ClickHouse uses threads from the index analysis Thread pool to analyze the indexes of MergeTree parts in parallel on stateless workers. `max_index_analysis_thread_pool_size` limits the maximum number of threads in the pool, shared by all queries.
 
@@ -4313,6 +4319,10 @@ ChangeableSettingsMap collectChangeableServerSettings(ContextPtr context)
              {getMergeTreePrefixesDeserializationThreadPool().isInitialized() ? std::to_string(getMergeTreePrefixesDeserializationThreadPool().get().getMaxFreeThreads()) : "0", ChangeableWithoutRestart::Yes}},
             {"prefixes_deserialization_thread_pool_thread_pool_queue_size",
              {getMergeTreePrefixesDeserializationThreadPool().isInitialized() ? std::to_string(getMergeTreePrefixesDeserializationThreadPool().get().getQueueSize()) : "0", ChangeableWithoutRestart::Yes}},
+            {"max_primary_index_loading_thread_pool_size",
+             {getMergeTreePrimaryIndexLoadingThreadPool().isInitialized() ? std::to_string(getMergeTreePrimaryIndexLoadingThreadPool().get().getMaxThreads()) : "0", ChangeableWithoutRestart::Yes}},
+            {"max_primary_index_loading_thread_pool_free_size",
+             {getMergeTreePrimaryIndexLoadingThreadPool().isInitialized() ? std::to_string(getMergeTreePrimaryIndexLoadingThreadPool().get().getMaxFreeThreads()) : "0", ChangeableWithoutRestart::Yes}},
             {"max_index_analysis_thread_pool_size",
              {getMergeTreeIndexAnalysisThreadPool().isInitialized() ? std::to_string(getMergeTreeIndexAnalysisThreadPool().get().getMaxThreads()) : "0", ChangeableWithoutRestart::Yes}},
             {"max_index_analysis_thread_pool_free_size",
