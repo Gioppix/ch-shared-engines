@@ -48,6 +48,17 @@ function start_merge()
     timeout 120 $CLICKHOUSE_CLIENT --query_id "$CLICKHOUSE_DATABASE-$1" -q "OPTIMIZE TABLE r1 PARTITION $1 SETTINGS optimize_throw_if_noop = 1, max_execution_time = ${2:-0}" > "$result" 2>&1 &
 }
 
+# A replica looks writable until it has noticed that its session is gone. Only an answer of Keeper proves that it has a new one.
+function wait_until_joined()
+{
+    local output
+    for _ in {1..600}; do
+        output=$(sql "SYSTEM SYNC REPLICA $1") && return
+        sleep 0.1
+    done
+    echo "timeout: $output"
+}
+
 # The job is an ephemeral node, so it goes with the session.
 function reconnect()
 {
@@ -55,7 +66,8 @@ function reconnect()
     epochs=$(sql "SELECT arraySort(groupArray(name)) FROM system.zookeeper WHERE path = '$path/epochs'")
     sql "SYSTEM RECONNECT ZOOKEEPER"
     wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/jobs/$1'"
-    wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase()"
+    wait_until_joined r1
+    wait_until_joined r2
     [[ $(sql "SELECT arraySort(groupArray(name)) FROM system.zookeeper WHERE path = '$path/epochs'") == "$epochs" ]] || echo "the epochs have changed"
 }
 

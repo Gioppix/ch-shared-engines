@@ -146,8 +146,10 @@ public:
 
     const TableZnodeInfo & getZooKeeperInfo() const { return zookeeper_info; }
 
-    /// For `SYSTEM DROP REPLICA`. Returns false if there is no such replica.
-    bool dropReplica(const String & replica, const QueryStatusPtr & query_status);
+    /// For `SYSTEM DROP REPLICA`. The first one does not wait and changes nothing. It returns nothing if there is no such replica.
+    std::optional<SharedMergeTreeSession::MemberObservation> observeReplica(const String & replica, const QueryStatusPtr & query_status) const;
+    /// Returns false if the replica has disappeared since then.
+    bool dropReplica(const String & replica, SharedMergeTreeSession::MemberObservation & observed, const QueryStatusPtr & query_status);
 
 private:
     friend class SharedMergeTreeCleaner;
@@ -168,6 +170,9 @@ private:
     /// server still writes another part to the directory.
     SharedMergeTreePartAttemptPtr tryStartPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
     SharedMergeTreePartAttemptPtr startPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
+    /// For the log entry of a new part, see `SharedMergeTreePartAttempt::keepSmallFiles`. Counts the parts that get none, because the
+    /// log is too long.
+    UInt64 getMaxBytesOfSmallFiles() const;
     /// The name of the directory of a part on this server, and its unique name for caches. The name of a part alone is not unique:
     /// block numbers start again if a table is created again with the same UUID, and also if Keeper has lost writes. And two
     /// replicas can merge the same parts, for example if the first one has lost its job. Then this server can have both results for

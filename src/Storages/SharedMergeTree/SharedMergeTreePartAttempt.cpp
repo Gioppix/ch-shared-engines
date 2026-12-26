@@ -11,7 +11,6 @@
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
 #include <Storages/MergeTree/MergeTreeData.h>
-#include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/Statistics/Statistics.h>
 #include <Common/Exception.h>
@@ -37,11 +36,6 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_write_manifest_fail[];
-}
-
-namespace MergeTreeSetting
-{
-    extern const MergeTreeSettingsUInt64 shared_merge_tree_max_bytes_of_small_files_in_log;
 }
 
 using namespace SharedMergeTree;
@@ -382,10 +376,9 @@ void SharedMergeTreePartAttempt::writeManifest(const Manifest & manifest, PartRe
         kept_manifest = std::move(contents);
 }
 
-void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, const MergeTreeSettings & settings)
+void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, UInt64 max_bytes)
 {
-    max_bytes_of_small_files
-        = std::min<UInt64>(settings[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log], max_bytes_of_small_files_in_entry);
+    max_bytes_of_small_files = std::min(max_bytes, max_bytes_of_small_files_in_entry);
     if (auto * storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&part.getDataPartStorage()))
         storage->keepWrittenHead(max_bytes_of_small_files);
 }
