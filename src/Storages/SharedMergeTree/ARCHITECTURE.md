@@ -410,13 +410,13 @@ So one unreadable part costs the queries that need it, and nothing else.
 
 **`CREATE` has a fence, like every other attempt** (section 6). Several servers often run it at the same time, for example with `ON CLUSTER`, and all but one lose. And a multi whose reply was lost can arrive much later, even after another `CREATE` has succeeded and its table was dropped again. Without a fence it would then occupy the free path with an empty table.
 
-1. Choose a new incarnation and write the object `recovery/<incarnation>/table`.
-2. Create the ephemeral node `<root>/creating/<incarnation>`. Its path never recurs.
-3. Send the multi that creates the table. It also **removes this node**. An incarnation goes into at most one such multi, and is never sent again.
+1. **Reserve a new incarnation.** It is a random UUID. One multi checks that `<root>/tables/<incarnation>` and `<root>/dropped_tables/<incarnation>` do not exist and creates the ephemeral node `<root>/creating/<incarnation>`. If it is refused, or if its reply is lost, take another random value and touch nothing under the first one. Only a fence whose creation was confirmed is one's own. Random values can repeat, for example in cloned virtual machines that run the same `ON CLUSTER` statement. Then one of them gets the incarnation and the other one does not.
+2. Check that the object `recovery/<incarnation>/table` does not exist, and write it. If it exists, it belongs to a table of a Keeper that was lost: remove the fence and go back to 1.
+3. Send the multi that creates the table. It also **removes the fence**, compared by its `czxid` like everything whose name could recur (rule P0). An incarnation goes into at most one such multi, and is never sent again.
 
 - *It succeeded:* go on with the join.
 - *The server refused it:* the table of this incarnation will never exist. Remove the fence and the object, and look at the path again with a new incarnation.
-- *The reply was lost:* never send it again, but resolve it, in a new session. Remove the fence. If that succeeds, the multi can never be committed. If the fence is gone, `sync`, and read `<root>/tables/<incarnation>` and `<root>/dropped_tables/<incarnation>` in one multi-read. If one of them exists, the table was created: look at the path, with the proof of identity as always. If there is none, the fence was lost with its session, and the multi can never be committed either. In both cases without a table, remove the object and go on with a new incarnation.
+- *The reply was lost:* never send it again, but resolve it, in a new session. Remove the fence, again compared by its `czxid`. If that succeeds, the multi can never be committed. If the fence is gone, or a node with another `czxid` is there, `sync`, and read `<root>/tables/<incarnation>` and `<root>/dropped_tables/<incarnation>` in one multi-read. If one of them exists, the table was created: look at the path, with the proof of identity as always. If there is none, the fence was lost with its session, and the multi can never be committed either. In both cases without a table, remove the object and go on with a new incarnation.
 
 The object can be deleted without the proofs of section 10, like the blobs of a discarded attempt: nobody else can know the incarnation, nothing else can exist under it, and it is never used again. Only a crash can leave it behind, see "unfinished `CREATE`" in section 7. The reservation of a recovery uses the same fence.
 
