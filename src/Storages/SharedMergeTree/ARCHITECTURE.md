@@ -146,11 +146,12 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/mutations/<n>` | persistent | as in `ReplicatedMergeTree`. `<n>` has 10 digits, but it is not a sequential node, see section 7 |
 | `T/deduplication_hashes/<hash>` | persistent | `{part name, uid, block number}` |
 | `T/members/<replica>` | persistent | the last epoch under this name, open or closed, its server and table UUID |
-| `T/epochs` | persistent, empty | its version is raised by every join and every sign of life (section 8) |
+| `T/epochs` | persistent, empty | its version is raised by every join |
 | `T/epochs/<e>` | persistent | `{replica, server, supported format}`. Exists while the epoch is open |
 | `T/closed_epochs` | persistent, never deleted | list of closed epochs that were compacted |
 | `T/closed_epochs/<e>` | persistent | proof that the epoch was closed, until it is in that list |
 | `T/epochs/<e>/active` | ephemeral | liveness |
+| `T/epochs/<e>/alive` | persistent, empty | its version is raised by a sign of life while there is no `active` (section 8) |
 | `T/epochs/<e>/position` | persistent | `{applied, in_use: [seq...], resolved}` |
 | `T/detached/<uid>` | persistent | record of a detached part |
 | `T/retired/<uid>` | persistent | retired parts whose blobs are still referenced |
@@ -342,7 +343,7 @@ A backup holds its parts in memory on the replica that reads them, and that repl
 `DROP TABLE` on a replica first waits until no local query uses the table and no attempt is open. Then it leaves the table. The last replica leaves **and drops the table in the same multi**. There is never a table that a second step would still have to drop, so nothing can be repeated late against replicas that joined meanwhile.
 
 1. **Read** `members` with its children and `cversion`, and `members/<replica>`. Decide whose name it is, see below.
-2. **Other replicas exist.** One multi: check `table-<incarnation>`, compare the `cversion` of `members` with `CheckStat`, close the own epoch (remove `active`, `position` and `epochs/<e>`, create `closed_epochs/<e>`, append a `close epoch` entry), and remove `members/<replica>`.
+2. **Other replicas exist.** One multi: check `table-<incarnation>`, compare the `cversion` of `members` with `CheckStat`, close the own epoch (remove `active`, `alive`, `position` and `epochs/<e>`, create `closed_epochs/<e>`, append a `close epoch` entry), and remove `members/<replica>`.
 3. **No other replica exists.** If `epochs` has a child that belongs to no name, a drop can never succeed, and trying again would not help. Names and epochs are created and removed together, so this is damage: if the multi fails with `ZNOTEMPTY`, and one multi-read then shows the same marker, the same `cversion` of `members` and such an epoch, throw and name it. Otherwise: one multi: the same without the comparison, and in addition everything from step 1 of "the table itself is dropped" below. It removes the nodes `members` and `epochs`, which Keeper refuses if a join has added a child.
 4. If the multi fails because something changed, start again at 1. Each multi is built only from what step 1 has read: `active` is removed only if it was there, since it is missing after a lost session until the replica has reconnected. Otherwise the same multi would fail again and again.
 
@@ -482,7 +483,7 @@ If the reply to step 1 is lost, nothing was written yet: the process starts agai
 
 All in one session. If the session changes, start again.
 
-1. **One multi:** check `table-<incarnation>` and the version of `format`, raise the version of `epochs`, create `epochs/<e>` with `active` and a conservative `position`, and create `members/<replica>` or set it to the new epoch. If the name has an open epoch, the same multi closes that one. Who may take a name that exists:
+1. **One multi:** check `table-<incarnation>` and the version of `format`, raise the version of `epochs`, create `epochs/<e>` with `active`, `alive` and a conservative `position`, and create `members/<replica>` or set it to the new epoch. If the name has an open epoch, the same multi closes that one. Who may take a name that exists:
 
    - The same table on the same server (server and table UUID are equal, and the UUID is not zeros), after a restart or `ATTACH`, if nobody is alive under the epoch in the name, see below. Otherwise the table stays readonly, says which host has the name, and tries again.
    - Anyone else, only by `CREATE`, for example a new server with an empty disk that replaces one that is gone:
@@ -507,17 +508,23 @@ The newest log entry is never trimmed, so step 2 always sees the head.
 
 A name can be taken, and a table dropped, only if nobody uses the epoch in the name. A copy of this server has the same UUIDs, so they prove nothing. The rule is the same for a join after a restart or `ATTACH`, for a `CREATE` that takes a name, and for `DROP TABLE` with a found epoch (section 7). **Each of three things proves that nobody is alive:**
 
-1. **The epoch is proven closed.** A clean shutdown or `DETACH` closes the own epoch, so the next start has nothing to wait for, also on another machine. This happens after the attempts are resolved or discarded, as far as that succeeds in time. One that is still unresolved ends as unknown: the client gets `UNKNOWN_STATUS_OF_INSERT`, and the blobs stay for the sweep. That is safe, because nothing can be committed under a closed epoch. No query may start on the table after the closing, since the cleaner no longer waits for this replica. It is one multi: the own epoch by `czxid`, the removal of `active` if a read in this session has just shown it, of `position` and of `epochs/<e>`, the proof, and a `close epoch` entry with the own epoch as author. The name stays. It is only a help, so it never holds up the shutdown: if it does not succeed within a few seconds, or while the common pause of section 5 lasts, only `active` is removed. A `DROP TABLE` does not close first, because leaving does it.
+1. **The epoch is proven closed.** A clean shutdown or `DETACH` closes the own epoch, so the next start has nothing to wait for, also on another machine. This happens after the attempts are resolved or discarded, as far as that succeeds in time. One that is still unresolved ends as unknown: the client gets `UNKNOWN_STATUS_OF_INSERT`, and the blobs stay for the sweep. That is safe, because nothing can be committed under a closed epoch. No query may start on the table after the closing, since the cleaner no longer waits for this replica. It is one multi: the own epoch by `czxid`, the removal of `active` if a read in this session has just shown it, of `alive`, `position` and `epochs/<e>`, the proof, and a `close epoch` entry with the own epoch as author. The name stays. It is only a help, so it never holds up the shutdown: if it does not succeed within a few seconds, or while the common pause of section 5 lasts, only `active` is removed. A `DROP TABLE` does not close first, because leaving does it.
 2. **The earlier process ran in the same data directory, and has ended.** This counts only if server and table UUID are the own ones too. With another table UUID, the epoch can belong to a second table of this same server that uses the same path and name and is alive. The record of each epoch has the key `data directory`: `sipHash128` of the boot id of the machine (`/proc/sys/kernel/random/boot_id`) and of the device and inode of the data directory of the server. A server holds an exclusive lock in this directory as long as it runs (`StatusFile`). So if the value equals the own one, the process that wrote it does not exist any more, or it is this one, and then the table was detached before and has stopped. Commits that it still has on their way are refused, because the multi closes their epoch. This is the ordinary restart, also after `kill -9` or the OOM killer, and it costs no wait. Its `active` can still exist, and the multi removes it. A copy on another machine or in another directory has another value. If the boot id cannot be read, the key is left out, and a missing key proves nothing. A value of only zeros is invalid, because the same constant on two servers would be a wrong proof.
 3. **Observation**, within one live session of this server, in two steps:
    - If `active` exists, wait up to one session timeout until it disappears. If it stays, somebody is alive. A `CREATE` with other UUIDs does not wait here and fails at once.
-   - **Then** read the `cversion` of `epochs/<e>` and the version of `epochs` in one multi-read, and wait for one full session timeout, also if `active` was missing from the beginning. If `active` appears or the `cversion` changes, somebody is alive. If only the version of `epochs` changes, begin this step again: a table without `active` has shown itself, and it may be this one. The multi that follows checks both versions.
+   - **Then** read the `cversion` of `epochs/<e>` and the version of `epochs/<e>/alive` in one multi-read, and wait for one full session timeout, also if `active` was missing from the beginning. If `active` appears or one of the two versions changes, somebody is alive. The multi that follows checks both.
 
-   The order matters, because the removal of `active` raises the `cversion` too. If the own session changes, start again.
+   The order matters, because the removal of `active` raises the `cversion` too. If the own session changes, start again. **The session timeout is the longer one of the own and that of the owner**, which the record of the epoch names (`session timeout`), since two servers can be configured differently.
 
-**The sign of life.** A table can be connected and have no `active`. After a new session it has none for a moment, and while Keeper is short of memory it can stay like that for as long as the shortage lasts, with pauses of up to a minute between two attempts (section 5). Another server may be able to write at the same time, since each node of Keeper decides about the shortage by its own memory. So a table that has no `active` sends a multi that checks its own `epochs/<e>` by `czxid` and sets `T/epochs` to empty data again: the first one at once, as its first request in a new session, and then one every third of a session timeout until it has its `active`. Only what Keeper has accepted counts. A connection alone shows nobody that the table is alive. This raises the version of `epochs`. Keeper accepts it also when it is short of memory, because neither operation counts there, so it does not wait for the common pause. A join raises the same version, which costs an observer one more round at worst.
+**The sign of life.** A table can be connected and have no `active`. After a new session it has none for a moment, and while Keeper is short of memory it can stay like that for as long as the shortage lasts, with pauses of up to a minute between two attempts (section 5). Another server may be able to write at the same time, since each node of Keeper decides about the shortage by its own memory. So a table without `active` shows that it is alive by a multi that checks its own `epochs/<e>` by `czxid` and sets `epochs/<e>/alive` to empty data again. Keeper accepts it also when it is short of memory, because neither operation counts there, so it does not wait for the common pause.
 
-**What this does not cover:** a server that cannot reach Keeper for longer than one session timeout counts as gone, as everywhere in this document. The cleaner does not look at the sign of life when it closes an epoch (section 10). A mistake there costs a complete join and no data.
+- **The period belongs to the table, not to the session.** A sign is due when a third of the session timeout in the record has passed since `active` was lost, or since the last sign that Keeper has accepted, whatever the sessions did in between. A sign that is due is the first request of the table in a new session, before anything that Keeper could refuse. On a server that also has `ReplicatedMergeTree` tables, their refused requests can end every session after less than a second, and a period that began anew each time would never end. The other way round, a sign at the beginning of every session would be too much for a server with many tables.
+- Only what Keeper has accepted counts. A connection alone shows nobody that the table is alive.
+- The node belongs to one epoch, so signs of other replicas do not disturb an observer.
+
+**What this costs.** The ordinary restart on the same machine costs no wait. After a crash of the machine, or when a volume has moved to another machine without a clean shutdown, neither the data directory nor a closed epoch proves anything. Then the tables of this server can answer queries only after the observation, up to two session timeouts. `ReplicatedMergeTree` can answer from its local parts in that time.
+
+**What this does not cover:** a server that cannot reach Keeper for longer than one session timeout counts as gone, as everywhere in this document.
 
 ### Losing the session
 
@@ -636,10 +643,10 @@ A replica that is alive but does not advance keeps log entries and blobs from be
 
 ### Lost and paused replicas
 
-A cleaner reads `active` of an epoch together with the `cversion` of `epochs/<e>`. If `active` is missing, and nothing has changed after the whole cutoff, one multi closes the epoch. The cutoff is `shared_merge_tree_inactive_replica_cutoff_seconds`. Its default becomes 600 s instead of two session timeouts: a dead replica delays only cleaning, while closing an epoch too early costs a complete join. The cleaner uses its own monotonic clock and counts only time that it observed **within one live session**. After an outage of Keeper the count starts again, so replicas have time to return. The multi:
+A cleaner reads `active` of an epoch together with the `cversion` of `epochs/<e>` and the version of its `alive`. If `active` is missing, and nothing has changed after the whole cutoff, one multi closes the epoch. The cutoff is `shared_merge_tree_inactive_replica_cutoff_seconds`. Its default becomes 600 s instead of two session timeouts: a dead replica delays only cleaning, while closing an epoch too early costs a complete join. The cleaner uses its own monotonic clock and counts only time that it observed **within one live session**. After an outage of Keeper the count starts again, so replicas have time to return. The multi:
 
-1. checks that `cversion` of `epochs/<e>` is still the one read at the beginning, with `CheckStat`. Any reconnect in between, even a short one, creates `active` and changes it,
-2. removes `epochs/<e>/position` and `epochs/<e>`,
+1. checks that `cversion` of `epochs/<e>` is still the one read at the beginning, with `CheckStat`. Any reconnect in between, even a short one, creates `active` and changes it. It also checks the version of `alive`, so a table that waits for Keeper keeps its epoch (section 8),
+2. removes `alive`, `position` and `epochs/<e>`,
 3. creates `closed_epochs/<e>` and appends a `close epoch` entry.
 
 From then on nothing written under that epoch can be committed, and cleaning no longer waits for the replica.
@@ -976,8 +983,9 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 |---|---|
 | `format` | `layout version` (1), repeated `feature` (none in version 1) |
 | `metadata`, `columns` | the text of `ReplicatedMergeTree`, without `format version` |
-| `epochs/<e>` | `replica`, `server` (server UUID), `host`, `supported layout` (this version writes 1), repeated `supported feature`, `created`, and optionally `data directory` (32 hex digits, section 8). A reader accepts every layout from 1 on and every feature here, since they only say what **another** server can do |
+| `epochs/<e>` | `replica`, `server` (server UUID), `host`, `supported layout` (this version writes 1), repeated `supported feature`, `created`, `session timeout` (of the owner when it joined, in milliseconds), and optionally `data directory` (32 hex digits, section 8). A reader accepts every layout from 1 on and every feature here, since they only say what **another** server can do |
 | `epochs/<e>/active` | `server` |
+| `epochs/<e>/alive` | empty |
 | `closed_epochs` | repeated `epoch`, empty at first |
 | `closed_epochs/<e>` | `created` |
 | `epochs/<e>/position` | `writes` (raised by each write, starts at 0), `applied`, repeated `in use` (sequence number), `resolved` (four fields, as in log entries) |
