@@ -36,7 +36,7 @@ done
 sql "INSERT INTO r1 SELECT number FROM numbers(30) SETTINGS max_block_size = 1, min_insert_block_size_rows = 1, min_insert_block_size_bytes = 1, max_insert_threads = 1"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path/parts'"
 sql "SYSTEM ENABLE FAILPOINT smt_slow_deletion_of_objects"
-sql "OPTIMIZE TABLE r1 FINAL SETTINGS optimize_throw_if_noop = 1"
+sql "OPTIMIZE TABLE r1 SETTINGS optimize_throw_if_noop = 1"
 wait_for "SELECT countIf(value LIKE '%type: merge%') = 0 FROM system.zookeeper WHERE path = '$path/log'"
 sql "SYSTEM DISABLE FAILPOINT smt_slow_deletion_of_objects"
 sql "SELECT value LIKE '%uid%' FROM system.zookeeper WHERE path = '$path' AND name = 'cleaning'"

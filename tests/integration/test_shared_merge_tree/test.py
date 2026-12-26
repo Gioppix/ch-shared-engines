@@ -1,4 +1,5 @@
 import concurrent.futures
+import time
 
 import pytest
 
@@ -19,6 +20,10 @@ for replica in (1, 2):
 
 node1 = cluster.instances["node1"]
 node2 = cluster.instances["node2"]
+
+# For the audit after each test: how many dropped tables the tests of this module have left behind so far, and how many objects of
+# them, the marker of each table included.
+RETAINED = {"test_deletion_is_switched_off": (1, 2)}
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -74,7 +79,8 @@ def test_server_dies_before_the_commit_of_its_merge():
 def test_deletion_is_switched_off():
     """An operator stops a deletion that is already running, without a restart. All objects that are left stay until it is
     switched on again."""
-    path = "/clickhouse/tables/deletion/t"
+    # The default form of a path, which the audit expects of a dropped table.
+    path = "/clickhouse/tables/5f3a7c1e-2b64-4d09-9e1a-7c0d2b8f6a11/s1"
     config = "/etc/clickhouse-server/config.d/delete_objects.xml"
     nodes = (node1, node2)
 
@@ -104,19 +110,20 @@ def test_deletion_is_switched_off():
         "INSERT INTO d SELECT number FROM numbers(40) SETTINGS max_block_size = 1, min_insert_block_size_rows = 1, "
         "min_insert_block_size_bytes = 1, max_insert_threads = 1"
     )
-    node1.query("OPTIMIZE TABLE d FINAL SETTINGS optimize_throw_if_noop = 1")
-    assert count_objects() == 41
+    node1.query("OPTIMIZE TABLE d SETTINGS optimize_throw_if_noop = 1")
+    assert count_objects() == 42
 
     being_deleted = f"SELECT value LIKE '%uid%' FROM system.zookeeper WHERE path = '{path}' AND name = 'cleaning'"
     node1.query_with_retry(being_deleted, retry_count=600, sleep_time=0.1, check_callback=lambda result: result == "1\n")
     switch(0)
     for node in nodes:
         node.wait_for_log_line("has switched off the deletion of objects", timeout=120)
+    # The marker of the table and the new part are objects, too.
     left = count_objects()
-    assert 1 < left < 41
+    assert 2 < left < 42
     # Both replicas look at the entry again in each round, and nothing goes.
     node1.query("INSERT INTO d VALUES (40)")
-    node1.query("OPTIMIZE TABLE d FINAL SETTINGS optimize_throw_if_noop = 1")
+    node1.query("OPTIMIZE TABLE d SETTINGS optimize_throw_if_noop = 1")
     for node in nodes:
         node.query("SYSTEM START CLEANUP d")
     assert count_objects() == left + 2
@@ -125,7 +132,11 @@ def test_deletion_is_switched_off():
     switch(1)
     for node in nodes:
         node.query("SYSTEM DISABLE FAILPOINT smt_slow_deletion_of_objects")
-    node1.query_with_retry(being_deleted, retry_count=1200, sleep_time=0.1, check_callback=lambda result: result == "0\n")
+    end = time.monotonic() + 120
+    while count_objects() != 2:
+        assert time.monotonic() < end
+        time.sleep(0.1)
     node2.query("SYSTEM SYNC REPLICA d")
     for node in nodes:
         assert node.query("SELECT count(), sum(k) FROM d") == "41\t820\n"
+        node.query("DROP TABLE d SYNC")

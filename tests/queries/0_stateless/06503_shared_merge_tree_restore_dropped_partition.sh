@@ -44,8 +44,12 @@ echo "-- the entry of the statement"
 restore --list | cut -f 3-
 entry=$(restore --list | cut -f 1)
 
+url=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/')
+    FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables'
+        AND name = (SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path' AND name LIKE 'table-%')")
+url=$(sed -E 's|([^:])/+|\1/|g' <<< "$url")
 cat > "$dir/copy.sh" <<EOF
-$CLICKHOUSE_CLIENT -q "SELECT * FROM s3('http://localhost:11111/test/s3/\$1', 'clickhouse', 'clickhouse', 'RawBLOB') INTO OUTFILE '\$2' FORMAT RawBLOB"
+$CLICKHOUSE_CLIENT -q "SELECT * FROM s3('$url\$1', 'clickhouse', 'clickhouse', 'RawBLOB') INTO OUTFILE '\$2' FORMAT RawBLOB"
 EOF
 restore --entry "$entry" --output "$dir/parts" --copy "bash $dir/copy.sh {key} {file}" | sed "s|$dir/||"
 
