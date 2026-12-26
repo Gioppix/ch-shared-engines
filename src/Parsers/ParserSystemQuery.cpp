@@ -1568,6 +1568,8 @@ By default, the command leaves `ReplicatedMergeTree` table replicas in Keeper.
 Add `WITH TABLES` to remove table replicas whose name matches the replica name as written in the query.
 For `SharedMergeTree` tables, the command takes the name of the replica from the definition of each table, also for another shard.
 It never deletes their data: if no replica is left, create the table again at the same Keeper path and drop it.
+If the configuration of the dropped server had other values for the macros `{shard}` and `{replica}` than the names of the database replica, do not use `WITH TABLES` for `SharedMergeTree` tables, because the name can then belong to another replica that is not active.
+Use `SYSTEM DROP REPLICA ... FROM ZKPATH` for each table instead.
 For example, the following command removes table replicas named `r1` from `db` and then removes the database replica `s1|r1`.
 
 ```sql

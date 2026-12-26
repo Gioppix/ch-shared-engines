@@ -306,7 +306,8 @@ static TableZnodeInfo extractZooKeeperPathAndReplicaNameFromEngineArgs(
 
     if (has_valid_arguments)
     {
-        bool is_replicated_database = local_context->isDDLOrOnClusterInternal() &&
+        /// With `other_replica` nothing is created, and the database can be one that this server does not have.
+        bool is_replicated_database = !other_replica && local_context->isDDLOrOnClusterInternal() &&
             DatabaseCatalog::instance().getDatabase(table_id.database_name)->getEngineName() == "Replicated";
 
         /// Get path and name from engine arguments

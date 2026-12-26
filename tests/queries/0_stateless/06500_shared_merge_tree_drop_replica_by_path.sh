@@ -39,7 +39,7 @@ function way_back()
         [[ $reason == *"was removed from the table"* ]] && break
         sleep 0.1
     done
-    grep -o "drop this table and create it again\|Do not drop this table\|drop the database on this server and create it again" <<< "$reason"
+    grep -o "drop this table and create it again\|Do not drop this table\|drop the database on this server and create it again\|another replica name in a database that is not Replicated" <<< "$reason"
 }
 
 create 1
@@ -71,6 +71,10 @@ db="${CLICKHOUSE_DATABASE}_replicated"
 sql "CREATE DATABASE $db ENGINE = Replicated('/test/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/db', 's1', 'r1')"
 sql "SET distributed_ddl_output_mode = 'none';
     CREATE TABLE $db.r4 (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3_cache'"
+# The statement of the initiator and the one of ON CLUSTER find the table without creating it, and there is no such replica.
+for on_cluster in "" "ON CLUSTER test_shard_localhost"; do
+    sql "SYSTEM DROP DATABASE REPLICA $on_cluster 'r9' FROM SHARD 's1' FROM DATABASE $db WITH TABLES" | grep -o -m1 "Replica s1|r9 does not exist"
+done
 path4=$(sql "SELECT zookeeper_path FROM system.replicas WHERE database = '$db'")
 replica4=$(sql "SELECT replica_name FROM system.replicas WHERE database = '$db'")
 sql "SET distributed_ddl_output_mode = 'none'; DETACH TABLE $db.r4 PERMANENTLY"

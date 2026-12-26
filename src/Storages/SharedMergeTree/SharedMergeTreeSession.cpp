@@ -815,7 +815,9 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
             return fmt::format(
                 "Do not drop this table, because in a Replicated database that drops it on all servers, and its data with it. "
                 "To join {}, drop the database on this server and create it again. "
-                "Do this only if another server has a replica of the same shard, because otherwise it deletes the data too. No data is copied", how);
+                "Do this only if another server has a replica of the same shard, because otherwise it deletes the data too. No data is copied. "
+                "If there is no other replica, create a table with the path {} and another replica name in a database that is not Replicated. "
+                "It has all the rows", how, identity.table_path);
         return fmt::format("To join {}, drop this table and create it again. No data is copied", how);
     };
 

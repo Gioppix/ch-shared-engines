@@ -196,7 +196,8 @@ TableZnodeInfo TableZnodeInfo::resolve(
     const ContextPtr & context, bool validate_substitutions, const std::optional<ReplicaMacros> & other_replica)
 {
     bool is_on_cluster = context->isDDLOrOnClusterInternal();
-    bool is_replicated_database = context->isDDLOrOnClusterInternal() &&
+    /// This server does not have to have the database of `other_replica`.
+    bool is_replicated_database = !other_replica && context->isDDLOrOnClusterInternal() &&
         DatabaseCatalog::instance().getDatabase(table_id.database_name)->getEngineName() == "Replicated";
 
     /// Allow implicit {uuid} macros only for zookeeper_path in ON CLUSTER queries

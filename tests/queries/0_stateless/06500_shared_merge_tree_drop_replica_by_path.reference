@@ -10,7 +10,10 @@
 1
 -- DROP TABLE is the way back only if it is not replicated
 drop this table and create it again
+Replica s1|r9 does not exist
+Replica s1|r9 does not exist
 Do not drop this table
 drop the database on this server and create it again
+another replica name in a database that is not Replicated
 ['3']
 1
