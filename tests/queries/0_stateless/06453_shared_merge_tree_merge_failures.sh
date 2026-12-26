@@ -19,7 +19,7 @@ function sql()
 
 function disable_failpoints()
 {
-    for name in smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op smt_merge_pause_before_commit; do
+    for name in smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op smt_merge_pause_before_commit smt_merge_resolve_fail; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -52,20 +52,31 @@ function show()
     sql "SELECT 'jobs', count() FROM system.zookeeper WHERE path = '$path/t/jobs/$1'"
 }
 
+function start_merge()
+{
+    $CLICKHOUSE_CLIENT --query_id "$CLICKHOUSE_DATABASE-$1" -q "OPTIMIZE TABLE r1 PARTITION $1 SETTINGS optimize_throw_if_noop = 1" > "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge" 2>&1 &
+}
+
 function start_paused_merge()
 {
     sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
-    $CLICKHOUSE_CLIENT --query_id "$CLICKHOUSE_DATABASE-$1" -q "OPTIMIZE TABLE r1 PARTITION $1 SETTINGS optimize_throw_if_noop = 1" > "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge" 2>&1 &
+    start_merge "$1"
     sql "SYSTEM WAIT FAILPOINT smt_merge_pause_before_commit PAUSE"
+}
+
+# The error and the reason of the merge that runs in the background.
+function finish_merge()
+{
+    wait
+    grep -o -m1 'was stopped\|Keeper has refused it\|Unknown whether the merge' "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge" || echo "unexpected: $(cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge")"
+    rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
 }
 
 function finish_paused_merge()
 {
     sql "SYSTEM NOTIFY FAILPOINT smt_merge_pause_before_commit"
-    wait
+    finish_merge
     sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
-    grep -o -m1 '(ABORTED)' "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge" || echo "expected ABORTED, got: $(cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge")"
-    rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
 }
 
 function remove_jobs()
@@ -119,3 +130,22 @@ finish_paused_merge
 show 5
 sql "OPTIMIZE TABLE r2 PARTITION 5 SETTINGS optimize_throw_if_noop = 1"
 show 5
+
+echo "-- the merge is committed, but its query is killed before it learns that, so nothing is deleted"
+insert 6
+sql "SYSTEM ENABLE FAILPOINT smt_merge_resolve_fail"
+sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_after_op"
+start_merge 6
+for _ in {1..300}; do
+    [[ $(sql "SELECT count() FROM system.zookeeper WHERE path = '$path/t/parts' AND name = '6_0_2_1'") == 1 ]] && break
+    sleep 0.1
+done
+sql "KILL QUERY WHERE query_id = '$CLICKHOUSE_DATABASE-6' ASYNC FORMAT Null"
+finish_merge
+sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
+show 6
+# Without the caches of this server, so that the objects are read.
+sql "SYSTEM DROP FILESYSTEM CACHE"
+sql "DETACH TABLE r2"
+sql "ATTACH TABLE r2"
+sql "SELECT sum(k) FROM r2 WHERE p = 6"

@@ -9,7 +9,7 @@ r2	3	6	['2_0_2_1']
 merges	1	1
 jobs	0
 -- all jobs are removed during the merge
-(ABORTED)
+Keeper has refused it
 r1	3	6	['3_0_0_0','3_1_1_0','3_2_2_0']
 r2	3	6	['3_0_0_0','3_1_1_0','3_2_2_0']
 jobs	0
@@ -18,7 +18,7 @@ r2	3	6	['3_0_2_1']
 merges	1	1
 jobs	0
 -- the inputs are gone during the merge
-(ABORTED)
+was stopped
 r1	3	6	['4_0_2_1']
 r2	3	6	['4_0_2_1']
 merges	1	1
@@ -26,7 +26,7 @@ jobs	0
 -- while a merge runs, its inputs are taken
 (CANNOT_ASSIGN_OPTIMIZE)
 -- the query is killed
-(ABORTED)
+was stopped
 r1	3	6	['5_0_0_0','5_1_1_0','5_2_2_0']
 r2	3	6	['5_0_0_0','5_1_1_0','5_2_2_0']
 jobs	0
@@ -34,3 +34,10 @@ r1	3	6	['5_0_2_1']
 r2	3	6	['5_0_2_1']
 merges	1	1
 jobs	0
+-- the merge is committed, but its query is killed before it learns that, so nothing is deleted
+Unknown whether the merge
+r1	3	6	['6_0_2_1']
+r2	3	6	['6_0_2_1']
+merges	1	1
+jobs	0
+6

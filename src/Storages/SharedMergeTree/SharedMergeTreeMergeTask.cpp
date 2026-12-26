@@ -31,6 +31,7 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_merge_pause_before_commit[];
+    extern const char smt_merge_resolve_fail[];
 }
 
 using namespace SharedMergeTree;
@@ -273,6 +274,10 @@ std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMer
         {
             try
             {
+                fiu_do_on(FailPoints::smt_merge_resolve_fail,
+                {
+                    throw Coordination::Exception(Coordination::Error::ZOPERATIONTIMEOUT);
+                });
                 const auto sequence = commit->resolve(*joined->keeper);
                 selected.attempt = std::move(attempt);
                 return sequence;
