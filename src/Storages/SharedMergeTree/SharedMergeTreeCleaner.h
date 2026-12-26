@@ -2,6 +2,7 @@
 
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Common/ActionBlocker.h>
 #include <Common/Stopwatch.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 
@@ -51,6 +52,11 @@ public:
     void start();
     void stop();
 
+    /// For `SYSTEM STOP CLEANUP`. A round that runs already ends before its next batch.
+    ActionLock getCleanupLock() { return cleanup_blocker.cancel(); }
+    /// For `SYSTEM START CLEANUP`: a round runs at once, and not only after `cleanup_delay_period`.
+    void wakeup();
+
     /// For each entry that is applied. Its multi has created these tokens, so they have its `czxid` and `ctime`.
     void addTokens(const SharedMergeTreeKeeper::TokenHashes & hashes, Int64 czxid, Int64 ctime) noexcept;
     /// For a new epoch: this replica may not have seen each entry of the log.
@@ -68,6 +74,7 @@ private:
     /// Asks Keeper which of these nodes are still there. Usually another replica has already removed them.
     TokenNodes findExisting(const Joined & current, TokenNodes nodes);
     std::optional<Lease> takeLease(const Joined & current);
+    bool isStopped() const { return stopped || cleanup_blocker.isCancelled(); }
     void checkStopped() const;
 
     StorageSharedMergeTree & storage;
@@ -90,6 +97,7 @@ private:
     std::optional<ObservedLease> observed_lease;
 
     std::atomic<bool> stopped = true;
+    ActionBlocker cleanup_blocker;
     BackgroundSchedulePoolTaskHolder task;
 };
 

@@ -107,6 +107,11 @@ void SharedMergeTreeCleaner::stop()
     task->deactivate();
 }
 
+void SharedMergeTreeCleaner::wakeup()
+{
+    task->schedule();
+}
+
 void SharedMergeTreeCleaner::addTokens(const SharedMergeTreeKeeper::TokenHashes & hashes, Int64 czxid, Int64 ctime) noexcept
 {
     if (hashes.empty())
@@ -148,6 +153,10 @@ void SharedMergeTreeCleaner::scheduleNextRun()
 void SharedMergeTreeCleaner::run()
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeCleaner::run");
+    /// `wakeup` starts it again.
+    if (isStopped())
+        return;
+
     bool is_done = false;
     try
     {
@@ -156,7 +165,7 @@ void SharedMergeTreeCleaner::run()
     }
     catch (...)
     {
-        if (stopped)
+        if (isStopped())
             return;
         tryLogCurrentException(log, "Cannot remove old deduplication tokens, will try again");
     }
@@ -166,8 +175,8 @@ void SharedMergeTreeCleaner::run()
 
 void SharedMergeTreeCleaner::checkStopped() const
 {
-    if (stopped)
-        throw Exception(ErrorCodes::ABORTED, "The table is shut down");
+    if (isStopped())
+        throw Exception(ErrorCodes::ABORTED, "The cleaning was stopped");
 }
 
 bool SharedMergeTreeCleaner::removeOldTokens(const Joined & current)
