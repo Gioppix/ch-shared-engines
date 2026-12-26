@@ -358,9 +358,9 @@ std::optional<Int64> SharedMergeTreeMergeTask::send(const LogEntry & entry)
     selected.assignment->handOver();
     selected.assignment.reset();
 
-    /// The rows were dropped by a TTL that somebody can have changed in the meantime.
+    /// The merge has removed or combined rows by a TTL that somebody can have changed in the meantime.
     Coordination::Requests extra;
-    if (drops_all_rows)
+    if (drops_all_rows || (*merge_list_entry)->is_removing_expired_values.load())
         extra.push_back(zkutil::makeCheckRequest(joined.table->metadataPath(), selected.metadata_snapshot->getMetadataVersion()));
     const auto result = commit->send(entry, storage.updater->pinFloor(), extra);
     if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
