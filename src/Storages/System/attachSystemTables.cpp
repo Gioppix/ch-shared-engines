@@ -60,6 +60,7 @@
 #include <Storages/System/StorageSystemReplicas.h>
 #include <Storages/System/StorageSystemDatabaseReplicas.h>
 #include <Storages/System/StorageSystemReplicationQueue.h>
+#include <Storages/System/StorageSystemSharedMergeTreeEpochs.h>
 #include <Storages/System/StorageSystemDistributionQueue.h>
 #include <Storages/System/StorageSystemServerSettings.h>
 #include <Storages/System/StorageSystemSettings.h>
@@ -3157,6 +3158,34 @@ total_replicas:      1
 zookeeper_exception:
 is_session_expired:  0
 ```
+)DOCS_MD");
+    attach<StorageSystemSharedMergeTreeEpochs>(context, system_database, "shared_merge_tree_epochs", R"DOCS_MD(
+.description
+Contains a row for each replica of the `SharedMergeTree` tables on this server, as ClickHouse Keeper shows it. The replica can be on another server, or its server can be gone.
+
+The objects of merged and dropped parts are kept in the object storage until each replica has applied the log entry that removes them, and no query on it reads them. This table shows which replica is behind, and which one holds back the cleaning.
+
+Each table needs a few requests to ClickHouse Keeper, so use conditions on `database` and `table`. If ClickHouse Keeper does not answer, the query does not fail, and the reason is in `exception`.
+
+.examples
+Find servers that do not come back. Remove such a replica with [`SYSTEM DROP REPLICA`](/reference/statements/system#drop-replica).
+
+```sql
+SELECT database, table, replica_name, last_sign_time, entries_behind, holds_cleaning
+FROM system.shared_merge_tree_epochs
+WHERE state = 'silent' AND last_sign_time < now() - INTERVAL 10 MINUTE;
+```
+
+Find commits whose outcome is not known. Only the server that has sent them knows about them.
+
+```sql
+SELECT hostName(), database, table, unresolved_attempts
+FROM clusterAllReplicas('default', system.shared_merge_tree_epochs)
+WHERE unresolved_attempts > 0;
+```
+
+.see_also
+- [system.replicas](/reference/system-tables/replicas)
 )DOCS_MD");
     attach<StorageSystemReplicationQueue>(context, system_database, "replication_queue", R"DOCS_MD(
 .description

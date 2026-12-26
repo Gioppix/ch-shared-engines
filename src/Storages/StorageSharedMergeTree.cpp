@@ -539,8 +539,47 @@ bool StorageSharedMergeTree::isTableReadOnly() const
 time_t StorageSharedMergeTree::getAbsoluteDelay() const
 {
     /// A readonly replica does not learn about new parts.
-    const time_t since = session->getReadonlyStartTime();
+    time_t since = session->getReadonlyStartTime();
+    if (!since)
+        since = updater->getOldestUnappliedTime() / 1000;
     return since ? std::max<time_t>(0, time(nullptr) - since) : 0;
+}
+
+StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() const
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::getEpochsStatus");
+    EpochsStatus res;
+    try
+    {
+        /// Throws if the replica is readonly.
+        const auto joined = session->getJoined();
+        res.local_epoch = joined->epoch.epoch;
+        res.unresolved = updater->getUnresolvedCount();
+        /// The head comes last, so no position is above it.
+        const Int64 position = updater->getPosition();
+        res.replicas = joined->table->readReplicas(*joined->keeper, joined->epoch);
+        res.log_head = joined->table->findLogHead(*joined->keeper, joined->epoch, position);
+    }
+    catch (const Coordination::Exception & e)
+    {
+        res.exception = e.displayText();
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() != ErrorCodes::TABLE_IS_READ_ONLY)
+            throw;
+        res.exception = e.displayText();
+    }
+    if (!res.exception.empty())
+    {
+        const auto & identity = session->getIdentity();
+        res.replicas.clear();
+        auto & status = res.replicas.emplace_back();
+        status.replica = identity.replica;
+        status.server = identity.server;
+        status.epoch = res.local_epoch;
+    }
+    return res;
 }
 
 void StorageSharedMergeTree::getReplicaDelays(time_t & out_absolute_delay, time_t & out_relative_delay)
@@ -569,31 +608,26 @@ void StorageSharedMergeTree::getStatus(ReplicatedTableStatus & res, bool with_zk
     res.zookeeper_exception = session->getReadonlyReason();
     res.log_pointer = joined ? updater->getPosition() + 1 : 0;
     res.queue.queue_size = static_cast<UInt32>(updater->getUnopenedCount());
+    res.queue.last_queue_update = static_cast<UInt32>(updater->getLastUpdateTime());
+    res.last_queue_update_exception = updater->getLastFailure();
 
     if (!with_zk_fields || !joined)
         return;
 
     try
     {
-        const auto & keeper = joined->keeper;
         const auto & table = *joined->table;
+        res.log_max_index = table.findLogHead(*joined->keeper, joined->epoch, updater->getPosition()).value_or(0);
 
-        for (const auto & name : keeper->getChildren(table.logPath()))
-            res.log_max_index = std::max<UInt64>(res.log_max_index, SharedMergeTreeKeeper::parseLogName(name));
-
-        const auto names = keeper->getChildren(zookeeper_info.path + "/members");
-        Strings paths;
-        for (const auto & name : names)
-            paths.push_back(table.replicaPath(name));
-        auto members = keeper->tryGet(paths);
-
-        for (size_t i = 0; i < names.size(); ++i)
+        for (const auto & status : table.readReplicas(*joined->keeper, joined->epoch))
         {
-            /// Dropped in the meantime.
-            if (members[i].error == Coordination::Error::ZNONODE)
+            /// Not the one of this replica, but without it nobody would look for it.
+            if (!status.exception.empty())
+                res.zookeeper_exception = status.exception;
+            const bool is_active = status.state == SharedMergeTreeKeeper::ReplicaStatus::State::Active;
+            /// An epoch without a name can have the same replica again.
+            if (!res.replica_is_active.emplace(status.replica, is_active).second)
                 continue;
-            const bool is_active = keeper->exists(table.activePath(parseRecord<Replica>(members[i].data).epoch));
-            res.replica_is_active.emplace(names[i], is_active);
             ++res.total_replicas;
             res.active_replicas += is_active;
         }
