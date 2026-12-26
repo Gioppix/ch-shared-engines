@@ -566,6 +566,8 @@ void SharedMergeTreePartsUpdater::change(
     {
         if (auto local_part = findLocalPart(part->record->uid))
         {
+            /// Otherwise the caches would confuse it with another part of the same name.
+            chassert(local_part->getNameForCacheKey() == StorageSharedMergeTree::getPartDirectory(part->record->name, part->record->uid));
             added_parts.push_back(std::move(local_part));
             local.push_back(part);
             continue;
@@ -671,6 +673,7 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
     try
     {
         opened = storage.openPart(*part->record);
+        chassert(opened->getNameForCacheKey() == StorageSharedMergeTree::getPartDirectory(part->record->name, part->record->uid));
 
         auto lock = storage.lockParts();
         std::lock_guard opening_lock(opening_mutex);
