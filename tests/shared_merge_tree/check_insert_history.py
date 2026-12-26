@@ -105,21 +105,38 @@ class HistoryTest(unittest.TestCase):
             history(self.insert, dict(self.read, outcome="unknown")),
             history(self.insert, dict(self.read, outcome="error", rows=A)),
             history(self.insert, dict(self.read, kind="unknown")),
+            history(self.insert, op("s", "right", "sync", 3, 4, A)),
             history(dict(self.insert, outcome="error")),
+            history(dict(self.insert, rows=[])),
             history(dict(self.insert, rows=A + B)),
             history(dict(self.insert, end=20)),
             history(dict(self.insert, rows=[[1, True]])),
+            history(dict(self.insert, rows=[[1, -1]]), final=[[1, -1]]),
+            history(dict(self.insert, rows=[[1, 1 << 64]]), final=[[1, 1 << 64]]),
             history(self.insert) | {"replicas": ["left", "right", "missing"]},
             history(self.insert) | {"replicas": {"left": 1, "right": 1}},
             history(self.insert) | {"drained": None},
+            history(self.insert) | {"drained": 20.5},
+            history(self.insert) | {"operations": {"a": 1}},
         ):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 check(**data)
 
-        # A duplicate label can pass the count of final reads if both are repeated.
+    def test_replica_labels(self):
+        for label in (1, ""):
+            data = history(self.insert)
+            data["replicas"][1] = label
+            data["operations"][-1]["replica"] = label
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                check(**data)
+
         data = history(self.insert)
-        data["replicas"].append("left")
         data["operations"].append(op("extra", "left", "final", 25, 26, A))
+        with self.assertRaises(ValueError):
+            check(**data)
+
+        # A duplicate label can pass the count of final reads if both are repeated.
+        data["replicas"].append("left")
         with self.assertRaises(ValueError):
             check(**data)
 
