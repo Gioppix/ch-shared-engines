@@ -61,7 +61,7 @@ Restore ==
     /\ ~restored /\ replica.phase \in {"joined", "away"} /\ keeper.table = 1
     /\ restored' = TRUE /\ keeper' = saved
     /\ replica' = [replica EXCEPT !.phase = "away"]
-    /\ lost' = (saved.epoch = "none" \/ Newest(saved) < Known)
+    /\ lost' = (saved.epoch = "none" \/ Newest(saved) < Known \/ (replica.tried /\ saved.epoch = "open"))
     /\ UNCHANGED <<saved, next>>
 
 \* The closure is an entry as well, so there must be room for it.
@@ -92,14 +92,11 @@ TryJoin ==
     /\ replica' = [replica EXCEPT !.tried = TRUE]
     /\ UNCHANGED <<keeper, saved, restored, next, lost>>
 
-\* Keeper has lost a closure that this process knows.
-Reopened(k) == replica.tried /\ k.epoch = "open"
-
 Finding(k) ==
     LET n == IF Fault = "OnlyApplied" THEN replica.applied ELSE Known
         there == n <= Newest(k)
     IN \/ k.epoch = "none" /\ Fault # "NoEpoch"
-       \/ Reopened(k) /\ Fault # "Reopen"
+       \/ replica.tried /\ k.epoch = "open" /\ Fault # "Reopen"
        \/ replica.tried /\ Fault = "Tried"
        \/ ~there /\ Fault # "NoHead"
        \/ there /\ k.log[n].there /\ k.log[n].id # replica.ids[n] /\ Fault # "NoId"
@@ -124,9 +121,14 @@ Next ==
 \* the lost number was used again and trimmed before the replica returned.
 Gap == /\ saved.epoch # "none" /\ Known <= Newest(keeper)
        /\ ~keeper.log[Known].there /\ keeper.log[Known].id # replica.ids[Known]
-Noticed == replica.phase = "rejoined" => (~lost \/ Gap) /\ ~Reopened(keeper)
-NoAlarm == replica.phase = "refused" => lost \/ Reopened(keeper)
-NoGapWitness == Fault # "GapProbe" \/ ~(replica.phase = "rejoined" /\ lost)
+\* Only a closure is lost that the process had seen, and somebody has closed
+\* the epoch again before it looks.
+Again == /\ replica.tried /\ saved.epoch = "open" /\ keeper.epoch = "closed"
+         /\ Newest(saved) >= Known
+Noticed == replica.phase = "rejoined" => ~lost \/ Gap \/ Again
+NoAlarm == replica.phase = "refused" => lost
+NoGapWitness == Fault # "GapProbe" \/ ~(replica.phase = "rejoined" /\ lost /\ ~Again)
+NoAgainWitness == Fault # "AgainProbe" \/ ~(replica.phase = "rejoined" /\ lost /\ ~Gap)
 NoCloseWitness == Fault # "CloseProbe" \/
     ~(replica.phase = "refused" /\ keeper.epoch = "closed" /\ saved.epoch = "open" /\ Known < Newest(keeper))
 =============================================================================

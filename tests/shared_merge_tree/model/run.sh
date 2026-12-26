@@ -364,6 +364,7 @@ check Tried 12 'Invariant NoAlarm is violated'
 check NoSync 12 'Invariant NoAlarm is violated'
 check NoMarker 12 'Invariant NoAlarm is violated'
 check GapProbe 12 'Invariant NoGapWitness is violated'
+check AgainProbe 12 'Invariant NoAgainWitness is violated'
 check CloseProbe 12 'Invariant NoCloseWitness is violated'
 
 model=LastReplica
