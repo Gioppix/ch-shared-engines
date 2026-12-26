@@ -251,6 +251,7 @@ check SplitLock 12 'Invariant I1 is violated'
 check NoCAS 12 'Invariant PinRetained is violated' Fault PositionPins
 check NoDeferredPin 12 'Invariant I1 is violated'
 check SkipSwitch 12 'Invariant I12 is violated'
+check EarlyMark 12 'Invariant MarkSafe is violated'
 
 model=GuardIdentity
 check None 0 'Model checking completed. No error has been found.'
@@ -264,3 +265,38 @@ check Recreate 12 'Invariant OwnName is violated'
 check ServerAlone 12 'Invariant OwnName is violated'
 check UUIDAlone 12 'Invariant OwnName is violated'
 check NoRecheck 12 'Invariant OwnName is violated'
+
+model=Unopened
+check None 0 'Model checking completed. No error has been found.'
+check Reinsert 12 'Invariant I12 is violated'
+check EraseOnError 12 'Invariant I12 is violated'
+check SkipUnreadable 12 'Invariant I17 is violated'
+check WaitAll 12 'Invariant I17 is violated'
+check ForgetReader 12 'Invariant I17 is violated'
+check SkipGap 12 'Invariant I3 is violated'
+check UseUnopened 12 'Invariant Readable is violated'
+check WaitForObject 13 'Temporal property Progress was violated'
+
+model=CreateFence
+check None 0 'Model checking completed. No error has been found.'
+check Resend 12 'Invariant Marker is violated'
+check RandomOnly 12 'Invariant Marker is violated'
+check NoSync 12 'Invariant Recognized is violated'
+check SkipDropped 12 'Invariant Recognized is violated'
+check SplitLookup 12 'Invariant Recognized is violated'
+check NoRevoke 12 'Invariant OneAttempt is violated'
+check NoRevoke 12 'Invariant AfterDrop is violated' Fault CreateLate
+
+model=LogAuthor
+check None 0 'Model checking completed. No error has been found.'
+check IgnoreOpen 12 'Invariant Fresh is violated'
+check CheckAfter 12 'Invariant Fresh is violated'
+check SkipVersion 12 'Invariant Fresh is violated'
+check SkipList 12 'Invariant Fresh is violated'
+check NoProof 12 'Invariant Evidence is violated'
+check IgnoreOpen 12 'Invariant I1 is violated' Fault LogAuthorBlob
+
+model=LostMarker
+check None 0 'Model checking completed. No error has been found.'
+check DeleteAbsent 12 'Invariant Discoverable is violated'
+check RegistryOnly 12 'Invariant Reserved is violated'
