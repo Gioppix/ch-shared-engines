@@ -45,6 +45,15 @@ public:
     void createTable(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create) const;
     String newEpoch(const UUID & random = UUIDHelpers::generateV4()) const;
 
+    enum class JoinMode
+    {
+        Create,
+        Attach,
+        /// Only for a `CREATE` after waiting one session timeout for this open
+        /// epoch to reconnect. No wait is needed for an epoch proven closed.
+        TakeOverInactive,
+    };
+
     struct JoinedEpoch
     {
         String epoch;
@@ -57,7 +66,7 @@ public:
     /// `owner.epoch` is closed. Read the name again before attempting another join.
     JoinedEpoch join(
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
-        const SharedMergeTree::LogEntry * close_previous = nullptr) const;
+        JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr) const;
 
     /// Include in every position write and reconnect multi.
     Coordination::RequestPtr checkEpoch(const JoinedEpoch & joined) const;
@@ -65,7 +74,7 @@ public:
     /// Send once, on the same session that read the name. A retry must build a new multi.
     Coordination::Requests prepareJoin(
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
-        const SharedMergeTree::LogEntry * close_previous = nullptr) const;
+        JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr) const;
 
     enum class DropResult
     {
@@ -102,6 +111,7 @@ public:
     String detachedPath() const;
     String mutationsPath() const;
     String replicaPath(const String & name) const;
+    String activePath(const String & epoch) const;
     String positionPath(const String & epoch) const;
     String markerPath() const;
     String epochPath(const String & epoch) const;
