@@ -1,7 +1,10 @@
 #include <Disks/IDisk.h>
+#include <IO/ConcatReadBuffer.h>
+#include <IO/PackedFilesHead.h>
 #include <IO/PackedFilesReader.h>
 #include <IO/ReadHelpers.h>
 #include <IO/ReadBufferFromFileView.h>
+#include <IO/ReadBufferFromMemory.h>
 #include <IO/ReadPipeline.h>
 
 #include <algorithm>
@@ -21,6 +24,102 @@ PackedFilesReader::PackedFilesReader(
     const DiskPtr & disk, const String & data_file_name, const ReadSettings & read_settings)
     : index(readIndex(*disk->readFile(data_file_name, read_settings.adjustBufferSize(4096))))
 {
+}
+
+namespace
+{
+
+/// Comes after the first bytes of an archive if they must have the whole index.
+class EndOfExactHead final : public ReadBuffer
+{
+public:
+    EndOfExactHead(const String & data_file_name_, size_t head_size_)
+        : ReadBuffer(nullptr, 0)
+        , data_file_name(data_file_name_)
+        , head_size(head_size_)
+    {
+    }
+
+private:
+    bool nextImpl() override
+    {
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The index of the packed archive {} does not end in its first {} bytes", data_file_name, head_size);
+    }
+
+    const String data_file_name;
+    const size_t head_size;
+};
+
+}
+
+static PackedFilesIO::Index readIndexFromHead(
+    const DiskPtr & disk,
+    const String & data_file_name,
+    size_t archive_size,
+    const ReadSettings & read_settings,
+    const PackedFilesHead & head,
+    bool is_exact)
+{
+    const size_t head_size = head.getData().size();
+    if (head_size > archive_size)
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The packed archive {} has {} bytes, but its first {} bytes are expected", data_file_name, archive_size, head_size);
+
+    ReadBufferFromMemory in_memory(head.getData());
+    PackedFilesIO::Index index;
+    if (is_exact)
+    {
+        EndOfExactHead end(data_file_name, head_size);
+        ConcatReadBuffer in(in_memory, end);
+        index = PackedFilesReader::readIndex(in);
+    }
+    else if (head_size == archive_size)
+    {
+        index = PackedFilesReader::readIndex(in_memory);
+    }
+    else
+    {
+        /// Sends a request only if the index does not end in memory.
+        auto rest = disk->readFile(data_file_name, read_settings.adjustBufferSize(4096));
+        rest->seek(head_size, SEEK_SET);
+        ConcatReadBuffer in(in_memory, *rest);
+        index = PackedFilesReader::readIndex(in);
+    }
+
+    for (const auto & [file_name, location] : index)
+    {
+        if (location.offset > archive_size || location.size > archive_size - location.offset)
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "File {} at offset {} with size {} does not fit into the packed archive {} with size {}",
+                file_name, location.offset, location.size, data_file_name, archive_size);
+
+        if (is_exact && location.offset < head_size && !head.contains(location))
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "The first {} bytes of the packed archive {} end inside of file {} at offset {} with size {}",
+                head_size, data_file_name, file_name, location.offset, location.size);
+    }
+
+    return index;
+}
+
+PackedFilesReader::PackedFilesReader(
+    const DiskPtr & disk,
+    const String & data_file_name,
+    size_t archive_size,
+    const ReadSettings & read_settings,
+    PackedFilesHeadPtr head_,
+    bool is_exact)
+    : index(readIndexFromHead(disk, data_file_name, archive_size, read_settings, *head_, is_exact))
+    , head(std::move(head_))
+{
+}
+
+void PackedFilesReader::releaseHead() const
+{
+    PackedFilesHeadPtr released;
+    std::lock_guard lock(head_mutex);
+    head.swap(released);
 }
 
 PackedFilesReader::PackedFilesReader(PackedFilesIO::Index index_)
@@ -163,6 +262,14 @@ std::unique_ptr<ReadBufferFromFileBase> PackedFilesReader::readFile(
 
     const auto offset = it->second.offset;
     const auto size = it->second.size;
+
+    PackedFilesHeadPtr current_head;
+    {
+        std::lock_guard lock(head_mutex);
+        current_head = head;
+    }
+    if (current_head && current_head->contains(it->second))
+        return current_head->readFile(file_name, it->second);
 
     /// ReadBufferFromFileView doesn't support reading with mmap and direct io methods, because
     /// they require special alignment which cannot be achieved while reading archive file.
