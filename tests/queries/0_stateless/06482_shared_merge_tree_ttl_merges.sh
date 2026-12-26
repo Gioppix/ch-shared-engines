@@ -11,6 +11,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # The tables are not dropped at the end: the merge gate checks after the test that no empty part has left objects behind.
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
+start=$($CLICKHOUSE_CLIENT -q "SELECT now()")
 
 function sql()
 {
@@ -39,7 +40,7 @@ function create()
 {
     for i in 1 2; do
         sql "CREATE TABLE $1$i (p UInt8, k UInt64, t DateTime) ENGINE = SharedMergeTree('$path/$1', '$i') PARTITION BY p ORDER BY k TTL $2
-            SETTINGS storage_policy = 's3_cache', merge_with_ttl_timeout = 0$3; SYSTEM STOP MERGES $1$i"
+            SETTINGS storage_policy = 's3_cache', merge_with_ttl_timeout = 0, cleanup_delay_period = 1000000$3; SYSTEM STOP MERGES $1$i"
     done
 }
 
@@ -105,12 +106,12 @@ sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
 wait_for "SELECT count() = 0 FROM where1"
 show_rows where
 show_merges where
-wait_for "SYSTEM FLUSH LOGS text_log; SELECT count() > 0 FROM system.text_log WHERE event_date >= yesterday()
+wait_for "SYSTEM FLUSH LOGS text_log; SELECT count() > 0 FROM system.text_log WHERE event_date >= yesterday() AND event_time >= '$start'
     AND position(logger_name, '$CLICKHOUSE_DATABASE.where1') > 0 AND message LIKE 'The commit of the part % had succeeded%'"
 
 echo "-- a merge without a reason to remove rows is not committed if they are missing"
 sql "CREATE TABLE plain (k UInt64) ENGINE = SharedMergeTree('$path/plain', '1') ORDER BY k
-    SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 sql "INSERT INTO plain SELECT number FROM numbers(10)"
 sql "INSERT INTO plain SELECT number FROM numbers(10, 10)"
 sql "SYSTEM ENABLE FAILPOINT smt_merge_lose_rows"
