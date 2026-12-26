@@ -42,8 +42,9 @@ using namespace SharedMergeTree;
 namespace
 {
 
-constexpr auto min_resolve_period = std::chrono::milliseconds(100);
-constexpr auto max_resolve_period = std::chrono::milliseconds(1000);
+/// How often it looks for a session, and asks for an unknown outcome.
+constexpr auto min_retry_period = std::chrono::milliseconds(100);
+constexpr auto max_retry_period = std::chrono::milliseconds(1000);
 
 }
 
@@ -53,7 +54,7 @@ SharedMergeTreeMergeTask::SharedMergeTreeMergeTask(
     , selected(std::move(selected_))
     , callback(std::move(callback_))
     , query_status(std::move(query_status_))
-    , epoch_owner(&selected.attempt->getJoined())
+    , epoch(selected.attempt->getJoined().epoch.epoch)
 {
     for (const auto & part : selected.future_part->parts)
         priority.value += part->getBytesOnDisk();
@@ -181,7 +182,7 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
     entry.created = time(nullptr);
     entry.removed = selected.removed;
     entry.added.push_back({selected.attempt->makeRecord(*new_part), {}});
-    entry.resolved = joined.attempts.getResolved();
+    entry.resolved = joined.attempts->getResolved();
     return entry;
 }
 
@@ -222,12 +223,12 @@ void SharedMergeTreeMergeTask::commit()
             selected.attempt->setSent();
 
             committed_entry = send(entry);
-            /// Proven absent, so the same part can be sent again. That needs a new job, because the old fence is used up.
-            while (!committed_entry && storage.tryAssignAgain(selected, [this] { throwIfStopped(); }))
+            /// Proven absent, so the same part can be sent again. That needs a new job, because the old one is gone.
+            while (!committed_entry && assignAgain())
                 committed_entry = send(entry);
             if (!committed_entry)
                 throw Exception(ErrorCodes::ABORTED,
-                    "The merge into {} was not committed: its request was lost, and its inputs are not free any more", new_part->name);
+                    "The merge into {} was not committed: its job or its request was lost, and its inputs are not free any more", new_part->name);
         }
         catch (...)
         {
@@ -239,7 +240,7 @@ void SharedMergeTreeMergeTask::commit()
 
         /// The commit is proven. This is not in the block above, because after an exception nothing may be deleted any more.
         injectMemoryLimit();
-        storage.updater->acknowledge(*committed_entry);
+        storage.updater->acknowledge(*committed_entry, entry.id);
         selected.attempt->setCommitted();
         LOG_DEBUG(storage.log, "Merged {} parts into {} ({}) with the log entry {}", entry.removed.size(), new_part->name, entry.id, *committed_entry);
     }
@@ -266,10 +267,36 @@ std::optional<Int64> SharedMergeTreeMergeTask::send(const LogEntry & entry)
     if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
         return committed->sequence;
     if (const auto * refused = std::get_if<SharedMergeTreeKeeper::Refused>(&result))
+    {
+        /// The job has gone with its session, and nothing was sent.
+        if (refused->code == Coordination::Error::ZSESSIONEXPIRED)
+            return {};
         throw Exception(ErrorCodes::ABORTED, "The merge into {} was not committed, because Keeper has refused it at the path {}: {}",
             new_part->name, refused->path, Coordination::errorMessage(refused->code));
+    }
 
     return resolve(std::move(commit), std::get<SharedMergeTreeKeeper::Unknown>(result).error);
+}
+
+SharedMergeTreeSession::JoinedPtr SharedMergeTreeMergeTask::waitForSession()
+{
+    auto period = min_retry_period;
+    while (true)
+    {
+        throwIfStopped();
+        if (auto joined = storage.session->tryGetJoined())
+            return isOf(*joined) ? joined : nullptr;
+
+        std::unique_lock lock(stop_mutex);
+        stop_event.wait_for(lock, period, [this] { return stopped; });
+        period = std::min(2 * period, max_retry_period);
+    }
+}
+
+bool SharedMergeTreeMergeTask::assignAgain()
+{
+    const auto joined = waitForSession();
+    return joined && storage.tryAssignAgain(selected, joined, [this] { throwIfStopped(); });
 }
 
 std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMergeTreeKeeper::Commit> commit, const std::exception_ptr & error)
@@ -279,12 +306,12 @@ std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMer
     LOG_INFO(storage.log, "The reply to the commit of the merge into {} ({}) was lost: {}",
         selected.job.target, selected.job.uid, getExceptionMessage(error, /*with_stacktrace=*/ false));
 
-    auto period = min_resolve_period;
+    auto period = min_retry_period;
     while (true)
     {
         const auto joined = storage.session->tryGetJoined();
         /// After another join the old epoch is closed, and nobody can prove anything about it any more.
-        const bool is_over = joined && joined.get() != &attempt->getJoined();
+        const bool is_over = joined && !isOf(*joined);
         if (joined && !is_over)
         {
             try
@@ -318,7 +345,7 @@ std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMer
                 "Unknown whether the merge into {} ({}) was committed, because the reply of Keeper was lost. "
                 "The table has either its sources or its result", selected.job.target, selected.job.uid);
         }
-        period = std::min(2 * period, max_resolve_period);
+        period = std::min(2 * period, max_retry_period);
     }
 }
 

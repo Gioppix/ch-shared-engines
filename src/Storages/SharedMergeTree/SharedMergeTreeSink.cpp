@@ -33,6 +33,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_insert_pause_before_commit[];
     extern const char smt_insert_memory_limit_after_commit[];
     extern const char smt_keep_unknown_outcome[];
 }
@@ -56,7 +57,6 @@ constexpr UInt64 max_wait_for_own_entry_ms = 1000;
 template <typename Function>
 void tryAfterCommit(const AtomicLogger & log, const char * what, Function && function) noexcept
 {
-    LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
     try
     {
         fiu_do_on(FailPoints::smt_insert_memory_limit_after_commit, { CurrentMemoryTracker::injectFault(); });
@@ -224,7 +224,14 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSink::commit");
     auto & part = new_part.temp_part->part;
     auto & attempt = *new_part.attempt;
-    const auto & joined = attempt.getJoined();
+
+    FailPointInjection::pauseFailPoint(FailPoints::smt_insert_pause_before_commit);
+
+    /// The upload can have begun in an earlier session, but not in an earlier epoch.
+    const auto current = storage.session->getJoined();
+    const auto & joined = *current;
+    if (joined.epoch.epoch != attempt.getJoined().epoch.epoch)
+        throwEpochClosed(attempt.getJoined(), part->name);
 
     std::unique_ptr<SharedMergeTreeKeeper::Insert> insert;
     try
@@ -264,7 +271,7 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     entry.replica = storage.session->getIdentity().replica;
     entry.created = time(nullptr);
     entry.added.push_back({attempt.makeRecord(*part), {}});
-    entry.resolved = joined.attempts.getResolved();
+    entry.resolved = joined.attempts->getResolved();
 
     /// As soon as the request is sent, only its outcome decides what the client is told.
     LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
@@ -301,7 +308,7 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
 
     if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
     {
-        storage.updater->acknowledge(committed->sequence);
+        storage.updater->acknowledge(committed->sequence, attempt.uid());
         attempt.setCommitted();
         LOG_DEBUG(storage.log, "Inserted the part {} ({}) with the log entry {}", part->name, attempt.uid(), committed->sequence);
         return committed->sequence;

@@ -200,8 +200,10 @@ private:
     /// the partition at the same moment. Then the parts have to be selected again.
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectPartitionMerge(
         const String & partition_id, const CheckCancelled & check_cancelled);
-    /// A new job for a merge that is finished, but whose commit is proven absent. Returns false if its inputs are not free.
-    bool tryAssignAgain(SharedMergeTreeMergeTask::Selected & selected, const CheckCancelled & check_cancelled) const;
+    /// A new job for a merge that is finished, but whose commit is proven absent. `joined` can be a later session of its epoch.
+    /// Returns false if its inputs are not free.
+    bool tryAssignAgain(
+        SharedMergeTreeMergeTask::Selected & selected, const SharedMergeTreeSession::JoinedPtr & joined, const CheckCancelled & check_cancelled) const;
 
     /// Both are called while the log is applied, so they only take notes. Merges that cannot be committed any more are stopped.
     void onApplied(const SharedMergeTreePartsUpdater::AppliedEntry & entry) noexcept;

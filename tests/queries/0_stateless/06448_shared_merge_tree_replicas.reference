@@ -25,12 +25,13 @@ r1	0	1	1
 r2	0	1	1	
 r1	1	1
 r2	0	0
--- the session ends, and the replica joins again
+-- the session ends, and the replica goes on with its epoch in the next one
 r1	0	1	1	
 -- the epoch of a running replica was closed, but the name still has it, so the replica joins again
 r1	0	1	1	
 -- a copy of the server has taken the name, so the replica does not take it back
--- after a restart it does
+-- after a restart it does as soon as the copy has ended
+1
 r1	0	1	1	
 -- if the table is dropped where the name was lost, it stays for the copy
 1

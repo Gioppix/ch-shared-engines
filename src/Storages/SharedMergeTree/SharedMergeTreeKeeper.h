@@ -123,6 +123,9 @@ public:
     {
         Create,
         Attach,
+        /// Only for an open epoch that this process has tried to create.
+        /// Name that exact epoch in the closing entry.
+        ReplaceOwn,
         /// Only for a `CREATE` after observing an open epoch for inactivity.
         /// No wait is needed for an epoch proven closed.
         TakeOverInactive,
@@ -183,6 +186,19 @@ public:
     /// per table. Only the newest session may start an attempt, including
     /// after `Retry`. On `Closed`, read the member before considering a join.
     ReconnectResult reconnect(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
+    enum class EpochStatus
+    {
+        Open,
+        Closed,
+        /// Neither open nor proven closed. The proof is kept as long as the table exists, so Keeper has lost writes.
+        Lost,
+        /// The table was dropped or recovered since, so nothing is known about its earlier epochs.
+        OtherTable,
+    };
+
+    /// Only for an epoch whose join was confirmed. Another one may never have existed.
+    EpochStatus getEpochStatus(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
     /// Send once in the same session. An empty result means the epoch is gone.
     std::optional<Coordination::Requests> prepareReconnect(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
@@ -471,6 +487,7 @@ struct SharedMergeTreeKeeper::OpenResult
     std::optional<Observation> observation;
     std::optional<String> member_data_directory;
     UInt64 member_session_timeout_ms = 0;
+    Int64 member_epoch_czxid = 0;
     String metadata;
     String columns;
     Int32 metadata_version = 0;

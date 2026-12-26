@@ -1,0 +1,18 @@
+-- the session is lost before the commit, so the finished part is committed with a new job
+r1	3	6	['1_0_2_1']
+r2	3	6	['1_0_2_1']
+merges	1
+jobs	0
+-- the same, but the other replica has merged the parts in the meantime
+was stopped
+r1	3	6	['2_0_2_1']
+r2	3	6	['2_0_2_1']
+merges	1
+jobs	0
+-- the request is lost, and the query is killed before it knows that. The other replica can merge the parts soon
+1
+UNKNOWN_STATUS_OF_TRANSACTION
+r1	3	6	['3_0_2_1']
+r2	3	6	['3_0_2_1']
+merges	1
+jobs	0
