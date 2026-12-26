@@ -30,6 +30,7 @@
 #include <Poco/Util/LayeredConfiguration.h>
 
 #include <functional>
+#include <limits>
 #include <optional>
 #include <random>
 #include <ranges>
@@ -1607,6 +1608,19 @@ bool ZooKeeper::expired()
 bool ZooKeeper::isFeatureEnabled(DB::KeeperFeatureFlag feature_flag) const
 {
     return impl->isFeatureEnabled(feature_flag);
+}
+
+uint64_t ZooKeeper::getNegotiatedSessionTimeoutMS() const
+{
+    if (impl->isExpired())
+        throw KeeperException::fromMessage(Coordination::Error::ZSESSIONEXPIRED, "Cannot get the timeout of an expired session");
+
+    const auto timeout = impl->getNegotiatedSessionTimeoutMS();
+    if (!timeout)
+        throw KeeperException::fromMessage(Coordination::Error::ZUNIMPLEMENTED, "Keeper client does not report the negotiated session timeout");
+    if (*timeout <= 0 || *timeout > std::numeric_limits<Int32>::max())
+        throw KeeperException(Coordination::Error::ZBADARGUMENTS, "Invalid session timeout granted by Keeper: {} ms", *timeout);
+    return static_cast<uint64_t>(*timeout);
 }
 
 Int64 ZooKeeper::getClientID() const

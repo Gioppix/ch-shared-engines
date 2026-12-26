@@ -43,6 +43,7 @@ public:
     String getConnectedHostPort() const override { return "TestKeeper:0000"; }
     int64_t getConnectionXid() const override { return 0; }
     int64_t getSessionID() const override { return 0; }
+    std::optional<Int64> getNegotiatedSessionTimeoutMS() const override { return args.session_timeout_ms; }
     int64_t getLastZXIDSeen() const override { return 0; }
     bool isFeatureEnabled(DB::KeeperFeatureFlag flag) const override { return keeper_feature_flags.isEnabled(flag); }
     const DB::KeeperFeatureFlags * getKeeperFeatureFlags() const override { return &keeper_feature_flags; }
