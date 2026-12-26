@@ -13,6 +13,8 @@ drop2	2	10	45
 some1	1	5	25
 some2	1	5	25
 merge	1	1	1
+-- rows expire while nothing else happens in the table
+merge	1	1	0
 -- a merge that has to read finds out that no row is left. The reply to its commit is lost, and its query is killed. Its objects are deleted later
 UNKNOWN_STATUS_OF_TRANSACTION
 merge	1	2	0
