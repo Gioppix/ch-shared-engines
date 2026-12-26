@@ -51,6 +51,8 @@ A join can start after a cleaner has already recorded a removal in `cleaning`. T
 
 The checker reads `<root>/tables`, `<root>/dropped_tables` and `T/members`. Each open epoch must match exactly one registration by replica name and server UUID. The names `dropped` and `replicas` are reserved. A registered replica can retain its last closed epoch. A closed epoch need not have a registration, and a table can have no replicas. The checker requires a nonzero table UUID but cannot compare it with a local table that may no longer exist.
 
+The checker rejects overlapping live table and registry paths. It also checks for components reserved by the protocol and for children called `replicas` or `dropped` directly under a live table or the registry root. These names can cause an older server to treat the directory as a `ReplicatedMergeTree` table. The checker does not scan unrelated ancestors or other engines' directories.
+
 The registration, epoch and position must persist across session expiry. If `active` exists it must be ephemeral and name the same server. The checker verifies the session owner field on the same read as the record. A server may support a newer layout or extra features while the table still uses layout 1.
 
 ## Scope

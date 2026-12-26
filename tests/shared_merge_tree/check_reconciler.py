@@ -271,6 +271,18 @@ class InventoryTest(unittest.TestCase):
             with patch("sys.argv", ["reconcile.py", *args]), patch.dict("os.environ", {}, clear=True):
                 with self.assertRaises(ValueError):
                     main()
+        env = dict.fromkeys(
+            ("SMT_BACKEND_ENDPOINT", "SMT_S3_ENDPOINT", "SMT_KEEPER_ENDPOINTS", "SMT_KEEPER_ROOT", "SMT_BUCKET"),
+            "test",
+        )
+        with (
+            patch("sys.argv", ["reconcile.py"]),
+            patch.dict("os.environ", env, clear=True),
+            patch("reconcile.KazooClient"),
+            patch("reconcile.Bucket"),
+            patch("reconcile.Audit.run", return_value=0),
+        ):
+            self.assertEqual(main(), 0)
 
 
 class AuditTest(unittest.TestCase):
@@ -306,7 +318,7 @@ class AuditTest(unittest.TestCase):
         late_join=None,
         inverted=None,
     ):
-        now = datetime.now(timezone.utc)
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
         stat = SimpleNamespace(
             czxid=1, mzxid=1, pzxid=1, cversion=1, ctime=(now.timestamp() - age) * 1000, ephemeralOwner=0
         )
@@ -337,12 +349,35 @@ class AuditTest(unittest.TestCase):
         if changed:
             bucket.inventory.side_effect = [bucket.inventory.return_value, ({}, {})]
         audit = Audit(KeeperSnapshot(client, ROOT), bucket, {"test"}, "", gc_seconds, allow_waiting)
-        with redirect_stdout(StringIO()):
+        with redirect_stdout(StringIO()), patch("reconcile.time.time", return_value=now.timestamp()):
             status = audit.run()
         return status, "\n".join(audit.errors)
 
     def test_match(self):
         self.assertEqual(self.audit(), (0, ""))
+
+    def test_reserved_children(self):
+        for parent in (ROOT, "/t"):
+            for name in ("dropped", "replicas"):
+                path = f"{parent}/{name}"
+                with self.subTest(path=path), patch.dict(self.nodes, {path: ""}):
+                    self.assertIn(f"reserved node {path}", self.audit()[1])
+
+    def test_table_path(self):
+        path = f"/root/tables/{INC}"
+        for table in ("/dropped/t", "/t/replicas", "/a/format/t", "/table-old", "/root", "/root/t", "/a//b"):
+            data = self.nodes[path].replace("T: /t", f"T: {table}")
+            with (
+                self.subTest(table=table),
+                patch.dict(self.nodes, {path: data}),
+                self.assertRaisesRegex(ValueError, "Keeper path"),
+            ):
+                self.audit()
+        other = f"/root/tables/{CREATOR}"
+        for table in ("/t", "/t/nested"):
+            self.nodes[other] = self.nodes[path].replace(INC, CREATOR).replace("T: /t", f"T: {table}")
+            with self.assertRaisesRegex(ValueError, "overlapping Keeper paths"):
+                self.audit()
 
     def test_creation_fence(self):
         parent = "/root/creating"
@@ -411,7 +446,10 @@ class AuditTest(unittest.TestCase):
 
     def test_head_out_of_bounds(self):
         for key in ("/t/parts/p_1_2_1", "/t/log/log-0000000001"):
-            self.nodes[key] = self.nodes[key].replace("head: 1\t2", "head: 1\t5")
+            self.nodes[key] = self.nodes[key].replace("head: 1\t2", "head: 1\t4")
+        self.assertEqual(self.audit(), (0, ""))
+        for key in ("/t/parts/p_1_2_1", "/t/log/log-0000000001"):
+            self.nodes[key] = self.nodes[key].replace("head: 1\t4", "head: 1\t5")
         self.assertIn("packed head outside", self.audit()[1])
 
     def test_removal_keeps_per_object_sizes(self):
@@ -657,6 +695,16 @@ class AuditTest(unittest.TestCase):
         self.objects.pop(TABLE)
         self.assertIn("missing table marker", self.audit()[1])
 
+    def test_shard_limit(self):
+        registry = f"/root/tables/{INC}"
+        self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(registry).replace("shards: 1", "shards: 256")
+        self.nodes.pop(f"/t/table-{INC}")
+        self.objects.pop(BLOB)
+        self.objects[TABLE] = self.objects[TABLE].replace(b"shards: 1", b"shards: 256")
+        self.assertEqual(self.audit(), (0, ""))
+        self.nodes.pop(f"/root/dropped_tables/{INC}")
+        self.assertEqual(self.audit(), (0, ""))
+
     def test_unregistered(self):
         self.nodes.pop(f"/root/tables/{INC}")
         self.objects.pop(BLOB)
@@ -716,6 +764,8 @@ class AuditTest(unittest.TestCase):
         self.nodes[position] = "writes: 0\napplied: -1\nresolved: 0\t0\t0\t0\n"
         self.assertIn("cleaning undrained", self.audit()[1])
         self.assertEqual(self.audit(late_join=position), (0, ""))
+        with patch.dict(self.nodes, {position: self.nodes[position].replace("applied: -1", "applied: 0")}):
+            self.assertIn("cleaning undrained", self.audit(late_join=position)[1])
         self.nodes[position] += "in use: 2\n"
         self.assertIn("cleaning undrained", self.audit(late_join=position)[1])
 
@@ -736,6 +786,13 @@ class AuditTest(unittest.TestCase):
         self.nodes[f"/t/retired/{UID}"] = f"uid: {UID}\nname: p_1_2_1\nown blobs: 1\nown bytes: 4\n"
         self.assertIn("reclaimable retired", self.audit(age=120, gc_seconds=60)[1])
         self.assertEqual(self.audit(age=120), (0, ""))
+        self.objects["stray"] = b"data"
+        for age in (0, 60):
+            self.assertEqual(self.audit(age=age, object_age=age, gc_seconds=60), (0, ""))
+        for age in (-1, 61):
+            errors = self.audit(age=age, object_age=age, gc_seconds=60)[1]
+            self.assertIn("reclaimable retired", errors)
+            self.assertIn("orphan stray", errors)
 
     def test_invalid_keeper_state(self):
         for path, data in (
@@ -915,6 +972,9 @@ class AuditTest(unittest.TestCase):
         self.nodes[f"/root/refs/{UID}"] = ""
         self.nodes[f"/root/refs/{UID}/{clone}"] = f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"
         self.assertEqual(self.audit(), (0, ""))
+        self.nodes[path] = part.replace(BLOB, BLOB[:-1] + "1")
+        with self.assertRaisesRegex(ValueError, "invalid dependency key"):
+            self.audit()
         self.nodes[path] = part.replace("\t1\t4\n", "\t1\t5\n")
         self.assertIn("owner metadata mismatch", self.audit()[1])
         self.nodes[path] = part
@@ -952,6 +1012,12 @@ class AuditTest(unittest.TestCase):
             )
         self.objects[BLOB[:-1] + "1"] = b"extra"
         self.assertIn("under half the bytes", self.audit()[1])
+        self.nodes[f"/root/refs/{UID}"] = ""
+        self.nodes[f"/root/refs/{UID}/{mutation}"] = f"T: /t\nincarnation: {INC}\nown blobs: 2\nown bytes: 8\n"
+        for name in ("/t/parts/p_1_2_1", "/t/log/log-0000000001", path):
+            self.nodes[name] = self.nodes[name].replace("own bytes: 9", "own bytes: 8").replace("\t2\t9", "\t2\t8")
+        self.objects[BLOB[:-1] + "1"] = b"more"
+        self.assertEqual(self.audit(), (0, ""))
 
     def test_manifest_location(self):
         source = PART.split("blob: ")[0]

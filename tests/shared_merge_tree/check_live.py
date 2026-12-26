@@ -165,6 +165,12 @@ def run(k, bucket, endpoint, proxy):
     k.create(fence)
     check("persistent fence", 2, "wrong Keeper lifetime")
     k.delete(fence)
+    for parent in (root, t):
+        for name in ("replicas", "dropped"):
+            path = f"{parent}/{name}"
+            create(path)
+            check(f"reserved node {path}", 1, f"reserved node {path}")
+            k.delete(path)
     put(packed_key, b"abc")
     create(u + "/closed_epochs/" + epoch, "created: 1\n")
     create(u + "/parts/p_3_3_0", packed)
@@ -298,12 +304,12 @@ def run(k, bucket, endpoint, proxy):
     delete(wrong)
     create(
         root + "/dropped_tables/" + c,
-        f"T: /audit/dropped\nincarnation: {c}\nroot id: {rid}\nobject storage: s3\nendpoint: {proxy}\nbucket: {bucket.bucket}\nprefix: smt/\nshards: 16\n",
+        f"T: /audit/removed\nincarnation: {c}\nroot id: {rid}\nobject storage: s3\nendpoint: {proxy}\nbucket: {bucket.bucket}\nprefix: smt/\nshards: 16\n",
     )
     put(
         "recovery/" + c + "/table",
         (
-            header + f"incarnation: {c}\nT: /audit/dropped\nroot id: {rid}\nroot: {root}\nshards: 16\ncreated: 1\n"
+            header + f"incarnation: {c}\nT: /audit/removed\nroot id: {rid}\nroot: {root}\nshards: 16\ncreated: 1\n"
         ).encode(),
     )
     put(wrong, b"123")

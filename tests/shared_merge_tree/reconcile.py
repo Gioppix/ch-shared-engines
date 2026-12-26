@@ -134,6 +134,16 @@ def sequence(name, kind):
     return seq
 
 
+def validate_path(path):
+    require(path.startswith("/"), f"invalid Keeper path {path!r}")
+    for component in path.split("/")[1:]:
+        require(
+            component not in {"", ".", "..", "replicas", "dropped", "format"}
+            and not component.startswith(("table-", "dropping-", "recovering-", "abandoning-")),
+            f"invalid Keeper path {path!r}",
+        )
+
+
 class Audit:
     def __init__(self, keeper, bucket, endpoints, prefix, gc_seconds, allow_waiting=False):
         self.k = keeper
@@ -160,7 +170,14 @@ class Audit:
             f"identity mismatch for {inc}",
         )
 
+    def check_reserved_children(self, path):
+        # These names let `ReplicatedMergeTree` mistake the directory for its own table.
+        for name in self.k.children(path):
+            if name in {"replicas", "dropped"}:
+                self.errors.append(f"reserved node {path}/{name}")
+
     def registry(self):
+        self.check_reserved_children(self.k.root)
         self.root_id = self.k.fields(f"{self.k.root}/id", {"root id": 1})["root id"]
         match(HEX, self.root_id)
         creating = f"{self.k.root}/creating"
@@ -189,7 +206,7 @@ class Audit:
                         1,
                     ),
                 )
-                require(fields["T"].startswith("/") and not fields["T"].endswith("/"), "invalid Keeper path")
+                validate_path(fields["T"])
                 require(
                     fields["object storage"] == "s3"
                     and fields["endpoint"].rstrip("/") in self.endpoints
@@ -206,6 +223,13 @@ class Audit:
                 require(1 <= self.shards[inc] <= 256, "invalid shard count")
                 if kind == "dropped_tables":
                     self.dropped[inc] = self.k.created[f"{path}/{inc}"]
+
+        # Dropped incarnations release their path even while GC still has work.
+        paths = [self.k.root + "/"]
+        paths.extend(table + "/" for inc, table in self.tables.items() if inc not in self.dropped)
+        paths.sort()
+        for parent, path in zip(paths, paths[1:]):
+            require(not path.startswith(parent), f"overlapping Keeper paths {parent} and {path}")
 
         path = f"{self.k.root}/refs"
         for owner in self.k.children(path):
@@ -299,6 +323,7 @@ class Audit:
         return positions, in_use, closed
 
     def read_table(self, inc, table):
+        self.check_reserved_children(table)
         marker = self.k.fields(
             f"{table}/table-{inc}", dict.fromkeys(("incarnation", "root", "root id", "shards"), 1)
         )
@@ -540,7 +565,7 @@ class Audit:
             number(fields["created"], 63)
             if inc not in self.tables:
                 table = fields["T"]
-                require(table.startswith("/") and not table.endswith("/"), "invalid Keeper path")
+                validate_path(table)
                 if not self.k.missing(f"{table}/table-{inc}") or not self.k.missing(f"{table}/dropping-{inc}"):
                     self.errors.append(f"missing registry entry for {inc}")
                     continue
@@ -657,7 +682,7 @@ def main():
     )
     args = parser.parse_args()
     require(args.gc_seconds >= 0, "negative GC interval")
-    require(args.root.startswith("/") and not args.root.endswith("/"), "invalid Keeper root")
+    validate_path(args.root)
     prefix = args.prefix.rstrip("/") + "/" if args.prefix else ""
     endpoint = os.environ["SMT_BACKEND_ENDPOINT"].rstrip("/")
     endpoints = {endpoint, os.environ["SMT_S3_ENDPOINT"].rstrip("/")}
