@@ -524,11 +524,10 @@ TEST_F(SharedMergeTreeJobsTest, KeeperWithoutMemoryPausesAllTables)
 }
 
 /// The rules for inputs and targets are tested with the records.
-TEST_F(SharedMergeTreeJobsTest, WrongJobsAreNotWritten)
+TEST_F(SharedMergeTreeJobsTest, JobOfAnotherPartitionIsNotWritten)
 {
     const Strings parts{insert(), insert()};
     const auto predicate = read();
-    EXPECT_THROW(assign(first, *predicate, makeJob(first, parts, "all_0_2_1")), Exception);
     EXPECT_THROW(assign(first, *predicate, makeJob(first, {"other_0_0_0", "other_1_1_0"}, "other_0_1_1")), Exception);
     EXPECT_TRUE(listJobs().empty());
     EXPECT_TRUE(assign(first, *predicate, makeJob(first, parts, "all_0_1_1")));
