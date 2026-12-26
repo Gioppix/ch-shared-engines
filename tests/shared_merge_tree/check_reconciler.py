@@ -685,13 +685,25 @@ class AuditTest(unittest.TestCase):
         for schema, expected in (
             (SCHEMA + b"ttl: d + toIntervalDay(1)\n", (0, "")),
             (SCHEMA + b"is_deleted column: b\n", (0, "")),
-            (SCHEMA + b"unknown: 1\n", (0, "")),
             (SCHEMA + b"constraints: ttl\ncolumns to sum: a\n", lost),
             *((SCHEMA.replace(b"mode: 0", f"mode: {mode}".encode()), (0, "")) for mode in (1, 2, 7)),
             *((SCHEMA.replace(b"mode: 0", f"mode: {mode}".encode()), lost) for mode in (3, 5, 6, 8)),
         ):
             with self.subTest(schema=schema), patch.dict(self.nodes, {"/t/metadata": schema}):
                 self.assertEqual(self.audit(late_join=newer), expected)
+        # An unknown schema must not switch the check off without a word.
+        for schema in (
+            SCHEMA + b"unknown: 1\n",
+            SCHEMA.replace(b"mode: 0", b"mode: 4"),
+            SCHEMA.replace(b"mode: 0\n", b""),
+            SCHEMA.replace(b"version: 1", b"version: 2"),
+        ):
+            with (
+                self.subTest(schema=schema),
+                patch.dict(self.nodes, {"/t/metadata": schema}),
+                self.assertRaisesRegex(ValueError, "unknown schema"),
+            ):
+                self.audit(late_join=newer)
         # A former TTL or a lightweight delete can explain it too.
         for path in ("/t/metadata", "/t/mutations"):
             with self.subTest(path=path):
@@ -739,7 +751,22 @@ class AuditTest(unittest.TestCase):
         # Another replica can clean at the end, or nobody. Nothing else may come or go.
         with patch.dict(self.nodes):
             self.assertEqual(self.audit(meanwhile=lambda: self.nodes.pop(lease)), (0, ""))
-            self.assertEqual(self.audit(meanwhile=lambda: self.nodes.update({lease: ""})), (0, ""))
+            for holder, options, error in (
+                (EPOCH, {}, None),
+                (EPOCH, {"inverted": lease}, "wrong Keeper lifetime"),
+                ("e" * 32, {}, "unknown cleaner"),
+            ):
+                self.nodes.pop(lease, None)
+
+                def arrive(holder=holder):
+                    self.nodes[lease] = f"epoch: {holder}\n"
+
+                with self.subTest(holder=holder, options=options):
+                    if error is None:
+                        self.assertEqual(self.audit(meanwhile=arrive), (0, ""))
+                    else:
+                        with self.assertRaisesRegex(ValueError, error):
+                            self.audit(meanwhile=arrive, **options)
         for change in (
             lambda: self.nodes.update({"/t/other": ""}),
             lambda: self.nodes.pop("/t/unread"),
