@@ -3,6 +3,8 @@
 
 #include <Common/Exception.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/logger_useful.h>
+#include <Common/quoteString.h>
 
 #include <algorithm>
 
@@ -62,26 +64,17 @@ void checkChild(std::string_view parent, std::string_view name)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot remove SharedMergeTree mutations yet");
 }
 
-void checkNode(std::string_view path, std::string_view data)
+/// Only these records can hold references.
+bool canHaveReferences(std::string_view directory)
 {
-    auto slash = path.find('/');
-    const auto parent = path.substr(0, slash);
-    if (slash == std::string_view::npos)
-    {
-        if (parent == "cleaning")
-            parseRecord<Cleaning>(data);
-        else if (parent == "recovery")
-            parseRecord<Recovery>(data);
-        else if (parent == "closed_epochs")
-            parseRecord<ClosedEpochs>(data);
-        else if (parent == "mutations")
-            parseRecord<Mutations>(data);
-        else if (parent != "columns" && parent != "metadata" && (!data.empty() || !isDirectory(parent)))
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected SharedMergeTree node or content at {}", path);
-        return;
-    }
+    return directory == "parts" || directory == "detached" || directory == "retired" || directory == "log";
+}
 
-    auto name = path.substr(slash + 1);
+void checkRecord(std::string_view path, std::string_view data)
+{
+    const auto slash = path.find('/');
+    const auto parent = path.substr(0, slash);
+    const auto name = path.substr(slash + 1);
     if (parent == "parts" || parent == "detached")
     {
         auto part = parseRecord<PartRecord>(data);
@@ -96,7 +89,7 @@ void checkNode(std::string_view path, std::string_view data)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Wrong SharedMergeTree retired owner at {}", path);
         checkDependencies(part);
     }
-    else if (parent == "log")
+    else
     {
         auto entry = parseRecord<LogEntry>(data);
         for (const auto & part : entry.removed)
@@ -106,28 +99,6 @@ void checkNode(std::string_view path, std::string_view data)
         for (const auto & addition : entry.added)
             checkDependencies(addition.part);
     }
-    else if (parent == "block_numbers")
-    {
-        if (auto split = name.find('/'); split == std::string_view::npos)
-            parseRecord<BlockNumbers>(data);
-        else
-            SharedMergeTreeBlockNumbers(String(name.substr(0, split)), 0).parse(name.substr(split + 1), data);
-    }
-    else if (parent == "jobs")
-    {
-        if (auto split = name.find('/'); split != std::string_view::npos)
-            parseRecord<Job>(data).checkNode(name.substr(0, split), name.substr(split + 1));
-        else if (!data.empty())
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected job partition data at {}", path);
-    }
-    else if (parent == "attempts")
-        parseRecord<Attempt>(data);
-    else if (parent == "deduplication_hashes")
-        parseRecord<Token>(data);
-    else if (parent == "closed_epochs")
-        parseRecord<ClosedEpoch>(data);
-    else
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot remove unsupported SharedMergeTree record at {}", path);
 }
 
 }
@@ -184,14 +155,26 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
                     continue;
                 if (record.error != Error::ZOK)
                     throw Coordination::Exception::fromPath(record.error, paths[i]);
-                try
+                const auto path = std::string_view(paths[i]).substr(tablePath().size() + 1);
+                if (canHaveReferences(path.substr(0, path.find('/'))) && path.contains('/'))
                 {
-                    checkNode(std::string_view(paths[i]).substr(tablePath().size() + 1), record.data);
-                }
-                catch (Exception & e)
-                {
-                    e.addMessage("while dropping {}", paths[i]);
-                    throw;
+                    try
+                    {
+                        checkRecord(path, record.data);
+                    }
+                    catch (Exception & e)
+                    {
+                        /// A newer server may have written what is unknown here, and can go on.
+                        if (e.code() != ErrorCodes::CORRUPTED_DATA)
+                        {
+                            e.addMessage("while dropping {}", paths[i]);
+                            throw;
+                        }
+                        /// Otherwise the table could never be removed. A reference that stays can only keep objects.
+                        constexpr size_t max_logged_bytes = 1024;
+                        LOG_ERROR(getLogger("SharedMergeTreeKeeper"), "Removing the damaged record {} of the dropped table {}. It has {} bytes, the first ones are {}: {}",
+                            paths[i], table.identity.incarnation, record.data.size(), quoteString(std::string_view(record.data).substr(0, max_logged_bytes)), e.message());
+                    }
                 }
                 ops.emplace_back(zkutil::makeRemoveRequest(paths[i], record.stat.version));
             }
