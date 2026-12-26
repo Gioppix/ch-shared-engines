@@ -176,7 +176,7 @@ With other names both statements fail and change nothing. A check in new code wo
 
 **Marker and own epoch are always checked by identity.** Their names contain random identifiers, but after a `DROP` the path `T` belongs to everybody, and a later `CREATE` below it, or another program, can create a node with exactly such a name as an ordinary ancestor. So wherever this document says that a multi checks or removes `table-<incarnation>`, `dropping-<incarnation>` or the own `epochs/<e>`, it also contains `CheckStat` with the `czxid` of that node. The process has read this `czxid` together with the content, and has verified the content. If the check fails, the process knows nothing about the path any more and looks at it again from the start (section 8, "Finding a table at a path").
 
-**Limits of the numbers.** Suffixes are `Int64`. They are read as numbers, may have more than 10 digits, and are never compared as strings. Block numbers end at `MergeTreePartInfo::MAX_BLOCK_NUMBER`, which is 2^31 - 1. An allocation above it throws. With 100 inserts a second into one partition that is after about 8 months, so a warning comes at half of it. The way out is a new table and `ATTACH PARTITION FROM`, which gives new numbers. It copies every blob in the first version, so there has to be enough time for it after the warning.
+**Limits of the numbers.** Suffixes are `Int64`. They are read as numbers, may have more than 10 digits, and are never compared as strings. Block numbers end at `MergeTreePartInfo::MAX_BLOCK_NUMBER`, which is 2^31 - 1. An allocation above it throws. With 100 inserts a second into one partition that is after about 8 months, so a warning comes at half of it. The way out is a new table and `ATTACH PARTITION FROM`, which gives new numbers. It copies every blob in the first version, so there has to be enough time for it after the warning. Mutation ids have 10 digits, and `next` has to fit too. So the last id that is given out is 9,999,999,998. After that, a statement that needs a mutation, an `ALTER` included, throws `LIMIT_EXCEEDED` and changes nothing. An `ALTER` without a mutation still works. At 100 mutations a second this takes 3 years.
 
 **A lost reply to an allocation** leaves a fence that nobody knows. The client ends its session after every lost reply, so the node disappears with the session. Until then it only holds back merges across this gap. The writer takes a new session and allocates again with the same uid.
 
@@ -757,11 +757,11 @@ Recovery needs some things in the layout from the first format version on, becau
 | C10 | The entries of a move between two tables name each other (`cross`). The multi checks the versions of both `T/recovery` nodes and requires both to be `off`, until `RECOVERY.md` defines the other states. | 7, 20 |
 | C11 | All code that deletes a blob or releases a reference goes through one function. It is the place where recovery adds its last check. The only exception is the undo of a failed upload in the disk transaction: that uid was never sent, and its discard is recorded before the undo runs. | 10 |
 | C12 | `DROP TABLE` releases no reference and deletes nothing in its first multi. Recovery adds its steps directly after that multi. | 7 |
-| C13 | A server that finds a state of `T/recovery` it does not know, or a required feature in `T/format` it does not know, does not clean and does not write. | 14 |
+| C13 | A server that finds a state of `T/recovery` it does not know, or a required feature in `T/format` it does not know, does not clean and does not write. It reports `UNKNOWN_FORMAT_VERSION`, not damaged data, because a newer server may have written it. | 14 |
 
 ## 20. Formats
 
-Text, in the style of the log entries of `ReplicatedMergeTree`: the first line is `format version: 1`, then one `key: value` for each line. Strings are escaped as in `TSV`. Binary values are lower-case hex. An unknown key is an error unless it starts with `x-`; those are kept. This section is version 1. Changes after M2 is merged need a new version.
+Text, in the style of the log entries of `ReplicatedMergeTree`: the first line is `format version: 1`, then one `key: value` for each line. Strings are escaped as in `TSV`. Binary values are lower-case hex. An unknown key is an error unless it starts with `x-`; those are kept as they are. They follow the same rules as all others: fields separated by one tab, each a string escaped as below. So a raw control character such as CR or NUL makes the record invalid, in every line and for every reader. This section is version 1. Changes after M2 is merged need a new version.
 
 **Rules for a parser**
 
@@ -876,7 +876,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 |---|---|
 | `format` | `layout version` (1), repeated `feature` (none in version 1) |
 | `metadata`, `columns` | the text of `ReplicatedMergeTree`, without `format version` |
-| `epochs/<e>` | `replica`, `server` (server UUID), `host`, `supported layout` (1), repeated `supported feature`, `created` |
+| `epochs/<e>` | `replica`, `server` (server UUID), `host`, `supported layout` (this version writes 1), repeated `supported feature`, `created`. A reader accepts every layout from 1 on and every feature here, since they only say what **another** server can do |
 | `epochs/<e>/active` | `server` |
 | `closed_epochs` | repeated `epoch`, empty at first |
 | `closed_epochs/<e>` | `created` |
