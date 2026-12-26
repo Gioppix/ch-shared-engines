@@ -45,7 +45,9 @@ With a positive `--gc-seconds`, the checker also reports objects of unreferenced
 
 A join can start after a cleaner has already recorded a removal in `cleaning`. The two nodes created together at join are the epoch and its position. If the position's `czxid` is greater than the last `mzxid` of `cleaning`, a position of `-1` does not invalidate the earlier drain. A later rewrite of `cleaning` can obscure this order. The audit then fails conservatively. An explicit `in use` pin always protects its entry.
 
-The checker reads `<root>/tables`, `<root>/dropped_tables` and `T/members`. Each open epoch must match exactly one registration by replica name and server UUID. If `active` exists it must name the same server. A registered replica can retain its last closed epoch. A closed epoch need not have a registration, and a table can have no replicas. The checker requires a nonzero table UUID but cannot compare it with a local table that may no longer exist.
+The checker reads `<root>/tables`, `<root>/dropped_tables` and `T/members`. Each open epoch must match exactly one registration by replica name and server UUID. The names `dropped` and `replicas` are reserved. A registered replica can retain its last closed epoch. A closed epoch need not have a registration, and a table can have no replicas. The checker requires a nonzero table UUID but cannot compare it with a local table that may no longer exist.
+
+The registration, epoch and position must persist across session expiry. If `active` exists it must be ephemeral and name the same server. The checker verifies the session owner field on the same read as the record. A server may support a newer layout or extra features while the table still uses layout 1.
 
 ## Scope
 

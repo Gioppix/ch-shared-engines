@@ -249,14 +249,29 @@ class AuditTest(unittest.TestCase):
         }
         self.objects = {TABLE: encode(IDENTITY + "root: /root\nT: /t\ncreated: 1\n"), BLOB: b"data"}
 
-    def audit(self, *, changed=False, age=0, object_age=0, gc_seconds=0, allow_waiting=False, late_join=None):
+    def audit(
+        self,
+        *,
+        changed=False,
+        age=0,
+        object_age=0,
+        gc_seconds=0,
+        allow_waiting=False,
+        late_join=None,
+        inverted=None,
+    ):
         now = datetime.now(timezone.utc)
-        stat = SimpleNamespace(czxid=1, mzxid=1, pzxid=1, cversion=1, ctime=(now.timestamp() - age) * 1000)
+        stat = SimpleNamespace(
+            czxid=1, mzxid=1, pzxid=1, cversion=1, ctime=(now.timestamp() - age) * 1000, ephemeralOwner=0
+        )
+        ephemeral = SimpleNamespace(**(vars(stat) | {"ephemeralOwner": 1234}))
         later = SimpleNamespace(**(vars(stat) | {"czxid": 2, "mzxid": 2}))
 
         def exists(path):
             if ("/dropping-" in path or "/table-" in path) and path not in self.nodes:
                 return None
+            if path.endswith("/active") != (path == inverted):
+                return ephemeral
             return later if path == late_join else stat
 
         client = Mock()
@@ -458,13 +473,42 @@ class AuditTest(unittest.TestCase):
             ("/t/members/r", "d" * 32, "0" * 32),
             ("/t/members/r", "d" * 32, "invalid"),
             (f"/t/epochs/{EPOCH}", INC, "invalid"),
-            (f"/t/epochs/{EPOCH}", "supported layout: 1", "supported layout: 2"),
+            (f"/t/epochs/{EPOCH}", "supported layout: 1", "supported layout: 0"),
         ):
             with (
                 self.subTest(path=path, after=after),
                 patch.dict(self.nodes, {path: self.nodes[path].replace(before, after)}),
             ):
                 with self.assertRaises(ValueError):
+                    self.audit()
+
+    def test_replica_lifetimes(self):
+        epoch = f"/t/epochs/{EPOCH}"
+        self.nodes[f"{epoch}/active"] = f"server: {INC}\n"
+        for path in ("/t/members/r", epoch, f"{epoch}/position", f"{epoch}/active"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "lifetime"):
+                self.audit(inverted=path)
+
+    def test_newer_replica(self):
+        path = f"/t/epochs/{EPOCH}"
+        self.nodes[path] = self.nodes[path].replace("supported layout: 1", "supported layout: 2")
+        self.nodes[path] += "supported feature: future\n"
+        self.assertEqual(self.audit(), (0, ""))
+
+    def test_reserved_names(self):
+        registration = self.nodes.pop("/t/members/r")
+        epoch = f"/t/epochs/{EPOCH}"
+        for name in ("dropped", "replicas"):
+            changes = {
+                f"/t/members/{name}": registration,
+                epoch: self.nodes[epoch].replace("replica: r", f"replica: {name}"),
+            }
+            with self.subTest(name=name), patch.dict(self.nodes, changes):
+                with self.assertRaisesRegex(ValueError, "reserved replica"):
+                    self.audit()
+                self.nodes.pop(epoch)
+                self.nodes[f"/t/closed_epochs/{EPOCH}"] = "created: 1\n"
+                with self.assertRaisesRegex(ValueError, "reserved replica"):
                     self.audit()
 
     def test_replica_last_epoch(self):
