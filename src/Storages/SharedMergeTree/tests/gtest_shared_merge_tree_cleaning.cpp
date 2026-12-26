@@ -388,8 +388,8 @@ TEST_F(SharedMergeTreeCleaningTest, DroppedPartsStayLonger)
 {
     const auto merged = merge({insert(1), insert(2)}, "all_1_2_1");
     auto drop = makeEntry("drop", 'f');
-    drop.removed.push_back(insert(3));
     /// Without a void range it is the second step of a deletion.
+    drop.removed.push_back(makePart("all_3_3_0", AttemptID{first.owner.epoch, 'c', attempts++}.toString()));
     const auto dropped_again = append(drop);
     drop = makeEntry("drop", 'f');
     drop.removed.push_back(insert(4));
