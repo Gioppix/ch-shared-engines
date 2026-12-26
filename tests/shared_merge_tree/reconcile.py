@@ -1189,6 +1189,7 @@ class Audit:
                     self.errors.append(f"missing table marker {key}")
         self.references()
         self.check_keys(uploads)
+        self.errors.about = SEVERAL_TABLES
         for reason in self.find_changes().values():
             raise ValueError(reason)
         # The comparison above allows that a lease has come meanwhile.
@@ -1231,7 +1232,8 @@ def repeat_audit(make, seconds):
 
     Servers clean and merge also when nobody uses the tables, and what was read before and after a change does not belong
     together. So a finding about a table that has changed meanwhile can be false, and the next reading decides. A finding
-    about any other table is true. It stays, also if a server has repaired the state before the next reading.
+    about any other table is true. It stays, also if a server has repaired the state before the next reading. If the audit
+    cannot go on because of such a table, it ends.
     """
     end = time.monotonic() + seconds
     kept = {}
@@ -1242,21 +1244,26 @@ def repeat_audit(make, seconds):
         try:
             with redirect_stdout(output):
                 status = audit.run()
-        except Exception:
-            # Without any change it is the state itself that cannot be read.
-            changed = None
+        except Exception as error:
+            # The reading ends at this table. If it has not changed, its state itself cannot be read.
+            about = audit.errors.about
+            reason = " ".join(str(error).split()) or type(error).__name__
+            changed = {}
             try:
                 if time.monotonic() < end:
                     changed = audit.find_changes()
             finally:
-                if not changed:
+                again = changed and (about in changed or about == SEVERAL_TABLES)
+                if not again:
                     for finding in sorted([*audit.errors, *kept.values()]):
                         print("found by the incomplete audit:", finding, file=sys.stderr)
-            if not changed:
+            if not again:
                 raise
         else:
             print(output.getvalue(), end="")
             return audit, status
+        if reason not in changed.values():
+            print("not counted:", reason, file=sys.stderr)
         for finding, owner in zip(audit.errors, audit.errors.owners):
             if owner in changed or owner == SEVERAL_TABLES:
                 print("not counted:", finding, file=sys.stderr)

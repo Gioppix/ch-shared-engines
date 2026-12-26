@@ -802,6 +802,28 @@ class AuditTest(unittest.TestCase):
         self.sleep.assert_not_called()
         self.assertEqual(self.notes.getvalue(), found)
 
+        # The same if only another table has changed. A server could repair this one before the next reading.
+        with patch.dict(self.nodes, {second: damaged}), self.assertRaisesRegex(ValueError, "position above head"):
+            self.audit(meanwhile=lambda: self.nodes.update({"/t/other": ""}), repeat=60)
+        self.sleep.assert_not_called()
+        self.assertEqual(self.notes.getvalue(), found)
+
+        # If this one has changed, the damage can be an illusion, but it is printed.
+        with patch.dict(self.nodes, {first: healthy, second: damaged}):
+            self.assertEqual(
+                self.audit(
+                    meanwhile=lambda: self.nodes.update({"/u/other": ""}),
+                    pause=lambda: self.nodes.update({second: healthy.replace("/t/", "/u/")}),
+                    repeat=60,
+                ),
+                (0, ""),
+            )
+        self.sleep.assert_called_once()
+        self.assertRegex(
+            self.notes.getvalue(),
+            "^not counted: .*position above head.*\naudit starts again: changed children of /u\n$",
+        )
+
         # Here the finding is gone in the second reading, which ends because of other damage.
         def pause():
             self.nodes.update({first: healthy, second: damaged})
