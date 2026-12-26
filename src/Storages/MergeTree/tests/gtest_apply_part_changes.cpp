@@ -167,7 +167,7 @@ TEST_F(ApplyPartChangesDeathTest, RefusesWhatDoesNotFit)
 
     apply({merged}, {first, second});
     auto covered = makePart("1_3_3_0", 1, 20);
-    EXPECT_THROW(apply({covered}, {}), Exception);
+    EXPECT_LOGICAL_ERROR(apply({covered}, {}), "The added part 1_3_3_0 is covered by the part 1_1_3_1");
 
     /// The partition ID is right, but the value is not.
     auto wrong_partition = makePart("1_7_7_0", 2, 1);
