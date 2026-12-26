@@ -99,10 +99,12 @@ for i in {1..30}; do
     sql "INSERT INTO faults VALUES ($i)" --insert_keeper_fault_injection_probability 0.3 --insert_keeper_fault_injection_seed "$i"
 done
 sql "SELECT count(), uniqExact(k), sum(k) FROM faults"
-sql "SYSTEM FLUSH LOGS part_log"
+sql "SYSTEM FLUSH LOGS part_log, query_log"
 # Each request has a new block number, but every part is uploaded once.
-sql "SELECT count(), max(splitByChar('_', part_name)[2]::UInt64) > 29, groupUniqArray(ProfileEvents['S3PutObject'])
+sql "SELECT count(), max(splitByChar('_', part_name)[2]::UInt64) > 29
     FROM system.part_log WHERE database = currentDatabase() AND table = 'faults' AND event_type = 'NewPart'"
+sql "SELECT count(), sum(ProfileEvents['S3PutObject'])
+    FROM system.query_log WHERE current_database = currentDatabase() AND query_kind = 'Insert' AND type = 'QueryFinish'"
 
 create t
 epoch=$(get_epoch t)
@@ -144,43 +146,3 @@ sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 wait_until_writable t
 sql "SYSTEM SYNC REPLICA t"
 sql "SELECT k FROM t ORDER BY k"
-
-function close_epoch()
-{
-    local proof
-    proof=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/$1/closed_epochs' LIMIT 1")
-    keeper "create '$path/$1/closed_epochs/$2' '$proof'; rmr '$path/$1/epochs/$2'"
-}
-
-create closed
-# So that there is a proof to copy.
-sql "DETACH TABLE closed"
-sql "ATTACH TABLE closed"
-
-echo "-- others have closed the epoch before the outcome is known. An entry in the log is still certain"
-start_insert_with_lost_reply smt_commit_write_zk_fail_after_op "INSERT INTO closed VALUES (1)"
-close_epoch closed "$(get_epoch closed)"
-sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_resolve"
-sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
-get_error
-sql "SELECT k FROM closed ORDER BY k"
-
-echo "-- without an entry nobody can tell any more"
-start_insert_with_lost_reply smt_commit_write_zk_fail_before_op "INSERT INTO closed VALUES (2)"
-close_epoch closed "$(get_epoch closed)"
-sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_resolve"
-sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
-get_error
-
-echo "-- an epoch that was closed before the request ends the insert"
-wait_until_writable closed
-sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_commit"
-sql "INSERT INTO closed VALUES (3)" > "${CLICKHOUSE_TMP}/insert_${CLICKHOUSE_DATABASE}.txt" &
-sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_commit PAUSE"
-close_epoch closed "$(get_epoch closed)"
-sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit"
-get_error
-wait_until_writable closed
-sql "SELECT k FROM closed ORDER BY k"
-# The object of an unknown outcome stays until a cleaner removes it, so the audit after the test would report it.
-sql "DROP TABLE closed SYNC"

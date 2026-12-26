@@ -25,7 +25,7 @@ path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
 
 function sql()
 {
-    $CLICKHOUSE_CLIENT -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT "${@:2}" -q "$1" 2>&1
 }
 
 function keeper()
@@ -36,7 +36,8 @@ function keeper()
 function expect()
 {
     local error=$1 output
-    output=$(sql "$2")
+    # Otherwise an insert waits if the replica is readonly for a moment only.
+    output=$(sql "$2" --insert_keeper_max_retries 0)
     grep -o "($error)" <<< "$output" | head -n 1 | grep . || echo "expected $error, got: $output"
 }
 
