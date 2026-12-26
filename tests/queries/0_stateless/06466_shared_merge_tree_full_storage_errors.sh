@@ -7,6 +7,15 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_write_manifest_fail;
+        SYSTEM DISABLE FAILPOINT smt_lose_part_object;
+    "
+}
+trap disable_failpoints EXIT
+
 # A part with full storage is not committed if its manifest or one of its objects is not in the object storage.
 # The table is not dropped at the end: the merge gate compares it with the object storage after the test. It finds an object that
 # a failed insert or merge has left behind.
