@@ -256,9 +256,10 @@ TableZnodeInfo TableZnodeInfo::resolve(
     /// to make possible copying metadata files between replicas.
     Macros::MacroExpansionInfo info;
     info.table_id = table_id;
-    if (is_replicated_database)
+    /// Also when the table is loaded. Otherwise a server without these macros in its config can create it, but not load it again.
+    if (auto database = DatabaseCatalog::instance().tryGetDatabase(table_id.database_name);
+        is_replicated_database || (expectsExistingState(mode) && database && database->getEngineName() == "Replicated"))
     {
-        auto database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
         info.shard = getReplicatedDatabaseShardName(database);
         info.replica = getReplicatedDatabaseReplicaName(database);
     }
