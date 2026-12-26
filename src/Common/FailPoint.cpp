@@ -101,7 +101,6 @@ namespace DB
     PAUSEABLE(smt_session_pause) \
     PAUSEABLE(smt_updater_pause) \
     PAUSEABLE(smt_insert_pause_before_commit) \
-    PAUSEABLE_ONCE(smt_insert_pause_after_commit) \
     ONCE(smt_position_write_lose_reply) \
     PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \

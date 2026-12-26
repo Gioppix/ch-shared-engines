@@ -41,6 +41,8 @@ function wait_for_position()
 
 function show_parts()
 {
+    # `system.parts` has the part of another replica only when it is open. A query that reads the data waits for that.
+    for i in 1 2; do sql "SELECT count() FROM r$i WHERE NOT ignore(k) FORMAT Null"; done
     sql "SELECT table, active, count() FROM system.parts WHERE database = currentDatabase() GROUP BY table, active ORDER BY table, active"
 }
 
@@ -71,6 +73,8 @@ sql "OPTIMIZE TABLE r2 SETTINGS optimize_throw_if_noop = 1"
 last=$(sql "SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$path/log'")
 sql "SYSTEM SYNC REPLICA r1"
 wait_for_position 1 "$last" "['$merge']"
+# Removed parts leave the memory when the position is written.
+wait_for_position 2 "$last" "[]"
 show_parts
 
 echo "-- the query has ended"
