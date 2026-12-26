@@ -402,7 +402,7 @@ A cleaner reads `active` of an epoch together with the `cversion` of `epochs/<e>
 
 1. checks that `cversion` of `epochs/<e>` is still the one read at the beginning, with `CheckStat`. Any reconnect in between, even a short one, creates `active` and changes it,
 2. removes `epochs/<e>/position` and `epochs/<e>`,
-3. appends an `epoch closed` entry.
+3. appends a `close epoch` entry.
 
 From then on nothing written under that epoch can be committed, and cleaning no longer waits for the replica.
 
