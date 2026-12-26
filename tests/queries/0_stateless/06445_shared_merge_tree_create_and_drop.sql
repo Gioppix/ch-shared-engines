@@ -19,7 +19,7 @@ SELECT * FROM r2;
 SELECT '-- a replica name belongs to one table';
 CREATE TABLE r3 (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/06445', 'r1') ORDER BY k SETTINGS storage_policy = 's3_cache'; -- { serverError REPLICA_ALREADY_EXISTS }
 
-SELECT '-- another definition or another place of the data';
+SELECT '-- another definition';
 CREATE TABLE r3 (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/06445', 'r3') ORDER BY k SETTINGS storage_policy = 's3_cache'; -- { serverError INCOMPATIBLE_COLUMNS }
 CREATE TABLE r3 (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/06445', 'r3') ORDER BY v SETTINGS storage_policy = 's3_cache'; -- { serverError METADATA_MISMATCH }
 CREATE TABLE r3 (k UInt64, v String) ENGINE = SharedReplacingMergeTree('/clickhouse/tables/{database}/06445', 'r3') ORDER BY k SETTINGS storage_policy = 's3_cache'; -- { serverError METADATA_MISMATCH }

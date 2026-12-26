@@ -56,6 +56,11 @@ expect BAD_ARGUMENTS create inner "$path/empty/inner" 1
 expect BAD_ARGUMENTS create inner "/clickhouse/shared_merge_tree/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX" 1
 expect BAD_ARGUMENTS create inner "/clickhouse" 1
 
+echo "-- a replica whose disk stores the data somewhere else"
+sql "CREATE TABLE other (k UInt64) ENGINE = SharedMergeTree('$path/empty', '2') ORDER BY k
+    SETTINGS disk = disk(type = 'local_blob_storage', path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}/')" |
+    grep -o -m1 "has its data in the bucket"
+
 echo "-- ReplicatedMergeTree and its statements do not touch the table"
 expect REPLICA_ALREADY_EXISTS sql "CREATE TABLE replicated (k UInt64) ENGINE = ReplicatedMergeTree('$path/empty', '1') ORDER BY k"
 expect TABLE_WAS_NOT_DROPPED sql "SYSTEM DROP REPLICA '1' FROM ZKPATH '$path/empty'"
@@ -97,6 +102,15 @@ wait
 echo "-- and the interrupted DROP does not touch the new table"
 sql "SELECT is_readonly, total_replicas, active_replicas FROM system.replicas WHERE database = currentDatabase()"
 sql "DROP TABLE t2 SYNC"
+
+echo "-- DROP is interrupted after the table was dropped in Keeper, and goes on by itself"
+create t "$path/resumed" 1
+sql "SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_cleanup"
+sql "DROP TABLE t SYNC" &
+wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/resumed' AND name LIKE 'dropping-%'"
+sql "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_cleanup"
+wait
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'resumed'"
 
 echo "-- a database without UUIDs"
 # The server warns about the deprecated engine.

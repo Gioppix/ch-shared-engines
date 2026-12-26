@@ -5,6 +5,8 @@
 (BAD_ARGUMENTS)
 (BAD_ARGUMENTS)
 (BAD_ARGUMENTS)
+-- a replica whose disk stores the data somewhere else
+has its data in the bucket
 -- ReplicatedMergeTree and its statements do not touch the table
 (REPLICA_ALREADY_EXISTS)
 (TABLE_WAS_NOT_DROPPED)
@@ -23,6 +25,8 @@
 0	1	1
 -- and the interrupted DROP does not touch the new table
 0	1	1
+-- DROP is interrupted after the table was dropped in Keeper, and goes on by itself
+0
 -- a database without UUIDs
 (BAD_ARGUMENTS)
 (BAD_ARGUMENTS)
