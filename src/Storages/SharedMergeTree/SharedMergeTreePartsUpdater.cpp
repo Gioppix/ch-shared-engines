@@ -1035,8 +1035,9 @@ void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
         if (!floors->positions.empty())
             record.applied = std::min(record.applied, *floors->positions.begin());
     }
-    /// Nobody wakes this task when the last query ends that reads a removed part.
-    if (has_removed_parts || !removed_parts_in_use.empty())
+    /// Nobody wakes this task when the last query ends that reads a removed part, or when a commit lets go of its floor after this
+    /// server has applied it.
+    if (has_removed_parts || !removed_parts_in_use.empty() || record.applied < position)
         task->scheduleAfter(1000 * position_period_seconds, /*overwrite=*/ false);
     if (is_published_known && record.applied == published.applied && record.in_use == published.in_use
         && !current.attempts->isWorthPublishing(published.resolved))
