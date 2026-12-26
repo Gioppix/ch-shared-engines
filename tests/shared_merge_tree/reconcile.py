@@ -42,8 +42,10 @@ from records import (
 
 
 # Merges of an ordinary, aggregating, replacing, graphite or coalescing table keep at least one row.
-# Any other line in the schema, such as `ttl` or `is_deleted column`, can be a reason to remove them all.
+# Those of a collapsing or summing one, or with one of the `REMOVING_KEYS`, can remove them all.
 KEEPING_MODES = {"0", "3", "5", "6", "8"}
+REMOVING_MODES = {"1", "2", "7"}
+REMOVING_KEYS = {"ttl", "is_deleted column"}
 KEEPING_KEYS = {
     "metadata format version",
     "date column",
@@ -535,11 +537,16 @@ class Audit:
         data, _ = (self.k.get(path) for path in paths)
         text = data.decode(errors="surrogateescape")
         schema = dict(line.partition(": ")[::2] for line in text.removesuffix("\n").split("\n"))
-        require("mode" in schema, f"invalid schema of {table}")
+        # Anything unknown would switch the check of the tokens off, and nobody would see it.
+        unknown = schema.keys() - KEEPING_KEYS - REMOVING_KEYS
+        known = (
+            schema.get("metadata format version") == "1" and schema.get("mode") in KEEPING_MODES | REMOVING_MODES
+        )
+        require(known and not unknown, f"unknown schema of {table} {sorted(unknown)}")
         # A former TTL or a mutation may have deleted rows as well.
         return (
             schema["mode"] in KEEPING_MODES
-            and schema.keys() <= KEEPING_KEYS
+            and not schema.keys() & REMOVING_KEYS
             and not any(self.k.was_rewritten(path) for path in paths)
             and not any(partition.startswith("patch-") for partition in partitions)
         )
@@ -718,8 +725,6 @@ class Audit:
                         break
 
         positions, in_use, closed, registered = self.positions(inc, table)
-        if (holder := self.k.lease(f"{table}/cleaner")) is not None:
-            require(holder in self.epochs[inc], f"unknown cleaner {holder} of {table}")
         entries, closed_in_log = self.read_entries(inc, table, closed, registered)
         head = max(entries)
         require(max(positions.values(), default=0) <= head, f"position above head in {table}")
@@ -1057,6 +1062,10 @@ class Audit:
         self.check_keys(uploads)
         require((self.objects, uploads) == self.bucket.inventory(), "object inventory changed during audit")
         self.k.verify()
+        # The comparison above allows that a lease has come meanwhile.
+        for inc, table in self.tables.items():
+            if inc not in self.dropped and (holder := self.k.lease(f"{table}/cleaner")) is not None:
+                require(holder in self.epochs[inc], f"unknown cleaner {holder} of {table}")
         if self.expect_retained_drops:
             count = total = 0
             for inc, paths in sorted(self.retained.items()):
