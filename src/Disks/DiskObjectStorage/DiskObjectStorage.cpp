@@ -118,10 +118,11 @@ DiskObjectStorage::DiskObjectStorage(const DiskObjectStorage & base, MetadataSto
     write_resource_name_from_sql_any = base.write_resource_name_from_sql_any;
 }
 
-DiskObjectStoragePtr DiskObjectStorage::wrapWithMemoryMetadata()
+DiskObjectStoragePtr DiskObjectStorage::wrapWithMemoryMetadata(ObjectKeyForPathFunction object_key_for_path)
 {
+    auto key_generator = object_key_for_path ? nullptr : metadata_storage->getKeyGenerator();
     auto memory_metadata = std::make_shared<MetadataStorageFromMemory>(
-        "/" /* compatible_key_prefix */, metadata_storage->getKeyGenerator());
+        "/" /* compatible_key_prefix */, std::move(key_generator), std::move(object_key_for_path));
     return std::shared_ptr<DiskObjectStorage>(new DiskObjectStorage(*this, std::move(memory_metadata)));
 }
 
