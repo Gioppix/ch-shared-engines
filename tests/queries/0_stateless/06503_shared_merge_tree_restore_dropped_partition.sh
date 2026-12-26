@@ -20,7 +20,7 @@ function sql()
 
 function restore()
 {
-    "$CUR_DIR"/../../../utils/shared-merge-tree/restore_dropped_parts.py --path "$path" --client "$CLICKHOUSE_CLIENT" "$@" 2>&1
+    "$CUR_DIR"/../../../utils/shared-merge-tree/restore_dropped_parts.py --path "$path" --client "$CLICKHOUSE_CLIENT" --compressor "$CLICKHOUSE_COMPRESSOR" "$@" 2>&1
 }
 
 function show()
@@ -35,7 +35,7 @@ sql "CREATE TABLE t (p UInt8, k UInt64, s String, PROJECTION by_s (SELECT * ORDE
 sql "INSERT INTO t SELECT 1, number, toString(number) FROM numbers(10)"
 sql "INSERT INTO t SELECT 1, number, repeat(toString(number), 10) FROM numbers(100, 5000)"
 sql "INSERT INTO t SELECT 2, number, toString(number) FROM numbers(10)"
-sql "SELECT name, data_part_storage_type FROM system.parts WHERE database = currentDatabase() AND table = 't' AND active ORDER BY name"
+sql "SELECT name, part_storage_type FROM system.parts WHERE database = currentDatabase() AND table = 't' AND active ORDER BY name"
 show t
 sql "ALTER TABLE t DROP PARTITION 1"
 show t
@@ -57,7 +57,7 @@ echo "-- the parts in another table, and copied back"
 sql "CREATE TABLE m (p UInt8, k UInt64, s String) ENGINE = MergeTree PARTITION BY p ORDER BY k"
 mv "$dir"/parts/* "$(sql "SELECT data_paths[1] FROM system.tables WHERE database = currentDatabase() AND name = 'm'")/detached/"
 sql "ALTER TABLE m ATTACH PARTITION 1"
-sql "SELECT data_part_storage_type, rows FROM system.parts WHERE database = currentDatabase() AND table = 'm' AND active ORDER BY rows"
+sql "SELECT part_storage_type, rows FROM system.parts WHERE database = currentDatabase() AND table = 'm' AND active ORDER BY rows"
 show m
 sql "CHECK TABLE m SETTINGS check_query_single_value_result = 1"
 sql "INSERT INTO t SELECT * FROM m"

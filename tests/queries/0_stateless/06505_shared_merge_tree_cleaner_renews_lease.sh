@@ -29,7 +29,8 @@ function wait_for()
 
 for i in 1 2; do
     sql "CREATE TABLE r$i (k UInt64) ENGINE = SharedMergeTree('$path', '$i') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0,
+        SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
+            cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0,
             shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
 # One object for each part. One object needs 0.3 seconds, and a lease ends after 1.5 seconds.

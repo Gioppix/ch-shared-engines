@@ -45,9 +45,10 @@ private:
   *   soon as there is a new one or `SYSTEM START CLEANUP` asks for it.
   *
   * A part can go when every open epoch has passed the entry that removed it, no query uses it any more, and the entry is older than
-  * `old_parts_lifetime`, or `shared_merge_tree_dropped_parts_lifetime` for `DROP PARTITION` and the like. The last one is only a delay, so that somebody can switch off the deletion with the server setting
-  * `shared_merge_tree_delete_objects` and restore what was dropped by mistake. So a replica that is dead
-  * or cut off from Keeper holds back all of that until `SYSTEM DROP REPLICA` closes its epoch.
+  * `old_parts_lifetime`, or `shared_merge_tree_dropped_parts_lifetime` for `DROP PARTITION` and the like. The last one is only a
+  * delay, so that somebody can switch off the deletion with the server setting `shared_merge_tree_delete_objects` and restore what
+  * was dropped by mistake. So a replica that is dead or cut off from Keeper holds back all of that until `SYSTEM DROP REPLICA` closes
+  * its epoch.
   */
 class SharedMergeTreeCleaner
 {
