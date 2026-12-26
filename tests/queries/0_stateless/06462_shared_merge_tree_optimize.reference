@@ -9,6 +9,8 @@ block-0000000003
 ['1_100_104_2']	4
 -- the query returns only after this server has applied the merge
 7_0_2_1
+-- the query is killed while it waits for that, but the merge is committed, so this is no error
+['5_0_2_1']	3
 -- a part that cannot be read matters only for the merges of its partition
 3
 8_0_2_1

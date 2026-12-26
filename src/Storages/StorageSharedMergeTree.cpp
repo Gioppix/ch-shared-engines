@@ -36,6 +36,7 @@
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/ProfileEventsScope.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -971,7 +972,18 @@ bool StorageSharedMergeTree::optimize(
         merge->cancel();
         throw;
     }
-    updater->waitForEntry(merge->getEntry(), check_cancelled);
+
+    /// The merge is committed, so nothing may turn it into an error any more. Usually the query returns when this server has applied
+    /// it, so that it is visible in `system.parts`. Queries of the table wait for it in any case.
+    try
+    {
+        updater->waitForEntry(merge->getEntry(), check_cancelled);
+    }
+    catch (...)
+    {
+        LockMemoryExceptionInThread lock_memory_exception(VariableContext::Global);
+        tryLogCurrentException(log, "A merge is committed, but the query does not wait until this server has applied it", LogsLevel::information);
+    }
     return true;
 }
 

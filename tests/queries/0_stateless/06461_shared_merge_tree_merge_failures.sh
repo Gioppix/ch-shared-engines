@@ -19,7 +19,7 @@ function sql()
 
 function disable_failpoints()
 {
-    for name in smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op smt_merge_pause_before_commit smt_merge_resolve_fail smt_assign_job_conflict; do
+    for name in smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op smt_merge_pause_before_commit smt_merge_resolve_fail smt_assign_job_conflict smt_merge_memory_limit; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -119,6 +119,12 @@ sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_after_op"
 sql "OPTIMIZE TABLE r1 PARTITION 2 SETTINGS optimize_throw_if_noop = 1"
 show 2
 
+echo "-- the memory limit is reached after the commit is proven, and that is no error"
+insert 9
+sql "SYSTEM ENABLE FAILPOINT smt_merge_memory_limit"
+sql "OPTIMIZE TABLE r1 PARTITION 9 SETTINGS optimize_throw_if_noop = 1"
+show 9
+
 echo "-- all jobs are removed during the merge"
 insert 3
 start_paused_merge 3
@@ -153,6 +159,8 @@ show 5
 echo "-- the merge is committed, but its query is killed before it learns that, so nothing is deleted"
 insert 6
 sql "SYSTEM ENABLE FAILPOINT smt_merge_resolve_fail"
+# The memory limit must not hide that the outcome is unknown.
+sql "SYSTEM ENABLE FAILPOINT smt_merge_memory_limit"
 sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_after_op"
 start_merge 6
 for _ in {1..300}; do

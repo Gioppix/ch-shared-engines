@@ -18,6 +18,11 @@ r1	3	6	['2_0_2_1']
 r2	3	6	['2_0_2_1']
 merges	1	1
 jobs	0
+-- the memory limit is reached after the commit is proven, and that is no error
+r1	3	6	['9_0_2_1']
+r2	3	6	['9_0_2_1']
+merges	1	1
+jobs	0
 -- all jobs are removed during the merge
 (CANNOT_ASSIGN_OPTIMIZE)
 Keeper has refused it

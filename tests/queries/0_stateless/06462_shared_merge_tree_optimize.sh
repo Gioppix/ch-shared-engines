@@ -83,6 +83,7 @@ sql "OPTIMIZE TABLE r1 PARTITION 1 SETTINGS optimize_throw_if_noop = 1"
 parts 1
 
 echo "-- the query returns only after this server has applied the merge"
+insert 5
 insert 7
 sql "SYSTEM SYNC REPLICA r1"
 # So that only r1 can reach the failpoint.
@@ -98,6 +99,17 @@ wait
 cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
 rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
 sql "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND partition = '7' AND active"
+
+echo "-- the query is killed while it waits for that, but the merge is committed, so this is no error"
+sql "SYSTEM ENABLE FAILPOINT smt_apply_log_pause_before_entry"
+start_merge 5
+sql "SYSTEM WAIT FAILPOINT smt_apply_log_pause_before_entry PAUSE"
+sql "KILL QUERY WHERE query_id = '$CLICKHOUSE_DATABASE-5' ASYNC FORMAT Null"
+wait
+cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
+rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
+sql "SYSTEM NOTIFY FAILPOINT smt_apply_log_pause_before_entry"
+parts 5
 sql "SYSTEM DISABLE FAILPOINT smt_apply_log_pause_before_entry"
 sql "ATTACH TABLE r2"
 

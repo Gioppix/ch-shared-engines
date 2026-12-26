@@ -8,13 +8,16 @@
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/StorageSharedMergeTree.h>
+#include <Common/CurrentMemoryTracker.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/ThreadGroupSwitcher.h>
 #include <Common/ThreadStatus.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/logger_useful.h>
+#include <Common/scope_guard_safe.h>
 #include <Common/setThreadName.h>
 
 
@@ -31,6 +34,7 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_merge_pause_before_commit[];
+    extern const char smt_merge_memory_limit[];
     extern const char smt_merge_resolve_fail[];
 }
 
@@ -205,6 +209,10 @@ void SharedMergeTreeMergeTask::commit()
     checkEntry(entry);
     FailPointInjection::pauseFailPoint(FailPoints::smt_merge_pause_before_commit);
 
+    /// From here to the answer. A memory limit must not turn a committed merge into an error, and it must not get between an unknown
+    /// outcome and the updater that takes care of it.
+    LockMemoryExceptionInThread lock_memory_exception(VariableContext::Global);
+
     try
     {
         throwIfStopped();
@@ -229,8 +237,10 @@ void SharedMergeTreeMergeTask::commit()
         throw;
     }
 
+    /// The commit is proven, so nothing below may throw.
     storage.updater->acknowledge(*committed_entry);
     selected.attempt->setCommitted();
+    injectMemoryLimit();
     LOG_DEBUG(storage.log, "Merged {} parts into {} ({}) with the log entry {}", entry.removed.size(), new_part->name, entry.id, *committed_entry);
     writePartLog({});
     merge_task.reset();
@@ -298,6 +308,7 @@ std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMer
         }
         if (give_up)
         {
+            injectMemoryLimit();
             /// If the entry appears in the log, the part is used.
             storage.updater->addUnresolved({std::move(commit), std::move(attempt)});
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
@@ -332,12 +343,30 @@ void SharedMergeTreeMergeTask::throwIfStopped()
         throw Exception(ErrorCodes::ABORTED, "The merge into {} was stopped", selected.job.target);
 }
 
-void SharedMergeTreeMergeTask::writePartLog(const ExecutionStatus & status)
+void SharedMergeTreeMergeTask::writePartLog(const ExecutionStatus & status) noexcept
 {
-    auto counters = std::make_shared<ProfileEvents::Counters::Snapshot>(thread_group->performance_counters.getPartiallyAtomicSnapshot());
-    storage.writePartLog(
-        PartLogElement::MERGE_PARTS, status, watch.elapsed(), selected.future_part->name, new_part, selected.future_part->parts,
-        merge_list_entry.get(), std::move(counters), {}, merge_task ? merge_task->grabProjectionsMergeTime() : std::map<String, UInt64>{});
+    LockMemoryExceptionInThread lock_memory_exception(VariableContext::Global);
+    try
+    {
+        auto counters = std::make_shared<ProfileEvents::Counters::Snapshot>(thread_group->performance_counters.getPartiallyAtomicSnapshot());
+        storage.writePartLog(
+            PartLogElement::MERGE_PARTS, status, watch.elapsed(), selected.future_part->name, new_part, selected.future_part->parts,
+            merge_list_entry.get(), std::move(counters), {}, merge_task ? merge_task->grabProjectionsMergeTime() : std::map<String, UInt64>{});
+    }
+    catch (...)
+    {
+        tryLogCurrentException(storage.log, "Cannot write to the part log");
+    }
+}
+
+void SharedMergeTreeMergeTask::injectMemoryLimit()
+{
+    fiu_do_on(FailPoints::smt_merge_memory_limit,
+    {
+        thread_group->memory_tracker.setFaultProbability(1);
+        SCOPE_EXIT({ thread_group->memory_tracker.setFaultProbability(0); });
+        CurrentMemoryTracker::check();
+    });
 }
 
 void SharedMergeTreeMergeTask::cancel() noexcept
