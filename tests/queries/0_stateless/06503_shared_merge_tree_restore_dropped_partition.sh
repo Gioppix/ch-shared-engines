@@ -53,14 +53,17 @@ $CLICKHOUSE_CLIENT -q "SELECT * FROM s3('$url\$1', 'clickhouse', 'clickhouse', '
 EOF
 restore --entry "$entry" --output "$dir/parts" --copy "bash $dir/copy.sh {key} {file}" | sed "s|$dir/||"
 
-echo "-- the parts in another table, and copied back"
-sql "CREATE TABLE m (p UInt8, k UInt64, s String) ENGINE = MergeTree PARTITION BY p ORDER BY k"
-mv "$dir"/parts/* "$(sql "SELECT data_paths[1] FROM system.tables WHERE database = currentDatabase() AND name = 'm'")/detached/"
-sql "ALTER TABLE m ATTACH PARTITION 1"
-sql "SELECT part_storage_type, rows FROM system.parts WHERE database = currentDatabase() AND table = 'm' AND active ORDER BY rows"
-show m
-sql "CHECK TABLE m SETTINGS check_query_single_value_result = 1"
-sql "INSERT INTO t SELECT * FROM m"
+echo "-- the parts in a table of clickhouse-local, and copied back"
+function local_sql()
+{
+    $CLICKHOUSE_LOCAL --path "$dir/local" -q "$1" 2>&1
+}
+local_sql "CREATE TABLE m (p UInt8, k UInt64, s String) ENGINE = MergeTree PARTITION BY p ORDER BY k"
+mv "$dir"/parts/* "$(find "$dir/local/" -type d -name detached)"
+local_sql "ALTER TABLE m ATTACH PARTITION 1"
+local_sql "SELECT part_storage_type, rows FROM system.parts WHERE table = 'm' AND active ORDER BY rows"
+local_sql "CHECK TABLE m SETTINGS check_query_single_value_result = 1"
+local_sql "SELECT * FROM m FORMAT Native" | $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "INSERT INTO t FORMAT Native"
 show t
 
 rm -r "$dir"

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tags: zookeeper, no-fasttest, long
+# Tags: zookeeper, no-fasttest, no-parallel, long
 # no-fasttest: needs S3 and failpoints
+# no-parallel: failpoints
 # long: a replica writes its position every 10 to 20 seconds
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
