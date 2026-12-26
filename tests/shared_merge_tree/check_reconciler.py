@@ -443,6 +443,17 @@ class InventoryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed node"):
             snapshot.verify()
 
+        # A cleaner changes the children of a node, but never the node itself.
+        cleaned = KeeperSnapshot(client, ROOT)
+        client.get_children.return_value = (
+            [],
+            SimpleNamespace(czxid=1, mzxid=1, pzxid=1, cversion=0, ephemeralOwner=0),
+        )
+        cleaned.cleaned_children("/t", set.issuperset)
+        client.exists.return_value = SimpleNamespace(czxid=2, mzxid=2, pzxid=2, cversion=0)
+        with self.assertRaisesRegex(ValueError, "changed node"):
+            cleaned.verify()
+
         client.exists.return_value = None
         missing = KeeperSnapshot(client, ROOT)
         self.assertTrue(missing.missing("/t"))
@@ -696,13 +707,25 @@ class AuditTest(unittest.TestCase):
         for schema, expected in (
             (SCHEMA + b"ttl: d + toIntervalDay(1)\n", (0, "")),
             (SCHEMA + b"is_deleted column: b\n", (0, "")),
-            (SCHEMA + b"unknown: 1\n", (0, "")),
             (SCHEMA + b"constraints: ttl\ncolumns to sum: a\n", lost),
             *((SCHEMA.replace(b"mode: 0", f"mode: {mode}".encode()), (0, "")) for mode in (1, 2, 7)),
             *((SCHEMA.replace(b"mode: 0", f"mode: {mode}".encode()), lost) for mode in (3, 5, 6, 8)),
         ):
             with self.subTest(schema=schema), patch.dict(self.nodes, {"/t/metadata": schema}):
                 self.assertEqual(self.audit(late_join=newer), expected)
+        # An unknown schema must not switch the check off without a word.
+        for schema in (
+            SCHEMA + b"unknown: 1\n",
+            SCHEMA.replace(b"mode: 0", b"mode: 4"),
+            SCHEMA.replace(b"mode: 0\n", b""),
+            SCHEMA.replace(b"version: 1", b"version: 2"),
+        ):
+            with (
+                self.subTest(schema=schema),
+                patch.dict(self.nodes, {"/t/metadata": schema}),
+                self.assertRaisesRegex(ValueError, "unknown schema"),
+            ):
+                self.audit(late_join=newer)
         # A former TTL or a lightweight delete can explain it too.
         for path in ("/t/metadata", "/t/mutations"):
             with self.subTest(path=path):
@@ -711,6 +734,25 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(self.audit(late_join=newer), (0, ""))
         self.nodes["/t/block_numbers/p"] += "void: 0\t0\n"
         self.assertEqual(self.audit(late_join=newer), (0, ""))
+
+    def test_token_inside_a_merged_part(self):
+        token = "/t/deduplication_hashes/t"
+        head = "/t/log/log-0000000005"
+        self.nodes.pop("/t/log/log-0000000001")
+        self.nodes.pop("/t/parts/p_1_1_1")
+        self.nodes[head] = (
+            f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f5\nresolved: 2\t0\t1\t0\nreplica: r\ncreated: 1\n"
+        )
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 4\nresolved: 2\t0\t1\t0\n"
+        uid = EPOCH + "-m0"
+        key = BLOB.replace("i0", "m0")
+        self.objects[key] = self.objects.pop(BLOB)
+        path = "/t/parts/p_0_2_1"
+        self.nodes[path] = PART.replace(UID, uid).replace(BLOB, key).replace("name: p_1_1_1", "name: p_0_2_1")
+        ids = {token: 1, path: 2, head: 5}
+        for block, expected in ((1, (0, "")), (3, (1, "no part or void for token blocks [3] in /t/p"))):
+            self.nodes[token] = f"name: p_{block}_{block}_0\nuid: {UID}\nblock: {block}\n"
+            self.assertEqual(self.audit(creation_ids=ids), expected)
 
     def test_lease(self):
         lease = "/t/cleaner"
@@ -731,12 +773,30 @@ class AuditTest(unittest.TestCase):
         # Another replica can clean at the end, or nobody. Nothing else may come or go.
         with patch.dict(self.nodes):
             self.assertEqual(self.audit(meanwhile=lambda: self.nodes.pop(lease)), (0, ""))
-            self.assertEqual(self.audit(meanwhile=lambda: self.nodes.update({lease: ""})), (0, ""))
+            for holder, options, error in (
+                (EPOCH, {}, None),
+                (EPOCH, {"inverted": lease}, "wrong Keeper lifetime"),
+                ("e" * 32, {}, "unknown cleaner"),
+            ):
+                self.nodes.pop(lease, None)
+
+                def arrive(holder=holder):
+                    self.nodes[lease] = f"epoch: {holder}\n"
+
+                with self.subTest(holder=holder, options=options):
+                    if error is None:
+                        self.assertEqual(self.audit(meanwhile=arrive), (0, ""))
+                    else:
+                        with self.assertRaisesRegex(ValueError, error):
+                            self.audit(meanwhile=arrive, **options)
         for change in (
             lambda: self.nodes.update({"/t/other": ""}),
-            lambda: self.nodes.pop("/t/recovery"),
+            lambda: self.nodes.pop("/t/unread"),
         ):
-            with patch.dict(self.nodes), self.assertRaises(ValueError):
+            with (
+                patch.dict(self.nodes, {"/t/unread": ""}),
+                self.assertRaisesRegex(ValueError, "changed children"),
+            ):
                 self.audit(meanwhile=change)
 
     def test_removed_tokens(self):
@@ -1615,6 +1675,8 @@ class AuditTest(unittest.TestCase):
         self.nodes["/t/format"] = b""
         self.assertIn("format without", self.audit(creation_ids=ids)[1])
         self.nodes[f"/t/table-{EPOCH}"] = b""
+        # The new table can have a cleaner whose epoch the old one never had.
+        self.nodes["/t/cleaner"] = f"epoch: {'e' * 32}\n"
         self.assertEqual(self.audit(creation_ids=ids), (0, ""))
         self.assertIn("another registration", self.output.getvalue())
         with patch.dict(self.nodes, {f"/t/dropping-{CREATOR}": b""}):
