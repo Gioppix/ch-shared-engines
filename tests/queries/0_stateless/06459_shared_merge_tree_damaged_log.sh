@@ -22,9 +22,11 @@ trap disable_failpoints EXIT
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
 
+# Without deduplication, because the reconciler judges the tokens of a table by the order in which its log entries were created. No
+# server creates an entry again, but this test does.
 function sql()
 {
-    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --deduplicate_insert disable -q "$1" 2>&1
 }
 
 function expect()
