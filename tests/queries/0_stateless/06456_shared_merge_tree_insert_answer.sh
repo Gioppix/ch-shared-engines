@@ -3,6 +3,9 @@
 # no-fasttest: needs S3
 # no-parallel: failpoints
 
+# The server warns about each injected fault that is blocked.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
