@@ -105,7 +105,7 @@
       "rows": "random, seed = session number, payload of 64 characters"
     },
     "same_data": "SELECT count(), groupBitXor(sipHash64(*)) must be equal on both sides after each load.",
-    "layout_for_reads": "One part for each partition (OPTIMIZE FINAL), then merges stopped. If a side does not allow that: wait until the number of parts is the same for 10 minutes. The parts are recorded."
+    "layout_for_reads": "One part for each partition (OPTIMIZE FINAL), then merges stopped. By the public documentation Cloud does not support SYSTEM STOP MERGES. If it is refused, neither side stops merges, and the reads start when the number of parts is the same for 10 minutes on both. The parts are recorded."
   },
   "cache_states": {
     "hot": "2 runs that do not count, then the measured ones. If a run then still reads from S3, 5 more runs that do not count follow. After that the runs count as they are, because a side that cannot keep the table in its caches is slower for its user. The bytes read from S3 are reported.",
@@ -115,7 +115,7 @@
       "steps": [
         {
           "id": "drop",
-          "how": "Before each run, on every replica: SYSTEM DROP of FILESYSTEM CACHE, PAGE CACHE, MARK CACHE, PRIMARY INDEX CACHE, UNCOMPRESSED CACHE, INDEX MARK CACHE, INDEX UNCOMPRESSED CACHE, QUERY CONDITION CACHE, QUERY CACHE, and SYSTEM UNLOAD PRIMARY KEY.",
+          "how": "Before each run, on every replica: SYSTEM DROP of FILESYSTEM CACHE, PAGE CACHE, MARK CACHE, PRIMARY INDEX CACHE, UNCOMPRESSED CACHE, INDEX MARK CACHE, INDEX UNCOMPRESSED CACHE, QUERY CONDITION CACHE, QUERY CACHE, and SYSTEM UNLOAD PRIMARY KEY. On Cloud also SYSTEM DROP DISTRIBUTED CACHE if the service has such a cache, the command exists only there. If one of these commands is refused, this step is not allowed on that side and the next step is used on both.",
           "evidence": "FilesystemCacheSize is 0 on every replica and no primary key is in memory, right before the query.",
           "runs": "as given in the class"
         },

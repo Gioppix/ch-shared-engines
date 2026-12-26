@@ -35,12 +35,12 @@ Measuring again until it fits would be a way to win without being faster. So the
 
 ## Cold reads
 
-Reads with empty caches matter most when the storage is separate, so they are left out only as the last resort. `workloads.json` has three ways to empty the caches: the `SYSTEM DROP` commands, a stop and start, and new replicas. The first one that both sides allow is used on both sides. New replicas are always possible, so these classes are always compared. If Cloud has a cache that outlives a restart, its fast answers count.
+Reads with empty caches matter most when the storage is separate, so they are left out only as the last resort. `workloads.json` has three ways to empty the caches: the `SYSTEM DROP` commands, a stop and start, and new replicas. The first one that both sides allow is used on both sides. New replicas are always possible, so these classes are always compared. Cloud can have a [distributed cache](https://clickhouse.com/blog/building-a-distributed-cache-for-s3) outside of the replicas. The first way empties it too, or it does not count as a way. After a restart its fast answers count, because its users get them.
 
 ## What is not known before the first run
 
 - Which of the ways to empty the caches Cloud allows, and whether it has a cache that outlives a stop.
-- Whether merges can be stopped there. If not, the number of parts has to be stable for 10 minutes before the reads.
+- Whether merges can be stopped there. The documentation says no. Then neither side stops them, and the number of parts has to be stable for 10 minutes before the reads.
 
 ## Data
 
