@@ -1109,8 +1109,8 @@ A part never changes its name, and every rewrite gets a new uid, so the kind als
 | `created` | Unix time, only for information |
 | `storage` | `packed` or `full` |
 | `head` | two offsets in `data.packed`: end of the files that are read to open the part (section 4), end of marks and primary index. `0` and `0` for `full` |
-| `metadata hash` | `sipHash128` (the function of `SipHash.h`, with the key 0, 0) of the bytes that are read to open the part, as 32 lower-case hex digits: `data.packed` up to the first offset of `head`, or the whole manifest object (section 4) |
-| `projection` | repeated, only for `packed`, one for each `blob` with the path `<name>.proj/data.packed`: the name, the end of the files in this archive that are read to open the projection, and their hash as in `metadata hash` (section 4) |
+| `metadata hash` | `sipHash128String` of `SipHash.h`: the hash with the key 0, 0 as a number, highest digit first. `getSipHash128AsHexString` and `hex(sipHash128(...))` in SQL write its bytes in the other order. It is the hash of the bytes that are read to open the part, as 32 lower-case hex digits: `data.packed` up to the first offset of `head`, or the whole manifest object (section 4) |
+| `projection` | repeated, only for `packed`, exactly one for each `blob` with the path `<name>.proj/data.packed`: the name, the end of the files in this archive that are read to open the projection (above 0 and not above the size of the blob), and their hash as in `metadata hash` (section 4) |
 | `own blobs` | number of blobs of this uid, the manifest included |
 | `blob` | repeated: object key without the disk prefix, size, path of the file inside the part. For a packed part these are `data.packed`, `<projection>.proj/data.packed` for each projection, and the few files that packed storage writes separately |
 | `manifest` | object key, size; instead of `blob`. Format below |
