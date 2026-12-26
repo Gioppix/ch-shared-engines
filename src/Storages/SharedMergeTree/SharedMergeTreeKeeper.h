@@ -144,6 +144,9 @@ public:
     /// Include in every position write and reconnect multi.
     Coordination::RequestPtr checkEpoch(const JoinedEpoch & joined) const;
 
+    /// For a cleanup that has to work after the epoch was closed, but never in another table that reuses the path.
+    Coordination::RequestPtr checkMarker(const JoinedEpoch & joined) const;
+
     /// Send once, on the same session that read the name. A retry must build a new multi.
     Coordination::Requests prepareJoin(
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
