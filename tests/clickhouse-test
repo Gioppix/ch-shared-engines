@@ -607,9 +607,9 @@ class SharedEngineReplacer:
             new_arguments = []
             # in cloud run we remove SMT parameters to use default ZK path and replica
             if add_path:
-                shared_path = "/" + os.path.join(
-                    basename_no_ext.replace("_", "/"), str(os.getpid())
-                )
+                # The name stays one component. `SharedMergeTree` refuses paths with a component
+                # such as `replicas`.
+                shared_path = "/" + os.path.join(basename_no_ext, str(os.getpid()))
                 if use_random_path:
                     self.replaced_engines += 1
                     shared_path = os.path.join(

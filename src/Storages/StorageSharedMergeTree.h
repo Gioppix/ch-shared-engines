@@ -153,6 +153,11 @@ private:
 
     /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`.
     SharedMergeTreePartAttemptPtr startPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
+    /// The name of the directory of a part on this server, and its unique name for caches. The name of a part alone is not unique:
+    /// block numbers start again if a table is created again with the same UUID, and also if Keeper has lost writes.
+    static String getPartDirectory(const String & part_name, const String & uid);
+    /// Gives a part that this server has written its final directory.
+    static void moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid);
     /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
     /// object storage. Each projection needs a request of its own.
     MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files);
