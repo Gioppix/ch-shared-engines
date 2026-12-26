@@ -1020,6 +1020,8 @@ bool SharedMergeTreePartsUpdater::keepUnresolved(Unresolved & commit)
 void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreePartsUpdater::resolveCommits");
+    if (max_ms)
+        is_shutdown_resolving = true;
     std::lock_guard resolving_lock(resolving_mutex);
 
     JoinedPtr current;
@@ -1034,10 +1036,11 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
     }
 
     const Stopwatch watch;
+    auto may_go_on = [&] { return max_ms ? watch.elapsedMilliseconds() < *max_ms : !is_shutdown_resolving; };
     bool has_failed = false;
     for (auto & commit : commits)
     {
-        if (!current->keeper->expired() && (!max_ms || watch.elapsedMilliseconds() < *max_ms)
+        if (!current->keeper->expired() && may_go_on()
             && current->epoch.epoch == commit.attempt->getJoined().epoch.epoch)
         {
             const auto uid = commit.attempt->uid();

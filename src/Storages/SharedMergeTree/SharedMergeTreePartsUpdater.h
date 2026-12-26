@@ -254,6 +254,8 @@ private:
 
     /// Held while commits are resolved. Taken before all others.
     std::mutex resolving_mutex;
+    /// The shutdown does the rest itself, within its own time limit. So the task ends after the commit that it is asking about.
+    std::atomic<bool> is_shutdown_resolving = false;
     size_t resolving_failures = 0;
 
     BackgroundSchedulePoolTaskHolder opening_task;
