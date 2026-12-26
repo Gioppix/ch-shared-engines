@@ -161,7 +161,7 @@ class Audit:
     def registry(self):
         self.root_id = self.k.fields(f"{self.k.root}/id", {"root id": 1})["root id"]
         match(HEX, self.root_id)
-        for kind in ("tables", "dropped"):
+        for kind in ("tables", "dropped_tables"):
             path = f"{self.k.root}/{kind}"
             for inc in self.k.children(path):
                 match(HEX, inc)
@@ -197,7 +197,7 @@ class Audit:
                 self.tables[inc] = fields["T"]
                 self.shards[inc] = number(fields["shards"])
                 require(1 <= self.shards[inc] <= 256, "invalid shard count")
-                if kind == "dropped":
+                if kind == "dropped_tables":
                     self.dropped[inc] = self.k.created[f"{path}/{inc}"]
 
         path = f"{self.k.root}/refs"
@@ -221,11 +221,12 @@ class Audit:
 
     def replicas(self, table, opened, closed):
         owners = {}
-        for name in self.k.children(f"{table}/replicas"):
-            path = f"{table}/replicas/{name}"
+        for name in self.k.children(f"{table}/members"):
+            path = f"{table}/members/{name}"
             fields = self.k.fields(path, {"epoch": 1, "server": 1, "table uuid": 1})
             for value in fields.values():
                 match(HEX, value)
+            require(fields["table uuid"] != "0" * 32, f"zero table uuid in {path}")
             epoch = fields["epoch"]
             if epoch not in opened and epoch not in closed:
                 self.errors.append(f"unknown epoch {epoch} in {path}")
@@ -233,6 +234,7 @@ class Audit:
                 self.errors.append(f"duplicate replica for epoch {epoch} in {table}")
             owners[epoch] = name, fields["server"]
         for epoch in opened:
+            match(HEX, epoch)
             path = f"{table}/epochs/{epoch}"
             fields = self.k.fields(
                 path,
@@ -244,6 +246,10 @@ class Audit:
             require(fields["supported layout"] == "1", f"unsupported layout in {path}")
             if owners.get(epoch) != (fields["replica"], fields["server"]):
                 self.errors.append(f"wrong replica for {path}")
+            if "active" in self.k.children(path):
+                active = self.k.fields(f"{path}/active", {"server": 1})
+                if active["server"] != fields["server"]:
+                    self.errors.append(f"wrong active server for {path}")
 
     def positions(self, inc, table):
         positions = {}
@@ -266,7 +272,6 @@ class Audit:
             fields = self.k.fields(f"{table}/closed_epochs/{epoch}", {"created": 1})
             number(fields["created"], 63)
         for epoch in opened:
-            match(HEX, epoch)
             path = f"{table}/epochs/{epoch}/position"
             fields = self.k.fields(
                 path,
