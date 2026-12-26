@@ -171,8 +171,9 @@ private:
     static String getPartDirectory(const String & part_name, const String & uid);
     /// Gives a part that this server has written its final directory.
     static void moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid);
-    /// Makes a part of the table usable on this server. Reads from object storage.
-    MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record);
+    /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
+    /// object storage. Each projection needs a request of its own.
+    MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files);
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
     static void forgetPart(MutableDataPartPtr part);
 

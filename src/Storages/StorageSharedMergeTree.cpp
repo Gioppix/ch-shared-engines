@@ -23,6 +23,7 @@
 #include <QueryPipeline/QueryPipeline.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/MergeTree/Compaction/PartsCollectors/Common.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/FutureMergedMutatedPart.h>
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
@@ -74,6 +75,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
     extern const MergeTreeSettingsBool leader_election;
     extern const MergeTreeSettingsUInt64 min_bytes_for_full_part_storage_on_object_storage;
+    extern const MergeTreeSettingsUInt64 packed_part_head_size;
     extern const MergeTreeSettingsBool table_disk;
     extern const MergeTreeSettingsBool table_readonly;
 }
@@ -652,7 +654,7 @@ void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, con
     part.renameTo(directory_name, /*remove_new_dir_if_exists=*/ false);
 }
 
-MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRecord & record)
+MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRecord & record, const std::optional<String> & small_files)
 {
     Stopwatch watch;
     ProfileEvents::Counters counters;
@@ -677,7 +679,15 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         });
 
         const auto volume = std::make_shared<SingleDiskVolume>("volume_" + record.name, overlay_disk, 0);
-        part = getDataPartBuilder(record.name, volume, directory_name, getReadSettings(), PartDirIntent::OpenExisting)
+        PackedPartHead head;
+        head.size_to_try = (*getSettings())[MergeTreeSetting::packed_part_head_size];
+        if (small_files)
+            head.data = PackedFilesHead::create(*small_files);
+        else
+            head.exact_size = record.metadata_end;
+        const auto part_storage = std::make_shared<DataPartStorageOnDiskPacked>(
+            volume, relative_data_path, directory_name, getReadSettings(), /*initialize_=*/ true, head);
+        part = MergeTreeDataPartBuilder(*this, record.name, part_storage, getReadSettings(), PartDirIntent::OpenExisting)
             .withPartInfo(MergeTreePartInfo::fromPartName(record.name, format_version))
             .withPartFormatFromDisk()
             .build();
