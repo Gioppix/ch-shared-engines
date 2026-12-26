@@ -443,7 +443,7 @@ void StorageSharedMergeTree::drop()
 {
     shutdown(/*is_drop=*/ true);
 
-    /// Without `SYNC` this runs on a background thread.
+    /// `DatabaseCatalog` calls this on one of its threads, also for `SYNC`, and calls it again if the drop is postponed.
     const auto query_context = CurrentThread::tryGetQueryContext();
     const auto query_status = query_context ? query_context->getProcessListElementSafe() : nullptr;
     session->leave([&]
@@ -452,7 +452,7 @@ void StorageSharedMergeTree::drop()
             query_status->checkTimeLimit();
         if (DatabaseCatalog::instance().isShuttingDown())
             throw Exception(ErrorCodes::ABORTED, "The server is shutting down. The table is dropped after the next start");
-    });
+    }, /*wait_for_owner=*/ query_status != nullptr);
 
     /// The default path has the UUID of the table in a parent of its node. Only empty nodes are removed, so not as long as the table
     /// has another replica or another shard.
