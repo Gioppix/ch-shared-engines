@@ -189,18 +189,16 @@ protected:
     std::unique_ptr<SharedMergeTreeMergePredicate> read(
         const Hook & after_before = {}, const Hook & before_now = {}, const Strings & partitions = {"all"})
     {
-        size_t calls = 0;
+        auto before = foldLog(*zk);
+        if (after_before)
+            after_before();
         auto apply_log = [&](zkutil::ZooKeeper & keeper, const Strings &)
         {
-            const bool is_first = calls++ == 0;
-            if (!is_first && before_now)
+            if (before_now)
                 before_now();
-            auto parts = foldLog(keeper);
-            if (is_first && after_before)
-                after_before();
-            return parts;
+            return foldLog(keeper);
         };
-        return std::make_unique<SharedMergeTreeMergePredicate>(*zk, jobs, apply_log, partitions);
+        return std::make_unique<SharedMergeTreeMergePredicate>(*zk, jobs, std::move(before), apply_log, partitions);
     }
 
     static MergeTreePartInfo info(const String & name)
@@ -288,6 +286,16 @@ TEST_F(SharedMergeTreeJobsTest, PartsNewerThanTheFencesAreNoCandidates)
     EXPECT_FALSE(predicate->getLiveParts().getContainingPart(right).empty());
     EXPECT_TRUE(canUse(*predicate, left));
     EXPECT_FALSE(canUse(*predicate, right));
+}
+
+TEST_F(SharedMergeTreeJobsTest, AnOldSetOnlyLosesTheNewestCandidates)
+{
+    const Strings parts{insert(), insert()};
+    String newest;
+    auto predicate = read([&] { newest = insert(); });
+    EXPECT_TRUE(canMerge(*predicate, parts[0], parts[1]));
+    EXPECT_FALSE(canUse(*predicate, newest));
+    EXPECT_TRUE(canUse(*read(), newest));
 }
 
 TEST_F(SharedMergeTreeJobsTest, ReleasedBlockLeavesAFreeGap)

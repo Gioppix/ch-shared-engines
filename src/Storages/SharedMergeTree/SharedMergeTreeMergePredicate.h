@@ -50,9 +50,14 @@ public:
     /// position. Parts that are not opened yet have to be included, because they fill gaps.
     using ApplyLog = std::function<ActiveDataPartSet(zkutil::ZooKeeper & keeper, const Strings & partitions)>;
 
-    /// All reads use this one session. In two sessions, the open blocks could be older than the parts.
+    /// `before_` are the live parts at any position, as long as the log up to there was read in this session. The other
+    /// reads use the same session. In two sessions, the open blocks could be older than `before_`.
     SharedMergeTreeMergePredicate(
-        zkutil::ZooKeeper & keeper, const SharedMergeTreeJobs & jobs, const ApplyLog & apply_log, const Strings & partitions);
+        zkutil::ZooKeeper & keeper,
+        const SharedMergeTreeJobs & jobs,
+        ActiveDataPartSet before_,
+        const ApplyLog & apply_log,
+        const Strings & partitions);
 
     /// The base class has pointers to the members below.
     SharedMergeTreeMergePredicate(const SharedMergeTreeMergePredicate &) = delete;

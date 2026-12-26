@@ -28,14 +28,18 @@ String SharedMergeTreeVirtualParts::getContainingPart(const MergeTreePartInfo & 
 }
 
 SharedMergeTreeMergePredicate::SharedMergeTreeMergePredicate(
-    zkutil::ZooKeeper & keeper, const SharedMergeTreeJobs & jobs, const ApplyLog & apply_log, const Strings & partitions)
+    zkutil::ZooKeeper & keeper,
+    const SharedMergeTreeJobs & jobs,
+    ActiveDataPartSet before_,
+    const ApplyLog & apply_log,
+    const Strings & partitions)
     : DistributedMergePredicate(PartitionIdsHint{})
+    , before(std::move(before_))
 {
     /// Order of actions is important, DO NOT CHANGE.
     /// A block below a part of `before` got its number before that part was committed. So when the open blocks are read,
     /// it is either still open, or it has ended and its part is in `now`, unless that part was removed again.
     /// In the same way, a job that ended before its content was read has its result in `now`, or its inputs are free.
-    before = SharedMergeTreeVirtualParts(apply_log(keeper, partitions));
     states = jobs.read(keeper, partitions);
     now = SharedMergeTreeVirtualParts(apply_log(keeper, partitions));
 
