@@ -5,6 +5,7 @@
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -29,8 +30,14 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int CORRUPTED_DATA;
+    extern const int FAULT_INJECTED;
     extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
+}
+
+namespace FailPoints
+{
+    extern const char smt_position_write_lose_reply[];
 }
 
 using namespace SharedMergeTree;
@@ -279,6 +286,7 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         published = {};
         published.writes = 1;
         published.applied = loaded.position;
+        is_published_known = true;
         loaded = {};
         next_position_write = time(nullptr) + position_period_seconds;
     }
@@ -362,7 +370,6 @@ void SharedMergeTreePartsUpdater::run()
             failures_in_a_row = 0;
         }
         state_changed.notify_all();
-        writePosition(*current);
     }
     catch (...)
     {
@@ -378,6 +385,20 @@ void SharedMergeTreePartsUpdater::run()
         state_changed.notify_all();
         /// If the session or the epoch is gone, `SharedMergeTreeSession` notices that itself and joins again.
         task->scheduleAfter(getRetryDelay(failures));
+        return;
+    }
+
+    try
+    {
+        writePosition(*current);
+    }
+    catch (...)
+    {
+        /// Queries do not need the position in Keeper. Others only trim the log and delete objects later.
+        tryLogCurrentException(log, "Cannot write the position");
+        is_published_known = false;
+        next_position_write = time(nullptr) + position_period_seconds;
+        task->scheduleAfter(1000 * position_period_seconds, /*overwrite=*/ false);
     }
 }
 
@@ -772,7 +793,7 @@ void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
         if (!floors->positions.empty())
             record.applied = std::min(record.applied, *floors->positions.begin());
     }
-    if (record.applied == published.applied && !current.attempts.isWorthPublishing(published.resolved))
+    if (is_published_known && record.applied == published.applied && !current.attempts.isWorthPublishing(published.resolved))
         return;
 
     const time_t now = time(nullptr);
@@ -782,12 +803,23 @@ void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
         return;
     }
 
+    const auto path = current.table->positionPath(current.epoch.epoch);
+    if (!is_published_known)
+    {
+        /// Whether the last write has arrived is unknown.
+        published = parseRecord<Position>(current.keeper->get(path));
+        is_published_known = true;
+    }
+
     /// Only this process writes the node, so the number of writes is also its version.
     record.writes = published.writes + 1;
     current.keeper->multi({
         current.table->checkEpoch(current.epoch),
-        zkutil::makeSetRequest(
-            current.table->positionPath(current.epoch.epoch), serializeRecord(record), static_cast<Int32>(published.writes))});
+        zkutil::makeSetRequest(path, serializeRecord(record), static_cast<Int32>(published.writes))});
+    fiu_do_on(FailPoints::smt_position_write_lose_reply,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected loss of the reply after the position was written");
+    });
     published = std::move(record);
     /// The replicas of a table must not write all at the same time.
     next_position_write = now + position_period_seconds + thread_local_rng() % position_period_seconds;

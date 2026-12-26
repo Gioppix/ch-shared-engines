@@ -241,6 +241,8 @@ SharedMergeTreePartAttempt::~SharedMergeTreePartAttempt()
 {
     if (state == State::Writing)
         discard();
+    /// If the outcome of the commit stayed unknown, only the objects are kept.
+    directories->remove(writing_directory);
 }
 
 PartRecord SharedMergeTreePartAttempt::makeRecord(const IMergeTreeDataPart & part) const
