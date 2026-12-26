@@ -3,13 +3,16 @@
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 HEX = "[0-9a-f]{32}"
 NUMBER = "(?:0|[1-9][0-9]*)"
+PARTITION = "[a-zA-Z0-9-]+"
 UID = rf"{HEX}-[iumc]{NUMBER}"
 FENCE = rf"{HEX}-f{NUMBER}"
 KEY = rf"([0-9a-f]{{2}})/({HEX})/({HEX})/([iumc]{NUMBER})/({NUMBER})"
 ESCAPES = {"t": "\t", "n": "\n", "r": "\r", "\\": "\\", "0": "\0", "b": "\b", "f": "\f", "'": "'"}
+SET_FIELDS = {"epoch", "uid", "feature", "supported feature", "in use", "input", "token", "forget mutation"}
 
 
 def require(condition, message):
@@ -32,12 +35,12 @@ def number(value, bits=64):
 
 def part_range(name):
     partition, first, last, level, mutation = match(
-        rf"([a-zA-Z0-9-]+)_(-?{NUMBER})_(-?{NUMBER})_({NUMBER})(?:_({NUMBER}))?", name
+        rf"({PARTITION})_({NUMBER})_({NUMBER})_({NUMBER})(?:_({NUMBER}))?", name
     )
-    number(level, 32)
+    require(int(level) < 999_999_999, f"invalid part level {name}")
     if mutation is not None:
-        number(mutation, 32)
-    require(-(1 << 63) <= int(first) <= int(last) < 1 << 63, f"invalid range {name}")
+        require(number(mutation, 31) != 0, f"invalid mutation {name}")
+    require(int(first) <= int(last) < 1 << 31, f"invalid range {name}")
     return partition, int(first), int(last)
 
 
@@ -47,7 +50,9 @@ def unescape(value):
         require(code in ESCAPES, f"invalid escape {m[0]!r}")
         return ESCAPES[code]
 
-    return re.sub(r"\\(.?)", decode, value)
+    # Match the raw bytes that `writeEscapedString` would have escaped
+    # as well. They have no escape code and fail the check above.
+    return re.sub(r"\\(.?)|[\b\f\r\0']", decode, value)
 
 
 def lines(data):
@@ -56,7 +61,6 @@ def lines(data):
     header, *body = data[:-1].decode(errors="surrogateescape").split("\n")
     require(header == "format version: 1", f"invalid header {header!r}")
     for line in body:
-        require("\r" not in line and "\0" not in line, f"invalid line {line!r}")
         if not line:
             yield None
             continue
@@ -75,6 +79,7 @@ def record(source, required, optional=(), repeated=(), nested=False):
             break
         key, values = line
         if key.startswith("x-"):
+            match(r"x-[a-z0-9](?:[a-z0-9 -]*[a-z0-9])?", key)
             continue
         require(key in schema, f"unknown key {key!r}")
         require(key in repeated or key not in fields, f"duplicate {key}")
@@ -92,6 +97,8 @@ def record(source, required, optional=(), repeated=(), nested=False):
         require(not nested, "missing empty line at end of nested record")
     missing = required.keys() - fields.keys()
     require(not missing, f"missing fields {sorted(missing)}")
+    for key in SET_FIELDS.intersection(repeated, fields):
+        require(len(set(fields[key])) == len(fields[key]), f"duplicate {key}")
     return fields
 
 
@@ -263,6 +270,14 @@ def check_owners(parts):
         require(len(values) == 1, f"inconsistent owner incarnation for {uid}")
 
 
+class LogEntry(NamedTuple):
+    additions: list[Part]
+    detached: list[Part]
+    removals: list[Part]
+    epoch: str
+    closed: str | None
+
+
 def read_log(data, sequence):
     common = {"type": 1, "epoch": 1, "id": 1, "resolved": 4, "replica": 1, "created": 1}
     fields = record(
@@ -274,6 +289,8 @@ def read_log(data, sequence):
     kind = fields["type"]
     require(kind in LOG_KEYS and fields.keys() - common.keys() <= LOG_KEYS[kind], f"invalid log entry {kind}")
     require((sequence == 0) == (kind == "create"), f"unexpected {kind} at {sequence}")
+    if kind == "create":
+        require(fields["id"] == fields["epoch"] + "-f0", "invalid creation fence")
     if kind in {"create", "alter"}:
         require(LOG_KEYS["create"] <= fields.keys(), f"missing schema in {kind}")
     if kind in {"insert", "update", "attach", "merge", "mutate"}:
@@ -316,7 +333,8 @@ def read_log(data, sequence):
         match(FENCE, fields["cross"][0])
         match(HEX, fields["cross"][1])
     for partition, start, end in fields["void"]:
-        require(partition and number(start, 63) <= number(end, 63), "invalid void range")
+        match(PARTITION, partition)
+        require(number(start, 63) <= number(end, 63), "invalid void range")
     removals = []
     for name, uid, count, size, *deps in fields["remove"]:
         pairs = dependencies(zip(deps[::4], deps[1::4], deps[2::4], deps[3::4], strict=True))
@@ -330,4 +348,4 @@ def read_log(data, sequence):
             "detach name mismatch",
         )
     check_owners(additions + detached + removals)
-    return additions, detached, removals
+    return LogEntry(additions, detached, removals, fields["epoch"], fields.get("closed"))

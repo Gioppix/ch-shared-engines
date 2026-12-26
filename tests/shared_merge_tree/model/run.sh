@@ -201,6 +201,8 @@ check BlindScan 12 'Invariant I1 is violated' Fault RecoveryDelete
 check NoScanSync 12 'Invariant I5 is violated'
 check AssumeAbsent 12 'Invariant I5 is violated'
 check AssumeExpired 12 'Invariant I5 is violated'
+check CurrentOwner 12 'Invariant FenceLifetime is violated'
+check AnyExpiry 12 'Invariant FenceLifetime is violated'
 check SweepOpen 12 'Invariant I1 is violated'
 check TrimHead 12 'Invariant I13 is violated'
 check StaleClose 12 'Invariant FreshClosure is violated'
@@ -240,7 +242,67 @@ model=MergeGap
 check None 0 'Model checking completed. No error has been found.'
 check FencesFirst 12 'Invariant I3 is violated'
 check RawSuffix 12 'Invariant I3 is violated'
+check OldConnection 12 'Invariant I3 is violated'
+check StaleNow 12 'Invariant I3 is violated'
 check MergeProbe 12 'Invariant NoMergeWitness is violated'
+
+model=Assignment
+check None 0 'Model checking completed. No error has been found.'
+check Targets 12 'Invariant NoCrossing is violated'
+check IgnoreMap 12 'Invariant NoConflict is violated'
+check SplitList 12 'Invariant NoConflict is violated'
+check SkipVersion 12 'Invariant NoConflict is violated'
+check LateContent 12 'Invariant InputsLive is violated'
+check StaleHead 12 'Invariant InputsLive is violated'
+check OvertakeProbe 12 'Invariant NoOvertakeWitness is violated'
+check CancelProbe 12 'Invariant NoCancelWitness is violated'
+check CommitProbe 12 'Invariant NoCommitWitness is violated'
+
+model=PatchOrder
+check None 0 'Model checking completed. No error has been found.'
+check LateMutation 12 'Invariant InOrder is violated'
+check IgnoreUpdate 12 'Invariant InOrder is violated'
+check IgnoreUnknown 12 'Invariant InOrder is violated'
+check SkipPatch 12 'Invariant InOrder is violated'
+check Group 12 'Invariant InOrder is violated'
+check SkipFirst 12 'Invariant InOrder is violated'
+check SplitProbe 12 'Invariant NoSplitWitness is violated'
+check CancelProbe 12 'Invariant NoCancelWitness is violated'
+check BelowProbe 12 'Invariant NoBelowWitness is violated'
+check RetryProbe 12 'Invariant NoRetryWitness is violated'
+
+model=MutationOrder
+check None 0 'Model checking completed. No error has been found.'
+check LateVersion 12 'Invariant NoSkip is violated'
+check SkipCheck 12 'Invariant NoSkip is violated'
+check KeepNumber 12 'Invariant NoSkip is violated'
+check RetryProbe 12 'Invariant NoRetryWitness is violated'
+
+model=Reconnect
+check None 0 'Model checking completed. No error has been found.'
+check NoEpoch 12 'Invariant P0 is violated'
+check Exists 12 'Invariant Owns is violated'
+check SyncOnly 12 'Invariant Owns is violated'
+check NoVersion 12 'Invariant Owns is violated'
+check CompareEarly 12 'Invariant I30 is violated'
+check SelectEarly 12 'Invariant I3 is violated'
+check RetryProbe 12 'Invariant NoRetryWitness is violated'
+check LateProbe 12 'Invariant NoLateWitness is violated'
+check Exists 12 'Invariant NoTakeover is violated' Fault ReconnectLive
+check NoVersion 12 'Invariant NoTakeover is violated' Fault ReconnectLive
+check OldLoop 12 'Invariant Owns is violated'
+check OldLoop 12 'Invariant NoTakeover is violated' Fault ReconnectLive
+
+model=PatchTransfer
+check None 0 'Model checking completed. No error has been found.'
+check SilentPatch 12 'Invariant Preserved is violated'
+check LateMove 12 'Invariant Preserved is violated'
+check CachedParts 12 'Invariant Preserved is violated'
+check SilentMove 12 'Invariant VoidRetained is violated'
+check StaleContent 12 'Invariant VoidRetained is violated'
+check BlockProbe 12 'Invariant NoBlockWitness is violated'
+check RetryProbe 12 'Invariant NoRetryWitness is violated'
+check MoveProbe 12 'Invariant NoMoveWitness is violated'
 
 model=Discard
 check None 0 'Model checking completed. No error has been found.'
@@ -324,6 +386,8 @@ check LeaveAttempt 12 'Invariant I5 is violated'
 check MissingBlock 12 'Invariant AckHasCommit is violated'
 check NoScan 12 'Invariant I5 is violated'
 check AssumeExpired 12 'Invariant I5 is violated'
+check CurrentOwner 12 'Invariant FenceLifetime is violated'
+check AnyExpiry 12 'Invariant FenceLifetime is violated'
 
 model=PositionOrder
 check None 0 'Model checking completed. No error has been found.'
@@ -347,3 +411,62 @@ check Recreate 12 'Invariant OwnName is violated'
 check ServerAlone 12 'Invariant OwnName is violated'
 check UUIDAlone 12 'Invariant OwnName is violated'
 check NoRecheck 12 'Invariant OwnName is violated'
+
+model=Unopened
+check None 0 'Model checking completed. No error has been found.'
+check Reinsert 12 'Invariant I12 is violated'
+check EraseOnError 12 'Invariant I12 is violated'
+check SkipUnreadable 12 'Invariant I17 is violated'
+check WaitAll 12 'Invariant I17 is violated'
+check ForgetReader 12 'Invariant I17 is violated'
+check RowOnError 12 'Invariant I17 is violated'
+check SkipGap 12 'Invariant I3 is violated'
+check UseUnopened 12 'Invariant Readable is violated'
+check WaitForObject 13 'Temporal property Progress was violated'
+
+model=CreateFence
+check None 0 'Model checking completed. No error has been found.'
+check Resend 12 'Invariant Marker is violated'
+check DeleteRevoked 12 'Invariant Retained is violated'
+check EarlyRetry 12 'Invariant NoOverlap is violated'
+check EarlyRetry 12 'Invariant AfterDrop is violated' Fault CreateLate
+check RegistryFirst 12 'Invariant Marker is violated'
+check RandomOnly 12 'Invariant Marker is violated'
+check NoSync 12 'Invariant Recognized is violated'
+check SkipDropped 12 'Invariant Recognized is violated'
+check SplitLookup 12 'Invariant Recognized is violated'
+check NoRevoke 12 'Invariant OneAttempt is violated'
+check NoRevoke 12 'Invariant AfterDrop is violated' Fault CreateLate
+
+model=LogAuthor
+check None 0 'Model checking completed. No error has been found.'
+check IgnoreOpen 12 'Invariant Fresh is violated'
+check CheckAfter 12 'Invariant Fresh is violated'
+check SkipVersion 12 'Invariant Fresh is violated'
+check SkipList 12 'Invariant Fresh is violated'
+check NoProof 12 'Invariant Evidence is violated'
+check IgnoreOpen 12 'Invariant I1 is violated' Fault LogAuthorBlob
+check SampleOnly 12 'Invariant I1 is violated'
+
+model=LostMarker
+check None 0 'Model checking completed. No error has been found.'
+check DeleteAbsent 12 'Invariant Discoverable is violated'
+check DeleteRevoked 12 'Invariant Discoverable is violated'
+check RegistryOnly 12 'Invariant Reserved is violated'
+
+model=TokenSwap
+check None 0 'Model checking completed. No error has been found.'
+check Set 12 'Invariant I14 is violated'
+check VersionOnly 12 'Invariant I14 is violated'
+check Overwrite 12 'Invariant I14 is violated'
+check AssumeDuplicate 12 'Invariant I14 is violated'
+check SwapProbe 12 'Invariant NoSwapWitness is violated'
+check CleanProbe 12 'Invariant NoCleanWitness is violated'
+
+model=PartEpoch
+check None 0 'Model checking completed. No error has been found.'
+check OnlyFence 12 'Invariant I1 is violated'
+check FirstOnly 12 'Invariant I1 is violated'
+check LastOnly 12 'Invariant I1 is violated'
+check CommitProbe 12 'Invariant NoCommitWitness is violated'
+check SweepProbe 12 'Invariant NoSweepWitness is violated'
