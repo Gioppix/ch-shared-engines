@@ -1103,11 +1103,6 @@ QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &
     throwNotImplemented("lightweight updates");
 }
 
-void StorageSharedMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &, ContextPtr, TableExclusiveLockHolder &)
-{
-    throwNotImplemented("TRUNCATE");
-}
-
 void StorageSharedMergeTree::backupData(BackupEntriesCollector &, const String &, const std::optional<ASTs> &)
 {
     throwNotImplemented("BACKUP");
@@ -1205,16 +1200,6 @@ CursorPromotersMap StorageSharedMergeTree::buildPromoters()
 void StorageSharedMergeTree::dropPartsNoWaitNoThrow(const Strings &)
 {
     LOG_ERROR(log, "{} does not support the removal of parts yet, so nothing is removed", getName());
-}
-
-void StorageSharedMergeTree::dropPart(const String &, bool, ContextPtr)
-{
-    throwNotImplemented("DROP PART");
-}
-
-void StorageSharedMergeTree::dropPartition(const ASTPtr &, bool, ContextPtr)
-{
-    throwNotImplemented("DROP PARTITION");
 }
 
 PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(const PartitionCommand &, const StorageMetadataPtr &, ContextPtr)

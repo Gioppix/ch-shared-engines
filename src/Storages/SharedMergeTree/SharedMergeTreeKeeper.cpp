@@ -1750,7 +1750,7 @@ SharedMergeTreeKeeper::Commit::~Commit() noexcept
 SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
     const LogEntry & entry, Floor floor_, const Requests & extra, const TokenView * tokens, const PartitionViews * partitions)
 {
-    if (state != State::Allocated || floor_.position < -1 || !floor_.pin)
+    if ((state != State::Allocated && !(kind == Kind::Drop && state == State::Rejected)) || floor_.position < -1 || !floor_.pin)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid SharedMergeTree commit state or floor");
     if (entry.epoch != joined.epoch || entry.type == "create" || entry.type == "close epoch")
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong SharedMergeTree entry for {}", epoch_path);

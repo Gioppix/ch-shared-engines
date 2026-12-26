@@ -106,6 +106,8 @@ namespace DB
     ONCE(smt_position_write_lose_reply) \
     PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \
+    PAUSEABLE_ONCE(smt_drop_partition_pause_before_commit) \
+    REGULAR(smt_drop_partition_in_small_chunks) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \
     ONCE(smt_insert_retry_timeout) \

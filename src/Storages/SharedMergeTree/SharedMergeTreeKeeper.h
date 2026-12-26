@@ -448,7 +448,8 @@ public:
         Commit & operator=(const Commit &) = delete;
         ~Commit() noexcept;
 
-        /// One send per fence. Use the exact input and output records in the
+        /// One send per fence, except that a drop can be sent again after a refusal, with another `id`. Its block number still holds
+        /// back everything that could add a part below it. Use the exact input and output records in the
         /// entry. Extra operations follow the epoch check and precede the
         /// removals and creates. On refusal their index is relative to extra.
         /// Raise the acknowledged minimum to the committed sequence before
