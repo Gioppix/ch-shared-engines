@@ -1,4 +1,5 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -170,6 +171,26 @@ void checkCreateResult(Error code, const Requests & ops, const Responses & respo
     zkutil::KeeperMultiException::check(code, ops, responses);
 }
 
+/// `tryMulti` throws on `ZOUTOFMEMORY`. Keep the actual session even if
+/// an injected fault disconnects the client before the caller sees it.
+Error tryWrite(
+    zkutil::ZooKeeper & keeper, const Requests & ops, Responses & responses, ZooKeeperWithFaultInjection * client = nullptr)
+{
+    try
+    {
+        return client ? client->tryMulti(ops, responses) : keeper.tryMulti(ops, responses);
+    }
+    catch (const Coordination::Exception & e)
+    {
+        if (e.code == Error::ZOUTOFMEMORY)
+        {
+            LockMemoryExceptionInThread lock(VariableContext::Global);
+            SharedMergeTreeKeeperBackoff::get(keeper)->reportIfRefused(e.code);
+        }
+        throw;
+    }
+}
+
 /// Only Keeper knows the name of an ephemeral sequential node until we
 /// receive the response. Do not lose that name to a local memory limit.
 String createSequentialFence(zkutil::ZooKeeper & keeper, bool finalize_on_loss, const Requests & ops)
@@ -182,7 +203,7 @@ String createSequentialFence(zkutil::ZooKeeper & keeper, bool finalize_on_loss, 
         LockMemoryExceptionInThread lock(VariableContext::Global);
         try
         {
-            code = keeper.tryMulti(ops, responses);
+            code = tryWrite(keeper, ops, responses);
             if (code == Error::ZOK)
                 return std::move(dynamic_cast<Coordination::CreateResponse &>(*responses.back()).path_created);
         }
@@ -452,7 +473,7 @@ RootID SharedMergeTreeKeeper::initializeRoot(zkutil::ZooKeeper & keeper, const S
         persistent(ops, joinZooKeeperPath(root, dir));
 
     Responses responses;
-    auto code = keeper.tryMulti(ops, responses);
+    auto code = tryWrite(keeper, ops, responses);
     if (code == Error::ZNODEEXISTS && zkutil::getFailedOpIndex(code, responses) == root_index)
         return parseRecord<RootID>(keeper.get(path));
     checkCreateResult(code, ops, responses);
@@ -554,7 +575,7 @@ void SharedMergeTreeKeeper::createTable(zkutil::ZooKeeper & keeper, const LogEnt
 {
     auto ops = prepareCreate(keeper, create, creation);
     Responses responses;
-    auto code = keeper.tryMulti(ops, responses);
+    auto code = tryWrite(keeper, ops, responses);
     if (code == Error::ZOK)
         creation.state = Creation::State::Created;
     else
@@ -789,7 +810,7 @@ SharedMergeTreeKeeper::JoinedEpoch SharedMergeTreeKeeper::join(
 {
     auto ops = prepareJoin(keeper, owner, record, mode, close_previous, inactive_cversion);
     Responses responses;
-    auto code = keeper.tryMulti(ops, responses);
+    auto code = tryWrite(keeper, ops, responses);
     if ((code == Error::ZNOTEMPTY || code == Error::ZBADVERSION) && mode == JoinMode::TakeOverInactive && close_previous
         && close_previous->closed && ops.at(zkutil::getFailedOpIndex(code, responses))->getPath() == epochPath(*close_previous->closed))
         throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "Replica {} reconnected during takeover", record.replica);
@@ -851,7 +872,7 @@ SharedMergeTreeKeeper::ReconnectResult SharedMergeTreeKeeper::reconnect(zkutil::
     if (!ops)
         return ReconnectResult::Closed;
     Responses responses;
-    auto code = keeper.tryMulti(*ops, responses);
+    auto code = tryWrite(keeper, *ops, responses);
     if (code == Error::ZBADVERSION || code == Error::ZNONODE || code == Error::ZNODEEXISTS)
         return ReconnectResult::Retry;
     zkutil::KeeperMultiException::check(code, *ops, responses);
@@ -1069,7 +1090,7 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     }
 
     Responses responses;
-    auto code = keeper.tryMulti(ops, responses);
+    auto code = tryWrite(keeper, ops, responses);
     if (last && code == Error::ZNOTEMPTY && ops.at(zkutil::getFailedOpIndex(code, responses))->getPath() == tablePath() + "/epochs")
     {
         /// A join changes the membership or replaces the member of the same
@@ -1096,7 +1117,8 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     return {RemoveResult::Removed, last};
 }
 
-Int64 SharedMergeTreeKeeper::partitionBase(ZooKeeperWithFaultInjection & client, const JoinedEpoch & joined, const String & partition) const
+Int64 SharedMergeTreeKeeper::partitionBase(
+    ZooKeeperWithFaultInjection & client, zkutil::ZooKeeper & session, const JoinedEpoch & joined, const String & partition) const
 {
     {
         std::lock_guard lock(bases_mutex);
@@ -1109,10 +1131,13 @@ Int64 SharedMergeTreeKeeper::partitionBase(ZooKeeperWithFaultInjection & client,
     /// A partition with parts must already have the version that serializes
     /// merge assignments. Neither parent is ever reset by a later insert.
     auto path = blockNumbersPath(partition);
-    client.multi({
+    Requests ops{
         checkEpoch(joined),
         makeCreateRequest(path, serializeRecord(BlockNumbers{}), zkutil::CreateMode::Persistent, true),
-        makeCreateRequest(jobsPath(partition), "", zkutil::CreateMode::Persistent, true)});
+        makeCreateRequest(jobsPath(partition), "", zkutil::CreateMode::Persistent, true)};
+    Responses responses;
+    auto code = tryWrite(session, ops, responses, &client);
+    zkutil::KeeperMultiException::check(code, ops, responses);
     auto base = parseRecord<BlockNumbers>(client.get(path)).base;
     std::lock_guard lock(bases_mutex);
     return bases.emplace(partition, base).first->second;
@@ -1163,10 +1188,11 @@ std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::adoptFence
 std::unique_ptr<SharedMergeTreeKeeper::Insert> SharedMergeTreeKeeper::allocateInsert(
     std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const
 {
-    if (client->expired())
+    auto session = client->getKeeper();
+    if (!session || session->expired())
         throw Coordination::Exception(Error::ZSESSIONEXPIRED);
-    SharedMergeTreeBlockNumbers numbers(partition, partitionBase(*client, joined, partition));
-    std::unique_ptr<Insert> insert(new Insert(client, client->getKeeper(), *this, joined, partition));
+    SharedMergeTreeBlockNumbers numbers(partition, partitionBase(*client, *session, joined, partition));
+    std::unique_ptr<Insert> insert(new Insert(std::move(client), std::move(session), *this, joined, partition));
     Requests ops{
         checkEpoch(joined),
         makeCreateRequest(blockNumbersPath(partition) + "/block-",
@@ -1319,7 +1345,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
         else if (kind == Kind::Job)
             fiu_do_on(FailPoints::smt_commit_merge_mutate_zk_fail_before_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
 
-        auto code = client->tryMulti(ops, responses);
+        auto code = tryWrite(*session, ops, responses, client.get());
 
         if (kind == Kind::Block)
             fiu_do_on(FailPoints::smt_commit_write_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
