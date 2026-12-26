@@ -124,7 +124,7 @@ A manifest is stored inside the record while it is at most 1 KiB, which holds fo
 
 ### Checks when a replica joins
 
-`CREATE` writes a small marker object that contains the incarnation. A joining replica must read the same marker through its own disk. A replica with a different bucket or prefix is refused instead of reporting missing data later.
+`CREATE` writes a small marker object that contains the incarnation. A joining replica must read the same marker through its own disk. A replica with a different bucket or prefix is refused instead of reporting missing data later. **A different `endpoint` is no reason to refuse:** two servers can reach the same bucket through different addresses, for example inside and outside of a private network. The registry entry names the endpoint of the server that ran `CREATE`, for the operator. The marker object proves that it is the same storage, since its incarnation never repeats. Code that compares a registry entry with an earlier copy of the same entry may include the endpoint, because the entry never changes.
 
 ## 5. Keeper layout
 
@@ -332,7 +332,7 @@ A backup holds its parts in memory on the replica that reads them, and that repl
 
 1. **Read** `members` with its children and `cversion`, and `members/<replica>`. Decide whose name it is, see below.
 2. **Other replicas exist.** One multi: check `table-<incarnation>`, compare the `cversion` of `members` with `CheckStat`, close the own epoch (remove `active`, `position` and `epochs/<e>`, create `closed_epochs/<e>`, append a `close epoch` entry), and remove `members/<replica>`.
-3. **No other replica exists.** One multi: the same without the comparison, and in addition everything from step 1 of "the table itself is dropped" below. It removes the nodes `members` and `epochs`, which Keeper refuses if a join has added a child.
+3. **No other replica exists.** If `epochs` has a child that belongs to no name, a drop can never succeed, and trying again would not help. Names and epochs are created and removed together, so this is damage: if the multi fails with `ZNOTEMPTY`, and one multi-read then shows the same marker, the same `cversion` of `members` and such an epoch, throw and name it. Otherwise: one multi: the same without the comparison, and in addition everything from step 1 of "the table itself is dropped" below. It removes the nodes `members` and `epochs`, which Keeper refuses if a join has added a child.
 4. If the multi fails because something changed, start again at 1. Each multi is built only from what step 1 has read: `active` is removed only if it was there, since it is missing after a lost session until the replica has reconnected. Otherwise the same multi would fail again and again.
 
 If two replicas leave at the same time, one of them changes `cversion`, the other fails, reads again and finds that it is the last one. The node `members` exists as long as the incarnation, so its `cversion` never starts again.
