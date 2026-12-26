@@ -4,6 +4,8 @@
 # no-parallel: SYSTEM DROP REPLICA. The style check asks for it, also if only one table is concerned
 # long: waits for the timeout of a session
 
+# The client also prints log messages of the server, and one of them can name another error than the statement.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
@@ -32,7 +34,7 @@ function expect()
     shift
     local output
     output=$("$@" 2>&1)
-    grep -o -m1 "($error)" <<< "$output" || echo "expected $error, got: $output"
+    grep -oE "\([A-Z_]{4,}\)" <<< "$output" | tail -n 1 | grep -xF "($error)" || echo "expected $error, got: $output"
 }
 
 function sql()
