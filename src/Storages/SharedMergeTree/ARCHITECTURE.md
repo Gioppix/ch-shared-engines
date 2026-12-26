@@ -117,7 +117,7 @@ A key is written by one attempt with one content. It is never rewritten and neve
 
 Packed storage below `min_bytes_for_full_part_storage_on_object_storage` (1 GiB by default), full storage above it. No new format is added.
 
-- **Packed**: one blob. Its small metadata files, marks and primary index follow the archive index at the head. The record stores two lengths: up to the end of the small metadata files, and up to the end of marks and primary index. So a replica opens the part with **one** `GET` of exactly that range. The read must not be widened to a cache segment: measured on 2026-12-25 with a local S3 server, opening a packed part takes 9 `GET` requests without a cache, and one with the filesystem cache, but that one loads 4 MiB to use about 6 KB.
+- **Packed**: one blob. Its small metadata files, marks and primary index follow the archive index at the head. The record stores two lengths: up to the end of the small metadata files, and up to the end of marks and primary index. So a replica opens the part with **one** `GET` of exactly that range. The read must not be widened to a cache segment: measured on 2026-12-25 with a local S3 server, opening a packed part takes 9 `GET` requests without a cache, and one with the filesystem cache, but that one loads 4 MiB to use about 6 KB. Without background downloads for metadata files of packed parts it still loads 1.8 to 3.4 MB, and without any background downloads 1 MiB (measured on 2026-12-26).
 - **Full**: one blob for each file. The manifest is large, so it is a blob itself, together with the small files. It is written last and the record points to it. This is also one `GET`.
 
 A manifest is stored inside the record while it is at most 1 KiB, which holds for packed parts.
@@ -334,6 +334,8 @@ If two replicas leave at the same time, one of them changes `cversion`, the othe
 
 After a restart in the middle of a `DROP TABLE`, the process does not know its earlier epoch. Then the epoch in the node is the own one if server **and** table UUID are the own ones. The UUID is needed because a new table can use the same path and name on the same server while the old one still waits to be dropped. Every table has a UUID, because databases without UUIDs are refused (section 13). A UUID of zeros proves nothing and never counts as equal.
 
+**Who writes the entry then?** Such a process has no open epoch, but the `close epoch` entry needs an author. It takes a **fresh epoch that never joins**, with the fence id `<fresh>-f0`, and creates `closed_epochs/<fresh>` **in the same multi**, with the checks against repetition of a join (section 8). So every epoch that appears anywhere is open or proven closed, and nothing looks like lost writes of Keeper. At most one such multi succeeds, because it removes `epochs/<e>` and `members/<replica>` with their `czxid`. After a lost reply the process reads both again, and takes another fresh epoch if it has to send again. If the earlier epoch is closed already, there is no entry and no author.
+
 **`SYSTEM DROP REPLICA`** for a replica that is gone removes its name with step 2, also if it is the only one, and refuses if its `active` exists. It never drops the table. A table without replicas can still be joined, and is dropped by joining it and then dropping it. Losing or removing compute nodes, even all of them, never drops a table.
 
 **An epoch is open or proven closed.** Leaving, `SYSTEM DROP REPLICA` and joining read `epochs/<e>` of the name together with `closed_epochs/<e>` and the list in `closed_epochs`, in one multi-read. If the epoch is in neither, Keeper has lost writes, because every multi that removes the first creates the second. Then the statement throws and changes nothing.
@@ -360,7 +362,7 @@ After a restart in the middle of a `DROP TABLE`, the process does not know its e
 
 Every multi in steps 2 and 3 checks `dropping-<incarnation>`, with its `czxid`, so a delayed one cannot touch a new table at the same path, or nodes of others. After a crash, any server that uses the same `<root>` continues from `<root>/dropped_tables`.
 
-**For the reconciler:** `<root>/tables` and `<root>/dropped_tables` together list every incarnation that may own objects. An object whose key contains any other incarnation is an orphan, unless that incarnation still has a `table` object. Then Keeper may have been lost, and the audit reports the incarnation as **waiting**, never as something to delete. `<root>/refs` lists all sharing.
+**For the reconciler:** `<root>/tables` and `<root>/dropped_tables` together list every incarnation that may own objects. An object whose key contains any other incarnation is an orphan, unless that incarnation still has a `table` object. Then Keeper may have been lost, and the audit reports the incarnation as **waiting**, never as something to delete. One case is harmless: its `root id` equals the one in `<root>/id`, and there is no other object under the incarnation. This is an **unfinished `CREATE`**, see section 8, and only a note. With any other object it is waiting. `<root>/refs` lists all sharing.
 
 ## 8. Discovery and consistency
 
@@ -399,6 +401,11 @@ So one unreadable part costs the queries that need it, and nothing else.
 
 **`ATTACH` joins only under its own name.** `members/<replica>` has to exist with the own server and table UUID. If the name is missing or belongs to somebody else, the replica was removed by `SYSTEM DROP REPLICA`, or the table was dropped and another one was created at the same path. The table is then loaded readonly with this reason, as it stays readonly while a process runs (see "A closed epoch"). To join by itself would undo a decision of the operator, or show the rows of another table under the old name. The way back is `DROP TABLE`, which drops only the local table, and `CREATE`. No data has to be copied.
 
+**An incarnation is sent once.** `CREATE` writes the object `recovery/<incarnation>/table` first and then sends its multi. Several servers often do this at the same time, for example with `ON CLUSTER`, and all but one lose. An incarnation goes into **at most one** multi that creates a table, and is never retried:
+
+- The server refused the multi: the table of this incarnation does not exist and never will. The loser deletes this one object, and looks at the path again with a new incarnation. Like the discard of an attempt (section 6), this needs none of the proofs of section 10: nobody else can know the incarnation, nothing else can exist under it, and it is never used again.
+- The reply was lost: in a new session, after `sync`, look for `table-<incarnation>`. If it exists, the `CREATE` has succeeded. Otherwise the multi may still arrive, so the object stays, and the process goes on with a new incarnation. Sending the same multi again would be wrong: if the first one was committed, the second one is refused, and the delete would hit a living table.
+
 **`CREATE` confirms its join before the local definition is written**, as `ReplicatedMergeTree` does in its constructor. In the other order, a process that dies in between would leave a table that no restart can repair, because `ATTACH` would not find its name. If the process dies after the join, the name stays in Keeper with the server and the table UUID. A repeated `CREATE` with the same UUID, as in a `Replicated` database, takes it at once. Any other takes it like "anyone else" below, after one session timeout. The server alone is not enough as proof, and neither is a missing `active`: it only says that nobody is connected.
 
 **Paths must not overlap.** All of these are refused with `BAD_ARGUMENTS` at `CREATE`:
@@ -407,7 +414,7 @@ So one unreadable part costs the queries that need it, and nothing else.
 - `T` is inside another table, **ours or one of `ReplicatedMergeTree`**, or inside a `Replicated` database. Whoever drops it removes everything below. So the multi that creates the table contains, for **every ancestor** `A`:
 
   - If `A` exists: it was read, its data is empty, and `CheckStat` on `czxid` and `version` proves that this is still so. The root of a `Replicated` database contains `DatabaseReplicated` until it is removed. **The names of children alone are not enough**: such a database removes `replicas` first, and everything else in a second step.
-  - If `A` exists: `CheckNotExists` for `A/format` (ours), `A/replicas` and `A/dropped` (`ReplicatedMergeTree`, which replaces the first with the second in one multi), and `A/max_log_ptr` (a `Replicated` database of a very old version, whose root is empty. It exists until the tree is removed).
+  - If `A` exists: `CheckNotExists` for `A/format` (ours), `A/replicas` and `A/dropped` (`ReplicatedMergeTree`, which replaces the first with the second in one multi), and `A/max_log_ptr` (a `Replicated` database of a very old version, whose root is empty). The last one only helps to detect such a database. It is no proof, because a removal by the client deletes the children one after the other. Such trees need separate paths.
   - If `A` does not exist: the multi creates it, and fails if somebody else was faster.
 
   Checking or creating ancestors beforehand would leave time for others. The exception names the node and what was found there. The opposite case, a table that would contain an existing one, is found by the table above, since `T` has children but no marker, and by comparing `cversion` if both are created at the same time. `ReplicatedMergeTree` and `Replicated` databases fail in this case too, because they have to create `A` themselves.
@@ -429,7 +436,10 @@ All in one session. If the session changes, start again.
 1. **One multi:** check `table-<incarnation>` and the version of `format`, raise the version of `epochs`, create `epochs/<e>` with `active` and a conservative `position`, and create `members/<replica>` or set it to the new epoch. If the name has an open epoch, the same multi closes that one. Who may take a name that exists:
 
    - The same table on the same server (server and table UUID are equal, and the UUID is not zeros), after a restart or `ATTACH`: always. An `active` node left by the earlier process is then removed in the same multi.
-   - Anyone else, only by `CREATE`: only if the epoch in the node has no `active` node, after waiting for one session timeout. This lets a new server with an empty disk take the name of one that is gone. Otherwise the statement fails with `REPLICA_ALREADY_EXISTS`, also for a second table on the same server.
+   - Anyone else, only by `CREATE`, for example a new server with an empty disk that replaces one that is gone:
+     - `active` exists: fail at once with `REPLICA_ALREADY_EXISTS`. Usually this is a second table with the same path and name. The message names the server and says that `CREATE` can be repeated one session timeout after it is gone.
+     - No `active`, and the epoch is open: wait for one session timeout, observed within one live session, so that an owner can reconnect. If `active` appears or the node of the name changes, fail like above.
+     - The epoch is proven closed: take the name at once. A name is left with a closed epoch only after a cleaner has seen no `active` for the whole cutoff. Waiting again would prove nothing new.
 
    Whoever takes a name whose epoch is **closed** compares `czxid` and `version` of `members/<replica>` with `CheckStat` in the same multi. If the epoch is open, removing it already has this effect. So if two servers take the same name at the same time, exactly one succeeds.
 
