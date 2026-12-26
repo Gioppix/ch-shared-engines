@@ -859,6 +859,18 @@ SharedMergeTreeKeeper::JoinedEpoch SharedMergeTreeKeeper::join(
     return {owner.epoch, reads[0].stat.czxid, reads[1].stat.czxid};
 }
 
+UInt64 SharedMergeTreeKeeper::signPeriodMs(UInt64 owner_timeout_ms)
+{
+    return (owner_timeout_ms + 2) / 3;
+}
+
+UInt64 SharedMergeTreeKeeper::observationTimeoutMs(UInt64 observer_timeout_ms, UInt64 owner_timeout_ms)
+{
+    /// An owner without `active` can lose contact just before its next
+    /// sign is due. Give it a full timeout from that last contact.
+    return std::max(observer_timeout_ms, owner_timeout_ms) + signPeriodMs(owner_timeout_ms);
+}
+
 bool SharedMergeTreeKeeper::signalLife(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
 {
     /// An empty set raises the version. Keeper since 26.8 accepts it above

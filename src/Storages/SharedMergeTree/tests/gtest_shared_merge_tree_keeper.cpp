@@ -958,6 +958,33 @@ TEST_F(SharedMergeTreeKeeperTest, DelayedSignCannotCancelNewerRefusal)
     EXPECT_TRUE(pause->tryStart(now + 1s).run([] { return true; }));
 }
 
+TEST_F(SharedMergeTreeKeeperTest, ObservationIncludesOneOwnerSignPeriod)
+{
+    EXPECT_EQ(SharedMergeTreeKeeper::signPeriodMs(1), 1);
+    EXPECT_EQ(SharedMergeTreeKeeper::signPeriodMs(30001), 10001);
+    EXPECT_EQ(SharedMergeTreeKeeper::observationTimeoutMs(30000, 30000), 40000);
+    EXPECT_EQ(SharedMergeTreeKeeper::observationTimeoutMs(60000, 30001), 70001);
+    EXPECT_EQ(SharedMergeTreeKeeper::observationTimeoutMs(30000, 60000), 80000);
+    EXPECT_EQ(SharedMergeTreeKeeper::observationTimeoutMs(1, 2147483647), 2863311530ULL);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, LostRepliesToSignAndClose)
+{
+    zk->remove(table.activePath(owner.epoch));
+    const auto before = observe();
+    keeper->fail_after_multi = true;
+    EXPECT_THROW(table.signalLife(*zk, joined), std::bad_alloc);
+    EXPECT_EQ(observe().alive_version, before.alive_version + 1);
+    EXPECT_TRUE(table.signalLife(*zk, joined));
+
+    keeper->fail_after_multi = true;
+    EXPECT_THROW(table.closeOwnEpoch(*zk, joined, closeEntry()), std::bad_alloc);
+    EXPECT_EQ(table.closeOwnEpoch(*zk, joined, closeEntry()), SharedMergeTreeKeeper::CloseResult::Gone);
+    EXPECT_EQ(zk->get(table.logPath(1)), serializeRecord(closeEntry()));
+    EXPECT_FALSE(zk->exists(table.logPath(2)));
+    EXPECT_TRUE(zk->exists(table.replicaPath("r1")));
+}
+
 TEST_F(SharedMergeTreeKeeperTest, SignOfLifeStopsTakeoverAndDrop)
 {
     auto next = owner;

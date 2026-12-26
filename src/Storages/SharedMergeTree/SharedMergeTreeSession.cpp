@@ -315,7 +315,7 @@ void SharedMergeTreeSession::createOrJoin(
             std::optional<SharedMergeTreeKeeper::Observation> observation;
             if (is_foreign && opened.member_open)
             {
-                const auto timeout_ms = std::max<UInt64>(keeper->getSessionTimeoutMS(), opened.member_session_timeout_ms);
+                const auto timeout_ms = SharedMergeTreeKeeper::observationTimeoutMs(keeper->getSessionTimeoutMS(), opened.member_session_timeout_ms);
                 LOG_INFO(log, "Replica {} of the table at {} is not connected. Will take its name if it does not connect within {} ms",
                     identity.replica, identity.table_path, timeout_ms);
                 if (!staysInactive(*keeper, *opened.table, opened.member->epoch, timeout_ms, check_cancelled))
@@ -803,16 +803,17 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             bool is_copy = !mayTakeBack(epoch) || (opened.member_open && observation && observation != opened.observation);
             if (!is_copy && opened.member_open && !observation)
             {
-                const auto timeout_ms = std::max<UInt64>(keeper->getSessionTimeoutMS(), opened.member_session_timeout_ms);
                 if (opened.member_active)
                 {
                     /// It can also be the session of this server from before the restart. That one expires and never comes back.
+                    const auto timeout_ms = std::max<UInt64>(keeper->getSessionTimeoutMS(), opened.member_session_timeout_ms);
                     is_copy = std::exchange(had_connection, true) || !waitForDisconnect(*keeper, *opened.table, epoch, timeout_ms, check_cancelled);
                     if (!is_copy)
                         continue;
                 }
                 else
                 {
+                    const auto timeout_ms = SharedMergeTreeKeeper::observationTimeoutMs(keeper->getSessionTimeoutMS(), opened.member_session_timeout_ms);
                     is_copy = !staysInactive(*keeper, *opened.table, epoch, timeout_ms, check_cancelled);
                     observation = opened.observation;
                 }

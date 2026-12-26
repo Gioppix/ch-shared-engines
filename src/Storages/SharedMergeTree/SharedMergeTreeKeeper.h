@@ -123,8 +123,8 @@ public:
     {
         Create,
         Attach,
-        /// Only for a `CREATE` after waiting one session timeout for this open
-        /// epoch to reconnect. No wait is needed for an epoch proven closed.
+        /// Only for a `CREATE` after observing an open epoch for inactivity.
+        /// No wait is needed for an epoch proven closed.
         TakeOverInactive,
     };
 
@@ -134,6 +134,11 @@ public:
         Int64 marker_czxid;
         Int64 epoch_czxid;
     };
+
+    /// The owner and observer use the timeout stored in the epoch record,
+    /// even if the owner reconnects with a different session timeout.
+    static UInt64 signPeriodMs(UInt64 owner_timeout_ms);
+    static UInt64 observationTimeoutMs(UInt64 observer_timeout_ms, UInt64 owner_timeout_ms);
 
     /// Read together before waiting for a replica without an `active` node.
     struct Observation
@@ -211,7 +216,7 @@ public:
         /// the result is `Active`, and nothing has changed.
         ///
         /// Unless the data directory proves that the previous process has stopped,
-        /// pass the observation from before waiting a full session timeout.
+        /// pass the observation from the start of the wait.
         FreshEpoch,
     };
 
