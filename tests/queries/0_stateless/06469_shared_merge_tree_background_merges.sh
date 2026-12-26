@@ -30,9 +30,11 @@ function wait_for_merges()
         WHERE database = currentDatabase() AND active AND $1 GROUP BY table, partition)"
 }
 
-for i in 1 2; do
+for i in 1 2 3; do
     sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
 done
+# Its name stays, but nobody may wait for it.
+sql "DETACH TABLE r3"
 
 echo "-- both replicas insert and merge"
 inserts=""
@@ -68,3 +70,7 @@ sql "SELECT count(), sum(k) FROM r2 WHERE p > 10 SETTINGS select_sequential_cons
 sql "SYSTEM FLUSH LOGS part_log"
 sql "SELECT part_name, count() FROM system.part_log
     WHERE database = currentDatabase() AND event_type = 'MergeParts' AND error = 0 GROUP BY part_name HAVING count() > 1"
+
+echo "-- a replica that was away has the same rows"
+sql "ATTACH TABLE r3"
+sql "SELECT count(), sum(k), uniqExact(p, k) FROM r3 SETTINGS select_sequential_consistency = 1"
