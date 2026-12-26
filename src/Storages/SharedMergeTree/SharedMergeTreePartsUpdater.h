@@ -4,12 +4,14 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Common/ListWithMemoryTracking.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 
 #include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <variant>
@@ -52,15 +54,6 @@ public:
     };
 
     using Floor = SharedMergeTreeKeeper::Floor;
-
-    /// What an applied entry has changed.
-    struct AppliedEntry
-    {
-        Int64 number = -1;
-        String id;
-        /// The uids of the parts that are not active any more.
-        VectorWithMemoryTracking<String> removed;
-    };
 
     /// A commit whose reply was lost. Nothing of it can be deleted until `resolveCommits` has found out what has become of it.
     /// `commit` keeps the floor, so its evidence stays in the log until then.
@@ -136,6 +129,8 @@ public:
     /// As long as the pin exists, no entry after the position is trimmed from the log. Taken before a commit is sent.
     Floor pinFloor();
     Int64 getPosition() const { return position; }
+    /// Whether a new entry has to do without small files.
+    bool isLogTooLongForSmallFiles() const;
 
     /// A part that this server has written. It is used as it is when an entry adds its uid.
     void addLocalPart(const String & uid, MergeTreeData::MutableDataPartPtr part);
@@ -152,8 +147,9 @@ private:
     {
         MergeTreePartInfo info;
         std::shared_ptr<const SharedMergeTree::PartRecord> record;
-        /// From the log entry, until the part is open. Only used by whoever opens the part.
+        /// The copy from this log entry, until the part is open. Only used by whoever opens the part.
         std::optional<String> small_files;
+        Int64 small_files_entry = -1;
 
         /// Guarded by `opening_mutex`.
         MergeTreeData::DataPartPtr part;
@@ -178,6 +174,17 @@ private:
         String id;
     };
 
+    /// An applied entry whose removed parts are still used on this server: by a query, by a merge whose inputs another replica has
+    /// taken, or by a thread that opens one of them. Nothing can begin to use them any more.
+    struct RemovedParts
+    {
+        Int64 entry = -1;
+        VectorWithMemoryTracking<std::weak_ptr<const TrackedPart>> tracked_parts;
+        VectorWithMemoryTracking<std::weak_ptr<const IMergeTreeDataPart>> parts;
+
+        bool isInUse() const;
+    };
+
     /// One state of the table that is not visible yet.
     struct LoadedState
     {
@@ -186,12 +193,20 @@ private:
         TrackedParts parts;
     };
 
-    TrackedPartPtr track(const SharedMergeTree::PartRecord & record, std::optional<String> small_files = {}) const;
+    TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
     static void checkSupported(Int64 number, const SharedMergeTree::LogEntry & entry);
-    using LogEntries = VectorWithMemoryTracking<std::pair<Int64, SharedMergeTree::LogEntry>>;
+    struct ReadEntry
+    {
+        Int64 number;
+        SharedMergeTree::LogEntry entry;
+        /// The multi of the entry has also created its deduplication tokens, so they have the same values.
+        Int64 czxid;
+        Int64 ctime;
+    };
+    using LogEntries = VectorWithMemoryTracking<ReadEntry>;
     /// Reads the entries after `last` together with the own epoch. An incomplete batch means that this is the head.
     /// Returns nothing if the epoch was closed.
-    static std::optional<LogEntries> readLog(const Joined & current, Int64 last, size_t max_entries);
+    std::optional<LogEntries> readLog(const Joined & current, Int64 last, size_t max_entries);
 
     std::optional<String> findLostWrites(const Joined & current) const;
     /// Compares the log with the last entries that this process has applied and acknowledged. `last_trimmable` is the last one
@@ -199,6 +214,8 @@ private:
     std::optional<String> compareEntries(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 last_trimmable) const;
     /// False if its epoch is over. Then nobody can ask any more, and `activate` has read whether the part exists.
     bool keepUnresolved(Unresolved & commit);
+    /// The part of an own insert, if the log has not decided about it yet.
+    MergeTreeData::MutableDataPartPtr takeLocalPart(const String & uid);
 
     void run();
     /// Takes the small files out of the entry.
@@ -208,8 +225,10 @@ private:
     /// Sets the watch and looks in one step, so no entry is missed in between. Returns true if the entry is already there.
     bool watchNextEntry(const Joined & current);
     /// Everything that belongs to one position changes under one lock.
-    void change(TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, Int64 new_position);
+    void change(TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, EntryID last_entry);
     void writePosition(const Joined & current);
+    /// Without this, removed parts would stay in memory although nobody reads them, and all of them would count as used.
+    void forgetRemovedParts() noexcept;
 
     void scheduleOpening(const TrackedPartPtr & part);
     void scheduleAllOpenings();
@@ -241,8 +260,12 @@ private:
     /// Held while entries are applied, so by the task or by `activate`. Taken before the lock of the parts.
     mutable std::mutex apply_mutex;
     LoadedState loaded;
-    /// The `id` of the entry `position`.
+    /// The `id` of the entry `position`. Both change together, because another pair looks as if Keeper had lost writes.
     String last_applied_id;
+    /// In the order of the entries.
+    ListWithMemoryTracking<RemovedParts> removed_parts_in_use;
+    /// The storage has outdated parts.
+    bool has_removed_parts = false;
     /// The last watch that was set in this session.
     EntryWatch next_entry_watch;
     /// The last content of the position node, and when it can be written again.
@@ -267,6 +290,8 @@ private:
     UnorderedMapWithMemoryTracking<String, MergeTreeData::MutableDataPartPtr> local_parts;
     VectorWithMemoryTracking<Unresolved> unresolved;
 
+    /// The number of entries in the log when it was read for the last time.
+    std::atomic<UInt64> log_length = 0;
     std::atomic<Int64> acknowledged = -1;
     /// The same with the `id`. Guarded by `state_mutex`.
     EntryID last_acknowledged;

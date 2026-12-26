@@ -105,6 +105,13 @@ void StorageSharedMergeTree::alter(
         publish(*old_metadata, /*run_sanity_checks=*/ false);
         throw;
     }
+
+    /// What runs in the background uses the new settings at once, and not only when it looks the next time.
+    if (!commands.isCommentAlter())
+    {
+        cleaner->wakeup();
+        background_operations_assignee.trigger();
+    }
 }
 
 }

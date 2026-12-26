@@ -19,6 +19,8 @@ checksum: 0123456789ABCDEF0123456789ABCDEF
 created: 1
 storage: packed
 head: 8	16
+metadata hash: 47e8b52dc506e03e34ab77aab3852e54
+projection: p	12	f1ef4e1aaf98b116874d2e9c279cbabe
 own blobs: 2
 blob: 03/01230123012301230123012301230123/0123456789abcdef0123456789abcdef/i0/0	80	data.packed
 blob: 03/01230123012301230123012301230123/0123456789abcdef0123456789abcdef/i0/1	20	p.proj/data.packed

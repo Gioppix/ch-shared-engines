@@ -21,7 +21,7 @@ function sql()
 
 function disable_failpoints()
 {
-    for name in smt_merge_pause_before_commit smt_merge_resolve_fail smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op; do
+    for name in smt_merge_pause_before_commit smt_updater_pause smt_merge_resolve_fail smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -48,14 +48,28 @@ function start_merge()
     timeout 120 $CLICKHOUSE_CLIENT --query_id "$CLICKHOUSE_DATABASE-$1" -q "OPTIMIZE TABLE r1 PARTITION $1 SETTINGS optimize_throw_if_noop = 1, max_execution_time = ${2:-0}" > "$result" 2>&1 &
 }
 
+# A replica looks writable until it has noticed that its session is gone. Only an answer of Keeper proves that it has a new one.
+function wait_until_joined()
+{
+    local output
+    for _ in {1..600}; do
+        output=$(sql "SYSTEM SYNC REPLICA $1") && return
+        sleep 0.1
+    done
+    echo "timeout: $output"
+}
+
 # The job is an ephemeral node, so it goes with the session.
 function reconnect()
 {
     local epochs
     epochs=$(sql "SELECT arraySort(groupArray(name)) FROM system.zookeeper WHERE path = '$path/epochs'")
     sql "SYSTEM RECONNECT ZOOKEEPER"
+    # `wait_until_joined` needs the updater. Whoever waited for it in the old session gets an error in any case.
+    sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
     wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/jobs/$1'"
-    wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase()"
+    wait_until_joined r1
+    wait_until_joined r2
     [[ $(sql "SELECT arraySort(groupArray(name)) FROM system.zookeeper WHERE path = '$path/epochs'") == "$epochs" ]] || echo "the epochs have changed"
 }
 
@@ -72,7 +86,7 @@ function show()
 }
 
 for i in 1 2; do
-    sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
 
 echo "-- the session is lost before the commit, so the finished part is committed with a new job"
@@ -86,7 +100,22 @@ wait
 cat "$result"
 show 1
 
-echo "-- the same, but the other replica has merged the parts in the meantime"
+echo "-- the next session is lost too, while the merge asks for its new job"
+insert 8
+sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
+start_merge 8
+sql "SYSTEM WAIT FAILPOINT smt_merge_pause_before_commit PAUSE"
+reconnect 8
+# Before it selects its sources again, the merge waits until the log is applied.
+sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
+sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
+sql "SYSTEM WAIT FAILPOINT smt_updater_pause PAUSE"
+reconnect 8
+wait
+cat "$result"
+show 8
+
+echo "-- the session is lost before the commit, but the other replica has merged the parts in the meantime"
 insert 2
 sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
 start_merge 2

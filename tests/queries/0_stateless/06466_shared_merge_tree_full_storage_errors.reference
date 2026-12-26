@@ -1,0 +1,9 @@
+an insert
+(FAULT_INJECTED)
+(CORRUPTED_DATA)
+10
+20
+a merge
+(FAULT_INJECTED)
+20	2
+20	1

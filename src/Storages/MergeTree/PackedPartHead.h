@@ -1,6 +1,7 @@
 #pragma once
 
 #include <IO/PackedFilesHead.h>
+#include <Common/MapWithMemoryTracking.h>
 
 #include <optional>
 
@@ -21,6 +22,9 @@ struct PackedPartHead
 
     /// The caller already has the bytes up to the end of a file, and nothing is read to open the part.
     PackedFilesHeadPtr data;
+
+    /// The same for the archives of its projections, by the names of their directories.
+    MapWithMemoryTracking<String, PackedFilesHeadPtr> projections;
 };
 
 }

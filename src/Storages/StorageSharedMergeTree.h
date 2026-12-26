@@ -1,10 +1,13 @@
 #pragma once
 
+#include <IO/PackedFilesHead.h>
 #include <Storages/MergeTree/IReplicatedMergeTree.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMergeHints.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
@@ -84,8 +87,6 @@ public:
     /// Waits for the inserts that were acknowledged on this replica and for the parts that are not open yet.
     std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr> getPartsForStorageSnapshot(ContextPtr local_context) const override;
 
-    bool canUseFullPartStorage() const override { return false; }
-
     bool supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
     std::optional<UInt64> totalRows(ContextPtr query_context) const override;
     std::optional<UInt64> totalRowsByPartitionPredicate(const ActionsDAG & filter_actions_dag, ContextPtr query_context) const override;
@@ -106,6 +107,7 @@ public:
 
     /// For `SYSTEM STOP MERGES`.
     ActionLock getActionLock(StorageActionBlockType action_type) override;
+    void onActionLockRemove(StorageActionBlockType action_type) override;
 
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;
@@ -145,10 +147,13 @@ public:
 
     const TableZnodeInfo & getZooKeeperInfo() const { return zookeeper_info; }
 
-    /// For `SYSTEM DROP REPLICA`. Returns false if there is no such replica.
-    bool dropReplica(const String & replica, const QueryStatusPtr & query_status);
+    /// For `SYSTEM DROP REPLICA`. The first one does not wait and changes nothing. It returns nothing if there is no such replica.
+    std::optional<SharedMergeTreeSession::MemberObservation> observeReplica(const String & replica, const QueryStatusPtr & query_status) const;
+    /// Returns false if the replica has disappeared since then.
+    bool dropReplica(const String & replica, SharedMergeTreeSession::MemberObservation & observed, const QueryStatusPtr & query_status);
 
 private:
+    friend class SharedMergeTreeCleaner;
     friend class SharedMergeTreeMergeTask;
     friend class SharedMergeTreePartsUpdater;
     friend class SharedMergeTreeSink;
@@ -166,6 +171,9 @@ private:
     /// server still writes another part to the directory.
     SharedMergeTreePartAttemptPtr tryStartPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
     SharedMergeTreePartAttemptPtr startPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
+    /// For the log entry of a new part, see `SharedMergeTreePartAttempt::keepSmallFiles`. Counts the parts that get none, because the
+    /// log is too long.
+    UInt64 getMaxBytesOfSmallFiles() const;
     /// The name of the directory of a part on this server, and its unique name for caches. The name of a part alone is not unique:
     /// block numbers start again if a table is created again with the same UUID, and also if Keeper has lost writes. And two
     /// replicas can merge the same parts, for example if the first one has lost its job. Then this server can have both results for
@@ -174,10 +182,18 @@ private:
     /// Gives a part that this server has written its final directory.
     static void moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid);
     /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
-    /// object storage. Each projection needs a request of its own.
+    /// object storage. For a part with full storage they are its manifest. Each projection of a packed part needs a request of its own.
+    /// The caller has compared the small files with the hash in the record.
     MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files);
+    /// Reads the beginning of a mounted file and compares it with its hash. The files that it has are not compressed and have no
+    /// checksums of their own, so nothing may parse them before that.
+    PackedFilesHeadPtr readMetadata(const SharedMergeTree::PartRecord & record, const std::string & path, size_t size, const String & hash) const;
+    SharedMergeTree::Manifest readManifest(const SharedMergeTree::PartRecord & record) const;
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
     static void forgetPart(MutableDataPartPtr part);
+    /// The same for all parts that were removed from the table and are not used any more. The setting `old_parts_lifetime` has no
+    /// meaning here, because a part never comes back. Returns whether there are removed parts that are still used.
+    bool removeUnusedParts();
 
     using CheckCancelled = SharedMergeTreePartsUpdater::CheckCancelled;
 
@@ -196,24 +212,26 @@ private:
     std::unique_ptr<SharedMergeTreeJobs::Assignment> tryAssign(
         const MergeCandidates & candidates, const String & partition_id, const SharedMergeTree::Job & job) const;
 
-    /// Larger merges need parts with full storage, which this version cannot write. A packed part is written to a temporary file
-    /// first, so without the limit one statement could fill the local disk.
-    UInt64 getMaxSourceBytesForMerge() const;
-    /// Assigns a merge of all parts of the partition to this replica. The result has no assignment if another job was assigned in
-    /// the partition at the same moment. Then the parts have to be selected again.
-    std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectPartitionMerge(
-        const String & partition_id, const CheckCancelled & check_cancelled);
+    using ChooseParts = std::function<std::expected<MergeSelectorChoices, SelectMergeFailure>(const MergeCandidates & candidates)>;
+    /// Assigns a merge of the chosen parts to this replica. The result has no assignment if another job was assigned in the
+    /// partition at the same moment. Then the parts have to be selected again.
+    std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectMerge(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
+        const CheckCancelled & check_cancelled);
+    /// The partitions in which this replica should look for a merge now, according to what it knows without asking Keeper.
+    Strings getPartitionsToMerge(const MergeSelectorApplier & selector);
     /// A new job for a merge that is finished, but whose commit is proven absent. `joined` can be a later session of its epoch.
     /// Returns false if its inputs are not free.
     bool tryAssignAgain(
         SharedMergeTreeMergeTask::Selected & selected, const SharedMergeTreeSession::JoinedPtr & joined, const CheckCancelled & check_cancelled) const;
 
     /// Both are called while the log is applied, so they only take notes. Merges that cannot be committed any more are stopped.
-    void onApplied(const SharedMergeTreePartsUpdater::AppliedEntry & entry) noexcept;
+    void onApplied(const SharedMergeTree::LogEntry & entry) noexcept;
     void onJoined(const SharedMergeTreeSession::JoinedPtr & joined) noexcept;
     void stopMerges(const std::function<bool(const SharedMergeTreeMergeTask &)> & predicate) noexcept;
-    /// As long as the result exists, the merge can be stopped. The list owns nothing: the last owner of a merge deletes the
-    /// objects of its part, and that must not be the thread that applies the log.
+    /// As long as the result exists, the merge can be stopped. This happens at once if one of its inputs is gone already.
+    /// The list owns nothing: the last owner of a merge deletes the objects of its part, and that must not be the thread that
+    /// applies the log.
     [[nodiscard]] scope_guard registerMerge(SharedMergeTreeMergeTask & merge);
 
     [[noreturn]] void throwNotImplemented(std::string_view what) const;
@@ -226,6 +244,11 @@ private:
     void dropPartsNoWaitNoThrow(const Strings & part_names) override;
     void dropPart(const String & part_name, bool detach, ContextPtr query_context) override;
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context) override;
+    /// These are in `StorageSharedMergeTreePartitions.cpp`. Without an id all partitions, one after the other.
+    void dropPartitions(const std::optional<String> & partition_id, const ContextPtr & query_context);
+    class PartsRemoval;
+    /// Returns false if it has to begin again with a new block number.
+    bool tryDropPartition(const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, PartsRemoval & removal);
     PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;
     void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr query_context) override;
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr query_context) override;
@@ -238,6 +261,7 @@ private:
     std::mutex merges_mutex;
     std::condition_variable merge_ended;
     UnorderedSetWithMemoryTracking<SharedMergeTreeMergeTask *> running_merges;
+    SharedMergeTreeMergeHints merge_hints;
 
     /// Set once in the constructor. Before that `getStoragePolicy` returns the configured policy.
     StoragePolicyPtr overlay_policy;
@@ -247,6 +271,8 @@ private:
     std::mutex shutdown_mutex;
     std::atomic<bool> shutdown_called = false;
 
+    /// Declared first: the updater tells it about new deduplication tokens.
+    std::unique_ptr<SharedMergeTreeCleaner> cleaner;
     std::unique_ptr<SharedMergeTreePartsUpdater> updater;
     /// Declared last: its task calls the updater and `checkTable`.
     std::unique_ptr<SharedMergeTreeSession> session;

@@ -19,10 +19,12 @@ namespace ErrorCodes
 MetadataStorageFromMemory::MetadataStorageFromMemory(
     std::string compatible_key_prefix_,
     ObjectStorageKeyGeneratorPtr key_generator_,
-    ObjectKeyForPathFunction object_key_for_path_)
+    ObjectKeyForPathFunction object_key_for_path_,
+    MaxInlineBytesForPathFunction max_inline_bytes_for_path_)
     : compatible_key_prefix(std::move(compatible_key_prefix_))
     , key_generator(std::move(key_generator_))
     , object_key_for_path(std::move(object_key_for_path_))
+    , max_inline_bytes_for_path(std::move(max_inline_bytes_for_path_))
 {
 }
 
@@ -134,6 +136,11 @@ DiskObjectStorageMetadataPtr MetadataStorageFromMemory::readMetadata(const std::
 std::string MetadataStorageFromMemory::readFileToString(const std::string & path) const
 {
     return readMetadata(path)->serializeToString();
+}
+
+size_t MetadataStorageFromMemory::getMaxInlineBytes(const std::string & path, const WriteSettings & settings) const
+{
+    return std::max(settings.inline_file_max_bytes, max_inline_bytes_for_path ? max_inline_bytes_for_path(path) : 0);
 }
 
 std::string MetadataStorageFromMemory::readInlineDataToString(const std::string & path) const

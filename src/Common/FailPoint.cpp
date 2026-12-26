@@ -97,13 +97,18 @@ namespace DB
     ONCE(smt_write_part_object_twice) \
     ONCE(smt_lose_part_object) \
     REGULAR(smt_keep_unknown_outcome) \
+    REGULAR(smt_log_limit_for_small_files_is_three) \
     REGULAR(smt_insert_memory_limit_after_commit) \
     PAUSEABLE(smt_session_pause) \
     PAUSEABLE(smt_updater_pause) \
     PAUSEABLE(smt_insert_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_insert_pause_before_send) \
+    PAUSEABLE(smt_insert_pause_before_resolve) \
     ONCE(smt_position_write_lose_reply) \
     PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \
+    PAUSEABLE_ONCE(smt_drop_partition_pause_before_commit) \
+    REGULAR(smt_drop_partition_in_small_chunks) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \
     ONCE(smt_insert_retry_timeout) \
@@ -580,6 +585,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_merge_pause_before_commit) \
     REGULAR(smt_merge_resolve_fail) \
     REGULAR(smt_merge_memory_limit) \
+    ONCE(smt_write_manifest_fail) \
     ONCE(smt_assign_job_conflict) \
     PAUSEABLE_ONCE(smt_metadata_update_pause_before_apply) \
     PAUSEABLE(mt_pause_before_register_mutation) \

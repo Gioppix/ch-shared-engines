@@ -4,6 +4,8 @@
 # no-parallel: failpoints, and SYSTEM RECONNECT ZOOKEEPER
 # long: waits for more than the timeout of a session
 
+# The client also prints log messages of the server, and one of them can name another error than the statement.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
@@ -25,7 +27,7 @@ path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
 
 function sql()
 {
-    $CLICKHOUSE_CLIENT -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT "${@:2}" -q "$1" 2>&1
 }
 
 function keeper()
@@ -36,13 +38,15 @@ function keeper()
 function expect()
 {
     local error=$1 output
-    output=$(sql "$2")
-    grep -o "($error)" <<< "$output" | head -n 1 | grep . || echo "expected $error, got: $output"
+    # Otherwise an insert waits if the replica is readonly for a moment only.
+    output=$(sql "$2" --insert_keeper_max_retries 0)
+    grep -oE "\([A-Z_]{4,}\)" <<< "$output" | tail -n 1 | grep -xF "($error)" || echo "expected $error, got: $output"
 }
 
 function wait_for()
 {
-    for _ in {1..600}; do
+    local end=$((SECONDS + 120))
+    while ((SECONDS < end)); do
         [[ $(sql "$1") == 1 ]] && return
         sleep 0.1
     done
@@ -51,7 +55,7 @@ function wait_for()
 
 function create()
 {
-    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$1', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$1', '1') ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 }
 
 function insert()
@@ -144,6 +148,8 @@ wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDa
 sql "INSERT INTO t VALUES (1)"
 
 echo "-- also for a new epoch if it did not get the reply that creates it"
+# The failpoints below work for all tables of the server, and the ones of other tests have to join again, too.
+wait_for "SELECT count() = 0 FROM system.replicas WHERE zookeeper_exception LIKE '%for lack of memory%' OR zookeeper_exception LIKE '%has expired%'"
 sql "DETACH TABLE t"
 sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
 sql "SYSTEM ENABLE FAILPOINT smt_join_lose_reply"
@@ -177,10 +183,13 @@ sql "SELECT table, is_readonly, countSubstrings(zookeeper_exception, 'cannot tel
     FROM system.replicas WHERE database = currentDatabase() AND table != 't' ORDER BY table"
 expect TABLE_IS_READ_ONLY "SELECT count() FROM silent"
 for table in drop_silent drop_returned; do sql "DROP TABLE $table SYNC" & done
-# It was connected for a moment. Nothing but the version of the parent node shows it.
+# It was connected for a moment. Nothing but the version of the parent node shows it. The server can look at the node meanwhile, so it
+# needs a valid value.
+value=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/connected/epochs/$(get_epoch connected)' AND name = 'active'")
+[[ -n $value ]] || echo "there is no value"
 for table in returned drop_returned; do
     active="$path/$table/epochs/$(get_epoch $table)/active"
-    keeper "create '$active' 'returned'; rm '$active'"
+    keeper "create '$active' '$value'; rm '$active'"
 done
 
 echo "-- a process that is connected, or was in the meantime, keeps the name"
