@@ -127,6 +127,20 @@ sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 
 [[ $(get_epoch) == "$epoch" ]] || echo "the epoch has changed"
 
+echo "-- if an entry is missing in the log, nobody can ever tell the outcome. The position does not wait for it"
+sql "SYSTEM ENABLE FAILPOINT smt_keep_unknown_outcome"
+sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_after_op"
+expect UNKNOWN_STATUS_OF_INSERT "INSERT INTO t VALUES (7)"
+missing=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
+record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' AND name = '$missing'")
+sql "INSERT INTO t VALUES (8)"
+$CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/log/$missing'"
+sql "SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome"
+wait_for "SELECT extract(value, 'applied: ([0-9-]*)') = (SELECT toString(toUInt64(max(substring(name, 5)))) FROM system.zookeeper WHERE path = '$path/log')
+    FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'position'"
+$CLICKHOUSE_KEEPER_CLIENT -q "create '$path/log/$missing' '$record'"
+sql "SELECT k FROM t ORDER BY k"
+
 echo "-- a replica that has found lost writes does not close its epoch, because this would make the loss final"
 last=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
 record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' AND name = '$last'")

@@ -35,6 +35,7 @@ namespace ErrorCodes
     extern const int FAULT_INJECTED;
     extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int UNKNOWN_STATUS_OF_INSERT;
 }
 
 namespace FailPoints
@@ -303,8 +304,7 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         LOG_DEBUG(log, "Read {} parts at the log entry {}: {} are new, {} are gone",
             loaded.parts.size(), loaded.position, added.size(), removed.size());
 
-        change(std::move(added), removed, loaded.position);
-        last_applied_id = loaded.last_entry_id;
+        change(std::move(added), removed, {loaded.position, loaded.last_entry_id});
         /// It belongs to the last session.
         next_entry_watch = {};
         /// The session has written this at the end of the join.
@@ -499,10 +499,7 @@ void SharedMergeTreePartsUpdater::run()
                 return;
             }
             for (auto & [number, entry] : *entries)
-            {
                 applyEntry(number, entry);
-                last_applied_id = entry.id;
-            }
 
             if (entries->size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))
                 break;
@@ -573,11 +570,11 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
 
     LOG_TRACE(log, "Applying the log entry {} of the type '{}' from the replica {}: {} parts are added, {} are removed",
         number, entry.type, entry.replica, added.size(), removed.size());
-    change(std::move(added), removed, number);
+    change(std::move(added), removed, {number, entry.id});
 }
 
 void SharedMergeTreePartsUpdater::change(
-    TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, Int64 new_position)
+    TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, EntryID last_entry)
 {
     VectorWithMemoryTracking<TrackedPartPtr> unopened;
     /// The parts that this server has written, and the same ones for the storage.
@@ -623,7 +620,8 @@ void SharedMergeTreePartsUpdater::change(
             unopened_count += unopened.size();
             ++unopened_generation;
         }
-        position = new_position;
+        position = last_entry.number;
+        last_applied_id = std::move(last_entry.id);
     }
 
     {
@@ -1050,6 +1048,17 @@ bool SharedMergeTreePartsUpdater::keepUnresolved(Unresolved & commit)
     return false;
 }
 
+MergeTreeData::MutableDataPartPtr SharedMergeTreePartsUpdater::takeLocalPart(const String & uid)
+{
+    std::lock_guard lock(state_mutex);
+    const auto it = local_parts.find(uid);
+    if (it == local_parts.end())
+        return {};
+    auto part = std::move(it->second);
+    local_parts.erase(it);
+    return part;
+}
+
 void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreePartsUpdater::resolveCommits");
@@ -1093,15 +1102,7 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
                 else
                 {
                     LOG_INFO(log, "The part {} was not inserted, and this is final. Deleting its objects", uid);
-                    MergeTreeData::MutableDataPartPtr part;
-                    {
-                        std::lock_guard lock(state_mutex);
-                        if (auto it = local_parts.find(uid); it != local_parts.end())
-                        {
-                            part = std::move(it->second);
-                            local_parts.erase(it);
-                        }
-                    }
+                    auto part = takeLocalPart(uid);
                     commit.attempt->discard();
                     if (part)
                         storage.forgetPart(std::move(part));
@@ -1110,6 +1111,15 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
             }
             catch (...)
             {
+                if (getCurrentExceptionCode() == ErrorCodes::UNKNOWN_STATUS_OF_INSERT)
+                {
+                    /// The evidence is gone, for example an entry of the log. So the position does not wait for it any more. If the log
+                    /// has the entry after all, the part is read from its objects.
+                    tryLogCurrentException(log, fmt::format("Nobody can tell any more whether the part {} was inserted, so its objects stay", uid));
+                    if (auto part = takeLocalPart(uid))
+                        storage.forgetPart(std::move(part));
+                    continue;
+                }
                 tryLogCurrentException(log, fmt::format("Cannot find out yet whether the part {} was inserted", uid));
                 has_failed = true;
             }

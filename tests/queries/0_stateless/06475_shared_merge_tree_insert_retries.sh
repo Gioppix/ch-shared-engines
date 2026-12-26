@@ -185,9 +185,10 @@ sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 wait $detach
 sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_resolve"
 get_error
-# The insert can hold the table for another moment after its client has the answer.
+# The insert can hold the table for another moment after its client has the answer. The first `ATTACH` after that also destroys the
+# detached table, which warns that the outcome of a commit is still unknown.
 for _ in {1..600}; do
-    [[ -z $(sql "ATTACH TABLE t") ]] && break
+    sql "ATTACH TABLE t" > /dev/null && break
     sleep 0.1
 done
 wait_until_writable t
