@@ -181,7 +181,7 @@ create r1 1
 orphan=$(sql "SELECT lower(hex(generateUUIDv4()))")
 keeper "create '$path/t/epochs/$orphan' 'orphan'"
 sql "DROP TABLE r1 SYNC" &
-wait_for "SELECT count() FROM system.errors WHERE name = 'CORRUPTED_DATA' AND last_error_message LIKE '%$orphan belongs to no replica%'"
+wait_for "SELECT count() FROM system.errors WHERE name = 'CORRUPTED_DATA' AND last_error_message LIKE '%$orphan%'"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1'"
 keeper "rm '$path/t/epochs/$orphan'"
 wait
