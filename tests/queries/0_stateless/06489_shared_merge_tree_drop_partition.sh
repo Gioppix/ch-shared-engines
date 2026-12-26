@@ -26,6 +26,12 @@ function sql()
     $CLICKHOUSE_CLIENT --insert_deduplicate 1 -q "$1"
 }
 
+# If the statement has failed before it gets there, nobody would ever arrive.
+function wait_failpoint()
+{
+    timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT $1 PAUSE" || echo "timeout: $1"
+}
+
 # On the other replica, which has to see each statement that was acknowledged.
 function show()
 {
@@ -63,6 +69,11 @@ sql "INSERT INTO r1 VALUES (2, 10)"
 show
 voids
 
+echo "-- not yet"
+$CLICKHOUSE_CLIENT -q "ALTER TABLE r1 DETACH PARTITION 1" 2>&1 | grep -o -m1 "NOT_IMPLEMENTED"
+$CLICKHOUSE_CLIENT -q "ALTER TABLE r1 DROP PARTITION 1, DROP DETACHED PARTITION 1" 2>&1 | grep -o -m1 "NOT_IMPLEMENTED\|SUPPORT_IS_DISABLED"
+show
+
 echo "-- a partition that never existed"
 sql "ALTER TABLE r1 DROP PARTITION 3"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path/block_numbers' AND name = '3'"
@@ -70,7 +81,7 @@ sql "SELECT count() FROM system.zookeeper WHERE path = '$path/block_numbers' AND
 echo "-- an insert that has begun before is not lost"
 sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_send"
 sql "INSERT INTO r1 VALUES (1, 100)" &
-sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_send PAUSE"
+wait_failpoint smt_insert_pause_before_send
 sql "ALTER TABLE r2 DROP PARTITION 1"
 sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_send"
 wait
@@ -80,7 +91,7 @@ echo "-- two drops at the same time"
 sql "INSERT INTO r1 VALUES (1, 200)"
 sql "SYSTEM ENABLE FAILPOINT smt_drop_partition_pause_before_commit"
 sql "ALTER TABLE r1 DROP PARTITION 1" &
-sql "SYSTEM WAIT FAILPOINT smt_drop_partition_pause_before_commit PAUSE"
+wait_failpoint smt_drop_partition_pause_before_commit
 sql "ALTER TABLE r2 DROP PARTITION 1"
 sql "INSERT INTO r2 VALUES (1, 300)"
 sql "SYSTEM DISABLE FAILPOINT smt_drop_partition_pause_before_commit"
@@ -92,7 +103,7 @@ sql "INSERT INTO r1 VALUES (1, 400)"
 sql "INSERT INTO r1 VALUES (1, 500)"
 sql "SYSTEM ENABLE FAILPOINT smt_drop_partition_pause_before_commit"
 sql "ALTER TABLE r1 DROP PARTITION 1" &
-sql "SYSTEM WAIT FAILPOINT smt_drop_partition_pause_before_commit PAUSE"
+wait_failpoint smt_drop_partition_pause_before_commit
 sql "SYSTEM START MERGES r2"
 sql "OPTIMIZE TABLE r2 PARTITION 1"
 end=$((SECONDS + 60))

@@ -1078,9 +1078,17 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands &, Context
     throwNotImplemented("ALTER");
 }
 
-void StorageSharedMergeTree::checkAlterPartitionIsPossible(const PartitionCommands &, const StorageMetadataPtr &, const Settings &, ContextPtr) const
+void StorageSharedMergeTree::checkAlterPartitionIsPossible(
+    const PartitionCommands & commands, const StorageMetadataPtr & metadata_snapshot, const Settings & settings, ContextPtr query_context) const
 {
-    throwNotImplemented("ALTER of partitions");
+    for (const auto & command : commands)
+    {
+        if (command.type != PartitionCommand::DROP_PARTITION)
+            throwNotImplemented(command.typeToString());
+        if (command.detach)
+            throwNotImplemented("DETACH PARTITION");
+    }
+    MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, query_context);
 }
 
 void StorageSharedMergeTree::checkMutationIsPossible(const MutationCommands &, const Settings &) const

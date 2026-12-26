@@ -9,6 +9,11 @@ NO_SUCH_DATA_PART
 2	1	10
 1	0	1
 2	0	0
+-- not yet
+NOT_IMPLEMENTED
+NOT_IMPLEMENTED
+1	1	1
+2	1	10
 -- a partition that never existed
 0
 -- an insert that has begun before is not lost
