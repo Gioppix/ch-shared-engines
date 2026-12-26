@@ -117,15 +117,14 @@ public:
         const Settings & settings,
         ContextPtr query_context) const override;
 
-    void checkMutationIsPossible(const MutationCommands & commands, const Settings & settings) const override;
     void mutate(const MutationCommands & commands, ContextPtr query_context) override;
     std::expected<void, PreformattedMessage> supportsLightweightUpdate() const override;
     QueryPipeline updateLightweight(const MutationCommands & commands, ContextPtr query_context) override;
 
-    /// There are no mutations yet.
-    std::vector<MergeTreeMutationStatus> getMutationsStatus() const override { return {}; }
-    std::map<std::string, MutationCommands> getUnfinishedMutationCommands() const override { return {}; }
-    MutationCounters getMutationCounters() const override { return {}; }
+    CancellationCode killMutation(const String & mutation_id) override;
+    std::vector<MergeTreeMutationStatus> getMutationsStatus() const override;
+    std::map<std::string, MutationCommands> getUnfinishedMutationCommands() const override;
+    MutationCounters getMutationCounters() const override;
     MutationsSnapshotPtr getMutationsSnapshot(const IMutationsSnapshot::Params & params) const override;
 
     void truncate(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context, TableExclusiveLockHolder & table_lock) override;
@@ -184,12 +183,44 @@ private:
     void alterSchema(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard);
     /// Commits the entry and returns its number.
     Int64 commitAlter(const SharedMergeTreeSession::JoinedPtr & joined, const Schema & schema, const CheckCancelled & check_cancelled);
+    /// For a statement that commits an entry without a part, after its reply was lost. Returns the number of the entry, or nothing if
+    /// it is proven that it was not committed. Throws if nobody can find it out any more.
+    using ResolveCommit = std::function<std::optional<Int64>(zkutil::ZooKeeper & keeper)>;
+    std::optional<Int64> waitForOutcome(
+        const SharedMergeTreeSession::Joined & joined, const String & type, const std::exception_ptr & error, const ResolveCommit & resolve,
+        const CheckCancelled & check_cancelled) const;
     /// For `alter_sync = 2`: until all replicas that are alive have applied the entry.
     void waitForActiveReplicas(Int64 entry, const CheckCancelled & check_cancelled) const;
     /// For a part that was written with `written_with`, if the table was altered since. Returns the version with which it can be
     /// committed all the same, or throws.
     Int32 getMetadataVersionForCommit(
         const SharedMergeTreeSession::JoinedPtr & joined, const StorageInMemoryMetadata & written_with, const CheckCancelled & check_cancelled);
+
+    /// What this server knows about a mutation besides its text. Each server finds it out for itself.
+    struct MutationStatus
+    {
+        bool is_done = false;
+        /// 0 if it was done already when this server has read it.
+        time_t finish_time = 0;
+        /// With this log entry, all parts below its block numbers were mutated.
+        Int64 done_position = -1;
+        String latest_failed_part;
+        time_t latest_fail_time = 0;
+        String latest_fail_reason;
+        String latest_fail_error_code_name;
+    };
+    /// The partitions in which the commands can change something. The others of `view` get no block number.
+    Strings getPartitionsToMutate(
+        const SharedMergeTreeKeeper::MutationsView & view, const MutationCommands & commands, const ContextPtr & query_context) const;
+    /// Commits the mutation and returns the number of its log entry.
+    Int64 commitMutation(ReplicatedMergeTreeMutationEntry & mutation, const ContextPtr & query_context, const CheckCancelled & check_cancelled);
+    /// For `mutations_sync`. Throws if the mutation was killed, or if a part of it has failed on this server.
+    void waitForDoneMutation(const String & id, UInt64 mutations_sync, const CheckCancelled & check_cancelled);
+    /// A mutation is done if no part and no open block below its numbers is left. Returns true if it has to look again although
+    /// nothing changes in the log, because an open block can disappear without an entry.
+    bool findDoneMutations(const SharedMergeTreeSession::JoinedPtr & joined);
+    void runMutationsTask();
+
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
 
@@ -315,6 +346,13 @@ private:
     UInt64 schema_generation = 0;
     UInt64 written_generation = 0;
     BackgroundSchedulePoolTaskHolder definition_task;
+
+    /// Taken after the lock of the parts.
+    mutable std::mutex mutation_statuses_mutex;
+    std::condition_variable mutation_statuses_changed;
+    /// Only of mutations that the updater knows or has known. The ones that are missing here are not done.
+    MapWithMemoryTracking<String, MutationStatus> mutation_statuses;
+    BackgroundSchedulePoolTaskHolder mutations_task;
 
     std::mutex shutdown_mutex;
     std::atomic<bool> shutdown_called = false;

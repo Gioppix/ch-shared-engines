@@ -185,6 +185,9 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     definition_task = getContext()->getSchedulePool()->createTask(
         table_id_, table_id_.getFullTableName() + " (StorageSharedMergeTree, definition)", [this] { writeDefinition(); });
     definition_task->deactivate();
+    mutations_task = getContext()->getSchedulePool()->createTask(
+        table_id_, table_id_.getFullTableName() + " (StorageSharedMergeTree, mutations)", [this] { runMutationsTask(); });
+    mutations_task->deactivate();
     updater = std::make_unique<SharedMergeTreePartsUpdater>(*this, table_id_, getContext());
     session = std::make_unique<SharedMergeTreeSession>(
         getContext(), table_id_, getIdentity(zookeeper_info, table_id_, getContext()),
@@ -380,6 +383,7 @@ void StorageSharedMergeTree::startup()
     session->start();
     /// A join can have changed the definition already.
     definition_task->activateAndSchedule();
+    mutations_task->activateAndSchedule();
     background_operations_assignee.start();
 }
 
@@ -390,6 +394,8 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
     /// Whoever stops the table holds its `DDLGuard`. The task sees the flag while it waits for that.
     if (definition_task)
         definition_task->deactivate();
+    if (mutations_task)
+        mutations_task->deactivate();
 
     merger_mutator.merges_blocker.cancelForever();
     stopMerges([](const auto &) { return true; });
@@ -837,16 +843,6 @@ std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr> StorageShare
 void StorageSharedMergeTree::checkAlterPartitionIsPossible(const PartitionCommands &, const StorageMetadataPtr &, const Settings &, ContextPtr) const
 {
     throwNotImplemented("ALTER of partitions");
-}
-
-void StorageSharedMergeTree::checkMutationIsPossible(const MutationCommands &, const Settings &) const
-{
-    throwNotImplemented("mutations");
-}
-
-void StorageSharedMergeTree::mutate(const MutationCommands &, ContextPtr)
-{
-    throwNotImplemented("mutations");
 }
 
 std::expected<void, PreformattedMessage> StorageSharedMergeTree::supportsLightweightUpdate() const

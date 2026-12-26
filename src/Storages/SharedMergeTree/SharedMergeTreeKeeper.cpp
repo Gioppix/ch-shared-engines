@@ -1487,6 +1487,31 @@ void SharedMergeTreeKeeper::warnIfBlockIsHigh(Int64 block, const String & partit
                     "At least half the block numbers for partition {} in {} are used", partition, tablePath());
 }
 
+MapWithMemoryTracking<String, Int64> SharedMergeTreeKeeper::readFirstOpenBlocks(zkutil::ZooKeeper & keeper, const Strings & partitions) const
+{
+    Strings paths;
+    for (const auto & partition : partitions)
+        paths.push_back(blockNumbersPath(partition));
+    MapWithMemoryTracking<String, Int64> result;
+    if (paths.empty())
+        return result;
+
+    const auto partition_bases = readBases(keeper, partitions);
+    auto lists = keeper.getChildren(paths);
+    for (size_t i = 0; i < partitions.size(); ++i)
+    {
+        const SharedMergeTreeBlockNumbers numbers(partitions[i], partition_bases[i]);
+        for (const auto & name : lists[i].names)
+        {
+            const auto number = numbers.fromNodeName(name);
+            auto [it, inserted] = result.emplace(partitions[i], number);
+            if (!inserted)
+                it->second = std::min(it->second, number);
+        }
+    }
+    return result;
+}
+
 SharedMergeTreeKeeper::MutationsView SharedMergeTreeKeeper::readMutations(zkutil::ZooKeeper & keeper) const
 {
     /// A Keeper node that lags would give a version that is refused again and again.

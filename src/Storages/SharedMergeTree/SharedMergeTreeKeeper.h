@@ -3,6 +3,7 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 
+#include <Common/MapWithMemoryTracking.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/UUID.h>
@@ -497,6 +498,9 @@ public:
             const SharedMergeTreeKeeper & table, const JoinedEpoch & joined_, String partition_)
             : Commit(std::move(client_), std::move(session_), table, joined_, Kind::Block, std::move(partition_)) {}
     };
+
+    /// The lowest open block number of each partition that has one. The session has to be the one of a joined replica.
+    MapWithMemoryTracking<String, Int64> readFirstOpenBlocks(zkutil::ZooKeeper & keeper, const Strings & partitions) const;
 
     /// What a mutation has to read **before** it takes its block numbers. Whatever changes after that makes `allocateMutation` or
     /// the commit fail. So a mutation with a higher id has a higher number in every partition, and none appears below a known one.

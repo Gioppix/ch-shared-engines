@@ -341,39 +341,42 @@ Int64 StorageSharedMergeTree::commitAlter(
             refused->path, Coordination::errorMessage(refused->code));
     }
 
-    const auto error = getExceptionMessage(std::get<SharedMergeTreeKeeper::Unknown>(result).error, /*with_stacktrace=*/ false);
-    LOG_INFO(log, "The reply to an ALTER to the metadata version {} was lost: {}", schema.version, error);
+    const auto & error = std::get<SharedMergeTreeKeeper::Unknown>(result).error;
+    if (const auto sequence = waitForOutcome(*joined, entry.type, error, [&](auto & keeper) { return commit->resolve(keeper); }, check_cancelled))
+        return finish(*sequence);
+    throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The table was not altered, because the request to Keeper has failed: {}",
+        getExceptionMessage(error, /*with_stacktrace=*/ false));
+}
+
+std::optional<Int64> StorageSharedMergeTree::waitForOutcome(
+    const SharedMergeTreeSession::Joined & joined, const String & type, const std::exception_ptr & error, const ResolveCommit & resolve,
+    const CheckCancelled & check_cancelled) const
+{
+    const auto message = getExceptionMessage(error, /*with_stacktrace=*/ false);
+    LOG_INFO(log, "The reply to the commit of a log entry of the type '{}' was lost: {}", type, message);
     for (UInt64 retry_ms = min_retry_ms;; retry_ms = std::min(2 * retry_ms, max_retry_ms))
     {
-        std::optional<Int64> sequence;
-        bool is_known = false;
         try
         {
             check_cancelled();
             const auto current = session->tryGetJoined();
             /// After another join, nobody can prove anything about the old epoch any more.
-            if (current && current->epoch.epoch != joined->epoch.epoch)
-                throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The replica has lost its epoch {}", joined->epoch.epoch);
+            if (current && current->epoch.epoch != joined.epoch.epoch)
+                throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The replica has lost its epoch {}", joined.epoch.epoch);
             if (current)
-            {
-                sequence = commit->resolve(*current->keeper);
-                is_known = true;
-            }
+                return resolve(*current->keeper);
         }
         catch (const Coordination::Exception &)
         {
-            tryLogCurrentException(log, "Still unknown whether an ALTER was committed", LogsLevel::information);
+            tryLogCurrentException(log, fmt::format("Still unknown whether the log entry of the type '{}' was committed", type), LogsLevel::information);
         }
         catch (...)
         {
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
-                "Unknown whether the table was altered, because the reply of Keeper was lost: {}. It is not asked any more: {}",
-                error, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+                "Unknown whether the statement was executed (log entry of the type '{}'), because the reply of Keeper was lost: {}. "
+                "It is not asked any more: {}",
+                type, message, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
         }
-        if (sequence)
-            return finish(*sequence);
-        if (is_known)
-            throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The table was not altered, because the request to Keeper has failed: {}", error);
         sleepForMilliseconds(retry_ms);
     }
 }
