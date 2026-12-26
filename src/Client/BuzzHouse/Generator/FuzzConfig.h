@@ -351,6 +351,8 @@ public:
 
     String host = "localhost";
     String keeper_map_path_prefix;
+    /// Opt in to generating `SharedMergeTree` on a dedicated policy without requiring a `Shared` database.
+    String shared_merge_tree_storage_policy;
 
     bool read_log = false;
     bool fuzz_floating_points = true;
@@ -463,6 +465,7 @@ private:
     String tableGetRandomSystemName(uint64_t rand_val, const String & system_table, const String & database, const String & table);
 
     void loadFunctions();
+    void reserveSharedMergeTreePolicy();
 
 public:
     void loadServerConfigurations(RandomGenerator & rg);

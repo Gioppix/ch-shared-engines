@@ -2,7 +2,7 @@
 
 import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO
 from types import SimpleNamespace
@@ -538,6 +538,34 @@ class InventoryTest(unittest.TestCase):
             patch("reconcile.Audit.run", return_value=0),
         ):
             self.assertEqual(main(), 0)
+
+    def test_findings_of_incomplete_audit(self):
+        """A server can repair the state before the audit is repeated, so its findings must not get lost."""
+
+        def run(audit, findings):
+            audit.errors.extend(findings)
+            raise ValueError("changed node /t/epochs/1/position")
+
+        env = dict.fromkeys(
+            ("SMT_BACKEND_ENDPOINT", "SMT_S3_ENDPOINT", "SMT_KEEPER_ENDPOINTS", "SMT_KEEPER_ROOT", "SMT_BUCKET"),
+            "test",
+        )
+        for findings, expected in (
+            ([], ""),
+            (["b", "a"], "found by the incomplete audit: a\nfound by the incomplete audit: b\n"),
+        ):
+            with (
+                self.subTest(findings=findings),
+                patch("sys.argv", ["reconcile.py"]),
+                patch.dict("os.environ", env, clear=True),
+                patch("reconcile.KazooClient"),
+                patch("reconcile.Bucket"),
+                patch("reconcile.Audit.run", autospec=True, side_effect=lambda audit: run(audit, findings)),
+                redirect_stderr(StringIO()) as output,
+            ):
+                with self.assertRaisesRegex(ValueError, "changed node"):
+                    main()
+                self.assertEqual(output.getvalue(), expected)
 
     def test_session(self):
         """A client that only reads loses its session, so something else has to reach the leader during the audit."""

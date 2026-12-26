@@ -44,7 +44,7 @@ function wait_for()
 
 for replica in 1 2; do
     sql "CREATE TABLE r$replica (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$replica') PARTITION BY p ORDER BY k
-        SETTINGS storage_policy = 's3_cache'"
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
 
 echo "-- both are uploaded before one of them is committed"

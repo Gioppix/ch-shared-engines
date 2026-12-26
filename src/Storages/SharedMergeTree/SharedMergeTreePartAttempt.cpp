@@ -12,7 +12,6 @@
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeIndexGranularityInfo.h>
-#include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/Statistics/Statistics.h>
 #include <Common/Exception.h>
@@ -40,11 +39,6 @@ namespace FailPoints
 {
     extern const char smt_write_manifest_fail[];
     extern const char smt_wrong_metadata_hash[];
-}
-
-namespace MergeTreeSetting
-{
-    extern const MergeTreeSettingsUInt64 shared_merge_tree_max_bytes_of_small_files_in_log;
 }
 
 using namespace SharedMergeTree;
@@ -410,10 +404,9 @@ void SharedMergeTreePartAttempt::writeManifest(const Manifest & manifest, PartRe
     out->finalize();
 }
 
-void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, const MergeTreeSettings & settings)
+void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, UInt64 max_bytes)
 {
-    max_bytes_of_small_files
-        = std::min<UInt64>(settings[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log], max_bytes_of_small_files_in_entry);
+    max_bytes_of_small_files = std::min(max_bytes, max_bytes_of_small_files_in_entry);
 
     auto keep_head = [](IMergeTreeDataPart & new_part)
     {

@@ -2165,8 +2165,8 @@ For testing. Do not change it.
 For testing. Do not change it.
 )", 0) \
     DECLARE(Bool, shared_merge_tree_disable_merges_and_mutations_assignment, false, R"(
-Stop merges assignment for shared merge tree. Only available in ClickHouse
-Cloud
+Stop merges assignment for shared merge tree. A replica without this setting
+can still assign merges of the same table.
 )", 0) \
     DECLARE(Bool, shared_merge_tree_use_zookeeper_connection_pool, false, R"(
 If enabled, SharedMergeTree uses one of server-level pooled ZooKeeper sessions.
@@ -3136,7 +3136,8 @@ How many seconds partition will be stored in keeper if it has no parts.
 An insert or a merge in a `SharedMergeTree` table writes an entry to a log in ClickHouse Keeper. If the files that are read to open the new
 part, such as its checksums, columns and marks, have at most this many bytes together, the entry contains them. Then the other
 replicas open the part without a request to object storage. Every replica reads the entry from Keeper, so an entry never contains
-more than 256 KiB of these files.
+more than 256 KiB of these files. While the log has more than 10,000 entries, because a replica is far behind or was lost, new entries
+contain none of them.
 
 `0` never writes these files to Keeper.
 )", 0, \
