@@ -682,6 +682,29 @@ TEST_F(SharedMergeTreeKeeperTest, ReconnectRequiresEphemeralOwner)
     EXPECT_EQ(parseRecord<Active>(zk->get(path)).server, String(32, 'f'));
 }
 
+TEST_F(SharedMergeTreeKeeperTest, ReconnectReportsKeeperMemoryLimit)
+{
+    const auto active = table.activePath(owner.epoch);
+    zk->remove(active);
+    const auto version = epochChildVersion();
+    keeper->first_path = table.epochPath(owner.epoch);
+    keeper->before_read = [&]
+    {
+        keeper->reject_multi = true;
+    };
+    try
+    {
+        table.reconnect(*zk, joined);
+        FAIL() << "The caller needs the error to pause reconnects on other tables";
+    }
+    catch (const Coordination::Exception & e)
+    {
+        EXPECT_EQ(e.code, Coordination::Error::ZOUTOFMEMORY);
+    }
+    EXPECT_FALSE(zk->exists(active));
+    EXPECT_EQ(epochChildVersion(), version);
+}
+
 TEST_F(SharedMergeTreeKeeperTest, ReconnectLosesReply)
 {
     using Result = SharedMergeTreeKeeper::ReconnectResult;
