@@ -82,6 +82,7 @@ namespace MergeTreeSetting
 
 namespace ActionLocks
 {
+    extern const StorageActionBlockType Cleanup;
     extern const StorageActionBlockType PartsMerge;
 }
 
@@ -202,6 +203,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     initializeDirectoriesAndFormatVersion(relative_data_path_, /*attach=*/ true, /*date_column_name=*/ "");
     loadDataParts(/*skip_sanity_checks=*/ false, /*expected_parts=*/ {});
 
+    cleaner = std::make_unique<SharedMergeTreeCleaner>(*this, table_id_, getContext());
     updater = std::make_unique<SharedMergeTreePartsUpdater>(*this, table_id_, getContext());
     session = std::make_unique<SharedMergeTreeSession>(
         getContext(), table_id_, getIdentity(zookeeper_info, table_id_, getContext()),
@@ -390,6 +392,7 @@ void StorageSharedMergeTree::startup()
         return;
     }
 
+    cleaner->start();
     updater->start();
     session->start();
 }
@@ -399,6 +402,8 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
     std::lock_guard lock(shutdown_mutex);
     shutdown_called = true;
 
+    if (cleaner)
+        cleaner->stop();
     merger_mutator.merges_blocker.cancelForever();
     stopMerges([](const auto &) { return true; });
     {
@@ -952,7 +957,15 @@ ActionLock StorageSharedMergeTree::getActionLock(StorageActionBlockType action_t
 {
     if (action_type == ActionLocks::PartsMerge)
         return merger_mutator.merges_blocker.cancel();
+    if (action_type == ActionLocks::Cleanup)
+        return cleaner->getCleanupLock();
     return {};
+}
+
+void StorageSharedMergeTree::onActionLockRemove(StorageActionBlockType action_type)
+{
+    if (action_type == ActionLocks::Cleanup)
+        cleaner->wakeup();
 }
 
 bool StorageSharedMergeTree::optimize(

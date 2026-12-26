@@ -188,7 +188,15 @@ private:
 
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record, std::optional<String> small_files = {}) const;
     static void checkSupported(Int64 number, const SharedMergeTree::LogEntry & entry);
-    using LogEntries = VectorWithMemoryTracking<std::pair<Int64, SharedMergeTree::LogEntry>>;
+    struct ReadEntry
+    {
+        Int64 number;
+        SharedMergeTree::LogEntry entry;
+        /// The multi of the entry has also created its deduplication tokens, so they have the same values.
+        Int64 czxid;
+        Int64 ctime;
+    };
+    using LogEntries = VectorWithMemoryTracking<ReadEntry>;
     /// Reads the entries after `last` together with the own epoch. An incomplete batch means that this is the head.
     /// Returns nothing if the epoch was closed.
     static std::optional<LogEntries> readLog(const Joined & current, Int64 last, size_t max_entries);

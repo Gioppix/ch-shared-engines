@@ -2,6 +2,7 @@
 
 #include <Core/BackgroundSchedulePool.h>
 #include <Interpreters/Context.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
@@ -189,8 +190,9 @@ std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdat
         if (responses[i].error != Error::ZOK)
             throw Coordination::Exception::fromPath(responses[i].error, paths[i]);
         const Int64 number = last + static_cast<Int64>(i);
-        entries.emplace_back(number, parseRecord<LogEntry>(responses[i].data));
-        checkSupported(number, entries.back().second);
+        const auto & stat = responses[i].stat;
+        entries.push_back({number, parseRecord<LogEntry>(responses[i].data), stat.czxid, stat.ctime});
+        checkSupported(number, entries.back().entry);
     }
     return entries;
 }
@@ -247,7 +249,7 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
         const auto entries = readLog(joined_, state.position, max_entries);
         if (!entries)
             throw Coordination::Exception::fromPath(Error::ZNONODE, table.epochPath(joined_.epoch.epoch));
-        for (const auto & [number, entry] : *entries)
+        for (const auto & [number, entry, czxid, ctime] : *entries)
         {
             for (const auto & removed : entry.removed)
             {
@@ -307,6 +309,8 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
             loaded.parts.size(), loaded.position, added.size(), removed.size());
 
         change(std::move(added), removed, {loaded.position, loaded.last_entry_id});
+        /// The entries before this position were not applied here, and their tokens are not known.
+        storage.cleaner->forgetTokens();
         /// It belongs to the last session.
         next_entry_watch = {};
         /// The session has written this at the end of the join.
@@ -507,10 +511,11 @@ void SharedMergeTreePartsUpdater::run()
                 handleClosedEpoch(*current);
                 return;
             }
-            for (auto & [number, entry] : *entries)
+            for (auto & [number, entry, czxid, ctime] : *entries)
             {
                 FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
+                storage.cleaner->addTokens(entry.tokens, czxid, ctime);
             }
 
             if (entries->size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))

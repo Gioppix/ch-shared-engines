@@ -294,6 +294,7 @@ public:
     String markerPath() const;
     String epochPath(const String & epoch) const;
     String tokenPath(const String & hash) const;
+    String cleanerPath() const;
     String logPath() const;
     String logPath(Int64 sequence) const;
     static Int64 parseLogName(std::string_view name);
@@ -343,6 +344,41 @@ public:
     TokenView readTokens(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & partition,
         const TokenHashes & hashes, const String & uid) const;
+
+    /// The ephemeral node `cleaner`. It only saves double work, so nothing
+    /// that is removed under it may rely on being the only one.
+    struct Lease
+    {
+        Int64 czxid;
+        /// False if another epoch or an earlier session of this one holds it.
+        bool is_own;
+    };
+
+    /// A write that grows. Returns the lease as it is after the attempt, or nothing
+    /// if it has just disappeared.
+    std::optional<Lease> takeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+    /// Removes only this node, never the one of a later holder.
+    void removeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const;
+
+    struct TokenNode
+    {
+        String hash;
+        Int64 czxid;
+        /// By the clock of the leader of Keeper, in milliseconds.
+        Int64 ctime;
+    };
+    using TokenNodes = VectorWithMemoryTracking<TokenNode>;
+
+    /// Each token of the table that is not known yet.
+    TokenNodes listTokens(zkutil::ZooKeeper & keeper, const std::function<bool(const String &)> & is_known) const;
+    /// The nodes that these tokens have now. The ones that do not exist are left out.
+    TokenNodes readTokenNodes(zkutil::ZooKeeper & keeper, const TokenHashes & hashes) const;
+    /// Removes exactly these nodes, and skips the ones that are gone or were replaced:
+    /// a new node under the same hash protects other rows. Returns false if the lease was
+    /// lost. Then some of the nodes can still be there. Throws if the table is gone.
+    bool removeTokens(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease, const TokenNodes & nodes,
+        const std::function<void()> & check_cancelled = {}) const;
 
     struct Floor
     {
