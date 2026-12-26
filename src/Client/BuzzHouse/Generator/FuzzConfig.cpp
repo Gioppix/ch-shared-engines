@@ -3,6 +3,7 @@
 #include <Client/BuzzHouse/Generator/RestorePlan.h>
 #include <Client/BuzzHouse/Generator/SQLCatalog.h>
 
+#include <algorithm>
 #include <charconv>
 #include <ranges>
 #include <Core/Settings.h>
@@ -524,6 +525,7 @@ FuzzConfig::FuzzConfig(DB::ClientBase * c, const String & path)
         {"allow_memory_tables", [&](const JSONValue & v) { allow_memory_tables = v.getBool(); }},
         {"allow_client_restarts", [&](const JSONValue & v) { allow_client_restarts = v.getBool(); }},
         {"set_smt_disk", [&](const JSONValue & v) { set_smt_disk = v.getBool(); }},
+        {"shared_merge_tree_storage_policy", [&](const JSONValue & v) { shared_merge_tree_storage_policy = v.getString(); }},
         {"has_distributed_cache", [&](const JSONValue & v) { has_distributed_cache = v.getBool(); }},
         {"emit_restore_plans", [&](const JSONValue & v) { emit_restore_plans = v.getBool(); }},
         {"allow_query_oracles", [&](const JSONValue & v) { allow_query_oracles = v.getBool(); }},
@@ -1094,6 +1096,35 @@ ORDER BY f.name)sql";
         simple_det_aggrs.emplace_back("any", 0, 0, 1, 1, false);
 }
 
+void FuzzConfig::reserveSharedMergeTreePolicy()
+{
+    if (!set_smt_disk || (engine_mask & allow_shared) == 0)
+        throw DB::Exception(
+            DB::ErrorCodes::BUZZHOUSE, "The shared_merge_tree_storage_policy option requires shared engines and set_smt_disk");
+    if (queryFirstLine("SELECT name FROM system.table_engines WHERE name = 'SharedMergeTree'", false) != "SharedMergeTree")
+        throw DB::Exception(DB::ErrorCodes::BUZZHOUSE, "Cannot find SharedMergeTree in system.table_engines");
+
+    const auto & policy = shared_merge_tree_storage_policy;
+    const auto names = queryLines(
+        fmt::format("SELECT arrayJoin(disks) FROM system.storage_policies WHERE policy_name = '{}'", escapeSQLString(policy)), false);
+    if (policy == "default" || !names || names->size() != 1 || !std::ranges::contains(storage_policies, policy))
+        throw DB::Exception(DB::ErrorCodes::BUZZHOUSE, "Expected one disk in a dedicated SharedMergeTree policy, got policy '{}'", policy);
+
+    /// Keep ordinary tables out of the bucket checked against Keeper after the run.
+    const auto & disk = names->front();
+    const auto check_disk = fmt::format(
+        "SELECT count() FROM system.disks WHERE name = '{0}' AND type = 'ObjectStorage' AND NOT is_read_only AND NOT is_broken "
+        "AND (SELECT count() FROM system.storage_policies WHERE has(disks, '{0}')) = 1",
+        escapeSQLString(disk));
+    if (disk == "default" || queryFirstLine(check_disk, false) != "1")
+        throw DB::Exception(
+            DB::ErrorCodes::BUZZHOUSE, "Expected a writable object storage disk dedicated to SharedMergeTree in policy '{}'", policy);
+
+    std::erase(storage_policies, policy);
+    std::erase_if(disks, [&](const DiskInfo & d) { return d.name == disk; });
+    std::erase(keeper_disks, disk);
+}
+
 void FuzzConfig::loadServerConfigurations(RandomGenerator & rg)
 {
     loadServerSettings<String>(this->collations, "collations", R"(SELECT "name" FROM "system"."collations")");
@@ -1137,6 +1168,8 @@ void FuzzConfig::loadServerConfigurations(RandomGenerator & rg)
             }
             return {f[0], f[1], f[2], f[3], f[4], f[5] == "1", f[6] == "1"};
         });
+    if (!shared_merge_tree_storage_policy.empty())
+        reserveSharedMergeTreePolicy();
     loadServerSettings<String>(this->timezones, "timezones", R"(SELECT "time_zone" FROM "system"."time_zones")");
     loadServerSettings<String>(this->clusters, "clusters", R"(SELECT DISTINCT "cluster" FROM "system"."clusters")");
     loadServerSettings<String>(this->caches, "caches", "SHOW FILESYSTEM CACHES");
