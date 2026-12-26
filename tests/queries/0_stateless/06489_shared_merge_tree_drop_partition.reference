@@ -35,3 +35,6 @@ NOT_IMPLEMENTED
 5	1	1
 6	1	1
 0
+-- the tables stay, so that the audit finds the record of each object that was dropped
+1	1	600
+5	1	1

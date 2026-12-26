@@ -135,5 +135,6 @@ sql "ALTER TABLE r1 DROP PARTITION ALL"
 show
 sql "SELECT count() FROM system.zookeeper WHERE path IN ('$path/parts', '$path/attempts')"
 
-sql "DROP TABLE r1 SYNC"
-sql "DROP TABLE r2 SYNC"
+echo "-- the tables stay, so that the audit finds the record of each object that was dropped"
+sql "INSERT INTO r1 VALUES (1, 600), (5, 1)"
+show
