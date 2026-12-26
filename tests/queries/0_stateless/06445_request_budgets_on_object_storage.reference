@@ -1,0 +1,8 @@
+3003	3003	3	[0,1,2]
+3003	3003	3	[0,1,2]
+active parts	7
+insert	5	writes ok	reads ok	HEAD and LIST ok	Keeper ok
+replication	7	writes ok	reads ok	HEAD and LIST ok	Keeper not checked
+restart	1	writes ok	reads ok	HEAD and LIST ok	Keeper not checked
+cold_lookup	1	writes ok	reads ok	HEAD and LIST ok	Keeper ok
+repeated_lookup	1	writes ok	reads ok	HEAD and LIST ok	Keeper ok

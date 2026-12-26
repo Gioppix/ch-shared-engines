@@ -10,7 +10,10 @@ VARIABLES finalEpoch, client, fence, closed, observed, head, applied, trimmed, b
 state == <<finalEpoch, client, fence, closed, observed, head, applied, trimmed, blob, abandoned>>
 writer == "writer"
 job == [session |-> <<writer, 1>>, op |-> "commit"]
-Active == Session(writer) \in live
+Connected == Session(writer) \in live
+\* Abstract away the transfer of the liveness marker between overlapping
+\* sessions. The cleaner observes inactivity only after both expire.
+Active == live # {}
 Pending == client \in {"sent", "timeout", "scan", "empty", "batch"}
 Position == IF Pending /\ Fault # "NoFloor" THEN 0 ELSE applied
 
@@ -54,18 +57,21 @@ Timeout ==
 \* Recovery from a live session. ZNONODE only proves no further commit
 \* using this fence is possible. It says nothing about a past commit.
 Resolve ==
-    /\ client = "timeout" /\ Active /\ ~closed
-    /\ IF Matches
-       THEN /\ fence' = "none" /\ abandoned' = TRUE /\ client' = "done"
-       ELSE /\ UNCHANGED fence
-            /\ abandoned' = (Fault = "AssumeAbsent")
-            /\ client' = IF abandoned' THEN "done" ELSE "scan"
+    /\ client = "timeout" /\ Connected /\ ~closed
+    /\ IF Fault = "AssumeExpired" /\ Session(writer) # job.session
+       THEN /\ client' = "scan"
+            /\ UNCHANGED <<fence, abandoned>>
+       ELSE IF Matches
+            THEN /\ fence' = "none" /\ abandoned' = TRUE /\ client' = "done"
+            ELSE /\ UNCHANGED fence
+                 /\ abandoned' = (Fault = "AssumeAbsent")
+                 /\ client' = IF abandoned' THEN "done" ELSE "scan"
     /\ UNCHANGED <<finalEpoch, env, closed, observed, head, applied, trimmed, blob>>
 
 \* First read after the barrier. A later batch must fetch the job
 \* entry, if any. Nothing in the first batch matches the attempt.
 Scan ==
-    /\ client = "scan" /\ Active /\ ~closed
+    /\ client = "scan" /\ Connected /\ ~closed
     /\ \E prefix \in IF Fault = "NoScanSync" /\ epoch[writer] = 2 /\ applied = 0
                      THEN {0, head} ELSE {head} :
           client' = IF prefix = 0 THEN "empty" ELSE "batch"
@@ -74,7 +80,7 @@ Scan ==
 \* Closure may let a cleaner remove a batch between these reads.
 \* A missing entry and a missing epoch each preclude a negative answer.
 FinishScan ==
-    /\ client \in {"empty", "batch"} /\ Active
+    /\ client \in {"empty", "batch"} /\ Connected
     /\ IF client = "batch" /\ ~trimmed
        THEN /\ client' = "ack"
             /\ UNCHANGED <<finalEpoch, abandoned>>
@@ -115,7 +121,7 @@ SessionLoss ==
         /\ UNCHANGED <<finalEpoch, client, closed, observed, head, applied, trimmed, blob, abandoned>>
 
 Reconnect ==
-    /\ ~closed /\ ~Active /\ writer \in online
+    /\ ~closed /\ writer \in online
     /\ Connect(writer)
     \* A reconnect changes the epoch child version even if the new
     \* session expires before the cleaner runs again.
