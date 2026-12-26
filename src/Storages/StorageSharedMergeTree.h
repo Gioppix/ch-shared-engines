@@ -12,8 +12,10 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/TableZnodeInfo.h>
 #include <base/scope_guard.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <unordered_set>
@@ -235,7 +237,7 @@ private:
 
     std::mutex merges_mutex;
     std::condition_variable merge_ended;
-    std::unordered_set<SharedMergeTreeMergeTask *> running_merges;
+    UnorderedSetWithMemoryTracking<SharedMergeTreeMergeTask *> running_merges;
 
     /// Set once in the constructor. Before that `getStoragePolicy` returns the configured policy.
     StoragePolicyPtr overlay_policy;
