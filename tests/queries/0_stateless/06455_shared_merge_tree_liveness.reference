@@ -15,6 +15,7 @@
 -- while Keeper has no memory for a new epoch, the replica shows that it is alive
 100
 (TABLE_IS_READ_ONLY)
+its owner has shown up again
 -- also for a new epoch if it did not get the reply that creates it
 (TABLE_IS_READ_ONLY)
 101
