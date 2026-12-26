@@ -462,3 +462,11 @@ check Overwrite 12 'Invariant I14 is violated'
 check AssumeDuplicate 12 'Invariant I14 is violated'
 check SwapProbe 12 'Invariant NoSwapWitness is violated'
 check CleanProbe 12 'Invariant NoCleanWitness is violated'
+
+model=PartEpoch
+check None 0 'Model checking completed. No error has been found.'
+check OnlyFence 12 'Invariant I1 is violated'
+check FirstOnly 12 'Invariant I1 is violated'
+check LastOnly 12 'Invariant I1 is violated'
+check CommitProbe 12 'Invariant NoCommitWitness is violated'
+check SweepProbe 12 'Invariant NoSweepWitness is violated'
