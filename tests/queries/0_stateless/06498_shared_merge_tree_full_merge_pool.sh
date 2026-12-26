@@ -41,9 +41,8 @@ function count_jobs()
     sql "SELECT value FROM system.events WHERE event = 'SharedMergeTreeMergeMutationAssignmentSuccessful'"
 }
 
-slots=$(sql "
-    SELECT toUInt64(maxIf(value::Float64, name = 'background_pool_size') * maxIf(value::Float64, name = 'background_merges_mutations_concurrency_ratio'))
-    FROM system.server_settings WHERE name IN ('background_pool_size', 'background_merges_mutations_concurrency_ratio')")
+# Not from the settings, because a server with little memory makes the pool smaller than they say.
+slots=$(sql "SELECT value FROM system.metrics WHERE metric = 'BackgroundMergesAndMutationsPoolSize'")
 
 # Of all tables, because each merge takes a slot, and those of ordinary tables would stop at the failpoint too.
 sql "SYSTEM STOP MERGES"
