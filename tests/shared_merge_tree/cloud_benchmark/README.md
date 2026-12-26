@@ -8,11 +8,11 @@ Is this `SharedMergeTree` at least as fast as ClickHouse Cloud on the same numbe
 
 A class is met if our time divided by the time of Cloud is at most 1.00, and the upper end of the 95 % interval is at most 1.05. The 5 % are for the noise of the measurement only. A class is lost if the whole interval is above 1.00, or if our engine does not support it. Everything else is undecided. No single item may be above 1.25, unless it is explained and accepted. Every item on which we are slower is listed.
 
-The claim needs all classes to be met. The sentence with the claim names what was not compared, not shown or lost, the ratio of the CPUs and both versions.
+The claim needs all classes to be met. The sentence with the claim names what was not compared, not shown or lost, the ratios of the CPUs with all cores and with one, and both versions.
 
 ## What makes it fair
 
-- **The same machines on paper.** The small rig has 2 replicas with 4 CPUs and 16 GiB, the full one 3 replicas with 7 CPUs and 28 GiB. We do not know the CPU model of Cloud. The queries in `control` use no storage and show how much of a difference comes from the CPU. If our CPU is more than 5 % faster, our servers get less of it before the measurement starts.
+- **The same machines on paper.** The small rig has 2 replicas with 4 CPUs and 16 GiB, the full one 3 replicas with 7 CPUs and 28 GiB. We do not know the CPU model of Cloud. The queries in `control` use no storage and show how much of a difference comes from the CPU. If our CPU is more than 5 % faster, our servers get less of it before the measurement starts. That does not make a single core slower, so the ratio on one core is reported as well.
 - **One client.** The same machine sends the queries to both sides, in the same region, with TLS, over one connection for each client. The sides alternate for each run. Cloud is behind a balancer and our servers are not. So for the short queries and inserts the time in the server decides, and the time in the client is reported next to it.
 - **The same codec and compatibility version.** Open source and Cloud have different defaults for both.
 - **The same settings.** All settings that change the amount of work are set for both sides. `clickbench_hot` is measured once more with the defaults of each side, for information only.
@@ -31,7 +31,7 @@ The final claim uses 5 sessions. If two sides are equally fast, the upper end st
 
 With a variation of 3 % and 5 sessions, an engine that is 5 % faster passes almost always, one that is 5 % slower never, and one that is equally fast in about half of the cases, because the point estimate must not be above 1.00. The number of sessions is fixed before a series starts. Nothing is added or left out because of a result.
 
-Measuring again until it fits would be a way to win without being faster. So there is at most one second series, always with all classes, and both series together must have a ratio of at most 1.00 as well. In a simulation with a variation of 3 % an engine that is 2 % slower is then taken for equally fast in 7 of 100 cases, against 6 with one series and 18 with three free tries.
+Measuring again until it fits would be a way to win without being faster. So there is at most one second series, always with all classes, and both series together must have a ratio of at most 1.00 as well. A class that is lost once stays lost. In a simulation with a variation of 3 % an engine that is 2 % slower is then taken for equally fast in 7 of 100 cases, against 6 with one series and 18 with three free tries.
 
 ## Cold reads
 

@@ -15,8 +15,8 @@
     },
     "lost": "The lower end of the interval is above 1.00, or our engine does not support the class, or a query of the class fails on our side only.",
     "undecided": "Everything else.",
-    "second_series": "If a class is undecided after the first series, one second series may be run, with all classes and the same number of sessions. A class is then met if the second series alone meets it and the point estimate over the sessions of both series is at most 1.00. Otherwise it is not shown. There is no third series. All series are reported.",
-    "claim": "\"At least as fast as Cloud\" needs every class to be met. The sentence with the claim names the classes that were not compared, the ratio of the control queries, and both versions. If a class was lost or not shown, the claim is made only for the others, and the sentence names that class.",
+    "second_series": "If a class is undecided after the first series, one second series may be run, with all classes and the same number of sessions. A class that is lost in the first series stays lost. After the second series a class is also lost if the lower end of the interval over the sessions of both series is above 1.00. A class is met if the second series alone meets it and the point estimate over the sessions of both series is at most 1.00. Otherwise it is not shown. There is no third series. All series are reported.",
+    "claim": "\"At least as fast as Cloud\" needs every class to be met. The sentence with the claim names the classes that were not compared, both ratios of the control queries (all cores and one core), and both versions. If a class was lost or not shown, the claim is made only for the others, and the sentence names that class.",
     "single_item": "The ratio of an item is the geometric mean over the sessions.",
     "single_item_at_most": 1.25,
     "single_item_above": "Lost, unless it is listed, explained and accepted by the project lead. Every item with a ratio above 1 is listed.",
@@ -76,7 +76,7 @@
       "default_compression_codec": "ZSTD(1), set for the tables of both sides. By the public documentation the default is LZ4 in open source and ZSTD(1) in Cloud.",
       "tls": "Both sides are reached with TLS."
     },
-    "ours": "The settings of our servers and the settings that only our version has are written down and published before the first session of a series and do not change during it. They are not taken from system tables of Cloud, because this project does not derive anything from those."
+    "ours": "The settings of our servers and the settings that only our version has are written down and published before the first session of a series and do not change during it. Every value that is not the default of the open-source build is marked. They are not taken from system tables of Cloud, because this project does not derive anything from those."
   },
   "data": {
     "hits": {
@@ -321,8 +321,15 @@
       "SELECT countIf(match(toString(number), '1.*7.*3')) FROM numbers_mt(30000000)"
     ],
     "runs_per_session": 15,
-    "rule": "Before a series both sides run the control queries. If our side is more than 5 % faster in their geometric mean, the CPU limit of our servers is lowered until it is not. If our side is slower, nothing changes. The final ratio is a part of the claim.",
-    "way_to_the_server": "SELECT 1 with 1 and 32 clients on both sides, p50 and p99, reported next to every time in the client."
+    "rule": "Before a series both sides run the control queries. If our side is more than 5 % faster in the geometric mean of the queries on all cores, the CPU limit of our servers is lowered until it is not. If our side is slower, nothing changes. The final ratio and the ratio on one core are a part of the claim.",
+    "way_to_the_server": "SELECT 1 with 1 and 32 clients on both sides, p50 and p99, reported next to every time in the client.",
+    "one_core": {
+      "query": "SELECT sum(sipHash64(number)) FROM numbers(100000000)",
+      "settings": {
+        "max_threads": 1
+      },
+      "purpose": "A limit of the CPU does not make one core slower, but lookup_hot and the inserts of one row use one core. Its ratio is reported by itself and does not count for the rule."
+    }
   },
   "reported_only": [
     "bytes on disk and codec of each table",
