@@ -7,8 +7,11 @@
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/UUID.h>
 
+#include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <variant>
 
 
 namespace zkutil
@@ -39,6 +42,24 @@ class SharedMergeTreeKeeper
 {
 public:
     SharedMergeTreeKeeper(SharedMergeTree::TableMarker marker_, SharedMergeTree::RegistryEntry registry_);
+
+    enum class OpenState
+    {
+        Missing,
+        Empty,
+        Table,
+        Dropping,
+        Recovery,
+        Foreign,
+        Damaged,
+    };
+
+    struct OpenResult;
+
+    /// Discovery never writes. Only `CREATE` may claim an empty path or finish
+    /// a pending drop. On `ATTACH` a failure to identify the table means readonly.
+    static OpenResult tryOpen(
+        zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica = {});
 
     static SharedMergeTree::RootID initializeRoot(zkutil::ZooKeeper & keeper, const String & root, const String & candidate_id);
 
@@ -74,7 +95,14 @@ public:
         Creation(String id_, String fence_, String root_id_)
             : id(std::move(id_)), fence(std::move(fence_)), root_id(std::move(root_id_)) {}
 
-        enum class State { Reserved, Sent, Refused, Absent, Created };
+        enum class State
+        {
+            Reserved,
+            Sent,
+            Refused,
+            Absent,
+            Created,
+        };
         State state = State::Reserved;
         String id;
         String fence;
@@ -138,6 +166,10 @@ public:
         zkutil::ZooKeeper & keeper, const String & replica, const SharedMergeTree::Replica & owner,
         const SharedMergeTree::LogEntry & close) const;
 
+    /// Complete a drop already committed by the last replica. A cancellation
+    /// can interrupt any batch. The next caller starts from the remaining nodes.
+    void finishDrop(zkutil::ZooKeeper & keeper, const std::function<void()> & check_cancelled = {}) const;
+
     enum class RemoveResult
     {
         NotFound,
@@ -183,22 +215,68 @@ public:
     String logPath(Int64 sequence) const;
     static Int64 parseLogName(std::string_view name);
 
-    class Insert
+    struct Floor
+    {
+        Int64 position;
+        std::shared_ptr<void> pin;
+    };
+
+    struct Committed
+    {
+        Int64 sequence;
+    };
+
+    /// Definite refusal, including for an insert. This fence cannot have
+    /// another send outstanding. The caller can retry or discard the uid.
+    /// An expired session observed before the send means `Reason::Fence`.
+    struct Refused
+    {
+        enum class Reason
+        {
+            Epoch,
+            Fence,
+            Metadata,
+            MissingInput,
+            ExistingOutput,
+            Other,
+        };
+        Reason reason;
+        Coordination::Error code;
+        String path;
+        std::optional<size_t> extra_index;
+    };
+
+    struct Unknown
+    {
+        std::exception_ptr error;
+    };
+
+    using CommitResult = std::variant<Committed, Refused, Unknown>;
+    class Insert;
+
+    class Commit
     {
     public:
-        Insert(const Insert &) = delete;
-        Insert & operator=(const Insert &) = delete;
-        /// Release only a confirmed, unused fence. An unknown send remains the
-        /// responsibility of the resolver, even after query cancellation.
-        ~Insert() noexcept;
+        Commit(const Commit &) = delete;
+        Commit & operator=(const Commit &) = delete;
+        ~Commit() noexcept;
+
+        /// One send per fence. Use the exact input and output records in the
+        /// entry. Extra operations follow the epoch check and precede the
+        /// removals and creates. On refusal their index is relative to extra.
+        /// Raise the acknowledged minimum to the committed sequence before
+        /// returning success. An unknown outcome keeps the floor pinned.
+        CommitResult send(
+            const SharedMergeTree::LogEntry & entry, Floor floor_, const Coordination::Requests & extra = {});
+
+        /// Only after an unknown send. Hand off this object, even on query
+        /// cancellation. Returns the sequence if committed, nullopt if absent,
+        /// and throws while the outcome is unknown. A retry needs a new fence.
+        /// Keep a uid, but never reuse a fence id as the next entry's id.
+        std::optional<Int64> resolve(zkutil::ZooKeeper & live_session);
         bool mayBeCommitted() const
         {
             return state == State::Unknown || state == State::Committed;
-        }
-
-        Int64 blockNumber() const
-        {
-            return block;
         }
 
         const String & fencePath() const
@@ -206,39 +284,93 @@ public:
             return fence;
         }
 
-        /// A single send. The caller pins the floor before sending and raises its
-        /// acknowledged minimum to the returned sequence before reporting success.
-        Int64 commit(const SharedMergeTree::LogEntry & entry, Int64 applied);
-
-        /// Only after an unknown outcome. Returns the entry number if committed,
-        /// nullopt if proven absent, and throws while the outcome is still unknown.
-        std::optional<Int64> resolve(zkutil::ZooKeeper & live_session);
-
     private:
         friend class SharedMergeTreeKeeper;
-        Insert(
-            std::shared_ptr<ZooKeeperWithFaultInjection> client_, const SharedMergeTreeKeeper & table,
-            const JoinedEpoch & joined_, String partition_);
+        friend class Insert;
+        enum class Kind
+        {
+            Block,
+            Job,
+            Attempt,
+        };
+        enum class State
+        {
+            Allocated,
+            Unknown,
+            Committed,
+            Absent,
+            Rejected,
+        };
+        Commit(
+            std::shared_ptr<ZooKeeperWithFaultInjection> client_, std::shared_ptr<zkutil::ZooKeeper> session_,
+            const SharedMergeTreeKeeper & table, const JoinedEpoch & joined_, Kind kind_, String partition_);
 
-        enum class State { Allocated, Unknown, Committed, Absent, Rejected };
         std::shared_ptr<ZooKeeperWithFaultInjection> client;
+        std::shared_ptr<zkutil::ZooKeeper> session;
         JoinedEpoch joined;
         String marker;
         String incarnation;
         UInt64 shards;
         String epoch_path;
+        Kind kind;
         String partition;
         String fence;
         Int64 block = 0;
         State state = State::Allocated;
         String id;
-        Int64 floor = -1;
+        Floor floor{-1, {}};
+    };
+
+    /// Adopt a confirmed fence together with the session that created it.
+    /// The caller owns it until this returns. For a job the caller must compare
+    /// the entry's uid, target and ordered inputs with the assignment before
+    /// calling `send`. Resolution may outlive the table object.
+    std::unique_ptr<Commit> adoptFence(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, std::shared_ptr<zkutil::ZooKeeper> session,
+        const JoinedEpoch & joined, String fence_path) const;
+
+    class Insert : private Commit
+    {
+    public:
+        using Commit::send;
+        using Commit::resolve;
+        using Commit::mayBeCommitted;
+        using Commit::fencePath;
+
+        Int64 blockNumber() const
+        {
+            return block;
+        }
+
+    private:
+        friend class SharedMergeTreeKeeper;
+        Insert(
+            std::shared_ptr<ZooKeeperWithFaultInjection> client_, std::shared_ptr<zkutil::ZooKeeper> session_,
+            const SharedMergeTreeKeeper & table, const JoinedEpoch & joined_, String partition_)
+            : Commit(std::move(client_), std::move(session_), table, joined_, Kind::Block, std::move(partition_)) {}
     };
 
     std::unique_ptr<Insert> allocateInsert(
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const;
 
 private:
+    struct TableState
+    {
+        SharedMergeTree::TableMarker identity;
+        SharedMergeTree::RegistryEntry location;
+        String marker_data;
+        String registry_data;
+        Int64 marker_czxid;
+        Int32 format_version;
+        Coordination::RequestPtr checkMarker(const String & path) const;
+    };
+
+    static OpenResult tryOpenOnce(
+        zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica);
+    static TableState readTableAt(
+        zkutil::ZooKeeper & keeper, const String & path, const String & root, const String & incarnation,
+        bool dropping, const String & replica, OpenResult * result);
+    TableState readTable(zkutil::ZooKeeper & keeper, bool dropping = false) const;
     void checkCreation(const Creation & creation) const;
 
     struct LeaveResult
@@ -251,15 +383,28 @@ private:
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
         const SharedMergeTree::LogEntry & close, const SharedMergeTree::Replica * owner, const JoinedEpoch * author) const;
 
-    struct TableState;
-    TableState readTable(zkutil::ZooKeeper & keeper) const;
-
     Int64 partitionBase(ZooKeeperWithFaultInjection & client, const JoinedEpoch & joined, const String & partition) const;
 
     mutable std::mutex bases_mutex;
     mutable UnorderedMapWithMemoryTracking<String, Int64> bases;
     SharedMergeTree::TableMarker marker;
     SharedMergeTree::RegistryEntry registry;
+};
+
+struct SharedMergeTreeKeeper::OpenResult
+{
+    OpenState state;
+    std::unique_ptr<SharedMergeTreeKeeper> table;
+    /// A damaged result always carries the cause. Surface it before attempting any write.
+    std::exception_ptr error;
+    std::optional<SharedMergeTree::Replica> member;
+    bool member_open = false;
+    bool member_active = false;
+    /// The child version of the open epoch, for the wait before a takeover.
+    Int32 member_cversion = -1;
+    String metadata;
+    String columns;
+    Int32 metadata_version = 0;
 };
 
 }
