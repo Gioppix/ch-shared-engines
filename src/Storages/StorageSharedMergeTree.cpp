@@ -51,6 +51,7 @@
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
+#include <Common/threadPoolCallbackRunner.h>
 #include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
 
@@ -58,6 +59,13 @@
 
 #include <ranges>
 
+
+namespace CurrentMetrics
+{
+    extern const Metric OptimizeFinalThreads;
+    extern const Metric OptimizeFinalThreadsActive;
+    extern const Metric OptimizeFinalThreadsScheduled;
+}
 
 namespace ProfileEvents
 {
@@ -82,15 +90,21 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int NO_SUCH_DATA_PART;
+    extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_WAS_NOT_DROPPED;
 }
 
 namespace MergeTreeSetting
 {
+    extern const MergeTreeSettingsBool allow_experimental_replacing_merge_with_cleanup;
     extern const MergeTreeSettingsBool allow_remote_fs_zero_copy_replication;
+    extern const MergeTreeSettingsDeduplicateMergeProjectionMode deduplicate_merge_projection_mode;
+    extern const MergeTreeSettingsBool enable_replacing_merge_with_cleanup_for_min_age_to_force_merge;
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
     extern const MergeTreeSettingsBool leader_election;
     extern const MergeTreeSettingsUInt64 max_number_of_merges_with_ttl_in_pool;
+    extern const MergeTreeSettingsBool min_age_to_force_merge_on_partition_only;
+    extern const MergeTreeSettingsUInt64 min_age_to_force_merge_seconds;
     extern const MergeTreeSettingsUInt64 packed_part_head_size;
     extern const MergeTreeSettingsBool shared_merge_tree_disable_merges_and_mutations_assignment;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_replicas_to_merge_parts_for_each_parts_range;
@@ -119,6 +133,7 @@ namespace ServerSetting
 namespace Setting
 {
     extern const SettingsUInt64 max_partitions_per_insert_block;
+    extern const SettingsBool optimize_skip_merged_partitions;
     extern const SettingsBool optimize_throw_if_noop;
     extern const SettingsUInt64 select_sequential_consistency;
 }
@@ -1068,87 +1083,156 @@ void StorageSharedMergeTree::onActionLockRemove(StorageActionBlockType action_ty
         background_operations_assignee.trigger();
 }
 
-bool StorageSharedMergeTree::optimize(
-    const ASTPtr &,
-    const StorageMetadataPtr &,
-    const ASTPtr & partition,
-    bool final,
-    bool deduplicate,
-    const Names &,
-    bool cleanup,
-    ContextPtr query_context)
+std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartition(
+    const String & partition_id, const OptimizeOptions & options, const MergeSelectorApplier * selector)
 {
-    if (final)
-        throwNotImplemented("OPTIMIZE FINAL");
-    if (deduplicate)
-        throwNotImplemented("OPTIMIZE DEDUPLICATE");
-    if (cleanup)
-        throwNotImplemented("OPTIMIZE CLEANUP");
-
-    const auto query_status = query_context->getProcessListElementSafe();
     auto check_cancelled = [&]
     {
-        if (query_status)
-            query_status->checkTimeLimit(OverflowMode::THROW);
+        if (options.query_status)
+            options.query_status->checkTimeLimit(OverflowMode::THROW);
         if (shutdown_called)
             throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     };
 
-    auto cannot_optimize = [&](const String & reason)
+    /// A merge of a query runs in its own threads, but it counts for the limit of the pool. There is no slot while it waits.
+    const auto executor = getContext()->getMergeMutateExecutor();
+    size_t slots = 0;
+    auto release_slot = [&] { executor->releaseTaskSlots(std::exchange(slots, 0)); };
+    SCOPE_EXIT({ release_slot(); });
+
+    /// For `FINAL`: what the partition was like at the first look. Under steady inserts its newest parts are never free, so only the
+    /// parts up to `max_block` are merged. All inserts that were acknowledged before the query are in them.
+    struct FirstLook
     {
-        LOG_INFO(log, "Cannot OPTIMIZE table: {}", reason);
-        if (query_context->getSettingsRef()[Setting::optimize_throw_if_noop])
-            throw Exception(ErrorCodes::CANNOT_ASSIGN_OPTIMIZE, "Cannot OPTIMIZE table: {}", reason);
-        return false;
+        Int64 max_block = 0;
+        UInt32 max_level = 0;
+        Int32 metadata_version = 0;
+    };
+    std::optional<FirstLook> first;
+
+    Int64 position = 0;
+    bool is_busy = false;
+    bool is_done = false;
+    bool needs_slot = false;
+
+    auto choose_parts = [&](const MergeCandidates & candidates) -> std::expected<MergeSelectorChoices, SelectMergeFailure>
+    {
+        auto cannot_select = [](PreformattedMessage reason)
+        {
+            return std::unexpected(SelectMergeFailure{SelectMergeFailure::Reason::CANNOT_SELECT, std::move(reason)});
+        };
+
+        if (options.deduplicate
+            && (candidates.metadata_snapshot->getColumns() != options.deduplicate_metadata_snapshot->getColumns()
+                || candidates.metadata_snapshot->getProjections() != options.deduplicate_metadata_snapshot->getProjections()))
+            return cannot_select(PreformattedMessage::create("The table columns or projections changed while OPTIMIZE with DEDUPLICATE was running"));
+
+        auto snapshot = candidates.snapshot;
+        if (options.final)
+        {
+            if (!first)
+            {
+                first.emplace();
+                first->metadata_version = candidates.metadata_snapshot->getMetadataVersion();
+                for (const auto & part : snapshot->parts)
+                {
+                    first->max_block = std::max(first->max_block, part.info.max_block);
+                    first->max_level = std::max(first->max_level, part.info.level);
+                }
+            }
+
+            auto old_parts = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>();
+            old_parts->position = snapshot->position;
+            for (const auto & part : snapshot->parts)
+                if (part.info.min_block <= first->max_block)
+                    old_parts->parts.push_back(part);
+            snapshot = old_parts;
+
+            /// Only a merge raises the level. So somebody else has merged all of these parts in the meantime, for example the same
+            /// query on another replica. The log does not say whether that was with `DEDUPLICATE` or `CLEANUP`.
+            is_done = !options.deduplicate && !options.cleanup && snapshot->parts.size() == 1
+                && snapshot->parts.front().info.level > first->max_level
+                && snapshot->parts.front().record->metadata_version >= first->metadata_version;
+            if (is_done)
+                return cannot_select(PreformattedMessage::create("Another merge has merged the partition"));
+
+            position = snapshot->position;
+            const auto & partition = candidates.predicate->getPartition(partition_id);
+            is_busy = std::ranges::any_of(snapshot->parts, [](const auto & part) { return !part.part; })
+                || std::ranges::any_of(partition.committing_blocks, [&](const auto & block) { return block.number <= first->max_block; })
+                || std::ranges::any_of(partition.jobs, [&](const auto & listed)
+                {
+                    return std::ranges::any_of(listed.job.inputs, [&](const auto & input)
+                    {
+                        return MergeTreePartInfo::fromPartName(input, format_version).min_block <= first->max_block;
+                    });
+                });
+        }
+
+        const auto collector = std::make_shared<SharedMergeTreePartsCollector>(
+            snapshot, [&](const auto & name, const auto & info) { return candidates.predicate->canUsePartInMerges(name, info); });
+        auto choices = selector
+            ? merger_mutator.selectPartsToMerge(collector, candidates.predicate, *selector, PartitionIdsHint{partition_id})
+            : merger_mutator.selectAllPartsToMergeWithinPartition(
+                candidates.metadata_snapshot, collector, candidates.predicate, partition_id, options.final, options.skip_merged_partitions);
+        if (!choices)
+            return choices;
+
+        /// If this merge is refused later, an earlier one into the same part has not ended on this server yet.
+        is_busy = options.final;
+        if (!slots)
+            slots = executor->tryReserveTaskSlots(1);
+        needs_slot = !slots;
+        if (needs_slot)
+        {
+            if (const auto type = choices->front().merge_type; isTTLMergeType(type))
+                merger_mutator.rollbackTTLMergeTime(partition_id, type);
+            return cannot_select(PreformattedMessage::create("All threads for merges are busy"));
+        }
+        return choices;
     };
 
-    String partition_id;
-    if (partition)
-    {
-        partition_id = getPartitionIDFromQuery(partition, query_context);
-    }
-    else
-    {
-        /// There is no selector yet, so take the partition with the most parts.
-        std::map<String, size_t> counts;
-        for (const auto & part : updater->getSnapshot().parts)
-            ++counts[part.info.getPartitionId()];
-        if (counts.empty())
-            return cannot_optimize("There are no parts");
-        partition_id = std::ranges::max_element(counts, {}, [](const auto & count) { return count.second; })->first;
-    }
-
-    /// A part that is not open yet cannot be merged.
-    updater->getOpenedParts(check_cancelled, partition_id);
-
-    auto choose_all_parts = [&](const MergeCandidates & candidates)
-    {
-        return merger_mutator.selectAllPartsToMergeWithinPartition(
-            candidates.metadata_snapshot,
-            std::make_shared<SharedMergeTreePartsCollector>(
-                candidates.snapshot,
-                [&](const auto & name, const auto & info) { return candidates.predicate->canUsePartInMerges(name, info); }),
-            candidates.predicate,
-            partition_id,
-            /*force_full_partition_merge=*/ false,
-            /*skip_merged_partition=*/ false);
-    };
-
-    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::optimize");
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::optimizePartition");
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selected;
-    do
+    while (true)
     {
         check_cancelled();
-        /// Without an assignment, another job was assigned in the partition at the same moment. If it has taken these parts, the
-        /// next look says so. What was selected before still has the directory of the new part, so it goes first.
-        selected = SharedMergeTreeMergeTask::Selected{};
-        selected = selectMerge(session->getJoined(), partition_id, choose_all_parts, check_cancelled);
-    } while (selected && !selected->assignment);
-    if (!selected)
-        return cannot_optimize(selected.error().explanation.text);
+        /// A part that is not open yet cannot be merged.
+        updater->getOpenedParts(check_cancelled, partition_id);
 
+        /// What was selected before still has the directory of the new part, so it goes first.
+        selected = SharedMergeTreeMergeTask::Selected{};
+        selected = selectMerge(session->getJoined(), partition_id, choose_parts, check_cancelled);
+        if (selected && selected->assignment)
+            break;
+        /// Another job was assigned in the partition at the same moment. If it has taken these parts, the next look says so.
+        if (selected)
+            continue;
+
+        if (is_done)
+            return {};
+        if (needs_slot)
+        {
+            slots = executor->reserveTaskSlots(1);
+            if (!slots)
+                throw Exception(ErrorCodes::ABORTED, "The threads for merges are shutting down");
+            needs_slot = false;
+            continue;
+        }
+        if (!is_busy || selected.error().reason == SelectMergeFailure::Reason::NOTHING_TO_MERGE)
+            return std::unexpected(std::move(selected.error()));
+
+        /// The log does not say that a job was given up, so it also looks from time to time.
+        LOG_TRACE(log, "OPTIMIZE FINAL waits in the partition {}: {}", partition_id, selected.error().explanation.text);
+        release_slot();
+        updater->tryWaitForEntry(position + 1, /*timeout_ms=*/ 1000);
+    }
+
+    selected->deduplicate = options.deduplicate;
+    selected->deduplicate_by_columns = options.deduplicate_by_columns;
+    selected->cleanup = options.cleanup;
     const auto merge = std::make_shared<SharedMergeTreeMergeTask>(
-        *this, std::move(*selected), [](bool) {}, CurrentThread::getGroup(), query_status);
+        *this, std::move(*selected), [](bool) {}, CurrentThread::getGroup(), options.query_status);
 
     try
     {
@@ -1171,7 +1255,167 @@ bool StorageSharedMergeTree::optimize(
     {
         tryLogCurrentException(log, "A merge is committed, but the query does not wait until this server has applied it", LogsLevel::information);
     }
-    return true;
+    return {};
+}
+
+std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizeAllPartitions(const OptimizeOptions & options)
+{
+    struct State
+    {
+        Strings partition_ids;
+        std::atomic<size_t> next = 0;
+        std::mutex mutex;
+        std::optional<SelectMergeFailure> failure;
+    };
+    const auto state = std::make_shared<State>();
+    NameSet partition_ids;
+    for (const auto & part : updater->getSnapshot().parts)
+        partition_ids.insert(part.info.getPartitionId());
+    state->partition_ids.assign(partition_ids.begin(), partition_ids.end());
+    if (state->partition_ids.empty())
+        return {};
+
+    /// Each one waits for a slot of its own before it merges. More threads than slots would only wait.
+    const auto executor = getContext()->getMergeMutateExecutor();
+    const size_t max_threads = std::min(
+        state->partition_ids.size(), std::max<size_t>(1, std::min(executor->getMaxTasksCount(), executor->getMaxThreads())));
+    ThreadPool pool(
+        CurrentMetrics::OptimizeFinalThreads, CurrentMetrics::OptimizeFinalThreadsActive, CurrentMetrics::OptimizeFinalThreadsScheduled, max_threads);
+    ThreadPoolCallbackRunnerLocal<void> runner(pool, ThreadName::MERGE_MUTATE);
+    for (size_t i = 0; i < max_threads; ++i)
+    {
+        /// Everything by value, because the runner can outlive the variables above if a thread cannot be started.
+        runner.enqueueAndKeepTrack([this, state, options]
+        {
+            try
+            {
+                for (size_t index = state->next++; index < state->partition_ids.size(); index = state->next++)
+                {
+                    const auto & partition_id = state->partition_ids[index];
+                    auto result = optimizePartition(partition_id, options, /*selector=*/ nullptr);
+                    if (result || result.error().reason == SelectMergeFailure::Reason::NOTHING_TO_MERGE)
+                        continue;
+                    /// For example, all of its rows have expired in the meantime.
+                    if (updater->getSnapshot(NameSet{partition_id}).parts.empty())
+                        continue;
+                    std::lock_guard lock(state->mutex);
+                    if (!state->failure)
+                        state->failure = std::move(result.error());
+                }
+            }
+            catch (...)
+            {
+                /// The query fails, so nobody begins with another partition.
+                state->next = state->partition_ids.size();
+                throw;
+            }
+        });
+    }
+    runner.waitForAllToFinishAndRethrowFirstError();
+
+    if (state->failure)
+        return std::unexpected(std::move(*state->failure));
+    return {};
+}
+
+bool StorageSharedMergeTree::optimize(
+    const ASTPtr &,
+    const StorageMetadataPtr & query_metadata_snapshot,
+    const ASTPtr & partition,
+    bool final,
+    bool deduplicate,
+    const Names & deduplicate_by_columns,
+    bool cleanup,
+    ContextPtr query_context)
+{
+    stopDelayingMergesAfterStartup();
+
+    if (cleanup)
+    {
+        if (merging_params.mode != MergingParams::Mode::Replacing)
+            throw Exception(ErrorCodes::CANNOT_ASSIGN_OPTIMIZE, "Cannot OPTIMIZE with CLEANUP table: only ReplacingMergeTree can be CLEANUP");
+        if (!(*getSettings())[MergeTreeSetting::allow_experimental_replacing_merge_with_cleanup])
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Experimental merges with CLEANUP are not allowed");
+    }
+    if (deduplicate && query_metadata_snapshot->hasProjections())
+    {
+        const auto mode = (*getSettings())[MergeTreeSetting::deduplicate_merge_projection_mode];
+        if (mode == DeduplicateMergeProjectionMode::THROW || mode == DeduplicateMergeProjectionMode::IGNORE)
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                "OPTIMIZE DEDUPLICATE query is not supported for table {} as it has projections. "
+                "Please drop all projections manually before running the query, "
+                "or set setting 'deduplicate_merge_projection_mode' to 'drop' or 'rebuild'",
+                getStorageID().getTableName());
+    }
+
+    const auto & query_settings = query_context->getSettingsRef();
+    const OptimizeOptions options{
+        .query_status = query_context->getProcessListElementSafe(),
+        .final = final,
+        .skip_merged_partitions = query_settings[Setting::optimize_skip_merged_partitions],
+        .deduplicate = deduplicate,
+        .deduplicate_by_columns = deduplicate_by_columns,
+        .deduplicate_metadata_snapshot = query_metadata_snapshot,
+        .cleanup = cleanup};
+    auto check_cancelled = [&]
+    {
+        if (options.query_status)
+            options.query_status->checkTimeLimit(OverflowMode::THROW);
+        if (shutdown_called)
+            throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
+    };
+
+    /// So that all inserts are merged that another server has acknowledged before this query.
+    updater->waitForHead(session->getJoined(), check_cancelled);
+
+    std::expected<void, SelectMergeFailure> result;
+    if (partition)
+    {
+        result = optimizePartition(getPartitionIDFromQuery(partition, query_context), options, /*selector=*/ nullptr);
+    }
+    else if (final)
+    {
+        result = optimizeAllPartitions(options);
+    }
+    else
+    {
+        updater->getOpenedParts(check_cancelled);
+        const auto max_bytes = CompactionStatistics::getMaxSourcePartsBytesForMerge(*this);
+        const MergeSelectorApplier selector(
+            {{max_bytes, CompactionStatistics::getMaxResultPartRowsCount(*this),
+                CompactionStatistics::getMaxPartsToMergeAtOnceForMemory(*this)}},
+            /*merge_with_ttl_allowed_=*/ getTotalMergesWithTTLInMergeList() < (*getSettings())[MergeTreeSetting::max_number_of_merges_with_ttl_in_pool],
+            /*aggressive_=*/ true,
+            /*range_filter_=*/ nullptr,
+            getStorageID());
+        const auto partition_ids = merger_mutator.getPartitionsThatMayBeMerged(
+            std::make_shared<SharedMergeTreePartsCollector>(
+                std::make_shared<const SharedMergeTreePartsUpdater::Snapshot>(updater->getSnapshot()),
+                [](const auto &, const auto &) -> std::expected<void, PreformattedMessage> { return {}; }),
+            std::make_shared<LocalMergePredicate>(),
+            selector);
+
+        result = std::unexpected(SelectMergeFailure{
+            SelectMergeFailure::Reason::CANNOT_SELECT,
+            max_bytes ? PreformattedMessage::create("There is no partition with parts that need to be merged")
+                      : PreformattedMessage::create("All threads for merges are busy")});
+        for (const auto & partition_id : partition_ids)
+        {
+            result = optimizePartition(partition_id, options, &selector);
+            if (result)
+                break;
+        }
+    }
+
+    /// Nothing is left to do.
+    if (result || result.error().reason == SelectMergeFailure::Reason::NOTHING_TO_MERGE)
+        return true;
+
+    const auto & reason = result.error().explanation.text;
+    LOG_INFO(log, "Cannot OPTIMIZE table: {}", reason);
+    if (query_settings[Setting::optimize_throw_if_noop])
+        throw Exception(ErrorCodes::CANNOT_ASSIGN_OPTIMIZE, "Cannot OPTIMIZE table: {}", reason);
+    return false;
 }
 
 void StorageSharedMergeTree::alter(const AlterCommands &, ContextPtr, AlterLockHolder &, DDLGuardPtr &)
@@ -1377,6 +1621,13 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     if (!is_assigned)
         return false;
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentSuccessful);
+
+    const auto settings = getSettings();
+    selected->cleanup = merging_params.mode == MergingParams::Mode::Replacing && selected->future_part->final
+        && (*settings)[MergeTreeSetting::allow_experimental_replacing_merge_with_cleanup]
+        && (*settings)[MergeTreeSetting::enable_replacing_merge_with_cleanup_for_min_age_to_force_merge]
+        && (*settings)[MergeTreeSetting::min_age_to_force_merge_seconds]
+        && (*settings)[MergeTreeSetting::min_age_to_force_merge_on_partition_only];
 
     /// Its thread is free now. The commit itself triggers the next round too, but usually before that.
     auto on_completed = [this](bool) { background_operations_assignee.trigger(); };
