@@ -94,7 +94,9 @@ sql "SELECT k FROM t ORDER BY k"
 echo "-- Keeper was restored from an older snapshot and has given out the numbers of lost entries again"
 last=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
 record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' AND name = '$last'")
-$CLICKHOUSE_KEEPER_CLIENT -q "set '$path/log/$last' '$(sed 's/^id: .*/id: another/' <<< "$record")'"
+changed=$(sql "SELECT replaceRegexpOne(value, '\nid: [^\n]*', '\nid: another') FROM system.zookeeper WHERE path = '$path/log' AND name = '$last'")
+[[ $changed != "$record" ]] || echo "the entry is the same"
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$path/log/$last' '$changed'"
 reconnect
 wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%The log entry % was % and is another now%'
     FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
