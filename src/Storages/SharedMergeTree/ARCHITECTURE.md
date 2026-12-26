@@ -566,7 +566,7 @@ An entry that is **missing while newer ones exist** is no finding here, other th
 
 After a finding the replica does not join, so it writes nothing and closes nothing. It answers no queries, because its epoch does not protect its parts any more, and it looks again from time to time, in case Keeper gets its data back. The message names the first entry that is missing and says that acknowledged inserts are lost, that their objects still exist, and that a recovery (`RECOVERY.md`) has to come **before** anything else. `DETACH` and `ATTACH` accept the loss, since the new process does not know what was there.
 
-This works while at least one process remembers. If all servers were restarted too, only epochs that Keeper does not know give a hint (section 10). So the runbook says: after restoring a snapshot of Keeper, start with cleaning switched off, run the reconciler, and only then switch it on.
+This works while at least one process remembers. If all servers were restarted too, only epochs that Keeper does not know give a hint (section 10). So the runbook says: after restoring a snapshot of Keeper, start with cleaning switched off, run the reconciler, and only then switch it on. It also says that nobody repairs the log by hand: Keeper raises the counter of the parent with every create, so an entry that is removed and created again leaves a hole behind it, and the table reports a damaged log.
 
 ## 9. Merge and mutation assignment
 
