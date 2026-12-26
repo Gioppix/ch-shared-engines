@@ -76,6 +76,7 @@ check NoScanSync 12 'Invariant I5 is violated'
 check AssumeAbsent 12 'Invariant I5 is violated'
 check SweepOpen 12 'Invariant I1 is violated'
 check TrimHead 12 'Invariant I13 is violated'
+check StaleClose 12 'Invariant FreshClosure is violated'
 check RecursiveClose 12 'Invariant ActiveNotFenced is violated'
 check NoFloor 12 'Invariant I20 is violated'
 check ReuseFence 12 'Invariant I5 is violated'
@@ -83,6 +84,7 @@ check ReuseFence 12 'Invariant I5 is violated'
 model=ReplicaLog
 check None 0 'Model checking completed. No error has been found.'
 check MissingEntry 12 'Invariant I11 is violated'
+check DoubleRead 12 'Invariant I12 is violated'
 check SkipSwitch 12 'Invariant I12 is violated'
 check SkipMissing 12 'Invariant I12 is violated'
 check IgnoreLock 12 'Invariant I15 is violated'
@@ -171,3 +173,21 @@ check None 0 'Model checking completed. No error has been found.'
 check ResetFirst 12 'Invariant I28 is violated'
 check LateMove 12 'Invariant I28 is violated'
 check DropFirst 12 'Invariant I28 is violated'
+
+model=ReadFence
+check None 0 'Model checking completed. No error has been found.'
+check NoSync 12 'Invariant I29 is violated'
+check SplitCheck 12 'Invariant I29 is violated'
+check ServeClosed 12 'Invariant I29 is violated'
+
+model=CleanSession
+check None 0 'Model checking completed. No error has been found.'
+check SkipHead 12 'Invariant I30 is violated'
+check SkipWrites 12 'Invariant I30 is violated'
+check MissingEpoch 12 'Invariant I30 is violated'
+check ReuseProof 12 'Invariant I1 is violated'
+
+model=TokenRead
+check None 0 'Model checking completed. No error has been found.'
+check NoTokenSync 12 'Invariant I14 is violated'
+check ForgetHead 12 'Invariant ReadYourWrites is violated'

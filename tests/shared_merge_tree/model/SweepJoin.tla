@@ -28,8 +28,10 @@ List ==
 
 Epochs ==
     /\ phase = "epochs" /\ phase' = "apply"
-    \* A closed epoch has no node. A pending upload has mark zero.
-    /\ final' = (writer \in {"new", "detached"} \/ Fault = "StaleEpoch")
+    \* Only the detached part has a positive closure record. The two
+    \* legacy variants also treat a missing epoch as a closed one.
+    /\ final' = (writer = "detached" \/ (writer = "new" /\ Fault = "OwnersFirst")
+                 \/ Fault = "StaleEpoch")
     /\ UNCHANGED <<writer, blob, candidate, owned>>
 
 Apply ==

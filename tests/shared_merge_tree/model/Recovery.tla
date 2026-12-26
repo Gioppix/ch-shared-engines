@@ -19,7 +19,7 @@ Init ==
     /\ client = "prepared"
     /\ fence = "own"
     /\ closed = FALSE
-    /\ observed = FALSE
+    /\ observed = 0
     /\ head = 0 /\ applied = 0 /\ trimmed = FALSE
     /\ blob = TRUE /\ abandoned = FALSE
 
@@ -105,7 +105,10 @@ SessionLoss ==
 Reconnect ==
     /\ ~closed /\ ~Active /\ writer \in online
     /\ Connect(writer)
-    /\ UNCHANGED state
+    \* A reconnect changes the epoch child version even if the new
+    \* session expires before the cleaner runs again.
+    /\ observed' = IF Fault \in {"StaleClose", "RecursiveClose"} THEN observed ELSE 0
+    /\ UNCHANGED <<client, fence, closed, head, applied, trimmed, blob, abandoned>>
 
 Stop ==
     /\ Crash(writer)
@@ -117,11 +120,11 @@ Stop ==
 \* The inactivity interval has elapsed. Recovery can still race the multi.
 ObserveInactive ==
     /\ ~Active
-    /\ observed' = TRUE
+    /\ observed' = epoch[writer]
     /\ UNCHANGED <<env, client, fence, closed, head, applied, trimmed, blob, abandoned>>
 
 Close ==
-    /\ observed /\ ~closed
+    /\ observed # 0 /\ ~closed
     /\ ~Active \/ Fault = "RecursiveClose"
     /\ closed' = TRUE
     /\ UNCHANGED <<env, client, fence, observed, head, applied, trimmed, blob, abandoned>>
@@ -143,4 +146,5 @@ I1 == head > 0 => blob
 I13 == trimmed => closed \/ applied >= 1
 I20 == (Pending /\ ~closed) => ~trimmed
 ActiveNotFenced == closed => ~Active
+FreshClosure == closed => observed = epoch[writer]
 =============================================================================

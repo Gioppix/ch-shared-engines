@@ -64,7 +64,7 @@ Replay ==
            consumes == deferred # 0 /\ log[deferred].add \cap e.remove # {}
        IN  \/ /\ e.kind = "merge" /\ deferred = 0
               /\ deferred' = applied + 1
-              /\ UNCHANGED cache
+              /\ cache' = IF Fault = "DoubleRead" THEN cache \cup e.add ELSE cache
            \/ /\ consumes /\ Fault # "SkipSwitch"
               /\ cache' = Apply(Apply(cache, log[deferred]), e)
               /\ deferred' = 0
@@ -80,8 +80,8 @@ Switch ==
     /\ deferred' = 0
     /\ UNCHANGED <<parts, log, lock, mutation, applied>>
 
-\* A failed GET leaves the position and shared state unchanged. A retry
-\* is another Replay. The broken variant skips the missing part.
+\* Replay includes the record of an unopened part. The broken variant
+\* advances the position without retaining the record after a failed GET.
 SkipMissing ==
     /\ Fault = "SkipMissing" /\ applied < Len(log)
     /\ log[applied + 1].add # {}
@@ -104,6 +104,9 @@ Expand(ps) ==
 I11 == parts = Fold(Len(log))
 I12 == /\ Expand(cache) = Expand(Fold(applied))
        /\ (deferred = 0 => cache = Fold(applied))
-       /\ (deferred # 0 => log[deferred].add \subseteq Fold(applied))
+       /\ IF deferred # 0
+          THEN /\ log[deferred].add \subseteq Fold(applied)
+               /\ cache = (Fold(applied) \ log[deferred].add) \cup log[deferred].remove
+          ELSE TRUE
 I15 == mutation = "done" => (~lock /\ parts \cap Original = {})
 =============================================================================
