@@ -69,3 +69,38 @@ def test_server_dies_before_the_commit_of_its_merge():
     assert node1.query(content) == "4\t6\t['all_0_3_2']\n"
     node2.query("SYSTEM SYNC REPLICA t")
     assert node2.query(content) == "4\t6\t['all_0_3_2']\n"
+
+
+def test_replicated_database():
+    """The replicas get the table from the log of the database, and a new one from the metadata of the database in Keeper."""
+
+    def create_database(node, replica):
+        node.query(f"CREATE DATABASE r ENGINE = Replicated('/clickhouse/databases/r', 's1', '{replica}')")
+
+    create_database(node1, "r1")
+    create_database(node2, "r2")
+    node1.query("CREATE TABLE r.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3'")
+    node1.query("INSERT INTO r.t VALUES (1)")
+    node2.query("INSERT INTO r.t VALUES (2)")
+    for node in (node1, node2):
+        node.query("SYSTEM SYNC REPLICA r.t")
+        assert node.query("SELECT k FROM r.t ORDER BY k") == "1\n2\n"
+
+    path = node1.query("SELECT zookeeper_path FROM system.replicas WHERE database = 'r' AND table = 't'").strip()
+    members = f"SELECT name FROM system.zookeeper WHERE path = '{path}/members' ORDER BY name"
+    assert node1.query(members) == "r1\nr2\n"
+
+    node2.query("DROP DATABASE r SYNC")
+    assert node1.query(members) == "r1\n"
+    create_database(node2, "r2")
+    node2.query("SYSTEM SYNC DATABASE REPLICA r")
+    assert node1.query(members) == "r1\nr2\n"
+    assert node2.query("SELECT k FROM r.t ORDER BY k") == "1\n2\n"
+
+    # Each replica drops its own table, and the last one the data.
+    uuid = path.split("/")[-2]
+    node1.query("DROP TABLE r.t SYNC")
+    assert node1.query(f"SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = '{uuid}'") == "0\n"
+
+    for node in (node1, node2):
+        node.query("DROP DATABASE r SYNC")

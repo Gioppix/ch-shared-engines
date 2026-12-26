@@ -1,0 +1,13 @@
+-- the path and the name of the replica come from the database
+1	r1
+-- the table has to be in the same Keeper cluster as its database
+(BAD_ARGUMENTS)
+(BAD_ARGUMENTS)
+(BAD_ARGUMENTS)
+-- the refused statements do not stop the databases
+1	next
+1	t
+2	same
+-- nothing stays in Keeper after the last replica, not even the node with the UUID
+1
+0

@@ -20,6 +20,7 @@
 #include <Common/Macros.h>
 #include <Common/OptimizedRegularExpression.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/quoteString.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/typeid_cast.h>
 #include <Functions/TypeMismatchStrictness.h>
@@ -761,6 +762,22 @@ static StoragePtr create(const StorageFactory::Arguments & args)
         // '\t' and '\n' will interrupt parsing 'source replica' in ReplicatedMergeTreeLogEntryData::readText
         if (zookeeper_info.replica_name.contains('\t') || zookeeper_info.replica_name.contains('\n'))
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Replica name must not contain '\\t' or '\\n'");
+
+        /// Statements commit nodes of the table and of the database in one request to Keeper. A table that exists already is loaded.
+        if (shared && validate_substitutions && !is_ddl_replay)
+        {
+            const auto database = DatabaseCatalog::instance().tryGetDatabase(args.table_id.database_name);
+            if (database && database->getEngineName() == "Replicated")
+            {
+                const auto database_zookeeper_name = getReplicatedDatabaseZooKeeperName(database);
+                if (zookeeper_info.zookeeper_name != database_zookeeper_name)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "The path of the table is in the Keeper cluster '{}', but its Replicated database {} is in '{}'. "
+                        "{} requires the same cluster for both",
+                        zookeeper_info.zookeeper_name, backQuoteIfNeed(args.table_id.database_name), database_zookeeper_name,
+                        args.engine_name);
+            }
+        }
 
         arg_cnt = engine_args.size(); /// Update `arg_cnt` here because extractZooKeeperPathAndReplicaNameFromEngineArgs() could add arguments.
         arg_num = 2;                  /// zookeeper_path and replica_name together are always two arguments.

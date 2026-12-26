@@ -448,6 +448,13 @@ void StorageSharedMergeTree::drop()
             throw Exception(ErrorCodes::ABORTED, "The server is shutting down. The table is dropped after the next start");
     });
 
+    /// The default path has the UUID of the table in a parent of its node. Only empty nodes are removed, so not as long as the table
+    /// has another replica or another shard.
+    {
+        auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::drop");
+        zookeeper_info.dropAncestorZnodesIfNeeded(getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_info.zookeeper_name));
+    }
+
     /// Only the files in memory. The records of all blobs are marked as shared, so nothing is deleted in object storage.
     dropAllData();
 }
