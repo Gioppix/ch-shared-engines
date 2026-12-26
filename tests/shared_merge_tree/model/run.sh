@@ -103,6 +103,7 @@ check IgnoreUse 12 'Invariant I9 is violated'
 check UncheckedSource 12 'Invariant I9 is violated'
 check EarlyUnref 12 'Invariant I9 is violated'
 check ReverseScan 12 'Invariant I1 is violated'
+check EarlyPositions 12 'Invariant I9 is violated'
 check EarlyRefs 12 'Invariant I9 is violated'
 
 model=DropTable
@@ -216,3 +217,28 @@ check RemoveActive 12 'Invariant ActiveWins is violated'
 check NoCVersion 12 'Invariant LastLeaves is violated'
 check SkipChildren 12 'Invariant I16 is violated'
 check TwoSteps 12 'Invariant KeepRow is violated'
+
+model=TakeName
+check None 0 'Model checking completed. No error has been found.'
+check SkipCreation 12 'Invariant OneOwner is violated'
+check SkipVersion 12 'Invariant OneOwner is violated'
+
+model=EpochReuse
+check None 0 'Model checking completed. No error has been found.'
+check SkipList 12 'Invariant NeverReused is violated'
+check SkipNode 12 'Invariant NeverReused is violated'
+check SkipRevision 12 'Invariant NeverReused is violated'
+
+model=DropMissing
+check None 0 'Model checking completed. No error has been found.'
+check StaleSuccess 12 'Invariant I19 is violated'
+check ReuseBarrier 12 'Invariant I19 is violated'
+check SuffixOnly 12 'Invariant I19 is violated'
+
+model=MultiFence
+check None 0 'Model checking completed. No error has been found.'
+check SkipAttempt 12 'Invariant I5 is violated'
+check SkipBlock 12 'Invariant I19 is violated'
+check LeaveAttempt 12 'Invariant I5 is violated'
+check MissingBlock 12 'Invariant AckHasCommit is violated'
+check NoScan 12 'Invariant I5 is violated'
