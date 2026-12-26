@@ -206,17 +206,14 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
     auto & keeper = *current.keeper;
     const auto & table = *current.table;
 
-    auto found = table.findGarbage(keeper, current.epoch, entries_in_one_step);
-    if (found.garbage.empty() && found.empty_entries.empty() && !found.is_newest_garbage)
-        return found.is_finished;
-
     checkStopped();
+    /// Before anything is read, because the entries can be large, and one replica is enough for that.
     const auto lease = takeLease(current);
     if (!lease)
     {
         /// While Keeper is short of memory, nobody can take the lease. These requests only remove, so they help.
         if (SharedMergeTreeKeeperBackoff::get(keeper)->tryStart().remainingPauseMs())
-            table.removeEntries(keeper, current.epoch, found.empty_entries);
+            table.removeEntries(keeper, current.epoch, table.findGarbage(keeper, current.epoch, entries_in_one_step).empty_entries);
         return false;
     }
     SCOPE_EXIT({ giveUpLease(current, *lease); });
@@ -228,8 +225,16 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
         if (removed_entries)
             LOG_DEBUG(log, "Removed {} entries of the log and {} parts", removed_entries, removed_parts);
     });
-    while (!found.garbage.empty() || !found.empty_entries.empty())
+    while (true)
     {
+        const auto found = table.findGarbage(keeper, current.epoch, entries_in_one_step);
+        if (found.garbage.empty() && found.empty_entries.empty())
+        {
+            if (found.is_newest_garbage)
+                appendEmptyEntry(current, found.newest_entry);
+            return found.is_finished;
+        }
+
         table.removeEntries(keeper, current.epoch, found.empty_entries);
         removed_entries += found.empty_entries.size();
 
@@ -249,14 +254,10 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
             ++removed_entries;
             removed_parts += garbage.parts.size();
         }
+        checkStopped();
         if (has_failed || watch.elapsedMilliseconds() >= max_round_ms)
             return false;
-        found = table.findGarbage(keeper, current.epoch, entries_in_one_step);
     }
-
-    if (found.is_newest_garbage)
-        appendEmptyEntry(current, found.newest_entry);
-    return found.is_finished;
 }
 
 SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeGarbage(const Joined & current, const Lease & lease, const Garbage & garbage)
