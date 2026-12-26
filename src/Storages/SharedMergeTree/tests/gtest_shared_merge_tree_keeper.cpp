@@ -1035,6 +1035,18 @@ TEST_F(SharedMergeTreeKeeperTest, DropBeforeReadingDroppingMarker)
     EXPECT_EQ(SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root).state, OpenState::Table);
 }
 
+TEST_F(SharedMergeTreeKeeperTest, ConcurrentLastReplicaLeavesFirst)
+{
+    keeper->first_path = "/t/closed_epochs";
+    keeper->before_read = [&]
+    {
+        ASSERT_EQ(table.dropReplica(*zk, record.replica, owner, closeEntry()), DropResult::Dropping);
+        table.finishDrop(*zk);
+    };
+    EXPECT_EQ(table.dropReplica(*zk, record.replica, owner, closeEntry()), DropResult::NotOwner);
+    EXPECT_FALSE(zk->exists("/t"));
+}
+
 TEST_F(SharedMergeTreeKeeperTest, DiscoverMemberState)
 {
     auto active = table.activePath(owner.epoch);

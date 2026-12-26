@@ -136,9 +136,17 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
     const auto dropping = tablePath() + "/" + dropping_name;
     const auto format = tablePath() + "/format";
     keeper.sync(tablePath());
-    if (!keeper.exists(dropping))
-        return;
-    auto table = readTable(keeper, true);
+    TableState table;
+    try
+    {
+        table = readTable(keeper, true);
+    }
+    catch (const Coordination::Exception & e)
+    {
+        if (e.code == Error::ZNONODE)
+            return;
+        throw;
+    }
     String recovery;
     if (keeper.tryGet(tablePath() + "/recovery", recovery))
         parseRecord<Recovery>(recovery);
