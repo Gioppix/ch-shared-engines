@@ -721,6 +721,13 @@ A sweep runs once a day while the table is written to, and for a quiet period of
 
 Loading heads in the background costs one `GET` for each new part and replica. A join does not do it for the whole table, only for parts that queries need. `prewarm_primary_key_cache` and `prewarm_mark_cache` control it, and are on by default for this engine.
 
+**Every cache of the content of a part is keyed by its uid, never by its name alone.** The caches of the disk are, because they use the key of the object. The ones in memory are not: marks, marks of indexes, primary index, statistics and vector indexes take the path with the **name** of the part (`getRelativePathOfActivePart`), the columns cache and the query condition cache the table UUID and the name. In this engine a name can stand for two contents on one server:
+
+- Two results of the same merge exist at the same time, the own one that is not committed yet, and the one of the replica that was faster. So the directory of a part in memory is `<name>_<uid>`.
+- Keeper has lost writes, and an operator has accepted that (section 8). Block numbers are given out again, and a new part gets the name of a lost one.
+
+A wrong hit in the marks reads at wrong offsets, and one in the query condition cache leaves out rows without any error. A part therefore has a name for caches, which contains the uid for this engine and is the plain name for all others, and every cache above uses it. It has to be in the code before a merged part is written into a cache (M6c).
+
 **After a merge.** The merged part is a new blob, and cold on every replica. Today this includes the replica that merged, unless the disk **and** the default profile of the server enable write-through. `SharedMergeTree` decides this itself through a table setting: the writer fills its cache while writing, without depending on the profile. For the others, a replica may apply a merge entry late: it keeps reading the sources, warms the merged part, then switches. Meanwhile it reports the entry in `in_use`, so nothing is deleted. This is allowed only if the merge kept every row (no TTL, and no engine that combines rows), only while no later entry removes the merged part, whether by a merge, a mutation or a drop, and for a limited time. Before it applies such an entry, the replica switches. A read with a fence (`SYSTEM SYNC REPLICA` or sequential consistency) switches first. It is a later milestone.
 
 **Many replicas reading.** `isSharedStorage` lets parallel replicas and distributed index analysis treat all nodes as holding the same data.
