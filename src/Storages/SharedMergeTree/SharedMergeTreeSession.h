@@ -120,13 +120,29 @@ public:
     void disconnect(bool close_epoch);
 
     /// For `DROP TABLE`, after `disconnect`: gives up the name. The last replica also drops the table. If the name
-    /// does not belong to this table any more, nothing in Keeper changes.
-    void leave(const std::function<void()> & check_cancelled);
+    /// does not belong to this table any more, nothing in Keeper changes. If the epoch is not of this process, it takes some time
+    /// to see whether anybody uses it. Without `wait_for_owner` this throws `DropPostponedException` with the time that is left.
+    void leave(const std::function<void()> & check_cancelled, bool wait_for_owner);
 
-    /// For `SYSTEM DROP REPLICA`: removes the name of another replica that is gone for good. It never drops the table.
-    /// Returns false if there is no such name, and throws if that replica is alive. If its epoch was not closed, this takes
-    /// longer than the timeout of its session.
-    bool removeMember(const String & replica, const std::function<void()> & check_cancelled);
+    /// What a statement has seen of another replica so far.
+    struct MemberObservation
+    {
+        /// The session that the wait belongs to.
+        JoinedPtr joined;
+        std::optional<String> epoch;
+        /// Only if the epoch was not closed.
+        std::optional<SharedMergeTreeKeeper::Observation> observation;
+        Stopwatch since_observation;
+    };
+
+    /// For `SYSTEM DROP REPLICA`. Looks at the replica once, without waiting, and returns for how many milliseconds it still has to
+    /// be observed. Returns nothing if there is no such name, and throws if that replica is alive.
+    std::optional<UInt64> observeMember(const String & replica, MemberObservation & member) const;
+
+    /// Removes the name of another replica that is gone for good. It never drops the table. Returns false if there is no such name,
+    /// and throws if that replica is alive. If its epoch was not closed, this returns only when more than the timeout of its session
+    /// has passed since the first look. So a statement about many tables looks at all of them first, and waits only once.
+    bool removeMember(const String & replica, MemberObservation & member, const std::function<void()> & check_cancelled);
 
     /// The id of a new fence of this epoch. All fences take their numbers from here, so no two of them are the same.
     SharedMergeTree::AttemptID makeFence(const Joined & current);

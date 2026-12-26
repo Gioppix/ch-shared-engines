@@ -2,6 +2,7 @@
 
 #include <Core/BackgroundSchedulePool.h>
 #include <Interpreters/Context.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
@@ -43,6 +44,7 @@ namespace FailPoints
 {
     extern const char smt_apply_log_pause_before_entry[];
     extern const char smt_keep_unknown_outcome[];
+    extern const char smt_log_limit_for_small_files_is_three[];
     extern const char smt_position_write_lose_reply[];
     extern const char smt_updater_pause[];
 }
@@ -58,6 +60,8 @@ constexpr size_t parts_in_one_read = 1000;
 constexpr size_t min_entries_in_one_read = 4;
 /// Each entry can contain small files, so more of them would make the replies of Keeper long.
 constexpr size_t max_entries_in_one_read = 16;
+/// In a longer log, new entries have no small files. They would stay in Keeper as long as the slowest replica holds back the log.
+constexpr UInt64 max_log_length_for_small_files = 10'000;
 /// Reads that wait for a part spend their time in object storage, so there can be more of them than cores.
 constexpr size_t max_opening_threads = 32;
 constexpr size_t max_retry_ms = 10'000;
@@ -163,7 +167,8 @@ void SharedMergeTreePartsUpdater::checkSupported(Int64 number, const LogEntry & 
 
 std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdater::readLog(const Joined & current, Int64 last, size_t max_entries)
 {
-    Strings paths{current.table->epochPath(current.epoch.epoch)};
+    Strings paths{current.table->epochPath(current.epoch.epoch), current.table->logPath()};
+    const size_t first_entry = paths.size();
     for (size_t i = 1; i <= max_entries; ++i)
         paths.push_back(current.table->logPath(last + static_cast<Int64>(i)));
 
@@ -174,9 +179,12 @@ std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdat
         return {};
     if (responses[0].error != Error::ZOK)
         throw Coordination::Exception::fromPath(responses[0].error, paths[0]);
+    if (responses[1].error != Error::ZOK)
+        throw Coordination::Exception::fromPath(responses[1].error, paths[1]);
+    log_length = responses[1].stat.numChildren;
 
     LogEntries entries;
-    for (size_t i = 1; i < paths.size(); ++i)
+    for (size_t i = first_entry; i < paths.size(); ++i)
     {
         if (responses[i].error == Error::ZNONODE)
         {
@@ -187,11 +195,19 @@ std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdat
         }
         if (responses[i].error != Error::ZOK)
             throw Coordination::Exception::fromPath(responses[i].error, paths[i]);
-        const Int64 number = last + static_cast<Int64>(i);
-        entries.emplace_back(number, parseRecord<LogEntry>(responses[i].data));
-        checkSupported(number, entries.back().second);
+        const Int64 number = last + static_cast<Int64>(i - first_entry + 1);
+        const auto & stat = responses[i].stat;
+        entries.push_back({number, parseRecord<LogEntry>(responses[i].data), stat.czxid, stat.ctime});
+        checkSupported(number, entries.back().entry);
     }
     return entries;
+}
+
+bool SharedMergeTreePartsUpdater::isLogTooLongForSmallFiles() const
+{
+    UInt64 max_length = max_log_length_for_small_files;
+    fiu_do_on(FailPoints::smt_log_limit_for_small_files_is_three, { max_length = 3; });
+    return log_length > max_length;
 }
 
 Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
@@ -255,7 +271,7 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
         const auto entries = readLog(joined_, state.position, max_entries);
         if (!entries)
             throw Coordination::Exception::fromPath(Error::ZNONODE, table.epochPath(joined_.epoch.epoch));
-        for (const auto & [number, entry] : *entries)
+        for (const auto & [number, entry, czxid, ctime] : *entries)
         {
             for (const auto & removed : entry.removed)
             {
@@ -324,6 +340,8 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         change(std::move(added), removed, {loaded.position, loaded.last_entry_id});
         /// These belong to the earlier epoch, and that one does not protect anything any more.
         removed_parts_in_use.clear();
+        /// The entries before this position were not applied here, and their tokens are not known.
+        storage.cleaner->forgetTokens();
         /// It belongs to the last session.
         next_entry_watch = {};
         /// The session has written this at the end of the join.
@@ -524,10 +542,11 @@ void SharedMergeTreePartsUpdater::run()
                 handleClosedEpoch(*current);
                 return;
             }
-            for (auto & [number, entry] : *entries)
+            for (auto & [number, entry, czxid, ctime] : *entries)
             {
                 FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
+                storage.cleaner->addTokens(entry.tokens, czxid, ctime);
             }
 
             if (entries->size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))

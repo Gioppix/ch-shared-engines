@@ -12,6 +12,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # The tables are not dropped at the end: the merge gate checks them after the test.
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
+start=$($CLICKHOUSE_CLIENT -q "SELECT now()")
 
 function sql()
 {
@@ -38,7 +39,7 @@ function optimize()
 # The query $1 has looked at the partition and waits for others.
 function wait_until_it_waits()
 {
-    wait_for "SYSTEM FLUSH LOGS text_log; SELECT count() > 0 FROM system.text_log WHERE event_date >= yesterday()
+    wait_for "SYSTEM FLUSH LOGS text_log; SELECT count() > 0 FROM system.text_log WHERE event_date >= yesterday() AND event_time >= '$start'
         AND query_id = '$CLICKHOUSE_DATABASE-$1' AND message LIKE 'OPTIMIZE FINAL waits in the partition%'"
 }
 
@@ -51,7 +52,7 @@ function show()
 
 for i in 1 2; do
     sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k
-        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
 
 # The first replica merges the partition $1, and the second one runs OPTIMIZE FINAL $2 in the meantime. A new part arrives too.
