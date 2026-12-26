@@ -418,7 +418,7 @@ TEST(SharedMergeTreeRecords, PartKindAfterRetirement)
 {
     auto read = [&](const String & name, const String & uid)
     {
-        return parseRecord<Retired>("format version: 1\nuid: " + epoch + "-" + uid + "\nname: " + name + "\nown blobs: 1\nown bytes: 42\n");
+        return parseRecord<Retired>(String("format version: 1\nuid: ") + epoch + "-" + uid + "\nname: " + name + "\nown blobs: 1\nown bytes: 42\n");
     };
     const String regular = "all_7_7_0";
     const String patch = "patch-x-all_2_2_0_5";
