@@ -45,7 +45,7 @@ function insert()
 function start_merge()
 {
     # shellcheck disable=SC2086
-    timeout 120 $CLICKHOUSE_CLIENT --query_id "$CLICKHOUSE_DATABASE-$1" -q "OPTIMIZE TABLE r1 PARTITION $1 SETTINGS optimize_throw_if_noop = 1" > "$result" 2>&1 &
+    timeout 120 $CLICKHOUSE_CLIENT --query_id "$CLICKHOUSE_DATABASE-$1" -q "OPTIMIZE TABLE r1 PARTITION $1 SETTINGS optimize_throw_if_noop = 1, max_execution_time = ${2:-0}" > "$result" 2>&1 &
 }
 
 # The job is an ephemeral node, so it goes with the session.
@@ -146,5 +146,17 @@ wait
 grep -o -m1 'UNKNOWN_STATUS_OF_TRANSACTION' "$result" || cat "$result"
 $CLICKHOUSE_KEEPER_CLIENT -q "create '$path/log/$entry' '$record'"
 show 5
+
+echo "-- the request is lost, and the query has no time left to find that out"
+insert 7
+sql "SYSTEM ENABLE FAILPOINT smt_merge_resolve_fail"
+sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_before_op"
+start_merge 7 10
+wait
+grep -o -m1 'UNKNOWN_STATUS_OF_TRANSACTION' "$result" || cat "$result"
+sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
+wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/jobs/7'"
+sql "OPTIMIZE TABLE r2 PARTITION 7 SETTINGS optimize_throw_if_noop = 1"
+show 7
 
 rm "$result"

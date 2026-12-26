@@ -71,7 +71,7 @@ function start_paused_merge()
 function finish_merge()
 {
     wait
-    grep -o -m1 'was stopped\|Keeper has refused it\|Unknown whether the merge' "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge" || echo "unexpected: $(cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge")"
+    grep -o -m1 'was stopped\|QUERY_WAS_CANCELLED\|Keeper has refused it\|Unknown whether the merge' "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge" || echo "unexpected: $(cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge")"
     rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
 }
 
