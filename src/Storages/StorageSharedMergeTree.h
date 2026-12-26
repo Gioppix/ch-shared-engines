@@ -2,9 +2,9 @@
 
 #include <Storages/MergeTree/IReplicatedMergeTree.h>
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
-#include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
@@ -101,6 +101,9 @@ public:
         const Names & deduplicate_by_columns,
         bool cleanup,
         ContextPtr query_context) override;
+
+    /// For `SYSTEM STOP MERGES`.
+    ActionLock getActionLock(StorageActionBlockType action_type) override;
 
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;

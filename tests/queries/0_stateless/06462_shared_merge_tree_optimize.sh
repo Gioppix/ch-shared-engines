@@ -81,6 +81,14 @@ keeper "rm '$path/t/block_numbers/1/${open_block:?}'"
 sql "OPTIMIZE TABLE r1 PARTITION 1 SETTINGS optimize_throw_if_noop = 1"
 parts 1
 
+echo "-- merges are stopped by a statement"
+insert 4
+sql "SYSTEM STOP MERGES r1"
+expect ABORTED sql "OPTIMIZE TABLE r1 PARTITION 4 SETTINGS optimize_throw_if_noop = 1"
+sql "SYSTEM START MERGES r1"
+sql "OPTIMIZE TABLE r1 PARTITION 4 SETTINGS optimize_throw_if_noop = 1"
+parts 4
+
 echo "-- the query returns only after this server has applied the merge"
 insert 5
 insert 7

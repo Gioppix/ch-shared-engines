@@ -7,6 +7,9 @@ block-0000000003
 (CANNOT_ASSIGN_OPTIMIZE)
 ['1_100_102_1','1_104_104_0']	4
 ['1_100_104_2']	4
+-- merges are stopped by a statement
+(ABORTED)
+['4_0_2_1']	3
 -- the query returns only after this server has applied the merge
 7_0_2_1
 -- the query is killed while it waits for that, but the merge is committed, so this is no error

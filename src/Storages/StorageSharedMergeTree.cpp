@@ -79,6 +79,11 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool table_readonly;
 }
 
+namespace ActionLocks
+{
+    extern const StorageActionBlockType PartsMerge;
+}
+
 namespace FailPoints
 {
     extern const char smt_assign_job_conflict[];
@@ -749,6 +754,8 @@ std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSha
     const String & partition_id, const CheckCancelled & check_cancelled)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::selectPartitionMerge");
+    if (merger_mutator.merges_blocker.isCancelled())
+        throw Exception(ErrorCodes::ABORTED, "Cancelled merging parts");
 
     SharedMergeTreeMergeTask::Selected res;
     res.table_lock = lockForShare(RWLockImpl::NO_QUERY, (*getSettings())[MergeTreeSetting::lock_acquire_timeout_for_background_operations]);
@@ -890,6 +897,13 @@ void StorageSharedMergeTree::onApplied(const SharedMergeTreePartsUpdater::Applie
 void StorageSharedMergeTree::onJoined(const SharedMergeTreeSession::JoinedPtr & joined) noexcept
 {
     stopMerges([&](const auto & merge) { return !merge.isOf(joined.get()); });
+}
+
+ActionLock StorageSharedMergeTree::getActionLock(StorageActionBlockType action_type)
+{
+    if (action_type == ActionLocks::PartsMerge)
+        return merger_mutator.merges_blocker.cancel();
+    return {};
 }
 
 bool StorageSharedMergeTree::optimize(

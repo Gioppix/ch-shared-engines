@@ -2,11 +2,17 @@
 
 #include <Common/Exception.h>
 #include <Common/LockMemoryExceptionInThread.h>
+#include <Common/ProfileEvents.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/logger_useful.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 
+namespace ProfileEvents
+{
+    extern const Event SharedMergeTreeSessionsEndedByFence;
+}
 
 namespace DB
 {
@@ -51,7 +57,11 @@ SharedMergeTreeJobs::Assignment::~Assignment() noexcept
     try
     {
         if (!session->expired())
+        {
+            ProfileEvents::increment(ProfileEvents::SharedMergeTreeSessionsEndedByFence);
+            LOG_ERROR(getLogger("SharedMergeTreeJobs"), "Ending the Keeper session, because the job {} could not be given up", fence);
             session->finalize("Cannot give up a job of SharedMergeTree");
+        }
     }
     catch (...)
     {

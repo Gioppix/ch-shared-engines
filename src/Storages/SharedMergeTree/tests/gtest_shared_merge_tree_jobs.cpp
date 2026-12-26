@@ -2,6 +2,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 
 #include <Common/LockMemoryExceptionInThread.h>
+#include <Common/ProfileEvents.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -10,6 +11,10 @@
 
 #include <gtest/gtest.h>
 
+namespace ProfileEvents
+{
+    extern const Event SharedMergeTreeSessionsEndedByFence;
+}
 
 namespace DB::ErrorCodes
 {
@@ -483,10 +488,12 @@ TEST_F(SharedMergeTreeJobsTest, FailedCleanupEndsTheSession)
     auto right = assign(first, *read(), makeJob(first, {parts[1]}, "all_1_1_1"));
     ASSERT_TRUE(left && right);
     hooked->fail_next_multi = true;
+    const auto ended_before = ProfileEvents::global_counters[ProfileEvents::SharedMergeTreeSessionsEndedByFence];
     left.reset();
     EXPECT_FALSE(hooked->fail_next_multi);
     EXPECT_TRUE(zk->expired());
     EXPECT_TRUE(hooked->finalized_without_memory_limit);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::SharedMergeTreeSessionsEndedByFence], ended_before + 1);
 
     /// Nothing is sent after the end of the session, which has removed the node.
     hooked->fail_next_multi = true;

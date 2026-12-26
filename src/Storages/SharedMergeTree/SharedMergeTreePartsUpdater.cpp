@@ -457,13 +457,14 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, const LogEntry & entr
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} adds the part {} again", number, part->record->name);
     }
 
-    LOG_TRACE(log, "Applying the log entry {} of the type '{}' from the replica {}: {} parts are added, {} are removed",
-        number, entry.type, entry.replica, added.size(), removed.size());
-    change(std::move(added), removed, number);
-
     AppliedEntry applied{number, entry.id, {}};
     for (const auto & record : entry.removed)
         applied.removed.push_back(record.uid);
+
+    LOG_TRACE(log, "Applying the log entry {} of the type '{}' from the replica {}: {} parts are added, {} are removed",
+        number, entry.type, entry.replica, added.size(), removed.size());
+    change(std::move(added), removed, number);
+    /// Nothing can fail between these two, so no running merge misses that its sources are gone.
     storage.onApplied(applied);
 }
 
