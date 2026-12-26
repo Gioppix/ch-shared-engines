@@ -404,7 +404,15 @@ So one unreadable part costs the queries that need it, and nothing else.
 **Paths must not overlap.** All of these are refused with `BAD_ARGUMENTS` at `CREATE`:
 
 - `T` is `<root>`, inside it, or an ancestor of it.
-- `T` is inside another table, **ours or one of `ReplicatedMergeTree`**, or inside another tree with that layout, such as a `Replicated` database. Whoever drops it removes everything below. The multi that creates the table contains `CheckNotExists` for `A/format`, `A/replicas` and `A/dropped` of **every ancestor** `A`, and also creates the ancestors that are missing. Checking or creating them beforehand would leave time for another `CREATE` at `A`. The opposite case, a table that would contain an existing one, is found by the table above, since `T` has children but no marker, and by comparing `cversion` if both are created at the same time. `ReplicatedMergeTree` fails in this case too, because it has to create `A` itself.
+- `T` is inside another table, **ours or one of `ReplicatedMergeTree`**, or inside a `Replicated` database. Whoever drops it removes everything below. So the multi that creates the table contains, for **every ancestor** `A`:
+
+  - If `A` exists: it was read, its data is empty, and `CheckStat` on `czxid` and `version` proves that this is still so. The root of a `Replicated` database contains `DatabaseReplicated` until it is removed. **The names of children alone are not enough**: such a database removes `replicas` first, and everything else in a second step.
+  - If `A` exists: `CheckNotExists` for `A/format` (ours), `A/replicas` and `A/dropped` (`ReplicatedMergeTree`, which replaces the first with the second in one multi), and `A/max_log_ptr` (a `Replicated` database of a very old version, whose root is empty. It exists until the tree is removed).
+  - If `A` does not exist: the multi creates it, and fails if somebody else was faster.
+
+  Checking or creating ancestors beforehand would leave time for others. The exception names the node and what was found there. The opposite case, a table that would contain an existing one, is found by the table above, since `T` has children but no marker, and by comparing `cversion` if both are created at the same time. `ReplicatedMergeTree` and `Replicated` databases fail in this case too, because they have to create `A` themselves.
+
+  **What this cannot do:** other engines keep trees in Keeper too, such as queue tables, and not all of them can be recognized. A path below the path of another object is a mistake that is not always detected. The user documentation has to say so. The usual paths, `/clickhouse/tables/{uuid}/{shard}` (built in) and `/clickhouse/tables/{database}/{table}` (the shipped `config.xml`), put tables next to each other and are not affected. With the second one, a table or database that is itself called `replicas` or `dropped` needs an explicit path.
 - A component of `T` is called `format`, or begins with `table-`, `dropping-`, `recovering-` or `abandoning-`. Its parent would look like a table. Safety does not depend on this rule, because other programs do not know it (see "Marker and own epoch" in section 5).
 - A component of `T` is called `replicas` or `dropped`. **Safety does depend on this.** For `T` = `/a/replicas/r`, the statement `SYSTEM DROP REPLICA 'r' FROM ZKPATH '/a'` would remove the whole table.
 
