@@ -9,6 +9,8 @@
 namespace DB::ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+    extern const int CANNOT_PARSE_ESCAPE_SEQUENCE;
+    extern const int CORRUPTED_DATA;
     extern const int UNKNOWN_FORMAT_VERSION;
 }
 
