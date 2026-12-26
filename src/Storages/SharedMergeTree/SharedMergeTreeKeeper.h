@@ -437,7 +437,7 @@ public:
     /// What Keeper shows about one replica.
     struct ReplicaStatus
     {
-        enum class State : Int8
+        enum class State : uint8_t
         {
             /// The record of the replica is damaged.
             Unknown = 0,

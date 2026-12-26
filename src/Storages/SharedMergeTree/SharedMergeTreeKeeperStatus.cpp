@@ -74,7 +74,7 @@ void findWhoHoldsCleaning(
         Strings paths{table.logPath(*oldest)};
         if (*oldest > 0)
             paths.push_back(table.logPath(*oldest - 1));
-        const auto reads = keeper.exists(paths);
+        auto reads = keeper.exists(paths);
         is_cleaned_up_to_oldest = exists(reads[0], paths[0]) && (paths.size() == 1 || !exists(reads[1], paths[1]));
     }
 
@@ -97,7 +97,7 @@ void findWhoHoldsCleaning(
 SharedMergeTreeKeeper::ReplicaStatuses SharedMergeTreeKeeper::readReplicas(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
 {
     /// Both at the same moment, so an epoch that no name refers to is not one that was created in between.
-    const auto lists = keeper.getChildren(Strings{tablePath() + "/members", tablePath() + "/epochs"});
+    auto lists = keeper.getChildren(Strings{tablePath() + "/members", tablePath() + "/epochs"});
 
     Strings paths;
     for (const auto & name : lists[0].names)
@@ -107,7 +107,7 @@ SharedMergeTreeKeeper::ReplicaStatuses SharedMergeTreeKeeper::readReplicas(zkuti
     UnorderedSetWithMemoryTracking<String> epochs_with_name;
     if (!paths.empty())
     {
-        const auto members = keeper.tryGet(paths);
+        auto members = keeper.tryGet(paths);
         for (size_t i = 0; i < paths.size(); ++i)
         {
             /// Dropped since then.
@@ -132,7 +132,7 @@ SharedMergeTreeKeeper::ReplicaStatuses SharedMergeTreeKeeper::readReplicas(zkuti
         if (!status.epoch.empty())
             paths.insert(paths.end(), {epochPath(status.epoch), activePath(status.epoch), alivePath(status.epoch), positionPath(status.epoch)});
 
-    const auto reads = keeper.tryGet(paths);
+    auto reads = keeper.tryGet(paths);
     /// The path can belong to the next table by now.
     if (!exists(reads[0], paths[0]) || reads[0].stat.czxid != joined.marker_czxid)
         throw Coordination::Exception::fromPath(Error::ZNONODE, paths[0]);
@@ -213,7 +213,7 @@ std::optional<Int64> SharedMergeTreeKeeper::findLogHead(zkutil::ZooKeeper & keep
         Strings paths{epochPath(joined.epoch)};
         for (const auto entry : entries)
             paths.push_back(logPath(entry));
-        const auto reads = keeper.exists(paths);
+        auto reads = keeper.exists(paths);
         if (!exists(reads[0], paths[0]) || reads[0].stat.czxid != joined.epoch_czxid)
             return {};
 
