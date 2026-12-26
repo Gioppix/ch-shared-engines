@@ -1,8 +1,10 @@
 #pragma once
 
+#include <Common/StringUtils.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <base/types.h>
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <string_view>
@@ -18,6 +20,11 @@ using Resolved = std::array<UInt64, 4>;
 using Extensions = VectorWithMemoryTracking<String>;
 
 void checkKeeperPath(std::string_view path);
+
+inline bool isValidPartitionID(std::string_view id)
+{
+    return !id.empty() && std::ranges::all_of(id, [](char c) { return isAlphaNumericASCII(c) || c == '-'; });
+}
 
 struct AttemptID
 {

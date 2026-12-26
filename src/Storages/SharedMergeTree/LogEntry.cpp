@@ -78,7 +78,8 @@ void checkEntry(const LogEntry & entry)
 {
     const auto & type = entry.type;
     checkType(type);
-    checkName(entry.replica);
+    checkUnique(entry.tokens, "duplicate token");
+    checkUnique(entry.forget_mutations, "duplicate forgotten mutation");
     auto id = AttemptID::parse(entry.id);
     require(id.epoch == entry.epoch, "log epoch");
     bool schema = type == "create" || type == "alter";
@@ -105,7 +106,7 @@ void checkEntry(const LogEntry & entry)
     require(entry.void_ranges.empty() || type == "drop" || type == "detach" || type == "replace" || type == "move out", "void");
     for (const auto & range : entry.void_ranges)
     {
-        checkName(range.partition);
+        require(isValidPartitionID(range.partition), "void partition");
         require(range.first <= range.last, "void");
     }
 
@@ -240,10 +241,11 @@ template <> struct Codec<Job>
         io.field("created", r.created);
         require(r.type == "merge" || r.type == "mutate", "job type");
         require(AttemptID::parse(r.uid).kind == 'm', "job uid");
-        checkName(r.target);
+        checkPartName(r.target);
+        checkUnique(r.inputs, "duplicate job input");
         require(!r.inputs.empty() && (r.type == "merge" || r.inputs.size() == 1), "job inputs");
         for (const auto & input : r.inputs)
-            checkName(input);
+            checkPartName(input);
     }
 };
 
@@ -256,6 +258,7 @@ template <> struct Codec<LogEntry>
         io.field("id", r.id);
         io.field("resolved", r.resolved[0], r.resolved[1], r.resolved[2], r.resolved[3]);
         io.field("replica", r.replica);
+        checkName(r.replica, io.userInputError());
         io.field("created", r.created);
         io.list("token", r.tokens);
         io.each("void", r.void_ranges, [](auto & row, auto & range) { row(range.partition, range.first, range.last); });

@@ -62,6 +62,8 @@ public:
 
         void cancel(zkutil::ZooKeeper & keeper);
 
+        /// True after an unused reservation was cancelled or Keeper rejected
+        /// the transaction. Only these cases permit deleting the identity object.
         bool wasRefused() const
         {
             return state == State::Refused;

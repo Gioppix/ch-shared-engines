@@ -187,6 +187,29 @@ TEST_F(SharedMergeTreeKeeperTest, CreateJoinInsert)
     EXPECT_EQ(allocate()->blockNumber(), 1);
 }
 
+TEST_F(SharedMergeTreeKeeperTest, InsertOptimizedBlock)
+{
+    auto insert = allocate();
+    auto change = insertEntry(insert->blockNumber());
+    auto & part = change.added.front().part;
+    part.name = "all_0_0_1";
+    EXPECT_EQ(insert->commit(change, 0), 1);
+    EXPECT_EQ(zk->get("/t/parts/all_0_0_1"), serializeRecord(part));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, InsertRequiresExactBlock)
+{
+    auto insert = allocate();
+    auto change = insertEntry(insert->blockNumber());
+    for (const auto * name : {"other_0_0_1", "all_0_1_1", "all_1_1_1", "all_0_0_2", "all_0_0_0_1"})
+    {
+        change.added.front().part.name = name;
+        EXPECT_THROW(insert->commit(change, 0), Exception);
+        EXPECT_TRUE(zk->exists(insert->fencePath()));
+        EXPECT_FALSE(insert->mayBeCommitted());
+    }
+}
+
 TEST_F(SharedMergeTreeKeeperTest, PartitionAndJobsStartTogether)
 {
     Coordination::Stat blocks;
@@ -207,6 +230,9 @@ TEST_F(SharedMergeTreeKeeperTest, PartitionAndJobsStartTogether)
     EXPECT_EQ(after.czxid, jobs.czxid);
     EXPECT_EQ(after.version, jobs.version + 1);
     EXPECT_THROW(table.jobsPath("a/b"), Exception);
+    EXPECT_THROW(table.jobsPath("p.q"), Exception);
+    EXPECT_THROW(table.blockNumbersPath("p.q"), Exception);
+    EXPECT_EQ(table.jobsPath("A-1"), "/t/jobs/A-1");
 }
 
 TEST_F(SharedMergeTreeKeeperTest, StaleMetadataRollsBackFenceRemoval)
@@ -234,13 +260,29 @@ TEST_F(SharedMergeTreeKeeperTest, CreateFenceIsUniqueEvenOnClonedMachines)
     ASSERT_THROW(other.createTable(*zk, createEntry(), second), Exception);
     EXPECT_TRUE(zk->exists(second.fencePath()));
     second.cancel(*zk);
+    EXPECT_TRUE(second.wasRefused());
     EXPECT_FALSE(zk->exists(second.fencePath()));
     auto stale = other.prepareCreate(*zk, createEntry(), first);
     EXPECT_THROW(other.prepareCreate(*zk, createEntry(), first), Exception);
     EXPECT_FALSE(other.resolveCreate(*zk, first));
+    EXPECT_FALSE(first.wasRefused());
     EXPECT_FALSE(zk->exists(first.fencePath()));
     EXPECT_THROW(zk->multi(stale), zkutil::KeeperMultiException);
     EXPECT_FALSE(zk->exists(other.tablePath()));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, CancelUnusedCreationAfterPathWasTaken)
+{
+    auto reservation = reserve();
+    auto other = anotherTable("/other", reservation);
+    createAnother("/other");
+    ASSERT_THROW(other.createTable(*zk, createEntry(), reservation), Coordination::Exception);
+    EXPECT_FALSE(reservation.wasRefused());
+    EXPECT_TRUE(zk->exists(reservation.fencePath()));
+    EXPECT_FALSE(other.resolveCreate(*zk, reservation));
+    EXPECT_TRUE(reservation.wasRefused());
+    EXPECT_FALSE(zk->exists(reservation.fencePath()));
+    EXPECT_THROW(other.prepareCreate(*zk, createEntry(), reservation), Exception);
 }
 
 TEST_F(SharedMergeTreeKeeperTest, RecoverCreateByRegistry)
@@ -823,10 +865,15 @@ TEST_F(SharedMergeTreeKeeperTest, ZeroUUIDCannotProveOwnership)
 {
     auto ordinary = owner;
     ordinary.table_uuid = String(32, '0');
-    zk->set(table.replicaPath("r1"), serializeRecord(ordinary));
+    auto damaged = serializeRecord(owner);
+    constexpr std::string_view key = "table uuid: ";
+    auto start = damaged.find(key);
+    ASSERT_NE(start, String::npos);
+    damaged.replace(start + key.size(), 32, ordinary.table_uuid);
+    zk->set(table.replicaPath("r1"), damaged);
     auto restarting = ordinary;
     restarting.epoch.clear();
-    EXPECT_EQ(table.dropReplica(*zk, "r1", restarting, closeEntry()), DropResult::NotOwner);
+    EXPECT_THROW(table.dropReplica(*zk, "r1", restarting, closeEntry()), Exception);
     restarting.epoch = table.newEpoch();
     auto close = closeEntry();
     EXPECT_THROW(table.join(*zk, restarting, record, JoinMode::Attach, &close), Exception);

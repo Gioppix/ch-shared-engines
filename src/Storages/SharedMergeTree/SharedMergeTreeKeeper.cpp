@@ -58,6 +58,13 @@ void checkComponent(std::string_view name)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid SharedMergeTree node name");
 }
 
+void checkPartition(std::string_view partition)
+{
+    checkComponent(partition);
+    if (!isValidPartitionID(partition))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid SharedMergeTree partition id");
+}
+
 Int64 suffix(std::string_view name, std::string_view prefix)
 {
     if (name.starts_with(prefix))
@@ -320,13 +327,13 @@ String SharedMergeTreeKeeper::mutationsPath() const
 
 String SharedMergeTreeKeeper::blockNumbersPath(const String & partition) const
 {
-    checkComponent(partition);
+    checkPartition(partition);
     return joinZooKeeperPath(tablePath(), "block_numbers", partition);
 }
 
 String SharedMergeTreeKeeper::jobsPath(const String & partition) const
 {
-    checkComponent(partition);
+    checkPartition(partition);
     return joinZooKeeperPath(tablePath(), "jobs", partition);
 }
 
@@ -422,7 +429,7 @@ void SharedMergeTreeKeeper::Creation::cancel(zkutil::ZooKeeper & keeper)
     auto code = keeper.tryRemove(fence);
     if (code != Error::ZOK && code != Error::ZNONODE)
         throw Coordination::Exception::fromPath(code, fence);
-    state = State::Absent;
+    state = State::Refused;
 }
 
 void SharedMergeTreeKeeper::checkCreation(const Creation & creation) const
@@ -847,12 +854,16 @@ Int64 SharedMergeTreeKeeper::Insert::commit(const LogEntry & entry, Int64 applie
 {
     if (state != State::Allocated || applied < -1)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid SharedMergeTree insert state or floor");
-    auto data = serializeRecord(entry);
-    if (entry.type != "insert" || entry.epoch != joined.epoch || !entry.tokens.empty())
+    if (entry.type != "insert" || entry.epoch != joined.epoch || entry.added.size() != 1 || !entry.tokens.empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an insert without deduplication for {}", epoch_path);
     const auto & part = entry.added.front().part;
-    if (part.name != MergeTreePartInfo(partition, block, block, 0).getPartNameV1() || !part.deps.empty())
+    /// With `optimize_on_insert`, `MergeTreeDataWriter` can merge the block
+    /// into a level-one part before it receives its block number.
+    auto info = MergeTreePartInfo::fromPartName(part.name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
+    if (info.getPartitionId() != partition || info.min_block != block || info.max_block != block || info.level > 1 || info.mutation
+        || !part.deps.empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Part {} does not match the insert fence {}", part.name, fence);
+    auto data = serializeRecord(entry);
     part.checkOwnKeys(incarnation, shards);
 
     auto table = zkutil::parentZooKeeperPath(marker);

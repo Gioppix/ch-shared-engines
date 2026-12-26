@@ -196,7 +196,7 @@ std::string_view RecordIO::ownIncarnation(const PartRecord & part)
 
 void RecordIO::checkRemovedPart(const RemovedPart & part)
 {
-    checkName(part.name);
+    checkPartName(part.name);
     auto id = AttemptID::parse(part.uid);
     require(!id.isFence(), "part uid");
     if (part.own_blobs == 0)
