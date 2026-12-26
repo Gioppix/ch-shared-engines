@@ -463,6 +463,8 @@ class AuditTest(unittest.TestCase):
         object_age=0,
         gc_seconds=0,
         allow_waiting=False,
+        expect_retained_drops=False,
+        upload=None,
         late_join=None,
         inverted=None,
         rewritten=None,
@@ -503,11 +505,15 @@ class AuditTest(unittest.TestCase):
         bucket = Mock(bucket="b")
         bucket.read.side_effect = lambda key, size=None: self.objects[key][:size]
         modified = now - timedelta(seconds=object_age)
-        bucket.inventory.return_value = ({k: (len(v), modified, "etag") for k, v in self.objects.items()}, {})
+        uploads = {(upload, "pending"): modified} if upload else {}
+        bucket.inventory.return_value = ({k: (len(v), modified, "etag") for k, v in self.objects.items()}, uploads)
         if changed:
             bucket.inventory.side_effect = [bucket.inventory.return_value, ({}, {})]
-        audit = Audit(KeeperSnapshot(client, ROOT), bucket, {"test"}, "", gc_seconds, allow_waiting)
-        with redirect_stdout(StringIO()), patch("reconcile.time.time", return_value=now.timestamp()):
+        audit = Audit(
+            KeeperSnapshot(client, ROOT), bucket, {"test"}, "", gc_seconds, allow_waiting, expect_retained_drops
+        )
+        self.output = StringIO()
+        with redirect_stdout(self.output), patch("reconcile.time.time", return_value=now.timestamp()):
             status = audit.run()
         return status, "\n".join(audit.errors)
 
@@ -1313,6 +1319,68 @@ class AuditTest(unittest.TestCase):
         self.assertIn("live marker", self.audit()[1])
         self.nodes[f"/t/table-{EPOCH}"] = self.nodes.pop(f"/t/table-{INC}")
         self.assertEqual(self.audit(), (0, ""))
+
+    def test_retained_drops(self):
+        # A live table and two earlier incarnations at the same path.
+        self.assertEqual(self.audit(expect_retained_drops=True), (0, ""))
+        self.assertTrue(self.output.getvalue().startswith("retained incarnations=0 objects=0 bytes=0\n"))
+        retained = []
+        for inc in ("d" * 32, "e" * 32):
+            self.nodes[f"/root/dropped_tables/{inc}"] = self.nodes[f"/root/tables/{INC}"].replace(INC, inc)
+            marker = TABLE.replace(INC, inc)
+            self.objects[marker] = self.objects[TABLE].replace(INC.encode(), inc.encode())
+            retained.append((inc, marker))
+        data = f"00/{inc}/{CREATOR}/i9/0"
+        self.objects[data] = b"old"
+        retained.append((inc, data))
+        self.assertIn(f"orphan {data}", self.audit()[1])
+        self.assertNotIn("retained", self.output.getvalue())
+        self.assertEqual(self.audit(expect_retained_drops=True), (0, ""))
+        total = sum(len(self.objects[key]) for _, key in retained)
+        self.assertEqual(
+            self.output.getvalue().splitlines(),
+            [f"not deleted {owner} {key} bytes={len(self.objects[key])}" for owner, key in sorted(retained)]
+            + [
+                f"retained incarnations=2 objects=3 bytes={total}",
+                "tables=3 parts=1 refs=0 objects=5 uploads=0 errors=0",
+            ],
+        )
+        for extra in (
+            "01" + data[2:],
+            data + "0",
+            data.replace(inc, "f" * 32),
+            data.replace(CREATOR, EPOCH),
+            BLOB.replace("i0", "i1"),
+            marker + ".extra",
+        ):
+            with self.subTest(extra=extra), patch.dict(self.objects, {extra: b"x"}):
+                self.assertIn(f"orphan {extra}", self.audit(expect_retained_drops=True)[1])
+        for key in (data.replace("i9", f"i{1 << 64}"), data[:-1] + str(1 << 64)):
+            with patch.dict(self.objects, {key: b"x"}), self.assertRaisesRegex(ValueError, "out of range"):
+                self.audit(expect_retained_drops=True)
+        self.assertIn("orphan multipart", self.audit(expect_retained_drops=True, upload=data)[1])
+        self.objects.pop(BLOB)
+        self.assertIn("missing blob", self.audit(expect_retained_drops=True)[1])
+
+    def test_retention_requires_completed_drop(self):
+        for option in ({"gc_seconds": 1}, {"allow_waiting": True}):
+            with self.assertRaisesRegex(ValueError, "expected retention"):
+                self.audit(expect_retained_drops=True, **option)
+        self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(f"/root/tables/{INC}")
+        self.assertIn("live marker", self.audit(expect_retained_drops=True)[1])
+        self.nodes.pop(f"/t/table-{INC}")
+        with (
+            patch.dict(self.nodes, {f"/t/dropping-{INC}": IDENTITY}),
+            self.assertRaisesRegex(ValueError, "unfinished"),
+        ):
+            self.audit(expect_retained_drops=True)
+        with patch.dict(self.objects, {TABLE: self.objects[TABLE].replace(EPOCH.encode(), CREATOR.encode())}):
+            with self.assertRaisesRegex(ValueError, "identity mismatch"):
+                self.audit(expect_retained_drops=True)
+        self.objects.pop(TABLE)
+        self.assertIn("orphan", self.audit(expect_retained_drops=True)[1])
+        self.objects.pop(BLOB)
+        self.assertIn("missing table marker", self.audit(expect_retained_drops=True)[1])
 
     def test_join_after_cleaning(self):
         self.nodes.pop("/t/parts/p_1_1_1")
