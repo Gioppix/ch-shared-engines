@@ -1,7 +1,9 @@
 -- nobody gets an old state instead of the newest one
 (CORRUPTED_DATA)
 (CORRUPTED_DATA)
--- a query that does not ask for the newest state gets the last one
+-- the replica of the inserts cannot show them
+(CORRUPTED_DATA)
+-- a replica that has inserted nothing gets the last state if it does not ask for the newest one
 1
 -- the replicas go on when the entry is back
 4
