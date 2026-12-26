@@ -25,9 +25,11 @@ trap disable_failpoints EXIT
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
 
+# Without deduplication. An entry of the log that is put back by hand is newer than the next one, and the audit compares the tokens
+# with the order of the entries.
 function sql()
 {
-    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --deduplicate_insert disable -q "$1" 2>&1
 }
 
 function expect()
