@@ -148,6 +148,8 @@ wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDa
 sql "INSERT INTO t VALUES (1)"
 
 echo "-- also for a new epoch if it did not get the reply that creates it"
+# The failpoints below work for all tables of the server, and the ones of other tests have to join again, too.
+wait_for "SELECT count() = 0 FROM system.replicas WHERE zookeeper_exception LIKE '%for lack of memory%' OR zookeeper_exception LIKE '%has expired%'"
 sql "DETACH TABLE t"
 sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
 sql "SYSTEM ENABLE FAILPOINT smt_join_lose_reply"

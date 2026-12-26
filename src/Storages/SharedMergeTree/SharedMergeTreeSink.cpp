@@ -36,6 +36,7 @@ namespace ProfileEvents
     extern const Event DuplicatedInsertedBlocks;
     extern const Event DuplicationElapsedMicroseconds;
     extern const Event SelfDuplicatedAsyncInserts;
+    extern const Event SharedMergeTreeSmallFilesLeftOutOfLongLog;
 }
 
 namespace DB
@@ -274,13 +275,19 @@ void SharedMergeTreeSink::finishDelayedParts()
         Stopwatch watch;
         {
             ProfileEventsScope counters_scope(&new_part.counters);
+            UInt64 max_bytes = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log];
+            if (max_bytes != 0 && storage.updater->isLogTooLongForSmallFiles())
+            {
+                ProfileEvents::increment(ProfileEvents::SharedMergeTreeSmallFilesLeftOutOfLongLog);
+                max_bytes = 0;
+            }
+
             /// Each time the rows of at least one token are removed.
             while (true)
             {
                 if (query_status)
                     query_status->checkTimeLimit();
 
-                const UInt64 max_bytes = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log];
                 SharedMergeTreePartAttempt::keepSmallFiles(*new_part.temp_part->part, std::min(max_bytes, max_bytes_of_small_files_in_entry));
                 new_part.temp_part->finalize();
                 new_part.temp_part->part->getDataPartStorage().commitTransaction();
@@ -373,6 +380,7 @@ void SharedMergeTreeSink::removeKnownDuplicates(std::vector<NewPart> & new_parts
         if (existing_set.empty())
             return;
 
+        bool has_duplicates = false;
         for (size_t i = 0; i < new_parts.size(); ++i)
         {
             if (std::ranges::none_of(tokens[i], [&](const auto & token) { return existing_set.contains(token); }))
@@ -381,7 +389,11 @@ void SharedMergeTreeSink::removeKnownDuplicates(std::vector<NewPart> & new_parts
             if (!view)
                 return;
             duplicates[i] = getDuplicates(*view);
+            has_duplicates |= !duplicates[i].empty();
         }
+        /// Once for all partitions, because the log is read after the last look at the tokens.
+        if (has_duplicates)
+            waitForDuplicates(joined, retries);
     });
 
     for (size_t i = 0; i < new_parts.size(); ++i)
@@ -403,10 +415,11 @@ std::optional<SharedMergeTreeSink::TokenView> SharedMergeTreeSink::readTokens(
         retries.setUserError(Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The replica has lost its epoch {}", joined->epoch.epoch));
         return {};
     }
+    return view;
+}
 
-    if (getDuplicates(view).empty())
-        return view;
-
+bool SharedMergeTreeSink::waitForDuplicates(const SharedMergeTreeSession::JoinedPtr & joined, ZooKeeperRetriesControl & retries) const
+{
     try
     {
         const auto query_status = context->getProcessListElement();
@@ -422,9 +435,9 @@ std::optional<SharedMergeTreeSink::TokenView> SharedMergeTreeSink::readTokens(
         if (e.code() != ErrorCodes::TABLE_IS_READ_ONLY)
             throw;
         retries.setUserError(e);
-        return {};
+        return false;
     }
-    return view;
+    return true;
 }
 
 bool SharedMergeTreeSink::removeDuplicates(NewPart & new_part, const Strings & duplicates) const
@@ -568,9 +581,12 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
                     throw Exception(ErrorCodes::LOGICAL_ERROR,
                         "The part {} ({}) has a deduplication token, although each request to insert it had no effect", part->name, uid);
                 }
-                duplicates = getDuplicates(view);
-                if (!duplicates.empty())
+                if (auto new_duplicates = getDuplicates(view); !new_duplicates.empty())
+                {
+                    if (waitForDuplicates(joined, retries))
+                        duplicates = std::move(new_duplicates);
                     return;
+                }
             }
 
             sequence = send(new_part, *joined, record, small_files, tokens, view, insert);
