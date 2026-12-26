@@ -202,7 +202,9 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
     entry.replica = storage.session->getIdentity().replica;
     entry.created = time(nullptr);
     entry.removed = selected.removed;
-    entry.added.push_back({selected.attempt->makeRecord(*new_part), {}});
+    auto & added = entry.added.emplace_back();
+    added.part = selected.attempt->makeRecord(*new_part);
+    added.small_files = selected.attempt->takeSmallFiles(*new_part, added.part);
     entry.resolved = joined.attempts->getResolved();
     return entry;
 }
@@ -222,6 +224,7 @@ void SharedMergeTreeMergeTask::checkEntry(const LogEntry & entry) const
 void SharedMergeTreeMergeTask::commit()
 {
     new_part = merge_task->takeResultPart();
+    selected.attempt->keepSmallFiles(*new_part, *storage.getSettings());
     new_part->getDataPartStorage().commitTransaction();
     StorageSharedMergeTree::moveToFinalDirectory(*new_part, selected.attempt->uid());
 
