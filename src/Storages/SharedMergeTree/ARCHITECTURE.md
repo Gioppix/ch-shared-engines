@@ -466,9 +466,13 @@ A sweep runs once a day while the table is written to, and for a quiet period of
 | Open a part | nothing if the log entry has the small files. Otherwise one ranged `GET` of the head (packed) or of the manifest (full) |
 | Many parts at once | own pool for IO. Its size does not depend on CPU threads |
 | Prune before opening | the record holds rows, bytes, partition value and min/max of the partition key |
-| Primary index | loaded on first use from the cached head. Loading for many parts runs in parallel on the same pool |
+| Primary index and marks | for a **new** part the replica loads the whole head in the background as soon as it learns about the part, on the same IO pool. A part that is still missing when a query arrives is loaded there too, for all parts of the query at once |
 | Data | the filesystem cache of the disk, prefetching and range reads as for any S3 disk |
 | Restart | heads and manifests come from the filesystem cache on local disk, if it survived |
+
+**Waiting for object storage must not use up CPU limits.** Threads that load indexes only wait. Today three limits meant for CPU and memory hold them back: `max_threads`, the slots of `use_concurrency_control` and `max_threads_min_free_memory_per_thread`. Measured on 2026-12-26 on a busy machine with 4 CPUs: a cold point lookup over 1,000 packed parts, one `GET` of 26 ms for each, took 4.5 s with 8 threads, 2.2 s with 64 threads without concurrency control, and about 0.1 s hot. So index loading runs on the IO pool, outside these limits, and has its own limit for memory.
+
+Loading heads in the background costs one `GET` for each new part and replica. A join does not do it for the whole table, only for parts that queries need. `prewarm_primary_key_cache` and `prewarm_mark_cache` control it, and are on by default for this engine.
 
 **After a merge.** The merged part is a new blob, and cold on every replica. Today this includes the replica that merged, unless the disk **and** the default profile of the server enable write-through. `SharedMergeTree` decides this itself through a table setting: the writer fills its cache while writing, without depending on the profile. For the others, a replica may apply a merge entry late: it keeps reading the sources, warms the merged part, then switches. Meanwhile it reports the entry in `in_use`, so nothing is deleted. This is allowed only if the merge kept every row (no TTL, and no engine that combines rows), only while no later entry consumes the merged part, and for a limited time. A read with a fence (`SYSTEM SYNC REPLICA` or sequential consistency) switches first. It is a later milestone.
 
@@ -482,7 +486,8 @@ Counts from the design, for one partition and a packed part. To be verified by c
 |---|---|---|
 | Insert | 1 `PUT` (multipart when large) | 1 read of the tokens, 2 writes, of which 1 after the upload |
 | Insert that is a duplicate | 0 | 1 read, 1 `sync`, 1 multi-read |
-| New part on another replica | 0, or 1 `GET` without small files in the entry | 1 notification, 1 read, 1 `exists` with a new watch |
+| New part on another replica, until it is visible | 0, or 1 `GET` without small files in the entry | 1 notification, 1 read, 1 `exists` with a new watch |
+| Index and marks of a new part, in the background | 1 `GET` for each replica, together with the open if that needs one | 0 |
 | Merge | reads of the sources, 1 `PUT` | 1 assignment, 1 commit |
 | Position of a replica | 0 | at most 1 write for each period, only if entries wait for cleaning or a discard is pending |
 | Cleaning cycle | bulk deletes | 1 write, and 1 multi for each group of entries |
