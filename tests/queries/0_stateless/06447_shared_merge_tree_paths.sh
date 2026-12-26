@@ -98,19 +98,15 @@ expect BAD_ARGUMENTS create inner "$path/replicated/inner" 1
 sql "DROP TABLE replicated SYNC"
 sql "SELECT is_readonly, total_replicas, active_replicas FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
 
-# The object does not fit, so the replica does not join. As after a restart, it does not know the epoch of its name, which can
-# also belong to a copy of the server.
-function attach_without_joining()
-{
-    sql "DETACH TABLE $1"
-    replace_object "replaceOne(base64Decode('$data'), 'shards: 16', 'shards: 32')"
-    sql "ATTACH TABLE $1"
-    sql "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '$1'"
-}
+# As after a restart, a table that was attached and has not joined does not know whether the epoch of its name is its own one.
+# It can also belong to a copy of the server.
 echo "-- a table that has not joined is dropped, and the name has a connection: it stays"
 epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/empty/members' AND name = '1'")
 active=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/empty/epochs/$epoch' AND name = 'active'")
-attach_without_joining t
+sql "DETACH TABLE t"
+replace_object "replaceOne(base64Decode('$data'), 'shards: 16', 'shards: 32')"
+sql "ATTACH TABLE t"
+sql "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
 keeper "create '$path/empty/epochs/$epoch/active' '$active'"
 sql "DROP TABLE t SYNC"
 sql "SELECT name, value LIKE '%$epoch%' FROM system.zookeeper WHERE path = '$path/empty/members'"
@@ -119,10 +115,14 @@ keeper "rm '$path/empty/epochs/$epoch/active'"
 replace_object "base64Decode('$data')"
 create other "$path/empty" 2
 sql "SYSTEM DROP REPLICA '1' FROM TABLE other"
-echo "-- without a connection, the name goes, and the table with the last one"
-attach_without_joining other
+
+echo "-- it has tried to join in vain, and the name has no connection: the name goes, and the table with the last one"
+sql "DETACH TABLE other"
+sql "SYSTEM ENABLE FAILPOINT smt_join_throw_before_request"
+sql "ATTACH TABLE other"
+sql "SELECT is_readonly, zookeeper_exception LIKE '%before the request to join%' FROM system.replicas WHERE database = currentDatabase() AND table = 'other'"
 sql "DROP TABLE other SYNC"
-replace_object "base64Decode('$data')"
+sql "SYSTEM DISABLE FAILPOINT smt_join_throw_before_request"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'empty'"
 
 echo "-- the default path contains the UUID of the table"

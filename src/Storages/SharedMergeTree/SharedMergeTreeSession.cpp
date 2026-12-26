@@ -48,6 +48,7 @@ namespace FailPoints
 {
     extern const char smt_create_table_throw_after_join[];
     extern const char smt_drop_replica_pause_before_removal[];
+    extern const char smt_join_throw_before_request[];
     extern const char smt_drop_table_throw_before_cleanup[];
 }
 
@@ -439,6 +440,11 @@ void SharedMergeTreeSession::join(
     /// Before the request is sent, because its reply can be lost.
     own_epochs.insert(epoch);
 
+    fiu_do_on(FailPoints::smt_join_throw_before_request,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the request to join is sent");
+    });
+
     /// Otherwise the name would look connected as long as the session of this server lives, and nobody could take it.
     /// The request can have succeeded although `table->join` throws, so this begins before the call. It ends only when this
     /// object has the epoch.
@@ -759,6 +765,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
         return;
 
     auto keeper = getKeeper();
+    bool had_connection = false;
     std::optional<Int32> inactive_cversion;
     size_t retries = 0;
     while (true)
@@ -795,14 +802,15 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
         {
             /// After a restart, this process does not know its epoch, and the identity shows whose name it is. But a copy of
             /// this server has the same identity, and dropping the table here must not drop it there. The copy has the name
-            /// if this process had an epoch of its own, if the epoch is not the one of the first look, or if its owner lives.
-            bool is_copy = !own_epochs.empty() || !mayTakeBack(epoch);
-            if (!is_copy && opened.member_open && inactive_cversion != opened.member_cversion)
+            /// if the epoch is not the one of the first look, because a name never goes back to an earlier epoch, or if the
+            /// owner of the epoch lives. If the epoch was closed, nobody uses it.
+            bool is_copy = !mayTakeBack(epoch) || (opened.member_open && inactive_cversion && inactive_cversion != opened.member_cversion);
+            if (!is_copy && opened.member_open && !inactive_cversion)
             {
                 if (opened.member_active)
                 {
-                    /// It can also be the session of this server from before the restart, which expires now.
-                    is_copy = !waitForDisconnect(*keeper, *opened.table, epoch, check_cancelled);
+                    /// It can also be the session of this server from before the restart. That one expires and never comes back.
+                    is_copy = std::exchange(had_connection, true) || !waitForDisconnect(*keeper, *opened.table, epoch, check_cancelled);
                     if (!is_copy)
                         continue;
                 }
