@@ -138,6 +138,7 @@ SharedMergeTreeSession::Identity getIdentity(const TableZnodeInfo & info, const 
         .server = getHexUIntLowercase(ServerUUID::get().toUnderType()),
         .table_uuid = getHexUIntLowercase(table_id.uuid.toUnderType()),
         .host = getFQDNOrHostName(),
+        .data_directory = SharedMergeTreeSession::getDataDirectoryID(context->getPath()),
     };
 }
 
@@ -371,7 +372,7 @@ void StorageSharedMergeTree::startup()
     session->start();
 }
 
-void StorageSharedMergeTree::shutdown(bool)
+void StorageSharedMergeTree::shutdown(bool is_drop)
 {
     std::lock_guard lock(shutdown_mutex);
     shutdown_called = true;
@@ -381,6 +382,9 @@ void StorageSharedMergeTree::shutdown(bool)
         session->stop();
     if (updater)
         updater->stop();
+    /// Leaving the table closes the epoch too, and while it is open, nobody can take the name in between.
+    if (session)
+        session->disconnect(/*close_epoch=*/ !is_drop && updater && !updater->isAnyPartInUse());
 
     stopOutdatedAndUnexpectedDataPartsLoadingTask();
     background_operations_assignee.finish();
@@ -668,10 +672,14 @@ std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr> StorageShare
     {
         auto res = getPossiblySharedVisibleDataPartsRanges(local_context);
         if (generation == updater->getUnopenedGeneration())
+        {
+            updater->checkReadable();
             return res;
+        }
     }
 
     auto parts = updater->getOpenedParts(check_cancelled);
+    updater->checkReadable();
     auto ranges = std::make_shared<const RangesInDataParts>(parts);
     return {std::move(ranges), std::make_shared<const DataPartsVector>(std::move(parts))};
 }

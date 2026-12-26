@@ -735,14 +735,36 @@ void SharedMergeTreePartsUpdater::waitForQuery(bool sequential_consistency, cons
     else
         waitForEntry(acknowledged, check_cancelled);
 
-    if (!isReadable())
-        throwNotCurrent();
+    checkReadable();
 }
 
 bool SharedMergeTreePartsUpdater::isReadable() const
 {
     std::lock_guard lock(state_mutex);
     return readable;
+}
+
+void SharedMergeTreePartsUpdater::checkReadable() const
+{
+    if (!isReadable())
+        throwNotCurrent();
+}
+
+bool SharedMergeTreePartsUpdater::isAnyPartInUse() const
+{
+    /// The list that queries share holds each part too. The end of this lock drops it.
+    {
+        auto lock = storage.lockParts();
+    }
+
+    auto lock = storage.readLockParts();
+    std::lock_guard opening_lock(opening_mutex);
+    return std::ranges::any_of(storage.data_parts_by_info, [&](const auto & part)
+    {
+        const auto it = parts.find(part->info);
+        const bool is_tracked = it != parts.end() && it->second->part == part;
+        return part.use_count() > (is_tracked ? 2 : 1);
+    });
 }
 
 MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(const CheckCancelled & check_cancelled)
