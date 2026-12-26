@@ -1,6 +1,7 @@
 #include <base/pathToString.h>
 #include <Storages/ColumnSize.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/IMergeTreeDataPartInfoForReader.h>
 #include <Storages/MergeTree/PrimaryIndexLoader.h>
 #include <Storages/MergeTree/MergeTreeDataPartCompact.h>
@@ -64,6 +65,7 @@
 #include <Storages/StorageReplicatedMergeTree.h>
 #include <base/JSON.h>
 #include <base/getThreadId.h>
+#include <base/scope_guard.h>
 
 #include <unordered_set>
 
@@ -1984,12 +1986,24 @@ void IMergeTreeDataPart::setEstimates(const Estimates & new_estimates)
     estimates_complete = true;
 }
 
+/// The beginning of a packed archive stays in memory from opening the part until its metadata is loaded, see `PackedPartHead`.
+/// Whatever opens an existing part and keeps it has to call this, also if it does not load all metadata.
+/// The metric `PackedPartHeadBytes` shows if a part was forgotten.
+static void releasePackedPartHead(IMergeTreeDataPart & part)
+{
+    if (auto * packed_storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&part.getDataPartStorage()))
+        packed_storage->releaseHead();
+}
+
 void IMergeTreeDataPart::loadColumnsChecksumsIndexes(bool require_columns_checksums, bool check_consistency, bool load_metadata_version)
 {
     /// Memory should not be limited during ATTACH TABLE query.
     /// This is already true at the server startup but must be also ensured for manual table ATTACH.
     /// Motivation: memory for index is shared between queries - not belong to the query itself.
     ServerOwnedMemoryScope temporarily_disable_memory_tracker;
+
+    /// All small files are read below. Projections have archives and heads of their own.
+    SCOPE_EXIT({ releasePackedPartHead(*this); });
 
     /// Long-lived per-part metadata (columns substreams, checksums, index granularity, patch part
     /// index, primary index, per-column sizes, partition / minmax index, TTL infos, projections)
@@ -2207,6 +2221,9 @@ void IMergeTreeDataPart::loadProjections(
 
                 try
                 {
+                    /// For the metadata alone, and for an exception before the metadata is loaded.
+                    SCOPE_EXIT({ releasePackedPartHead(*part); });
+
                     part->modification_time = part->getDataPartStorage().getLastModified().epochTime();
 
                     if (only_metadata)
@@ -2989,6 +3006,9 @@ void IMergeTreeDataPart::loadChecksums(bool require)
 
 void IMergeTreeDataPart::loadRowsCountFileForUnexpectedPart()
 {
+    /// Nothing else is read from an unexpected part, and all of them are in memory at once.
+    SCOPE_EXIT({ releasePackedPartHead(*this); });
+
     if (storage.format_version >= MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING || part_type == Type::Compact || parent_part)
     {
         if (auto buf = readFileIfExists("count.txt"))

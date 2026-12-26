@@ -40,6 +40,7 @@ namespace ErrorCodes
     extern const int NOT_IMPLEMENTED;
     extern const int NOT_INITIALIZED;
     extern const int FILE_DOESNT_EXIST;
+    extern const int CORRUPTED_DATA;
 }
 
 DataPartStorageOnDiskPacked::DataPartStorageOnDiskPacked(
@@ -48,11 +49,13 @@ DataPartStorageOnDiskPacked::DataPartStorageOnDiskPacked(
     std::string part_dir_,
     DiskTransactionPtr transaction_,
     const ReadSettings & read_settings_,
-    bool initialize)
+    bool initialize,
+    const PackedPartHead & head_)
     : DataPartStorageOnDiskBase(std::move(volume_), std::move(root_path_), std::move(part_dir_), std::move(transaction_))
+    , head_size_to_try(head_.size_to_try)
 {
     if (initialize)
-        resetReader(read_settings_);
+        resetReader(read_settings_, head_);
     if (transaction)
         resetWriterFromTransaction();
 }
@@ -62,12 +65,14 @@ DataPartStorageOnDiskPacked::DataPartStorageOnDiskPacked(
     std::string root_path_,
     std::string part_dir_,
     const ReadSettings & read_settings_,
-    bool initialize_)
+    bool initialize_,
+    const PackedPartHead & head_)
     : DataPartStorageOnDiskBase(std::move(volume_), std::move(root_path_), std::move(part_dir_))
+    , head_size_to_try(head_.size_to_try)
 {
     auto component_guard = Coordination::setCurrentComponent("DataPartStorageOnDiskPacked::DataPartStorageOnDiskPacked");
     if (initialize_)
-        resetReader(read_settings_);
+        resetReader(read_settings_, head_);
 }
 
 MutableDataPartStoragePtr DataPartStorageOnDiskPacked::create(
@@ -78,7 +83,9 @@ MutableDataPartStoragePtr DataPartStorageOnDiskPacked::create(
 
 MutableDataPartStoragePtr DataPartStorageOnDiskPacked::getProjection(const std::string & name, bool use_parent_transaction) // NOLINT
 {
-    auto projection = std::shared_ptr<DataPartStorageOnDiskPacked>(new DataPartStorageOnDiskPacked(volume, pathToGenericString(pathFromString(root_path) / pathFromString(part_dir)), name, use_parent_transaction ? transaction : nullptr, getReadSettings()));
+    PackedPartHead projection_head;
+    projection_head.size_to_try = head_size_to_try;
+    auto projection = std::shared_ptr<DataPartStorageOnDiskPacked>(new DataPartStorageOnDiskPacked(volume, pathToGenericString(pathFromString(root_path) / pathFromString(part_dir)), name, use_parent_transaction ? transaction : nullptr, getReadSettings(), true, projection_head));
     if (projection->writer && temporary_data_for_transaction)
     {
         projection->temporary_data_for_transaction = temporary_data_for_transaction;
@@ -727,7 +734,7 @@ void DataPartStorageOnDiskPacked::copyInvalidatedSystemColumnsFile(
     write_buf->finalize();
 }
 
-void DataPartStorageOnDiskPacked::resetReader(const ReadSettings & read_settings)
+void DataPartStorageOnDiskPacked::resetReader(const ReadSettings & read_settings, const PackedPartHead & known_head)
 {
     /// The reader caches only the archive index, which is path-independent: a rename or move does
     /// not change the offsets inside data.packed, and reads resolve the archive's current location
@@ -737,9 +744,49 @@ void DataPartStorageOnDiskPacked::resetReader(const ReadSettings & read_settings
     if (reader.get())
         return;
 
+    auto disk = volume->getDisk();
     auto data_path = getRelativeDataPath();
-    if (volume->getDisk()->existsFile(data_path))
-        reader.set(std::make_unique<const PackedFilesReader>(volume->getDisk(), data_path, read_settings));
+    if (!disk->existsFile(data_path))
+        return;
+
+    const bool is_exact = known_head.data || known_head.exact_size;
+    if (!is_exact && (!known_head.size_to_try || !disk->isRemote()))
+    {
+        reader.set(std::make_unique<const PackedFilesReader>(disk, data_path, read_settings));
+        return;
+    }
+
+    const size_t archive_size = disk->getFileSize(data_path);
+    auto new_head = known_head.data;
+    if (!new_head)
+    {
+        size_t size = known_head.exact_size.value_or(known_head.size_to_try);
+        if (is_exact)
+        {
+            if (size > archive_size)
+                throw Exception(ErrorCodes::CORRUPTED_DATA,
+                    "The packed archive {} has {} bytes, but its first {} bytes are expected", data_path, archive_size, size);
+        }
+        else
+        {
+            size = std::min(size, archive_size);
+
+            /// The whole small part takes about as long as its head, and with a filesystem cache the first query then
+            /// finds the data on the local disk.
+            static constexpr size_t max_size_to_read_whole = 1024 * 1024;
+            if (archive_size <= max_size_to_read_whole && read_settings.enable_filesystem_cache && disk->supportsCache())
+                size = archive_size;
+        }
+        new_head = PackedFilesHead::read(disk, data_path, read_settings, size);
+    }
+
+    reader.set(std::make_unique<const PackedFilesReader>(disk, data_path, archive_size, read_settings, std::move(new_head), is_exact));
+}
+
+void DataPartStorageOnDiskPacked::releaseHead()
+{
+    if (auto current_reader = reader.get())
+        current_reader->releaseHead();
 }
 
 std::shared_ptr<const PackedFilesReader> DataPartStorageOnDiskPacked::getSkipIndicesPackedReader() const
