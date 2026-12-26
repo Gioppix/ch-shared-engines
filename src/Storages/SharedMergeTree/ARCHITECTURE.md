@@ -146,6 +146,7 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/closed_epochs/<e>` | persistent | epochs that wait for sweeps |
 | `T/detached/<uid>` | persistent | record of a detached part |
 | `T/retired/<uid>` | persistent | retired parts whose blobs are still referenced |
+| `T/cleaning` | persistent, never deleted | log entries and retired uids whose blobs may already be partly deleted |
 | `T/recovery` | persistent | position up to which the table can be recovered from object storage (section 19) |
 | `<root>/refs/<owner uid>/<referrer uid>` | persistent | blob sharing between parts |
 | `<root>/tables/<incarnation>` | persistent | every existing table: `T`, bucket and prefix, number of shards |
@@ -346,7 +347,7 @@ The cleaner evaluates this in one session, and reads positions and refs only aft
 
 Being unreachable is permanent. So a cleaner may pause for any time between the check and the delete. The lease on cleaning avoids duplicate work and has no role in safety.
 
-Steps: delete the blobs of the uid, the manifest last. Then one multi removes `refs/<d>/<uid>` for each `d` in its `deps` and the log entry. If the uid is still referenced, its record moves to `retired/<uid>` instead, and is checked again later. Each step can be repeated after a crash.
+Steps: record the entries and uids of this cycle in the node `T/cleaning`, with one versioned write. Only then delete the blobs of each uid, the manifest last. Then one multi removes `refs/<d>/<uid>` for each `d` in its `deps` and the log entry. If the uid is still referenced, its record moves to `retired/<uid>` instead, and is checked again later. Each step can be repeated after a crash.
 
 Entries without removed records are deleted once every open epoch has passed them.
 
@@ -551,9 +552,11 @@ Objects under `<disk prefix>/recovery/<incarnation>/`. None is ever rewritten.
 
 A log entry must therefore describe its change completely: `ALTER` contains the new schema, a mutation its commands and block numbers, a drop its watermark, an insert its tokens. A new base is folded from the last base and the deltas, not read from Keeper, so comparing the two is a real test.
 
-**Resolved mark.** A process knows the lowest counter among its attempts that are neither committed nor abandoned. Each of its log entries carries that number. A base keeps, for **every** epoch the table ever had, the highest mark, whether the epoch is closed, and the committed uids at or above the mark. That is one short line for each start of a replica, and it is never forgotten.
+**Resolved mark.** The mark of a process is the lowest counter it has given out whose attempt is not proven committed or abandoned. An attempt enters this set in the same critical section that gives out its counter, and an attempt with unknown outcome stays in it. Each log entry carries the mark at the time it was sent. All commits below that mark then have earlier entries, so a state that contains the entry contains them too. A base keeps, for **every** epoch the table ever had, the highest mark, whether the epoch is closed, and the committed uids at or above the mark. That is one short line for each start of a replica, and it is never forgotten.
 
 This closes a gap: the blob of an insert that was committed, dropped and cleaned can appear again when a delayed duplicate `PUT` lands. By then no removal record is left. But its counter is below the mark, or it is listed as committed, so recovery does not offer it.
+
+"Resolved" always means *according to the recovered state*. An attempt that was abandoned at or above the mark is not recorded, so recovery may offer its blob if it still exists. That is allowed: it was never acknowledged, no statement removed it, and the operator decides. The opposite mistake, a mark that is too high, would hide an acknowledged insert, and I27 forbids it.
 
 Any replica may write a delta. Normally the holder of the cleaning lease does:
 
@@ -619,8 +622,9 @@ A joining replica may read `segment` objects instead of single parts: list the n
 | I22 | The recoverable state equals the fold of the log up to its position, and the position never decreases. |
 | I23 | An acknowledged statement other than an insert is contained in the recoverable state. |
 | I24 | At most one incarnation takes over another. After a claim, the old side neither deletes a blob that the recovered state names nor releases a reference it needs. |
-| I25 | Recovery attaches only what the state contains. Everything else is offered as detached, comes from an insert that was not resolved at the recovery position, and was not removed by any acknowledged statement. |
+| I25 | Recovery attaches only what the state contains. Everything else is offered as detached, comes from an insert that the state shows neither as committed nor as below the mark, and was not removed by any acknowledged statement. It may be an insert that failed. |
 | I26 | `CREATE` with a path that can be recovered fails instead of creating an empty table. |
+| I27 | Completeness: each acknowledged insert that is not in the state, and whose rows no acknowledged statement removed, is offered. |
 
 **Not protected:** loss of the bucket. Inserts that servers with a returned old Keeper accept before they see the claim: they stay in the old incarnation and can be read from its blobs.
 
@@ -658,7 +662,7 @@ Text, in the style of the log entries of `ReplicatedMergeTree`: the first line i
 | `head` | two lengths: end of the small metadata files, end of marks and primary index |
 | `own blobs` | number of blobs of this uid, the manifest included |
 | `blob` | repeated: object key without the disk prefix, size, file name |
-| `manifest` | object key, size; instead of `blob`. The object has the `blob` lines, followed by the small files |
+| `manifest` | object key, size; instead of `blob`. Format below |
 | `dep` | repeated: uid, incarnation of another owner |
 
 Required: all except `minmax` (absent without a partition key), `blob` and `manifest` (exactly one kind of them), and `dep`.
@@ -672,8 +676,8 @@ Required: all except `minmax` (absent without a partition key), `blob` and `mani
 | `metadata`, `columns`, `metadata version` | the full new schema |
 | `mutation` | id and the full content of the mutation entry |
 | `remove` | repeated: part name, uid, `own blobs`, then the uid of each `dep` as further fields |
-| `detach` | repeated: like `add`, for a record that goes to `detached` |
-| `add` | repeated: a part record, ended by an empty line |
+| `detach` | repeated: like `add`, but the value is the uid and the record goes to `detached` |
+| `add` | repeated: the part name. The lines of the part record follow, without `format version`, up to an empty line. Its `name` has to be equal |
 
 A removal needs no manifest: the keys of the uid are its prefix and the blob numbers from 0 to `own blobs` - 1. That keeps the entry of a merge with 100 sources at about 15 KB (*estimate*).
 
@@ -687,6 +691,8 @@ A removal needs no manifest: the keys of the uid are its prefix and the blob num
 
 Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) % shards` as two lower-case hex digits, `crc32(T)` has eight. Both use the CRC-32 of zlib over the UTF-8 text.
 
-`position`: `applied`, and `in use` for each entry. `refs/<owner>/<referrer>`: incarnation and `T` of the referrer. `tables/<incarnation>` and `dropped/<incarnation>`: `T`, object storage endpoint and prefix, `shards`.
+**Manifest object:** `format version`, `uid`, the `blob` lines, one `file` line (name, size) for each small file, one empty line, then the bytes of the small files in the same order without separators.
 
-**What must exist**, for an audit with no traffic: each blob of a live, detached or retired record and of a removal that is not cleaned yet, unless its cleaning has begun; a reference for each `dep` of those records; a referrer for each reference. A node that disappears while the audit reads means that the audit has to start again.
+`position`: `applied`, and `in use` for each entry. `cleaning`: repeated `entry` (sequence number) and `retired` (uid). Numbers of entries that no longer exist mean nothing and are dropped at the next write. `refs/<owner>/<referrer>`: incarnation and `T` of the referrer. `tables/<incarnation>` and `dropped/<incarnation>`: `T`, `object storage` (type, such as `s3`), `endpoint` (without the bucket), `bucket`, `prefix`, `shards`, all required.
+
+**What must exist**, for an audit with no traffic: each blob of a live, detached or retired record and of a removal in the log, except entries and uids listed in `T/cleaning`, whose blobs may be missing; a reference for each `dep` of those records; a referrer for each reference. A node that disappears while the audit reads means that the audit has to start again.
