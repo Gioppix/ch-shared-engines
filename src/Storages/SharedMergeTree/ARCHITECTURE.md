@@ -118,7 +118,7 @@ A key is written by one attempt with one content. It is never rewritten and neve
 Packed storage below `min_bytes_for_full_part_storage_on_object_storage` (1 GiB by default), full storage above it. No new format is added.
 
 - **Packed**: one blob. Its small metadata files, marks and primary index follow the archive index at the head. The record stores two lengths: up to the end of everything that is read to open the part, and up to the end of marks and primary index. **The first one includes one marks file**, from which the loader always takes the index granularity: `data.cmrk*` of a compact part, the one of the first column of a wide part. The writer puts it directly after the small metadata files and the `minmax` files (`getPreferredFileOrder`). So a replica opens the part with **one** `GET` of exactly the range up to the first length, or with none if the log entry has these bytes. A projection has an archive of its own and costs one more. The range up to the second length is worth it only if the other marks and the primary index are taken from memory before it is freed. By default the index is loaded by the first query (`primary_key_lazy_load`), and then it would be read twice. So this belongs to M12. The read must not be widened to a cache segment: measured on 2026-12-25 with a local S3 server, opening a packed part takes 9 `GET` requests without a cache, and one with the filesystem cache, but that one loads 4 MiB to use about 6 KB. Without background downloads for metadata files of packed parts it still loads 1.8 to 3.4 MB, and without any background downloads 1 MiB (measured on 2026-12-26).
-- **Full**: one blob for each file. The manifest is large, so it is a blob itself, together with the small files. It is written last and the record points to it. This is also one `GET`.
+- **Full**: one blob for each file. The manifest is large, so it is a blob itself, together with the small files. It is written last and the record points to it. Opening the part takes two `GET` requests, one after the other: the manifest, and the marks file of the first column, from which the loader takes the index granularity. With the manifest in the log entry it takes one. The marks file does not go into the manifest: it grows with the part, and then the manifest would hardly ever fit into a log entry. Full storage is for large parts, so there are few of them.
 
 A manifest is stored inside the record while it is at most 1 KiB, which holds for packed parts.
 
@@ -735,7 +735,7 @@ A sweep runs once a day while the table is written to, and for a quiet period of
 
 | Step | Design |
 |---|---|
-| Open a part | nothing if the log entry has the small files. Otherwise one ranged `GET` of the head (packed) or of the manifest (full) |
+| Open a part | packed: nothing if the log entry has the small files, otherwise one ranged `GET` of the head. Full: one `GET` for the marks file of the first column, and before it one for the manifest if the log entry does not have it |
 | Many parts at once | own pool for IO. Its size does not depend on CPU threads |
 | Prune before opening | the record holds rows, bytes, partition value and min/max of the partition key |
 | Primary index and marks | for a **new** part the replica loads the whole head in the background as soon as it learns about the part, on the same IO pool. A part that is still missing when a query arrives is loaded there too, for all parts of the query at once |
@@ -766,7 +766,7 @@ Counts from the design, for one partition and a packed part. To be verified by c
 |---|---|---|
 | Insert | 1 `PUT` (multipart when large) | 1 read of the tokens, 2 writes, of which 1 after the upload |
 | Insert that is a duplicate | 0 | 1 read, 1 `sync`, 1 multi-read, and the entries the replica had not read yet |
-| New part on another replica, until it is visible | 0, or 1 `GET` without small files in the entry (also for all while one replica is more than 10,000 entries behind, section 8) | 1 notification, 1 read, 1 `exists` with a new watch |
+| New part on another replica, until it is visible | 0, or 1 `GET` without small files in the entry, and 1 more for a part with full storage (also for all while one replica is more than 10,000 entries behind, section 8) | 1 notification, 1 read, 1 `exists` with a new watch |
 | Index and marks of a new part, in the background | 1 `GET` for each replica, together with the open if that needs one | 0 |
 | Merge | reads of the sources, 1 `PUT` | 1 assignment, 1 commit |
 | Position of a replica | 0 | at most 1 write for each period, only if entries wait for cleaning or a discard is pending |
