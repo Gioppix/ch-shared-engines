@@ -43,6 +43,8 @@ class HistoryTest(unittest.TestCase):
         # Equal snapshots have one position, in whatever order the driver lists them.
         later = op("later", "right", "read", 8, 9, A)
         check(**history(self.insert, later, dict(self.read, rows=A)))
+        # A smaller snapshot can also come later in the list.
+        check(**history(self.insert, op("near", "left", "read", 3, 4, A), self.read))
         # The stale read comes first, although the insert was invoked before it.
         self.assertEqual(check(**history(self.insert, self.read)), ["r", "a", "f", "g"])
         sync = op("s", "right", "sync", 3, 4, [])
