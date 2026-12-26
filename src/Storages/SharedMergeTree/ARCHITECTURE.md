@@ -140,7 +140,7 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/block_numbers/<partition>` | persistent, never deleted | `base` (0, except after a recovery) and `void`, a list of block ranges whose rows were removed by a statement |
 | `T/block_numbers/<partition>/block-<n>` | ephemeral sequential | fence of an insert, a mutation or a partition operation |
 | `T/jobs/<partition>` | persistent, never deleted | its version serializes assignment. Created together with `block_numbers/<partition>`, by the first multi that needs the partition |
-| `T/jobs/<partition>/<fence id>` | ephemeral | fence of a merge or part mutation: `{uid, target, inputs, replica}` |
+| `T/jobs/<partition>/<fence id>` | ephemeral | fence of a merge or part mutation: `{type, uid, target, inputs, created}`. The replica follows from the epoch in the fence id |
 | `T/attempts/<fence id>` | ephemeral | fence of any other commit |
 | `T/mutations` | persistent, never deleted | `next`: the id of the next mutation |
 | `T/mutations/<n>` | persistent | as in `ReplicatedMergeTree`. `<n>` has 10 digits, but it is not a sequential node, see section 7 |
