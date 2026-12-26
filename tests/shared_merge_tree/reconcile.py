@@ -38,6 +38,7 @@ from records import (
     read_retired,
     record,
     require,
+    siphash128,
 )
 
 
@@ -838,21 +839,29 @@ class Audit:
             blobs = part.blobs
 
         if part.metadata["storage"] == "packed":
-            main = [(key, number(size)) for key, size, path in blobs if path == "data.packed"]
-            require(len(main) == 1, f"expected one data.packed for {part.uid}")
-            packed, length = main[0]
-            if int(part.metadata["head"][1]) > length:
-                self.errors.append(f"packed head outside data.packed for {part.uid}")
-            if part.small_files is not None:
-                size = len(part.small_files)
-                if self.prefix + packed in self.objects:
-                    content = self.bucket.read(self.prefix + packed, size)
-                else:
-                    content = None
-                if content != part.small_files:
-                    self.errors.append(f"packed small files mismatch for {part.uid}")
-        elif part.small_files is not None and manifest != part.small_files:
-            self.errors.append(f"manifest small files mismatch for {part.uid}")
+            archives = [(path, key, number(size)) for key, size, path in blobs if path.endswith("data.packed")]
+            heads = [("data.packed", part.metadata["head"][0], part.metadata["metadata hash"])]
+            for name, end, digest in part.metadata["projection"]:
+                heads.append((f"{name}.proj/data.packed", end, digest))
+            require(
+                sorted(path for path, _, _ in archives) == sorted(path for path, _, _ in heads),
+                f"archives of {part.uid} disagree with its record",
+            )
+            for (path, key, length), (_, end, digest) in zip(sorted(archives), sorted(heads)):
+                last = part.metadata["head"][1] if path == "data.packed" else end
+                if int(last) > length:
+                    self.errors.append(f"packed head outside {path} for {part.uid}")
+                elif self.prefix + key in self.objects:
+                    content = self.bucket.read(self.prefix + key, int(end))
+                    if siphash128(content) != digest:
+                        self.errors.append(f"wrong metadata hash of {path} for {part.uid}")
+                    if path == "data.packed" and part.small_files not in (None, content):
+                        self.errors.append(f"packed small files mismatch for {part.uid}")
+        else:
+            if siphash128(manifest) != part.metadata["metadata hash"]:
+                self.errors.append(f"wrong metadata hash of the manifest for {part.uid}")
+            if part.small_files not in (None, manifest):
+                self.errors.append(f"manifest small files mismatch for {part.uid}")
 
         owners = {}
         seen = set()
