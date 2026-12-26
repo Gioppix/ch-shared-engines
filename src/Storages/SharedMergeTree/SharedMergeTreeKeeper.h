@@ -90,6 +90,20 @@ public:
         zkutil::ZooKeeper & keeper, const String & replica, const SharedMergeTree::Replica & owner,
         const SharedMergeTree::LogEntry & close) const;
 
+    enum class RemoveResult
+    {
+        NotFound,
+        Active,
+        Retry,
+        Removed,
+    };
+
+    /// `SYSTEM DROP REPLICA` never drops the table. Without a joined author,
+    /// the entry uses a fresh epoch which is proven closed by the same multi.
+    RemoveResult removeMember(
+        zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
+        const SharedMergeTree::LogEntry & close, const JoinedEpoch * author = nullptr) const;
+
     const String & tablePath() const
     {
         return registry.table_path;
@@ -175,6 +189,16 @@ public:
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const;
 
 private:
+    struct LeaveResult
+    {
+        RemoveResult status;
+        bool dropping = false;
+    };
+
+    LeaveResult leave(
+        zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
+        const SharedMergeTree::LogEntry & close, const SharedMergeTree::Replica * owner, const JoinedEpoch * author) const;
+
     struct TableState;
     TableState readTable(zkutil::ZooKeeper & keeper) const;
 
