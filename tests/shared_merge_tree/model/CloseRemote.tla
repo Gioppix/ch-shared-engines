@@ -12,12 +12,12 @@ VARIABLES node, head, blob, replica, watch, early, ghost
 \* cversion counts every change of a child, pzxid only a new child.
 Init ==
     /\ node = [open |-> TRUE, active |-> TRUE, pzxid |-> 0, cversion |-> 0,
-               signs |-> 0, applied |-> 0, inUse |-> FALSE]
+               signs |-> 0, writes |-> 0, applied |-> 0, inUse |-> FALSE]
     /\ head = 0 /\ blob = TRUE /\ early = FALSE
     /\ replica = [seen |-> 0, query |-> "none", rejoined |-> FALSE]
     /\ watch = [phase |-> "idle", pzxid |-> 0, cversion |-> 0, signs |-> 0,
-                behind |-> FALSE, elapsed |-> 0]
-    /\ ghost = [since |-> 0, back |-> FALSE, wrong |-> FALSE]
+                writes |-> 0, behind |-> FALSE, elapsed |-> 0]
+    /\ ghost = [since |-> 0, back |-> FALSE, wrong |-> FALSE, damaged |-> FALSE]
 
 Behind == head > node.applied + Limit
 
@@ -49,13 +49,14 @@ Return ==
     /\ ghost' = [ghost EXCEPT !.since = 0, !.back = TRUE]
     /\ UNCHANGED <<head, blob, replica, watch, early>>
 
-\* Position and in_use of one moment. This needs a session that has
-\* created active before, so it never happens in a quiet interval.
+\* Position and in_use of one moment. A replica writes them only while its
+\* active exists. Close does not rely on that, so a faulty one is allowed.
 Publish ==
     LET pin == replica.query = "pinned" /\ replica.seen >= 1
-    IN /\ node.open /\ node.active
+    IN /\ node.open
        /\ node.applied # replica.seen \/ node.inUse # pin
-       /\ node' = [node EXCEPT !.applied = replica.seen, !.inUse = pin, !.cversion = @ + 1]
+       /\ node' = [node EXCEPT !.applied = replica.seen, !.inUse = pin,
+                               !.writes = @ + 1, !.cversion = @ + 1]
        /\ UNCHANGED <<head, blob, replica, watch, early, ghost>>
 
 \* An earlier look at the positions. Only EarlyLag trusts it.
@@ -68,7 +69,7 @@ Watch ==
     /\ watch.phase = "idle" /\ node.open
     /\ ~node.active \/ Fault = "EarlyStart"
     /\ watch' = [phase |-> "watch", pzxid |-> node.pzxid, cversion |-> node.cversion,
-                 signs |-> node.signs, elapsed |-> 0,
+                 signs |-> node.signs, writes |-> node.writes, elapsed |-> 0,
                  behind |-> IF Fault = "EarlyLag" THEN early ELSE Behind]
     /\ ghost' = [ghost EXCEPT !.since = 0, !.back = FALSE]
     /\ UNCHANGED <<node, head, blob, replica, early>>
@@ -90,9 +91,10 @@ Close ==
                   [] Fault = "Cversion" -> node.cversion = watch.cversion
                   [] OTHER -> node.pzxid = watch.pzxid
         silent == node.signs = watch.signs \/ watch.behind \/ Fault = "SkipSign"
+        unwritten == node.writes = watch.writes \/ Fault = "SkipPosition"
         allowed == ghost.since >= Cutoff \/ (Behind /\ ~ghost.back)
     IN /\ watch.phase = "watch" /\ watch.elapsed = Cutoff
-       /\ IF same /\ silent /\ ~node.active
+       /\ IF same /\ silent /\ unwritten /\ ~node.active
           THEN /\ watch' = [watch EXCEPT !.phase = "closed"]
                /\ node' = [node EXCEPT !.open = FALSE, !.inUse = FALSE]
                /\ ghost' = [ghost EXCEPT !.wrong = ~allowed]
@@ -114,10 +116,17 @@ Clean ==
     /\ blob' = FALSE
     /\ UNCHANGED <<node, head, replica, watch, early, ghost>>
 
-\* There is no damage in this model. A missing object is legal only
-\* because the epoch of the query, not of the table, was closed.
+\* An object that a query needs is lost although its epoch is open.
+Damage ==
+    /\ blob /\ node.open /\ replica.query = "pinned"
+    /\ blob' = FALSE /\ ghost' = [ghost EXCEPT !.damaged = TRUE]
+    /\ UNCHANGED <<node, head, replica, watch, early>>
+
+\* A missing object is legal only because the epoch of the query, not of
+\* the table, was closed.
 Read ==
-    LET open == node.open \/ (Fault = "TableEpoch" /\ replica.rejoined)
+    LET open == \/ node.open /\ Fault # "HideDamage"
+                \/ Fault = "TableEpoch" /\ replica.rejoined
     IN /\ replica.query = "pinned"
        /\ replica' = [replica EXCEPT !.query =
               IF blob THEN "rows" ELSE IF open THEN "corrupted" ELSE "readonly"]
@@ -125,14 +134,16 @@ Read ==
 
 Next ==
     \/ Commit \/ Apply \/ Begin \/ Leave \/ Return \/ Publish \/ Look \/ Watch
-    \/ Close \/ Rejoin \/ Clean \/ Read
+    \/ Close \/ Rejoin \/ Clean \/ Damage \/ Read
     \/ \E connected \in BOOLEAN : Tick(connected)
 
-Pinned == replica.query = "pinned" /\ ~blob => ~node.open
+Pinned == replica.query = "pinned" /\ ~blob => ~node.open \/ ghost.damaged
 Allowed == ~ghost.wrong
-\* Only a reconnect or a sign of a replica within the limit may refuse.
-Bounded == watch.phase = "refused" => ghost.back \/ (node.signs # watch.signs /\ ~watch.behind)
-Reason == replica.query # "corrupted"
+\* Only a reconnect, a new position or a sign within the limit may refuse.
+Bounded == watch.phase = "refused" =>
+    ghost.back \/ node.writes # watch.writes \/ (node.signs # watch.signs /\ ~watch.behind)
+Reason == /\ replica.query = "corrupted" => ghost.damaged
+          /\ replica.query = "readonly" => ~node.open
 NoLagWitness == Fault # "LagProbe" \/ ~(watch.phase = "closed" /\ node.signs = 2)
 NoReaderWitness == Fault # "ReaderProbe" \/ ~(replica.query = "readonly" /\ replica.rejoined /\ node.applied = 1)
 =============================================================================
