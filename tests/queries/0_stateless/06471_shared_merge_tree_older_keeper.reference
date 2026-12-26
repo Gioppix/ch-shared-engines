@@ -2,10 +2,11 @@
 (TABLE_IS_READ_ONLY)
 (TABLE_IS_READ_ONLY)
 -- it knows it again, so the replica goes on
-2
+1
 -- the epoch was closed after Keeper was restored, and the number of an acknowledged insert was given out again
 (TABLE_IS_READ_ONLY)
 (TABLE_IS_READ_ONLY)
 3
 -- the same, but the log ends before this number
 (TABLE_IS_READ_ONLY)
+-- the epoch was closed, and then others have trimmed the entry that the replica has applied last. Nothing is missing
