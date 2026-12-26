@@ -4,6 +4,8 @@
 # no-parallel: failpoints, and SYSTEM RECONNECT ZOOKEEPER
 # long: a replica writes its position every 10 to 20 seconds
 
+# The client also prints log messages of the server, and one of them can name another error than the statement.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
@@ -36,7 +38,7 @@ function expect()
 {
     local error=$1 output
     output=$(sql "$2")
-    grep -o "($error)" <<< "$output" | head -n 1 | grep . || echo "expected $error, got: $output"
+    grep -oE "\([A-Z_]{4,}\)" <<< "$output" | tail -n 1 | grep -xF "($error)" || echo "expected $error, got: $output"
 }
 
 function wait_for()
