@@ -47,7 +47,7 @@ function replicas()
 
 function wait_for()
 {
-    for _ in {1..300}; do
+    for _ in {1..600}; do
         [[ $(sql "$1") == 1 ]] && return
         sleep 0.1
     done
@@ -175,9 +175,12 @@ function copy_takes_name()
 echo "-- a copy of the server has taken the name, so the replica does not take it back"
 copy_takes_name
 [[ $(get_epoch) == "$other" ]] || echo "the replica has taken the name back"
-echo "-- after a restart it does"
+echo "-- after a restart it does as soon as the copy has ended"
 sql "DETACH TABLE r1"
 sql "ATTACH TABLE r1"
+sql "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase()"
+keeper "rm '$path/t/epochs/$other/active'"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase()"
 replicas
 
 echo "-- if the table is dropped where the name was lost, it stays for the copy"

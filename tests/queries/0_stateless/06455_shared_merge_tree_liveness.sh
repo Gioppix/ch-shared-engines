@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-parallel, long
+# no-fasttest: needs S3
+# no-parallel: failpoints, and SYSTEM RECONNECT ZOOKEEPER
+# long: waits for more than the timeout of a session
+
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_disconnect_like_crash;
+        SYSTEM DISABLE FAILPOINT smt_join_out_of_memory;
+    "
+}
+trap disable_failpoints EXIT
+
+# How a server finds out whether the process that has used the name of a replica before is still alive.
+
+path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
+
+function sql()
+{
+    $CLICKHOUSE_CLIENT -q "$1" 2>&1
+}
+
+function keeper()
+{
+    $CLICKHOUSE_KEEPER_CLIENT -q "$1"
+}
+
+function expect()
+{
+    local error=$1 output
+    output=$(sql "$2")
+    grep -o "($error)" <<< "$output" | head -n 1 | grep . || echo "expected $error, got: $output"
+}
+
+function wait_for()
+{
+    for _ in {1..600}; do
+        [[ $(sql "$1") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: $1"
+}
+
+function create()
+{
+    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$1', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    sql "INSERT INTO $1 SELECT number FROM numbers(100)"
+}
+
+function get_epoch()
+{
+    sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/$1/members' AND name = '1'"
+}
+
+# How many epochs are open, and whether the one of the replica is connected.
+function epochs()
+{
+    sql "SELECT count() FROM system.zookeeper WHERE path = '$path/$1/epochs'"
+    sql "SELECT countIf(name = 'active') FROM system.zookeeper WHERE path IN (SELECT concat('$path/$1/epochs/', name) FROM system.zookeeper WHERE path = '$path/$1/epochs')"
+}
+
+function attach()
+{
+    # Not possible while the last query still holds the table.
+    for _ in {1..300}; do
+        sql "ATTACH TABLE $1" | grep -q TABLE_ALREADY_EXISTS || break
+        sleep 0.1
+    done
+}
+
+# Leaves in Keeper what a process leaves that does not come back. The session of this server goes on, so `active` stays too.
+function crash()
+{
+    sql "SYSTEM ENABLE FAILPOINT smt_disconnect_like_crash"
+    sql "DETACH TABLE $1"
+    sql "SYSTEM DISABLE FAILPOINT smt_disconnect_like_crash"
+}
+
+# The same, but on another machine, or by a copy of this server. Both UUIDs are the same.
+function crash_elsewhere()
+{
+    local epoch record
+    crash "$1"
+    epoch=$(get_epoch "$1")
+    record=$(sql "SELECT replaceRegexpOne(replaceRegexpOne(value, 'data directory: [0-9a-f]+', 'data directory: $epoch'), 'host: [^\\n]*', 'host: another-host')
+        FROM system.zookeeper WHERE path = '$path/$1/epochs' AND name = '$epoch'")
+    keeper "set '$path/$1/epochs/$epoch' '$record'"
+    [[ $2 == connected ]] || keeper "rm '$path/$1/epochs/$epoch/active'"
+}
+
+echo "-- a clean DETACH closes the epoch"
+create t
+sql "DETACH TABLE t"
+epochs t
+sql "ATTACH TABLE t"
+sql "SELECT count() FROM t"
+
+echo "-- not while a query reads the table: the open epoch keeps its parts"
+epoch=$(get_epoch t)
+query_id="${CLICKHOUSE_DATABASE}_reader"
+$CLICKHOUSE_CLIENT --query_id "$query_id" -q "SELECT sleepEachRow(1) FROM t SETTINGS max_block_size = 1, max_threads = 1 FORMAT Null" > /dev/null 2>&1 &
+wait_for "SELECT count() FROM system.processes WHERE query_id = '$query_id' AND read_rows > 0"
+sql "DETACH TABLE t"
+epochs t
+sql "KILL QUERY WHERE query_id = '$query_id' SYNC FORMAT Null"
+wait
+attach t
+sql "SELECT count() FROM t"
+[[ $(get_epoch t) != "$epoch" ]] || echo "the epoch is the same"
+
+echo "-- whoever had the same data directory before has ended, so the next process does not wait"
+crash t
+epochs t
+sql "ATTACH TABLE t"
+sql "SELECT count() FROM t"
+epochs t
+
+echo "-- while Keeper has no memory for a new epoch, the replica shows that it is alive"
+epoch=$(get_epoch t)
+sql "SYSTEM ENABLE FAILPOINT smt_join_out_of_memory"
+sql "SYSTEM RECONNECT ZOOKEEPER"
+wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'alive' AND version > 0"
+sql "SELECT count() FROM t"
+expect TABLE_IS_READ_ONLY "INSERT INTO t VALUES (1)"
+[[ $(get_epoch t) == "$epoch" ]] || echo "the epoch has changed"
+sql "SYSTEM DISABLE FAILPOINT smt_join_out_of_memory"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
+sql "INSERT INTO t VALUES (1)"
+
+tables="silent sends_signs connected drop_silent drop_sends_signs"
+for table in $tables; do create $table; done
+for table in $tables; do
+    if [[ $table == connected ]]; then crash_elsewhere $table connected; else crash_elsewhere $table; fi
+done
+
+echo "-- a process in another data directory can be alive"
+for table in $tables; do sql "ATTACH TABLE $table"; done
+sql "SELECT table, is_readonly, countSubstrings(zookeeper_exception, 'cannot tell whether its process has ended')
+    FROM system.replicas WHERE database = currentDatabase() AND table != 't' ORDER BY table"
+expect TABLE_IS_READ_ONLY "SELECT count() FROM silent"
+for table in drop_silent drop_sends_signs; do sql "DROP TABLE $table SYNC" & done
+for table in sends_signs drop_sends_signs; do
+    keeper "set '$path/$table/epochs/$(get_epoch $table)/alive' ''"
+done
+
+echo "-- a process that is connected or has sent a sign of life keeps the name"
+wait_for "SELECT count() = 2 FROM system.replicas WHERE database = currentDatabase() AND table IN ('sends_signs', 'connected')
+    AND is_readonly AND zookeeper_exception LIKE '%in use by another process%on the host another-host%'"
+keeper "rm '$path/connected/epochs/$(get_epoch connected)/active'"
+
+echo "-- if it has ended, the replica joins, without a statement"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'silent'"
+sql "SELECT count() FROM silent"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'connected'"
+sql "SELECT count() FROM connected"
+
+echo "-- a table is dropped only for a process that has ended"
+wait
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'drop_silent'"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path/drop_sends_signs/members' AND name = '1'"
