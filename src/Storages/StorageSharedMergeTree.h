@@ -157,7 +157,9 @@ private:
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
 
-    /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`.
+    /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`. `tryStartPart` returns nothing if this
+    /// server still writes another part to the directory.
+    SharedMergeTreePartAttemptPtr tryStartPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
     SharedMergeTreePartAttemptPtr startPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
     /// Makes a part of the table usable on this server. Reads from object storage.
     MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record);

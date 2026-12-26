@@ -579,8 +579,19 @@ SinkToStoragePtr StorageSharedMergeTree::write(
 SharedMergeTreePartAttemptPtr StorageSharedMergeTree::startPart(
     const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const
 {
-    auto attempt = std::make_unique<SharedMergeTreePartAttempt>(
+    auto attempt = tryStartPart(joined, kind, directory);
+    if (!attempt)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Two new parts are written to the directory {}", directory);
+    return attempt;
+}
+
+SharedMergeTreePartAttemptPtr StorageSharedMergeTree::tryStartPart(
+    const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const
+{
+    auto attempt = SharedMergeTreePartAttempt::tryStart(
         part_directories, overlay_disk, joined, kind, directory, [this] { updater->schedulePositionWrite(); }, log.load());
+    if (!attempt)
+        return nullptr;
 
     [[maybe_unused]] const auto archive_path = std::filesystem::path(relative_data_path) / directory / "data.packed";
     fiu_do_on(FailPoints::smt_write_part_object_twice,
@@ -782,7 +793,15 @@ std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSha
     res.reserved_space = reserveSpace(bytes);
     res.future_part->updatePath(*this, res.reserved_space.get());
 
-    res.attempt = startPart(joined, 'm', "tmp_merge_" + res.future_part->name);
+    /// Another query can select the same parts before either of them has a job. And a merge that has lost its job, for example
+    /// because the session has ended, needs a moment to stop.
+    res.attempt = tryStartPart(joined, 'm', "tmp_merge_" + res.future_part->name);
+    if (!res.attempt)
+        return std::unexpected(SelectMergeFailure{
+            .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
+            .explanation = PreformattedMessage::create(
+                "Another merge into the part {} has not ended on this server yet", res.future_part->name)});
+
     res.job.type = "merge";
     res.job.uid = res.attempt->uid();
     res.job.target = res.future_part->name;
@@ -919,13 +938,15 @@ bool StorageSharedMergeTree::optimize(
     /// A part that is not open yet cannot be merged.
     updater->getOpenedParts(check_cancelled, partition_id);
 
-    auto selected = selectPartitionMerge(partition_id, check_cancelled);
-    /// Another job was assigned in the partition at the same moment. If it has taken these parts, the next look says so.
-    while (selected && !selected->assignment)
+    std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selected;
+    do
     {
         check_cancelled();
+        /// Without an assignment, another job was assigned in the partition at the same moment. If it has taken these parts, the
+        /// next look says so. What was selected before still has the directory of the new part, so it goes first.
+        selected = SharedMergeTreeMergeTask::Selected{};
         selected = selectPartitionMerge(partition_id, check_cancelled);
-    }
+    } while (selected && !selected->assignment);
     if (!selected)
         return cannot_optimize(selected.error().explanation.text);
 

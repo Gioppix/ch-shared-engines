@@ -19,6 +19,7 @@ r2	3	6	['2_0_2_1']
 merges	1	1
 jobs	0
 -- all jobs are removed during the merge
+(CANNOT_ASSIGN_OPTIMIZE)
 Keeper has refused it
 r1	3	6	['3_0_0_0','3_1_1_0','3_2_2_0']
 r2	3	6	['3_0_0_0','3_1_1_0','3_2_2_0']

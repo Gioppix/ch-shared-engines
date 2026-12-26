@@ -123,6 +123,8 @@ echo "-- all jobs are removed during the merge"
 insert 3
 start_paused_merge 3
 remove_jobs 3
+# The same server cannot start the same merge until the first one has ended.
+expect CANNOT_ASSIGN_OPTIMIZE sql "OPTIMIZE TABLE r1 PARTITION 3 SETTINGS optimize_throw_if_noop = 1"
 finish_paused_merge
 show 3
 sql "OPTIMIZE TABLE r1 PARTITION 3 SETTINGS optimize_throw_if_noop = 1"

@@ -189,11 +189,10 @@ ObjectStorageKey SharedMergeTreePartDirectories::createKey(const std::string & p
     throw Exception(ErrorCodes::LOGICAL_ERROR, "SharedMergeTree cannot write the file {}, because it does not belong to a new part", path);
 }
 
-void SharedMergeTreePartDirectories::add(const String & directory, const WriterPtr & writer)
+bool SharedMergeTreePartDirectories::tryAdd(const String & directory, const WriterPtr & writer)
 {
     std::lock_guard lock(mutex);
-    if (!writers.emplace(directory, writer).second)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Two new parts are written to the directory {}", directory);
+    return writers.emplace(directory, writer).second;
 }
 
 void SharedMergeTreePartDirectories::remove(const String & directory)
@@ -208,16 +207,32 @@ VectorWithMemoryTracking<String> SharedMergeTreePartDirectories::getKeys(const W
     return writer.keys;
 }
 
+std::unique_ptr<SharedMergeTreePartAttempt> SharedMergeTreePartAttempt::tryStart(
+    const std::shared_ptr<SharedMergeTreePartDirectories> & directories, DiskObjectStoragePtr disk,
+    SharedMergeTreeSession::JoinedPtr joined, char kind, const String & directory, std::function<void()> on_discard, LoggerPtr log)
+{
+    auto writer = std::make_shared<SharedMergeTreePartDirectories::Writer>();
+    if (!directories->tryAdd(directory, writer))
+        return nullptr;
+
+    scope_guard remove_directory([&] { directories->remove(directory); });
+    std::unique_ptr<SharedMergeTreePartAttempt> res(new SharedMergeTreePartAttempt(
+        directories, std::move(disk), std::move(joined), kind, directory, std::move(on_discard), std::move(log), std::move(writer)));
+    remove_directory.release();
+    return res;
+}
+
 SharedMergeTreePartAttempt::SharedMergeTreePartAttempt(
     std::shared_ptr<SharedMergeTreePartDirectories> directories_, DiskObjectStoragePtr disk_,
-    SharedMergeTreeSession::JoinedPtr joined_, char kind, const String & directory, std::function<void()> on_discard_, LoggerPtr log_)
+    SharedMergeTreeSession::JoinedPtr joined_, char kind, const String & directory, std::function<void()> on_discard_, LoggerPtr log_,
+    SharedMergeTreePartDirectories::WriterPtr writer_)
     : directories(std::move(directories_))
     , disk(std::move(disk_))
     , joined(std::move(joined_))
     , writing_directory(directory)
     , on_discard(std::move(on_discard_))
     , log(std::move(log_))
-    , writer(std::make_shared<SharedMergeTreePartDirectories::Writer>())
+    , writer(std::move(writer_))
 {
     const auto & marker = joined->table->getMarker();
     writer->id.epoch = joined->epoch.epoch;
@@ -228,7 +243,6 @@ SharedMergeTreePartAttempt::SharedMergeTreePartAttempt(
     try
     {
         id_string = writer->id.toString();
-        directories->add(writing_directory, writer);
     }
     catch (...)
     {
