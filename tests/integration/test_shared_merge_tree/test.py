@@ -4,8 +4,8 @@ import pytest
 
 from helpers.cluster import ClickHouseCluster
 
-# What the tests of this file leave behind, all of them up to this one: dropped tables, and their objects (a marker for each table
-# and one object for each part). The audit after each test compares these numbers.
+# What the tests of this file leave behind, all of them up to this one: dropped tables, and their objects. That is one marker for
+# each dropped table, one object for each part that was written, nothing else. The audit after each test compares these numbers.
 RETAINED = {
     "test_replicated_database": (1, 3),
     "test_drop_replica_of_a_database": (6, 12),
