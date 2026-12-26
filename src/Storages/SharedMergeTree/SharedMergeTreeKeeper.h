@@ -150,9 +150,8 @@ public:
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
         JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr, std::optional<Observation> observation = {}) const;
 
-    /// While waiting to reconnect, send a due sign of life before any request
-    /// that Keeper can refuse for lack of memory. If the sign itself was
-    /// refused, wait for the shared pause. False means the epoch is gone.
+    /// Send a due sign via `SharedMergeTreeKeeperBackoff::tryStartSign`
+    /// before a request that grows. False means the epoch is gone.
     bool signalLife(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
     enum class CloseResult

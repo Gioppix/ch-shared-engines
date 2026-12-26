@@ -890,6 +890,74 @@ TEST_F(SharedMergeTreeKeeperTest, ReconnectLosesReply)
     EXPECT_NE(confirmed.czxid, unknown.czxid);
 }
 
+TEST_F(SharedMergeTreeKeeperTest, SignDoesNotProveKeeperCanGrow)
+{
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    const auto pause = SharedMergeTreeKeeperBackoff::get(*zk);
+    ASSERT_TRUE(pause->tryStart(Clock::now() + 60s).run([] { return true; }));
+    zk->remove(table.activePath(owner.epoch));
+    auto signal = [&] { return table.signalLife(*zk, joined); };
+
+    auto now = Clock::now() + 1h;
+    pause->reportIfRefused(Coordination::Error::ZOUTOFMEMORY, now);
+    ASSERT_TRUE(pause->tryStartSign(now).run(signal));
+    EXPECT_EQ(pause->tryStart(now).remainingPauseMs(), 1000);
+
+    /// An older Keeper can refuse the empty set too.
+    keeper->reject_multi = true;
+    EXPECT_THROW(pause->tryStartSign(now).run(signal), Coordination::Exception);
+    auto another = SharedMergeTreeKeeperBackoff::get("default");
+    EXPECT_EQ(another->tryStartSign(now).remainingPauseMs(), 1000);
+    now += 1s;
+    auto first = another->tryStartSign(now);
+    ASSERT_EQ(first.remainingPauseMs(), 0);
+    EXPECT_GT(pause->tryStartSign(now).remainingPauseMs(), 0);
+    EXPECT_GT(pause->tryStart(now).remainingPauseMs(), 0);
+    ASSERT_TRUE(first.run(signal));
+
+    /// Let all signs through. The first growing write is still alone.
+    auto growing = pause->tryStart(now);
+    ASSERT_EQ(growing.remainingPauseMs(), 0);
+    EXPECT_GT(another->tryStart(now).remainingPauseMs(), 0);
+    EXPECT_TRUE(another->tryStartSign(now).run(signal));
+    pause->reportIfRefused(Coordination::Error::ZOUTOFMEMORY, now);
+    EXPECT_FALSE(growing.run([] { return false; }));
+    EXPECT_EQ(pause->tryStart(now).remainingPauseMs(), 2000);
+    EXPECT_EQ(pause->tryStartSign(now).remainingPauseMs(), 0);
+    ASSERT_TRUE(pause->tryStart(now + 2s).run([] { return true; }));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DelayedSignCannotCancelNewerRefusal)
+{
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    auto pause = SharedMergeTreeKeeperBackoff::get("sign_test");
+    auto now = Clock::now() + 1h;
+    pause->reportIfRefused(Coordination::Error::ZOUTOFMEMORY, now);
+    auto late = pause->tryStartSign(now);
+    EXPECT_THROW(pause->tryStartSign(now).run([]() -> bool
+    {
+        throw Coordination::Exception(Coordination::Error::ZOUTOFMEMORY);
+    }), Coordination::Exception);
+    EXPECT_TRUE(late.run([] { return true; }));
+    EXPECT_EQ(pause->tryStartSign(now).remainingPauseMs(), 1000);
+
+    /// A growing request can be the first after the pause. The pending
+    /// signs must still share a single retry until a sign succeeds.
+    now += 1s;
+    ASSERT_TRUE(pause->tryStart(now).run([] { return true; }));
+    auto pending = pause->tryStartSign(now);
+    EXPECT_GT(pause->tryStartSign(now).remainingPauseMs(), 0);
+    EXPECT_FALSE(pending.run([] { return false; }));
+    auto sign = pause->tryStartSign(now);
+    pause->reportIfRefused(Coordination::Error::ZOUTOFMEMORY, now);
+    EXPECT_TRUE(sign.run([] { return true; }));
+    EXPECT_EQ(pause->tryStartSign(now).remainingPauseMs(), 1000);
+    EXPECT_TRUE(pause->tryStartSign(now + 1s).run([] { return true; }));
+    EXPECT_TRUE(pause->tryStart(now + 1s).run([] { return true; }));
+}
+
 TEST_F(SharedMergeTreeKeeperTest, SignOfLifeStopsTakeoverAndDrop)
 {
     auto next = owner;
