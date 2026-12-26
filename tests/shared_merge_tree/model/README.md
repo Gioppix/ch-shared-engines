@@ -35,3 +35,22 @@ The correct fixture checks that active data and live pins have bytes, a resumed 
 - Couple `Respond` to all effects of one service operation, including the decision to reject it. Check Keeper preconditions there. A client timeout does not remove a pending request. A reply is separately received or lost. The environment permits reordering, so a model that pipelines requests must impose any required per-session ordering.
 - Couple `Crash` to loss of volatile state. A process can open a fresh session before its old one expires. Couple `Expire` to removal of ephemeral rights in the same step, including when the client has yet to notice.
 - Keep cached views in the protocol. Schedule the reader independently from publication and cleanup. Use `ClockReadings` for a local wall clock and `now` for elapsed model time.
+
+## Protocol checks
+
+The runner also explores independent, finite models of the proposed protocol. The numbers refer to design invariants. Each module fixes all other behaviors outside its stated scope. For instance, a passed partition check assumes an atomic Keeper transaction for each change. The recovery check examines the gap between that transaction and its reply.
+
+| Model | Bounds and safety questions |
+| --- | --- |
+| [Partition](Partition.tla) | One empty partition or three existing parts. Three competing insert attempts with the same token, two partition drops, a delayed cleaner, mutation or detach of the middle part and merge selection. Compare the live blocks to the expected rows independently of the part names. Does publication validate every input (I2–I4, I6), the token creation and the watermark version (I14, I19)? |
+| [Ownership](Ownership.tla) | One physical key and two tables. A reader joins either one. Can the reader or a clone acquire a reference after a cleaner has proved the object unreachable? Can a scan miss the transition from a log removal to a retired record (I1, I9, I10)? |
+| [DropTable](DropTable.tla) | Both table paths can be dropped, cleaned and recreated. Can an outstanding clone or an epoch sweep confuse two incarnations? Does the dropped owner's key survive as long as a live clone needs it (I1, I10, I16)? |
+| [Recovery](Recovery.tla) | One job, an already durable output, two Keeper sessions, two log entries and a possible successor job. May a delayed request commit after revocation, lose its evidence to trimming or race an epoch closure (I1, I5, I13, I20)? The inactive observation occurs after the cutoff. The model tests reactivation before the closing transaction. |
+| [ReplicaLog](ReplicaLog.tla) | Two rows, one lower outstanding block, a mutation cutoff, one merge, one drop and a follower deferring its merge switch. Compare the live and replayed records with a fold of the single-use identities in the log (I11, I12, I15). |
+| [Takeover](Takeover.tla) | One key initially required by two recoverable tables. Each publishes either a retirement or a drop. Can an old cleaner, even after an arbitrary pause, delete bytes needed by recovery (I21, I24)? Conditional claims have one winner by assumption. |
+| [ResolvedMark](ResolvedMark.tla) | Two insert counters, one durable checkpoint, optional removals and a late duplicate upload. Does compaction remember dropped inserts above the mark? Is an acknowledged insert beyond the checkpoint still offered (I25, I27)? |
+| [EnableRecovery](EnableRecovery.tla) | One retirement, an activation, the first base and a cleaner that can pause across activation. Can an older base name deleted data (I21)? |
+
+These searches do not establish correctness for arbitrary compositions. In particular they omit full schema changes, nonzero block bases, moves between tables, mixed recovery generations, premature local application, exact time bounds on cleanup, marker storage failures and C++ implementation behavior. The protocol modules check safety. Eventual collection under weak fairness is checked only in the environment fixture. Finite terminal schedules are allowed.
+
+Each `check` in [run.sh](run.sh) names an expected finding. For example, `NoFloor` publishes the current position while an outcome remains unresolved, `ReverseScan` lists retired records before the log, and `SplitAllocation` lets a second caller publish a resolved mark between counter allocation and registration. Each case must fail at its own invariant.

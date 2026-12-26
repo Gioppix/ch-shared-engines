@@ -74,3 +74,29 @@ check TrimHead 12 'Invariant I13 is violated'
 check RecursiveClose 12 'Invariant ActiveNotFenced is violated'
 check NoFloor 12 'Invariant I20 is violated'
 check ReuseFence 12 'Invariant I5 is violated'
+
+model=ReplicaLog
+check None 0 'Model checking completed. No error has been found.'
+check MissingEntry 12 'Invariant I11 is violated'
+check SkipSwitch 12 'Invariant I12 is violated'
+check SkipMissing 12 'Invariant I12 is violated'
+check IgnoreLock 12 'Invariant I15 is violated'
+
+model=Takeover
+check None 0 'Model checking completed. No error has been found.'
+check SkipClaim 12 'Invariant I24 is violated'
+check UncheckedDrop 12 'Invariant I24 is violated'
+check EarlyCheck 12 'Invariant I24 is violated'
+check StaleCandidate 12 'Invariant I24 is violated'
+check ListFirst 12 'Invariant I24 is violated'
+check SkipDurability 12 'Invariant I21 is violated'
+
+model=ResolvedMark
+check None 0 'Model checking completed. No error has been found.'
+check SplitAllocation 12 'Invariant I27 is violated'
+check ForgetUnknown 12 'Invariant I27 is violated'
+check ForgetHistory 12 'Invariant I25 is violated'
+
+model=EnableRecovery
+check None 0 'Model checking completed. No error has been found.'
+check OldBase 12 'Invariant I21 is violated'
