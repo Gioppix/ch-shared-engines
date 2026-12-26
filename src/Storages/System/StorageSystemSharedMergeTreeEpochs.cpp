@@ -11,7 +11,6 @@
 #include <DataTypes/DataTypeUUID.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Databases/IDatabase.h>
-#include <IO/ReadHelpers.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/ProcessList.h>
@@ -20,6 +19,7 @@
 #include <Storages/System/SystemTableSourceRegistry.h>
 #include <Storages/System/extractTablesFilter.h>
 #include <Storages/VirtualColumnUtils.h>
+#include <Common/Hex.h>
 #include <Common/VectorWithMemoryTracking.h>
 
 #include <algorithm>
@@ -145,7 +145,8 @@ void StorageSystemSharedMergeTreeEpochs::fillData(
                 res_columns[i++]->insertFrom(*block.getByName(name).column, row);
             res_columns[i++]->insert(replica.replica);
             res_columns[i++]->insert(replica.epoch);
-            res_columns[i++]->insert(replica.server.empty() ? UUIDHelpers::Nil : parse<UUID>(replica.server));
+            /// The records have the bytes in another order than the text of a `UUID`.
+            res_columns[i++]->insert(replica.server.empty() ? UUIDHelpers::Nil : UUID(unhexUInt<UInt128>(replica.server.data())));
             res_columns[i++]->insert(is_local);
             res_columns[i++]->insert(static_cast<Int8>(replica.state));
             res_columns[i++]->insert(replica.last_sign_time ? Field(static_cast<UInt64>(replica.last_sign_time / 1000)) : Field());
