@@ -75,6 +75,10 @@ struct PartRecord : RemovedPart
 
     /// After fetching an external manifest, verify the complete set of owners.
     void checkManifest(const Manifest & contents) const;
+
+    /// Validate the location of our own objects against the table identity.
+    /// Referenced objects can be in another incarnation with a different shard count.
+    void checkOwnKeys(std::string_view incarnation, UInt64 shards, const Manifest * contents = nullptr) const;
 };
 
 struct AddedPart

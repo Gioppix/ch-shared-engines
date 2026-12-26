@@ -17,6 +17,8 @@ using Resolved = std::array<UInt64, 4>;
 /// Keep the entire optional line, including any field separators and escapes we do not understand.
 using Extensions = VectorWithMemoryTracking<String>;
 
+void checkKeeperPath(std::string_view path);
+
 struct AttemptID
 {
     String epoch;
@@ -25,7 +27,10 @@ struct AttemptID
 
     static AttemptID parse(std::string_view text);
     String toString() const;
-    bool isFence() const { return kind == 'f'; }
+    bool isFence() const
+    {
+        return kind == 'f';
+    }
 
     /// The key is relative to the disk prefix.
     String blobKey(std::string_view incarnation, UInt64 shards, UInt64 number) const;

@@ -70,6 +70,8 @@ void checkEntry(const LogEntry & entry)
             require(id.kind == 'i', "insert uid");
         if (type == "update")
             require(id.kind == 'u', "update uid");
+        if (type == "attach")
+            require(id.kind == 'c', "attach uid");
         if (type == "merge" || type == "mutate")
             require(id.kind == 'm', "merge or mutation uid");
     }
@@ -99,9 +101,16 @@ void checkEntry(const LogEntry & entry)
     for (const auto & part : entry.removed)
         require(uids.emplace(part.uid).second, "duplicate removal");
     for (const auto & part : entry.detached)
+    {
+        require(AttemptID::parse(part.uid).kind == 'c', "detach uid");
         require(uids.emplace(part.uid).second, "duplicate detached uid");
+    }
     for (const auto & added : entry.added)
+    {
+        if (type == "replace" || type == "move in")
+            require(AttemptID::parse(added.part.uid).kind == 'c', "clone uid");
         require(uids.emplace(added.part.uid).second, "duplicate added uid");
+    }
 }
 
 void removal(Columns & row, RemovedPart & part)
