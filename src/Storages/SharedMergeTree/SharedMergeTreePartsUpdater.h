@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <set>
+#include <variant>
 
 
 namespace DB
@@ -52,10 +53,19 @@ public:
 
     using Floor = SharedMergeTreeKeeper::Floor;
 
-    /// A commit whose reply was lost. Nothing of it can be deleted. `insert` keeps the floor, so its evidence stays in the log.
+    /// What an applied entry has changed.
+    struct AppliedEntry
+    {
+        Int64 number = -1;
+        String id;
+        /// The uids of the parts that are not active any more.
+        VectorWithMemoryTracking<String> removed;
+    };
+
+    /// A commit whose reply was lost. Nothing of it can be deleted. `commit` keeps the floor, so its evidence stays in the log.
     struct Unresolved
     {
-        std::unique_ptr<SharedMergeTreeKeeper::Insert> insert;
+        std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, std::unique_ptr<SharedMergeTreeKeeper::Commit>> commit;
         SharedMergeTreePartAttemptPtr attempt;
     };
 

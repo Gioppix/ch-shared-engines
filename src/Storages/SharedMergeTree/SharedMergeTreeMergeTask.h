@@ -1,0 +1,116 @@
+#pragma once
+
+#include <Interpreters/Context_fwd.h>
+#include <Storages/MergeTree/IExecutableTask.h>
+#include <Storages/MergeTree/MergeTask.h>
+#include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeJobs.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
+#include <Storages/TableLockHolder.h>
+#include <Common/Stopwatch.h>
+
+#include <condition_variable>
+#include <mutex>
+
+
+namespace DB
+{
+
+class QueryStatus;
+using QueryStatusPtr = std::shared_ptr<QueryStatus>;
+class StorageSharedMergeTree;
+
+/// Runs a merge that this replica has assigned to itself, and commits it with one transaction in Keeper.
+///
+/// The new part becomes a part of the table only when its log entry is applied, also on this server. If the commit is refused,
+/// for example because an input was dropped in the meantime, the new part is discarded. The sources are never touched.
+class SharedMergeTreeMergeTask final : public IExecutableTask
+{
+public:
+    struct Selected
+    {
+        /// Declared first: it deletes the objects, so it must outlive the part and its uploads.
+        SharedMergeTreePartAttemptPtr attempt;
+        std::unique_ptr<SharedMergeTreeJobs::Assignment> assignment;
+        SharedMergeTree::Job job;
+        /// Exactly the inputs of the job, with their uids.
+        VectorWithMemoryTracking<SharedMergeTree::RemovedPart> removed;
+        FutureMergedMutatedPartPtr future_part;
+        StorageMetadataPtr metadata_snapshot;
+        ReservationSharedPtr reserved_space;
+        TableLockHolder table_lock;
+    };
+
+    SharedMergeTreeMergeTask(
+        StorageSharedMergeTree & storage_, Selected selected_, TaskResultCallback callback_, ThreadGroupPtr query_thread_group, QueryStatusPtr query_status_);
+    ~SharedMergeTreeMergeTask() override;
+
+    bool executeStep() override;
+    void setWaitingForPoolSlot(bool waiting) noexcept override;
+    void onCompleted() override;
+    void cancel() noexcept override;
+    StorageID getStorageID() const override;
+    String getQueryId() const override;
+    Priority getPriority() const override { return priority; }
+
+    /// The merge can never be committed any more, so it stops at its next block. Can be called from any thread.
+    void stop() noexcept;
+    bool hasInput(const String & uid) const;
+    const SharedMergeTree::Job & getJob() const { return selected.job; }
+    /// A merge of an epoch that is closed cannot be committed.
+    bool isOf(const SharedMergeTreeSession::Joined * joined) const { return epoch_owner == joined; }
+    /// The number of the log entry, after the last step.
+    Int64 getEntry() const { return committed_entry.value(); }
+
+private:
+    enum class State : uint8_t
+    {
+        Prepare,
+        Execute,
+        Commit,
+        Done,
+    };
+
+    void prepare();
+    void commit();
+    SharedMergeTree::LogEntry makeEntry() const;
+    /// Sends the commit under the current job. Returns nothing if it is proven that the entry does not exist, so that it can be
+    /// sent again. Throws if it was refused. If the outcome stays unknown, it also throws, and the attempt is given away.
+    std::optional<Int64> send(const SharedMergeTree::LogEntry & entry);
+    /// Only if the part was not committed for sure.
+    void discard();
+    bool isStopped();
+    void throwIfStopped();
+    /// After a lost reply: waits until it is known whether the entry exists. Returns nothing if it is proven that it does not.
+    std::optional<Int64> resolve(std::unique_ptr<SharedMergeTreeKeeper::Commit> commit, const std::exception_ptr & error);
+    void writePartLog(const ExecutionStatus & status);
+    /// Throws unless the entry says exactly what the job has reserved.
+    void checkEntry(const SharedMergeTree::LogEntry & entry) const;
+
+    StorageSharedMergeTree & storage;
+    Selected selected;
+    const TaskResultCallback callback;
+    /// Only for a merge that runs for a query.
+    const QueryStatusPtr query_status;
+    Priority priority;
+    State state = State::Prepare;
+    std::optional<Int64> committed_entry;
+    /// Only to compare it.
+    const SharedMergeTreeSession::Joined * const epoch_owner;
+
+    ContextMutablePtr context;
+    ThreadGroupPtr thread_group;
+    std::unique_ptr<MergeListEntry> merge_list_entry;
+    Stopwatch watch;
+
+    std::mutex stop_mutex;
+    std::condition_variable stop_event;
+    bool stopped = false;
+
+    MergeTaskPtr merge_task;
+    MergeTreeData::MutableDataPartPtr new_part;
+};
+
+using SharedMergeTreeMergeTaskPtr = std::shared_ptr<SharedMergeTreeMergeTask>;
+
+}

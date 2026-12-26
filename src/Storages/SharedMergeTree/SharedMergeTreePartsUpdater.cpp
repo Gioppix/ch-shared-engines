@@ -305,6 +305,7 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
     }
     state_changed.notify_all();
     task->schedule();
+    storage.onJoined(joined_);
 
     for (auto & part : unused_parts)
         storage.forgetPart(std::move(part));
@@ -409,6 +410,11 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, const LogEntry & entr
     LOG_TRACE(log, "Applying the log entry {} of the type '{}' from the replica {}: {} parts are added, {} are removed",
         number, entry.type, entry.replica, added.size(), removed.size());
     change(std::move(added), removed, number);
+
+    AppliedEntry applied{number, entry.id, {}};
+    for (const auto & record : entry.removed)
+        applied.removed.push_back(record.uid);
+    storage.onApplied(applied);
 }
 
 void SharedMergeTreePartsUpdater::change(
