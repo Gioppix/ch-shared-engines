@@ -234,13 +234,29 @@ TEST_F(SharedMergeTreeKeeperTest, CreateFenceIsUniqueEvenOnClonedMachines)
     ASSERT_THROW(other.createTable(*zk, createEntry(), second), Exception);
     EXPECT_TRUE(zk->exists(second.fencePath()));
     second.cancel(*zk);
+    EXPECT_TRUE(second.wasRefused());
     EXPECT_FALSE(zk->exists(second.fencePath()));
     auto stale = other.prepareCreate(*zk, createEntry(), first);
     EXPECT_THROW(other.prepareCreate(*zk, createEntry(), first), Exception);
     EXPECT_FALSE(other.resolveCreate(*zk, first));
+    EXPECT_FALSE(first.wasRefused());
     EXPECT_FALSE(zk->exists(first.fencePath()));
     EXPECT_THROW(zk->multi(stale), zkutil::KeeperMultiException);
     EXPECT_FALSE(zk->exists(other.tablePath()));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, CancelUnusedCreationAfterPathWasTaken)
+{
+    auto reservation = reserve();
+    auto other = anotherTable("/other", reservation);
+    createAnother("/other");
+    ASSERT_THROW(other.createTable(*zk, createEntry(), reservation), Coordination::Exception);
+    EXPECT_FALSE(reservation.wasRefused());
+    EXPECT_TRUE(zk->exists(reservation.fencePath()));
+    EXPECT_FALSE(other.resolveCreate(*zk, reservation));
+    EXPECT_TRUE(reservation.wasRefused());
+    EXPECT_FALSE(zk->exists(reservation.fencePath()));
+    EXPECT_THROW(other.prepareCreate(*zk, createEntry(), reservation), Exception);
 }
 
 TEST_F(SharedMergeTreeKeeperTest, RecoverCreateByRegistry)

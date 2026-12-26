@@ -422,7 +422,7 @@ void SharedMergeTreeKeeper::Creation::cancel(zkutil::ZooKeeper & keeper)
     auto code = keeper.tryRemove(fence);
     if (code != Error::ZOK && code != Error::ZNONODE)
         throw Coordination::Exception::fromPath(code, fence);
-    state = State::Absent;
+    state = State::Refused;
 }
 
 void SharedMergeTreeKeeper::checkCreation(const Creation & creation) const
