@@ -57,6 +57,11 @@ class KeeperSnapshot:
         self.remember(path, stat)
         return sorted(names)
 
+    def created_after_update(self, path, other):
+        created, _, _, _ = self.versions[path]
+        _, updated, _, _ = self.versions[other]
+        return created > updated
+
     def get(self, path):
         data, stat = self.client.get(path)
         self.remember(path, stat)
@@ -215,7 +220,7 @@ class Audit:
         self.parts[part.uid] = inc, kind, part
 
     def positions(self, inc, table):
-        positions = []
+        positions = {}
         in_use = set()
         opened = set(self.k.children(f"{table}/epochs"))
         path = f"{table}/closed_epochs"
@@ -234,13 +239,14 @@ class Audit:
             number(fields["created"], 63)
         for epoch in opened:
             match(HEX, epoch)
+            path = f"{table}/epochs/{epoch}/position"
             fields = self.k.fields(
-                f"{table}/epochs/{epoch}/position",
+                path,
                 {"writes": 1, "applied": 1, "resolved": 4},
                 repeated={"in use": 1},
             )
             number(fields["writes"])
-            positions.append(-1 if fields["applied"] == "-1" else number(fields["applied"], 63))
+            positions[path] = -1 if fields["applied"] == "-1" else number(fields["applied"], 63)
             for value in fields["resolved"]:
                 number(value)
             for (seq,) in fields["in use"]:
@@ -307,11 +313,21 @@ class Audit:
             entries[seq] = read_log(self.k.get(f"{table}/log/{name}"), seq)
         require(entries, f"missing log head for {table}")
         head = max(entries)
-        require(max(positions, default=0) <= head, f"position above head in {table}")
+        require(max(positions.values(), default=0) <= head, f"position above head in {table}")
         # A joining replica with applied = -1 starts from its snapshot.
         # It prevents new cleanup but cannot bring back a trimmed prefix.
-        low = min(positions, default=head)
-        replay = min((pos for pos in positions if pos >= 0), default=head)
+        low = min(positions.values(), default=head)
+        replay = min((pos for pos in positions.values() if pos >= 0), default=head)
+        # A join creates the epoch and position together. If this happened
+        # after the cleaning write, an entry could already have drained.
+        cleaning_low = min(
+            (
+                pos
+                for path, pos in positions.items()
+                if pos >= 0 or not self.k.created_after_update(path, f"{table}/cleaning")
+            ),
+            default=head,
+        )
         if sum(seq > replay for seq in entries) != head - replay:
             self.errors.append(f"log gap above {replay} in {table}")
         if not in_use.issubset(entries):
@@ -351,9 +367,10 @@ class Audit:
             for part in removals:
                 require(part.uid not in added, f"removal before addition {part.uid}")
                 self.register(inc, "remove", part)
-                if seq <= low and seq not in in_use:
+                cleaning = (inc, part.uid) in self.cleaning
+                if seq <= (cleaning_low if cleaning else low) and seq not in in_use:
                     self.reclaimable[part.uid] = self.k.created[f"{table}/log/log-{seq:010d}"]
-                elif (inc, part.uid) in self.cleaning:
+                elif cleaning:
                     self.errors.append(f"cleaning undrained entry {seq} of {table}")
         if complete and previous == 0:
             for uid, (owner, _, _) in self.parts.items():
@@ -552,6 +569,8 @@ class Audit:
             if inc in self.dropped:
                 dropping = f"{table}/dropping-{inc}"
                 require(self.k.missing(dropping), f"unfinished table drop {dropping}")
+                if not self.k.missing(f"{table}/table-{inc}"):
+                    self.errors.append(f"live marker for dropped incarnation {inc} in {table}")
             else:
                 self.read_table(inc, table)
                 if key not in self.objects:

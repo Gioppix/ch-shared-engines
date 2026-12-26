@@ -154,10 +154,13 @@ class RecordTest(unittest.TestCase):
         )
         entry = (
             f"type: detach\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 2\t0\t0\t0\nreplica: r\ncreated: 1\n"
-            f"remove: p_1_2_1\t{UID}\t1\t4\ndetach: {clone}\n{part}dep: {UID}\t{INC}\t1\t4\n\n"
+            f"void: p\t1\t2\nremove: p_1_2_1\t{UID}\t1\t4\ndetach: {clone}\n{part}dep: {UID}\t{INC}\t1\t4\n\n"
         )
         read_log(encode(entry), 1)
         for before, after in (
+            ("void: p\t1\t2\n", ""),
+            (entry.split("created: 1\n", 1)[1], ""),
+            (entry.split("void: p\t1\t2\n")[1], ""),
             ("remove: p_1", "remove: p_0"),
             (f"{UID}\t1\t4", f"{UID}\t2\t4"),
             (f"{UID}\t1\t4", f"{UID}\t1\t3"),
@@ -245,18 +248,23 @@ class AuditTest(unittest.TestCase):
         }
         self.objects = {TABLE: encode(IDENTITY + "root: /root\nT: /t\ncreated: 1\n"), BLOB: b"data"}
 
-    def audit(self, *, changed=False, age=0, object_age=0, gc_seconds=0, allow_waiting=False):
+    def audit(self, *, changed=False, age=0, object_age=0, gc_seconds=0, allow_waiting=False, late_join=None):
         now = datetime.now(timezone.utc)
         stat = SimpleNamespace(czxid=1, mzxid=1, pzxid=1, cversion=1, ctime=(now.timestamp() - age) * 1000)
+        later = SimpleNamespace(**(vars(stat) | {"czxid": 2, "mzxid": 2}))
+
+        def exists(path):
+            if ("/dropping-" in path or "/table-" in path) and path not in self.nodes:
+                return None
+            return later if path == late_join else stat
+
         client = Mock()
-        client.get.side_effect = lambda path: (encode(self.nodes[path]), stat)
+        client.get.side_effect = lambda path: (encode(self.nodes[path]), exists(path))
         client.get_children.side_effect = lambda path, include_data: (
             [key.rsplit("/", 1)[1] for key in self.nodes if key.rsplit("/", 1)[0] == path],
             stat,
         )
-        client.exists.side_effect = lambda path: (
-            None if ("/dropping-" in path or "/table-" in path) and path not in self.nodes else stat
-        )
+        client.exists.side_effect = exists
         bucket = Mock(bucket="b")
         bucket.read.side_effect = lambda key, size=None: self.objects[key][:size]
         modified = now - timedelta(seconds=object_age)
@@ -469,6 +477,7 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unfinished table drop"):
             self.audit()
         self.nodes.pop(f"/t/dropping-{INC}")
+        self.nodes.pop(f"/t/table-{INC}")
         self.objects.pop(TABLE)
         self.assertIn("early table marker removal", self.audit()[1])
 
@@ -508,6 +517,33 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(object_age=3600, gc_seconds=60), (0, ""))
         self.assertIn("orphan", self.audit(age=120, object_age=3600, gc_seconds=60)[1])
         self.assertEqual(self.audit(age=120, gc_seconds=60), (0, ""))
+
+    def test_dropped_with_live_marker(self):
+        self.nodes[f"/root/dropped/{INC}"] = self.nodes.pop(f"/root/tables/{INC}")
+        self.objects.pop(BLOB)
+        self.assertIn("live marker", self.audit()[1])
+        self.nodes[f"/t/table-{EPOCH}"] = self.nodes.pop(f"/t/table-{INC}")
+        self.assertEqual(self.audit(), (0, ""))
+
+    def test_join_after_cleaning(self):
+        self.nodes.pop("/t/parts/p_1_2_1")
+        self.objects.pop(BLOB)
+        self.nodes["/t/log/log-0000000002"] = (
+            f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 2\t0\t0\t0\nreplica: r\ncreated: 1\n"
+            f"remove: p_1_2_1\t{UID}\t1\t4\n"
+        )
+        self.nodes["/t/log/log-0000000003"] = (
+            f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 2\t0\t0\t0\nreplica: r\ncreated: 2\n"
+        )
+        self.nodes["/t/cleaning"] = f"uid: {UID}\n"
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 3\nresolved: 2\t0\t0\t0\n"
+        self.nodes[f"/t/epochs/{INC}"] = ""
+        position = f"/t/epochs/{INC}/position"
+        self.nodes[position] = "writes: 0\napplied: -1\nresolved: 0\t0\t0\t0\n"
+        self.assertIn("cleaning undrained", self.audit()[1])
+        self.assertEqual(self.audit(late_join=position), (0, ""))
+        self.nodes[position] += "in use: 2\n"
+        self.assertIn("cleaning undrained", self.audit(late_join=position)[1])
 
     def test_gc_age(self):
         self.nodes.pop("/t/parts/p_1_2_1")

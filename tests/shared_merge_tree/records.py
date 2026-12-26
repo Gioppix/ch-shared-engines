@@ -324,6 +324,7 @@ def read_log(data, sequence):
     additions, detached = fields["add"], fields["detach"]
     require(len({part.name for part in additions}) == len(additions), "duplicate addition name")
     if kind == "detach":
+        require(detached and removals and fields["void"], "incomplete detach")
         require(
             sorted(part.name for part in detached) == sorted(part.name for part in removals),
             "detach name mismatch",
