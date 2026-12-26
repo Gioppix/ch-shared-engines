@@ -839,10 +839,15 @@ TEST_F(SharedMergeTreeKeeperTest, ZeroUUIDCannotProveOwnership)
 {
     auto ordinary = owner;
     ordinary.table_uuid = String(32, '0');
-    zk->set(table.replicaPath("r1"), serializeRecord(ordinary));
+    auto damaged = serializeRecord(owner);
+    constexpr std::string_view key = "table uuid: ";
+    auto start = damaged.find(key);
+    ASSERT_NE(start, String::npos);
+    damaged.replace(start + key.size(), 32, ordinary.table_uuid);
+    zk->set(table.replicaPath("r1"), damaged);
     auto restarting = ordinary;
     restarting.epoch.clear();
-    EXPECT_EQ(table.dropReplica(*zk, "r1", restarting, closeEntry()), DropResult::NotOwner);
+    EXPECT_THROW(table.dropReplica(*zk, "r1", restarting, closeEntry()), Exception);
     restarting.epoch = table.newEpoch();
     auto close = closeEntry();
     EXPECT_THROW(table.join(*zk, restarting, record, JoinMode::Attach, &close), Exception);
