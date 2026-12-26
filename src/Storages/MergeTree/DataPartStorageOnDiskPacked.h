@@ -82,7 +82,8 @@ public:
 
     void setPreferredFileOrder(const Strings & file_names) override { preferred_file_order = file_names; }
 
-    void releaseHead() override;
+    /// Called when all metadata of the part is loaded: frees the beginning of the archive, see `PackedPartHead`.
+    void releaseHead();
 
     /// Finalizes writer and writes buffered data into transaction.
     void precommitTransaction() override;

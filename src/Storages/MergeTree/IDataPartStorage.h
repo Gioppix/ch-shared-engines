@@ -344,9 +344,6 @@ public:
     /// single archive; storages that keep files separately can ignore it (default no-op).
     virtual void setPreferredFileOrder(const Strings & /*file_names*/) {}
 
-    /// Called when all metadata of the part is loaded. Packed storage keeps the beginning of the archive in memory until then.
-    virtual void releaseHead() {}
-
     virtual std::unique_ptr<WriteBufferFromFileBase> writeFile(
         const String & name,
         size_t buf_size,

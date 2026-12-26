@@ -1,6 +1,7 @@
 #include <base/pathToString.h>
 #include <Storages/ColumnSize.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/IMergeTreeDataPartInfoForReader.h>
 #include <Storages/MergeTree/PrimaryIndexLoader.h>
 #include <Storages/MergeTree/MergeTreeDataPartCompact.h>
@@ -90,6 +91,7 @@
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/escapeForFileName.h>
 #include <Common/logger_useful.h>
+#include <Common/typeid_cast.h>
 #include <Common/quoteString.h>
 #include <Common/thread_local_rng.h>
 
@@ -1993,7 +1995,10 @@ void IMergeTreeDataPart::loadColumnsChecksumsIndexes(bool require_columns_checks
     ServerOwnedMemoryScope temporarily_disable_memory_tracker;
 
     /// All small files are read below. Projections have archives and heads of their own.
-    SCOPE_EXIT({ getDataPartStorage().releaseHead(); });
+    SCOPE_EXIT({
+        if (auto * packed_storage = typeid_cast<DataPartStorageOnDiskPacked *>(&getDataPartStorage()))
+            packed_storage->releaseHead();
+    });
 
     /// Long-lived per-part metadata (columns substreams, checksums, index granularity, patch part
     /// index, primary index, per-column sizes, partition / minmax index, TTL infos, projections)
