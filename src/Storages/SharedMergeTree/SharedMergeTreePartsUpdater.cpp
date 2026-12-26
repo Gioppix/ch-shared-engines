@@ -391,6 +391,17 @@ std::optional<String> SharedMergeTreePartsUpdater::compareEntries(
         std::lock_guard lock(state_mutex);
         entries[1] = last_acknowledged;
     }
+    /// After the entries are known, because an insert can be confirmed in the old session until now.
+    keeper.sync(table.logPath());
+
+    /// The head comes last. If an entry has been trimmed, then there is a later one.
+    std::array<std::optional<String>, 2> found;
+    for (size_t i = 0; i < entries.size(); ++i)
+    {
+        String data;
+        if (entries[i].number >= 0 && keeper.tryGet(table.logPath(entries[i].number), data))
+            found[i] = std::move(data);
+    }
 
     Int64 head = -1;
     for (const auto & name : keeper.getChildren(table.logPath()))
@@ -399,19 +410,19 @@ std::optional<String> SharedMergeTreePartsUpdater::compareEntries(
     if (const auto last = std::max(entries[0].number, entries[1].number); head < last)
         return fmt::format("The log ends with the entry {}, but the entries {} to {} were confirmed", head, head + 1, last);
 
-    for (const auto & entry : entries)
+    for (size_t i = 0; i < entries.size(); ++i)
     {
+        const auto & entry = entries[i];
         if (entry.number < 0)
             continue;
-        String data;
-        if (!keeper.tryGet(table.logPath(entry.number), data))
+        if (!found[i])
         {
             /// Entries are trimmed when the positions of all open epochs have passed them, except for the last one.
             if (entry.number < head && entry.number <= last_trimmable)
                 continue;
             return fmt::format("The log entry {} ({}) has disappeared from Keeper", entry.number, entry.id);
         }
-        if (const auto record = parseRecord<LogEntry>(data); record.id != entry.id)
+        if (const auto record = parseRecord<LogEntry>(*found[i]); record.id != entry.id)
             return fmt::format("The log entry {} was {} and is {} now", entry.number, entry.id, record.id);
     }
     return {};
