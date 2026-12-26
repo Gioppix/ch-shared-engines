@@ -1434,6 +1434,8 @@ SharedMergeTreeKeeper::Commit::~Commit() noexcept
     }
     if (!session || session->expired())
         return;
+    /// The table of an unresolved commit can also be destroyed by a background thread that has nothing to do with Keeper.
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeKeeper::Commit");
     try
     {
         /// Removing even an unresolved fence prevents a late commit. It
