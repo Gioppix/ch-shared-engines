@@ -7,6 +7,14 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_updater_pause;
+    "
+}
+trap disable_failpoints EXIT
+
 # An insert is successful as soon as Keeper has it, even if its own replica has not read the log that far. Then a query has to
 # wait for it, and must not return without the new rows. Here nobody reads the log until the failpoint is switched off.
 
