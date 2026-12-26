@@ -21,7 +21,6 @@
 #include <Processors/QueryPlan/QueryPlan.h>
 #include <Processors/Sinks/SinkToStorage.h>
 #include <QueryPipeline/QueryPipeline.h>
-#include <Storages/AlterCommands.h>
 #include <Storages/MergeTree/Compaction/PartsCollectors/Common.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/FutureMergedMutatedPart.h>
@@ -187,7 +186,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     , merger_mutator(*this)
 {
     if (isFreshDefinition(mode))
-        checkDefinition(metadata_);
+        checkDefinition(metadata_, *getSettings());
 
     initializeOverlay(relative_data_path_);
 
@@ -232,10 +231,8 @@ StorageSharedMergeTree::~StorageSharedMergeTree()
     }
 }
 
-void StorageSharedMergeTree::checkDefinition(const StorageInMemoryMetadata & metadata_) const
+void StorageSharedMergeTree::checkDefinition(const StorageInMemoryMetadata & metadata_, const MergeTreeSettings & settings) const
 {
-    const auto settings = getSettings();
-
     if (metadata_.hasUniqueKey())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "{} does not support UNIQUE KEY", getName());
 
@@ -248,10 +245,10 @@ void StorageSharedMergeTree::checkDefinition(const StorageInMemoryMetadata & met
 
     const std::initializer_list<std::pair<bool, std::string_view>> unsupported_settings =
     {
-        {(*settings)[MergeTreeSetting::allow_remote_fs_zero_copy_replication], "allow_remote_fs_zero_copy_replication"},
-        {(*settings)[MergeTreeSetting::leader_election], "leader_election"},
-        {(*settings)[MergeTreeSetting::table_disk], "table_disk"},
-        {(*settings)[MergeTreeSetting::table_readonly], "table_readonly"},
+        {settings[MergeTreeSetting::allow_remote_fs_zero_copy_replication], "allow_remote_fs_zero_copy_replication"},
+        {settings[MergeTreeSetting::leader_election], "leader_election"},
+        {settings[MergeTreeSetting::table_disk], "table_disk"},
+        {settings[MergeTreeSetting::table_readonly], "table_readonly"},
     };
     for (const auto & [enabled, name] : unsupported_settings)
     {
@@ -1052,16 +1049,6 @@ bool StorageSharedMergeTree::optimize(
         tryLogCurrentException(log, "A merge is committed, but the query does not wait until this server has applied it", LogsLevel::information);
     }
     return true;
-}
-
-void StorageSharedMergeTree::alter(const AlterCommands &, ContextPtr, AlterLockHolder &, DDLGuardPtr &)
-{
-    throwNotImplemented("ALTER");
-}
-
-void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands &, ContextPtr) const
-{
-    throwNotImplemented("ALTER");
 }
 
 void StorageSharedMergeTree::checkAlterPartitionIsPossible(const PartitionCommands &, const StorageMetadataPtr &, const Settings &, ContextPtr) const
