@@ -256,18 +256,21 @@ TableZnodeInfo TableZnodeInfo::resolve(
     /// to make possible copying metadata files between replicas.
     Macros::MacroExpansionInfo info;
     info.table_id = table_id;
-    /// Also when the table is loaded. Otherwise a server without these macros in its config can create it, but not load it again.
-    if (auto database = DatabaseCatalog::instance().tryGetDatabase(table_id.database_name);
-        is_replicated_database || (expectsExistingState(mode) && database && database->getEngineName() == "Replicated"))
-    {
-        info.shard = getReplicatedDatabaseShardName(database);
-        info.replica = getReplicatedDatabaseReplicaName(database);
-    }
     if (other_replica)
     {
         info.shard = other_replica->shard;
         info.replica = other_replica->replica;
         info.prefer_given_shard_and_replica = true;
+    }
+    else if (is_replicated_database || (expectsExistingState(mode) && table_id.hasDatabase()))
+    {
+        /// Also when the table is loaded. Otherwise a server without these macros in its config can create it, but not load it again.
+        auto database = DatabaseCatalog::instance().tryGetDatabase(table_id.database_name);
+        if (database && database->getEngineName() == "Replicated")
+        {
+            info.shard = getReplicatedDatabaseShardName(database);
+            info.replica = getReplicatedDatabaseReplicaName(database);
+        }
     }
     if (!allow_uuid_macro)
         info.table_id.uuid = UUIDHelpers::Nil;

@@ -95,9 +95,11 @@ def test_replicated_database():
     assert node1.query(members) == "1\n2\n"
     assert node2.query("SELECT k FROM r.t ORDER BY k") == "1\n2\n"
 
-    # Each replica drops its own table, and the last one the data.
+    # Each replica drops its own table, and the last one the data. The statement does not wait for the end of this on node2.
     node1.query("DROP TABLE r.t SYNC")
-    assert node1.query(f"SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = '{uuid}'") == "0\n"
+    nodes = f"SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = '{uuid}'"
+    node1.query_with_retry(nodes, retry_count=60, sleep_time=1, check_callback=lambda result: result == "0\n")
+    assert node1.query(nodes) == "0\n"
 
     for node in (node1, node2):
         node.query("DROP DATABASE r SYNC")
