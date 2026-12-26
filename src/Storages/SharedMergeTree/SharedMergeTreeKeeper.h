@@ -123,6 +123,9 @@ public:
     {
         Create,
         Attach,
+        /// Only for an open epoch that this process has tried to create.
+        /// Name that exact epoch in the closing entry.
+        ReplaceOwn,
         /// Only for a `CREATE` after observing an open epoch for inactivity.
         /// No wait is needed for an epoch proven closed.
         TakeOverInactive,
