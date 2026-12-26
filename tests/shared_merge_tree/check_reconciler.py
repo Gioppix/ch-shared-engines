@@ -983,8 +983,35 @@ class AuditTest(unittest.TestCase):
             f"remove: p_1_1_1\t{UID}\t1\t4\n"
         )
         self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 2\nresolved: 1\t0\t1\t0\n"
+        self.assertEqual(self.audit(), (0, ""))
+        self.assertIn("unknown origin in /t at 2", self.output.getvalue())
+        zero = "/t/log/log-0000000000"
+        self.nodes[zero] = CREATE
+        self.nodes[f"/t/closed_epochs/{CREATOR}"] = "created: 1\n"
         lost = 1, "merge lost all rows without a reason in /t at 2"
         self.assertEqual(self.audit(), lost)
+        # Rows of a clone can have been deleted in the table that it came from.
+        three = "/t/log/log-0000000003"
+        clone = EPOCH + "-c5"
+        clone_blob = BLOB.replace("/i0/", "/c5/")
+        with (
+            patch.dict(
+                self.nodes,
+                {
+                    three: self.nodes[one]
+                    .replace("type: insert", "type: attach")
+                    .replace("p_1_1_1", "p_3_3_1")
+                    .replace(UID, clone)
+                    .replace(BLOB, clone_blob),
+                    "/t/parts/p_3_3_1": PART.replace("p_1_1_1", "p_3_3_1")
+                    .replace(UID, clone)
+                    .replace(BLOB, clone_blob),
+                },
+            ),
+            patch.dict(self.objects, {clone_blob: b"data"}),
+        ):
+            self.assertEqual(self.audit(), (0, ""))
+            self.assertIn("unknown origin in /t at 2", self.output.getvalue())
         empty = self.nodes[one].replace("rows: 1\n", "rows: 0\n")
         self.assertNotEqual(empty, self.nodes[one])
         with patch.dict(self.nodes, {one: empty}):
