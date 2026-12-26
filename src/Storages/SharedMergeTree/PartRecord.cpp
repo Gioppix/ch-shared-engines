@@ -1,4 +1,5 @@
 #include <Storages/SharedMergeTree/PartRecordIO.h>
+#include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Common/Hex.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
@@ -196,9 +197,14 @@ std::string_view RecordIO::ownIncarnation(const PartRecord & part)
 
 void RecordIO::checkRemovedPart(const RemovedPart & part)
 {
-    checkPartName(part.name);
+    const bool patch = parsePartName(part.name).isPatch();
     auto id = AttemptID::parse(part.uid);
     require(!id.isFence(), "part uid");
+    if (id.kind == 'i' || id.kind == 'u')
+        require(patch == (id.kind == 'u'), "patch part uid");
+    /// Only recovery can make a clone of a patch part.
+    if (id.kind == 'c')
+        require(!patch, "patch part clone");
     if (part.own_blobs == 0)
         require((id.kind == 'm' || id.kind == 'c') && part.own_bytes == 0, "own blobs");
     UnorderedSetWithMemoryTracking<std::string_view> owners;

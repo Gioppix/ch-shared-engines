@@ -21,6 +21,9 @@ struct Job
     VectorWithMemoryTracking<String> inputs;
     Int64 created = 0;
     Extensions extensions;
+
+    /// After parsing a job, also verify the identity supplied by its path.
+    void checkNode(std::string_view partition, std::string_view fence_id) const;
 };
 
 struct VoidRange : BlockRange

@@ -50,7 +50,9 @@ void checkChild(std::string_view parent, std::string_view name)
         SharedMergeTreeBlockNumbers(String(parent.substr(parent.find('/') + 1)), 0).fromNodeName(name);
     else if (parent == "parts")
         RecordIO::checkPartName(name);
-    else if (parent == "detached" || parent == "retired")
+    else if (parent == "detached")
+        RecordIO::require(AttemptID::parse(name).kind == 'c', "detached part uid");
+    else if (parent == "retired")
         RecordIO::require(!AttemptID::parse(name).isFence(), "part uid");
     else if (parent == "closed_epochs")
         RecordIO::checkUUID(name);
@@ -113,8 +115,8 @@ void checkNode(std::string_view path, std::string_view data)
     }
     else if (parent == "jobs")
     {
-        if (name.contains('/'))
-            parseRecord<Job>(data);
+        if (auto split = name.find('/'); split != std::string_view::npos)
+            parseRecord<Job>(data).checkNode(name.substr(0, split), name.substr(split + 1));
         else if (!data.empty())
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected job partition data at {}", path);
     }
