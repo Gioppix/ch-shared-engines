@@ -4,6 +4,7 @@
 #include <IO/PackedFilesReader.h>
 #include <IO/ReadBufferFromFileView.h>
 #include <IO/ReadBufferFromMemory.h>
+#include <IO/ReadPipeline.h>
 #include <Common/ServerOwnedMemory.h>
 
 namespace CurrentMetrics
@@ -19,8 +20,14 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
 }
 
-PackedFilesHead::PackedFilesHead(StringWithMemoryTracking data_)
-    : data(std::move(data_))
+PackedFilesHead::PackedFilesHead(size_t size)
+    : data(size, '\0')
+    , metric_increment(CurrentMetrics::PackedPartHeadBytes, size)
+{
+}
+
+PackedFilesHead::PackedFilesHead(std::string_view data_)
+    : data(data_)
     , metric_increment(CurrentMetrics::PackedPartHeadBytes, data.size())
 {
 }
@@ -30,18 +37,21 @@ PackedFilesHeadPtr PackedFilesHead::read(const DiskPtr & disk, const String & da
     auto head_settings = PackedFilesReader::disableDirectIOAndMmap(settings).adjustBufferSize(size);
     head_settings.remote_fs_settings.large_buffer_size = std::min(std::max<size_t>(1, size), head_settings.remote_fs_settings.large_buffer_size);
 
-    ReadBufferFromFileView in(disk->readFile(data_file_name, head_settings, size), data_file_name, 0, size, /*bound_cache_reads=*/ true);
+    ReadPipeline pipeline;
+    disk->prepareRead(data_file_name, head_settings, size, pipeline);
+    /// An encrypted disk reads its header before the view below sets the range. Both keep that read from going further.
+    pipeline.boundEncryptionHeaderRead();
+    pipeline.setInitialReadUntilPosition(size);
+    ReadBufferFromFileView in(pipeline.build(), data_file_name, 0, size, /*bound_cache_reads=*/ true);
 
-    ServerOwnedMemoryScope not_charged_to_the_query;
-    StringWithMemoryTracking data(size, '\0');
-    in.readStrict(data.data(), size);
-    return makeServerOwned<PackedFilesHead>(std::move(data));
+    auto head = makeServerOwned<PackedFilesHead>(size);
+    in.readStrict(head->data.data(), size);
+    return head;
 }
 
 PackedFilesHeadPtr PackedFilesHead::create(std::string_view data)
 {
-    ServerOwnedMemoryScope not_charged_to_the_query;
-    return makeServerOwned<PackedFilesHead>(StringWithMemoryTracking(data));
+    return makeServerOwned<PackedFilesHead>(data);
 }
 
 bool PackedFilesHead::contains(const PackedFilesIO::FileOffset & location) const

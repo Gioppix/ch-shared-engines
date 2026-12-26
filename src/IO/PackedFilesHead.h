@@ -23,7 +23,9 @@ using PackedFilesHeadPtr = std::shared_ptr<const PackedFilesHead>;
 class PackedFilesHead
 {
 public:
-    explicit PackedFilesHead(StringWithMemoryTracking data_);
+    /// To be filled by `read`.
+    explicit PackedFilesHead(size_t size);
+    explicit PackedFilesHead(std::string_view data_);
 
     /// Reads the first `size` bytes with one request. The filesystem cache does not extend the request to its alignment.
     /// Throws if the file is shorter.
@@ -41,7 +43,7 @@ public:
     std::unique_ptr<ReadBufferFromFileBase> readFile(const String & file_name, const PackedFilesIO::FileOffset & location) const;
 
 private:
-    const StringWithMemoryTracking data;
+    StringWithMemoryTracking data;
     const CurrentMetrics::Increment metric_increment;
 };
 

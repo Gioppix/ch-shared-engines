@@ -11,6 +11,8 @@
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <Disks/DiskLocal.h>
+#include <Disks/SingleDiskVolume.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 
 namespace CurrentMetrics
 {
@@ -239,6 +241,20 @@ TEST(PackedFilesWriter, IndexFileNames)
 }
 
 /// Opening an archive with its first bytes in memory must give the same files, wherever the bytes end.
+template <typename Action>
+static void expectCorrupted(Action && action, size_t size)
+{
+    try
+    {
+        action();
+        ADD_FAILURE() << "No exception for " << size;
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::CORRUPTED_DATA) << size << ": " << e.message();
+    }
+}
+
 TEST(PackedFilesHead, AnyLength)
 {
     static constexpr auto data_filename = "data.packed";
@@ -312,19 +328,6 @@ TEST(PackedFilesHead, AnyLength)
     for (size_t size = 1; size <= archive_size; ++size)
         open(size, /*is_exact=*/ false);
 
-    auto expect_corrupted = [](auto && action, size_t size)
-    {
-        try
-        {
-            action();
-            ADD_FAILURE() << "No exception for " << size;
-        }
-        catch (const Exception & e)
-        {
-            EXPECT_EQ(e.code(), ErrorCodes::CORRUPTED_DATA) << size << ": " << e.message();
-        }
-    };
-
     /// The caller promised the whole index and whole files.
     size_t accepted = 0;
     for (size_t size = 1; size <= archive_size; ++size)
@@ -339,7 +342,7 @@ TEST(PackedFilesHead, AnyLength)
         if (is_valid)
             open(size, /*is_exact=*/ true);
         else
-            expect_corrupted([&] { open(size, /*is_exact=*/ true); }, size);
+            expectCorrupted([&] { open(size, /*is_exact=*/ true); }, size);
         accepted += is_valid;
     }
     EXPECT_EQ(accepted, 4);
@@ -354,10 +357,75 @@ TEST(PackedFilesHead, AnyLength)
         writeString(head->getData().substr(0, archive_size - 1), *out);
         out->finalize();
         for (const size_t length : {archive_size, index_size})
-            expect_corrupted([&]
+            expectCorrupted([&]
             {
                 PackedFilesReader(disk, "truncated.packed", archive_size - 1, getReadSettings(),
                     PackedFilesHead::create(head->getData().substr(0, length)), /*is_exact=*/ true);
             }, length);
+    }
+}
+
+/// The caller of the storage of a data part knows where the small files end, or already has their bytes.
+TEST(PackedFilesHead, ExactLengthInDataPartStorage)
+{
+    DiskPtr disk = createDisk("packed_part_head");
+    SCOPE_EXIT({ destroyDisk(disk); });
+    disk->createDirectories("part");
+    const String archive_path = String("part/") + DataPartStorageOnDiskPacked::DATA_FILE_NAME;
+
+    const std::map<String, String> files{{"a.txt", "first"}, {"b.txt", "second"}};
+    PackedFilesIO::Index index;
+    {
+        PackedFilesWriter writer;
+        for (const auto & [name, content] : files)
+        {
+            auto out = writer.writeFile(name);
+            writeString(content, *out);
+            out->finalize();
+        }
+        index = writeArchive(disk, archive_path, writer);
+    }
+
+    const size_t archive_size = disk->getFileSize(archive_path);
+    const size_t head_size = index.at("a.txt").offset + index.at("a.txt").size;
+    ASSERT_LT(head_size, archive_size);
+
+    const VolumePtr volume = std::make_shared<SingleDiskVolume>("volume", disk);
+    auto open_and_check = [&](const PackedPartHead & head)
+    {
+        DataPartStorageOnDiskPacked storage(volume, "", "part", getReadSettings(), /*initialize_=*/ true, head);
+        EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartHeadBytes), head_size);
+
+        for (const bool release : {false, true})
+        {
+            if (release)
+                storage.releaseHead();
+
+            for (const auto & [name, content] : files)
+            {
+                String result;
+                readStringUntilEOF(result, *storage.readFile(name, getReadSettings(), {}));
+                EXPECT_EQ(result, content);
+            }
+        }
+    };
+
+    PackedPartHead known_size;
+    known_size.exact_size = head_size;
+    open_and_check(known_size);
+    EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartHeadBytes), 0);
+
+    {
+        PackedPartHead known_bytes;
+        known_bytes.data = PackedFilesHead::read(disk, archive_path, getReadSettings(), head_size);
+        open_and_check(known_bytes);
+    }
+    EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartHeadBytes), 0);
+
+    for (const size_t size : {head_size - 1, head_size + 1, archive_size + 1})
+    {
+        PackedPartHead wrong_size;
+        wrong_size.exact_size = size;
+        expectCorrupted([&] { open_and_check(wrong_size); }, size);
     }
 }

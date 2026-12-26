@@ -40,6 +40,7 @@ namespace ErrorCodes
     extern const int NOT_IMPLEMENTED;
     extern const int NOT_INITIALIZED;
     extern const int FILE_DOESNT_EXIST;
+    extern const int CORRUPTED_DATA;
 }
 
 DataPartStorageOnDiskPacked::DataPartStorageOnDiskPacked(
@@ -760,7 +761,13 @@ void DataPartStorageOnDiskPacked::resetReader(const ReadSettings & read_settings
     if (!new_head)
     {
         size_t size = known_head.exact_size.value_or(known_head.size_to_try);
-        if (!is_exact)
+        if (is_exact)
+        {
+            if (size > archive_size)
+                throw Exception(ErrorCodes::CORRUPTED_DATA,
+                    "The packed archive {} has {} bytes, but its first {} bytes are expected", data_path, archive_size, size);
+        }
+        else
         {
             size = std::min(size, archive_size);
 

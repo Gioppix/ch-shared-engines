@@ -107,7 +107,8 @@ function check()
 }
 
 # insert:          one object, and in Keeper a block number and the commit.
-# replication:     each replica writes its own copy of each part, and format_version.txt of its table.
+# replication:     each replica writes its own copy of each part, and format_version.txt of its table. It reads the head of the
+#                  part to open it. Then `checkDataPart` reads the files again to compare them with their checksums.
 # restart:         the head of the archive of each part, which has its index and its small files, and format_version.txt.
 # cold_lookup:     primary index, marks and data of each part, and more columns from the part with the key.
 # repeated_lookup: data of each part, and more columns from the part with the key.

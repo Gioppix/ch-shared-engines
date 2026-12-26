@@ -9,6 +9,8 @@ DROP TABLE IF EXISTS t_separate;
 DROP TABLE IF EXISTS t_long_index;
 DROP TABLE IF EXISTS t_cached;
 DROP TABLE IF EXISTS t_cached_small;
+DROP TABLE IF EXISTS t_encrypted;
+DROP TABLE IF EXISTS t_encrypted_cached;
 
 -- Settings that change the files of a part or when they are read are fixed, because the test runner randomizes them.
 CREATE TABLE t_head (k UInt64, d Date, s String, PROJECTION p (SELECT s, count() GROUP BY s))
@@ -72,6 +74,22 @@ DETACH TABLE t_cached_small;
 ATTACH TABLE t_cached_small SETTINGS log_comment = 'packed_part_head: cached small';
 SELECT count(), sum(length(s)) FROM t_cached_small SETTINGS log_comment = 'packed_part_head: cached small, query';
 
+-- An encrypted disk reads the header of the file first. That must not widen the read of the head.
+CREATE TABLE t_encrypted AS t_cached SETTINGS storage_policy = 's3_no_cache_encrypted', min_bytes_for_full_part_storage = '1T', min_bytes_for_wide_part = '1T',
+    primary_key_lazy_load = 1, prewarm_mark_cache = 0, prewarm_primary_key_cache = 0, use_primary_key_cache = 0,
+    packed_part_head_size = 65536;
+CREATE TABLE t_encrypted_cached AS t_cached SETTINGS storage_policy = 's3_cache_encrypted', min_bytes_for_full_part_storage = '1T', min_bytes_for_wide_part = '1T',
+    primary_key_lazy_load = 1, prewarm_mark_cache = 0, prewarm_primary_key_cache = 0, use_primary_key_cache = 0,
+    packed_part_head_size = 65536;
+INSERT INTO t_encrypted SELECT number, randomString(1024) FROM numbers(8192);
+INSERT INTO t_encrypted_cached SELECT number, randomString(1024) FROM numbers(8192) SETTINGS enable_filesystem_cache_on_write_operations = 0;
+DETACH TABLE t_encrypted;
+DETACH TABLE t_encrypted_cached;
+ATTACH TABLE t_encrypted SETTINGS log_comment = 'packed_part_head: encrypted';
+ATTACH TABLE t_encrypted_cached SETTINGS log_comment = 'packed_part_head: encrypted, cached';
+SELECT count(), sum(length(s)) FROM t_encrypted;
+SELECT count(), sum(length(s)) FROM t_encrypted_cached;
+
 SYSTEM FLUSH LOGS query_log;
 
 -- Three parts with a projection each, and the version of the format of the table.
@@ -90,8 +108,14 @@ FROM system.query_log WHERE current_database = currentDatabase() AND type = 'Que
 SELECT 'requests of the first query', ProfileEvents['S3GetObject']
 FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment = 'packed_part_head: cached small, query';
 
+-- One request for the head and one for `format_version.txt`. With a cache the header of each encrypted file is a request of its own.
+SELECT log_comment, ProfileEvents['S3GetObject'] <= 4, ProfileEvents['ReadBufferFromS3Bytes'] <= 65536 + 1000
+FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE 'packed_part_head: encrypted%' ORDER BY log_comment;
+
 DROP TABLE t_head;
 DROP TABLE t_separate;
 DROP TABLE t_long_index;
 DROP TABLE t_cached;
 DROP TABLE t_cached_small;
+DROP TABLE t_encrypted;
+DROP TABLE t_encrypted_cached;

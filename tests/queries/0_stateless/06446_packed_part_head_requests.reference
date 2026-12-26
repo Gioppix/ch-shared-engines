@@ -5,8 +5,12 @@
 1	300
 8192	8388608
 500	512000
+8192	8388608
+8192	8388608
 one request for each archive	1
 many requests without the head	1
 a cached disk downloads only the head	1	1
 a cached disk downloads a small part as a whole	1	1
 requests of the first query	0
+packed_part_head: encrypted	1	1
+packed_part_head: encrypted, cached	1	1
