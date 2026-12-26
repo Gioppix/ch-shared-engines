@@ -635,8 +635,15 @@ TEST(SharedMergeTreeRecords, MetadataHashOfSmallFiles)
     {
         return text.replace(text.find(from), from.size(), to);
     };
-    EXPECT_THROW(parseRecord<LogEntry>(change(packed, "cdef\n", "cdeg\n")), Exception);
-    EXPECT_THROW(parseRecord<LogEntry>(change(packed, "metadata hash: 4", "metadata hash: 5")), Exception);
+    /// One damaged copy must not stop the log, because the part can be opened without it. But nobody writes such an entry.
+    EXPECT_NO_THROW(checkFixture<LogEntry>(insert_record).added.front().checkSmallFiles());
+    for (const auto & [from, to] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+             {"cdef\n", "cdeg\n"}, {"cdef\n", "cde\n"}, {"metadata hash: 4", "metadata hash: 5"}})
+    {
+        const auto damaged = parseRecord<LogEntry>(change(packed, from, to));
+        EXPECT_THROW(damaged.added.front().checkSmallFiles(), Exception);
+        expectInvalidRecord(damaged);
+    }
 
     const std::string_view manifest(reinterpret_cast<const char *>(manifest_record), sizeof(manifest_record));
     auto entry = checkFixture<LogEntry>(insert_record);
@@ -646,9 +653,19 @@ TEST(SharedMergeTreeRecords, MetadataHashOfSmallFiles)
     entry.id = added.part.uid;
     EXPECT_EQ(sipHash128String(*added.small_files), added.part.metadata_hash);
     EXPECT_EQ(parseRecord<LogEntry>(serializeRecord(entry)).added.front().small_files, manifest);
+    const auto full = serializeRecord(entry);
     /// Still a valid manifest of the same size.
     added.small_files = change(String(manifest), "10\na\nb", "11\na\nb");
     EXPECT_NO_THROW(added.part.checkManifest(parseRecord<Manifest>(*added.small_files)));
+    expectInvalidRecord(entry);
+    /// Not a manifest at all. Reading does not parse it.
+    const auto damaged = parseRecord<LogEntry>(change(full, "small files: format version: 1", "small files: format version: x"));
+    EXPECT_THROW(parseRecord<Manifest>(*damaged.added.front().small_files), Exception);
+    EXPECT_THROW(damaged.added.front().checkSmallFiles(), Exception);
+    /// The hash fits, but not the owner.
+    added.small_files = change(String(manifest), "-i1", "-i2");
+    added.part.metadata_hash = sipHash128String(*added.small_files);
+    EXPECT_THROW(added.checkSmallFiles(), Exception);
     expectInvalidRecord(entry);
 }
 
@@ -739,7 +756,7 @@ TEST(SharedMergeTreeRecords, RejectInvalidChanges)
     reject("uid: ", "format version: 1\nuid: ");
     reject("epoch: 0", "epoch: 1");
     reject("-i0\nresolved", "-i1\nresolved");
-    reject("small files: a", "small files: ab");
+    reject("small files: a", "small files: \\x61");
     reject("\n\nx-a:", "\nx-a:");
     reject("x-extra:", "unknown:");
     reject("x-a:", "unknown:");

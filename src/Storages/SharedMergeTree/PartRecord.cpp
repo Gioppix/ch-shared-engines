@@ -305,6 +305,11 @@ template <> struct Codec<PartRecord>
     }
 };
 
+void AddedPart::checkSmallFiles() const
+{
+    SharedMergeTree::checkSmallFiles(part, small_files);
+}
+
 void PartRecord::checkManifest(const Manifest & contents) const
 {
     require(manifest && contents.uid == parseKey(manifest->key).uid, "manifest owner");
@@ -331,10 +336,7 @@ void RecordIO::readNested(std::string_view text, PartRecord & part, std::optiona
     Reader reader(text, Reader::Kind::Nested);
     Codec<PartRecord>{}(reader, part);
     if (small_files)
-    {
         reader.optional("small files", *small_files);
-        checkSmallFiles(part, *small_files);
-    }
     reader.finish(part.extensions);
 }
 

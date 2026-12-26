@@ -100,7 +100,12 @@ struct PartRecord : RemovedPart
 struct AddedPart
 {
     PartRecord part;
+    /// A copy of the bytes that `metadata_hash` covers. An entry with a damaged copy can be read, because the part can be opened
+    /// without it, and otherwise one copy would stop the whole log. So compare size and hash before parsing it.
     std::optional<String> small_files;
+
+    /// Throws `CORRUPTED_DATA` if the copy does not belong to the part. Nothing is written without this check.
+    void checkSmallFiles() const;
 };
 
 template <> Manifest parseRecord<Manifest>(std::string_view text);

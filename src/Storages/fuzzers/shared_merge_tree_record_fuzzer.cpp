@@ -9,6 +9,24 @@ namespace DB::SharedMergeTree
 namespace
 {
 
+void removeDamagedCopies(const auto &) {}
+
+/// An entry with damaged small files can be read, but not written.
+void removeDamagedCopies(LogEntry & entry)
+{
+    for (auto & added : entry.added)
+    {
+        try
+        {
+            added.checkSmallFiles();
+        }
+        catch (const Exception &)
+        {
+            added.small_files.reset();
+        }
+    }
+}
+
 template <typename T>
 void checkRecord(std::string_view text)
 {
@@ -22,6 +40,7 @@ void checkRecord(std::string_view text)
         /// Only rejection of the original input is expected.
         return;
     }
+    removeDamagedCopies(record);
     auto bytes = serializeRecord(record);
     if (serializeRecord(parseRecord<T>(bytes)) != bytes)
         __builtin_trap();
