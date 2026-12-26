@@ -421,6 +421,110 @@ TEST(MetadataStorageFromMemory, TransientBuildStateDetection)
     EXPECT_EQ(takePendingOwnRemovals(tx), std::vector<String>{"blobs/dropped"});
 }
 
+TEST(MetadataStorageFromMemory, HardLinkedBlobIsNeverReleased)
+{
+    auto storage = makeWritableStorage();
+    auto tx = storage->createTransaction();
+
+    tx->createMetadataFile("a.bin", singleObject("blobs/x", "a.bin", 3));
+    tx->createHardLink("a.bin", "b.bin");
+
+    const auto objects = storage->getStorageObjects("b.bin");
+    ASSERT_EQ(objects.size(), 1u);
+    EXPECT_EQ(objects.at(0).remote_path, "blobs/x");
+    EXPECT_EQ(objects.at(0).local_path, "b.bin");
+    EXPECT_EQ(objects.at(0).bytes_size, 3u);
+    EXPECT_EQ(storage->getStorageObjects("a.bin").at(0).local_path, "a.bin");
+
+    tx->unlinkFile("a.bin", /*if_exists=*/false, /*should_remove_objects=*/true);
+    EXPECT_TRUE(takePendingOwnRemovals(tx).empty());
+    EXPECT_EQ(storage->getFileSize("b.bin"), 3u);
+
+    tx->unlinkFile("b.bin", /*if_exists=*/false, /*should_remove_objects=*/true);
+    EXPECT_TRUE(takePendingOwnRemovals(tx).empty());
+}
+
+TEST(MetadataStorageFromMemory, HardLinkCopiesInlineData)
+{
+    auto storage = makeWritableStorage();
+    auto tx = storage->createTransaction();
+
+    tx->writeInlineDataToFile("a.txt", "content");
+    tx->createHardLink("a.txt", "b.txt");
+    tx->unlinkFile("a.txt", /*if_exists=*/false, /*should_remove_objects=*/true);
+    EXPECT_EQ(storage->readInlineDataToString("b.txt"), "content");
+}
+
+TEST(MetadataStorageFromMemory, HardLinkValidatesPaths)
+{
+    auto storage = makeWritableStorage();
+    auto tx = storage->createTransaction();
+
+    tx->createMetadataFile("a.bin", singleObject("blobs/a", "a.bin", 1));
+    tx->createMetadataFile("b.bin", singleObject("blobs/b", "b.bin", 1));
+
+    EXPECT_THROW(tx->createHardLink("missing.bin", "c.bin"), Exception);
+    EXPECT_THROW(tx->createHardLink("a.bin", "b.bin"), Exception);
+    EXPECT_THROW(tx->createHardLink("a.bin", "missing_directory/c.bin"), Exception);
+
+    /// A failed link does not mark the source as shared.
+    EXPECT_FALSE(storage->hasTransientBuildState());
+    EXPECT_EQ(storage->getStorageObjects("b.bin").at(0).remote_path, "blobs/b");
+}
+
+TEST(MetadataStorageFromMemory, MountedDirectoryNeverReleasesBlobs)
+{
+    auto storage = makeWritableStorage();
+    auto tx = storage->createTransaction();
+    tx->createDirectory("table");
+
+    storage->mountDirectory("table/all_1_1_0",
+    {
+        {.path = "data.bin", .objects = singleObject("blobs/1", "", 10), .inline_data = {}},
+        {.path = "count.txt", .objects = {}, .inline_data = "42"},
+        {.path = "p.proj/data.bin", .objects = singleObject("blobs/2", "", 20), .inline_data = {}},
+        {.path = "empty.bin", .objects = {}, .inline_data = {}},
+    });
+
+    EXPECT_EQ(storage->listDirectory("table/all_1_1_0"), (std::vector<std::string>{
+        "table/all_1_1_0/count.txt", "table/all_1_1_0/data.bin", "table/all_1_1_0/empty.bin", "table/all_1_1_0/p.proj"}));
+    EXPECT_EQ(storage->getFileSize("table/all_1_1_0/data.bin"), 10u);
+    EXPECT_EQ(storage->getFileSize("table/all_1_1_0/empty.bin"), 0u);
+    EXPECT_EQ(storage->readInlineDataToString("table/all_1_1_0/count.txt"), "42");
+    EXPECT_EQ(storage->getStorageObjects("table/all_1_1_0/p.proj/data.bin").at(0).local_path, "table/all_1_1_0/p.proj/data.bin");
+
+    /// A second path to a mounted blob.
+    storage->mountDirectory("table/all_2_2_0", {{.path = "data.bin", .objects = singleObject("blobs/1", "", 10), .inline_data = {}}});
+
+    tx->removeRecursive("table/all_1_1_0", /*should_remove_objects=*/{});
+    EXPECT_FALSE(storage->existsDirectory("table/all_1_1_0"));
+    tx->removeRecursive("table/all_2_2_0", /*should_remove_objects=*/{});
+    EXPECT_TRUE(takePendingOwnRemovals(tx).empty());
+    tx->commit(NoCommitOptions{});
+}
+
+TEST(MetadataStorageFromMemory, FailedMountLeavesNothing)
+{
+    auto storage = makeWritableStorage();
+    auto tx = storage->createTransaction();
+
+    const VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> files{
+        {.path = "data.bin", .objects = singleObject("blobs/1", "", 10), .inline_data = {}}};
+    storage->mountDirectory("part", files);
+
+    /// The directory exists.
+    EXPECT_THROW(storage->mountDirectory("part", {}), Exception);
+    EXPECT_EQ(storage->getFileSize("part/data.bin"), 10u);
+
+    /// The parent does not exist.
+    EXPECT_THROW(storage->mountDirectory("missing/part", files), Exception);
+
+    auto duplicate = files;
+    duplicate.push_back(files.front());
+    EXPECT_THROW(storage->mountDirectory("other", duplicate), Exception);
+    EXPECT_FALSE(storage->existsDirectory("other"));
+}
+
 /// A real disk transaction bound to a memory metadata storage: uploads hit the real object
 /// storage, metadata applies immediately.
 class DiskObjectStorageOverMemoryMetadataTest : public ::testing::Test
@@ -531,6 +635,95 @@ TEST_F(DiskObjectStorageOverMemoryMetadataTest, WritesApplyEagerly)
     /// The blob is still tracked by the transaction and reclaimed by undo.
     tx->undo();
     EXPECT_FALSE(fs::exists(objects.at(0).remote_path));
+}
+
+TEST_F(DiskObjectStorageOverMemoryMetadataTest, KeysAreChosenByPath)
+{
+    const String prefix = object_storage->getCommonKeyPrefix() + "/chosen/";
+    size_t keys = 0;
+    auto wrapped = disk->wrapWithMemoryMetadata([&](const std::string & path)
+    {
+        return ObjectStorageKey::createAsAbsolute(prefix + path + "." + std::to_string(keys++));
+    });
+    auto memory = wrapped->getMetadataStorage();
+
+    auto tx = wrapped->createTransaction();
+    tx->createDirectory("part");
+
+    auto write = [&](const String & path, const String & content, size_t inline_file_max_bytes)
+    {
+        WriteSettings settings;
+        settings.inline_file_max_bytes = inline_file_max_bytes;
+        auto buf = tx->writeFile(path, 4096, WriteMode::Rewrite, settings);
+        writeString(content, *buf);
+        buf->finalize();
+    };
+
+    write("part/data.bin", "hello", 0);
+    /// Neither an inline file nor an empty file takes a key.
+    write("part/inline.txt", "tiny", 16);
+    write("part/empty.txt", "", 16);
+    tx->createFile("part/created.txt");
+    write("part/big.bin", "0123456789abcdef-and-then-some", 16);
+    tx->commit();
+
+    EXPECT_EQ(memory->getStorageObjects("part/data.bin").at(0).remote_path, prefix + "part/data.bin.0");
+    EXPECT_EQ(memory->getStorageObjects("part/big.bin").at(0).remote_path, prefix + "part/big.bin.1");
+    EXPECT_EQ(keys, 2u);
+    EXPECT_EQ(countBlobs(), 2u);
+
+    /// The other disk still uses its generator.
+    {
+        auto buf = disk->writeFile("data.bin", 4096, WriteMode::Rewrite, {});
+        writeString("hello", *buf);
+        buf->finalize();
+    }
+    EXPECT_FALSE(disk->getMetadataStorage()->getStorageObjects("data.bin").at(0).remote_path.starts_with(prefix));
+    EXPECT_EQ(keys, 2u);
+}
+
+TEST_F(DiskObjectStorageOverMemoryMetadataTest, OwnerOfKeysDeletesBlobs)
+{
+    const String prefix = object_storage->getCommonKeyPrefix() + "/chosen/";
+    size_t keys = 0;
+    auto wrapped = disk->wrapWithMemoryMetadata([&](const std::string &)
+    {
+        return ObjectStorageKey::createAsAbsolute(prefix + std::to_string(keys++));
+    });
+
+    auto write_part = [&](IDiskTransaction & tx, const String & part)
+    {
+        tx.createDirectory(part);
+        /// The second write replaces the first one.
+        for (const auto * content : {"first", "second"})
+        {
+            auto buf = tx.writeFile(part + "/data.bin", 4096, WriteMode::Rewrite, {});
+            writeString(content, *buf);
+            buf->finalize();
+        }
+    };
+
+    /// A failed upload deletes its own blobs, the replaced one too.
+    {
+        auto tx = wrapped->createTransaction();
+        write_part(*tx, "tmp_failed");
+        EXPECT_EQ(countBlobs(), 2u);
+        tx->undo();
+        EXPECT_EQ(countBlobs(), 0u);
+    }
+    wrapped->removeRecursive("tmp_failed");
+
+    /// After the commit of the transaction nothing on this disk deletes them.
+    {
+        auto tx = wrapped->createTransaction();
+        write_part(*tx, "part");
+        tx->commit();
+    }
+    wrapped->createHardLink("part/data.bin", "link.bin");
+    wrapped->removeFile("link.bin");
+    wrapped->removeRecursive("part");
+    EXPECT_FALSE(wrapped->existsDirectory("part"));
+    EXPECT_EQ(countBlobs(), 2u);
 }
 
 TEST_F(DiskObjectStorageOverMemoryMetadataTest, SmallWritesAreInlinedByTheTransaction)
