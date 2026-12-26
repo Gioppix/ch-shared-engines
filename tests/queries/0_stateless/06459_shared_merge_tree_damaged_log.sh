@@ -40,7 +40,7 @@ sql "SYSTEM SYNC REPLICA r2"
 
 sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
 for k in 2 3 4; do sql "INSERT INTO r1 VALUES ($k)"; done
-entry=log-0000000003
+entry=$(sql "SELECT name FROM system.zookeeper WHERE path = '$path/log' ORDER BY name DESC LIMIT 1 OFFSET 1")
 record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' AND name = '$entry'")
 $CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/log/$entry'"
 sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
