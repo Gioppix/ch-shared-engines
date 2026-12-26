@@ -579,7 +579,13 @@ class AuditTest(unittest.TestCase):
     ):
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
         stat = SimpleNamespace(
-            czxid=1, mzxid=1, pzxid=1, cversion=1, ctime=(now.timestamp() - age) * 1000, ephemeralOwner=0
+            czxid=1,
+            mzxid=1,
+            pzxid=1,
+            cversion=1,
+            version=2,
+            ctime=(now.timestamp() - age) * 1000,
+            ephemeralOwner=0,
         )
         ephemeral = SimpleNamespace(**(vars(stat) | {"ephemeralOwner": 1234}))
         later = SimpleNamespace(**(vars(stat) | {"czxid": 2, "mzxid": 2}))
@@ -836,6 +842,27 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(), (0, ""))
         with self.assertRaisesRegex(ValueError, "inventory changed"):
             self.audit(changed=True)
+
+    def test_altered(self):
+        """The last `ALTER` with a mutation cannot be newer than the schema, whose version is 2 here."""
+        for text, expected in (
+            ("next: 0\naltered: 1\n", ""),
+            ("next: 0\naltered: 2\n", ""),
+            ("next: 0\naltered: 3\n", "altered 3 of /t above metadata version 2"),
+        ):
+            with self.subTest(text=text), patch.dict(self.nodes, {"/t/mutations": text}):
+                self.assertEqual(self.audit(), (int(bool(expected)), expected))
+        for text, message in (
+            ("next: 0\naltered: 0\n", "altered 0"),
+            ("next: 0\naltered: 1\naltered: 1\n", "duplicate altered"),
+            ("next: 0\naltered: -1\n", "invalid"),
+            ("altered: 1\n", "missing fields"),
+            ("next: x\n", "invalid"),
+            ("next: 0\nother: 1\n", "unknown key"),
+        ):
+            with self.subTest(text=text), patch.dict(self.nodes, {"/t/mutations": text}):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.audit()
 
     def test_set_fields(self):
         for path, line in (

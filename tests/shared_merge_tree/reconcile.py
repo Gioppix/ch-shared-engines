@@ -97,6 +97,7 @@ class KeeperSnapshot:
         self.client = client
         self.root = root
         self.versions = {}
+        self.data_versions = {}
         self.created = {}
         self.absent = set()
         self.cleaned = {}
@@ -187,6 +188,7 @@ class KeeperSnapshot:
         self.remember(path, stat)
         require((stat.ephemeralOwner != 0) == ephemeral, f"wrong Keeper lifetime for {path}")
         self.created[path] = stat.ctime / 1000
+        self.data_versions[path] = stat.version
         return data
 
     def fields(self, path, *args, ephemeral=False, **kwargs):
@@ -747,6 +749,15 @@ class Audit:
         for (uid,) in cleaning["uid"]:
             match(UID, uid)
             self.cleaning.add((inc, uid))
+        mutations = self.k.fields(f"{table}/mutations", {"next": 1}, optional={"altered": 1})
+        number(mutations["next"])
+        # Read last, so that an `ALTER` meanwhile can only raise it.
+        self.k.get(f"{table}/metadata")
+        if "altered" in mutations:
+            altered, version = number(mutations["altered"]), self.k.data_versions[f"{table}/metadata"]
+            require(altered, f"mutations of {table} with altered 0")
+            if altered > version:
+                self.errors.append(f"altered {altered} of {table} above metadata version {version}")
         ranges = defaultdict(list)
         for kind in ("parts", "detached", "retired"):
             for name in self.k.children(f"{table}/{kind}"):
