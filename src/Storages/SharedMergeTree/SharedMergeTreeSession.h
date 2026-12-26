@@ -97,6 +97,8 @@ public:
         std::function<std::optional<String>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &)> find_lost_entries;
         /// `can_read` is false if other replicas do not have to keep the data of this one any more.
         std::function<void(bool can_read)> deactivate;
+        /// `DROP TABLE` would drop the table on all servers. For the advice in an error message, so true if it is not known.
+        std::function<bool()> is_in_replicated_database;
     };
 
     SharedMergeTreeSession(ContextPtr context_, const StorageID & table_id, Identity identity_, Callbacks callbacks_);

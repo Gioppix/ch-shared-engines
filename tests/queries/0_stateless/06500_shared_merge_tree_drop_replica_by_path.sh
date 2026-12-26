@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Tags: zookeeper, no-fasttest, no-parallel
+# Tags: zookeeper, no-fasttest, no-parallel, no-replicated-database
 # no-fasttest: needs S3
 # no-parallel: SYSTEM DROP REPLICA. The style check asks for it, also if only one table is concerned
+# no-replicated-database: creates its own database with this engine
 
 # Otherwise the output of a statement has log lines of the server, which can name other errors than the one it ends with.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
@@ -29,6 +30,17 @@ function members()
     sql "SELECT groupArray(name) FROM (SELECT name FROM system.zookeeper WHERE path = '$path/members' ORDER BY name)"
 }
 
+# Waits until the table knows that its name is gone.
+function way_back()
+{
+    for _ in {1..600}; do
+        reason=$(sql "SELECT zookeeper_exception FROM system.replicas WHERE database = $1 AND table = '$2'")
+        [[ $reason == *"was removed from the table"* ]] && break
+        sleep 0.1
+    done
+    grep -o "drop this table and create it again\|Do not drop this table\|drop the database on this server and create it again" <<< "$reason"
+}
+
 create 1
 create 2
 sql "INSERT INTO r1 VALUES (1)"
@@ -51,10 +63,23 @@ create 3
 members
 sql "SELECT * FROM r3"
 
-for i in 1 2; do
-    sql "ATTACH TABLE r$i"
-    sql "DROP TABLE r$i SYNC"
-done
+echo "-- DROP TABLE is the way back only if it is not replicated"
+sql "ATTACH TABLE r1"
+way_back "currentDatabase()" r1
+db="${CLICKHOUSE_DATABASE}_replicated"
+sql "CREATE DATABASE $db ENGINE = Replicated('/test/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/db', 's1', 'r1')"
+sql "SET distributed_ddl_output_mode = 'none', database_replicated_allow_replicated_engine_arguments = 1;
+    CREATE TABLE $db.r4 (k UInt64) ENGINE = SharedMergeTree('$path', '4') ORDER BY k SETTINGS storage_policy = 's3_cache';
+    DETACH TABLE $db.r4 PERMANENTLY"
+sql "SYSTEM DROP REPLICA '4' FROM ZKPATH '$path'"
+sql "SET distributed_ddl_output_mode = 'none'; ATTACH TABLE $db.r4"
+way_back "'$db'" r4
+sql "DROP DATABASE $db SYNC"
+
+sql "ATTACH TABLE r2"
+sql "DROP TABLE r1 SYNC"
+sql "DROP TABLE r2 SYNC"
+members
 sql "SELECT * FROM r3"
 sql "DROP TABLE r3 SYNC"
 sql "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND position(value, '$path') > 0"

@@ -808,16 +808,24 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
     if (auto problem = findLostWrites(*keeper, *opened.table))
         return Obstacle{.reason = std::move(*problem), .retry_ms = max_retry_ms};
 
+    auto describe_way_back = [&](std::string_view how)
+    {
+        if (callbacks.is_in_replicated_database())
+            return fmt::format(
+                "Do not drop this table, because in a Replicated database that drops it on all servers, and its data with it. "
+                "To join {}, drop the database on this server and create it again. "
+                "Do this only if another server has a replica of the same shard, because otherwise it deletes the data too. No data is copied", how);
+        return fmt::format("To join {}, drop this table and create it again. No data is copied", how);
+    };
+
     rememberFirstLook(opened);
     if (!opened.member)
         return Obstacle{fmt::format(
-            "The name {} was removed from the table at {}. To join again, drop this table and create it again. No data is copied",
-            identity.replica, identity.table_path)};
+            "The name {} was removed from the table at {}. {}", identity.replica, identity.table_path, describe_way_back("again"))};
     if (!belongsTo(*opened.member, identity))
         return Obstacle{fmt::format(
-            "The name {} in the table at {} belongs to another table (server {}, table UUID {}). "
-            "To join with another name, drop this table and create it again. No data is copied",
-            identity.replica, identity.table_path, opened.member->server, opened.member->table_uuid)};
+            "The name {} in the table at {} belongs to another table (server {}, table UUID {}). {}",
+            identity.replica, identity.table_path, opened.member->server, opened.member->table_uuid, describe_way_back("with another name"))};
 
     const auto epoch = opened.member->epoch;
     const auto ownership = findOwner(*keeper, opened);

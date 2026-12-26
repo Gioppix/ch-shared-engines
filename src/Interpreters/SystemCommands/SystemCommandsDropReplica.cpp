@@ -140,6 +140,8 @@ private:
         SharedMergeTreeSession::Location location;
         SharedMergeTreeSession::MemberObservation observed;
         bool exists = false;
+        /// Throws if the server of the replica has come back. Looked at directly before the name is removed.
+        std::function<void()> check_inactive = {};
     };
     using ReplicasByPath = VectorWithMemoryTracking<ReplicaByPath>;
 
@@ -382,7 +384,8 @@ DropReplicaCommands::ReplicaByPath DropReplicaCommands::observeReplicaByPath(
     /// A macro that has another value on that server can lead to the path of another table.
     if (result.exists && table_uuid != UUIDHelpers::Nil && result.observed.table_uuid != getHexUIntLowercase(table_uuid.toUnderType()))
     {
-        LOG_WARNING(log, "The replica {} at {} does not belong to the table {}, but to one with the UUID {}, so it stays",
+        LOG_WARNING(log, "The replica {} at {} does not belong to the table {}, but to one with the UUID {}, so it stays. "
+            "If this is an old table that was at the same path, check the path and remove the replica with SYSTEM DROP REPLICA ... FROM ZKPATH",
             replica, table_path, table_name, result.observed.table_uuid);
         result.exists = false;
     }
@@ -418,9 +421,13 @@ void DropReplicaCommands::observeReplicasOfDatabase(
             full_replica_name, tables.front().first);
     const TableZnodeInfo::ReplicaMacros macros{.shard = full_replica_name.substr(0, separator), .replica = full_replica_name.substr(separator + 1)};
 
-    /// Before anything is changed. The replica can be alive although its table is detached and does not use its name now.
-    if (zookeeper->exists(zkutil::joinZooKeeperPath(zookeeper_path, "replicas", full_replica_name) + "/active"))
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Replica {} is active, cannot drop it (database path: {})", full_replica_name, zookeeper_path);
+    /// The server can be alive although a table is detached there and does not use its name now.
+    auto check_inactive = [=]
+    {
+        if (zookeeper->exists(zkutil::joinZooKeeperPath(zookeeper_path, "replicas", full_replica_name) + "/active"))
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Replica {} is active, cannot drop it (database path: {})", full_replica_name, zookeeper_path);
+    };
+    check_inactive();
 
     for (const auto & [table_name, ast] : tables)
     {
@@ -430,6 +437,7 @@ void DropReplicaCommands::observeReplicasOfDatabase(
             create, StorageID{"", table_name, create.uuid}, LoadingStrictnessLevel::ATTACH, getContext(), macros);
         replicas.push_back(observeReplicaByPath(
             table_name, znode_info->zookeeper_name, znode_info->path, znode_info->replica_name, create.uuid));
+        replicas.back().check_inactive = check_inactive;
     }
 }
 
@@ -437,13 +445,17 @@ void DropReplicaCommands::dropReplicasByPath(ReplicasByPath replicas)
 {
     Strings not_found;
     Strings without_replicas;
-    for (auto & [table_name, replica, location, observed, exists] : replicas)
+    for (auto & [table_name, replica, location, observed, exists, check_inactive] : replicas)
     {
-        const bool dropped = exists && SharedMergeTreeSession::removeMember(location, replica, observed, [&]
+        /// Called before each look at the replica, so also before the last one.
+        auto check = [&]
         {
             if (auto query_status = getContext()->getProcessListElementSafe())
                 query_status->checkTimeLimit();
-        }, log);
+            if (check_inactive)
+                check_inactive();
+        };
+        const bool dropped = exists && SharedMergeTreeSession::removeMember(location, replica, observed, check, log);
 
         const auto description = fmt::format("{} (replica {} at {})", table_name, replica, location.table_path);
         if (dropped)

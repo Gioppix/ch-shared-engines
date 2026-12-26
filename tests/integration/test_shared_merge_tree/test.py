@@ -143,8 +143,14 @@ def test_drop_replica_of_a_database():
             "ORDER BY k SETTINGS storage_policy = 's3'"
         )
     node2.start_clickhouse()
-    for number, (database, _, on_node1) in enumerate(databases):
+    for number, (database, shard, on_node1) in enumerate(databases):
         node2.query(f"DROP DATABASE {database} SYNC")
+        if database == "same_shard":
+            # The way back for node2.
+            node2.query(f"CREATE DATABASE {database} ENGINE = Replicated('/clickhouse/databases/{database}', '{shard}', '{{replica}}')")
+            node2.query(f"SYSTEM SYNC DATABASE REPLICA {database}")
+            assert node2.query(f"SELECT k FROM {database}.t") == "1\n"
+            node2.query(f"DROP DATABASE {database} SYNC")
         assert node1.query(f"SELECT k FROM left_{number}") == "1\n"
         if on_node1:
             node1.query(f"DROP DATABASE {database} SYNC")
