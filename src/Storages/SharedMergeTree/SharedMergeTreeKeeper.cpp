@@ -803,6 +803,54 @@ SharedMergeTreeKeeper::JoinedEpoch SharedMergeTreeKeeper::join(
     return {owner.epoch, reads[0].stat.czxid, reads[1].stat.czxid};
 }
 
+std::optional<Requests> SharedMergeTreeKeeper::prepareReconnect(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
+{
+    checkFeatures(keeper);
+    const auto epoch = epochPath(joined.epoch);
+    const auto active = activePath(joined.epoch);
+    keeper.sync(epoch);
+    auto reads = keeper.tryGet(Strings{epoch, active});
+    if (reads[0].error == Error::ZNONODE)
+        return {};
+    if (reads[0].error != Error::ZOK)
+        throw Coordination::Exception::fromPath(reads[0].error, epoch);
+    const auto & stat = reads[0].stat;
+    if (stat.czxid != joined.epoch_czxid)
+        return {};
+    if (stat.cversion == -1)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Cannot check child version for {}", epoch);
+
+    const auto record = parseRecord<Epoch>(reads[0].data);
+    Active node{record.server, {}};
+    /// A delayed request from an earlier session must not replace the active
+    /// node just installed by this session, even if both sessions are alive.
+    Requests ops{checkIdentity(epoch, joined.epoch_czxid, -1, stat.cversion)};
+    if (reads[1].error == Error::ZOK)
+    {
+        node = parseRecord<Active>(reads[1].data);
+        if (node.server != record.server || !reads[1].stat.ephemeralOwner)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Wrong SharedMergeTree active node at {}", active);
+        ops.emplace_back(makeRemoveRequest(active, -1));
+    }
+    else if (reads[1].error != Error::ZNONODE)
+        throw Coordination::Exception::fromPath(reads[1].error, active);
+    ops.emplace_back(makeCreateRequest(active, serializeRecord(node), zkutil::CreateMode::Ephemeral));
+    return ops;
+}
+
+SharedMergeTreeKeeper::ReconnectResult SharedMergeTreeKeeper::reconnect(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
+{
+    auto ops = prepareReconnect(keeper, joined);
+    if (!ops)
+        return ReconnectResult::Closed;
+    Responses responses;
+    auto code = keeper.tryMulti(*ops, responses);
+    if (code == Error::ZBADVERSION || code == Error::ZNONODE || code == Error::ZNODEEXISTS)
+        return ReconnectResult::Retry;
+    zkutil::KeeperMultiException::check(code, *ops, responses);
+    return ReconnectResult::Active;
+}
+
 Coordination::RequestPtr SharedMergeTreeKeeper::checkEpoch(const JoinedEpoch & joined) const
 {
     return checkIdentity(epochPath(joined.epoch), joined.epoch_czxid);

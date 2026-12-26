@@ -612,6 +612,90 @@ TEST_F(SharedMergeTreeKeeperTest, TakeoverDistinguishesCompactionFromReconnect)
     EXPECT_NO_THROW(table.join(*zk, next, record, JoinMode::TakeOverInactive, &close, before));
 }
 
+TEST_F(SharedMergeTreeKeeperTest, ReconnectReplacesEarlierSession)
+{
+    using Result = SharedMergeTreeKeeper::ReconnectResult;
+    auto path = table.activePath(owner.epoch);
+    auto delayed = table.prepareReconnect(*zk, joined);
+    ASSERT_TRUE(delayed);
+    Coordination::Stat before;
+    auto bytes = zk->get(path, &before);
+    EXPECT_EQ(table.reconnect(*zk, joined), Result::Active);
+    Coordination::Stat current;
+    EXPECT_EQ(zk->get(path, &current), bytes);
+    EXPECT_NE(current.czxid, before.czxid);
+    EXPECT_THROW(zk->multi(*delayed), zkutil::KeeperMultiException);
+    Coordination::Stat after;
+    EXPECT_EQ(zk->get(path, &after), bytes);
+    EXPECT_EQ(current.czxid, after.czxid);
+    zk->remove(path);
+    EXPECT_EQ(table.reconnect(*zk, joined), Result::Active);
+    EXPECT_EQ(zk->get(path), bytes);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, ReconnectCannotReopenClosedEpoch)
+{
+    using Result = SharedMergeTreeKeeper::ReconnectResult;
+    auto delayed = table.prepareReconnect(*zk, joined);
+    ASSERT_TRUE(delayed);
+    closeForCleanup();
+    EXPECT_THROW(zk->multi(*delayed), zkutil::KeeperMultiException);
+    EXPECT_EQ(table.reconnect(*zk, joined), Result::Closed);
+    zk->create(table.epochPath(owner.epoch), serializeRecord(record), zkutil::CreateMode::Persistent);
+    EXPECT_EQ(table.reconnect(*zk, joined), Result::Closed);
+    EXPECT_FALSE(zk->exists(table.activePath(owner.epoch)));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, ReconnectRetriesAfterAnotherActiveChange)
+{
+    using Result = SharedMergeTreeKeeper::ReconnectResult;
+    auto path = table.activePath(owner.epoch);
+    auto bytes = zk->get(path);
+    keeper->before_write = [&]
+    {
+        zk->remove(path);
+        zk->create(path, bytes, zkutil::CreateMode::Ephemeral);
+    };
+    EXPECT_EQ(table.reconnect(*zk, joined), Result::Retry);
+    EXPECT_EQ(table.reconnect(*zk, joined), Result::Active);
+    EXPECT_EQ(zk->get(path), bytes);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, ReconnectRequiresEphemeralOwner)
+{
+    auto path = table.activePath(owner.epoch);
+    auto bytes = zk->get(path);
+    zk->remove(path);
+    zk->create(path, bytes, zkutil::CreateMode::Persistent);
+    EXPECT_THROW(table.reconnect(*zk, joined), Exception);
+    EXPECT_EQ(zk->get(path), bytes);
+    zk->remove(path);
+    zk->create(path, serializeRecord(Active{String(32, 'f'), {}}), zkutil::CreateMode::Ephemeral);
+    EXPECT_THROW(table.reconnect(*zk, joined), Exception);
+    EXPECT_EQ(parseRecord<Active>(zk->get(path)).server, String(32, 'f'));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, ReconnectLosesReply)
+{
+    using Result = SharedMergeTreeKeeper::ReconnectResult;
+    auto active = table.activePath(owner.epoch);
+    Coordination::Stat previous;
+    auto bytes = zk->get(active, &previous);
+    keeper->before_read = [&]
+    {
+        keeper->fail_after_multi = true;
+    };
+    keeper->first_path = table.epochPath(owner.epoch);
+    EXPECT_THROW(table.reconnect(*zk, joined), std::bad_alloc);
+    Coordination::Stat unknown;
+    EXPECT_EQ(zk->get(active, &unknown), bytes);
+    EXPECT_NE(unknown.czxid, previous.czxid);
+    ASSERT_EQ(table.reconnect(*zk, joined), Result::Active);
+    Coordination::Stat confirmed;
+    EXPECT_EQ(zk->get(active, &confirmed), bytes);
+    EXPECT_NE(confirmed.czxid, unknown.czxid);
+}
+
 TEST_F(SharedMergeTreeKeeperTest, DetectBriefReconnectDuringTakeover)
 {
     auto next = owner;

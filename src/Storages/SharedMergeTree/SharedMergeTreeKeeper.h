@@ -142,6 +142,22 @@ public:
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
         JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr, std::optional<Int32> inactive_cversion = {}) const;
 
+    enum class ReconnectResult
+    {
+        Active,
+        Closed,
+        Retry,
+    };
+
+    /// The first operation for this table on a new session. Remain read-only
+    /// until this session has installed its own `active` node. Serialize calls
+    /// per table. Only the newest session may start an attempt, including
+    /// after `Retry`. On `Closed`, read the member before considering a join.
+    ReconnectResult reconnect(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
+    /// Send once in the same session. An empty result means the epoch is gone.
+    std::optional<Coordination::Requests> prepareReconnect(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
     /// Include in every position write and reconnect multi.
     Coordination::RequestPtr checkEpoch(const JoinedEpoch & joined) const;
 
