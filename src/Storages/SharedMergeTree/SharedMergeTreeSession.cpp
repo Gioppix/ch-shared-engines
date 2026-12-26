@@ -1162,7 +1162,7 @@ std::optional<UInt64> SharedMergeTreeSession::observeMember(
     if (!member.joined && (opened.state == OpenState::Missing || opened.state == OpenState::Empty || opened.state == OpenState::Dropping))
         return {};
     if (opened.state != OpenState::Table)
-        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, 
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
             "The path {} has no table of SharedMergeTree with the root {}, or the table is being recovered", location.table_path, location.root);
     if (!member.table)
         member.table = std::make_shared<const SharedMergeTreeKeeper>(opened.table->getMarker(), opened.table->getRegistry());
