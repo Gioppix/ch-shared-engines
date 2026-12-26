@@ -124,6 +124,13 @@ struct Active
     Extensions extensions;
 };
 
+/// The lease on cleaning.
+struct Cleaner
+{
+    String epoch;
+    Extensions extensions;
+};
+
 struct ClosedEpochs
 {
     VectorWithMemoryTracking<String> epochs;

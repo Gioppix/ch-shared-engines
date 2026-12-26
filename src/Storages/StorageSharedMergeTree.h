@@ -139,6 +139,7 @@ public:
     bool dropReplica(const String & replica, const QueryStatusPtr & query_status);
 
 private:
+    friend class SharedMergeTreeCleaner;
     friend class SharedMergeTreePartsUpdater;
     friend class SharedMergeTreeSink;
 
