@@ -1501,8 +1501,6 @@ TEST_F(SharedMergeTreeKeeperTest, DiscoverWithoutChangingKeeper)
     EXPECT_EQ(result.columns, "columns");
     EXPECT_EQ(result.metadata_version, 0);
     EXPECT_FALSE(SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root, "absent").member);
-    EXPECT_EQ(SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/other").state, OpenState::Damaged);
-
     zk->create("/free/recovering-" + marker.incarnation, "", zkutil::CreateMode::Persistent);
     EXPECT_EQ(discover("/free").state, OpenState::Recovery);
     zk->create("/t/abandoning-" + marker.incarnation, "", zkutil::CreateMode::Persistent);
@@ -1511,6 +1509,32 @@ TEST_F(SharedMergeTreeKeeperTest, DiscoverWithoutChangingKeeper)
     EXPECT_FALSE(result.table);
     ASSERT_TRUE(result.error);
     EXPECT_THROW(std::rethrow_exception(result.error), Exception);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DiscoveryNamesTheStoredRoot)
+{
+    auto result = SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/other");
+    ASSERT_EQ(result.state, OpenState::Damaged);
+    ASSERT_TRUE(result.error);
+    try
+    {
+        std::rethrow_exception(result.error);
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_TRUE(e.message().contains(marker.root));
+        EXPECT_TRUE(e.message().contains("/other"));
+    }
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DiscoveryRefusesMalformedMarker)
+{
+    zk->create("/other", "", zkutil::CreateMode::Persistent);
+    zk->create("/other/table-xyz", "", zkutil::CreateMode::Persistent);
+    auto result = SharedMergeTreeKeeper::tryOpen(*zk, "/other", marker.root);
+    EXPECT_EQ(result.state, OpenState::Damaged);
+    EXPECT_TRUE(result.error);
+    EXPECT_TRUE(zk->exists("/other/table-xyz"));
 }
 
 TEST_F(SharedMergeTreeKeeperTest, DropAfterListingMarkers)
@@ -1736,12 +1760,107 @@ TEST_F(SharedMergeTreeKeeperTest, DropRefusesMalformedPartitionAndFenceNames)
         EXPECT_TRUE(zk->exists(path));
         EXPECT_TRUE(zk->exists("/t/dropping-" + marker.incarnation));
     };
+    zk->create("/t/foreign", "", zkutil::CreateMode::Persistent);
+    refused("/t/foreign");
+    zk->remove("/t/foreign");
     refused(invalid_partition);
     zk->remove(invalid_partition);
     refused(jobs + "/bad");
     zk->remove(jobs + "/bad");
     table.finishDrop(*zk);
     EXPECT_FALSE(zk->exists("/t"));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropDoesNotParseAnotherTablesRecords)
+{
+    auto insert = allocate();
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    keeper->first_path = insert->fencePath();
+    keeper->before_read = [&]
+    {
+        table.finishDrop(*zk);
+        zk->createAncestors(insert->fencePath());
+        zk->create(insert->fencePath(), "foreign", zkutil::CreateMode::Persistent);
+    };
+    EXPECT_NO_THROW(table.finishDrop(*zk));
+    EXPECT_FALSE(keeper->before_read);
+    EXPECT_EQ(zk->get(insert->fencePath()), "foreign");
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropDoesNotValidateAnotherTablesChildren)
+{
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    const auto path = table.partsPath() + "/foreign";
+    bool replaced = false;
+    table.finishDrop(*zk, [&]
+    {
+        if (replaced)
+            return;
+        auto children = zk->getChildren("/t");
+        table.finishDrop(*zk);
+        zk->create("/t", "", zkutil::CreateMode::Persistent);
+        for (const auto & child : children)
+        {
+            if (child.starts_with("dropping-"))
+                continue;
+            auto directory = "/t/" + child;
+            zk->create(directory, "", zkutil::CreateMode::Persistent);
+            zk->create(directory + "/foreign", "", zkutil::CreateMode::Persistent);
+        }
+        replaced = true;
+    });
+    EXPECT_TRUE(replaced);
+    EXPECT_TRUE(zk->exists(path));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropRereadsAfterFenceExpiry)
+{
+    auto first = allocate();
+    auto second = allocate();
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    keeper->first_path = "/t/block_numbers/all/" + zk->getChildren("/t/block_numbers/all").front();
+    bool expired = false;
+    keeper->before_read = [&]
+    {
+        keeper->before_write = [&]
+        {
+            zk->remove(second->fencePath());
+            expired = true;
+        };
+    };
+    table.finishDrop(*zk);
+    EXPECT_TRUE(expired);
+    EXPECT_FALSE(zk->exists(first->fencePath()));
+    EXPECT_FALSE(zk->exists("/t"));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropChecksFormatAndRecordVersions)
+{
+    auto insert = allocate();
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    for (const auto & path : Strings{"/t/format", insert->fencePath()})
+    {
+        keeper->first_path = insert->fencePath();
+        keeper->before_read = [&]
+        {
+            keeper->before_write = [&]
+            {
+                zk->set(path, zk->get(path));
+            };
+        };
+        try
+        {
+            table.finishDrop(*zk);
+            FAIL() << "Removed a changed node at " << path;
+        }
+        catch (const zkutil::KeeperMultiException & e)
+        {
+            EXPECT_EQ(e.code, Coordination::Error::ZBADVERSION);
+            EXPECT_EQ(e.getPathForFirstFailedOp(), path);
+        }
+        EXPECT_TRUE(zk->exists(insert->fencePath()));
+        EXPECT_TRUE(zk->exists("/t/dropping-" + marker.incarnation));
+    }
 }
 
 TEST_F(SharedMergeTreeKeeperTest, ConcurrentDropCanFinishFirst)
