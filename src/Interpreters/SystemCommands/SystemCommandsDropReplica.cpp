@@ -371,13 +371,10 @@ DropReplicaCommands::ReplicaByPath DropReplicaCommands::observeReplicaByPath(
     if (auto query_status = getContext()->getProcessListElementSafe())
         query_status->checkTimeLimit();
 
-    ReplicaByPath result
-    {
-        .table_name = table_name,
-        .replica = replica,
-        .location = {.table_path = table_path, .root = getContext()->getServerSettings()[ServerSetting::shared_merge_tree_root_path]},
-        .observed = {},
-    };
+    ReplicaByPath result;
+    result.table_name = table_name;
+    result.replica = replica;
+    result.location = {.table_path = table_path, .root = getContext()->getServerSettings()[ServerSetting::shared_merge_tree_root_path]};
     result.observed.keeper = getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_name);
     result.exists = SharedMergeTreeSession::observeMember(result.location, replica, result.observed, log).has_value();
 
