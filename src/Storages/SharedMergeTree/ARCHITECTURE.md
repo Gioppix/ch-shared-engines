@@ -335,7 +335,7 @@ After a restart in the middle of a `DROP TABLE`, the process does not know its e
 
 1. **The multi of the last replica** also removes the nodes `replicas` and `epochs`, replaces `table-<incarnation>` with `dropping-<incarnation>`, and moves `<root>/tables/<incarnation>` to `<root>/dropped/<incarnation>`. From here on no replica can join, since a join creates nodes under both. No epoch is open, not even one of an earlier process that lost its connection, and no other table can clone a part.
 2. **Release references to other tables.** For each record in `parts`, `detached`, `retired` and the log: one multi removes `refs/<d>/<uid>` for its `deps` together with the record. Many records share a multi. This is safe at once, because no epoch is open that could read them.
-3. **Remove the rest of `T`.** The last multi removes `dropping-<incarnation>` and `T`. Until then `CREATE` at the same path waits. `DROP TABLE ... SYNC` returns after this step.
+3. **Remove the rest of `T`.** The last multi removes `dropping-<incarnation>` and `T`. `DROP TABLE ... SYNC` returns after this step. If the process stops before that, whoever comes next goes on: a repeated `DROP TABLE`, a cleaner, or `CREATE` at the same path, which finishes steps 2 and 3 itself instead of only waiting. This is safe for several processes at once, and it deletes no blob.
 4. **Delete blobs in the background**, from `<root>/dropped/<incarnation>` alone: `LIST` the prefix of the incarnation and delete each uid without children in `<root>/refs/<uid>`. Uids that another table still uses stay until their last reference is gone. The node is removed when no blob is left and the quiet period of section 10 has passed.
 
 Every multi in steps 2 and 3 checks `dropping-<incarnation>`, so a delayed one cannot touch a new table at the same path. After a crash, any server that uses the same `<root>` continues from `<root>/dropped`.
@@ -362,6 +362,25 @@ So one unreadable part costs the queries that need it, and nothing else.
 - **Other replicas** are eventually consistent. The delay is one watch notification and one Keeper read, and one `GET` if the small files are not in the entry.
 - **`select_sequential_consistency = 1`** and **`SYSTEM SYNC REPLICA`**: `sync`, read the log until the replica is at the head as defined above, then take the snapshot. The result contains every commit acknowledged before the statement started. The existing `shared_merge_tree_sequential_consistency_*` settings bound the retries.
 
+### Finding a table at a path
+
+`CREATE` and `ATTACH` read, in one session, `sync` and then the children of `T`:
+
+| `T` | Meaning |
+|---|---|
+| does not exist, or has no children at all | the path is free. Somebody may have created the node as an ancestor or by hand. `CREATE` then requires in its multi that `T` is still the same node (`czxid`, `cversion`) without children |
+| exactly one `table-<incarnation>` | a table. Read marker, `format`, registry entry and `metadata` in one multi-read, compare the identity records (section 20), then join |
+| exactly one `dropping-<incarnation>` | a table that is being dropped, see above |
+| `recovering-<...>` or `abandoning-<...>` | reserved for recovery. A server that does not support recovery throws and changes nothing |
+| anything else, also several markers | not a table of this engine, or damaged: throw |
+
+**Paths must not overlap.** All of these are refused with `BAD_ARGUMENTS` at `CREATE`:
+
+- `T` is `<root>`, inside it, or an ancestor of it.
+- `T` is inside another table. For each ancestor `A` of `T`, one multi-read checks that `A/format` does not exist. The opposite case, a table that would contain an existing one, is found by the table above, since `T` has children but no marker.
+
+`<root>` is in the same Keeper as `T`, also for auxiliary Keepers (`name:/path`). Each Keeper has its own `<root>` with its own `root id`.
+
 ### Joining
 
 All in one session. If the session changes, start again.
@@ -373,7 +392,7 @@ All in one session. If the session changes, start again.
 
    Whoever takes a name whose epoch is **closed** compares `czxid` and `version` of `replicas/<replica>` with `CheckStat` in the same multi. If the epoch is open, removing it already has this effect. So if two servers take the same name at the same time, exactly one succeeds.
 
-   **The new epoch** is made for each join as `sipHash128` of the incarnation and a fresh random UUID, written as 32 hex digits like any other. The incarnation is part of it because `<root>/refs` is global and has no incarnation in its paths. Even if the random part repeats, two tables never get the same epoch. Within one table the following checks find a repetition. The multi also contains `CheckNotExists` for `closed_epochs/<e>`, the list that was read must not contain it, and the version of `closed_epochs` must be the one that was read. The last check is needed because the cleaner may move a node into the list in between, and then neither of the other two would see it. This is meant for cloned virtual machines, whose random generators can repeat. In that case the replica takes another UUID.
+   **The new epoch** is made for each join as `sipHash128` of the incarnation and a fresh random UUID, written as 32 hex digits like any other. The incarnation is part of it because `<root>/refs` is global and has no incarnation in its paths. So two tables get different epochs also if the random part repeats, as far as identifiers of 128 bits can be relied on at all. Within one table the following checks find a repetition. The multi also contains `CheckNotExists` for `closed_epochs/<e>`, the list that was read must not contain it, and the version of `closed_epochs` must be the one that was read. The last check is needed because the cleaner may move a node into the list in between, and then neither of the other two would see it. This is meant for cloned virtual machines, whose random generators can repeat. In that case the replica takes another UUID.
 
    So a join either comes before a `DROP TABLE` or a new format, and is seen by it, or fails.
 2. Read `parts`, `detached`, `log`, `mutations`, `metadata` and `epochs/<e>` in one multi-read. Keeper executes the reads of a multi-read under one lock, so they show one state.
