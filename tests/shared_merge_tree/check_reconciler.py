@@ -293,6 +293,14 @@ class RecordTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "patch"):
             read_log(log("drop", name="patch-a-p_1_1_0_2", uid=UID), 1)
         read_log(log("drop", uid=EPOCH + "-c1"), 1)
+        patch_part = f"remove: patch-a-p_1_1_0_2\t{EPOCH}-u1\t1\t4\n".encode()
+        clone = EPOCH + "-c1"
+        with self.assertRaisesRegex(ValueError, "missing void"):
+            read_log(log("drop", "void: p\t1\t1\n", uid=clone), 1)
+        with self.assertRaisesRegex(ValueError, "mixed drop"):
+            read_log(log("drop", uid=clone) + patch_part, 1)
+        live = log("drop", "void: p\t1\t2\n", "p_1_1_1", clone)
+        self.assertEqual(read_log(live + patch_part, 1).from_detached, set())
         for uid in (UID, EPOCH + "-c1"):
             for name in ("p_1_2_1", "p_1_1_1_2"):
                 with self.subTest(uid=uid, name=name), self.assertRaises(ValueError):
@@ -478,6 +486,8 @@ class AuditTest(unittest.TestCase):
             if creation_ids and path in creation_ids:
                 zxid = creation_ids[path]
                 return SimpleNamespace(**(vars(stat) | {"czxid": zxid, "mzxid": zxid}))
+            if path == f"/t/epochs/{EPOCH}":
+                return SimpleNamespace(**(vars(stat) | {"czxid": 0, "mzxid": 0}))
             return later if path == late_join else stat
 
         client = Mock()
@@ -741,13 +751,42 @@ class AuditTest(unittest.TestCase):
         self.nodes[four] = (
             f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f4\nresolved: 4\t0\t0\t0\nreplica: r\ncreated: 1\n"
         )
-        ids = {zero: 1, two: 3, four: 5, token: 4}
+        ids = {zero: 1, two: 3, four: 5, token: 4, f"/t/closed_epochs/{old}": 3}
         for epoch in (old, CREATOR):
             self.nodes[token] = f"name: p_2_2_0\nuid: {epoch}-i2\nblock: 2\n"
             with self.subTest(epoch=epoch), self.assertRaisesRegex(ValueError, "token"):
                 self.audit(creation_ids=ids)
         self.nodes[token] = f"name: p_2_2_0\nuid: {old}-i2\nblock: 2\n"
         self.assertEqual(self.audit(creation_ids=ids | {token: 2}), (0, ""))
+
+    def test_token_lifetime(self):
+        token = "/t/deduplication_hashes/t"
+        epoch = f"/t/epochs/{EPOCH}"
+        old = "e" * 32
+        closed = f"/t/closed_epochs/{old}"
+        drop = "/t/log/log-0000000004"
+        head = "/t/log/log-0000000006"
+        self.nodes.pop("/t/log/log-0000000001")
+        self.nodes.pop("/t/parts/p_1_1_1")
+        self.nodes[closed] = "created: 1\n"
+        self.nodes[epoch + "/position"] = "writes: 1\napplied: 5\nresolved: 2\t0\t1\t0\n"
+        self.objects[BLOB.replace("i0", "m0")] = self.objects.pop(BLOB)
+        self.nodes[drop] = (
+            f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 2\t0\t1\t0\nreplica: r\ncreated: 1\n"
+            f"remove: p_1_1_1\t{EPOCH}-m0\t1\t4\nvoid: p\t1\t1\n"
+        )
+        self.nodes["/t/block_numbers/p"] += "void: 1\t1\n"
+        self.nodes[head] = (
+            f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f3\nresolved: 2\t0\t1\t0\nreplica: r\ncreated: 1\n"
+        )
+        # A later overlapping range must not obscure the first drop.
+        self.nodes[head] = self.nodes[head].replace("type: empty", "type: drop") + "void: p\t0\t2\n"
+        ids = {epoch: 5, epoch + "/position": 5, closed: 28, token: 10, drop: 30, head: 50}
+        for author, birth in ((EPOCH, 3), (EPOCH, 5), (EPOCH, 40), (old, 28), (old, 29)):
+            self.nodes[token] = f"name: p_1_1_0\nuid: {author}-i0\nblock: 1\n"
+            self.assertEqual(self.audit(creation_ids=ids), (0, ""))
+            with self.subTest(author=author, birth=birth), self.assertRaisesRegex(ValueError, "token"):
+                self.audit(creation_ids=ids | {token: birth})
 
     def test_token_drop(self):
         one = "/t/log/log-0000000001"

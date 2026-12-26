@@ -126,8 +126,6 @@ def run(k, bucket, endpoint, proxy):
     create(t + "/retired/" + ret, f"uid: {ret}\nname: p_0_0_0\nown blobs: 1\nown bytes: 5\n")
     put(key(a, ret), b"12345")
     put(key(a, rem), b"xyz")
-    for i in "12347":
-        create(t + "/closed_epochs/" + i * 32, "created: 1\n")
     server = "a" * 32
     registration = f"epoch: {epoch}\nserver: {server}\ntable uuid: {'d' * 32}\n"
     owner = f"replica: r\nserver: {server}\nhost: test\nsupported layout: 1\ncreated: 1\n"
@@ -156,6 +154,8 @@ def run(k, bucket, endpoint, proxy):
             raise result
     log2 = t + "/log/log-0000000002"
     create(log2, log(2) + f"remove: p_3_3_0\t{rem}\t1\t3\nvoid: p\t3\t3\n")
+    for i in "12347":
+        create(t + "/closed_epochs/" + i * 32, "created: 1\n")
     for table in (t, u):
         transaction = k.transaction()
         transaction.create(table + "/block_numbers/p", (header + "base: 10\n").encode())
