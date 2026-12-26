@@ -35,9 +35,11 @@ INSERT INTO wide1 SELECT * FROM source WHERE k < 1000;
 -- All arrays are empty, so the file with their elements is empty too.
 INSERT INTO wide1 SELECT * REPLACE ([] AS a) FROM source WHERE k >= 1000 AND k < 2000;
 SYSTEM SYNC REPLICA wide2;
+-- `SYSTEM SYNC REPLICA` does not wait until the new parts are open, and `system.parts` has only the open ones. A query that reads
+-- the data waits for them, so it always comes first here.
+SELECT count(), countIf(a = []), sum(m['x']), countIf(n IS NULL), countIf(dynamicType(d) = 'String') FROM wide2;
 SELECT table, name, part_type, part_storage_type, rows FROM system.parts
 WHERE database = currentDatabase() AND table LIKE 'wide%' AND active ORDER BY table, name;
-SELECT count(), countIf(a = []), sum(m['x']), countIf(n IS NULL), countIf(dynamicType(d) = 'String') FROM wide2;
 SELECT count() FROM (SELECT * FROM wide1 EXCEPT SELECT * FROM wide2);
 
 -- With the small granularity it is worth using them.
@@ -48,9 +50,9 @@ SELECT 'a merge on the other replica';
 INSERT INTO wide2 SELECT * FROM source WHERE k >= 2000;
 OPTIMIZE TABLE wide2 PARTITION 1 SETTINGS optimize_throw_if_noop = 1;
 SYSTEM SYNC REPLICA wide1;
+SELECT count(), countIf(a = []), sum(m['x']), countIf(n IS NULL), countIf(dynamicType(d) = 'String') FROM wide1;
 SELECT table, name, part_type, part_storage_type, rows FROM system.parts
 WHERE database = currentDatabase() AND table LIKE 'wide%' AND active ORDER BY table, name;
-SELECT count(), countIf(a = []), sum(m['x']), countIf(n IS NULL), countIf(dynamicType(d) = 'String') FROM wide1;
 SELECT k FROM wide1 WHERE s = 's1234' SETTINGS force_optimize_projection_name = 'q';
 
 SELECT 'a new process opens the part from its manifest';
@@ -67,9 +69,9 @@ CREATE TABLE compact2 (k UInt64, s String) ENGINE = SharedMergeTree('/clickhouse
 SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 1000000000;
 INSERT INTO compact1 SELECT number, 's' || number FROM numbers(1000);
 SYSTEM SYNC REPLICA compact2;
+SELECT count(), sum(k), uniqExact(s) FROM compact2;
 SELECT table, part_type, part_storage_type, rows FROM system.parts
 WHERE database = currentDatabase() AND table LIKE 'compact%' AND active ORDER BY table;
-SELECT count(), sum(k), uniqExact(s) FROM compact2;
 
 SELECT 'packed parts are merged into one with full storage';
 CREATE TABLE growing (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/growing', '1') ORDER BY k
