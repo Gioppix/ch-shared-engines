@@ -159,7 +159,6 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsNonZeroUInt64 merge_max_block_size;
     extern const MergeTreeSettingsBool merge_use_batch_sorting_queue;
     extern const MergeTreeSettingsUInt64 min_merge_bytes_to_use_direct_io;
-    extern const MergeTreeSettingsBool persist_ttl_merge_times;
     extern const MergeTreeSettingsBool compute_exact_num_defaults_for_sparse_columns;
     extern const MergeTreeSettingsFloat ratio_of_defaults_for_sparse_serialization;
     extern const MergeTreeSettingsBool share_nested_offsets;
@@ -615,6 +614,20 @@ bool MergeTask::isRowsTTLExpired(const IMergeTreeDataPart & part, time_t time)
     return part.ttl_infos.table_ttl.min != 0 && part.ttl_infos.table_ttl.max <= time;
 }
 
+bool MergeTask::dropsAllRowsByTTL(const FutureMergedMutatedPart & future_part, const StorageInMemoryMetadata & metadata, time_t time)
+{
+    /// Move and recompression TTLs only record the bounds of the rows they see. Column, GROUP BY and WHERE-clause TTLs
+    /// do more than that, so such tables take the pipeline. The pipeline also writes empty projection parts, which is skipped
+    /// here, so with projections only a table with just a rows TTL skips it, as older versions do.
+    return future_part.merge_type == MergeType::TTLDrop
+        && metadata.hasRowsTTL()
+        && !metadata.hasAnyRowsWhereTTL()
+        && !metadata.hasAnyGroupByTTL()
+        && !metadata.hasAnyColumnTTL()
+        && (metadata.hasOnlyRowsTTL() || !metadata.hasProjections())
+        && std::ranges::all_of(future_part.parts, [&](const auto & part) { return isRowsTTLExpired(*part, time); });
+}
+
 bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
 {
     ProfileEvents::increment(ProfileEvents::Merge);
@@ -819,7 +832,7 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
 
     /// `time_of_merge` is the same on all replicas; without the setting, drop the times to match older versions byte by byte.
     auto & new_part_ttl_infos = global_ctx->new_data_part->ttl_infos;
-    if (!(*global_ctx->data_settings)[MergeTreeSetting::persist_ttl_merge_times])
+    if (!global_ctx->data->persistsTTLMergeTimes(*global_ctx->data_settings))
     {
         new_part_ttl_infos.delete_ttl_applied_at = 0;
         new_part_ttl_infos.group_by_ttl_applied_at = 0;
@@ -1036,21 +1049,10 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
     /// Skip creating the read pipeline to avoid opening source parts
     /// and allocating read/prefetch buffers.
     ///
-    /// Move and recompression TTLs only record the bounds of the rows they see. Column, GROUP BY and WHERE-clause TTLs
-    /// do more than that, so such tables take the pipeline. The pipeline also writes empty projection parts, which this
-    /// path does not, so with projections only a table with just a rows TTL skips it, as older versions do.
-    ///
     /// A merge cancelled after selection has `need_remove_expired_values` cleared above and must
     /// not drop rows, so it falls through to the normal pipeline, which runs no TTL algorithm.
-    const bool can_short_circuit_ttl_drop =
-        global_ctx->future_part->merge_type == MergeType::TTLDrop
-        && global_ctx->metadata_snapshot->hasRowsTTL()
-        && !global_ctx->metadata_snapshot->hasAnyRowsWhereTTL()
-        && !global_ctx->metadata_snapshot->hasAnyGroupByTTL()
-        && !global_ctx->metadata_snapshot->hasAnyColumnTTL()
-        && (global_ctx->metadata_snapshot->hasOnlyRowsTTL() || !global_ctx->metadata_snapshot->hasProjections())
-        && ctx->need_remove_expired_values
-        && std::ranges::all_of(global_ctx->future_part->parts, [&](const auto & part) { return isRowsTTLExpired(*part, global_ctx->time_of_merge); });
+    const bool can_short_circuit_ttl_drop = ctx->need_remove_expired_values
+        && dropsAllRowsByTTL(*global_ctx->future_part, *global_ctx->metadata_snapshot, global_ctx->time_of_merge);
 
     /// The short-circuit below commits a 0-row part without ever running a pipeline, so nothing
     /// would retire these projections. Decide before the bookkeeping rather than undoing it

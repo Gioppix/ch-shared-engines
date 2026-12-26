@@ -444,8 +444,29 @@ void SharedMergeTreePartAttempt::setSent()
 void SharedMergeTreePartAttempt::setCommitted()
 {
     state = State::Committed;
+    if (adds_nothing)
+    {
+        try
+        {
+            deleteObjects();
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Cannot delete the objects of an empty merged part");
+        }
+    }
     directories->remove(writing_directory);
     joined->attempts->commit(writer->id.kind, writer->id.counter);
+}
+
+void SharedMergeTreePartAttempt::deleteObjects()
+{
+    StoredObjects objects;
+    for (const auto & key : directories->getKeys(*writer))
+        objects.emplace_back(key);
+    if (const auto removed = removeObjects(disk->getObjectStorage(), objects); removed.size() != objects.size())
+        LOG_WARNING(log, "Deleted only {} of {} objects of the part {}, which does not belong to the table",
+            removed.size(), objects.size(), id_string);
 }
 
 void SharedMergeTreePartAttempt::discard() noexcept
@@ -455,16 +476,10 @@ void SharedMergeTreePartAttempt::discard() noexcept
     try
     {
         LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
-        const auto keys = directories->getKeys(*writer);
         directories->remove(writing_directory);
         joined->attempts->discard(writer->id.kind, writer->id.counter);
         on_discard();
-
-        StoredObjects objects;
-        for (const auto & key : keys)
-            objects.emplace_back(key);
-        if (const auto removed = removeObjects(disk->getObjectStorage(), objects); removed.size() != objects.size())
-            LOG_WARNING(log, "Deleted only {} of {} objects of the discarded part {}", removed.size(), objects.size(), id_string);
+        deleteObjects();
     }
     catch (...)
     {

@@ -40,6 +40,10 @@ public:
         StorageMetadataPtr metadata_snapshot;
         ReservationSharedPtr reserved_space;
         TableLockHolder table_lock;
+        /// Only for a merge that was selected because of a TTL. The time of the last such merge in the partition is set back, unless
+        /// this one is committed.
+        MergeList::TTLMergeSlot ttl_merge_slot;
+        scope_guard ttl_merge_time;
     };
 
     SharedMergeTreeMergeTask(
@@ -78,6 +82,10 @@ private:
 
     void prepare();
     void keepSmallFiles();
+    /// Takes the finished part from the merge. If it has no rows, there is no new part.
+    void finishPart();
+    /// A merge that has lost rows because of a mistake must not look like one that was allowed to remove them.
+    void checkRows() const;
     void commit();
     SharedMergeTree::LogEntry makeEntry() const;
     /// Sends the commit under the current job. Returns nothing if it is proven that the entry does not exist, so that it can be
@@ -130,8 +138,11 @@ private:
     std::condition_variable stop_event;
     bool stopped = false;
 
+    /// Without it, all rows of all sources are expired, so nothing has to be read.
     MergeTaskPtr merge_task;
     bool keeps_small_files = false;
+    bool drops_all_rows = false;
+    /// Without it, the merge has left no rows. Then its entry only removes the sources.
     MergeTreeData::MutableDataPartPtr new_part;
     /// The updater knows the part, so from here on only `discard` may forget it.
     bool is_handed_over = false;
