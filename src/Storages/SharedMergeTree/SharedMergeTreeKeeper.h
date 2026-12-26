@@ -82,6 +82,8 @@ public:
 
         void cancel(zkutil::ZooKeeper & keeper);
 
+        /// True after an unused reservation was cancelled or Keeper rejected
+        /// the transaction. Only these cases permit deleting the identity object.
         bool wasRefused() const
         {
             return state == State::Refused;
@@ -191,6 +193,8 @@ public:
     String partsPath() const;
     String detachedPath() const;
     String mutationsPath() const;
+    String blockNumbersPath(const String & partition) const;
+    String jobsPath(const String & partition) const;
     String replicaPath(const String & name) const;
     String activePath(const String & epoch) const;
     String positionPath(const String & epoch) const;
