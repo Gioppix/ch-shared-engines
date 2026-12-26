@@ -288,6 +288,9 @@ model=CreateFence
 check None 0 'Model checking completed. No error has been found.'
 check Resend 12 'Invariant Marker is violated'
 check DeleteRevoked 12 'Invariant Retained is violated'
+check EarlyRetry 12 'Invariant NoOverlap is violated'
+check EarlyRetry 12 'Invariant AfterDrop is violated' Fault CreateLate
+check RegistryFirst 12 'Invariant Marker is violated'
 check RandomOnly 12 'Invariant Marker is violated'
 check NoSync 12 'Invariant Recognized is violated'
 check SkipDropped 12 'Invariant Recognized is violated'
