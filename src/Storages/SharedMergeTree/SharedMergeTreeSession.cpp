@@ -41,6 +41,7 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_create_table_throw_after_join[];
+    extern const char smt_drop_table_throw_before_cleanup[];
 }
 
 using namespace SharedMergeTree;
@@ -220,23 +221,20 @@ void SharedMergeTreeSession::createOrJoin(const Definition & definition, const s
 
         check_table(opened);
 
-        auto mode = JoinMode::Create;
-        if (opened.member && !belongsTo(*opened.member, identity))
-        {
-            if (opened.member_active)
-                throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
-                    "Replica {} of the table at {} already exists and is active. It belongs to the server {}. "
-                    "If that server is gone, repeat the query after its session in Keeper has expired",
-                    identity.replica, identity.table_path, opened.member->server);
-
-            /// Nobody closes an epoch while its owner is connected, so a closed one needs no wait.
-            if (opened.member_open)
-                waitForInactiveOwner(*keeper, *opened.table, opened.member->epoch, check_cancelled);
-            mode = JoinMode::TakeOverInactive;
-        }
+        const bool is_foreign = opened.member && !belongsTo(*opened.member, identity);
+        if (is_foreign && opened.member_active)
+            throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
+                "Replica {} of the table at {} already exists and is active. It belongs to the server {}. "
+                "If that server is gone, repeat the query after its session in Keeper has expired",
+                identity.replica, identity.table_path, opened.member->server);
 
         try
         {
+            /// Nobody closes an epoch while its owner is connected, so a closed one needs no wait.
+            if (is_foreign && opened.member_open)
+                waitForInactiveOwner(*keeper, *opened.table, opened.member->epoch, check_cancelled);
+
+            const auto mode = is_foreign ? JoinMode::TakeOverInactive : JoinMode::Create;
             join(keeper, std::move(opened), mode);
             return;
         }
@@ -587,7 +585,11 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
 
         if (opened.state == SharedMergeTreeKeeper::OpenState::Dropping)
         {
-            LOG_INFO(log, "Finishing the drop of the table {} at {}", opened.table->getMarker().incarnation, identity.table_path);
+            fiu_do_on(FailPoints::smt_drop_table_throw_before_cleanup,
+            {
+                throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the nodes of a dropped table are removed");
+            });
+            LOG_INFO(log, "Removing the nodes of the dropped table {} at {}", opened.table->getMarker().incarnation, identity.table_path);
             opened.table->finishDrop(*keeper, check_cancelled);
             return;
         }
@@ -616,8 +618,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             case DropResult::Dropping:
                 LOG_INFO(log, "Replica {} was the last one of the table {} at {}. The table is dropped. This version does not delete its objects",
                     identity.replica, opened.table->getMarker().incarnation, identity.table_path);
-                opened.table->finishDrop(*keeper, check_cancelled);
-                return;
+                continue;
         }
     }
 }

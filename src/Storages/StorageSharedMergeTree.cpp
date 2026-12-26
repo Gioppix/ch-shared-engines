@@ -5,7 +5,7 @@
 #include <Core/ServerUUID.h>
 #include <Core/Settings.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/Memory/MetadataStorageFromMemory.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Disks/SingleDiskVolume.h>
 #include <Disks/StoragePolicy.h>
 #include <IO/ReadSettings.h>
@@ -131,10 +131,12 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     initializeOverlay();
 
     /// The tree of files is always empty here. If this file was missing, it would be written to object storage.
-    WriteBufferFromOwnString version;
-    writeIntText(MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING.toUnderType(), version);
-    auto & tree = typeid_cast<MetadataStorageFromMemory &>(*overlay_disk->getMetadataStorage());
-    tree.mountDirectory(relative_data_path_, {{.path = FORMAT_VERSION_FILE_NAME, .objects = {}, .inline_data = version.str()}});
+    overlay_disk->createDirectories(relative_data_path_);
+    auto tx = overlay_disk->getMetadataStorage()->createTransaction();
+    tx->writeInlineDataToFile(
+        (std::filesystem::path(relative_data_path_) / FORMAT_VERSION_FILE_NAME).string(),
+        toString(MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING.toUnderType()));
+    tx->commit(NoCommitOptions{});
 
     initializeDirectoriesAndFormatVersion(relative_data_path_, /*attach=*/ true, /*date_column_name=*/ "");
     loadDataParts(/*skip_sanity_checks=*/ false, /*expected_parts=*/ {});
