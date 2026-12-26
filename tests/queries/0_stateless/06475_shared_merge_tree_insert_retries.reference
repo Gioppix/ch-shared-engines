@@ -2,6 +2,9 @@
 30	30	465
 30	1
 30	30
+-- the replica is readonly before the insert begins, so it waits before it uploads anything
+(TABLE_IS_READ_ONLY)
+1
 -- the session is lost before the request
 1
 1
