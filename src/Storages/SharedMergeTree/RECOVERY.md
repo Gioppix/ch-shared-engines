@@ -167,7 +167,7 @@ Before step 2, the statement proves with a scratch object that the service reall
 **Giving up** is the same at every step, because another worker of the same attempt may have built more than the one that notices the loss:
 
 1. One multi replaces `recovering-<new incarnation>` with `abandoning-<new incarnation>`. From then on every multi of a builder fails, since it checks the first node. Its path never recurs.
-2. Remove the records of the tree, each in one multi with the references it holds in `<root>/refs`. Every multi checks `abandoning-<...>`. Repeat until a listing finds nothing.
+2. Remove the records of the tree, each in one multi with the references it holds in `<root>/refs`. Every multi checks `abandoning-<...>`. Repeat until a listing finds nothing. This is allowed although the attempt has lost, see the exception under "Who may delete".
 3. The last multi removes `abandoning-<...>` and `T`.
 
 This is how `DROP TABLE` removes a tree (section 7). After a crash nobody else knows about this tree, so whoever wants to use the path next finishes the work: `CREATE`, `SYSTEM RESTORE REPLICA` and a worker of the same attempt all start with step 2 if they find `abandoning-<...>`, and go on only when it is gone.
@@ -197,14 +197,23 @@ It refuses while another table that is not yet recovered refers to their blobs.
 3. The side that has the right is the **root** of that last incarnation. It is the `root id` in the `end` that names it. If nothing names it, it is the `root id` in its own `end`, or in its `table` object, which exists as long as there is no `end`.
 4. The worker may go on if this is its own root, **and** the last incarnation says `dropped` or its newest generation is not `closed`.
 
-If a look fails, or anything does not match, it does nothing. Examples: A was recovered as B in a second Keeper, and B as C in a third one. X was another attempt to recover A, in a fourth Keeper, and lost.
+If a look fails, or anything does not match, it does nothing.
+
+**The one exception: undoing an own attempt that was never published.** The side that gives up an attempt has no right to clean, because it has lost. But the references it prepared are nodes in its own Keeper, and nobody else can reach them. So it may remove such a reference without the rule above, if all of this holds:
+
+- the referrer is a record of this attempt, and both are removed in the same multi,
+- the multi checks `abandoning-<...>` of exactly this attempt.
+
+Nobody can depend on such a reference: the attempt was never published, and the marker proves that it never will be. The exception never allows deleting a blob, not even a copy that the attempt has made, removing a reference of a published table, or anything under another root.
+
+Examples: A was recovered as B in a second Keeper, and B as C in a third one. X was another attempt to recover A, in a fourth Keeper, and lost.
 
 | Worker | Follows | May it delete blobs of A? |
 |---|---|---|
 | in the first Keeper, for its table A | A, B, C | no, C belongs to another root |
 | in the second Keeper, after releasing A | A, B, C | no, for the same reason, although it once had the right |
 | in the third Keeper, after releasing B and A | A, B, C | yes, also after C was dropped and everything else of B and C is gone |
-| in the fourth Keeper, for its attempt X | A, B, C | no, neither blobs of A nor its own copies |
+| in the fourth Keeper, for its attempt X | A, B, C | no, neither blobs of A nor its own copies. It only removes its tree and the references in it |
 | in the third Keeper, for the copies of X | A, B, C | yes |
 | in the first Keeper, for a table D that was dropped there | D | yes, if D has no references in that Keeper |
 
@@ -249,7 +258,7 @@ A joining replica may read `segment` objects instead of single parts: list the n
 | I26 | `CREATE` with a path that can be recovered fails instead of creating an empty table. |
 | I27 | Completeness: each acknowledged insert that is not in the state, and whose rows no acknowledged statement removed, is offered. |
 | I28 | After recovery, a move between two tables with recovery has happened in both or in neither. An acknowledged move has happened in both. |
-| I31 | A worker deletes or releases only if the chain of `end` leads to its own root. At any time at most one root has this right for a blob, and it can always be proven from permanent objects. |
+| I31 | A worker deletes a blob or releases a reference only if the chain of `end` leads to its own root. The only exception are references that an unpublished attempt has prepared, removed together with their record while the attempt is given up. At any time at most one root has this right for a blob, and it can always be proven from permanent objects. |
 | I32 | The tree of a recovery equals the base in `start` when it is published. |
 
 **Not protected:** loss of the bucket. Inserts that servers with a returned old Keeper accept before they see that their generation is closed: they stay in the old incarnation and can be read from its blobs.
