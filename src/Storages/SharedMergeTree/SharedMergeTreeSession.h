@@ -129,19 +129,21 @@ private:
         zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const;
     /// After this the attempt cannot take effect any more, or it already has.
     void resolve(zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const;
-    /// Throws if the owner of the name connects within one session timeout.
-    void waitForInactiveOwner(
+    /// Observes an epoch without a connection for one timeout of a session. Returns false as soon as its owner has connected.
+    /// `OpenResult::member_cversion` counts every change of `active`, so the value from before the wait must go into the
+    /// request that follows. An expired session throws, and the whole wait starts again in the next one.
+    static bool staysInactive(
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch,
-        const std::function<void()> & check_cancelled) const;
+        const std::function<void()> & check_cancelled);
 
     /// Two processes can have the same identity, for example after a server was copied. If each took the name back from the
     /// other one, this would never end. So the first look at the name goes by the identity, and from then on the name must
     /// have the epoch that was found then, or one that this process has tried to create.
     bool mayTakeBack(const String & epoch);
 
-    /// Whether the epoch has no connection any more. Waits for that until `watch` has reached the timeout of a session.
+    /// Waits for one timeout of a session until the epoch has no connection. Returns false if it still has one then.
     static bool waitForDisconnect(
-        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const Stopwatch & watch,
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch,
         const std::function<void()> & check_cancelled);
     String describeOtherOwner(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch) const;
 

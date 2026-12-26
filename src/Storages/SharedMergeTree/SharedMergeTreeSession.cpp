@@ -315,8 +315,11 @@ void SharedMergeTreeSession::createOrJoin(
             std::optional<Int32> inactive_cversion;
             if (is_foreign && opened.member_open)
             {
-                waitForInactiveOwner(*keeper, *opened.table, opened.member->epoch, check_cancelled);
-                /// It counts every change of `active`. So `join` refuses if the owner was connected at any time since `open`.
+                LOG_INFO(log, "Replica {} of the table at {} is not connected. Will take its name if it does not connect within {} ms",
+                    identity.replica, identity.table_path, keeper->getSessionTimeoutMS());
+                if (!staysInactive(*keeper, *opened.table, opened.member->epoch, check_cancelled))
+                    throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
+                        "Replica {} of the table at {} already exists, and its owner has connected again", identity.replica, identity.table_path);
                 inactive_cversion = opened.member_cversion;
             }
 
@@ -394,25 +397,20 @@ void SharedMergeTreeSession::createTable(
     unfinished.reset();
 }
 
-void SharedMergeTreeSession::waitForInactiveOwner(
-    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch,
-    const std::function<void()> & check_cancelled) const
+bool SharedMergeTreeSession::staysInactive(
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const std::function<void()> & check_cancelled)
 {
     const auto timeout_ms = static_cast<UInt64>(keeper.getSessionTimeoutMS());
-    LOG_INFO(log, "Replica {} of the table at {} is not connected. Will take its name if it does not connect within {} ms",
-        identity.replica, identity.table_path, timeout_ms);
-
     auto event = std::make_shared<Poco::Event>();
     Stopwatch watch;
     for (UInt64 elapsed_ms = 0; elapsed_ms < timeout_ms; elapsed_ms = watch.elapsedMilliseconds())
     {
         check_cancelled();
-        /// An expired session throws here, and the whole wait starts again in the next one.
         if (keeper.exists(table.activePath(epoch), nullptr, event))
-            throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
-                "Replica {} of the table at {} already exists, and its owner has connected again", identity.replica, identity.table_path);
+            return false;
         event->tryWait(std::min<UInt64>(1000, timeout_ms - elapsed_ms));
     }
+    return true;
 }
 
 void SharedMergeTreeSession::join(
@@ -687,11 +685,11 @@ void SharedMergeTreeSession::removeUnconfirmedLivenessNode(
 }
 
 bool SharedMergeTreeSession::waitForDisconnect(
-    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const Stopwatch & watch,
-    const std::function<void()> & check_cancelled)
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const std::function<void()> & check_cancelled)
 {
     const auto timeout_ms = static_cast<UInt64>(keeper.getSessionTimeoutMS());
     auto event = std::make_shared<Poco::Event>();
+    Stopwatch watch;
     while (keeper.exists(table.activePath(epoch), nullptr, event))
     {
         check_cancelled();
@@ -761,7 +759,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
         return;
 
     auto keeper = getKeeper();
-    Stopwatch watch;
+    std::optional<Int32> inactive_cversion;
     size_t retries = 0;
     while (true)
     {
@@ -797,15 +795,31 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
         {
             /// After a restart, this process does not know its epoch, and the identity shows whose name it is. But a copy of
             /// this server has the same identity, and dropping the table here must not drop it there. The copy has the name
-            /// if this process had an epoch of its own, if the epoch is not the one of the first look, or if it stays connected.
-            if (!own_epochs.empty() || !mayTakeBack(epoch) || !waitForDisconnect(*keeper, *opened.table, epoch, watch, check_cancelled))
+            /// if this process had an epoch of its own, if the epoch is not the one of the first look, or if its owner lives.
+            bool is_copy = !own_epochs.empty() || !mayTakeBack(epoch);
+            if (!is_copy && opened.member_open && inactive_cversion != opened.member_cversion)
+            {
+                if (opened.member_active)
+                {
+                    /// It can also be the session of this server from before the restart, which expires now.
+                    is_copy = !waitForDisconnect(*keeper, *opened.table, epoch, check_cancelled);
+                    if (!is_copy)
+                        continue;
+                }
+                else
+                {
+                    is_copy = !staysInactive(*keeper, *opened.table, epoch, check_cancelled);
+                    inactive_cversion = opened.member_cversion;
+                }
+            }
+            if (is_copy)
             {
                 LOG_INFO(log, "Another process with the same UUIDs has the name {} at {}, with the epoch {}, so nothing in Keeper is changed",
                     identity.replica, identity.table_path, epoch);
                 return;
             }
             result = opened.table->dropReplica(
-                *keeper, identity.replica, owner, closeEntry(opened.table->newEpoch(), 0, epoch), DropAuthor::FreshEpoch);
+                *keeper, identity.replica, owner, closeEntry(opened.table->newEpoch(), 0, epoch), DropAuthor::FreshEpoch, inactive_cversion);
         }
 
         switch (result)
