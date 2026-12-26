@@ -556,6 +556,16 @@ The replica becomes readonly, but still answers ordinary queries from its last p
 
 **Keeper went back in time.** Only the replica writes its own position node, and every write raises a number in it. On each new session the replica compares the node with the last write that was confirmed, and the log with what it knows: the highest entry it applied and the highest one it acknowledged, which can be larger, since an insert does not wait until its entry is applied. For both it remembers the number **and the `id`**. The newest entry must not have a smaller number, and the entry with that number must still have that `id`. The number alone is not enough: other replicas may have committed new entries under the lost numbers. While the own epoch is open, these entries cannot have been trimmed unless the position node says so. If anything differs, Keeper has lost writes. An entry that was trimmed because all positions had passed it is no difference: the confirmed position of this replica covers it. The replica then becomes readonly, reports it, and neither writes nor cleans until an operator decides. A cleaner needs a successful check in its session before it deletes anything.
 
+**The same check comes before every join of a process that has had an epoch before.** Otherwise a Keeper that comes back from before this epoch would look like an epoch that somebody has closed: the replica would join again, nobody would report the lost inserts, and each query would wait for an acknowledged entry that the log does not have. In one session, after `sync`, and only if the marker is still the same node (`czxid`), Keeper has lost writes if one of these holds:
+
+- **The last epoch whose join was confirmed is neither open nor proven closed**, in `closed_epochs/<e>` or the list (section 7). A proof is kept as long as the table, so this is certain. An epoch that was only tried proves nothing, since it may never have existed.
+- The newest entry has a smaller number than the highest one that was applied or acknowledged.
+- The entry with that number has another `id`.
+
+An entry that is **missing while newer ones exist** is no finding here, other than with an open epoch: after the close nothing held it, and it may have been trimmed. So one case is not noticed: Keeper goes back to a moment within the life of the epoch, somebody closes the epoch then, and the lost numbers are used again and trimmed before this replica returns.
+
+After a finding the replica does not join, so it writes nothing and closes nothing. It answers no queries, because its epoch does not protect its parts any more, and it looks again from time to time, in case Keeper gets its data back. The message names the first entry that is missing and says that acknowledged inserts are lost, that their objects still exist, and that a recovery (`RECOVERY.md`) has to come **before** anything else. `DETACH` and `ATTACH` accept the loss, since the new process does not know what was there.
+
 This works while at least one process remembers. If all servers were restarted too, only epochs that Keeper does not know give a hint (section 10). So the runbook says: after restoring a snapshot of Keeper, start with cleaning switched off, run the reconciler, and only then switch it on.
 
 ## 9. Merge and mutation assignment
