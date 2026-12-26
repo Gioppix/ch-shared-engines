@@ -517,6 +517,12 @@ public:
         MutationsSnapshot() = default;
         MutationsSnapshot(Params params_, MutationCounters counters_, MutationsByPartititon mutations_by_partition_, DataPartsVector patches_);
 
+        /// Adds those mutations of a partition that a query with `params` has to apply on the fly. `min_metadata_version` is the
+        /// lowest one of all parts, with patch parts. `Mutation` is the entry, or a pointer to its status in the queue.
+        /// Also used by `SharedMergeTree`.
+        template <typename Mutation>
+        void addMutations(const String & partition_id, const std::map<Int64, Mutation> & mutations, Int64 min_metadata_version);
+
         [[nodiscard]] MutationCommands getOnFlyMutationCommandsForPart(const MergeTreeData::DataPartPtr & part) const override;
         [[nodiscard]] std::shared_ptr<MergeTreeData::IMutationsSnapshot> cloneEmpty() const override { return std::make_shared<MutationsSnapshot>(); }
         [[nodiscard]] NameSet getColumnsChangedOnFly() const override;

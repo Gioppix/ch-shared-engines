@@ -156,7 +156,7 @@ SharedMergeTreePartsUpdater::TrackedPartPtr SharedMergeTreePartsUpdater::track(c
 void SharedMergeTreePartsUpdater::checkSupported(Int64 number, const LogEntry & entry)
 {
     /// The codec has checked that only an `alter` entry has a structure.
-    if (entry.mutation || !entry.forget_mutations.empty() || entry.cross || !entry.detached.empty())
+    if ((entry.type == "alter" && entry.mutation) || entry.cross || !entry.detached.empty())
         throw Exception(ErrorCodes::NOT_IMPLEMENTED,
             "The log entry {} of the type '{}' was written by a newer version, and this version cannot apply it", number, entry.type);
 }
@@ -208,8 +208,8 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
         zkutil::makeGetRequest(table.columnsPath())});
     auto get_names = [&](size_t i) -> const auto & { return dynamic_cast<const Coordination::ListResponse &>(*responses.at(i)).names; };
     auto get_node = [&](size_t i) -> const auto & { return dynamic_cast<const Coordination::GetResponse &>(*responses.at(i)); };
-    if (!get_names(2).empty() || !get_names(3).empty())
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The table at {} has detached parts or mutations, which this version cannot read", table.tablePath());
+    if (!get_names(2).empty())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The table at {} has detached parts, which this version cannot read", table.tablePath());
     if (get_names(1).empty())
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The log of the table at {} is empty", table.tablePath());
 
@@ -221,6 +221,7 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
 
     const auto & names = get_names(0);
     NameSet missing;
+    NameSet missing_mutations;
     for (size_t begin = 0; begin < names.size(); begin += parts_in_one_read)
     {
         const size_t end = std::min(names.size(), begin + parts_in_one_read);
@@ -246,6 +247,28 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
             auto part = track(record);
             const auto info = part->info;
             state.parts.emplace(info, std::move(part));
+        }
+    }
+
+    auto mutation_ids = get_names(3);
+    std::ranges::sort(mutation_ids);
+    for (size_t begin = 0; begin < mutation_ids.size(); begin += parts_in_one_read)
+    {
+        const size_t end = std::min(mutation_ids.size(), begin + parts_in_one_read);
+        Strings paths;
+        for (size_t i = begin; i < end; ++i)
+            paths.push_back(table.mutationsPath() + "/" + mutation_ids[i]);
+
+        auto texts = joined_.keeper->tryGet(paths);
+        for (size_t i = begin; i < end; ++i)
+        {
+            const auto & response = texts[i - begin];
+            if (response.error == Error::ZNONODE)
+                missing_mutations.insert(mutation_ids[i]);
+            else if (response.error != Error::ZOK)
+                throw Coordination::Exception::fromPath(response.error, paths[i - begin]);
+            else
+                state.mutations.add(SharedMergeTreeMutations::parse({mutation_ids[i], response.data}));
         }
     }
 
@@ -275,6 +298,11 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
             }
             if (entry.type == "alter")
                 state.schema = {*entry.metadata, *entry.columns, *entry.metadata_version};
+            if (entry.mutation)
+                state.mutations.add(SharedMergeTreeMutations::parse(*entry.mutation));
+            for (const auto & id : entry.forget_mutations)
+                if (!missing_mutations.erase(id))
+                    state.mutations.forget(id);
             state.position = number;
             state.last_entry_id = entry.id;
         }
@@ -284,6 +312,11 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
     if (!missing.empty())
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "{} parts, for example {}, have disappeared from the table at {} without a log entry", missing.size(), *missing.begin(), table.tablePath());
+
+    if (!missing_mutations.empty())
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "{} mutations, for example {}, have disappeared from the table at {} without a log entry",
+            missing_mutations.size(), *missing_mutations.begin(), table.tablePath());
 
     /// If this server cannot read the structure, the table stays readonly with this reason.
     storage.checkSchema(state.schema);
@@ -321,7 +354,9 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
 
         /// No part becomes visible before the structure that it was written with.
         storage.applySchema(loaded.schema, /*is_new=*/ false);
-        change(std::move(added), removed, {loaded.position, loaded.last_entry_id});
+        change(
+            std::move(added), removed, std::make_shared<const SharedMergeTreeMutations>(std::move(loaded.mutations)),
+            {loaded.position, loaded.last_entry_id});
         /// These belong to the earlier epoch, and that one does not protect anything any more.
         removed_parts_in_use.clear();
         /// It belongs to the last session.
@@ -599,6 +634,18 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} adds the part {} again", number, part->record->name);
     }
 
+    std::shared_ptr<SharedMergeTreeMutations> new_mutations;
+    if (entry.mutation || !entry.forget_mutations.empty())
+    {
+        new_mutations = std::make_shared<SharedMergeTreeMutations>(*getMutations());
+        if (entry.mutation)
+            new_mutations->add(SharedMergeTreeMutations::parse(*entry.mutation));
+        for (const auto & id : entry.forget_mutations)
+            new_mutations->forget(id);
+        /// As after an `ALTER`.
+        next_position_write = 0;
+    }
+
     LOG_TRACE(log, "Applying the log entry {} of the type '{}' from the replica {}: {} parts are added, {} are removed",
         number, entry.type, entry.replica, added.size(), removed.size());
     if (entry.type == "alter")
@@ -607,13 +654,14 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
         /// A statement can wait until all replicas have applied it.
         next_position_write = 0;
     }
-    change(std::move(added), removed, {number, entry.id});
+    change(std::move(added), removed, std::move(new_mutations), {number, entry.id});
     /// Nothing can fail between these two, so no running merge misses that its sources are gone.
     storage.onApplied(entry);
 }
 
 void SharedMergeTreePartsUpdater::change(
-    TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, EntryID last_entry)
+    TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, SharedMergeTreeMutationsPtr new_mutations,
+    EntryID last_entry)
 {
     VectorWithMemoryTracking<TrackedPartPtr> unopened;
     /// The parts that this server has written, and the same ones for the storage.
@@ -677,6 +725,11 @@ void SharedMergeTreePartsUpdater::change(
         {
             unopened_count += unopened.size();
             ++unopened_generation;
+        }
+        if (new_mutations)
+        {
+            std::lock_guard mutations_lock(mutations_mutex);
+            mutations.swap(new_mutations);
         }
         position = last_entry.number;
         last_applied_id = std::move(last_entry.id);
@@ -802,6 +855,7 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::getSnapshot()
     auto lock = storage.readLockParts();
     std::lock_guard opening_lock(opening_mutex);
     res.position = position;
+    res.mutations = getMutations();
     res.parts.reserve(parts.size());
     for (const auto & [info, part] : parts)
         res.parts.push_back({info, part->record, part->part});
@@ -813,6 +867,12 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::getSnapshot(c
     auto res = getSnapshot();
     std::erase_if(res.parts, [&](const auto & part) { return !partition_ids.contains(part.info.getPartitionId()); });
     return res;
+}
+
+SharedMergeTreeMutationsPtr SharedMergeTreePartsUpdater::getMutations() const
+{
+    std::lock_guard lock(mutations_mutex);
+    return mutations;
 }
 
 SharedMergeTreePartsUpdater::Totals SharedMergeTreePartsUpdater::getTotals() const

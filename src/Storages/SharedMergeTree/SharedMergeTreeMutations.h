@@ -1,0 +1,82 @@
+#pragma once
+
+#include <Storages/MergeTree/ReplicatedMergeTreeMutationEntry.h>
+#include <Storages/SharedMergeTree/LogEntry.h>
+
+#include <Common/MapWithMemoryTracking.h>
+#include <Common/SetWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
+
+#include <map>
+#include <memory>
+#include <optional>
+#include <unordered_map>
+
+
+namespace DB
+{
+
+struct MergeTreePartInfo;
+
+/// The mutations of a table after one entry of its log. A published object never changes, the next entry gets a copy.
+///
+/// Mutations have the same order in every partition: one with a higher id has a higher block number, which is its version there.
+/// `SharedMergeTreeKeeper::allocateMutation` guarantees it. So whoever knows a mutation knows all earlier ones that were not
+/// forgotten, and a part with the version of a mutation has all of them behind it.
+class SharedMergeTreeMutations
+{
+public:
+    using EntryPtr = ReplicatedMergeTreeMutationEntryPtr;
+    using ByID = MapWithMemoryTracking<String, EntryPtr>;
+    /// The types of `ReplicatedMergeTreeQueue::MutationsSnapshot`.
+    using ByVersion = std::map<Int64, EntryPtr>;
+    using ByPartition = std::unordered_map<String, ByVersion>;
+
+    static EntryPtr parse(const SharedMergeTree::Mutation & mutation);
+
+    /// Throws if the order above would be violated.
+    void add(EntryPtr entry);
+    /// Throws if it is not there.
+    void forget(const String & id);
+
+    bool empty() const { return by_id.empty(); }
+    const ByID & getEntries() const { return by_id; }
+    const ByPartition & getByPartition() const { return by_partition; }
+    /// Of the ones that belong to an `ALTER`.
+    bool hasAlterMutations() const { return alter_mutations != 0; }
+
+    /// The last mutation that a part with this data version has behind it, and the first one that it has not. 0 if there is none.
+    /// The names are those that `DistributedMergePredicate` needs.
+    Int64 getCurrentMutationVersion(const String & partition, Int64 data_version) const;
+    Int64 getNextMutationVersion(const String & partition, Int64 data_version) const;
+
+    /// What has to be known besides the mutations to choose the version of a part. See section 9 of the design.
+    struct Limits
+    {
+        /// The mutations that were known before the open blocks were read. An update with a number below a later one could be
+        /// neither in the list of open blocks nor in the set of parts.
+        const SharedMergeTreeMutations & before;
+        /// The number of the first open block after the part that can become a patch for it. The result must not be above it:
+        /// a patch is only applied to parts with a lower version, so it would be lost.
+        std::optional<Int64> first_open_update;
+        /// The versions of the patches of this partition. One job never has mutations on both sides of one, because patches are
+        /// applied before all of its commands.
+        SetWithMemoryTracking<Int64> patches;
+        size_t max_mutations = 0;
+    };
+
+    /// The version that a part gets next, or nothing if there is no mutation for it, or if it has to wait.
+    std::optional<Int64> chooseVersion(const MergeTreePartInfo & part, const Limits & limits) const;
+
+    /// The entries between the version of the part and `version`.
+    VectorWithMemoryTracking<EntryPtr> getEntriesFor(const MergeTreePartInfo & part, Int64 version) const;
+
+private:
+    ByID by_id;
+    ByPartition by_partition;
+    size_t alter_mutations = 0;
+};
+
+using SharedMergeTreeMutationsPtr = std::shared_ptr<const SharedMergeTreeMutations>;
+
+}

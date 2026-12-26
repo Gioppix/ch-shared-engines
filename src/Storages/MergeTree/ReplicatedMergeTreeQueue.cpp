@@ -2619,6 +2619,93 @@ void ReplicatedMergeTreeQueue::checkLightweightUpdateBlockNumbersAreLocked(
     }
 }
 
+static const ReplicatedMergeTreeMutationEntryPtr & getEntry(const ReplicatedMergeTreeMutationEntryPtr & entry)
+{
+    return entry;
+}
+
+static const ReplicatedMergeTreeMutationEntryPtr & getEntry(const auto * status)
+{
+    return status->entry;
+}
+
+template <typename Mutation>
+void ReplicatedMergeTreeQueue::MutationsSnapshot::addMutations(
+    const String & partition_id, const std::map<Int64, Mutation> & mutations, Int64 min_metadata_version)
+{
+    if (partition_id.starts_with(MergeTreePartInfo::PATCH_PART_PREFIX))
+        return;
+
+    const int64_t min_part_data_version = MergeTreeData::IMutationsSnapshot::getMinPartDataVersionForPartition(params, partition_id);
+    const int64_t max_mutation_version_to_include = MergeTreeData::IMutationsSnapshot::getMaxMutationVersionForPartition(params, partition_id);
+
+    bool seen_all_data_mutations = !params.need_data_mutations && !params.need_alter_mutations;
+    bool seen_all_metadata_mutations = min_metadata_version >= params.metadata_version;
+
+    auto & partition_snapshot = mutations_by_partition[partition_id];
+    for (const auto & [mutation_version, mutation] : mutations | std::views::reverse)
+    {
+        const auto & entry = getEntry(mutation);
+        if (seen_all_data_mutations && seen_all_metadata_mutations)
+            break;
+
+        if (mutation_version > max_mutation_version_to_include)
+            continue;
+
+        auto alter_version = entry->alter_version;
+        if (alter_version != -1)
+        {
+            if (seen_all_metadata_mutations || alter_version > params.metadata_version)
+                continue;
+
+            /// We take commands with bigger metadata version
+            if (alter_version > params.min_part_metadata_version)
+            {
+                /// Copy a pointer to the whole entry to avoid extracting and copying commands.
+                /// Required commands will be copied later only for specific parts.
+                if (MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, entry->commands))
+                {
+                    partition_snapshot.emplace(mutation_version, entry);
+                    incrementMutationsCounters(counters, entry->commands);
+                }
+            }
+            else if (alter_version > min_metadata_version)
+            {
+                auto metadata_commands = getMetadataMutationCommands(entry->commands);
+                if (!metadata_commands.empty())
+                {
+                    partition_snapshot.emplace(mutation_version, entry);
+                    incrementMutationsCounters(counters, metadata_commands);
+                }
+            }
+            else
+            {
+                seen_all_metadata_mutations = true;
+            }
+        }
+        else if (!seen_all_data_mutations)
+        {
+            if (mutation_version > min_part_data_version)
+            {
+                /// Copy a pointer to the whole entry to avoid extracting and copying commands.
+                /// Required commands will be copied later only for specific parts.
+                if (MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, entry->commands))
+                {
+                    partition_snapshot.emplace(mutation_version, entry);
+                    incrementMutationsCounters(counters, entry->commands);
+                }
+            }
+            else
+            {
+                seen_all_data_mutations = true;
+            }
+        }
+    }
+}
+
+template void ReplicatedMergeTreeQueue::MutationsSnapshot::addMutations(
+    const String & partition_id, const std::map<Int64, ReplicatedMergeTreeMutationEntryPtr> & mutations, Int64 min_metadata_version);
+
 MergeTreeData::MutationsSnapshotPtr ReplicatedMergeTreeQueue::getMutationsSnapshot(const MutationsSnapshot::Params & params) const
 {
     DataPartsVector patch_parts;
@@ -2643,78 +2730,10 @@ MergeTreeData::MutationsSnapshotPtr ReplicatedMergeTreeQueue::getMutationsSnapsh
 
     std::shared_lock lock(state_mutex);
 
+    auto snapshot = std::make_shared<MutationsSnapshot>(params, std::move(mutations_snapshot_counters), std::move(mutations_snapshot), std::move(patch_parts));
     for (const auto & [partition_id, mutations] : mutations_by_partition)
-    {
-        if (partition_id.starts_with(MergeTreePartInfo::PATCH_PART_PREFIX))
-            continue;
-
-        const int64_t min_part_data_version = MergeTreeData::IMutationsSnapshot::getMinPartDataVersionForPartition(params, partition_id);
-        const int64_t max_mutation_version_to_include = MergeTreeData::IMutationsSnapshot::getMaxMutationVersionForPartition(params, partition_id);
-
-        bool seen_all_data_mutations = !params.need_data_mutations && !params.need_alter_mutations;
-        bool seen_all_metadata_mutations = min_metadata_version >= params.metadata_version;
-
-        auto & partition_snapshot = mutations_snapshot[partition_id];
-        for (const auto & [mutation_version, status] : mutations | std::views::reverse)
-        {
-            if (seen_all_data_mutations && seen_all_metadata_mutations)
-                break;
-
-            if (mutation_version > max_mutation_version_to_include)
-                continue;
-
-            auto alter_version = status->entry->alter_version;
-            if (alter_version != -1)
-            {
-                if (seen_all_metadata_mutations || alter_version > params.metadata_version)
-                    continue;
-
-                /// We take commands with bigger metadata version
-                if (alter_version > params.min_part_metadata_version)
-                {
-                    /// Copy a pointer to the whole entry to avoid extracting and copying commands.
-                    /// Required commands will be copied later only for specific parts.
-                    if (MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, status->entry->commands))
-                    {
-                        partition_snapshot.emplace(mutation_version, status->entry);
-                        incrementMutationsCounters(mutations_snapshot_counters, status->entry->commands);
-                    }
-                }
-                else if (alter_version > min_metadata_version)
-                {
-                    auto metadata_commands = getMetadataMutationCommands(status->entry->commands);
-                    if (!metadata_commands.empty())
-                    {
-                        partition_snapshot.emplace(mutation_version, status->entry);
-                        incrementMutationsCounters(mutations_snapshot_counters, metadata_commands);
-                    }
-                }
-                else
-                {
-                    seen_all_metadata_mutations = true;
-                }
-            }
-            else if (!seen_all_data_mutations)
-            {
-                if (mutation_version > min_part_data_version)
-                {
-                    /// Copy a pointer to the whole entry to avoid extracting and copying commands.
-                    /// Required commands will be copied later only for specific parts.
-                    if (MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, status->entry->commands))
-                    {
-                        partition_snapshot.emplace(mutation_version, status->entry);
-                        incrementMutationsCounters(mutations_snapshot_counters, status->entry->commands);
-                    }
-                }
-                else
-                {
-                    seen_all_data_mutations = true;
-                }
-            }
-        }
-    }
-
-    return std::make_shared<MutationsSnapshot>(params, std::move(mutations_snapshot_counters), std::move(mutations_snapshot), std::move(patch_parts));
+        snapshot->addMutations(partition_id, mutations, min_metadata_version);
+    return snapshot;
 }
 
 MutationCounters ReplicatedMergeTreeQueue::getMutationCounters() const

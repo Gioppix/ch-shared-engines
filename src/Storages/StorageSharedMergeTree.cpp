@@ -26,6 +26,7 @@
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/ReplicatedMergeTreeQueue.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/PartitionCommands.h>
@@ -104,15 +105,6 @@ constexpr UInt64 shards_of_new_table = 16;
 constexpr UInt64 max_resolve_on_shutdown_ms = 3000;
 
 constexpr size_t max_table_object_size = 1 << 20;
-
-struct EmptyMutationsSnapshot final : public MergeTreeData::MutationsSnapshotBase
-{
-    using MutationsSnapshotBase::MutationsSnapshotBase;
-
-    MutationCommands getOnFlyMutationCommandsForPart(const MergeTreeData::DataPartPtr &) const override { return {}; }
-    std::shared_ptr<MergeTreeData::IMutationsSnapshot> cloneEmpty() const override { return std::make_shared<EmptyMutationsSnapshot>(); }
-    NameSet getColumnsChangedOnFly() const override { return {}; }
-};
 
 struct PartValidationTasks final : public IStorage::DataValidationTasksBase
 {
@@ -517,7 +509,16 @@ std::optional<UInt64> StorageSharedMergeTree::totalBytesUncompressed(const Setti
 
 MergeTreeData::MutationsSnapshotPtr StorageSharedMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & params) const
 {
-    return std::make_shared<EmptyMutationsSnapshot>(params, MutationCounters{}, DataPartsVector{});
+    using MutationsSnapshot = ReplicatedMergeTreeQueue::MutationsSnapshot;
+    auto snapshot = std::make_shared<MutationsSnapshot>(params, MutationCounters{}, MutationsSnapshot::MutationsByPartititon{}, DataPartsVector{});
+
+    const auto mutations = updater->getMutations();
+    const Int64 min_metadata_version = std::min(params.min_part_metadata_version, params.min_patch_metadata_version);
+    const bool need_metadata_mutations = min_metadata_version < params.metadata_version && mutations->hasAlterMutations();
+    if (params.need_data_mutations || params.need_alter_mutations || need_metadata_mutations)
+        for (const auto & [partition_id, in_partition] : mutations->getByPartition())
+            snapshot->addMutations(partition_id, in_partition, min_metadata_version);
+    return snapshot;
 }
 
 std::unique_ptr<MergeTreeSettings> StorageSharedMergeTree::getDefaultSettings() const

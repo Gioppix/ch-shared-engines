@@ -2,6 +2,7 @@
 
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Common/ListWithMemoryTracking.h>
@@ -54,11 +55,12 @@ public:
         Int32 version = 0;
     };
 
-    /// The parts of the table after the entry `position`.
+    /// The parts and the mutations of the table after the entry `position`.
     struct Snapshot
     {
         Int64 position = -1;
         VectorWithMemoryTracking<PartState> parts;
+        SharedMergeTreeMutationsPtr mutations;
     };
 
     using Floor = SharedMergeTreeKeeper::Floor;
@@ -121,6 +123,8 @@ public:
     /// All parts at one position, opened. With a partition only its parts, so that an unreadable part of another one does not
     /// matter.
     MergeTreeData::DataPartsVector getOpenedParts(const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {});
+    /// Never null.
+    SharedMergeTreeMutationsPtr getMutations() const;
     /// Changes with each part that is added without being opened.
     UInt64 getUnopenedGeneration() const { return unopened_generation; }
     size_t getUnopenedCount() const { return unopened_count; }
@@ -198,6 +202,7 @@ private:
         String last_entry_id;
         Schema schema;
         TrackedParts parts;
+        SharedMergeTreeMutations mutations;
     };
 
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
@@ -224,7 +229,10 @@ private:
     /// Sets the watch and looks in one step, so no entry is missed in between. Returns true if the entry is already there.
     bool watchNextEntry(const Joined & current);
     /// Everything that belongs to one position changes under one lock.
-    void change(TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, EntryID last_entry);
+    /// `new_mutations` is null if they stay the same.
+    void change(
+        TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, SharedMergeTreeMutationsPtr new_mutations,
+        EntryID last_entry);
     void writePosition(const Joined & current);
     /// Without this, removed parts would stay in memory although nobody reads them, and all of them would count as used.
     void forgetRemovedParts() noexcept;
@@ -249,6 +257,9 @@ private:
     std::atomic<Int64> position = -1;
     std::atomic<UInt64> unopened_generation = 0;
     std::atomic<size_t> unopened_count = 0;
+    /// Replaced under the lock of the parts too, so with this lock it fits to them. Taken last.
+    mutable std::mutex mutations_mutex;
+    SharedMergeTreeMutationsPtr mutations = std::make_shared<const SharedMergeTreeMutations>();
 
     struct EntryWatch
     {
