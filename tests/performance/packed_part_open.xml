@@ -1,8 +1,9 @@
-<test>
+<test requires_s3="1">
     <!--
         Opening the data parts of a table, as at the start of the server. The parts are in packed storage: one archive with
         the small files of the metadata at its beginning. On object storage each read is a request, so the time depends on
-        how many of them a part needs. On the local disk the same table shows the cost without requests.
+        how many of them a part needs. On the local disk the same table shows the cost without requests. The start of the
+        client is inside the timed unit.
     -->
     <substitutions>
         <substitution>
@@ -39,7 +40,13 @@
         SETTINGS max_block_size = 1000, min_insert_block_size_rows = 1, min_insert_block_size_bytes = 1, max_insert_threads = 4
     </fill_query>
 
-    <query>DETACH TABLE packed_parts_{disk} SYNC; ATTACH TABLE packed_parts_{disk}</query>
+    <!-- The substitutions are not applied to shell queries. -->
+    <query type="shell"><![CDATA[
+        ${CLICKHOUSE_CLIENT} --query "DETACH TABLE packed_parts_s3 SYNC; ATTACH TABLE packed_parts_s3"
+    ]]></query>
+    <query type="shell"><![CDATA[
+        ${CLICKHOUSE_CLIENT} --query "DETACH TABLE packed_parts_local SYNC; ATTACH TABLE packed_parts_local"
+    ]]></query>
 
     <drop_query>DROP TABLE IF EXISTS packed_parts_{disk} SYNC</drop_query>
 </test>
