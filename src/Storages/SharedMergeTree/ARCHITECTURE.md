@@ -145,7 +145,7 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/mutations` | persistent, never deleted | `next`: the id of the next mutation |
 | `T/mutations/<n>` | persistent | as in `ReplicatedMergeTree`. `<n>` has 10 digits, but it is not a sequential node, see section 7 |
 | `T/deduplication_hashes/<hash>` | persistent | `{part name, uid, block number}` |
-| `T/replicas/<replica>` | persistent | current epoch, host |
+| `T/replicas/<replica>` | persistent | the last epoch under this name, open or closed, its server and table UUID |
 | `T/epochs` | persistent | its version is raised by every join |
 | `T/epochs/<e>` | persistent | `{replica, server, supported format}`. Exists while the epoch is open |
 | `T/closed_epochs` | persistent, never deleted | list of closed epochs that were compacted |
@@ -315,17 +315,19 @@ A backup holds its parts in memory on the replica that reads them, and that repl
 2. remove `active`, `position` and `epochs/<e>`, create `closed_epochs/<e>`, append a `close epoch` entry,
 3. remove `replicas/<replica>`.
 
-**The guard is the epoch, not the name.** `epochs/<e>` never recurs. While it is open, `replicas/<replica>` names it, because a join under the same name closes the old epoch in its own multi. So if step 2 works, the node in step 3 is the own one. No comparison with other replicas is needed, since leaving takes nothing from them, and the version of `epochs` is raised only by joins.
+**Whose name is it?** `replicas/<replica>` always names the **last** epoch of this name, open or closed, with its server and the UUID of the table there. Closing an epoch does not change it, only a join does. A replica that wants to leave reads the node first:
 
-If the own epoch is no longer open, `replicas/<replica>` decides:
+- **It names the own epoch.** If that is open, the multi above removes it. `epochs/<e>` never recurs, and while it is open the node names it, so no further guard is needed. If it is closed already, for example by a cleaner, the multi only checks `table-<incarnation>`, compares `czxid` and `version` of the node with `CheckStat`, and removes it. If the comparison fails, read again.
+- **It names another epoch.** Somebody else has joined under this name since, even if that epoch is closed by now. Only the local table is dropped, and nothing in Keeper is touched.
+- **It does not exist.** The replica has left already, for example before a crash. Go on with the next part.
 
-- It names **no** epoch, because a cleaner closed it: remove it after `CheckStat` of its `czxid` and `version` as read. A join under the same name in between changes them, and then everything is read again.
-- It names **another** epoch: the name belongs to someone else now. Only the local table is dropped, and nothing in Keeper is touched.
-- It does not exist: the replica has left already, for example before a crash. Go on with the next part.
+After a restart in the middle of a `DROP TABLE`, the process does not know its earlier epoch. Then the epoch in the node is the own one if server **and** table UUID are the own ones. The UUID is needed because a new table can use the same path and name on the same server while the old one still waits to be dropped.
+
+Leaving takes nothing from other replicas, so it needs no comparison with them. The version of `epochs` is raised only by joins.
 
 **Is this the last replica?** Nobody has to count. After leaving, the replica simply tries the first multi below. It removes `replicas` and `epochs`, and Keeper refuses that while either has a child. So a join that came first wins, and a join that comes later fails because its parent nodes are gone. If two replicas leave at the same time, both try, and exactly one succeeds. The other finds that `table-<incarnation>` is gone and is done. After a crash between the two parts, the repeated `DROP TABLE` tries again. Until then the table exists without replicas and can still be joined.
 
-**`SYSTEM DROP REPLICA`** for a replica that is gone does only the first part, with the epoch named in `replicas/<replica>`, and refuses if its `active` exists. It never tries the second part. Losing or removing compute nodes, even all of them, never drops a table.
+**`SYSTEM DROP REPLICA`** for a replica that is gone does only the first part, with the epoch named in `replicas/<replica>`, and refuses if its `active` exists. It compares the node with `CheckStat` as well, so a join in between wins. It never tries the second part. Losing or removing compute nodes, even all of them, never drops a table.
 
 If no replica is left, the table itself is dropped:
 
@@ -362,7 +364,12 @@ So one unreadable part costs the queries that need it, and nothing else.
 
 All in one session. If the session changes, start again.
 
-1. **One multi:** check `table-<incarnation>` and the version of `format`, raise the version of `epochs`, create `epochs/<e>` with `active` and a conservative `position`, and create `replicas/<replica>` or set it to the new epoch. If the name has an open epoch, the same multi closes that one. This is allowed only if its `active` node does not exist or belongs to the same server. Otherwise another process uses the name, and the join fails after waiting for one session timeout. So a join either comes before a `DROP TABLE` or a new format, and is seen by it, or fails.
+1. **One multi:** check `table-<incarnation>` and the version of `format`, raise the version of `epochs`, create `epochs/<e>` with `active` and a conservative `position`, and create `replicas/<replica>` or set it to the new epoch. If the name has an open epoch, the same multi closes that one. Who may take a name that exists:
+
+   - The same table on the same server (server and table UUID are equal), after a restart or `ATTACH`: always.
+   - Anyone else, `CREATE` included: only if the epoch in the node has no `active` node, after waiting for one session timeout. This lets a new server with an empty disk take the name of one that is gone. Otherwise the statement fails with `REPLICA_ALREADY_EXISTS`, also for a second table on the same server.
+
+   So a join either comes before a `DROP TABLE` or a new format, and is seen by it, or fails.
 2. Read `parts`, `detached`, `log`, `mutations`, `metadata` and `epochs/<e>` in one multi-read. Keeper executes the reads of a multi-read under one lock, so they show one state.
 3. Read the records in batches and add the parts as unopened. Opening them runs in parallel, so a part that cannot be read does not stop the join.
 4. Apply the log to the head.
@@ -376,8 +383,8 @@ The replica becomes readonly, but still answers ordinary queries from its last p
 
 **A closed epoch.** A replica watches its own `epochs/<e>`. When the node is gone, or when it applies a `close epoch` entry for itself, it stops answering queries at once and discards its state. What follows depends on `replicas/<replica>`:
 
-- It names no other epoch: a cleaner closed the epoch. The replica joins again.
-- It names an epoch of another server: the name was taken. The replica stays readonly, reports the other server and does **not** join by itself. Otherwise two servers with one name would close each other forever.
+- It still names the own epoch: a cleaner closed it. The replica joins again.
+- It names another epoch, or does not exist: the name was taken or removed. The replica stays readonly, reports which server has the name, and does **not** join by itself. Otherwise two servers with one name would close each other forever.
 
 **Keeper went back in time.** Only the replica writes its own position node, and every write raises a number in it. On each new session the replica compares the node with the last write that was confirmed, and the log with what it knows: the highest entry it applied and the highest one it acknowledged, which can be larger, since an insert does not wait until its entry is applied. For both it remembers the number **and the `id`**. The newest entry must not have a smaller number, and the entry with that number must still have that `id`. The number alone is not enough: other replicas may have committed new entries under the lost numbers. While the own epoch is open, these entries cannot have been trimmed unless the position node says so. If anything differs, Keeper has lost writes. An entry that was trimmed because all positions had passed it is no difference: the confirmed position of this replica covers it. The replica then becomes readonly, reports it, and neither writes nor cleans until an operator decides. A cleaner needs a successful check in its session before it deletes anything.
 
@@ -787,7 +794,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `closed_epochs` | repeated `epoch`, empty at first |
 | `closed_epochs/<e>` | `created` |
 | `epochs/<e>/position` | `writes` (raised by each write, starts at 0), `applied`, repeated `in use` (sequence number), `resolved` (four fields, as in log entries) |
-| `replicas/<name>` | `epoch`, absent while the replica has no open epoch |
+| `replicas/<name>` | `epoch` (the last one, open or closed), `server`, `table uuid` (zeros in an `Ordinary` database) |
 | `deduplication_hashes/<hash>` | `name` (part), `uid`, `block` |
 | `jobs/<partition>`, `epochs`, `parts`, `log`, `replicas`, `detached`, `retired`, `attempts`, `block_numbers` | empty |
 | `jobs/<partition>/<fence id>` | `type` (`merge` or `mutate`), `uid`, `target` (part name), repeated `input` (part name), `created` |
