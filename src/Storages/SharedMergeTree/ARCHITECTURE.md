@@ -297,7 +297,7 @@ If no replica is left, the table itself is dropped:
 
 Every multi in steps 2 and 3 checks `dropping-<incarnation>`, so a delayed one cannot touch a new table at the same path. After a crash, any server that uses the same `<root>` continues from `<root>/dropped`.
 
-**For the reconciler:** `<root>/tables` and `<root>/dropped` together list every incarnation that may own objects. An object whose key contains any other incarnation is an orphan. `<root>/refs` lists all sharing.
+**For the reconciler:** `<root>/tables` and `<root>/dropped` together list every incarnation that may own objects. An object whose key contains any other incarnation is an orphan, unless that incarnation still has a `table` object: then it waits for recovery or release (section 19), and the audit reports it as **waiting**, never as something to delete. `<root>/refs` lists all sharing.
 
 ## 8. Discovery and consistency
 
