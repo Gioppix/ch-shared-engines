@@ -143,7 +143,15 @@ class Part:
         match(UID, self.uid)
         number(self.uid[34:])
         self.info = part_name(self.name)
-        require(self.count or self.uid[33] in "mc", f"no own blobs for {self.uid}")
+        kind = self.uid[33]
+        if kind == "i":
+            require(not self.info.patch, f"insert with patch name {self.name}")
+        if kind == "u":
+            require(self.info.patch, f"update without patch name {self.name}")
+        if kind == "c":
+            # Only recovery can clone a patch. This audit requires recovery to be off.
+            require(not self.info.patch, f"cloned patch {self.name}")
+        require(self.count or kind in "mc", f"no own blobs for {self.uid}")
         require(self.count or not self.size, "positive bytes without any blobs")
         for dep, (incarnation, count, _) in self.deps.items():
             match(UID, dep)
@@ -313,17 +321,14 @@ def check_ranges(kind, additions, removals, voids):
             p = part.info
             require(p.first == p.last, f"multiple blocks in {kind}")
             if kind == "update":
-                require(p.patch and p.level == 0 and p.mutation > 0, "invalid patch part")
+                require(p.level == 0 and p.mutation > 0, "invalid patch part")
             else:
                 require(p.mutation == 0, f"unexpected mutation in {kind}")
                 if kind == "insert":
                     require(p.level <= 1, "invalid insert level")
-                else:
-                    require(not p.patch, f"relocated patch in {kind}")
     if kind == "attach":
         require(len(removals) <= 1, "multiple detached inputs")
         require(all(p.uid[33] == "c" for p in removals), "invalid detached uid")
-        require(all(not p.info.patch for p in removals), "relocated patch in attach")
         return {part.uid for part in removals}
     if kind not in {"detach", "replace", "move out", "drop"}:
         return set()
@@ -340,7 +345,6 @@ def check_ranges(kind, additions, removals, voids):
     for part in sorted(removals, key=lambda x: x.info):
         p = part.info
         if p.patch:
-            require(kind != "detach", "cannot detach patch part")
             continue
         ranges = by_partition[p.partition]
         while ranges and ranges[-1][0] <= p.first:

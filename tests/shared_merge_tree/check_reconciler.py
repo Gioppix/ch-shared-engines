@@ -134,6 +134,18 @@ class RecordTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_retired(encode(f"uid: {EPOCH}-c5\nname: all_1_1_0\nown blobs: 0\nown bytes: 4\n"))
 
+    def test_patch_kind(self):
+        for name, valid in (("p_1_1_0", "imc"), ("patch-a-p_1_1_0_2", "um")):
+            for kind in "iumc":
+                uid = f"{EPOCH}-{kind}0"
+                data = encode(f"uid: {uid}\nname: {name}\nown blobs: 1\nown bytes: 4\n")
+                with self.subTest(name=name, kind=kind):
+                    if kind in valid:
+                        read_retired(data)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "patch"):
+                            read_retired(data)
+
     def test_manifest(self):
         header = f"uid: {UID}\nfile: x\t1\n"
         self.assertEqual(read_manifest(encode(header + "file: y\t0\n\n") + b"\0", UID), [])
@@ -228,7 +240,7 @@ class RecordTest(unittest.TestCase):
                 with self.subTest(kind=kind, name=name), self.assertRaises(ValueError):
                     read_log(log(kind, name), 1)
         for kind in ("attach", "replace", "move in"):
-            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "relocated patch"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "patch"):
                 read_log(log(kind, "patch-a-p_1_1_0"), 1)
         read_log(log("insert", "p_0_0_0"), 1)
         read_log(log("attach", "p_1_1_9"), 1)
@@ -240,9 +252,10 @@ class RecordTest(unittest.TestCase):
         read_log(log("merge", "p_1_1_1", remove), 1)
         read_log(log("mutate", "p_1_1_0_2", remove), 1)
         with self.assertRaisesRegex(ValueError, "unexpected uid kind"):
-            read_log(log("insert", "p_1_1_1").replace(b"-i7", b"-u7").replace(b"/i7/", b"/u7/"), 1)
+            read_log(log("insert", "p_1_1_1").replace(b"-i7", b"-m7").replace(b"/i7/", b"/m7/"), 1)
         for data in (
             log("insert", "p_1_1_2"),
+            log("insert", "patch-a-p_1_1_0"),
             log("attach", "p_2_2_1", remove),
             log("attach", "p_2_2_1", detached + detached.replace("-c1", "-c2")),
             log("attach", "p_2_2_1", detached.replace("p_1_1_0", "patch-a-p_1_1_0")),
@@ -265,6 +278,8 @@ class RecordTest(unittest.TestCase):
             )
 
         read_log(log("drop", name="patch-a-p_1_1_0_2", uid=EPOCH + "-u0"), 1)
+        with self.assertRaisesRegex(ValueError, "patch"):
+            read_log(log("drop", name="patch-a-p_1_1_0_2"), 1)
         read_log(log("drop", uid=EPOCH + "-c1"), 1)
         read_log(log("replace", "void: p\t0\t2\nvoid: p\t1\t1\n"), 1)
         for kind in ("drop", "replace", "move out"):
@@ -273,7 +288,7 @@ class RecordTest(unittest.TestCase):
                 with self.subTest(kind=kind, ranges=ranges), self.assertRaises(ValueError):
                     read_log(log(kind, ranges), 1)
         with self.assertRaises(ValueError):
-            read_log(log("drop", "void: patch-a-p\t1\t2\n", "patch-a-p_1_1_0"), 1)
+            read_log(log("drop", "void: patch-a-p\t1\t2\n", "patch-a-p_1_1_0_2", EPOCH + "-u0"), 1)
 
     def test_detach(self):
         clone = EPOCH + "-c1"
@@ -287,7 +302,7 @@ class RecordTest(unittest.TestCase):
             f"void: p\t1\t2\nremove: p_1_1_1\t{UID}\t1\t4\ndetach: {clone}\n{part}dep: {UID}\t{INC}\t1\t4\n\n"
         )
         read_log(encode(entry), 1)
-        with self.assertRaisesRegex(ValueError, "cannot detach patch"):
+        with self.assertRaisesRegex(ValueError, "patch"):
             read_log(encode(entry.replace("p_1_1_1", "patch-a-p_1_1_1")), 1)
         for before, after in (
             ("void: p\t1\t2\n", ""),
@@ -1241,6 +1256,9 @@ class AuditTest(unittest.TestCase):
         self.nodes[f"/root/refs/{UID}"] = ""
         self.nodes[f"/root/refs/{UID}/{clone}"] = f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"
         self.assertEqual(self.audit(), (0, ""))
+        self.nodes[path] = part.replace("p_1_1_1", "patch-a-p_1_1_0_2")
+        with self.assertRaisesRegex(ValueError, "patch"):
+            self.audit()
         self.nodes[path] = part.replace(BLOB, BLOB[:-1] + "1")
         with self.assertRaisesRegex(ValueError, "invalid dependency key"):
             self.audit()

@@ -212,6 +212,7 @@ def run(k, bucket, endpoint, proxy):
     k.delete(packed_drop)
     write(u + "/cleaning", "")
     check("healthy")
+    flip(t + "/detached/" + clone, copy.replace("p_2_2_0", "patch-a-p_2_2_0_2"), 2, "patch")
     extra = t + "/jobs/q"
     numbers = t + "/block_numbers/q"
     create(extra)
