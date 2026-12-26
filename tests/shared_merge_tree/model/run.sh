@@ -90,6 +90,7 @@ check IgnoreLock 12 'Invariant I15 is violated'
 model=Takeover
 check None 0 'Model checking completed. No error has been found.'
 check SkipClaim 12 'Invariant I24 is violated'
+check ForgetClaim 12 'Invariant I24 is violated'
 check UncheckedDrop 12 'Invariant I24 is violated'
 check EarlyCheck 12 'Invariant I24 is violated'
 check StaleCandidate 12 'Invariant I24 is violated'
@@ -145,3 +146,28 @@ model=MoveOrder
 check None 0 'Model checking completed. No error has been found.'
 check NoPrior 12 'Invariant I28 is violated'
 check ReverseOrder 13 'Temporal property Progress was violated'
+
+model=SweepJoin
+check None 0 'Model checking completed. No error has been found.'
+check OwnersFirst 12 'Invariant I1 is violated'
+check StaleEpoch 12 'Invariant I1 is violated'
+check CachedDetached 12 'Invariant I1 is violated'
+
+model=IdleMark
+check None 0 'Model checking completed. No error has been found.'
+check OnlyOnTraffic 13 'Temporal property I18 was violated'
+check OneWrite 13 'Temporal property I18 was violated'
+check NoRestart 13 'Temporal property I18 was violated'
+
+model=Drain
+check None 0 'Model checking completed. No error has been found.'
+check PartialEntry 12 'Invariant I11 is violated'
+check SkipFollower 12 'Invariant I1 is violated'
+check SkipPin 12 'Invariant I1 is violated'
+check SkipDelta 12 'Invariant I21 is violated'
+
+model=MoveMode
+check None 0 'Model checking completed. No error has been found.'
+check ResetFirst 12 'Invariant I28 is violated'
+check LateMove 12 'Invariant I28 is violated'
+check DropFirst 12 'Invariant I28 is violated'

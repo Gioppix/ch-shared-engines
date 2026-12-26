@@ -10,7 +10,7 @@ First == IF Fault = "ApplyFirst" THEN "apply" ELSE "marks"
 
 Init ==
     /\ outcome = "pending" /\ mark = 0
-    /\ phase = First /\ seenFinal = FALSE /\ seenPart = FALSE
+    /\ phase = "list" /\ seenFinal = FALSE /\ seenPart = FALSE
     /\ blob = TRUE /\ late = TRUE
 
 Resolve ==
@@ -29,24 +29,29 @@ LatePut ==
 
 ReadMarks ==
     /\ phase = "marks" /\ seenFinal' = (mark > 0 /\ Fault # "ClosedOnly")
-    /\ phase' = IF First = "marks" THEN "apply" ELSE "list"
+    /\ phase' = IF First = "marks" THEN "apply" ELSE "choose"
     /\ UNCHANGED <<outcome, mark, seenPart, blob, late>>
 
 Apply ==
     /\ phase = "apply" /\ seenPart' = (outcome = "committed")
-    /\ phase' = IF First = "apply" THEN "marks" ELSE "list"
+    /\ phase' = IF First = "apply" THEN "marks" ELSE "choose"
     /\ UNCHANGED <<outcome, mark, seenFinal, blob, late>>
 
 ListKeys ==
     /\ phase = "list"
-    /\ phase' = IF seenFinal /\ ~seenPart /\ blob THEN "delete" ELSE First
+    /\ blob /\ phase' = First
+    /\ UNCHANGED <<outcome, mark, seenFinal, seenPart, blob, late>>
+
+Choose ==
+    /\ phase = "choose"
+    /\ phase' = IF seenFinal /\ ~seenPart THEN "delete" ELSE "list"
     /\ UNCHANGED <<outcome, mark, seenFinal, seenPart, blob, late>>
 
 Delete ==
-    /\ phase = "delete" /\ phase' = First /\ blob' = FALSE
+    /\ phase = "delete" /\ phase' = "list" /\ blob' = FALSE
     /\ UNCHANGED <<outcome, mark, seenFinal, seenPart, late>>
 
-Sweep == ReadMarks \/ Apply \/ ListKeys \/ Delete
+Sweep == Choose \/ ReadMarks \/ Apply \/ ListKeys \/ Delete
 Next == Resolve \/ PublishMark \/ LatePut \/ Sweep
 Spec == Init /\ [][Next]_vars /\ WF_vars(Sweep) /\ WF_vars(PublishMark)
 I9 == phase = "delete" => outcome = "discarded"

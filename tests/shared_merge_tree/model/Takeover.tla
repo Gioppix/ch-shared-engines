@@ -60,10 +60,21 @@ ReadState(t) ==
                  THEN needed \cup {t} ELSE needed
     /\ UNCHANGED <<drops, written, allowed, released, claimed, deleting, blob>>
 
+\* The old clone owns no bytes. After takeover its prefix can be
+\* cleaned even while the old owner still sees its outgoing reference.
+\* The old clone drop has not yet written its marker and can resume.
+RemoveClaim ==
+    /\ Fault = "ForgetClaim" /\ drops = Tables
+    /\ "clone" \in needed \cap claimed /\ "clone" \notin written
+    /\ "owner" \in released
+    /\ claimed' = claimed \ {"clone"}
+    /\ UNCHANGED <<drops, written, allowed, released, listed, needed, deleting, blob>>
+
 Next ==
+    \/ RemoveClaim
     \/ PlanDelete \/ Delete
     \/ \E t \in Tables : Publish(t) \/ CheckClaim(t) \/ Release(t) \/ Claim(t) \/ ReadState(t)
 
 I21 == written # Tables => blob
-I24 == needed \cap claimed # {} => blob
+I24 == needed # {} => blob
 =============================================================================
