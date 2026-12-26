@@ -30,7 +30,7 @@ function show()
 
 sql "CREATE TABLE t (p UInt8, k UInt64, s String, PROJECTION by_s (SELECT * ORDER BY s)) ENGINE = SharedMergeTree('$path', '1')
     PARTITION BY p ORDER BY k
-    SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 1000,
+    SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = 10000, min_rows_for_full_part_storage = 0,
         old_parts_lifetime = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 sql "INSERT INTO t SELECT 1, number, toString(number) FROM numbers(10)"
 sql "INSERT INTO t SELECT 1, number, repeat(toString(number), 10) FROM numbers(100, 5000)"
