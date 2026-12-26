@@ -21,6 +21,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+    extern const int CANNOT_PARSE_ESCAPE_SEQUENCE;
     extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
@@ -683,7 +684,8 @@ SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpen(
     }
     catch (const Exception & e)
     {
-        if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::METADATA_MISMATCH && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION)
+        if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::METADATA_MISMATCH
+            && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION && e.code() != ErrorCodes::CANNOT_PARSE_ESCAPE_SEQUENCE)
             throw;
         OpenResult damaged;
         damaged.state = OpenState::Damaged;
