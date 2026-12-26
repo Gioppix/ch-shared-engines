@@ -901,6 +901,9 @@ public:
     /// Useful to check owner of ephemeral node.
     virtual int64_t getSessionID() const = 0;
 
+    /// How long an ephemeral node can survive without contact, as granted to this session.
+    virtual std::optional<Int64> getNegotiatedSessionTimeoutMS() const { return std::nullopt; }
+
     virtual int64_t getLastZXIDSeen() const = 0;
 
     /// Returns the timestamp (in microseconds since `steady_clock` epoch) of the

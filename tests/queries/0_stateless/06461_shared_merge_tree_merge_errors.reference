@@ -1,0 +1,60 @@
+-- the request is lost, so the same part is sent again
+r1	3	6	['1_0_2_1']
+r2	3	6	['1_0_2_1']
+merges	1	1
+jobs	0
+-- the same, and while the part gets its second job, another job is assigned in the partition
+r1	3	6	['7_0_2_1']
+r2	3	6	['7_0_2_1']
+merges	1	1
+jobs	0
+-- another job is assigned while the parts are selected
+r1	3	6	['8_0_2_1']
+r2	3	6	['8_0_2_1']
+merges	1	1
+jobs	0
+-- the reply is lost, so the merge is not repeated
+r1	3	6	['2_0_2_1']
+r2	3	6	['2_0_2_1']
+merges	1	1
+jobs	0
+-- the memory limit is reached after the commit is proven, and that is no error
+r1	3	6	['9_0_2_1']
+r2	3	6	['9_0_2_1']
+merges	1	1
+jobs	0
+-- all jobs are removed during the merge
+(CANNOT_ASSIGN_OPTIMIZE)
+Keeper has refused it
+r1	3	6	['3_0_0_0','3_1_1_0','3_2_2_0']
+r2	3	6	['3_0_0_0','3_1_1_0','3_2_2_0']
+jobs	0
+r1	3	6	['3_0_2_1']
+r2	3	6	['3_0_2_1']
+merges	1	1
+jobs	0
+-- the inputs are gone during the merge
+3	6	['4_0_2_1']
+was stopped
+r1	3	6	['4_0_2_1']
+r2	3	6	['4_0_2_1']
+merges	1	1
+jobs	0
+-- while a merge runs, its inputs are taken
+(CANNOT_ASSIGN_OPTIMIZE)
+-- the query is killed
+QUERY_WAS_CANCELLED
+r1	3	6	['5_0_0_0','5_1_1_0','5_2_2_0']
+r2	3	6	['5_0_0_0','5_1_1_0','5_2_2_0']
+jobs	0
+r1	3	6	['5_0_2_1']
+r2	3	6	['5_0_2_1']
+merges	1	1
+jobs	0
+-- the merge is committed, but its query is killed before it learns that, so nothing is deleted
+Unknown whether the merge
+r1	3	6	['6_0_2_1']
+r2	3	6	['6_0_2_1']
+merges	1	1
+jobs	0
+6

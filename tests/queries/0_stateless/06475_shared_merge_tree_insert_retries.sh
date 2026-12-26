@@ -16,6 +16,7 @@ function disable_failpoints()
         SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_before_op;
         SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit;
         SYSTEM DISABLE FAILPOINT smt_insert_pause_before_resolve;
+        SYSTEM DISABLE FAILPOINT smt_join_out_of_memory;
         SYSTEM DISABLE FAILPOINT smt_session_pause;
     "
 }
@@ -119,6 +120,18 @@ sql "SELECT count(), max(splitByChar('_', part_name)[2]::UInt64) > 29
     FROM system.part_log WHERE database = currentDatabase() AND table = 'faults' AND event_type = 'NewPart'"
 sql "SELECT count(), sum(ProfileEvents['S3PutObject'])
     FROM system.query_log WHERE current_database = currentDatabase() AND query_kind = 'Insert' AND type = 'QueryFinish'"
+
+echo "-- the replica is readonly before the insert begins, so it waits before it uploads anything"
+create late
+sql "SYSTEM ENABLE FAILPOINT smt_join_out_of_memory"
+sql "SYSTEM RECONNECT ZOOKEEPER"
+wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'late'"
+expect TABLE_IS_READ_ONLY "INSERT INTO late VALUES (100)" --insert_keeper_max_retries 0
+sql "INSERT INTO late VALUES (1)" &
+wait_for "SELECT count() = 1 FROM system.processes WHERE current_database = currentDatabase() AND query_kind = 'Insert'"
+sql "SYSTEM DISABLE FAILPOINT smt_join_out_of_memory"
+wait
+sql "SELECT k FROM late"
 
 create t
 epoch=$(get_epoch t)

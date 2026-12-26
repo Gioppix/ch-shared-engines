@@ -1372,6 +1372,7 @@ The server successfully detected this situation and will download merged part fr
     M(BlobCopierThreadReplicateBlobsErrors, "Number of blobs replication errors occurred during BlobCopier execution", ValueType::Number) \
     M(BlobCopierThreadRecordBlobsErrors, "Number of blobs recording errors occurred during BlobCopier execution", ValueType::Number) \
     \
+    M(SharedMergeTreeSessionsEndedByFence, "Number of Keeper sessions that the server has ended, because it could not remove the node of a commit or of a merge job. Such a node would hold up merges for as long as the session lives. All tables of the server on this Keeper have to connect again.", ValueType::Number) \
     M(SharedMergeTreeMetadataCacheHintLoadedFromCache, "Number of times metadata cache hint was found without going to Keeper", ValueType::Number) \
     \
     M(KafkaRebalanceRevocations, "Number of partition revocations (the first stage of consumer group rebalance)", ValueType::Number) \

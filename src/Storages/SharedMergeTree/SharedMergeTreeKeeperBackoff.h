@@ -26,13 +26,13 @@ class SharedMergeTreeKeeperBackoff : public std::enable_shared_from_this<SharedM
     using Clock = std::chrono::steady_clock;
     using Time = Clock::time_point;
 
+public:
     enum class Write
     {
         Growing,
         SignOfLife,
     };
 
-public:
     /// Use the logical name from the table path, including `default`.
     static Ptr get(const String & zookeeper_name);
     static Ptr get(const zkutil::ZooKeeper & keeper);
@@ -75,12 +75,13 @@ public:
     /// The reconnect must use `tryStart`. Only a confirmed write through
     /// the first permit after a pause resets its duration.
     void reportIfRefused(Coordination::Error code, Time now = Clock::now());
+    /// After a refused sign, the signs of all tables wait too.
+    void reportIfRefused(Write write, Coordination::Error code, Time now = Clock::now());
 
 private:
     SharedMergeTreeKeeperBackoff() = default;
 
     Request tryStart(Write write, Time now) noexcept;
-    void reportIfRefused(Write write, Coordination::Error code, Time now);
 
     std::mutex mutex;
     std::chrono::seconds pause{};

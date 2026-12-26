@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <set>
+#include <variant>
 
 
 namespace DB
@@ -52,11 +53,20 @@ public:
 
     using Floor = SharedMergeTreeKeeper::Floor;
 
+    /// What an applied entry has changed.
+    struct AppliedEntry
+    {
+        Int64 number = -1;
+        String id;
+        /// The uids of the parts that are not active any more.
+        VectorWithMemoryTracking<String> removed;
+    };
+
     /// A commit whose reply was lost. Nothing of it can be deleted until `resolveCommits` has found out what has become of it.
-    /// `insert` keeps the floor, so its evidence stays in the log until then.
+    /// `commit` keeps the floor, so its evidence stays in the log until then.
     struct Unresolved
     {
-        std::unique_ptr<SharedMergeTreeKeeper::Insert> insert;
+        std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, std::unique_ptr<SharedMergeTreeKeeper::Commit>> commit;
         SharedMergeTreePartAttemptPtr attempt;
     };
 
@@ -107,8 +117,9 @@ public:
     bool isAnyPartInUse() const;
     /// Before a query takes its snapshot. Throws if this replica has no state that it may show.
     void waitForQuery(bool sequential_consistency, const JoinedPtr & joined_, const CheckCancelled & check_cancelled);
-    /// All parts at one position, opened.
-    MergeTreeData::DataPartsVector getOpenedParts(const CheckCancelled & check_cancelled);
+    /// All parts at one position, opened. With a partition only its parts, so that an unreadable part of another one does not
+    /// matter.
+    MergeTreeData::DataPartsVector getOpenedParts(const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {});
     /// Changes with each part that is added without being opened.
     UInt64 getUnopenedGeneration() const { return unopened_generation; }
     size_t getUnopenedCount() const { return unopened_count; }
