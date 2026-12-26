@@ -43,7 +43,11 @@ An interrupted `CREATE` can leave a single S3 `table` object outside both regist
 
 The checker lists `<root>/creating`. Each fence must be an empty ephemeral node named `create-<number>` with the padding used for sequential nodes. An inventory alone cannot tell whether Keeper assigned that name or the client chose it.
 
+An `unfinished CREATE` notice may persist across audits. Time alone never makes it safe to remove a marker left after a lost reply.
+
 An object of a registered table must come from a known epoch, even if the object is new. Each retained log entry also needs an open or proven closed author. Entry zero has a fresh, closed author and its first fence id. A `close epoch` entry additionally requires proof that its target is closed. The checker recognizes both individual and compacted closure records.
+
+An epoch can close itself. A retained closure rules out later entries by that author and a second closure of the same epoch, even across a gap in the retained log. A closure proof by itself cannot establish this order. The author of entry zero never joins and cannot appear in `members`.
 
 With a positive `--gc-seconds`, the checker also reports objects of unreferenced retired parts and drained removals whose Keeper record is older than the window. An open epoch at `applied: -1` prevents draining. A removal must be applied by every open epoch and absent from every `in use` list. A reference or pin may have gone away recently, so this check can flag a slow test that has just released its last reader. Give the cleaner a full interval after releasing readers before testing for delayed reclamation. Establishing eventual progress requires repeated observations.
 

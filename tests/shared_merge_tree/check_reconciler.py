@@ -892,6 +892,41 @@ class AuditTest(unittest.TestCase):
         self.nodes[f"/t/closed_epochs/{INC}"] = "created: 2\n"
         self.assertEqual(self.audit(), (0, ""))
 
+    def test_creation_epoch_never_joins(self):
+        self.nodes["/t/log/log-0000000000"] = CREATE
+        self.nodes[f"/t/closed_epochs/{CREATOR}"] = "created: 1\n"
+        self.nodes["/t/members/s"] = self.nodes["/t/members/r"].replace(EPOCH, CREATOR)
+        self.assertIn("registered creation epoch", self.audit()[1])
+        self.nodes.pop("/t/members/s")
+        self.nodes["/t/log/log-0000000002"] = (
+            f"type: empty\nepoch: {CREATOR}\nid: {CREATOR}-f1\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 2\n"
+        )
+        self.assertIn("write after closure", self.audit()[1])
+
+    def test_log_closure_order(self):
+        # A retained closure still constrains later entries across a trimmed gap.
+        old = "e" * 32
+        self.nodes["/t/closed_epochs"] = f"epoch: {old}\n"
+        first = "/t/log/log-9999999999"
+        last = "/t/log/log-10000000001"
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 2\napplied: 10000000001\nresolved: 1\t0\t0\t0\n"
+        close = (
+            f"type: close epoch\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
+            f"closed: {old}\n"
+        )
+        empty = f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 3\n"
+        for author in (old, EPOCH):
+            self.nodes[first] = close.replace(EPOCH, author)
+            self.nodes[last] = empty
+            self.assertEqual(self.audit(), (0, ""))
+            self.nodes[last] = empty.replace(EPOCH, old)
+            self.assertIn("write after closure", self.audit()[1])
+            self.nodes[last] = close.replace("-f1", "-f2")
+            self.assertIn("repeated closure", self.audit()[1])
+        self.nodes.pop(first)
+        self.nodes[last] = empty.replace(EPOCH, old)
+        self.assertEqual(self.audit(), (0, ""))
+
     def test_surplus_keys(self):
         for key in ("01" + BLOB[2:], BLOB[:-1] + "1"):
             with self.subTest(key=key), patch.dict(self.objects, {key: b"extra"}):

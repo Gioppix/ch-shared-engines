@@ -374,6 +374,35 @@ def run(k, bucket, endpoint, proxy):
     k.delete(t + "/closed_epochs/" + "7" * 32)
     write(t + "/closed_epochs", "epoch: " + "7" * 32 + "\n")
     check("compacted")
+
+    empty = log(4).replace("type: drop", "type: empty")
+    create(packed_log, empty.replace(epoch, creator))
+    check("creator writes again", 1, "write after closure")
+    k.delete(packed_log)
+    create(u + "/members/r", registration.replace(epoch, creator))
+    check("creator joins", 1, "registered creation epoch")
+    k.delete(u + "/members/r")
+
+    log3 = t + "/log/log-0000000003"
+    log4 = t + "/log/log-0000000004"
+    old = uid[:32]
+    close = log(3).replace("type: drop", "type: close epoch") + f"closed: {old}\n"
+    create(log3, close.replace(epoch, old))
+    check("self close")
+    create(log4, empty.replace(epoch, old))
+    check("write after self close", 1, "write after closure")
+    write(log4, close.replace("-f3", "-f4"))
+    check("duplicate close", 1, "repeated closure")
+    write(log3, close)
+    write(log4, empty)
+    check("another writer")
+    write(log4, empty.replace(epoch, old))
+    check("write after another closes", 1, "write after closure")
+    write(log3, close.replace(old, "7" * 32))
+    write(log4, empty.replace(epoch, "7" * 32))
+    check("write after compacted close", 1, "write after closure")
+    k.delete(log4)
+    k.delete(log3)
     check("final")
 
 

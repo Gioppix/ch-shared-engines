@@ -282,6 +282,7 @@ class Audit:
                 active = self.k.fields(f"{path}/active", {"server": 1}, ephemeral=True)
                 if active["server"] != fields["server"]:
                     self.errors.append(f"wrong active server for {path}")
+        return set(owners)
 
     def positions(self, inc, table):
         positions = {}
@@ -298,7 +299,7 @@ class Audit:
         closed = recent | compacted
         require(not opened & closed, f"epoch both open and closed in {table}")
         self.epochs[inc] = opened | closed
-        self.replicas(table, opened, closed)
+        registered = self.replicas(table, opened, closed)
         for epoch in recent:
             match(HEX, epoch)
             fields = self.k.fields(f"{table}/closed_epochs/{epoch}", {"created": 1})
@@ -320,7 +321,37 @@ class Audit:
         require(
             recovery == {"generation": "0", "state": "off", "position": "0"}, f"unsupported recovery mode {table}"
         )
-        return positions, in_use, closed
+        return positions, in_use, closed, registered
+
+    def read_entries(self, inc, table, closed, registered):
+        names = self.k.children(f"{table}/log")
+        entries = {}
+        closed_in_log = set()
+        for seq, name in sorted((sequence(name, "log"), name) for name in names):
+            path = f"{table}/log/{name}"
+            entry = read_log(self.k.get(path), seq)
+            if entry.epoch not in self.epochs[inc]:
+                self.errors.append(f"unknown log author {entry.epoch} in {path}")
+            elif entry.epoch in closed_in_log:
+                self.errors.append(f"write after closure of {entry.epoch} in {path}")
+
+            # An epoch can close itself. Only a retained entry proves
+            # where the closure falls in the log, even across a gap.
+            if seq == 0:
+                if entry.epoch not in closed:
+                    self.errors.append(f"open creation epoch {entry.epoch} in {path}")
+                if entry.epoch in registered:
+                    self.errors.append(f"registered creation epoch {entry.epoch} in {table}")
+                closed_in_log.add(entry.epoch)
+            if entry.closed is not None:
+                if entry.closed not in closed:
+                    self.errors.append(f"missing closure for {entry.closed} in {path}")
+                if entry.closed in closed_in_log:
+                    self.errors.append(f"repeated closure of {entry.closed} in {path}")
+                closed_in_log.add(entry.closed)
+            entries[seq] = entry
+        require(entries, f"missing log head for {table}")
+        return entries
 
     def read_table(self, inc, table):
         self.check_reserved_children(table)
@@ -372,20 +403,8 @@ class Audit:
                         self.errors.append(f"void ranges cover endpoint {block} of {table}/{name}")
                         break
 
-        positions, in_use, closed = self.positions(inc, table)
-        entries = {}
-        for name in self.k.children(f"{table}/log"):
-            seq = sequence(name, "log")
-            path = f"{table}/log/{name}"
-            entry = read_log(self.k.get(path), seq)
-            if entry.epoch not in self.epochs[inc]:
-                self.errors.append(f"unknown log author {entry.epoch} in {path}")
-            elif seq == 0 and entry.epoch not in closed:
-                self.errors.append(f"open creation epoch {entry.epoch} in {path}")
-            if entry.closed is not None and entry.closed not in closed:
-                self.errors.append(f"missing closure for {entry.closed} in {path}")
-            entries[seq] = entry
-        require(entries, f"missing log head for {table}")
+        positions, in_use, closed, registered = self.positions(inc, table)
+        entries = self.read_entries(inc, table, closed, registered)
         head = max(entries)
         require(max(positions.values(), default=0) <= head, f"position above head in {table}")
         # A joining replica with applied = -1 starts from its snapshot.
@@ -410,7 +429,7 @@ class Audit:
         names = set()
         complete = True
         previous = head + 1
-        for seq in sorted(entries, reverse=True):
+        for seq in reversed(entries):
             complete = complete and seq + 1 == previous
             previous = seq
             entry = entries[seq]
