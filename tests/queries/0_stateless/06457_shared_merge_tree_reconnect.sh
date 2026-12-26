@@ -14,7 +14,9 @@ function disable_failpoints()
         SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_after_op;
         SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_before_op;
         SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit;
+        SYSTEM DISABLE FAILPOINT smt_join_lose_reply;
         SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome;
+        SYSTEM DISABLE FAILPOINT smt_session_pause;
     "
 }
 trap disable_failpoints EXIT
@@ -108,5 +110,18 @@ $CLICKHOUSE_KEEPER_CLIENT -q "set '$path/log/$last' '$record'"
 wait_until_writable
 sql "INSERT INTO t VALUES (6)"
 sql "SELECT k FROM t ORDER BY k"
+
+echo "-- a replica never closes the epoch whose parts it shows. Otherwise it could show them for long after it has lost a reply"
+sql "SYSTEM ENABLE FAILPOINT smt_join_lose_reply"
+sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+sql "SYSTEM RECONNECT ZOOKEEPER"
+sql "SYSTEM WAIT FAILPOINT smt_session_pause PAUSE"
+# The replica looks at Keeper once, and then not again, as if Keeper was gone.
+sql "SYSTEM NOTIFY FAILPOINT smt_session_pause"
+wait_until_writable
+sql "SELECT count() FROM t"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path/epochs' AND name = '$epoch'"
+sql "SYSTEM DISABLE FAILPOINT smt_join_lose_reply"
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 
 [[ $(get_epoch) == "$epoch" ]] || echo "the epoch has changed"

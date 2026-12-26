@@ -15,3 +15,6 @@
 2
 4
 6
+-- a replica never closes the epoch whose parts it shows. Otherwise it could show them for long after it has lost a reply
+4
+1
