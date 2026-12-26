@@ -121,6 +121,8 @@ check BlindScan 12 'Invariant I1 is violated' Fault RecoveryDelete
 check NoScanSync 12 'Invariant I5 is violated'
 check AssumeAbsent 12 'Invariant I5 is violated'
 check AssumeExpired 12 'Invariant I5 is violated'
+check CurrentOwner 12 'Invariant FenceLifetime is violated'
+check AnyExpiry 12 'Invariant FenceLifetime is violated'
 check SweepOpen 12 'Invariant I1 is violated'
 check TrimHead 12 'Invariant I13 is violated'
 check StaleClose 12 'Invariant FreshClosure is violated'
@@ -244,6 +246,8 @@ check LeaveAttempt 12 'Invariant I5 is violated'
 check MissingBlock 12 'Invariant AckHasCommit is violated'
 check NoScan 12 'Invariant I5 is violated'
 check AssumeExpired 12 'Invariant I5 is violated'
+check CurrentOwner 12 'Invariant FenceLifetime is violated'
+check AnyExpiry 12 'Invariant FenceLifetime is violated'
 
 model=PositionOrder
 check None 0 'Model checking completed. No error has been found.'
