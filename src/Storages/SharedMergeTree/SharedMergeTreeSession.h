@@ -143,7 +143,7 @@ private:
         zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const;
     /// After this the attempt cannot take effect any more, or it already has.
     void resolve(zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const;
-    /// Observes an epoch without a connection for one timeout of a session. Returns false as soon as its owner has connected.
+    /// Observe an epoch without a connection for the timeout plus one sign period. Return false on a reconnect.
     /// A brief connection changes the child version. A sign of life without a connection changes the version of `alive`.
     /// Pass both versions from before the wait into the next request. Start again if the session expires.
     static bool staysInactive(

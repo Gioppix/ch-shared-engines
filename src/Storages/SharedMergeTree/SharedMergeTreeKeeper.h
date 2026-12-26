@@ -117,14 +117,14 @@ public:
     /// False disarms a late multi. It does not authorize removal of the table
     /// object. Keeper could have lost a committed table after a lost reply.
     bool resolveCreate(zkutil::ZooKeeper & keeper, Creation & creation) const;
-    String newEpoch(const UUID & random = UUIDHelpers::generateV4()) const;
+    String newEpoch(const zkutil::ZooKeeper & keeper, const UUID & random = UUIDHelpers::generateV4()) const;
 
     enum class JoinMode
     {
         Create,
         Attach,
-        /// Only for a `CREATE` after waiting one session timeout for this open
-        /// epoch to reconnect. No wait is needed for an epoch proven closed.
+        /// Only for a `CREATE` after observing an open epoch for inactivity.
+        /// No wait is needed for an epoch proven closed.
         TakeOverInactive,
     };
 
@@ -134,6 +134,11 @@ public:
         Int64 marker_czxid;
         Int64 epoch_czxid;
     };
+
+    /// The owner and observer use the timeout stored in the epoch record,
+    /// even if the owner reconnects with a different session timeout.
+    static UInt64 signPeriodMs(UInt64 owner_timeout_ms);
+    static UInt64 observationTimeoutMs(UInt64 observer_timeout_ms, UInt64 owner_timeout_ms);
 
     /// Read together before waiting for a replica without an `active` node.
     struct Observation
@@ -150,9 +155,8 @@ public:
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
         JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr, std::optional<Observation> observation = {}) const;
 
-    /// While waiting to reconnect, send a due sign of life before any request
-    /// that Keeper can refuse for lack of memory. If the sign itself was
-    /// refused, wait for the shared pause. False means the epoch is gone.
+    /// Send a due sign via `SharedMergeTreeKeeperBackoff::tryStartSign`
+    /// before a request that grows. False means the epoch is gone.
     bool signalLife(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
     enum class CloseResult
@@ -212,7 +216,7 @@ public:
         /// the result is `Active`, and nothing has changed.
         ///
         /// Unless the data directory proves that the previous process has stopped,
-        /// pass the observation from before waiting a full session timeout.
+        /// pass the observation from the start of the wait.
         FreshEpoch,
     };
 

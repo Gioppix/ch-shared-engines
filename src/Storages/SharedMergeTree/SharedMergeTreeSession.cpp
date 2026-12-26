@@ -9,7 +9,6 @@
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
-#include <Common/SipHash.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -322,7 +321,7 @@ void SharedMergeTreeSession::createOrJoin(
             std::optional<SharedMergeTreeKeeper::Observation> observation;
             if (is_foreign && opened.member_open)
             {
-                const auto timeout_ms = std::max<UInt64>(keeper->getSessionTimeoutMS(), opened.member_session_timeout_ms);
+                const auto timeout_ms = SharedMergeTreeKeeper::observationTimeoutMs(keeper->getSessionTimeoutMS(), opened.member_session_timeout_ms);
                 LOG_INFO(log, "Replica {} of the table at {} is not connected. Will take its name if it does not connect within {} ms",
                     identity.replica, identity.table_path, timeout_ms);
                 if (!staysInactive(*keeper, *opened.table, opened.member->epoch, timeout_ms, check_cancelled))
@@ -372,7 +371,7 @@ void SharedMergeTreeSession::createTable(
     /// The author of this entry never joins. The multi records its epoch as closed.
     LogEntry entry;
     entry.type = "create";
-    entry.epoch = table.newEpoch();
+    entry.epoch = table.newEpoch(keeper);
     entry.id = AttemptID{entry.epoch, 'f', 0}.toString();
     entry.replica = identity.replica;
     entry.created = time(nullptr);
@@ -426,12 +425,7 @@ void SharedMergeTreeSession::join(
 {
     std::shared_ptr<const SharedMergeTreeKeeper> table = std::move(opened.table);
 
-    /// A copy of this server can have the same random state, but never the same session. If both tried to create the same
-    /// epoch, the one that was refused would take the epoch of the other one for its own.
-    SipHash random;
-    random.update(UUIDHelpers::generateV4().toUnderType());
-    random.update(keeper->getClientID());
-    const auto epoch = table->newEpoch(UUID(random.get128()));
+    const auto epoch = table->newEpoch(*keeper);
 
     const Replica owner{epoch, identity.server, identity.table_uuid, {}};
     Epoch record;
@@ -816,16 +810,17 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             bool is_copy = !mayTakeBack(epoch) || (opened.member_open && observation && observation != opened.observation);
             if (!is_copy && opened.member_open && !observation)
             {
-                const auto timeout_ms = std::max<UInt64>(keeper->getSessionTimeoutMS(), opened.member_session_timeout_ms);
                 if (opened.member_active)
                 {
                     /// It can also be the session of this server from before the restart. That one expires and never comes back.
+                    const auto timeout_ms = std::max<UInt64>(keeper->getSessionTimeoutMS(), opened.member_session_timeout_ms);
                     is_copy = std::exchange(had_connection, true) || !waitForDisconnect(*keeper, *opened.table, epoch, timeout_ms, check_cancelled);
                     if (!is_copy)
                         continue;
                 }
                 else
                 {
+                    const auto timeout_ms = SharedMergeTreeKeeper::observationTimeoutMs(keeper->getSessionTimeoutMS(), opened.member_session_timeout_ms);
                     is_copy = !staysInactive(*keeper, *opened.table, epoch, timeout_ms, check_cancelled);
                     observation = opened.observation;
                 }
@@ -837,7 +832,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
                 return;
             }
             result = opened.table->dropReplica(
-                *keeper, identity.replica, owner, closeEntry(opened.table->newEpoch(), 0, epoch), DropAuthor::FreshEpoch, observation);
+                *keeper, identity.replica, owner, closeEntry(opened.table->newEpoch(*keeper), 0, epoch), DropAuthor::FreshEpoch, observation);
         }
 
         switch (result)

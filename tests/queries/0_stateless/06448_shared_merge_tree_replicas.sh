@@ -8,6 +8,14 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_drop_replica_pause_before_removal;
+    "
+}
+trap disable_failpoints EXIT
+
 # Who may use the name of a replica, and what happens to a replica whose name was removed.
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
@@ -152,6 +160,9 @@ function copy_takes_name()
     [[ $other =~ ^[0-9a-f]{32}$ ]] || exit 1
     keeper "rm '$path/t/members/3'"
     sql "DROP TABLE r_shadow SYNC"
+    [[ $(sql "SELECT count() = 2 AND countIf(name = 'alive' AND value = '' AND ephemeralOwner = 0) = 1
+        AND countIf(name = 'position') = 1 AND uniqExact(czxid) = 1
+        FROM system.zookeeper WHERE path = '$path/t/epochs/$other'") == 1 ]] || echo "unexpected epoch children"
     record=$(sql "SELECT replaceRegexpOne(replaceRegexpOne(value, 'host: [^\\n]*', 'host: another-host'), 'data directory: [0-9a-f]+', 'data directory: $other') FROM system.zookeeper WHERE path = '$path/t/epochs' AND name = '$epoch'")
     position=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'position'")
     active=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'active'")

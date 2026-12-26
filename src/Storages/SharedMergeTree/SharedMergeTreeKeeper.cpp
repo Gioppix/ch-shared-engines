@@ -382,13 +382,15 @@ SharedMergeTreeKeeper::SharedMergeTreeKeeper(TableMarker marker_, RegistryEntry 
         throw Exception(ErrorCodes::METADATA_MISMATCH, "SharedMergeTree marker and registry disagree for {}", registry.table_path);
 }
 
-String SharedMergeTreeKeeper::newEpoch(const UUID & random) const
+String SharedMergeTreeKeeper::newEpoch(const zkutil::ZooKeeper & keeper, const UUID & random) const
 {
-    /// Two machines cloned with the same random state must not create the same
-    /// owner of a global reference in two different tables.
+    /// Two copies of a server can have the same random state. Different
+    /// sessions must not claim the same epoch, even for the same table.
+    /// The incarnation separates owners of references across tables.
     SipHash hash;
     auto incarnation = parseUUID({reinterpret_cast<const UInt8 *>(marker.incarnation.data()), marker.incarnation.size()});
     hash.update(incarnation.toUnderType());
+    hash.update(keeper.getClientID());
     hash.update(random.toUnderType());
     return getSipHash128AsHexString(hash);
 }
@@ -855,6 +857,18 @@ SharedMergeTreeKeeper::JoinedEpoch SharedMergeTreeKeeper::join(
         || stored.shards != marker.shards || reads[1].data != serializeRecord(record))
         throw Exception(ErrorCodes::METADATA_MISMATCH, "Changed table or epoch while joining {}", tablePath());
     return {owner.epoch, reads[0].stat.czxid, reads[1].stat.czxid};
+}
+
+UInt64 SharedMergeTreeKeeper::signPeriodMs(UInt64 owner_timeout_ms)
+{
+    return (owner_timeout_ms + 2) / 3;
+}
+
+UInt64 SharedMergeTreeKeeper::observationTimeoutMs(UInt64 observer_timeout_ms, UInt64 owner_timeout_ms)
+{
+    /// An owner without `active` can lose contact just before its next
+    /// sign is due. Give it a full timeout from that last contact.
+    return std::max(observer_timeout_ms, owner_timeout_ms) + signPeriodMs(owner_timeout_ms);
 }
 
 bool SharedMergeTreeKeeper::signalLife(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
