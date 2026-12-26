@@ -112,9 +112,13 @@ These results do not authorize recovery in layout version 1. The default `Recove
 | [TokenRead](TokenRead.tla) | A retry overlaps a drop or starts after it. A duplicate answer requires a barrier before reading the token and its void range (I14). A subsequent local read must wait for the observed entry. |
 | [LogIdentity](LogIdentity.tla) | A Keeper snapshot can lose the tail of a three-entry log. New writes may reuse lost sequence numbers. When the applied and acknowledged positions differ, does comparing both entry identities detect loss before cleaning resumes (I30)? Entries required for comparison are retained here. |
 
+In `Recovery` and `MultiFence` the resolver may open a new session before the old one expires. Expiry removes only the fences of the expiring session. `AssumeExpired` skips removal on reconnect. A scan can then miss a commit still on its way from the first session. `Recovery` treats the replica as active for the cleaner while either session is alive. It does not model a gap during transfer of the liveness marker.
+
 In `Recovery` a worker reads the log in two steps after it tries to remove the job fence. A replacement can close its epoch and allow trimming in between. `SkipFinalEpoch` trusts a negative scan even after closure. `BlindScan` treats a missing batch as proof of absence. Its two checks show both the wrong discard decision and the later deletion of committed data. In `Partition`, a retry must add a row when no previous attempt remains in the expected history. `IgnoreVoid` suppresses the retry after a partition drop.
 
 In `PositionOrder`, the timeout leaves the first write outstanding. `NoCAS` lets it overwrite a newer position after trimming. One check catches a position below an already trimmed entry. Another catches a pin on an entry that is gone. An older atomic snapshot that lacks a needed pin would also have a lower applied position, which still blocks deletion. `SplitLock` instead samples the pins before applying the removal and the position afterwards. This can delete bytes still in use. `NoDeferredPin` omits the protection needed while the replica still serves the merge inputs.
+
+An unresolved attempt in `PositionOrder` keeps both entries above the floor, even if the second entry would be trimmed first. Its resolved mark must stay at zero until resolution. `EarlyMark` advances that mark after the first apply.
 
 The searches omit simultaneous crashes during chains of moves, multiple generation resets, premature local application, exact time bounds on cleanup, marker storage failures and C++ implementation behavior. The environment fixture, `OpenSweep` and `IdleMark` check eventual collection under weak fairness. Finite terminal schedules are allowed.
 

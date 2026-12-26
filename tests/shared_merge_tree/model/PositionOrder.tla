@@ -13,7 +13,8 @@ InUse ==
     {n \in held : n <= applied}
     \cup IF applied >= 1 /\ serving = 1 /\ Fault # "NoDeferredPin" THEN {1} ELSE {}
 Snapshot(use) == [low |-> IF unresolved /\ Fault # "NoFloor" THEN 0 ELSE applied,
-                  inUse |-> use, mark |-> IF unresolved THEN 0 ELSE 1]
+                  inUse |-> use,
+                  mark |-> IF unresolved /\ (Fault # "EarlyMark" \/ applied = 0) THEN 0 ELSE 1]
 
 Init ==
     /\ applied = 0 /\ serving = 1 /\ held = {} /\ unresolved = TRUE
@@ -81,5 +82,6 @@ I1 == trimmed \cap (held \cup {serving}) = {}
 I12 == applied = 2 => serving = 0
 PinRetained == trimmed \cap position.inUse = {}
 I13 == \A n \in trimmed : n <= position.low
-I20 == unresolved => 1 \notin trimmed
+I20 == unresolved => trimmed = {}
+MarkSafe == unresolved => position.mark = 0
 =============================================================================

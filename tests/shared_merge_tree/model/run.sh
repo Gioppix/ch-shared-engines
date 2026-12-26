@@ -120,6 +120,7 @@ check BlindScan 12 'Invariant I5 is violated'
 check BlindScan 12 'Invariant I1 is violated' Fault RecoveryDelete
 check NoScanSync 12 'Invariant I5 is violated'
 check AssumeAbsent 12 'Invariant I5 is violated'
+check AssumeExpired 12 'Invariant I5 is violated'
 check SweepOpen 12 'Invariant I1 is violated'
 check TrimHead 12 'Invariant I13 is violated'
 check StaleClose 12 'Invariant FreshClosure is violated'
@@ -134,6 +135,7 @@ check None 0 'Model checking completed. No error has been found.'
 check MissingEntry 12 'Invariant I11 is violated'
 check DoubleRead 12 'Invariant I12 is violated'
 check SkipSwitch 12 'Invariant I12 is violated'
+check EarlyMark 12 'Invariant MarkSafe is violated'
 check SkipMissing 12 'Invariant I12 is violated'
 check IgnoreLock 12 'Invariant I15 is violated'
 
@@ -242,6 +244,7 @@ check SkipBlock 12 'Invariant I19 is violated'
 check LeaveAttempt 12 'Invariant I5 is violated'
 check MissingBlock 12 'Invariant AckHasCommit is violated'
 check NoScan 12 'Invariant I5 is violated'
+check AssumeExpired 12 'Invariant I5 is violated'
 
 model=PositionOrder
 check None 0 'Model checking completed. No error has been found.'
