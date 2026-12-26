@@ -323,6 +323,7 @@ class AuditTest(unittest.TestCase):
             f"/t/table-{INC}": IDENTITY + "root: /root\n",
             "/t/parts/p_1_2_1": PART,
             "/t/block_numbers/p": "base: 0\n",
+            "/t/jobs/p": b"",
             "/t/cleaning": "",
             "/t/closed_epochs": "",
             "/t/format": "layout version: 1\n",
@@ -365,7 +366,7 @@ class AuditTest(unittest.TestCase):
 
         client = Mock()
         client.get.side_effect = lambda path: (
-            self.nodes[path] if path.startswith("/root/creating/") else encode(self.nodes[path]),
+            self.nodes[path] if isinstance(self.nodes[path], bytes) else encode(self.nodes[path]),
             exists(path),
         )
         client.get_children.side_effect = lambda path, include_data: (
@@ -407,13 +408,17 @@ class AuditTest(unittest.TestCase):
             self.audit()
 
     def test_job(self):
-        self.nodes["/t/jobs/p"] = ""
         path = f"/t/jobs/p/{EPOCH}-f1"
         job = f"type: mutate\nuid: {EPOCH}-m1\ntarget: p_1_2_1_3\ninput: p_1_2_1\ncreated: 1\n"
         self.nodes[path] = job
         self.assertEqual(self.audit(), (0, ""))
         with self.assertRaisesRegex(ValueError, "wrong Keeper lifetime"):
             self.audit(inverted=path)
+        empty = job.replace("input: p_1_2_1\n", "")
+        for invalid in (empty, empty.replace("mutate", "merge"), job + "input: p_3_3_0\n"):
+            self.nodes[path] = invalid
+            with self.subTest(job=invalid), self.assertRaisesRegex(ValueError, "job inputs"):
+                self.audit()
         for before, after in (
             ("mutate", "drop"),
             (EPOCH, INC),
@@ -433,9 +438,22 @@ class AuditTest(unittest.TestCase):
             with patch.dict(self.nodes, {f"/t/jobs/p/{fence}": job}), self.assertRaises(ValueError):
                 self.audit()
 
-    def test_partition_names(self):
-        for path in ("/t/jobs/p.q", "/t/block_numbers/p.q"):
-            with patch.dict(self.nodes, {path: "base: 0\n"}), self.assertRaises(ValueError):
+    def test_partition_parents(self):
+        with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, "missing partition parents"):
+            self.nodes.pop("/t/jobs/p")
+            self.nodes.pop("/t/block_numbers/p")
+            self.audit()
+        for path in ("/t/jobs/p", "/t/block_numbers/p"):
+            with self.subTest(path=path), patch.dict(self.nodes):
+                self.nodes.pop(path)
+                with self.assertRaisesRegex(ValueError, "partition parents"):
+                    self.audit()
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "creation"):
+                self.audit(late_join=path)
+        with patch.dict(self.nodes, {"/t/jobs/p": b"x"}), self.assertRaisesRegex(ValueError, "nonempty jobs"):
+            self.audit()
+        with patch.dict(self.nodes, {"/t/jobs/p.q": b"", "/t/block_numbers/p.q": "base: 0\n"}):
+            with self.assertRaisesRegex(ValueError, "invalid 'p.q'"):
                 self.audit()
 
     def test_reserved_children(self):

@@ -146,7 +146,13 @@ def run(k, bucket, endpoint, proxy):
     create(log1, log(1) + "add: p_1_1_0\n" + source + "\n")
     log2 = t + "/log/log-0000000002"
     create(log2, log(2) + f"remove: p_3_3_0\t{rem}\t1\t3\n")
-    create(t + "/block_numbers/p", "base: 10\n")
+    for table in (t, u):
+        transaction = k.transaction()
+        transaction.create(table + "/block_numbers/p", (header + "base: 10\n").encode())
+        transaction.create(table + "/jobs/p")
+        for result in transaction.commit():
+            if isinstance(result, Exception):
+                raise result
     # A second table has a complete log. Its packed head must match the prefix of the object.
     packed_uid = epoch + "-i4"
     packed_key = key(b, packed_uid)
@@ -199,11 +205,26 @@ def run(k, bucket, endpoint, proxy):
     k.delete(packed_drop)
     write(u + "/cleaning", "")
     check("healthy")
-    create(t + "/jobs/p")
+    extra = t + "/jobs/q"
+    numbers = t + "/block_numbers/q"
+    create(extra)
+    check("missing block parent", 2, "unpaired partition parents")
+    k.delete(extra)
+    create(numbers, "base: 0\n")
+    check("missing job parent", 2, "unpaired partition parents")
+    create(extra)
+    check("recreated parent", 2, "creation mismatch")
+    k.delete(extra)
+    k.delete(numbers)
+    flip(t + "/jobs/p", "unexpected", 2, "nonempty jobs parent")
     job = t + "/jobs/p/" + epoch + "-f5"
     mutation = f"type: mutate\nuid: {epoch}-m1\ntarget: p_1_1_0_6\ninput: p_1_1_0\ncreated: 1\n"
     k.create(job, (header + mutation).encode(), ephemeral=True)
     check("mutation job")
+    empty = mutation.replace("input: p_1_1_0\n", "")
+    flip(job, empty, 2, "invalid job inputs")
+    flip(job, empty.replace("mutate", "merge"), 2, "invalid job inputs")
+    flip(job, mutation + "input: p_3_3_0\n", 2, "invalid job inputs")
     flip(job, mutation + "input: p_1_1_0\n", 2, "duplicate input")
     flip(job, mutation.replace("input: p_", "input: p.q_"), 2, "invalid 'p.q_1_1_0'")
     flip(job, mutation.replace("target: p_1_1_0_6", "target: p_1_1_0_0"), 2, "invalid mutation")

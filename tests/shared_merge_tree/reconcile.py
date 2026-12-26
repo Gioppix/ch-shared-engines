@@ -66,6 +66,9 @@ class KeeperSnapshot:
         _, updated, _, _ = self.versions[other]
         return created > updated
 
+    def created_together(self, path, other):
+        return self.versions[path][0] == self.versions[other][0]
+
     def get(self, path, *, ephemeral=False):
         data, stat = self.client.get(path)
         self.remember(path, stat)
@@ -253,10 +256,12 @@ class Audit:
         require(part.uid not in self.parts, f"duplicate uid {part.uid} in {kind}")
         self.parts[part.uid] = inc, kind, part
 
-    def jobs(self, table):
-        for partition in self.k.children(f"{table}/jobs"):
+    def jobs(self, table, partitions):
+        require(self.k.children(f"{table}/jobs") == partitions, f"unpaired partition parents in {table}")
+        for partition in partitions:
             match(PARTITION, partition)
             folder = f"{table}/jobs/{partition}"
+            require(not self.k.get(folder), f"nonempty jobs parent {folder}")
             for fence in self.k.children(folder):
                 match(FENCE, fence)
                 number(fence[34:])
@@ -268,11 +273,13 @@ class Audit:
                     ephemeral=True,
                 )
                 require(fields["type"] in {"merge", "mutate"}, f"invalid job type in {path}")
+                inputs = fields["input"]
+                require(inputs if fields["type"] == "merge" else len(inputs) == 1, f"invalid job inputs in {path}")
                 (counter,) = match(rf"{fence[:32]}-m({NUMBER})", fields["uid"])
                 number(counter)
                 number(fields["created"], 63)
                 require(part_range(fields["target"])[0] == partition, f"wrong job partition in {path}")
-                for (name,) in fields["input"]:
+                for (name,) in inputs:
                     part_range(name)
 
     def replicas(self, table, opened, closed):
@@ -386,7 +393,6 @@ class Audit:
         self.identity(inc, marker)
         layout = self.k.fields(f"{table}/format", {"layout version": 1}, repeated={"feature": 1})
         require(layout["layout version"] == "1" and not layout["feature"], f"unsupported table format {table}")
-        self.jobs(table)
         cleaning = self.k.fields(f"{table}/cleaning", {}, repeated={"uid": 1})
         for (uid,) in cleaning["uid"]:
             match(UID, uid)
@@ -405,9 +411,13 @@ class Audit:
                     partition, start, end = part_range(name)
                     ranges[partition].append((start, end, name))
         voids = defaultdict(list)
-        for partition in self.k.children(f"{table}/block_numbers"):
-            match(PARTITION, partition)
-            fields = self.k.fields(f"{table}/block_numbers/{partition}", {"base": 1}, repeated={"void": 2})
+        partitions = self.k.children(f"{table}/block_numbers")
+        self.jobs(table, partitions)
+        require(ranges.keys() <= set(partitions), f"missing partition parents in {table}")
+        for partition in partitions:
+            path = f"{table}/block_numbers/{partition}"
+            fields = self.k.fields(path, {"base": 1}, repeated={"void": 2})
+            require(self.k.created_together(path, f"{table}/jobs/{partition}"), f"creation mismatch for {path}")
             number(fields["base"], 63)
             for start, end in fields["void"]:
                 require(number(start, 63) <= number(end, 63), "invalid void range")

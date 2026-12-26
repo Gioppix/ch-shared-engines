@@ -59,7 +59,9 @@ The checker rejects overlapping live table and registry paths. It also checks fo
 
 The registration, epoch and position must persist across session expiry. If `active` exists it must be ephemeral and name the same server. The checker verifies the session owner field on the same read as the record. A server may support a newer layout or extra features while the table still uses layout 1.
 
-The checker reads ephemeral merge and mutation jobs in `jobs/<partition>`. It checks the fence and output identifiers, the target partition and the input names. It cannot establish that the selector considered every competing operation. A job may lose its inputs before it commits.
+Each live part needs its partition parents. The partition lists under `jobs` and `block_numbers` must match, even for empty partitions. Their corresponding nodes must have the same creation transaction id and the jobs parent must have empty data. These checks detect a missing parent or a separate recreation. They cannot detect simultaneous replacement of both nodes.
+
+The checker reads ephemeral merge and mutation jobs in `jobs/<partition>`. It checks the fence and output identifiers, the target partition and the input names. A merge has at least one input and a mutation has exactly one. It cannot establish that the selector considered every competing operation. A job may lose its inputs before it commits.
 
 Each list of closed epochs, cleaned identifiers, features, job inputs, pinned entries, tokens or forgotten mutations must have distinct members in its own record. Void ranges can repeat or overlap. Extension keys must match `x-[a-z0-9]([a-z0-9 -]*[a-z0-9])?` and their fields follow the same escaping rules as known fields.
 
