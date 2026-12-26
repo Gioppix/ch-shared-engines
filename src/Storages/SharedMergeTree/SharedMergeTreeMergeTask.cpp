@@ -17,7 +17,6 @@
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/logger_useful.h>
-#include <Common/scope_guard_safe.h>
 #include <Common/setThreadName.h>
 
 
@@ -361,12 +360,7 @@ void SharedMergeTreeMergeTask::writePartLog(const ExecutionStatus & status) noex
 
 void SharedMergeTreeMergeTask::injectMemoryLimit()
 {
-    fiu_do_on(FailPoints::smt_merge_memory_limit,
-    {
-        thread_group->memory_tracker.setFaultProbability(1);
-        SCOPE_EXIT({ thread_group->memory_tracker.setFaultProbability(0); });
-        CurrentMemoryTracker::check();
-    });
+    fiu_do_on(FailPoints::smt_merge_memory_limit, { CurrentMemoryTracker::injectFault(); });
 }
 
 void SharedMergeTreeMergeTask::cancel() noexcept
