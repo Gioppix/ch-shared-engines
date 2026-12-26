@@ -574,7 +574,7 @@ A replica reads entries after its position in batches with multi-read until `ZNO
 
 - A query first prunes by the records (partition, min/max). If it needs an unopened part, it waits until its time limit and then throws an exception that names the part and the error. It never skips the part.
 - `DROP`, `DETACH` and `REPLACE` need only the record. So an unreadable part can be removed.
-- Merges and mutations do not select it. `system.parts` shows it with the last error.
+- Merges and mutations do not select it. `system.virtual_parts` shows it with the last error (section 14).
 
 So one unreadable part costs the queries that need it, and nothing else.
 
@@ -942,9 +942,47 @@ Joining a table with 100,000 parts: about 40 MB from Keeper and 100,000 `GET` re
 
 **Settings.** Many `shared_merge_tree_*` settings are already declared. Where the meaning fits, the engine uses the declared one and its documentation is corrected. Settings for mechanisms this design does not have are accepted and documented as having no effect. New settings are added only for: `shared_merge_tree_max_log_entries`, size of small files in log entries, key shards, quiet period of sweeps, period of positions, time limit for warming a merged part.
 
-**Introspection.** `system.replicas` reports the position, the head and the delay. `system.virtual_parts` lists live parts and the jobs that consume them. `system.shared_merge_tree_garbage` lists what waits for deletion **and which replica it waits for**, since that is the first question in an incident. `system.part_log`, `system.merges` and `system.mutations` work as usual. The declared `SharedMergeTree*` profile events and metrics are used where they fit.
+**What an operator sees.** Three questions come first in an incident: is a replica behind, what is not deleted and because of whom, and what is being merged where. Each has one table. Queries read Keeper only for the tables that the conditions on `database` and `table` leave, and only if a column needs it. A table that Keeper does not answer for gives its rows without these columns and with the error in `exception`, and the query does not fail. Rows need `SHOW TABLES` for the table. Later versions may add columns, but never change the meaning of one.
 
-**Alerts worth having:** expired parts that wait for an unfinished `MATERIALIZE TTL` (section 9), more than 10,000 entries in the log, which also costs requests to object storage (section 8), age of the oldest entry waiting for cleaning, difference between head and position, unresolved attempts, open epochs without `active`, objects found by sweeps.
+**`system.replicas`** keeps its columns, so existing dashboards and `/replicas_status` go on working:
+
+| Column | Meaning for this engine |
+|---|---|
+| `is_leader`, `can_become_leader` | the replica has joined; always 1 |
+| `is_readonly`, `readonly_start_time`, `zookeeper_exception` | not joined, since when, and why |
+| `log_pointer`, `log_max_index` | position + 1; head of the log |
+| `absolute_delay` | age of the oldest entry that is not applied, 0 at the head. Without a session, the time since the last answer of Keeper |
+| `queue_size` | live parts that are not opened yet |
+| `last_queue_update`, `last_queue_update_exception` | when the last entry was applied; why the position does not move, for example a schema that this server cannot read |
+| `replica_path`, `columns_version` | `T/members/<replica>`; the version of `metadata` |
+| `total_replicas`, `active_replicas`, `replica_is_active` | names in `members`, and which of them have `active` |
+| all others | 0 or empty. There is no queue of fetches and merges |
+
+The head is found without listing the log, which can have 100,000 names: the replica asks in one multi-read for the entries at its position + 1, + 2, + 4 and so on. That is enough, because entries above the position of an open epoch are never deleted, and the numbers have no holes.
+
+**`system.shared_merge_tree_epochs`** (new) has one row for each name in `members` and each open epoch, so also for replicas on other servers and for dead ones: `database`, `table`, `uuid`, `replica_name`, `epoch`, `server_uuid`, `is_local`, `state` (`active`; `silent`: open without `active`; `closed`), `last_sign_time`, `applied`, `entries_behind`, `entries_in_use`, `oldest_entry_in_use`, `unresolved_attempts`, `is_cleaner` (has the lease `T/cleaner`), `holds_cleaning` (the oldest entry of the log waits for this epoch), `format_version`, `exception`.
+
+**`system.shared_merge_tree_garbage`** has one row for each uid that was removed and is not deleted yet: `database`, `table`, `uuid`, `partition_id`, `name`, `uid`, `source` (`log`, `retired`, `discarded`, `dropped table`), `entry`, `remove_time`, `own_blobs`, `own_bytes`, `state` (`waits for replicas`, `waits for references`, `waits for recovery`, `ready`, `deleting`), **`waits_for`** (the names of the replicas), `references`, `exception`. It reads the log from the oldest entry in batches and stops as soon as the query has enough rows. So `LIMIT 1` answers the usual question with a few requests, while a full read of a long log is up to 200 MB. It is no source for monitoring, the metrics below are.
+
+**`system.virtual_parts`** has one row for each live part at the position of this replica, and one for each part that a running job will produce, on any server: `database`, `table`, `uuid`, `partition_id`, `name`, `uid`, `rows`, `bytes_on_disk`, `is_open`, `open_exception` (the last error), `job_type` (`merge`, `mutate`, or empty), `job_replica`, `job_create_time`, `job_result` (the part that the job produces). A part that cannot be opened is visible only here, because `system.parts` needs an opened part. The live parts come from memory, the jobs from one read of `T/jobs` for each partition.
+
+**Other tables.** `system.merges` shows the jobs of this server. `system.part_log` has an event on the server that wrote or removed a part, and none on the others. `system.mutations` counts the parts that are left from the live set, but `latest_fail_reason` is known only where the job has failed, so it has to be read with `clusterAllReplicas`. `system.detached_parts` shows `T/detached`.
+
+**Metrics.** The declared ones are used where they fit: `ReadonlyReplica`, `AttachedSharedTable`, `SharedMergeTreeAssignedCurrentParts`, `SharedMergeTreeOutdatedPartsInKeeper` and the numbers of replicas. `ReplicasMaxAbsoluteDelay` and `ReplicasMaxQueueSize` include our tables. New asynchronous metrics, each the maximum over the tables of the server: `SharedMergeTreeMaxLogEntries`, `SharedMergeTreeMaxEntriesBehind`, `SharedMergeTreeMaxUnresolvedAttempts`, `SharedMergeTreeMaxUnopenedParts`, `SharedMergeTreeMaxGarbageAge`. What concerns the whole table and not one replica (garbage, numbers of replicas) is set only by the server that has the lease `T/cleaner`, from what it has read for cleaning anyway. Otherwise a sum over the servers would count a table several times. No metric costs a request of its own.
+
+**Alerts worth having**, with the place to look at next:
+
+| Alert | Reason | Next |
+|---|---|---|
+| `ReadonlyReplica` above 0 for some minutes | no Keeper, or a table that must not go on | `zookeeper_exception` in `system.replicas` |
+| `ReplicasMaxAbsoluteDelay` grows | an entry cannot be applied | `last_queue_update_exception` |
+| `SharedMergeTreeMaxUnopenedParts` stays above 0 | object storage throttles, or a part is damaged | `open_exception` in `system.virtual_parts` |
+| `SharedMergeTreeMaxLogEntries` above 10,000 | one replica holds back the log, and new parts cost one request more on each replica (section 8) | `holds_cleaning` in `system.shared_merge_tree_epochs` |
+| `SharedMergeTreeMaxGarbageAge` above a day | nothing is deleted, the storage grows | `waits_for` in `system.shared_merge_tree_garbage` |
+| `SharedMergeTreeMaxUnresolvedAttempts` stays above 0 | commits with an unknown outcome cannot be resolved | `system.shared_merge_tree_epochs` |
+| a `silent` epoch for more than 10 minutes | a dead server is still a replica | `SYSTEM DROP REPLICA` |
+| objects found by sweeps | an attempt was not discarded, or a defect | the log of the server with `is_cleaner` |
+| expired parts that wait for an unfinished `MATERIALIZE TTL` (section 9) | the mutation does not go on | `system.mutations` on all replicas |
 
 **Behaviour under stress**
 
