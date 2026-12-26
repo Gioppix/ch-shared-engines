@@ -53,7 +53,7 @@ function keeper()
 
 function get_epoch()
 {
-    sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1'"
+    sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/t/members' AND name = '${1:-1}'"
 }
 
 # What a cleaner does with the epoch of a replica that is gone for too long. The nodes are written by hand.
@@ -61,8 +61,8 @@ function close_epoch()
 {
     local value
     value=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/closed_epochs' LIMIT 1")
-    keeper "create '$path/t/closed_epochs/$1' '$value'"
-    keeper "rm '$path/t/epochs/$1/active'; rm '$path/t/epochs/$1/alive'; rm '$path/t/epochs/$1/position'; rm '$path/t/epochs/$1'"
+    [[ $1 =~ ^[0-9a-f]{32}$ ]] || exit 1
+    keeper "create '$path/t/closed_epochs/$1' '$value'; rmr '$path/t/epochs/$1'"
 }
 
 echo "-- only a replica that is not connected can be dropped"
@@ -146,12 +146,17 @@ function copy_takes_name()
 {
     local epoch record position active member
     epoch=$(get_epoch)
-    other=$(sql "SELECT lower(hex(generateUUIDv4()))")
-    record=$(sql "SELECT replaceRegexpOne(value, 'host: [^\\n]*', 'host: another-host') FROM system.zookeeper WHERE path = '$path/t/epochs' AND name = '$epoch'")
+    # Use a real join so the epoch and its persistent children have the same creation zxid.
+    create r_shadow 3
+    other=$(get_epoch 3)
+    [[ $other =~ ^[0-9a-f]{32}$ ]] || exit 1
+    keeper "rm '$path/t/members/3'"
+    sql "DROP TABLE r_shadow SYNC"
+    record=$(sql "SELECT replaceRegexpOne(replaceRegexpOne(value, 'host: [^\\n]*', 'host: another-host'), 'data directory: [0-9a-f]+', 'data directory: $other') FROM system.zookeeper WHERE path = '$path/t/epochs' AND name = '$epoch'")
     position=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'position'")
     active=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'active'")
     member=$(sql "SELECT replaceOne(value, '$epoch', '$other') FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1'")
-    keeper "create '$path/t/epochs/$other' '$record'; create '$path/t/epochs/$other/alive' ''; create '$path/t/epochs/$other/position' '$position'; create '$path/t/epochs/$other/active' '$active'; set '$path/t/members/1' '$member'"
+    keeper "set '$path/t/epochs/$other' '$record'; set '$path/t/epochs/$other/position' '$position'; create '$path/t/epochs/$other/active' '$active'; set '$path/t/members/1' '$member'"
     close_epoch "$epoch"
     wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%taken by another process%on the host another-host%' FROM system.replicas WHERE database = currentDatabase()"
 }
