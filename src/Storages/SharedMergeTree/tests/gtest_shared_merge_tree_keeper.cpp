@@ -209,7 +209,7 @@ TEST_F(SharedMergeTreeKeeperTest, CreateFenceIsUniqueEvenOnClonedMachines)
     EXPECT_NE(first.fencePath(), second.fencePath());
     EXPECT_NE(first.incarnation(), second.incarnation());
     auto other = anotherTable("/test", first);
-    EXPECT_THROW(other.createTable(*zk, createEntry(), second), Exception);
+    ASSERT_THROW(other.createTable(*zk, createEntry(), second), Exception);
     EXPECT_TRUE(zk->exists(second.fencePath()));
     second.cancel(*zk);
     EXPECT_FALSE(zk->exists(second.fencePath()));
