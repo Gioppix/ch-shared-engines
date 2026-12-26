@@ -542,14 +542,15 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
     {
         retries.retryLoop([&]
         {
-            /// A request without a reply can still arrive in Keeper. So nothing else is sent before its outcome is known. This does
-            /// not need the epoch: if it was closed since, Keeper can often tell all the same.
-            if (insert && insert->mayBeCommitted())
-                sequence = resolve(*insert, *storage.session->getKeeper());
-            if (sequence)
-                return;
             const auto joined = tryGetJoined(retries);
             if (!joined)
+                return;
+            /// A request without a reply can still arrive in Keeper. So nothing else is sent before its outcome is known. If the epoch
+            /// was closed since, Keeper can often tell all the same. But it has to be a session in which the replica has joined: if
+            /// Keeper was restored from an older snapshot, the entry can be missing there, and this proves nothing.
+            if (insert && insert->mayBeCommitted())
+                sequence = resolve(*insert, *joined->keeper);
+            if (sequence)
                 return;
 
             TokenView view;
