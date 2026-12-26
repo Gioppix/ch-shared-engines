@@ -43,6 +43,14 @@ Late ==
        ELSE UNCHANGED <<owner, version>>
     /\ UNCHANGED <<epoch, Client>>
 
+\* A superseded loop must not refresh its version and take the marker
+\* back. Collapse its fresh read and immediate replacement in this fault.
+OldLoop ==
+    /\ Fault = "OldLoop" /\ phase = "ready" /\ ~delayed
+    /\ epoch = 1 /\ seen = 1 /\ owner = 3
+    /\ Replace(2)
+    /\ UNCHANGED <<epoch, delayed, Client>>
+
 Expire ==
     /\ owner \in {1,2}
     /\ owner' = 0 /\ version' = version + 1
@@ -77,7 +85,7 @@ Commit ==
     /\ merged' = TRUE
     /\ UNCHANGED <<epoch, owner, version, delayed, phase, seen, lost, gap, chosen, retried>>
 
-Next == Read \/ Install \/ Late \/ Expire \/ Takeover \/ Compare \/ ResolveGap \/ Choose \/ Commit
+Next == Read \/ Install \/ Late \/ OldLoop \/ Expire \/ Takeover \/ Compare \/ ResolveGap \/ Choose \/ Commit
 P0 == epoch = 2 => owner = 4
 Owns == phase = "ready" => owner = 3
 NoTakeover == phase = "ready" => epoch = 1

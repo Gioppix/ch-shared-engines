@@ -290,6 +290,19 @@ check RetryProbe 12 'Invariant NoRetryWitness is violated'
 check LateProbe 12 'Invariant NoLateWitness is violated'
 check Exists 12 'Invariant NoTakeover is violated' Fault ReconnectLive
 check NoVersion 12 'Invariant NoTakeover is violated' Fault ReconnectLive
+check OldLoop 12 'Invariant Owns is violated'
+check OldLoop 12 'Invariant NoTakeover is violated' Fault ReconnectLive
+
+model=PatchTransfer
+check None 0 'Model checking completed. No error has been found.'
+check SilentPatch 12 'Invariant Preserved is violated'
+check LateMove 12 'Invariant Preserved is violated'
+check CachedParts 12 'Invariant Preserved is violated'
+check SilentMove 12 'Invariant VoidRetained is violated'
+check StaleContent 12 'Invariant VoidRetained is violated'
+check BlockProbe 12 'Invariant NoBlockWitness is violated'
+check RetryProbe 12 'Invariant NoRetryWitness is violated'
+check MoveProbe 12 'Invariant NoMoveWitness is violated'
 
 model=Discard
 check None 0 'Model checking completed. No error has been found.'
