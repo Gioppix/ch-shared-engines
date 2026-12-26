@@ -597,6 +597,19 @@ SharedMergeTreePartAttemptPtr StorageSharedMergeTree::startPart(
     return attempt;
 }
 
+String StorageSharedMergeTree::getPartDirectory(const String & part_name, const String & uid)
+{
+    return part_name + "_" + uid;
+}
+
+void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid)
+{
+    const auto directory_name = getPartDirectory(part.name, uid);
+    part.is_temp = false;
+    part.setUniqueName(directory_name);
+    part.renameTo(directory_name, /*remove_new_dir_if_exists=*/ false);
+}
+
 MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRecord & record)
 {
     Stopwatch watch;
@@ -606,7 +619,8 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
     if (record.storage != "packed" || record.manifest)
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "This version cannot read the part {}, because it has the storage '{}'", record.name, record.storage);
 
-    const auto directory = std::filesystem::path(relative_data_path) / record.name;
+    const auto directory_name = getPartDirectory(record.name, record.uid);
+    const auto directory = std::filesystem::path(relative_data_path) / directory_name;
     VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> files;
     for (const auto & blob : record.blobs)
         files.push_back({blob.path, {StoredObject(getObjectPath(blob.key), directory / blob.path, blob.size)}, {}});
@@ -621,10 +635,11 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         });
 
         const auto volume = std::make_shared<SingleDiskVolume>("volume_" + record.name, overlay_disk, 0);
-        part = getDataPartBuilder(record.name, volume, record.name, getReadSettings(), PartDirIntent::OpenExisting)
+        part = getDataPartBuilder(record.name, volume, directory_name, getReadSettings(), PartDirIntent::OpenExisting)
             .withPartInfo(MergeTreePartInfo::fromPartName(record.name, format_version))
             .withPartFormatFromDisk()
             .build();
+        part->setUniqueName(directory_name);
         part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
         part->modification_time = record.created;
         part->version->loadAndUpdateMetadata();
