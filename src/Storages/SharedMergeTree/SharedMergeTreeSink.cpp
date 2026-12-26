@@ -367,7 +367,8 @@ Int64 SharedMergeTreeSink::send(
     try
     {
         fault_injection->setKeeper(joined.keeper);
-        insert = joined.table->allocateInsert(fault_injection, joined.epoch, part->info.getPartitionId());
+        insert = std::get<std::unique_ptr<SharedMergeTreeKeeper::Insert>>(
+            joined.table->allocateInsert(fault_injection, joined.epoch, part->info.getPartitionId(), /*absent=*/ {}));
     }
     catch (const zkutil::KeeperMultiException & e)
     {

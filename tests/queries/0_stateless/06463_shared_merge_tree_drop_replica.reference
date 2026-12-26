@@ -1,0 +1,23 @@
+-- after a clean DETACH the epoch is closed, so there is nothing to wait for
+0
+1	0
+2	1
+-- the session of a process that does not come back has not ended yet
+(TABLE_WAS_NOT_DROPPED)
+-- the statement can be cancelled while it waits
+(QUERY_WAS_CANCELLED)
+1	0
+2	1
+-- the process was connected for a moment. Nothing but the version of the parent node shows it
+(TABLE_WAS_NOT_DROPPED)
+1	0
+2	1
+-- the process gives a sign of life just before the name is removed
+(TABLE_WAS_NOT_DROPPED)
+1	0
+2	1
+-- it is silent for long enough
+1
+1	0
+1
+0
