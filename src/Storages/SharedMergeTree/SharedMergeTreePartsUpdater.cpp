@@ -6,6 +6,7 @@
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -1055,6 +1056,8 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
     if (max_ms)
         is_shutdown_resolving = true;
     std::lock_guard resolving_lock(resolving_mutex);
+    /// Whatever is not handed back below is never asked about again, so its objects would stay.
+    LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
 
     JoinedPtr current;
     VectorWithMemoryTracking<Unresolved> commits;

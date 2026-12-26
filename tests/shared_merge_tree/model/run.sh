@@ -352,6 +352,21 @@ check NumbersOnly 12 'Invariant I30 is violated'
 check IgnoreApplied 12 'Invariant I30 is violated'
 check IgnoreAck 12 'Invariant I30 is violated'
 
+model=LostJoin
+check None 0 'Model checking completed. No error has been found.'
+check NoEpoch 12 'Invariant Noticed is violated'
+check NoHead 12 'Invariant Noticed is violated'
+check NoId 12 'Invariant Noticed is violated'
+check OnlyApplied 12 'Invariant Noticed is violated'
+check Reopen 12 'Invariant Noticed is violated'
+check Missing 12 'Invariant NoAlarm is violated'
+check Tried 12 'Invariant NoAlarm is violated'
+check NoSync 12 'Invariant NoAlarm is violated'
+check NoMarker 12 'Invariant NoAlarm is violated'
+check GapProbe 12 'Invariant NoGapWitness is violated'
+check AgainProbe 12 'Invariant NoAgainWitness is violated'
+check CloseProbe 12 'Invariant NoCloseWitness is violated'
+
 model=LastReplica
 check None 0 'Model checking completed. No error has been found.'
 check ForgetOwner 12 'Invariant NewOwner is violated'
@@ -500,6 +515,21 @@ check SkipLocalGuard 12 'Invariant I1 is violated'
 check InactiveEnough 12 'Invariant I1 is violated'
 check PinProbe 12 'Invariant NoPinnedWitness is violated'
 check CleanProbe 12 'Invariant NoCleanWitness is violated'
+
+model=CloseRemote
+check None 0 'Model checking completed. No error has been found.'
+check SkipSign 12 'Invariant Allowed is violated'
+check SkipChildren 12 'Invariant Allowed is violated'
+check EarlyStart 12 'Invariant Allowed is violated'
+check EarlyLag 12 'Invariant Allowed is violated'
+check SkipPosition 12 'Invariant Allowed is violated'
+check Cversion 12 'Invariant Bounded is violated'
+check IgnoreUse 12 'Invariant Pinned is violated'
+check TableEpoch 12 'Invariant Reason is violated'
+check NoSync 12 'Invariant Reason is violated'
+check HideDamage 12 'Invariant Reason is violated'
+check LagProbe 12 'Invariant NoLagWitness is violated'
+check ReaderProbe 12 'Invariant NoReaderWitness is violated'
 
 model=CleaningSet
 check None 0 'Model checking completed. No error has been found.'
