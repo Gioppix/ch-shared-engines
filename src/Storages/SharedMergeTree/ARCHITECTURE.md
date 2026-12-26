@@ -139,7 +139,7 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/log/log-<seq>` | persistent sequential | one entry for each commit |
 | `T/block_numbers/<partition>` | persistent, never deleted | `base` (0, except after a recovery) and `void`, a list of block ranges whose rows were removed by a statement |
 | `T/block_numbers/<partition>/block-<n>` | ephemeral sequential | fence of an insert, a mutation or a partition operation |
-| `T/jobs/<partition>` | persistent, never deleted | its version serializes assignment |
+| `T/jobs/<partition>` | persistent, never deleted | its version serializes assignment. Created together with `block_numbers/<partition>`, by the first multi that needs the partition |
 | `T/jobs/<partition>/<fence id>` | ephemeral | fence of a merge or part mutation: `{uid, target, inputs, replica}` |
 | `T/attempts/<fence id>` | ephemeral | fence of any other commit |
 | `T/mutations` | persistent, never deleted | `next`: the id of the next mutation |
@@ -498,7 +498,7 @@ The order of these steps matters. It is the order of `ReplicatedMergeTreeZooKeep
 1. Apply the log to the head and keep this part set as `before`.
 2. Read the version of `jobs/<partition>`, then its jobs, then the fences in `block_numbers/<partition>`, as block numbers with the base added.
 3. Apply the log to the head again. This part set is `now`.
-4. Select with the existing selectors and `DistributedMergePredicate`. Only parts that are in `before` **and** in `now` are candidates. Inputs of listed jobs count as taken. A range is refused if a fence or a part of `now` lies in a gap of it.
+4. Select with the existing selectors and `DistributedMergePredicate`. Only parts that are in `before` **and** in `now` are candidates. The virtual parts of the predicate are `now` plus the `target` of every listed job. So inputs of listed jobs count as taken. A range is refused if a fence or a part of `now` lies in a gap of it.
 5. One multi: check `epochs/<e>`, `set jobs/<partition>` at the version from step 2 and `create jobs/<partition>/<fence id>`.
 
 Without step 1, two blocks could be allocated after the fences were listed, and the higher one could become a candidate in step 3 while the lower one is still open and invisible.
@@ -723,9 +723,9 @@ Each item is one or a few pull requests, leaves `master` working, and brings its
 | M3 | S | **Thin slice:** create, join with an epoch, insert, select on a second replica, `SYSTEM SYNC REPLICA`, restart, drop. Unopened parts, small files in the entry, one `GET` to open a part. No merges, no deduplication. Packed parts only. An unknown outcome throws and keeps the blobs. **Nothing is deleted:** `DROP TABLE` only registers the table in `<root>/dropped_tables` | M1, M2 |
 | M4 | S | **Model.** Sessions and faults: readonly state, reconnecting, resolving unknown outcomes, fences and discards, failpoints at every step | M3 |
 | M5 | S | Deduplication, sync and async | M4 |
-| M6 | B | Jobs, merges, `OPTIMIZE`, TTL | M4 |
+| M6 | B | Jobs, merges, `OPTIMIZE`, TTL. Full storage for merged parts, with own blobs only | M4 |
 | M7 | C | **Model.** Positions, cleaning, closing epochs, the check for lost writes, sweeps, dropped tables. Tested with real merges | M4, M6, **gate** |
-| M8 | C | References: full storage, hard links in mutations | M7 |
+| M8 | C | References between parts, hard links in mutations | M7 |
 | M9 | B | `ALTER`, mutations, lightweight deletes, `KILL MUTATION` | M6; full parts are copied until M8 |
 | M10 | C | **Model.** Partition operations: drop, truncate, detach, attach, then replace and move between tables | M8 |
 | M15 | C | Recovery after loss of Keeper, and joining from the same objects | `RECOVERY.md` merged, M7, M8, M10, **gate** |
