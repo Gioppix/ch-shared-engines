@@ -5,6 +5,7 @@ import argparse
 import os
 import re
 import sys
+import threading
 import time
 import zlib
 from bisect import bisect_right
@@ -53,6 +54,13 @@ def covered_blocks(blocks, ranges):
         if active:
             covered[block] = active[0][0]
     return covered
+
+
+def keep_session(client):
+    """`kazoo` sends no ping while it is busy, and the leader does not see the reads that a follower answers."""
+    while client.connected:
+        client.sync_async("/")
+        time.sleep(2)
 
 
 class KeeperSnapshot:
@@ -1000,6 +1008,7 @@ def main():
     client = KazooClient(hosts=hosts)
     try:
         client.start(timeout=10)
+        threading.Thread(target=keep_session, args=(client,), daemon=True).start()
         keeper = KeeperSnapshot(client, args.root)
         bucket = Bucket(endpoint, os.environ["SMT_BUCKET"])
         return Audit(
