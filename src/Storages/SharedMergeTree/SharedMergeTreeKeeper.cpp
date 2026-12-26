@@ -815,6 +815,7 @@ SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpenOnce(
             result.observation = state.observation;
             result.member_data_directory = std::move(state.data_directory);
             result.member_session_timeout_ms = state.session_timeout_ms;
+            result.member_epoch_czxid = state.czxid;
         }
         return result;
     }

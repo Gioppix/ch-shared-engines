@@ -474,6 +474,7 @@ struct SharedMergeTreeKeeper::OpenResult
     std::optional<Observation> observation;
     std::optional<String> member_data_directory;
     UInt64 member_session_timeout_ms = 0;
+    Int64 member_epoch_czxid = 0;
     String metadata;
     String columns;
     Int32 metadata_version = 0;
