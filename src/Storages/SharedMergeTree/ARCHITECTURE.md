@@ -1153,7 +1153,7 @@ A part never changes its name, and every rewrite gets a new uid, so the kind als
 | `partition` | the bytes of `partition.dat`, as hex |
 | `minmax` | repeated: name of a `minmax_*.idx` file, its bytes as hex |
 | `checksum` | exactly the string of `getTotalChecksumHex`: 32 **upper-case** hex digits. To readers it is only a string to compare |
-| `invalidated columns` | optional, only for `packed`: the content of `invalidated_system_columns.txt`, as one escaped string that is not empty |
+| `invalidated columns` | optional, only for `packed`, never for a patch part, whose block numbers are its content: the content of `invalidated_system_columns.txt`, as one escaped string that is not empty. No `blob` has this path |
 | `created` | Unix time, only for information |
 | `storage` | `packed` or `full` |
 | `head` | two offsets in `data.packed`: end of the files that are read to open the part (section 4), end of marks and primary index. `0` and `0` for `full` |
