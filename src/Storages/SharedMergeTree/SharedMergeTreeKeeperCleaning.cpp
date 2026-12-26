@@ -67,6 +67,13 @@ void checkDependencies(const RemovedPart & part)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot clean the part {}, because it uses objects of other parts", part.uid);
 }
 
+/// A person can have made a mistake then. The second step of a deletion (`DROP DETACHED PARTITION`) and patch parts that nobody needs
+/// any more have no void range.
+bool isDropped(const LogEntry & entry)
+{
+    return entry.type == "replace" || (entry.type == "drop" && !entry.void_ranges.empty());
+}
+
 UnorderedSetWithMemoryTracking<String> toSet(const VectorWithMemoryTracking<String> & uids)
 {
     return {uids.begin(), uids.end()};
@@ -75,7 +82,7 @@ UnorderedSetWithMemoryTracking<String> toSet(const VectorWithMemoryTracking<Stri
 }
 
 SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
-    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries) const
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries, Holding & holding) const
 {
     /// The order is the proof: the records first, the positions afterwards, and the references at last (`beginCleaning`), all
     /// of it in this session. An epoch that is created after the list was read never sees the parts of these records.
@@ -138,11 +145,13 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
     GarbageList result;
     const Int64 newest = sequences.back();
     result.newest_entry = newest;
+    std::erase_if(holding.entries, [&](const auto & entry) { return !std::ranges::binary_search(sequences, entry.first); });
     /// An entry in use is only read to see that nobody deletes what is still in use. These have a limit of their own, because
     /// a long query can hold the oldest ones, and that must not hold back all the others.
     VectorWithMemoryTracking<Int64> selected;
     size_t unused_entries = 0;
     size_t used_entries = 0;
+    bool is_newest_empty = false;
     for (const auto sequence : sequences)
     {
         if (sequence > passed_by_all)
@@ -150,6 +159,11 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
         const bool is_used = in_use.contains(sequence);
         if (is_used && (being_deleted.empty() || sequence == newest))
             continue;
+        if (const auto held = holding.entries.find(sequence); !is_used && held != holding.entries.end() && holding.holds(held->second))
+        {
+            ++result.held;
+            continue;
+        }
         auto & count = is_used ? used_entries : unused_entries;
         if (count == max_entries)
             continue;
@@ -168,7 +182,9 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
             if (responses[i].error == Error::ZNONODE)
                 continue;
             checkRead(responses[i], entries[i]);
-            Garbage garbage{selected[start + i], parseRecord<LogEntry>(responses[i].data).removed, keeper.getClientID()};
+            auto entry = parseRecord<LogEntry>(responses[i].data);
+            const Holding::Entry age{responses[i].stat.ctime, isDropped(entry)};
+            Garbage garbage{selected[start + i], std::move(entry.removed), keeper.getClientID()};
             if (in_use.contains(*garbage.sequence))
             {
                 if (is_begun(garbage))
@@ -176,21 +192,33 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
                         "Objects of the parts that the log entry {} removes are being deleted, although a replica still uses them", entries[i]);
                 continue;
             }
-            if (*garbage.sequence == newest)
-            {
-                result.is_newest_garbage = !garbage.parts.empty();
-                result.is_finished = garbage.parts.empty() && sequences.size() == 1 && lists[1].names.empty();
-                continue;
-            }
+            const bool is_newest = *garbage.sequence == newest;
             if (garbage.parts.empty())
-                result.empty_entries.push_back(*garbage.sequence);
+            {
+                if (is_newest)
+                    is_newest_empty = true;
+                else
+                    result.empty_entries.push_back(*garbage.sequence);
+            }
+            else if (holding.holds_all || (holding.holds(age) && !is_begun(garbage)))
+            {
+                holding.entries.insert_or_assign(*garbage.sequence, age);
+                ++result.held;
+                ++result.newly_held;
+            }
+            else if (is_newest)
+                result.is_newest_garbage = true;
             else
                 result.garbage.push_back(std::move(garbage));
         }
     }
 
+    /// These parts have waited already before their entry has gone.
     const auto & retired = lists[1].names;
-    for (size_t start = 0; start < retired.size(); start += records_in_one_read)
+    result.is_finished = retired.empty() && sequences.size() == result.held + is_newest_empty && !(holding.holds_all && result.held);
+    if (holding.holds_all)
+        result.held += retired.size();
+    for (size_t start = holding.holds_all ? retired.size() : 0; start < retired.size(); start += records_in_one_read)
     {
         Strings records;
         Strings references;

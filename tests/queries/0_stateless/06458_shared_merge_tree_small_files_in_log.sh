@@ -24,7 +24,7 @@ function create()
     # The cleaner must not remove entries of the log that the test looks at.
     sql "CREATE TABLE ${table}$replica (k UInt64, s String $projection)
         ENGINE = SharedMergeTree('$path/$table', '$replica') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
+        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
             min_rows_for_wide_part = 0, primary_key_lazy_load = 1, columns_and_secondary_indices_sizes_lazy_calculation = 1,
             prewarm_mark_cache = 0, prewarm_primary_key_cache = 0, use_primary_key_cache = 0, $settings"
 }

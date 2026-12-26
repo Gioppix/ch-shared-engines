@@ -47,7 +47,7 @@ function voids()
 
 for replica in 1 2; do
     # The cleaner must not remove entries of the log that the test looks at.
-    sql "CREATE TABLE r$replica (p UInt64, k UInt64) ENGINE = SharedMergeTree('$path', '$replica') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000"
+    sql "CREATE TABLE r$replica (p UInt64, k UInt64) ENGINE = SharedMergeTree('$path', '$replica') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000"
     sql "SYSTEM STOP MERGES r$replica"
 done
 

@@ -83,7 +83,7 @@ function create()
 {
     # The cleaner must not remove entries of the log that the test looks at.
     sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$1', '1') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
+        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
 }
 
 # The replica stays without a session until the failpoint smt_session_pause is disabled.
