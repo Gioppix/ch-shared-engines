@@ -38,10 +38,18 @@ class KeeperSnapshot:
         self.client = client
         self.root = root
         self.versions = {}
+        self.created = {}
+        self.absent = set()
+
+    def missing(self, path):
+        if self.client.exists(path) is not None:
+            return False
+        self.absent.add(path)
+        return True
 
     def remember(self, path, stat):
         require(stat is not None, f"node disappeared {path}")
-        version = stat.czxid, stat.mzxid, stat.pzxid
+        version = stat.czxid, stat.mzxid, stat.pzxid, stat.cversion
         require(self.versions.setdefault(path, version) == version, f"changed node {path}")
 
     def children(self, path):
@@ -52,6 +60,7 @@ class KeeperSnapshot:
     def get(self, path):
         data, stat = self.client.get(path)
         self.remember(path, stat)
+        self.created[path] = stat.ctime / 1000
         return data
 
     def fields(self, path, *args, **kwargs):
@@ -61,6 +70,8 @@ class KeeperSnapshot:
         self.client.sync(self.root)
         for path in self.versions:
             self.remember(path, self.client.exists(path))
+        for path in self.absent:
+            require(self.client.exists(path) is None, f"node appeared {path}")
 
 
 class Bucket:
@@ -73,8 +84,11 @@ class Bucket:
             config=Config(signature_version=UNSIGNED, s3={"addressing_style": "path"}),
         )
 
-    def read(self, key):
-        response = self.client.get_object(Bucket=self.bucket, Key=key)
+    def read(self, key, size=None):
+        if size == 0:
+            return b""
+        options = {} if size is None else {"Range": f"bytes=0-{size - 1}"}
+        response = self.client.get_object(Bucket=self.bucket, Key=key, **options)
         with response["Body"] as stream:
             return stream.read()
 
@@ -114,14 +128,16 @@ def log_sequence(name):
 
 
 class Audit:
-    def __init__(self, keeper, bucket, endpoints, prefix, gc_seconds):
+    def __init__(self, keeper, bucket, endpoints, prefix, gc_seconds, allow_waiting=False):
         self.k = keeper
         self.bucket = bucket
         self.endpoints = endpoints
         self.prefix = prefix
         self.gc_seconds = gc_seconds
+        self.allow_waiting = allow_waiting
         self.tables = {}
-        self.dropped = set()
+        self.dropped = {}
+        self.reclaimable = {}
         self.shards = {}
         self.parts = {}
         self.cleaning = set()
@@ -177,7 +193,7 @@ class Audit:
                 self.shards[inc] = number(fields["shards"])
                 require(1 <= self.shards[inc] <= 256, "invalid shard count")
                 if kind == "dropped":
-                    self.dropped.add(inc)
+                    self.dropped[inc] = self.k.created[f"{path}/{inc}"]
 
         path = f"{self.k.root}/refs"
         for owner in self.k.children(path):
@@ -254,9 +270,11 @@ class Audit:
                 part = read_retired(data) if kind == "retired" else read_part(lines(data))
                 require(name == (part.name if kind == "parts" else part.uid), f"misnamed record {path}")
                 self.register(inc, kind, part)
+                if kind == "retired":
+                    self.reclaimable[part.uid] = self.k.created[path]
                 if kind == "parts":
                     partition, start, end = part_range(name)
-                    ranges[partition].append((start, end, name, int(part.metadata["rows"])))
+                    ranges[partition].append((start, end, name))
         voids = defaultdict(list)
         for partition in self.k.children(f"{table}/block_numbers"):
             fields = self.k.fields(f"{table}/block_numbers/{partition}", {"base": 1}, repeated={"void": 2})
@@ -269,20 +287,18 @@ class Audit:
             for left, right in zip(intervals, intervals[1:]):
                 if left[1] >= right[0]:
                     self.errors.append(f"overlap in {table} between {left} and {right}")
-            # A merge may span a hole. Only complete coverage by void ranges
-            # proves that a nonempty part contains rows from a void block.
-            covered = []
-            for start, end in sorted(voids[partition]):
-                if covered and start <= covered[-1][1] + 1:
-                    covered[-1] = covered[-1][0], max(end, covered[-1][1])
-                else:
-                    covered.append((start, end))
-            index = 0
-            for start, end, name, rows in intervals:
-                while index < len(covered) and covered[index][1] < start:
-                    index += 1
-                if rows and index < len(covered) and covered[index][0] <= start and end <= covered[index][1]:
-                    self.errors.append(f"void ranges cover live part {table}/{name}")
+            if partition.startswith("patch-"):
+                continue
+            # A merge can span a hole. Its endpoints still come from
+            # inputs that were present when the merge was selected.
+            voids[partition].sort(reverse=True)
+            for start, end, name in intervals:
+                for block in (start, end):
+                    while voids[partition] and voids[partition][-1][1] < block:
+                        voids[partition].pop()
+                    if voids[partition] and voids[partition][-1][0] <= block:
+                        self.errors.append(f"void ranges cover endpoint {block} of {table}/{name}")
+                        break
 
         positions, in_use = self.positions(inc, table)
         entries = {}
@@ -292,12 +308,16 @@ class Audit:
         require(entries, f"missing log head for {table}")
         head = max(entries)
         require(max(positions, default=0) <= head, f"position above head in {table}")
+        # A joining replica with applied = -1 starts from its snapshot.
+        # It prevents new cleanup but cannot bring back a trimmed prefix.
         low = min(positions, default=head)
-        if sum(seq > low for seq in entries) != head - low:
-            self.errors.append(f"log gap above {low} in {table}")
+        replay = min((pos for pos in positions if pos >= 0), default=head)
+        if sum(seq > replay for seq in entries) != head - replay:
+            self.errors.append(f"log gap above {replay} in {table}")
         if not in_use.issubset(entries):
             self.errors.append(f"missing in-use log entries {in_use - entries.keys()} in {table}")
         added = set()
+        names = set()
         complete = True
         previous = head + 1
         for seq in sorted(entries, reverse=True):
@@ -308,10 +328,13 @@ class Audit:
                 for part in group:
                     require(part.uid not in added, f"uid reused in log {part.uid}")
                     added.add(part.uid)
+                    if kind == "parts":
+                        require(part.name not in names, f"name reused in log {part.name}")
+                        names.add(part.name)
                     current = self.parts.get(part.uid)
                     # A hole below the applied positions may have contained
                     # the removal. A contiguous suffix needs no such guess.
-                    if not complete and seq <= low and not current:
+                    if not complete and seq <= replay and not current:
                         continue
                     if current and (current[1] == "remove" or (current[1] == "retired" and not complete)):
                         require(
@@ -323,11 +346,19 @@ class Audit:
                         self.parts[part.uid] = inc, current[1], part
                     elif current != (inc, kind, part):
                         self.errors.append(f"unexplained {kind} addition {part.uid} at {seq}")
+                    else:
+                        self.parts[part.uid] = inc, kind, part
             for part in removals:
-                self.register(inc, "remove", part)
                 require(part.uid not in added, f"removal before addition {part.uid}")
-                if (inc, part.uid) in self.cleaning and (seq > low or seq in in_use):
+                self.register(inc, "remove", part)
+                if seq <= low and seq not in in_use:
+                    self.reclaimable[part.uid] = self.k.created[f"{table}/log/log-{seq:010d}"]
+                elif (inc, part.uid) in self.cleaning:
                     self.errors.append(f"cleaning undrained entry {seq} of {table}")
+        if complete and previous == 0:
+            for uid, (owner, _, _) in self.parts.items():
+                if owner == inc and uid not in added:
+                    self.errors.append(f"no addition for {uid} in complete log of {table}")
 
     def references(self):
         expected = {}
@@ -352,26 +383,40 @@ class Audit:
                 )
 
     def check_part(self, inc, part):
+        manifest = None
         if part.manifest:
             key, size = part.manifest
             if self.prefix + key not in self.objects:
                 self.errors.append(f"missing manifest {key} of {part.uid}")
                 return
             _, owner, index, _ = owner_of(key)
+            require(owner == part.uid or owner in part.deps, f"unknown manifest owner {owner}")
             count = part.count if owner == part.uid else part.deps[owner][1]
             require(index + 1 == count, f"manifest is not last {key}")
             if owner != part.uid:
                 require(not part.count, f"own blobs with borrowed manifest {part.uid}")
-            blobs = read_manifest(self.bucket.read(self.prefix + key), owner)
+            manifest = self.bucket.read(self.prefix + key)
+            blobs = read_manifest(manifest, owner)
             blobs.append((key, size, ""))
         else:
             blobs = part.blobs
 
         if part.metadata["storage"] == "packed":
-            main = [number(size) for _, size, path in blobs if path == "data.packed"]
+            main = [(key, number(size)) for key, size, path in blobs if path == "data.packed"]
             require(len(main) == 1, f"expected one data.packed for {part.uid}")
-            if int(part.metadata["head"][1]) > main[0]:
+            packed, length = main[0]
+            if int(part.metadata["head"][1]) > length:
                 self.errors.append(f"packed head outside data.packed for {part.uid}")
+            if part.small_files is not None:
+                size = len(part.small_files)
+                if self.prefix + packed in self.objects:
+                    content = self.bucket.read(self.prefix + packed, size)
+                else:
+                    content = None
+                if content != part.small_files:
+                    self.errors.append(f"packed small files mismatch for {part.uid}")
+        elif part.small_files is not None and manifest != part.small_files:
+            self.errors.append(f"manifest small files mismatch for {part.uid}")
 
         owners = {}
         seen = set()
@@ -407,7 +452,7 @@ class Audit:
         return zlib.crc32(uid.encode()) % self.shards[inc]
 
     def orphan(self, key, timestamp):
-        age = time.time() - timestamp.timestamp()
+        age = time.time() - timestamp
         message = f"orphan {key} age={age:.1f}s"
         if self.gc_seconds == 0 or age > self.gc_seconds or age < 0:
             self.errors.append(message)
@@ -428,6 +473,13 @@ class Audit:
             )
             number(fields["created"], 63)
             if inc not in self.tables:
+                table = fields["T"]
+                require(table.startswith("/") and not table.endswith("/"), "invalid Keeper path")
+                if not self.k.missing(f"{table}/table-{inc}") or not self.k.missing(f"{table}/dropping-{inc}"):
+                    self.errors.append(f"missing registry entry for {inc}")
+                    continue
+                if not self.allow_waiting:
+                    self.errors.append(f"unexpected waiting incarnation {inc}")
                 match(HEX, fields["root id"])
                 self.root_ids[inc] = fields["root id"]
                 self.shards[inc] = number(fields["shards"])
@@ -445,6 +497,7 @@ class Audit:
         refs = {owner for owner, _ in self.refs}
         for path, (size, modified, _) in self.objects.items():
             key = path.removeprefix(self.prefix)
+            timestamp = modified.timestamp()
             if path.startswith(self.prefix):
                 if re.fullmatch(rf"recovery/{HEX}/table", key):
                     continue
@@ -455,20 +508,26 @@ class Audit:
                         self.errors.append(f"unknown epoch {inc}/{uid[:32]} for {path}")
                         continue
                     if inc in self.shards and shard == self.shard(inc, uid):
+                        if inc in self.dropped:
+                            timestamp = max(timestamp, self.dropped[inc])
                         if inc in self.waiting:
                             continue
                         if uid in self.parts and self.parts[uid][0] == inc and index < self.parts[uid][2].count:
                             present[inc, uid].add(index)
                             sizes[inc, uid] += size
                             continue
-            self.orphan(path, modified)
+            self.orphan(path, timestamp)
         for inc in self.dropped:
             if inc in data and f"{self.prefix}recovery/{inc}/table" not in self.objects:
                 self.errors.append(f"early table marker removal for {inc}")
         for (key, upload), initiated in uploads.items():
-            self.orphan(f"multipart {key} {upload}", initiated)
+            self.orphan(f"multipart {key} {upload}", initiated.timestamp())
 
         for uid, (inc, kind, part) in self.parts.items():
+            if self.gc_seconds and uid in self.reclaimable and uid not in refs and present[inc, uid]:
+                age = time.time() - self.reclaimable[uid]
+                if age > self.gc_seconds or age < 0:
+                    self.errors.append(f"reclaimable {kind} {inc}/{uid} record age={age:.1f}s")
             cleaning = (inc, uid) in self.cleaning
             if cleaning and (kind in ("parts", "detached") or uid in refs):
                 self.errors.append(f"cleaning protected uid {uid}")
@@ -492,7 +551,7 @@ class Audit:
             key = f"{self.prefix}recovery/{inc}/table"
             if inc in self.dropped:
                 dropping = f"{table}/dropping-{inc}"
-                require(self.k.client.exists(dropping) is None, f"unfinished table drop {dropping}")
+                require(self.k.missing(dropping), f"unfinished table drop {dropping}")
             else:
                 self.read_table(inc, table)
                 if key not in self.objects:
@@ -515,6 +574,9 @@ def main():
     parser.add_argument("--root", default="/clickhouse/shared_merge_tree")
     parser.add_argument("--prefix", default=os.environ.get("SMT_DISK_PREFIX", ""))
     parser.add_argument("--gc-seconds", type=int, default=0)
+    parser.add_argument(
+        "--allow-waiting", action="store_true", help="allow unregistered markers without a Keeper table"
+    )
     args = parser.parse_args()
     require(args.gc_seconds >= 0, "negative GC interval")
     require(args.root.startswith("/") and not args.root.endswith("/"), "invalid Keeper root")
@@ -527,7 +589,7 @@ def main():
         client.start(timeout=10)
         keeper = KeeperSnapshot(client, args.root)
         bucket = Bucket(endpoint, os.environ["SMT_BUCKET"])
-        return Audit(keeper, bucket, endpoints, prefix, args.gc_seconds).run()
+        return Audit(keeper, bucket, endpoints, prefix, args.gc_seconds, args.allow_waiting).run()
     finally:
         client.stop()
         client.close()

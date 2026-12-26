@@ -2,7 +2,7 @@
 
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 HEX = "[0-9a-f]{32}"
 NUMBER = "(?:0|[1-9][0-9]*)"
@@ -104,6 +104,7 @@ class Part:
     deps: dict
     # Removals and retired records contain only the summary above.
     metadata: dict | None = None
+    small_files: bytes | None = field(default=None, compare=False)
 
     def __post_init__(self):
         match(UID, self.uid)
@@ -183,11 +184,12 @@ def read_part(source, nested=False):
         key, size = fields["manifest"]
         match(KEY, key)
         number(size)
+    small_files = None
     if "small files" in fields:
+        small_files = fields.pop("small files").encode(errors="surrogateescape")
+        require(fields["storage"] == "packed" or "manifest" in fields, "no manifest for small files")
         expected = number(start) if fields["storage"] == "packed" else number(fields["manifest"][1])
-        require(
-            len(fields.pop("small files").encode(errors="surrogateescape")) == expected, "wrong small files length"
-        )
+        require(len(small_files) == expected, "wrong small files length")
     return Part(
         fields["name"],
         fields["uid"],
@@ -195,6 +197,7 @@ def read_part(source, nested=False):
         number(fields["own bytes"]),
         dependencies(fields["dep"]),
         dict(fields),
+        small_files,
     )
 
 
@@ -205,6 +208,8 @@ def read_manifest(data, owner):
     require(fields["uid"] == owner, "manifest owner mismatch")
     require(sum(number(size) for _, size in fields["file"]) == len(payload), "manifest payload length mismatch")
     require(len(dict(fields["file"])) == len(fields["file"]), "duplicate file")
+    for path, _ in fields["file"]:
+        require(path.rsplit("/", 1)[-1] != "data.packed", "inline data.packed")
     return fields["blob"]
 
 
@@ -239,6 +244,25 @@ LOG_KEYS = {
 }
 
 
+def check_owners(parts):
+    sizes = {}
+    sources = {}
+    for part in parts:
+        sizes.setdefault(part.uid, set()).add((part.count, part.size))
+        for owner, (inc, count, size) in part.deps.items():
+            sizes.setdefault(owner, set()).add((count, size))
+            sources.setdefault(owner, set()).add(inc)
+        if part.metadata is not None:
+            keys = [part.manifest[0]] if part.manifest else [key for key, _, _ in part.blobs]
+            for key in keys:
+                _, inc, epoch, suffix, _ = match(KEY, key)
+                sources.setdefault(f"{epoch}-{suffix}", set()).add(inc)
+    for uid, values in sizes.items():
+        require(len(values) == 1, f"inconsistent owner size for {uid}")
+    for uid, values in sources.items():
+        require(len(values) == 1, f"inconsistent owner incarnation for {uid}")
+
+
 def read_log(data, sequence):
     common = {"type": 1, "epoch": 1, "id": 1, "resolved": 4, "replica": 1, "created": 1}
     fields = record(
@@ -256,12 +280,22 @@ def read_log(data, sequence):
         require(len(fields["add"]) == 1, f"expected one addition in {kind}")
     if kind == "mutate":
         require(len(fields["remove"]) == 1, "expected one mutation input")
+    if kind == "merge":
+        require(fields["remove"], "expected merge inputs")
+    if kind == "drop":
+        require(fields["remove"] or fields["void"], "empty drop")
     if kind in {"move in", "move out"}:
         require("cross" in fields, "missing move identity")
     if kind == "close epoch":
+        require("closed" in fields, "missing closed epoch")
         match(HEX, fields["closed"])
     if kind == "mutation":
         require("mutation" in fields, "missing mutation")
+    if kind == "forget mutation":
+        require(fields["forget mutation"], "missing mutation to forget")
+    kinds = {"insert": "i", "update": "u", "merge": "m", "mutate": "m"}
+    for part in fields["add"] + fields["detach"]:
+        require(part.uid[33] == kinds.get(kind, "c"), f"unexpected uid kind in {kind}")
     if "mutation" in fields:
         match(r"[0-9]{10}", fields["mutation"][0])
     for (mutation,) in fields["forget mutation"]:
@@ -287,4 +321,12 @@ def read_log(data, sequence):
     for name, uid, count, size, *deps in fields["remove"]:
         pairs = dependencies(zip(deps[::4], deps[1::4], deps[2::4], deps[3::4], strict=True))
         removals.append(Part(name, uid, number(count), number(size), pairs))
-    return fields["add"], fields["detach"], removals
+    additions, detached = fields["add"], fields["detach"]
+    require(len({part.name for part in additions}) == len(additions), "duplicate addition name")
+    if kind == "detach":
+        require(
+            sorted(part.name for part in detached) == sorted(part.name for part in removals),
+            "detach name mismatch",
+        )
+    check_owners(additions + detached + removals)
+    return additions, detached, removals
