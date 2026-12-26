@@ -1,0 +1,725 @@
+#!/usr/bin/env python3
+"""Read-only end-of-test audit of a quiescent Keeper root and dedicated S3 bucket."""
+
+import argparse
+import os
+import re
+import sys
+import time
+import zlib
+from collections import defaultdict
+from dataclasses import replace
+from graphlib import TopologicalSorter
+
+import boto3
+from botocore import UNSIGNED
+from botocore.config import Config
+from kazoo.client import KazooClient
+
+from records import (
+    HEX,
+    KEY,
+    UID,
+    lines,
+    match,
+    number,
+    part_range,
+    read_log,
+    read_manifest,
+    read_part,
+    read_retired,
+    record,
+    require,
+)
+
+
+class KeeperSnapshot:
+    def __init__(self, client, root):
+        self.client = client
+        self.root = root
+        self.versions = {}
+        self.created = {}
+        self.absent = set()
+
+    def missing(self, path):
+        if self.client.exists(path) is not None:
+            return False
+        self.absent.add(path)
+        return True
+
+    def remember(self, path, stat):
+        require(stat is not None, f"node disappeared {path}")
+        version = stat.czxid, stat.mzxid, stat.pzxid, stat.cversion
+        require(self.versions.setdefault(path, version) == version, f"changed node {path}")
+
+    def children(self, path):
+        names, stat = self.client.get_children(path, include_data=True)
+        self.remember(path, stat)
+        require(stat.ephemeralOwner == 0, f"wrong Keeper lifetime for {path}")
+        return sorted(names)
+
+    def created_after_update(self, path, other):
+        created, _, _, _ = self.versions[path]
+        _, updated, _, _ = self.versions[other]
+        return created > updated
+
+    def get(self, path, *, ephemeral=False):
+        data, stat = self.client.get(path)
+        self.remember(path, stat)
+        require((stat.ephemeralOwner != 0) == ephemeral, f"wrong Keeper lifetime for {path}")
+        self.created[path] = stat.ctime / 1000
+        return data
+
+    def fields(self, path, *args, ephemeral=False, **kwargs):
+        return record(lines(self.get(path, ephemeral=ephemeral)), *args, **kwargs)
+
+    def verify(self):
+        self.client.sync(self.root)
+        for path in self.versions:
+            self.remember(path, self.client.exists(path))
+        for path in self.absent:
+            require(self.client.exists(path) is None, f"node appeared {path}")
+
+
+class Bucket:
+    def __init__(self, endpoint, bucket):
+        self.bucket = bucket
+        self.client = boto3.client(
+            "s3",
+            endpoint_url=endpoint,
+            region_name="us-east-1",
+            config=Config(signature_version=UNSIGNED, s3={"addressing_style": "path"}),
+        )
+
+    def read(self, key, size=None):
+        if size == 0:
+            return b""
+        options = {} if size is None else {"Range": f"bytes=0-{size - 1}"}
+        response = self.client.get_object(Bucket=self.bucket, Key=key, **options)
+        with response["Body"] as stream:
+            return stream.read()
+
+    def inventory(self):
+        objects = {}
+        uploads = {}
+        for op, group in (("list_objects_v2", "Contents"), ("list_multipart_uploads", "Uploads")):
+            truncated = True
+            for page in self.client.get_paginator(op).paginate(Bucket=self.bucket):
+                truncated = page["IsTruncated"]
+                entries = page.get(group, [])
+                if group == "Contents":
+                    require(page["KeyCount"] == len(entries), f"partial {op} page")
+                for item in entries:
+                    key = item["Key"]
+                    if group == "Contents":
+                        require(key not in objects, f"duplicate object {key}")
+                        objects[key] = (item["Size"], item["LastModified"], item["ETag"])
+                    else:
+                        upload = (key, item["UploadId"])
+                        require(upload not in uploads, f"duplicate upload {key}")
+                        uploads[upload] = item["Initiated"]
+            require(not truncated, f"incomplete {op}")
+        return objects, uploads
+
+
+def owner_of(key):
+    shard, incarnation, epoch, suffix, index = match(KEY, key)
+    return incarnation, f"{epoch}-{suffix}", number(index), int(shard, 16)
+
+
+def sequence(name, kind):
+    (suffix,) = match(rf"{kind}-([0-9]{{10,19}})", name)
+    seq = int(suffix)
+    require(seq < 1 << 63 and suffix == f"{seq:010d}", f"invalid {kind} sequence {name}")
+    return seq
+
+
+def validate_path(path):
+    require(path.startswith("/"), f"invalid Keeper path {path!r}")
+    for component in path.split("/")[1:]:
+        require(
+            component not in {"", ".", "..", "replicas", "dropped", "format"}
+            and not component.startswith(("table-", "dropping-", "recovering-", "abandoning-")),
+            f"invalid Keeper path {path!r}",
+        )
+
+
+class Audit:
+    def __init__(self, keeper, bucket, endpoints, prefix, gc_seconds, allow_waiting=False):
+        self.k = keeper
+        self.bucket = bucket
+        self.endpoints = endpoints
+        self.prefix = prefix
+        self.gc_seconds = gc_seconds
+        self.allow_waiting = allow_waiting
+        self.tables = {}
+        self.dropped = {}
+        self.reclaimable = {}
+        self.shards = {}
+        self.parts = {}
+        self.cleaning = set()
+        self.refs = {}
+        self.epochs = {}
+        self.root_ids = {}
+        self.errors = []
+
+    def identity(self, inc, fields):
+        require(
+            (fields["incarnation"], fields["root id"], fields["root"], number(fields["shards"]))
+            == (inc, self.root_ids[inc], self.k.root, self.shards[inc]),
+            f"identity mismatch for {inc}",
+        )
+
+    def check_reserved_children(self, path):
+        # These names let `ReplicatedMergeTree` mistake the directory for its own table.
+        for name in self.k.children(path):
+            if name in {"replicas", "dropped"}:
+                self.errors.append(f"reserved node {path}/{name}")
+
+    def registry(self):
+        self.check_reserved_children(self.k.root)
+        self.root_id = self.k.fields(f"{self.k.root}/id", {"root id": 1})["root id"]
+        match(HEX, self.root_id)
+        creating = f"{self.k.root}/creating"
+        for name in self.k.children(creating):
+            sequence(name, "create")
+            path = f"{creating}/{name}"
+            require(self.k.get(path, ephemeral=True) == b"", f"nonempty creation fence {path}")
+        for kind in ("tables", "dropped_tables"):
+            path = f"{self.k.root}/{kind}"
+            for inc in self.k.children(path):
+                match(HEX, inc)
+                require(inc not in self.tables, f"duplicate incarnation {inc}")
+                fields = self.k.fields(
+                    f"{path}/{inc}",
+                    dict.fromkeys(
+                        (
+                            "incarnation",
+                            "root id",
+                            "T",
+                            "object storage",
+                            "endpoint",
+                            "bucket",
+                            "prefix",
+                            "shards",
+                        ),
+                        1,
+                    ),
+                )
+                validate_path(fields["T"])
+                require(
+                    fields["object storage"] == "s3"
+                    and fields["endpoint"].rstrip("/") in self.endpoints
+                    and fields["bucket"] == self.bucket.bucket
+                    and fields["prefix"].rstrip("/") == self.prefix.rstrip("/"),
+                    f"wrong storage for {inc}",
+                )
+                require(fields["incarnation"] == inc, f"wrong registry incarnation {inc}")
+                match(HEX, fields["root id"])
+                self.root_ids[inc] = fields["root id"]
+                require(self.root_ids[inc] == self.root_id, f"registry identity mismatch {inc}")
+                self.tables[inc] = fields["T"]
+                self.shards[inc] = number(fields["shards"])
+                require(1 <= self.shards[inc] <= 256, "invalid shard count")
+                if kind == "dropped_tables":
+                    self.dropped[inc] = self.k.created[f"{path}/{inc}"]
+
+        # Dropped incarnations release their path even while GC still has work.
+        paths = [self.k.root + "/"]
+        paths.extend(table + "/" for inc, table in self.tables.items() if inc not in self.dropped)
+        paths.sort()
+        for parent, path in zip(paths, paths[1:]):
+            require(not path.startswith(parent), f"overlapping Keeper paths {parent} and {path}")
+
+        path = f"{self.k.root}/refs"
+        for owner in self.k.children(path):
+            match(UID, owner)
+            for referrer in self.k.children(f"{path}/{owner}"):
+                match(UID, referrer)
+                fields = self.k.fields(
+                    f"{path}/{owner}/{referrer}", {"incarnation": 1, "T": 1, "own blobs": 1, "own bytes": 1}
+                )
+                self.refs[(owner, referrer)] = (
+                    fields["incarnation"],
+                    fields["T"],
+                    number(fields["own blobs"]),
+                    number(fields["own bytes"]),
+                )
+
+    def register(self, inc, kind, part):
+        require(part.uid not in self.parts, f"duplicate uid {part.uid} in {kind}")
+        self.parts[part.uid] = inc, kind, part
+
+    def replicas(self, table, opened, closed):
+        owners = {}
+        for name in self.k.children(f"{table}/members"):
+            require(name not in {"dropped", "replicas"}, f"reserved replica name {name} in {table}")
+            path = f"{table}/members/{name}"
+            fields = self.k.fields(path, {"epoch": 1, "server": 1, "table uuid": 1})
+            for value in fields.values():
+                match(HEX, value)
+            require(fields["table uuid"] != "0" * 32, f"zero table uuid in {path}")
+            epoch = fields["epoch"]
+            if epoch not in opened and epoch not in closed:
+                self.errors.append(f"unknown epoch {epoch} in {path}")
+            if epoch in owners:
+                self.errors.append(f"duplicate replica for epoch {epoch} in {table}")
+            owners[epoch] = name, fields["server"]
+        for epoch in opened:
+            match(HEX, epoch)
+            path = f"{table}/epochs/{epoch}"
+            fields = self.k.fields(
+                path,
+                dict.fromkeys(("replica", "server", "host", "supported layout", "created"), 1),
+                repeated={"supported feature": 1},
+            )
+            match(HEX, fields["server"])
+            number(fields["created"], 63)
+            require(number(fields["supported layout"]) >= 1, f"unsupported layout in {path}")
+            if owners.get(epoch) != (fields["replica"], fields["server"]):
+                self.errors.append(f"wrong replica for {path}")
+            if "active" in self.k.children(path):
+                active = self.k.fields(f"{path}/active", {"server": 1}, ephemeral=True)
+                if active["server"] != fields["server"]:
+                    self.errors.append(f"wrong active server for {path}")
+        return set(owners)
+
+    def positions(self, inc, table):
+        positions = {}
+        in_use = set()
+        opened = set(self.k.children(f"{table}/epochs"))
+        path = f"{table}/closed_epochs"
+        recent = set(self.k.children(path))
+        fields = self.k.fields(path, {}, repeated={"epoch": 1})
+        compacted = {epoch for (epoch,) in fields["epoch"]}
+        require(len(compacted) <= 10000, f"too many compacted epochs in {table}")
+        require(not recent & compacted and len(compacted) == len(fields["epoch"]), f"duplicate closure in {table}")
+        for epoch in compacted:
+            match(HEX, epoch)
+        closed = recent | compacted
+        require(not opened & closed, f"epoch both open and closed in {table}")
+        self.epochs[inc] = opened | closed
+        registered = self.replicas(table, opened, closed)
+        for epoch in recent:
+            match(HEX, epoch)
+            fields = self.k.fields(f"{table}/closed_epochs/{epoch}", {"created": 1})
+            number(fields["created"], 63)
+        for epoch in opened:
+            path = f"{table}/epochs/{epoch}/position"
+            fields = self.k.fields(
+                path,
+                {"writes": 1, "applied": 1, "resolved": 4},
+                repeated={"in use": 1},
+            )
+            number(fields["writes"])
+            positions[path] = -1 if fields["applied"] == "-1" else number(fields["applied"], 63)
+            for value in fields["resolved"]:
+                number(value)
+            for (seq,) in fields["in use"]:
+                in_use.add(number(seq, 63))
+        recovery = self.k.fields(f"{table}/recovery", {"generation": 1, "state": 1, "position": 1})
+        require(
+            recovery == {"generation": "0", "state": "off", "position": "0"}, f"unsupported recovery mode {table}"
+        )
+        return positions, in_use, closed, registered
+
+    def read_entries(self, inc, table, closed, registered):
+        names = self.k.children(f"{table}/log")
+        entries = {}
+        closed_in_log = set()
+        for seq, name in sorted((sequence(name, "log"), name) for name in names):
+            path = f"{table}/log/{name}"
+            entry = read_log(self.k.get(path), seq)
+            if entry.epoch not in self.epochs[inc]:
+                self.errors.append(f"unknown log author {entry.epoch} in {path}")
+            elif entry.epoch in closed_in_log:
+                self.errors.append(f"write after closure of {entry.epoch} in {path}")
+
+            # An epoch can close itself. Only a retained entry proves
+            # where the closure falls in the log, even across a gap.
+            if seq == 0:
+                if entry.epoch not in closed:
+                    self.errors.append(f"open creation epoch {entry.epoch} in {path}")
+                if entry.epoch in registered:
+                    self.errors.append(f"registered creation epoch {entry.epoch} in {table}")
+                closed_in_log.add(entry.epoch)
+            if entry.closed is not None:
+                if entry.closed not in closed:
+                    self.errors.append(f"missing closure for {entry.closed} in {path}")
+                if entry.closed in closed_in_log:
+                    self.errors.append(f"repeated closure of {entry.closed} in {path}")
+                closed_in_log.add(entry.closed)
+            entries[seq] = entry
+        require(entries, f"missing log head for {table}")
+        return entries
+
+    def read_table(self, inc, table):
+        self.check_reserved_children(table)
+        marker = self.k.fields(
+            f"{table}/table-{inc}", dict.fromkeys(("incarnation", "root", "root id", "shards"), 1)
+        )
+        self.identity(inc, marker)
+        layout = self.k.fields(f"{table}/format", {"layout version": 1}, repeated={"feature": 1})
+        require(layout["layout version"] == "1" and not layout["feature"], f"unsupported table format {table}")
+        cleaning = self.k.fields(f"{table}/cleaning", {}, repeated={"uid": 1})
+        for (uid,) in cleaning["uid"]:
+            match(UID, uid)
+            self.cleaning.add((inc, uid))
+        ranges = defaultdict(list)
+        for kind in ("parts", "detached", "retired"):
+            for name in self.k.children(f"{table}/{kind}"):
+                path = f"{table}/{kind}/{name}"
+                data = self.k.get(path)
+                part = read_retired(data) if kind == "retired" else read_part(lines(data))
+                require(name == (part.name if kind == "parts" else part.uid), f"misnamed record {path}")
+                self.register(inc, kind, part)
+                if kind == "retired":
+                    self.reclaimable[part.uid] = self.k.created[path]
+                if kind == "parts":
+                    partition, start, end = part_range(name)
+                    ranges[partition].append((start, end, name))
+        voids = defaultdict(list)
+        for partition in self.k.children(f"{table}/block_numbers"):
+            fields = self.k.fields(f"{table}/block_numbers/{partition}", {"base": 1}, repeated={"void": 2})
+            number(fields["base"], 63)
+            for start, end in fields["void"]:
+                require(number(start, 63) <= number(end, 63), "invalid void range")
+                voids[partition].append((int(start), int(end)))
+        for partition, intervals in ranges.items():
+            intervals.sort()
+            for left, right in zip(intervals, intervals[1:]):
+                if left[1] >= right[0]:
+                    self.errors.append(f"overlap in {table} between {left} and {right}")
+            if partition.startswith("patch-"):
+                continue
+            # A merge can span a hole. Its endpoints still come from
+            # inputs that were present when the merge was selected.
+            voids[partition].sort(reverse=True)
+            for start, end, name in intervals:
+                for block in (start, end):
+                    while voids[partition] and voids[partition][-1][1] < block:
+                        voids[partition].pop()
+                    if voids[partition] and voids[partition][-1][0] <= block:
+                        self.errors.append(f"void ranges cover endpoint {block} of {table}/{name}")
+                        break
+
+        positions, in_use, closed, registered = self.positions(inc, table)
+        entries = self.read_entries(inc, table, closed, registered)
+        head = max(entries)
+        require(max(positions.values(), default=0) <= head, f"position above head in {table}")
+        # A joining replica with applied = -1 starts from its snapshot.
+        # It prevents new cleanup but cannot bring back a trimmed prefix.
+        low = min(positions.values(), default=head)
+        replay = min((pos for pos in positions.values() if pos >= 0), default=head)
+        # A join creates the epoch and position together. If this happened
+        # after the cleaning write, an entry could already have drained.
+        cleaning_low = min(
+            (
+                pos
+                for path, pos in positions.items()
+                if pos >= 0 or not self.k.created_after_update(path, f"{table}/cleaning")
+            ),
+            default=head,
+        )
+        if sum(seq > replay for seq in entries) != head - replay:
+            self.errors.append(f"log gap above {replay} in {table}")
+        if not in_use.issubset(entries):
+            self.errors.append(f"missing in-use log entries {in_use - entries.keys()} in {table}")
+        added = set()
+        names = set()
+        complete = True
+        previous = head + 1
+        for seq in reversed(entries):
+            complete = complete and seq + 1 == previous
+            previous = seq
+            entry = entries[seq]
+            for kind, group in (("parts", entry.additions), ("detached", entry.detached)):
+                for part in group:
+                    require(part.uid not in added, f"uid reused in log {part.uid}")
+                    added.add(part.uid)
+                    if kind == "parts":
+                        require(part.name not in names, f"name reused in log {part.name}")
+                        names.add(part.name)
+                    current = self.parts.get(part.uid)
+                    # A hole below the applied positions may have contained
+                    # the removal. A contiguous suffix needs no such guess.
+                    if not complete and seq <= replay and not current:
+                        continue
+                    if current and (current[1] == "remove" or (current[1] == "retired" and not complete)):
+                        require(
+                            current[0] == inc and current[2] == replace(part, metadata=None),
+                            f"inconsistent removal of {part.uid}",
+                        )
+                        # The addition still describes individual keys, even
+                        # when only a summary remains at the removal.
+                        self.parts[part.uid] = inc, current[1], part
+                    elif current != (inc, kind, part):
+                        self.errors.append(f"unexplained {kind} addition {part.uid} at {seq}")
+                    else:
+                        self.parts[part.uid] = inc, kind, part
+            for part in entry.removals:
+                require(part.uid not in added, f"removal before addition {part.uid}")
+                self.register(inc, "remove", part)
+                cleaning = (inc, part.uid) in self.cleaning
+                if seq <= (cleaning_low if cleaning else low) and seq not in in_use:
+                    self.reclaimable[part.uid] = self.k.created[f"{table}/log/log-{seq:010d}"]
+                elif cleaning:
+                    self.errors.append(f"cleaning undrained entry {seq} of {table}")
+        if complete and previous == 0:
+            for uid, (owner, _, _) in self.parts.items():
+                if owner == inc and uid not in added:
+                    self.errors.append(f"no addition for {uid} in complete log of {table}")
+
+    def references(self):
+        expected = {}
+        graph = TopologicalSorter()
+        for uid, (inc, kind, part) in self.parts.items():
+            graph.add(uid, *part.deps)
+            for owner, (source, count, size) in part.deps.items():
+                expected[owner, uid] = inc, self.tables[inc], count, size
+                if source != inc:
+                    self.errors.append(f"cross-table dependency {source}/{owner} of {uid}")
+                if owner in self.parts:
+                    location, _, record_owner = self.parts[owner]
+                    if (source, count, size) != (location, record_owner.count, record_owner.size):
+                        self.errors.append(f"owner metadata mismatch {source}/{owner}")
+                else:
+                    self.errors.append(f"missing dependency {source}/{owner} of {uid}")
+        graph.prepare()
+        for pair in expected.keys() | self.refs.keys():
+            if expected.get(pair) != self.refs.get(pair):
+                self.errors.append(
+                    f"reference mismatch {pair} expected {expected.get(pair)}, found {self.refs.get(pair)}"
+                )
+
+    def check_part(self, inc, part):
+        manifest = None
+        if part.manifest:
+            key, size = part.manifest
+            if self.prefix + key not in self.objects:
+                self.errors.append(f"missing manifest {key} of {part.uid}")
+                return
+            _, owner, index, _ = owner_of(key)
+            require(owner == part.uid or owner in part.deps, f"unknown manifest owner {owner}")
+            count = part.count if owner == part.uid else part.deps[owner][1]
+            require(index + 1 == count, f"manifest is not last {key}")
+            if owner != part.uid:
+                require(not part.count, f"own blobs with borrowed manifest {part.uid}")
+            manifest = self.bucket.read(self.prefix + key)
+            blobs = read_manifest(manifest, owner)
+            blobs.append((key, size, ""))
+        else:
+            blobs = part.blobs
+
+        if part.metadata["storage"] == "packed":
+            main = [(key, number(size)) for key, size, path in blobs if path == "data.packed"]
+            require(len(main) == 1, f"expected one data.packed for {part.uid}")
+            packed, length = main[0]
+            if int(part.metadata["head"][1]) > length:
+                self.errors.append(f"packed head outside data.packed for {part.uid}")
+            if part.small_files is not None:
+                size = len(part.small_files)
+                if self.prefix + packed in self.objects:
+                    content = self.bucket.read(self.prefix + packed, size)
+                else:
+                    content = None
+                if content != part.small_files:
+                    self.errors.append(f"packed small files mismatch for {part.uid}")
+        elif part.small_files is not None and manifest != part.small_files:
+            self.errors.append(f"manifest small files mismatch for {part.uid}")
+
+        owners = {}
+        seen = set()
+        sizes = defaultdict(int)
+        for key, size, _ in blobs:
+            require(key not in seen, f"duplicate blob {key} of {part.uid}")
+            seen.add(key)
+            source, owner, index, shard = owner_of(key)
+            require(source in self.shards and shard == self.shard(source, owner), f"invalid location {key}")
+            if owner == part.uid:
+                require(source == inc and index < part.count, f"invalid own key {key}")
+            else:
+                require(owners.setdefault(owner, source) == source, f"multiple incarnations of {owner}")
+                require(owner in part.deps and index < part.deps[owner][1], f"invalid dependency key {key}")
+            expected = number(size)
+            sizes[owner] += expected
+            if self.prefix + key not in self.objects:
+                self.errors.append(f"missing blob {key} of {part.uid}")
+            elif self.objects[self.prefix + key][0] != expected:
+                self.errors.append(f"size mismatch {key} of {part.uid}")
+        require(
+            owners == {uid: source for uid, (source, _, _) in part.deps.items()},
+            f"dependency list disagrees with keys of {part.uid}",
+        )
+        # A file written twice may leave a numbered object out of the
+        # manifest. The inventory still has to account for all its bytes.
+        if part.uid[33] == "m":
+            for dep, (_, _, size) in part.deps.items():
+                if sizes[dep] * 2 < size:
+                    self.errors.append(f"mutation {part.uid} uses under half the bytes of {dep}")
+
+    def shard(self, inc, uid):
+        return zlib.crc32(uid.encode()) % self.shards[inc]
+
+    def orphan(self, key, timestamp):
+        age = time.time() - timestamp
+        message = f"orphan {key} age={age:.1f}s"
+        if self.gc_seconds == 0 or age > self.gc_seconds or age < 0:
+            self.errors.append(message)
+        else:
+            print("pending", message)
+
+    def read_markers(self):
+        self.unregistered = set()
+        for path in self.objects:
+            key = path.removeprefix(self.prefix)
+            marker = re.fullmatch(rf"recovery/({HEX})/table", key)
+            if not path.startswith(self.prefix) or not marker:
+                continue
+            inc = marker[1]
+            fields = record(
+                lines(self.bucket.read(path)),
+                dict.fromkeys(("incarnation", "T", "root", "root id", "shards", "created"), 1),
+            )
+            number(fields["created"], 63)
+            if inc not in self.tables:
+                table = fields["T"]
+                validate_path(table)
+                if not self.k.missing(f"{table}/table-{inc}") or not self.k.missing(f"{table}/dropping-{inc}"):
+                    self.errors.append(f"missing registry entry for {inc}")
+                    continue
+                match(HEX, fields["root id"])
+                self.root_ids[inc] = fields["root id"]
+                self.shards[inc] = number(fields["shards"])
+                require(1 <= self.shards[inc] <= 256, "invalid shard count")
+                self.unregistered.add(inc)
+            else:
+                require(fields["T"] == self.tables[inc], f"wrong table path for {key}")
+            self.identity(inc, fields)
+
+    def check_keys(self, uploads):
+        present = defaultdict(set)
+        sizes = defaultdict(int)
+        data = set()
+        other_objects = set()
+        refs = {owner for owner, _ in self.refs}
+        for path, (size, modified, _) in self.objects.items():
+            key = path.removeprefix(self.prefix)
+            timestamp = modified.timestamp()
+            if path.startswith(self.prefix):
+                if re.fullmatch(rf"recovery/{HEX}/table", key):
+                    continue
+                # Count even an unexpected object below an incarnation.
+                # A lone table marker can precede an interrupted `CREATE`.
+                path_parts = key.split("/", 2)
+                if len(path_parts) == 3:
+                    other_objects.add(path_parts[1])
+                if re.fullmatch(KEY, key):
+                    inc, uid, index, shard = owner_of(key)
+                    data.add(inc)
+                    if inc in self.epochs and uid[:32] not in self.epochs[inc]:
+                        self.errors.append(f"unknown epoch {inc}/{uid[:32]} for {path}")
+                        continue
+                    if inc in self.shards and shard == self.shard(inc, uid):
+                        if inc in self.dropped:
+                            timestamp = max(timestamp, self.dropped[inc])
+                        if inc in self.unregistered:
+                            continue
+                        if uid in self.parts and self.parts[uid][0] == inc and index < self.parts[uid][2].count:
+                            present[inc, uid].add(index)
+                            sizes[inc, uid] += size
+                            continue
+            self.orphan(path, timestamp)
+        for inc in sorted(self.unregistered):
+            if inc not in other_objects and self.root_ids[inc] == self.root_id:
+                print(f"unfinished CREATE {inc}")
+            else:
+                print(f"waiting {inc} for recovery or release")
+                if not self.allow_waiting:
+                    self.errors.append(f"unexpected waiting incarnation {inc}")
+        for inc in self.dropped:
+            if inc in data and f"{self.prefix}recovery/{inc}/table" not in self.objects:
+                self.errors.append(f"early table marker removal for {inc}")
+        for (key, upload), initiated in uploads.items():
+            self.orphan(f"multipart {key} {upload}", initiated.timestamp())
+
+        for uid, (inc, kind, part) in self.parts.items():
+            if self.gc_seconds and uid in self.reclaimable and uid not in refs and present[inc, uid]:
+                age = time.time() - self.reclaimable[uid]
+                if age > self.gc_seconds or age < 0:
+                    self.errors.append(f"reclaimable {kind} {inc}/{uid} record age={age:.1f}s")
+            cleaning = (inc, uid) in self.cleaning
+            if cleaning and (kind in ("parts", "detached") or uid in refs):
+                self.errors.append(f"cleaning protected uid {uid}")
+            if not cleaning and len(present[inc, uid]) != part.count:
+                # Avoid enumerating an untrusted count from a removal.
+                index = next(i for i in range(len(present[inc, uid]) + 1) if i not in present[inc, uid])
+                self.errors.append(
+                    f"missing blob {inc}/{uid} index={index}, found {len(present[inc, uid])}/{part.count}"
+                )
+            elif not cleaning and sizes[inc, uid] != part.size:
+                self.errors.append(f"wrong total bytes for {inc}/{uid}")
+            if part.metadata is not None and not cleaning:
+                self.check_part(inc, part)
+
+    def run(self):
+        self.objects, uploads = self.bucket.inventory()
+        self.k.client.sync(self.k.root)
+        self.registry()
+        self.read_markers()
+        for inc, table in self.tables.items():
+            key = f"{self.prefix}recovery/{inc}/table"
+            if inc in self.dropped:
+                dropping = f"{table}/dropping-{inc}"
+                require(self.k.missing(dropping), f"unfinished table drop {dropping}")
+                if not self.k.missing(f"{table}/table-{inc}"):
+                    self.errors.append(f"live marker for dropped incarnation {inc} in {table}")
+            else:
+                self.read_table(inc, table)
+                if key not in self.objects:
+                    self.errors.append(f"missing table marker {key}")
+        self.references()
+        self.check_keys(uploads)
+        require((self.objects, uploads) == self.bucket.inventory(), "object inventory changed during audit")
+        self.k.verify()
+        print(
+            f"tables={len(self.tables)} parts={len(self.parts)} refs={len(self.refs)} "
+            f"objects={len(self.objects)} uploads={len(uploads)} errors={len(self.errors)}"
+        )
+        for error in sorted(self.errors):
+            print(error)
+        return int(bool(self.errors))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", default="/clickhouse/shared_merge_tree")
+    parser.add_argument("--prefix", default=os.environ.get("SMT_DISK_PREFIX", ""))
+    parser.add_argument("--gc-seconds", type=int, default=0)
+    parser.add_argument(
+        "--allow-waiting", action="store_true", help="allow unregistered markers without a Keeper table"
+    )
+    args = parser.parse_args()
+    require(args.gc_seconds >= 0, "negative GC interval")
+    validate_path(args.root)
+    prefix = args.prefix.rstrip("/") + "/" if args.prefix else ""
+    endpoint = os.environ["SMT_BACKEND_ENDPOINT"].rstrip("/")
+    endpoints = {endpoint, os.environ["SMT_S3_ENDPOINT"].rstrip("/")}
+    hosts = os.environ["SMT_KEEPER_ENDPOINTS"] + os.environ["SMT_KEEPER_ROOT"].rstrip("/")
+    client = KazooClient(hosts=hosts)
+    try:
+        client.start(timeout=10)
+        keeper = KeeperSnapshot(client, args.root)
+        bucket = Bucket(endpoint, os.environ["SMT_BUCKET"])
+        return Audit(keeper, bucket, endpoints, prefix, args.gc_seconds, args.allow_waiting).run()
+    finally:
+        client.stop()
+        client.close()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as error:
+        print(f"incomplete audit ({type(error).__name__}) {error}", file=sys.stderr)
+        sys.exit(2)

@@ -592,9 +592,9 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
                     }
                 }
 
-                if (StorageReplicatedMergeTree * table_replicated_merge_tree = castStorage<StorageReplicatedMergeTree>(table, DeferredTable::Skip).get())
+                if (IReplicatedMergeTree * table_replicated_merge_tree = castStorage<IReplicatedMergeTree>(table, DeferredTable::Skip).get())
                 {
-                    StorageReplicatedMergeTree::ReplicatedStatus status;
+                    ReplicatedTableStatus status;
                     table_replicated_merge_tree->getStatus(status, false);
 
                     calculateMaxAndSum(max_queue_size, sum_queue_size, status.queue.queue_size);

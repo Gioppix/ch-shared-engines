@@ -1,0 +1,9 @@
+format version: 1
+uid: 0123456789abcdef0123456789abcdef-i1
+blob: 05/01230123012301230123012301230123/0123456789abcdef0123456789abcdef/i1/0	100	x.bin
+file: count.txt	3
+file: columns.txt	4
+
+10
+a
+b

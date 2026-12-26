@@ -1,0 +1,72 @@
+# Auditing `SharedMergeTree` test data
+
+Run [reconcile.py](reconcile.py) after each case, including a failed case, before teardown. Stop new writes, heal any partitions and keep Keeper and the bucket available. Use a dedicated test root and a dedicated bucket. The checker reads the whole bucket, including keys outside the disk prefix. A bucket shared with another storage policy will report that policy’s files as orphans.
+
+## Running the checker
+
+Use Python 3.10 or later with `kazoo` and `boto3`. For example, from the repository root, install the tested versions and run the offline regression checks.
+
+```sh
+python3 -m pip install --target tmp/smt/reconciler/deps kazoo==2.10.0 boto3==1.45.8
+export PYTHONPATH="$PWD/tmp/smt/reconciler/deps"
+python3 tests/shared_merge_tree/check_reconciler.py
+```
+
+Have the test harness supply these environment variables. Set the executable as the teardown hook, or run `tests/shared_merge_tree/reconcile.py` directly while the services are still up. It never writes to either service and uses unsigned S3 requests. Use only isolated test endpoints.
+
+| Variable | Meaning |
+| --- | --- |
+| `SMT_KEEPER_ENDPOINTS` | Comma-separated Keeper hosts and ports for a single ensemble. |
+| `SMT_KEEPER_ROOT` | Connection chroot, normally `/`. The registry root within it defaults to `/clickhouse/shared_merge_tree`. Override it with `--root`. |
+| `SMT_BACKEND_ENDPOINT` | Direct S3 URL to audit, bypassing any fault injection proxy. |
+| `SMT_S3_ENDPOINT` | S3 URL used by the server. The registry must match this URL or the backend. The checker never follows an endpoint read from Keeper. |
+| `SMT_BUCKET` | Dedicated bucket shared by all tables under the registry root. |
+| `SMT_DISK_PREFIX` | Optional common key prefix, empty by default. Override with `--prefix`. |
+
+To test the checker itself, give [check_live.py](check_live.py) a fresh disposable cluster with the same environment variables and an empty bucket.
+
+```sh
+export SMT_DISK_PREFIX=smt
+python3 tests/shared_merge_tree/check_live.py --disposable
+python3 tests/shared_merge_tree/reconcile.py
+```
+
+The fixture writes synthetic records, deletes objects and injects inconsistent metadata. It reserves `/audit` and `/clickhouse/shared_merge_tree` within the chroot. It leaves the final state available for the teardown hook. Discard the cluster after the run.
+
+## Interpreting a result
+
+- **Exit 0.** No violations in the observed inventory. By default any orphan fails. With `--gc-seconds N` an orphan no older than `N` seconds is printed as `pending`. Age uses the object's last modification time or the upload initiation time and the test host clock. For data in a dropped table, the interval starts at the later of the drop and object creation. Use synchronized test services.
+- **Exit 1.** At least one violation was found. Examples include a missing object, a size mismatch, a stale reference, a log gap above the lowest required position, conflicting part records or an unknown epoch. Missing data never gets a grace period.
+- **Exit 2.** The inventory could not be established. Examples include an unsupported layout, malformed record, unfinished drop, missing node or a changed inventory. Preserve the failure and rerun after resolving its cause. Both nonzero statuses must fail the test.
+
+An interrupted `CREATE` can leave a single S3 `table` object outside both registries. If its root id matches and there are no other objects under this incarnation, the checker prints `unfinished CREATE`. This is informational. A different root id or additional objects make the incarnation `waiting`, which fails the audit. Only cases that deliberately leave such data may use `--allow-waiting`. This excludes the waiting incarnation's data from reconciliation. Unregistered and dropped incarnations fail if either `table-<incarnation>` or `dropping-<incarnation>` exists in Keeper. A new incarnation can use the same path.
+
+The checker lists `<root>/creating`. Each fence must be an empty ephemeral node named `create-<number>` with the padding used for sequential nodes. An inventory alone cannot tell whether Keeper assigned that name or the client chose it.
+
+An `unfinished CREATE` notice may persist across audits. Time alone never makes it safe to remove a marker left after a lost reply.
+
+An object of a registered table must come from a known epoch, even if the object is new. Each retained log entry also needs an open or proven closed author. Entry zero has a fresh, closed author and its first fence id. A `close epoch` entry additionally requires proof that its target is closed. The checker recognizes both individual and compacted closure records.
+
+An epoch can close itself. A retained closure rules out later entries by that author and a second closure of the same epoch, even across a gap in the retained log. A closure proof by itself cannot establish this order. The author of entry zero never joins and cannot appear in `members`.
+
+With a positive `--gc-seconds`, the checker also reports objects of unreferenced retired parts and drained removals whose Keeper record is older than the window. An open epoch at `applied: -1` prevents draining. A removal must be applied by every open epoch and absent from every `in use` list. A reference or pin may have gone away recently, so this check can flag a slow test that has just released its last reader. Give the cleaner a full interval after releasing readers before testing for delayed reclamation. Establishing eventual progress requires repeated observations.
+
+A join can start after a cleaner has already recorded a removal in `cleaning`. The two nodes created together at join are the epoch and its position. If the position's `czxid` is greater than the last `mzxid` of `cleaning`, a position of `-1` does not invalidate the earlier drain. A later rewrite of `cleaning` can obscure this order. The audit then fails conservatively. An explicit `in use` pin always protects its entry.
+
+The checker reads `<root>/tables`, `<root>/dropped_tables` and `T/members`. Each open epoch must match exactly one registration by replica name and server UUID. The names `dropped` and `replicas` are reserved. A registered replica can retain its last closed epoch. A closed epoch need not have a registration, and a table can have no replicas. The checker requires a nonzero table UUID but cannot compare it with a local table that may no longer exist.
+
+The checker rejects overlapping live table and registry paths. It also checks for components reserved by the protocol and for children called `replicas` or `dropped` directly under a live table or the registry root. These names can cause an older server to treat the directory as a `ReplicatedMergeTree` table. The checker does not scan unrelated ancestors or other engines' directories.
+
+The registration, epoch and position must persist across session expiry. If `active` exists it must be ephemeral and name the same server. The checker verifies the session owner field on the same read as the record. A server may support a newer layout or extra features while the table still uses layout 1.
+
+## Scope
+
+[records.py](records.py) implements the version 1 records needed for the audit independently of the engine. Recovery must be `off` and there are no optional table features. A reference across tables fails the audit. Every assigned blob number counts, even when a file was rewritten and the earlier object no longer occurs in the manifest. Only the exact retired or removed uids listed in `cleaning` may be partly deleted. References and undrained log entries still protect their objects.
+
+A retained addition supplies the full immutable part record, including individual blob sizes or a manifest. The checker compares it with the live or detached record. It verifies log-only `small files` against the manifest bytes or the packed object's prefix. A later removal or retirement keeps the size checks until cleaning starts. After the addition is trimmed, a removal alone gives only a count and total size. The half-of-owner-bytes rule assumes that merges write new blobs and only mutations borrow blobs among uids of kind `m`.
+
+When the log is complete from entry zero, every recorded part and removal must have an addition. A trimmed log must contain the head, each pinned entry and all entries after the lowest nonnegative applied position. A joining epoch at `-1` provides no evidence about the start of the retained log.
+
+Live parts of the same partition must have disjoint ranges. A merge can span a void block. Neither endpoint of a live part may be void, even for zero rows. The endpoint check excludes patch partitions until lightweight updates define their void ranges. Checking row membership inside a wider range needs the row history.
+
+The checker compares two S3 inventories and rechecks the creation, data and child transaction ids and child versions of the Keeper nodes it read. This detects changes during an audit but cannot create an atomic cross-service snapshot. The audit excludes deduplication tokens, mutation state and empty `refs/<owner>` directories. Bulk data checksums, row history and recovery after loss of Keeper require separate tests. A successful audit cannot rule out a transient missing blob that was restored before inspection.

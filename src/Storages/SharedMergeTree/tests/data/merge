@@ -1,0 +1,25 @@
+format version: 1
+type: merge
+epoch: 0123456789abcdef0123456789abcdef
+id: 0123456789abcdef0123456789abcdef-m0
+resolved: 3	0	0	0
+replica: r1
+created: 1
+remove: all_1_1_0	0123456789abcdef0123456789abcdef-i1	2	295
+remove: all_2_2_0	0123456789abcdef0123456789abcdef-i2	1	80
+add: all_1_2_1
+uid: 0123456789abcdef0123456789abcdef-m0
+name: all_1_2_1
+rows: 10
+bytes: 100
+uncompressed bytes: 200
+metadata version: 0
+checksum: 0123456789ABCDEF0123456789ABCDEF
+created: 1
+storage: packed
+head: 8	16
+own blobs: 1
+blob: 07/01230123012301230123012301230123/0123456789abcdef0123456789abcdef/m0/0	100	data.packed
+own bytes: 100
+
+x-test: merging

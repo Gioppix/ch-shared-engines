@@ -1,0 +1,186 @@
+#pragma once
+
+#include <Common/VectorWithMemoryTracking.h>
+#include <base/types.h>
+
+#include <array>
+#include <optional>
+#include <string_view>
+
+
+namespace DB::SharedMergeTree
+{
+
+/// The counters for inserts, updates, merges and clones advance independently, in this order.
+using Resolved = std::array<UInt64, 4>;
+
+/// Keep the entire optional line, including any field separators and escapes we do not understand.
+using Extensions = VectorWithMemoryTracking<String>;
+
+void checkKeeperPath(std::string_view path);
+
+struct AttemptID
+{
+    String epoch;
+    char kind = 0;
+    UInt64 counter = 0;
+
+    static AttemptID parse(std::string_view text);
+    String toString() const;
+    bool isFence() const
+    {
+        return kind == 'f';
+    }
+
+    /// The key is relative to the disk prefix.
+    String blobKey(std::string_view incarnation, UInt64 shards, UInt64 number) const;
+};
+
+struct RootID
+{
+    String root_id;
+    Extensions extensions;
+};
+
+struct TableMarker
+{
+    String incarnation;
+    String root;
+    String root_id;
+    UInt64 shards = 0;
+    Extensions extensions;
+};
+
+struct RegistryEntry
+{
+    String table_path;
+    String incarnation;
+    String root_id;
+    String object_storage;
+    String endpoint;
+    String bucket;
+    String prefix;
+    UInt64 shards = 0;
+    Extensions extensions;
+};
+
+struct TableObject
+{
+    String incarnation;
+    String table_path;
+    String root;
+    String root_id;
+    UInt64 shards = 0;
+    Int64 created = 0;
+    Extensions extensions;
+};
+
+struct Format
+{
+    UInt64 layout_version = 1;
+    VectorWithMemoryTracking<String> features;
+    Extensions extensions;
+};
+
+struct Recovery
+{
+    UInt64 generation = 0;
+    String state = "off";
+    Int64 position = 0;
+    Extensions extensions;
+};
+
+struct Epoch
+{
+    String replica;
+    String server;
+    String host;
+    UInt64 supported_layout = 1;
+    VectorWithMemoryTracking<String> supported_features;
+    Int64 created = 0;
+    Extensions extensions;
+};
+
+struct Replica
+{
+    String epoch;
+    String server;
+    String table_uuid;
+    Extensions extensions;
+};
+
+struct Active
+{
+    String server;
+    Extensions extensions;
+};
+
+struct ClosedEpochs
+{
+    VectorWithMemoryTracking<String> epochs;
+    Extensions extensions;
+};
+
+struct ClosedEpoch
+{
+    Int64 created = 0;
+    Extensions extensions;
+};
+
+struct Position
+{
+    UInt64 writes = 0;
+    Int64 applied = -1;
+    VectorWithMemoryTracking<Int64> in_use;
+    Resolved resolved{};
+    Extensions extensions;
+};
+
+struct Token
+{
+    String name;
+    String uid;
+    Int64 block = 0;
+    Extensions extensions;
+};
+
+struct BlockRange
+{
+    Int64 first = 0;
+    Int64 last = 0;
+};
+
+struct BlockNumbers
+{
+    Int64 base = 0;
+    VectorWithMemoryTracking<BlockRange> void_ranges;
+    Extensions extensions;
+};
+
+struct Mutations
+{
+    UInt64 next = 0;
+    Extensions extensions;
+};
+
+struct Reference
+{
+    String incarnation;
+    String table_path;
+    UInt64 own_blobs = 0;
+    UInt64 own_bytes = 0;
+    Extensions extensions;
+};
+
+struct Cleaning
+{
+    VectorWithMemoryTracking<String> uids;
+    Extensions extensions;
+};
+
+/// The record type is determined by the Keeper path or object key. Both directions
+/// enforce the same constraints, including on records supplied by a local writer.
+template <typename T> T parseRecord(std::string_view text);
+template <typename T> String serializeRecord(const T & record);
+
+}

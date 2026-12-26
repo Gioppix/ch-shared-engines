@@ -1,0 +1,10 @@
+format version: 1
+type: create
+epoch: 0123456789abcdef0123456789abcdef
+id: 0123456789abcdef0123456789abcdef-f0
+resolved: 0	0	0	0
+replica: r1
+created: 1
+metadata: metadata format version: 1\nprimary key: x\n
+columns: columns format version: 1\n1 columns:\n`x` UInt64\n
+metadata version: 0
