@@ -3,8 +3,10 @@
 3000	4498500	10
 0	300
 1	300
+only the head is in the cache	1	1
 8192	8388608
 500	512000
+only the head is in the cache, encrypted	1	1
 8192	8388608
 8192	8388608
 one request for each archive	1

@@ -51,6 +51,9 @@ SELECT count(), sum(k), uniqExact(s) FROM t_separate;
 SELECT count(), sum(k), uniqExact(s) FROM t_long_index;
 SELECT s, count() FROM t_head GROUP BY s ORDER BY s LIMIT 2 SETTINGS force_optimize_projection = 1, optimize_use_projections = 1;
 
+-- The test runner randomizes whether the cache is used.
+SET enable_filesystem_cache = 1, read_from_filesystem_cache_if_exists_otherwise_bypass_cache = 0;
+
 -- About 8 MiB of data that cannot be compressed.
 CREATE TABLE t_cached (k UInt64, s String) ENGINE = MergeTree ORDER BY k
 SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_bytes_for_wide_part = '1T',
@@ -59,11 +62,19 @@ SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', mi
 INSERT INTO t_cached SELECT number, randomString(1024) FROM numbers(8192) SETTINGS enable_filesystem_cache_on_write_operations = 0;
 DETACH TABLE t_cached;
 ATTACH TABLE t_cached SETTINGS log_comment = 'packed_part_head: cached';
+
+-- The cache downloads the rest of a segment in the background, which the counters of the query do not have. So check how far its
+-- segments go. An encrypted file begins with a header of 64 bytes.
+SELECT 'only the head is in the cache', count() > 0, max(file_segment_range_end) < 65536 + 64
+FROM system.filesystem_cache
+WHERE cache_path IN (
+    SELECT arrayJoin(cache_paths) FROM system.remote_data_paths
+    WHERE endsWith(local_path, '/data.packed')
+        AND position(local_path, (SELECT toString(uuid) FROM system.tables WHERE database = currentDatabase() AND name = 't_cached')) > 0);
 SELECT count(), sum(length(s)) FROM t_cached;
 
 -- About 500 KiB. Such a part is read as a whole if there is a filesystem cache, so the query finds it there. Other tests cannot
 -- evict it, because the cache belongs to this test.
-SET enable_filesystem_cache = 1, read_from_filesystem_cache_if_exists_otherwise_bypass_cache = 0;
 CREATE TABLE t_cached_small (k UInt64, s String) ENGINE = MergeTree ORDER BY k
 SETTINGS disk = disk(type = cache, name = '06446_packed_part_head', disk = 's3_disk', path = '06446_packed_part_head/', max_size = '256Mi'),
     min_bytes_for_full_part_storage = '1T', min_bytes_for_wide_part = '1T',
@@ -87,6 +98,13 @@ DETACH TABLE t_encrypted;
 DETACH TABLE t_encrypted_cached;
 ATTACH TABLE t_encrypted SETTINGS log_comment = 'packed_part_head: encrypted';
 ATTACH TABLE t_encrypted_cached SETTINGS log_comment = 'packed_part_head: encrypted, cached';
+
+SELECT 'only the head is in the cache, encrypted', count() > 0, max(file_segment_range_end) < 65536 + 64
+FROM system.filesystem_cache
+WHERE cache_path IN (
+    SELECT arrayJoin(cache_paths) FROM system.remote_data_paths
+    WHERE endsWith(local_path, '/data.packed')
+        AND position(local_path, (SELECT toString(uuid) FROM system.tables WHERE database = currentDatabase() AND name = 't_encrypted_cached')) > 0);
 SELECT count(), sum(length(s)) FROM t_encrypted;
 SELECT count(), sum(length(s)) FROM t_encrypted_cached;
 
@@ -109,7 +127,7 @@ SELECT 'requests of the first query', ProfileEvents['S3GetObject']
 FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment = 'packed_part_head: cached small, query';
 
 -- One request for the head and one for `format_version.txt`. With a cache the header of each encrypted file is a request of its own.
-SELECT log_comment, ProfileEvents['S3GetObject'] <= 4, ProfileEvents['ReadBufferFromS3Bytes'] <= 65536 + 1000
+SELECT log_comment, ProfileEvents['S3GetObject'] <= if(log_comment LIKE '%cached', 3, 2), ProfileEvents['ReadBufferFromS3Bytes'] <= 65536 + 1000
 FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE 'packed_part_head: encrypted%' ORDER BY log_comment;
 
 DROP TABLE t_head;
