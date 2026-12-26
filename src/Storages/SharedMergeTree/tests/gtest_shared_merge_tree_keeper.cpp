@@ -1,4 +1,5 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -680,6 +681,134 @@ TEST_F(SharedMergeTreeKeeperTest, ReconnectRequiresEphemeralOwner)
     zk->create(path, serializeRecord(Active{String(32, 'f'), {}}), zkutil::CreateMode::Ephemeral);
     EXPECT_THROW(table.reconnect(*zk, joined), Exception);
     EXPECT_EQ(parseRecord<Active>(zk->get(path)).server, String(32, 'f'));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, ReconnectsShareKeeperBackoff)
+{
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    using Result = SharedMergeTreeKeeper::ReconnectResult;
+    auto pause = SharedMergeTreeKeeperBackoff::get("default");
+    ASSERT_EQ(pause, SharedMergeTreeKeeperBackoff::get(*zk));
+
+    auto reservation = reserve();
+    auto other = anotherTable("/other", reservation);
+    other.createTable(*zk, createEntry(), reservation);
+    auto second = owner;
+    second.epoch = other.newEpoch();
+    auto joined_second = other.join(*zk, second, record, JoinMode::Create);
+    zk->remove(table.activePath(owner.epoch));
+    zk->remove(other.activePath(second.epoch));
+
+    /// Also clear a pause left by a previous test of the default cluster.
+    ASSERT_TRUE(pause->tryStart(Clock::now() + 60s).run([] { return true; }));
+    const auto before = Clock::now();
+    keeper->first_path = table.epochPath(owner.epoch);
+    keeper->before_read = [&]
+    {
+        keeper->reject_multi = true;
+    };
+    auto first = pause->tryStart();
+    ASSERT_EQ(first.remainingPauseMs(), 0);
+    EXPECT_THROW(first.run([&] { return table.reconnect(*zk, joined) == Result::Active; }), Coordination::Exception);
+    auto another = SharedMergeTreeKeeperBackoff::get("default");
+    EXPECT_GE(another->tryStart(before).remainingPauseMs(), 1000);
+    EXPECT_FALSE(zk->exists(other.activePath(second.epoch)));
+
+    const auto after = Clock::now() + 1s;
+    auto retry = pause->tryStart(after);
+    ASSERT_EQ(retry.remainingPauseMs(), 0);
+    EXPECT_GT(another->tryStart(after).remainingPauseMs(), 0);
+    ASSERT_TRUE(retry.run([&] { return table.reconnect(*zk, joined) == Result::Active; }));
+    auto next = another->tryStart(after);
+    ASSERT_EQ(next.remainingPauseMs(), 0);
+    ASSERT_TRUE(next.run([&] { return other.reconnect(*zk, joined_second) == Result::Active; }));
+    EXPECT_TRUE(zk->exists(table.activePath(owner.epoch)));
+    EXPECT_TRUE(zk->exists(other.activePath(second.epoch)));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, KeeperBackoffGrowsOncePerPause)
+{
+    using namespace std::chrono_literals;
+    auto pause = SharedMergeTreeKeeperBackoff::get("growing");
+    auto now = std::chrono::steady_clock::now();
+    pause->reportIfRefused(Coordination::Error::ZCONNECTIONLOSS, now);
+    ASSERT_EQ(pause->tryStart(now).remainingPauseMs(), 0);
+    for (const auto delay : {1s, 2s, 4s, 8s, 16s, 32s, 60s, 60s})
+    {
+        pause->reportIfRefused(Coordination::Error::ZOUTOFMEMORY, now);
+        pause->reportIfRefused(Coordination::Error::ZOUTOFMEMORY, now + 500ms);
+        EXPECT_EQ(pause->tryStart(now).remainingPauseMs(), delay.count() * 1000);
+        now += delay;
+        EXPECT_EQ(pause->tryStart(now - 1ns).remainingPauseMs(), 1);
+        EXPECT_EQ(pause->tryStart(now).remainingPauseMs(), 0);
+    }
+    ASSERT_TRUE(pause->tryStart(now).run([] { return true; }));
+    pause->reportIfRefused(Coordination::Error::ZOUTOFMEMORY, now);
+    EXPECT_EQ(pause->tryStart(now).remainingPauseMs(), 1000);
+    ASSERT_TRUE(pause->tryStart(now + 1s).run([] { return true; }));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, KeeperBackoffReturnsAbandonedProbe)
+{
+    using namespace std::chrono_literals;
+    auto pause = SharedMergeTreeKeeperBackoff::get("abandoned");
+    const auto now = std::chrono::steady_clock::now();
+    auto late = pause->tryStart(now);
+    pause->reportIfRefused(Coordination::Error::ZOUTOFMEMORY, now);
+    EXPECT_TRUE(late.run([] { return true; }));
+    EXPECT_EQ(pause->tryStart(now).remainingPauseMs(), 1000);
+    {
+        auto abandoned = pause->tryStart(now + 1s);
+        ASSERT_EQ(abandoned.remainingPauseMs(), 0);
+        EXPECT_GT(pause->tryStart(now + 1s).remainingPauseMs(), 0);
+    }
+    auto lost = pause->tryStart(now + 1s);
+    ASSERT_EQ(lost.remainingPauseMs(), 0);
+    EXPECT_THROW(lost.run([]() -> bool
+    {
+        throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS);
+    }), Coordination::Exception);
+    EXPECT_FALSE(pause->tryStart(now + 1s).run([] { return false; }));
+    auto delayed = pause->tryStart(now + 1s);
+    ASSERT_EQ(delayed.remainingPauseMs(), 0);
+    pause->reportIfRefused(Coordination::Error::ZOUTOFMEMORY, now + 1s);
+    EXPECT_TRUE(delayed.run([] { return true; }));
+    EXPECT_EQ(pause->tryStart(now + 1s).remainingPauseMs(), 2000);
+    ASSERT_TRUE(pause->tryStart(now + 3s).run([] { return true; }));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, AllocationAndCommitReportKeeperMemoryLimit)
+{
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    const auto pause = SharedMergeTreeKeeperBackoff::get(*zk);
+    auto resume = [&]
+    {
+        return pause->tryStart(Clock::now() + 60s).run([] { return true; });
+    };
+    ASSERT_TRUE(resume());
+    ASSERT_NE(pause, SharedMergeTreeKeeperBackoff::get("zookeeper"));
+
+    auto before = Clock::now();
+    keeper->reject_multi = true;
+    EXPECT_THROW(allocate(), Coordination::Exception);
+    EXPECT_GE(pause->tryStart(before).remainingPauseMs(), 1000);
+    ASSERT_TRUE(resume());
+
+    auto insert = allocate();
+    before = Clock::now();
+    keeper->reject_multi = true;
+    EXPECT_THROW(allocate(), Coordination::Exception);
+    EXPECT_GE(pause->tryStart(before).remainingPauseMs(), 1000);
+    ASSERT_TRUE(resume());
+
+    before = Clock::now();
+    keeper->reject_multi = true;
+    ASSERT_NO_FATAL_FAILURE(expectUnknown(*insert));
+    EXPECT_GE(pause->tryStart(before).remainingPauseMs(), 1000);
+    EXPECT_EQ(insert->resolve(*zk), std::nullopt);
+    ASSERT_TRUE(resume());
 }
 
 TEST_F(SharedMergeTreeKeeperTest, ReconnectReportsKeeperMemoryLimit)
