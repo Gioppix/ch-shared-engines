@@ -583,6 +583,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_alter_pause_before_commit) \
     PAUSEABLE_ONCE(smt_mutation_pause_before_commit) \
     REGULAR(smt_forget_done_mutations_early) \
+    PAUSEABLE_ONCE(smt_snapshot_pause_after_parts) \
     REGULAR(smt_merge_resolve_fail) \
     REGULAR(smt_merge_memory_limit) \
     REGULAR(smt_merge_lose_rows) \

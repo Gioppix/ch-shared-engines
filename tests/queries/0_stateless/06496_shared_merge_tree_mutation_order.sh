@@ -22,7 +22,7 @@ function disable_failpoints()
 {
     for name in smt_mutation_pause_before_commit smt_insert_pause_before_commit mt_mutate_task_pause_in_prepare \
         smt_commit_merge_mutate_zk_fail_after_op smt_commit_merge_mutate_zk_fail_before_op \
-        smt_forget_done_mutations_early; do
+        smt_forget_done_mutations_early smt_snapshot_pause_after_parts; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
     rm -f "$out"
@@ -137,3 +137,18 @@ for i in 1 2; do
 done
 sql "SYSTEM START MERGES old1; SYSTEM START MERGES old2"
 wait_for "SELECT v = 22 FROM old2"
+
+echo "-- a mutation is finished and forgotten while a query has taken its parts already"
+create query
+for i in 1 2; do sql "ALTER TABLE query$i MODIFY SETTING finished_mutations_to_keep = 0"; done
+sql "INSERT INTO query1 SELECT 1, 1, 1"
+sql "SYSTEM STOP MERGES query1; SYSTEM STOP MERGES query2"
+sql "ALTER TABLE query1 UPDATE v = v + 1 WHERE 1 SETTINGS mutations_sync = 0"
+sql "SYSTEM ENABLE FAILPOINT smt_snapshot_pause_after_parts"
+sql "SELECT k, v FROM query1 SETTINGS apply_mutations_on_fly = 1" > "$out" &
+sql "SYSTEM WAIT FAILPOINT smt_snapshot_pause_after_parts PAUSE"
+sql "SYSTEM START MERGES query1; SYSTEM START MERGES query2"
+wait_for "SELECT count() = 0 $(mutations_of query1)"
+sql "SYSTEM DISABLE FAILPOINT smt_snapshot_pause_after_parts"
+wait
+cat "$out"

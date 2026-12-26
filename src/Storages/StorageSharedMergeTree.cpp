@@ -80,6 +80,7 @@ namespace FailPoints
 {
     extern const char smt_lose_part_object[];
     extern const char smt_open_part_fail[];
+    extern const char smt_snapshot_pause_after_parts[];
     extern const char smt_write_part_object_twice[];
 }
 
@@ -518,7 +519,10 @@ MergeTreeData::MutationsSnapshotPtr StorageSharedMergeTree::getMutationsSnapshot
     using MutationsSnapshot = ReplicatedMergeTreeQueue::MutationsSnapshot;
     auto snapshot = std::make_shared<MutationsSnapshot>(params, MutationCounters{}, MutationsSnapshot::MutationsByPartititon{}, DataPartsVector{});
 
-    const auto mutations = updater->getMutations();
+    if (params.mutations_before_parts)
+        FailPointInjection::pauseFailPoint(FailPoints::smt_snapshot_pause_after_parts);
+
+    const auto mutations = params.mutations_before_parts ? params.mutations_before_parts : updater->getMutations();
     const Int64 min_metadata_version = std::min(params.min_part_metadata_version, params.min_patch_metadata_version);
     const bool need_metadata_mutations = min_metadata_version < params.metadata_version && mutations->hasAlterMutations();
     if (params.need_data_mutations || params.need_alter_mutations || need_metadata_mutations)
@@ -808,7 +812,8 @@ bool StorageSharedMergeTree::removeUnusedParts()
     return !getDataPartsStateRange(DataPartState::Outdated).empty();
 }
 
-std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr> StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) const
+std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr, SharedMergeTreeMutationsPtr>
+StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) const
 {
     auto check_cancelled = [query_status = local_context->getProcessListElementSafe()]
     {
@@ -821,23 +826,26 @@ std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr> StorageShare
     const auto joined = is_sequential || !updater->isReadable() ? session->getJoined() : nullptr;
     updater->waitForQuery(is_sequential, joined, check_cancelled);
 
+    /// After the wait, so that no mutation that the client knows is missing, and before the parts: a mutation that is added later is newer
+    /// than this query, but one that is removed later can be needed for the parts.
+    auto mutations = updater->getMutations();
     /// Usually all parts are open, and then all queries share one list. A part that is added unopened in the meantime changes
     /// the generation.
     const auto generation = updater->getUnopenedGeneration();
     if (!updater->getUnopenedCount())
     {
-        auto res = getPossiblySharedVisibleDataPartsRanges(local_context);
+        auto [ranges, parts] = getPossiblySharedVisibleDataPartsRanges(local_context);
         if (generation == updater->getUnopenedGeneration())
         {
             updater->checkReadable();
-            return res;
+            return {std::move(ranges), std::move(parts), std::move(mutations)};
         }
     }
 
     auto parts = updater->getOpenedParts(check_cancelled);
     updater->checkReadable();
     auto ranges = std::make_shared<const RangesInDataParts>(parts);
-    return {std::move(ranges), std::make_shared<const DataPartsVector>(std::move(parts))};
+    return {std::move(ranges), std::make_shared<const DataPartsVector>(std::move(parts)), std::move(mutations)};
 }
 
 void StorageSharedMergeTree::checkAlterPartitionIsPossible(const PartitionCommands &, const StorageMetadataPtr &, const Settings &, ContextPtr) const
