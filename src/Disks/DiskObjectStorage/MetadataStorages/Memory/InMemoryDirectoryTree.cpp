@@ -245,6 +245,19 @@ void InMemoryDirectoryTree::moveDirectory(const NormalizedPath & from, const Nor
     to_parent->children.emplace(std::move(to_leaf), std::move(node));
 }
 
+void InMemoryDirectoryTree::attachDirectory(const NormalizedPath & path, InMemoryDirectoryTree && from)
+{
+    auto [parent, leaf] = resolveParent(path);
+    if (parent->children.contains(leaf))
+        throw Exception(ErrorCodes::FILE_ALREADY_EXISTS, "File or directory `{}` already exists", pathToGenericString(path));
+
+    auto node = from.resolve(path);
+    if (!node || node->isFile())
+        throw Exception(ErrorCodes::DIRECTORY_DOESNT_EXIST, "Directory `{}` doesn't exist", pathToGenericString(path));
+
+    parent->children.emplace(std::move(leaf), std::move(node));
+}
+
 void InMemoryDirectoryTree::forEachMetadataUnder(const NormalizedPath & path, const std::function<void(const std::string &, DiskObjectStorageMetadata &)> & visitor) const
 {
     auto node = resolve(path);
