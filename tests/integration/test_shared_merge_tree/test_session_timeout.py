@@ -51,9 +51,9 @@ def test_wait_for_the_timeout_granted_by_keeper():
         == "10000\n"
     )
 
-    node2.stop_clickhouse(kill=True)
     drop = "SYSTEM DROP REPLICA '2' FROM TABLE t"
     assert "TABLE_WAS_NOT_DROPPED" in node1.query_and_get_error(drop)
+    node2.stop_clickhouse(kill=True)
 
     node1.query_with_retry(
         f"SELECT countIf(name = 'active') FROM system.zookeeper WHERE path = '{path}/epochs/{epoch}'",
