@@ -3,6 +3,7 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 
+#include <Common/MapWithMemoryTracking.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/UUID.h>
@@ -380,6 +381,22 @@ public:
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease, const TokenNodes & nodes,
         const std::function<void()> & check_cancelled = {}) const;
 
+    /// What a statement needs to know that takes rows out of a partition.
+    struct PartitionView
+    {
+        /// With the blocks whose rows were removed by a statement, so their tokens suppress no insert any more.
+        SharedMergeTree::BlockNumbers numbers;
+        /// Each commit that adds a void range raises it.
+        Int32 version = 0;
+    };
+    using PartitionViews = MapWithMemoryTracking<String, PartitionView>;
+
+    /// A fresh view. The partitions that never had a block number are left out, so there is nothing to remove in them.
+    /// Throws if the table or the epoch is gone, because then nobody can say that.
+    PartitionViews readPartitions(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Strings & partitions) const;
+    /// The same for all partitions of the table.
+    PartitionViews readAllPartitions(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
     struct Floor
     {
         Int64 position;
@@ -406,6 +423,8 @@ public:
             /// A token exists, a void one was replaced or removed meanwhile, or the void ranges of the partition have changed.
             /// This proves no duplicate. Call `readTokens` again.
             Token,
+            /// Another statement has taken rows out of the partition. Call `readPartitions` again.
+            Partition,
             Other,
         };
         Reason reason;
@@ -435,9 +454,10 @@ public:
         /// Raise the acknowledged minimum to the committed sequence before
         /// returning success. An unknown outcome keeps the floor pinned.
         /// Creates each token of the entry. One that is `Void` in `tokens` is replaced.
+        /// Adds the void ranges of the entry to `partitions`, which needs each partition that has one.
         CommitResult send(
             const SharedMergeTree::LogEntry & entry, Floor floor_, const Coordination::Requests & extra = {},
-            const TokenView * tokens = nullptr);
+            const TokenView * tokens = nullptr, const PartitionViews * partitions = nullptr);
 
         /// Only after an unknown send. Hand off this object, even on query
         /// cancellation. Returns the sequence if committed, nullopt if absent,
@@ -454,12 +474,19 @@ public:
             return fence;
         }
 
+        /// Only of an insert or of `allocateDrop`.
+        Int64 blockNumber() const
+        {
+            return block;
+        }
+
     private:
         friend class SharedMergeTreeKeeper;
         friend class Insert;
         enum class Kind
         {
             Block,
+            Drop,
             Job,
             Attempt,
         };
@@ -506,11 +533,7 @@ public:
         using Commit::resolve;
         using Commit::mayBeCommitted;
         using Commit::fencePath;
-
-        Int64 blockNumber() const
-        {
-            return block;
-        }
+        using Commit::blockNumber;
 
     private:
         friend class SharedMergeTreeKeeper;
@@ -530,6 +553,21 @@ public:
     std::variant<std::unique_ptr<Insert>, ExistingToken> allocateInsert(
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition,
         const TokenHashes & absent) const;
+
+    /// The fence of `DROP PARTITION`, a block number of its own. The commit removes parts below it, and its void range begins at 0
+    /// and ends below it. `view` has to be older than this fence. Returns nullptr if no block can be below it.
+    std::unique_ptr<Commit> allocateDrop(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition,
+        const PartitionView & view) const;
+
+    /// Removes each fence below the one of the drop whose operation can add a part. After that, only merges can change the parts
+    /// below it. The operations notice it and take a new block number.
+    void removeEarlierFences(const Commit & drop, const PartitionView & view, const std::function<void()> & check_cancelled = {}) const;
+
+    /// The fence of a commit without a block number.
+    std::unique_ptr<Commit> createAttempt(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,
+        const String & type) const;
 
 private:
     struct TableState
