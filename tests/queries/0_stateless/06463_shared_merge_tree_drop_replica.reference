@@ -12,6 +12,10 @@
 (TABLE_WAS_NOT_DROPPED)
 1	0
 2	1
+-- damage is reported as such, and nothing is removed
+(CORRUPTED_DATA)
+1	0
+2	1
 -- the process gives a sign of life just before the name is removed
 (TABLE_WAS_NOT_DROPPED)
 1	0
