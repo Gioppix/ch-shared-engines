@@ -70,8 +70,7 @@ wait_for "SELECT groupArray(name > '$merge' AND value LIKE '%type: empty%') = [1
 show_deleted "$sources"
 sql "SELECT value LIKE '%uid%' FROM system.zookeeper WHERE path = '$path' AND name = 'cleaning'"
 
-echo "-- the table has all rows, also without anything in the caches"
-sql "SYSTEM DROP FILESYSTEM CACHE"
-for i in 1 2; do sql "SELECT count(), sum(k) FROM r$i"; done
+echo "-- the table has all rows, also if they are read past the cache"
+for i in 1 2; do sql "SELECT count(), sum(k) FROM r$i SETTINGS enable_filesystem_cache = 0"; done
 sql "DETACH TABLE r1; ATTACH TABLE r1"
-sql "SELECT count(), sum(k) FROM r1"
+sql "SELECT count(), sum(k) FROM r1 SETTINGS enable_filesystem_cache = 0"

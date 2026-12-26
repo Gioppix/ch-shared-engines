@@ -40,8 +40,8 @@ private:
 
 /** Removes what a table does not need any more:
   * - Parts that were merged or dropped: their objects, and the entries of the log that name them.
-  * - Old deduplication tokens. Every replica learns the new ones from the log. It reads the others from Keeper once in each epoch, and
-  *   only if there is a new one.
+  * - Old deduplication tokens. Every replica learns the new ones from the log. It reads the others from Keeper once in each epoch, as
+  *   soon as there is a new one or `SYSTEM START CLEANUP` asks for it.
   *
   * A part can go when every open epoch has passed the entry that removed it, and no query uses it any more. So a replica that is dead
   * or cut off from Keeper holds back all of that until `SYSTEM DROP REPLICA` closes its epoch.

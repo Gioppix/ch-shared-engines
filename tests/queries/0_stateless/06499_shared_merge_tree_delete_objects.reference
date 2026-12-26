@@ -3,7 +3,7 @@
 -- the query has ended: the sources are deleted, and an empty entry takes the place of the merge
 3	0
 0
--- the table has all rows, also without anything in the caches
+-- the table has all rows, also if they are read past the cache
 300	44850
 300	44850
 300	44850
