@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
 # Tags: zookeeper, no-fasttest, no-parallel, long
 # no-fasttest: needs S3
-# no-parallel: uses a failpoint that would pause the insert of another test
+# no-parallel: uses failpoints that would hit the insert of another test
 # long: a replica writes its position every 10 to 20 seconds
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_insert_pause_after_commit"' EXIT
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_after_op;
+        SYSTEM DISABLE FAILPOINT smt_insert_pause_after_commit;
+    "
+}
+trap disable_failpoints EXIT
 
-# The position of a replica stays below an insert that does not know its outcome yet, also if the server has already applied it.
-# Later it has to go on, even if nothing else happens in the table.
+# The position of a replica stays below an insert that does not know its outcome yet, because the reply of Keeper was lost. This is
+# also so if the server has already applied its entry. Later the position has to go on, even if nothing else happens in the table.
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
 
@@ -43,6 +50,7 @@ function create()
 }
 
 create t
+sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_after_op"
 sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_after_commit"
 sql "INSERT INTO t VALUES (1)" &
 sql "SYSTEM WAIT FAILPOINT smt_insert_pause_after_commit PAUSE"
