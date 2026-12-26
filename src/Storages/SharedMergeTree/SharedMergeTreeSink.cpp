@@ -7,11 +7,10 @@
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/StorageSharedMergeTree.h>
-#include <Common/CurrentThread.h>
+#include <Common/CurrentMemoryTracker.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
-#include <Common/MemoryTracker.h>
 #include <Common/ProfileEventsScope.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/IKeeper.h>
@@ -60,6 +59,7 @@ void tryAfterCommit(const AtomicLogger & log, const char * what, Function && fun
     LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
     try
     {
+        fiu_do_on(FailPoints::smt_insert_memory_limit_after_commit, { CurrentMemoryTracker::injectFault(); });
         function();
     }
     catch (...)
@@ -172,7 +172,6 @@ void SharedMergeTreeSink::finishDelayedParts()
         for (auto & new_part : new_parts)
             if (new_part.temp_part)
                 new_part.temp_part->cancel();
-        fiu_do_on(FailPoints::smt_insert_memory_limit_after_commit, { CurrentThread::getMemoryTracker()->setFaultProbability(0); });
     });
 
     const auto query_status = context->getProcessListElement();
@@ -277,8 +276,7 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     /// Throws only if nothing was sent.
     auto result = insert->send(entry, storage.updater->pinFloor());
     may_be_committed = insert->mayBeCommitted();
-    /// The lock must keep these exceptions away.
-    fiu_do_on(FailPoints::smt_insert_memory_limit_after_commit, { CurrentThread::getMemoryTracker()->setFaultProbability(0.5); });
+    fiu_do_on(FailPoints::smt_insert_memory_limit_after_commit, { CurrentMemoryTracker::injectFault(); });
 
     std::exception_ptr send_error;
     if (const auto * unknown = std::get_if<SharedMergeTreeKeeper::Unknown>(&result))
