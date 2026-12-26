@@ -110,7 +110,7 @@ std::pair<UInt64, UInt64> getHead(const IMergeTreeDataPart & part)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "The archive of the part {} does not begin with its metadata files", part.name);
 
     /// `loadIndexGranularity` reads this one when a part is opened. The other marks are read by queries.
-    if (const auto first_column = part.getFirstFileNameForColumn(part.getColumns().front());
+    if (const auto first_column = part.getColumns().empty() ? std::nullopt : part.getFirstFileNameForColumn(part.getColumns().front());
         first_column && it != files.end() && it->name == *first_column + part.getMarksFileExtension())
     {
         metadata_end = it->offset + it->size;
@@ -379,9 +379,10 @@ void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, size_
 
 std::optional<String> SharedMergeTreePartAttempt::takeSmallFiles(IMergeTreeDataPart & part, const PartRecord & record)
 {
-    if (record.storage != "packed")
+    auto * storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&part.getDataPartStorage());
+    if (!storage)
         return {};
-    auto head = assert_cast<DataPartStorageOnDiskPacked &>(part.getDataPartStorage()).takeWrittenHead();
+    auto head = storage->takeWrittenHead();
     if (head.size() < record.metadata_end)
         return {};
     head.resize(record.metadata_end);
@@ -390,8 +391,8 @@ std::optional<String> SharedMergeTreePartAttempt::takeSmallFiles(IMergeTreeDataP
 
 void SharedMergeTreePartAttempt::setSent()
 {
-    if (state != State::Writing)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "The part {} was sent already", id_string);
+    if (state != State::Writing && state != State::Sent)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The part {} is not used any more", id_string);
     state = State::Sent;
 }
 

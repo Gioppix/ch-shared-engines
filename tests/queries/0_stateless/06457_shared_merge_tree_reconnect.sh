@@ -4,6 +4,8 @@
 # no-parallel: failpoints, and SYSTEM RECONNECT ZOOKEEPER
 # long: a replica writes its position every 10 to 20 seconds
 
+# The client also prints log messages of the server, and one of them can name another error than the statement.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
@@ -34,7 +36,7 @@ function expect()
 {
     local error=$1 output
     output=$(sql "$2")
-    grep -o "($error)" <<< "$output" | head -n 1 | grep . || echo "expected $error, got: $output"
+    grep -oE "\([A-Z_]{4,}\)" <<< "$output" | tail -n 1 | grep -xF "($error)" || echo "expected $error, got: $output"
 }
 
 function wait_for()
@@ -57,6 +59,17 @@ function reconnect()
     owner=$(sql "SELECT ephemeralOwner FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'active'")
     sql "SYSTEM RECONNECT ZOOKEEPER"
     wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'active' AND ephemeralOwner != $owner"
+}
+
+# A replica looks writable until it has noticed that its session is gone. Only an answer of Keeper proves that it has a new one.
+function sync()
+{
+    local output
+    for _ in {1..600}; do
+        output=$(sql "SYSTEM SYNC REPLICA t") && return
+        sleep 0.1
+    done
+    echo "timeout: $output"
 }
 
 function wait_until_writable()
@@ -124,5 +137,35 @@ sql "SELECT count() FROM t"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path/epochs' AND name = '$epoch'"
 sql "SYSTEM DISABLE FAILPOINT smt_join_lose_reply"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
-
+sync
 [[ $(get_epoch) == "$epoch" ]] || echo "the epoch has changed"
+
+echo "-- if an entry is missing in the log, nobody can ever tell the outcome. The position does not wait for it"
+sql "SYSTEM ENABLE FAILPOINT smt_keep_unknown_outcome"
+sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_after_op"
+expect UNKNOWN_STATUS_OF_INSERT "INSERT INTO t VALUES (7)"
+missing=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
+record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' AND name = '$missing'")
+sql "INSERT INTO t VALUES (8)"
+$CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/log/$missing'"
+sql "SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome"
+wait_for "SELECT extract(value, 'applied: ([0-9-]*)') = (SELECT toString(toUInt64(max(substring(name, 5)))) FROM system.zookeeper WHERE path = '$path/log')
+    FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'position'"
+$CLICKHOUSE_KEEPER_CLIENT -q "create '$path/log/$missing' '$record'"
+sql "SELECT k FROM t ORDER BY k"
+
+echo "-- a replica that has found lost writes does not close its epoch, because this would make the loss final"
+last=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
+record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' AND name = '$last'")
+changed=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' ORDER BY name DESC LIMIT 1 OFFSET 1")
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$path/log/$last' '$changed'"
+reconnect
+wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%has lost writes%'
+    FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
+sql "DETACH TABLE t"
+sql "SELECT name = '$epoch' FROM system.zookeeper WHERE path = '$path/epochs'"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'active'"
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$path/log/$last' '$record'"
+sql "ATTACH TABLE t"
+wait_until_writable
+sql "SELECT count() FROM t"

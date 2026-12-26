@@ -86,7 +86,8 @@ public:
     static void keepSmallFiles(IMergeTreeDataPart & part, size_t max_bytes);
     static std::optional<String> takeSmallFiles(IMergeTreeDataPart & part, const SharedMergeTree::PartRecord & record);
 
-    /// Directly before the request is sent. From here on nothing is deleted, unless `discard` is called.
+    /// Directly before a request is sent. From here on nothing is deleted, unless `discard` is called. Another request can be sent
+    /// as soon as it is proven that the last one is not in the log and never will be.
     void setSent();
     void setCommitted();
     /// The part was never sent, or Keeper has definitely refused it. The uid is never used again.

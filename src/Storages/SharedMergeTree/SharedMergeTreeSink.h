@@ -6,6 +6,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Common/ProfileEvents.h>
+#include <Common/ZooKeeper/ZooKeeperRetries.h>
 
 
 namespace DB
@@ -45,12 +46,27 @@ private:
     void finishDelayedParts();
     /// Returns the number of the log entry.
     Int64 commit(NewPart & new_part);
+    /// Sends the part once, with a new block number, and returns the number of its log entry. Throws if it was not inserted, and also
+    /// if nobody knows. In that case `insert` has to be resolved before anything else is sent.
+    Int64 send(
+        NewPart & new_part, const SharedMergeTreeSession::Joined & joined, SharedMergeTree::PartRecord & record,
+        const std::optional<String> & small_files, std::unique_ptr<SharedMergeTreeKeeper::Insert> & insert);
+    /// Returns nothing if the request was not committed and never will be. Throws if this is still unknown.
+    static std::optional<Int64> resolve(SharedMergeTreeKeeper::Insert & insert, zkutil::ZooKeeper & keeper);
+
+    /// With the settings for `ReplicatedMergeTree` and the time limit of the query.
+    ZooKeeperRetriesControl createRetries(const char * name) const;
+    /// If the replica is readonly for a moment only, it returns nothing, and `retries` tries again. Throws if somebody has to act.
+    SharedMergeTreeSession::JoinedPtr tryGetJoined(ZooKeeperRetriesControl & retries) const;
+    SharedMergeTreeSession::JoinedPtr waitUntilJoined() const;
     [[noreturn]] void throwEpochClosed(const SharedMergeTreeSession::Joined & joined, const String & part_name) const;
 
     StorageSharedMergeTree & storage;
     const StorageMetadataPtr metadata_snapshot;
     const size_t max_parts_per_block;
     const ContextPtr context;
+    /// Gets the session before each request. One for all parts, so that a seed gives the same faults again.
+    const std::shared_ptr<ZooKeeperWithFaultInjection> fault_injection;
     /// Evaluated on the thread of the query, and thrown when the sink starts.
     std::exception_ptr too_many_parts_exception;
     bool has_consumed = false;
