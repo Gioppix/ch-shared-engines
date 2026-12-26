@@ -72,6 +72,7 @@ private:
     M(DatabaseCatalogShutdownTables, "ShutdownTablesThreadPool", DatabaseCatalog) \
     M(MergeTreePrefixesDeserialization, "MergeTreePrefixesDeserializationThreadPool", MergeTreeSubcolumnsReader) \
     M(MergeTreeIndexAnalysis, "MergeTreeIndexAnalysisThreadPool", MergeTreeIndexAnalysis) \
+    M(MergeTreePrimaryIndexLoading, "MergeTreePrimaryIndexLoadingThreadPool", MergeTreePrimaryIndexLoading) \
     M(DropDistributedCache, "DropDistributedCacheThreadPool", DropDistributedCache) \
     M(FormatParsing, "FormatParsingThreadPool", FormatParsing) \
     M(FormatEncoding, "FormatEncodingThreadPool", FormatEncoding) \

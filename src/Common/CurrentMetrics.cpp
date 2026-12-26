@@ -322,6 +322,9 @@
     M(MergeTreeIndexAnalysisThreads, "Number of threads in the thread pool used for the index analysis of MergeTree parts on stateless workers.") \
     M(MergeTreeIndexAnalysisThreadsActive, "Number of threads in the thread pool used for the index analysis of MergeTree parts on stateless workers running a task.") \
     M(MergeTreeIndexAnalysisThreadsScheduled, "Number of queued or active jobs in the thread pool used for the index analysis of MergeTree parts on stateless workers.") \
+    M(MergeTreePrimaryIndexLoadingThreads, "Number of threads in the thread pool that loads primary indexes of MergeTree parts from remote disks ahead of the index analysis.") \
+    M(MergeTreePrimaryIndexLoadingThreadsActive, "Number of threads in the thread pool that loads primary indexes of MergeTree parts from remote disks ahead of the index analysis running a task.") \
+    M(MergeTreePrimaryIndexLoadingThreadsScheduled, "Number of queued or active jobs in the thread pool that loads primary indexes of MergeTree parts from remote disks ahead of the index analysis.") \
     M(FormatParsingThreads, "Number of threads in the thread pool used for parsing input.") \
     M(FormatParsingThreadsActive, "Number of threads in the thread pool used for parsing input running a task.") \
     M(FormatParsingThreadsScheduled, "Number of queued or active jobs in the thread pool used for parsing input.") \
