@@ -213,16 +213,17 @@ std::unique_ptr<SharedMergeTreeJobs::Assignment> SharedMergeTreeJobs::tryAssign(
         zkutil::makeSetRequest(jobs_path, "", state.version),
         zkutil::makeCreateRequest(path, serializeRecord(job), zkutil::CreateMode::Ephemeral)};
 
-    /// Allocated before the node exists, so that nothing can throw between its creation and its owner.
+    /// Owned before the request is sent. If the reply is lost and the session goes on, the node can exist.
     std::unique_ptr<Assignment> assignment(new Assignment(client, path));
+    assignment->owned = true;
 
     Coordination::Responses responses;
     const auto code = client->tryMulti(ops, responses);
+    if (Coordination::isUserError(code))
+        assignment->owned = false;
     if (code == Error::ZBADVERSION && zkutil::getFailedOpIndex(code, responses) == 1)
         return nullptr;
     zkutil::KeeperMultiException::check(code, ops, responses);
-
-    assignment->owned = true;
     return assignment;
 }
 

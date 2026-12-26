@@ -14,32 +14,51 @@ namespace DB::SharedMergeTree
 namespace
 {
 
-/// Runs a hook once, right before the contents of listed jobs are read.
+/// Lets a test act between the requests of the code under test. Each hook runs once.
 class HookedKeeper final : public Coordination::TestKeeper
 {
 public:
     using TestKeeper::TestKeeper;
 
+    std::function<void()> before_job_list;
     std::function<void()> before_job_contents;
+    /// The next multi is applied, but its reply does not arrive, and the session goes on.
+    bool lose_next_reply = false;
 
     void multi(const Coordination::Requests & requests, Coordination::MultiCallback callback) override
     {
-        runHook(requests);
-        TestKeeper::multi(requests, std::move(callback));
+        runHooks(requests);
+        TestKeeper::multi(requests, wrap(std::move(callback)));
     }
 
     void multi(std::span<const Coordination::RequestPtr> requests, Coordination::MultiCallback callback) override
     {
-        runHook(requests);
-        TestKeeper::multi(requests, std::move(callback));
+        runHooks(requests);
+        TestKeeper::multi(requests, wrap(std::move(callback)));
     }
 
 private:
-    void runHook(std::span<const Coordination::RequestPtr> requests)
+    void runHooks(std::span<const Coordination::RequestPtr> requests)
     {
-        const auto * get = requests.empty() ? nullptr : dynamic_cast<const Coordination::GetRequest *>(requests.front().get());
-        if (before_job_contents && get && get->path.contains("/jobs/"))
+        if (requests.empty() || !requests.front()->getPath().contains("/jobs/"))
+            return;
+        const auto * request = requests.front().get();
+        if (before_job_list && dynamic_cast<const Coordination::ListRequest *>(request))
+            std::exchange(before_job_list, {})();
+        if (before_job_contents && dynamic_cast<const Coordination::GetRequest *>(request))
             std::exchange(before_job_contents, {})();
+    }
+
+    Coordination::MultiCallback wrap(Coordination::MultiCallback callback)
+    {
+        if (!std::exchange(lose_next_reply, false))
+            return callback;
+        return [reply = std::move(callback)](const Coordination::MultiResponse &)
+        {
+            Coordination::MultiResponse lost;
+            lost.error = Coordination::Error::ZCONNECTIONLOSS;
+            reply(lost);
+        };
     }
 };
 
@@ -265,8 +284,10 @@ TEST_F(SharedMergeTreeJobsTest, BlockCommittedBeforeTheFencesAreRead)
     const auto left = insert();
     auto open = allocate();
     const auto right = insert();
-    /// The block is in no list of open blocks. Only the second read of the log shows its part.
-    auto predicate = read([&] { commit(*open); });
+    /// The block is in no list of open blocks. Only the log shows its part, and only when it is read after them.
+    hooked->before_job_list = [&] { commit(*open); };
+    auto predicate = read();
+    ASSERT_FALSE(hooked->before_job_list);
     EXPECT_TRUE(predicate->getPartition("all").committing_blocks.empty());
     EXPECT_FALSE(canMerge(*predicate, left, right));
 }
@@ -360,6 +381,18 @@ TEST_F(SharedMergeTreeJobsTest, LostReplyLeavesNoJob)
     EXPECT_TRUE(assign(first, *read(), makeJob(first, parts, "all_0_1_1")));
 }
 
+TEST_F(SharedMergeTreeJobsTest, LostReplyInALivingSessionLeavesNoJob)
+{
+    const Strings parts{insert(), insert()};
+    auto predicate = read();
+    hooked->lose_next_reply = true;
+    EXPECT_THROW(assign(first, *predicate, makeJob(first, parts, "all_0_1_1")), Coordination::Exception);
+    ASSERT_FALSE(hooked->lose_next_reply);
+    EXPECT_TRUE(listJobs().empty());
+    /// The multi was applied: the version is not the one that was read.
+    EXPECT_FALSE(assign(first, *predicate, makeJob(first, parts, "all_0_1_1")));
+}
+
 TEST_F(SharedMergeTreeJobsTest, JobsThatMustNotBeWritten)
 {
     auto is_valid = [&](const String & type, const Strings & inputs, const String & target)
@@ -377,6 +410,7 @@ TEST_F(SharedMergeTreeJobsTest, JobsThatMustNotBeWritten)
 
     EXPECT_FALSE(is_valid("merge", {}, "all_1_4_2"));
     EXPECT_FALSE(is_valid("merge", {"other_1_1_0", "other_2_2_0"}, "other_1_2_1"));
+    EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "all_2_2_0"}, "other_1_2_1"));
     EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "other_2_2_0"}, "all_1_2_1"));
     EXPECT_FALSE(is_valid("merge", {"all_2_2_0", "all_1_1_0"}, "all_1_2_1"));
     EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "all_1_1_0", "all_2_2_0"}, "all_1_2_1"));
@@ -446,6 +480,7 @@ TEST_F(SharedMergeTreeJobsTest, PartitionWithoutNodes)
     EXPECT_FALSE(canUse(*predicate, "other_0_0_0"));
 
     zk->remove(table->jobsPath("all"));
+    EXPECT_THROW(jobs.read(*zk, {"all"}), Exception);
     EXPECT_THROW(read(), Exception);
     zk->remove(table->blockNumbersPath("all"));
     EXPECT_THROW(read(), Exception);
