@@ -7,6 +7,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/StorageID.h>
+#include <Storages/DropPostponedException.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Common/CurrentMetrics.h>
@@ -1201,7 +1202,7 @@ bool SharedMergeTreeSession::removeMember(const String & replica, const std::fun
     }
 }
 
-void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled)
+void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled, bool wait_for_owner)
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::leave");
     using DropAuthor = SharedMergeTreeKeeper::DropAuthor;
@@ -1263,8 +1264,19 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
                     identity.replica, identity.table_path, epoch);
                 return;
             case Owner::Unknown:
-                waitForChange(*keeper, opened.table->activePath(epoch), ownership.wait_ms);
-                continue;
+            {
+                if (wait_for_owner)
+                {
+                    waitForChange(*keeper, opened.table->activePath(epoch), ownership.wait_ms);
+                    continue;
+                }
+
+                /// The observation goes on until the next call. Nothing has failed, so `system.errors` does not count it.
+                Exception::SuppressErrorCodesScope not_an_error;
+                throw DropPostponedException(ownership.wait_ms,
+                    "It is not known yet whether another process uses the epoch {} of the replica {} at {}",
+                    epoch, identity.replica, identity.table_path);
+            }
         }
 
         switch (result)

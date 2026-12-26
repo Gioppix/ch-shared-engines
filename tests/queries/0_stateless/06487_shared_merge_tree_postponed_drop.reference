@@ -1,0 +1,9 @@
+-- the drop is repeated later
+-- meanwhile another table is dropped
+r1
+1	1
+-- the statement ends when the table is dropped
+0
+0
+-- this was no error
+Information	1
