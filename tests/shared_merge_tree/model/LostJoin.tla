@@ -61,7 +61,7 @@ Restore ==
     /\ ~restored /\ replica.phase \in {"joined", "away"} /\ keeper.table = 1
     /\ restored' = TRUE /\ keeper' = saved
     /\ replica' = [replica EXCEPT !.phase = "away"]
-    /\ lost' = (saved.epoch = "none" \/ Newest(saved) < Known)
+    /\ lost' = (saved.epoch = "none" \/ Newest(saved) < Known \/ (replica.tried /\ saved.epoch = "open"))
     /\ UNCHANGED <<saved, next>>
 
 \* The closure is an entry as well, so there must be room for it.
@@ -84,7 +84,9 @@ Reuse ==
     /\ keeper' = [Fresh(next) EXCEPT !.table = 2] /\ next' = next + 1
     /\ UNCHANGED <<saved, restored, replica, lost>>
 
-\* The request for a second join never arrived. Its epoch does not exist.
+\* The replica has seen the proof that its epoch was closed, and the parts
+\* from before can be deleted. The request for its next join never arrived,
+\* so the epoch of that one does not exist.
 TryJoin ==
     /\ replica.phase = "away" /\ keeper.epoch = "closed" /\ ~replica.tried
     /\ replica' = [replica EXCEPT !.tried = TRUE]
@@ -94,15 +96,17 @@ Finding(k) ==
     LET n == IF Fault = "OnlyApplied" THEN replica.applied ELSE Known
         there == n <= Newest(k)
     IN \/ k.epoch = "none" /\ Fault # "NoEpoch"
+       \/ replica.tried /\ k.epoch = "open" /\ Fault # "Reopen"
        \/ replica.tried /\ Fault = "Tried"
        \/ ~there /\ Fault # "NoHead"
        \/ there /\ k.log[n].there /\ k.log[n].id # replica.ids[n] /\ Fault # "NoId"
        \/ there /\ ~k.log[n].there /\ Fault = "Missing"
 
 \* One session after sync. Without it the replica can see the state from
-\* before its first join. An open epoch is compared elsewhere (LogIdentity).
+\* before its first join. An open epoch is compared elsewhere (LogIdentity),
+\* unless the replica knows that it was closed.
 Return ==
-    /\ replica.phase = "away" /\ keeper.epoch # "open"
+    /\ replica.phase = "away" /\ (keeper.epoch # "open" \/ replica.tried)
     /\ \E k \in IF Fault = "NoSync" THEN {keeper, Fresh(0)} ELSE {keeper} :
         replica' = [replica EXCEPT !.phase =
             IF k.table # 1 /\ Fault # "NoMarker" THEN "other"
@@ -117,9 +121,14 @@ Next ==
 \* the lost number was used again and trimmed before the replica returned.
 Gap == /\ saved.epoch # "none" /\ Known <= Newest(keeper)
        /\ ~keeper.log[Known].there /\ keeper.log[Known].id # replica.ids[Known]
-Noticed == replica.phase = "rejoined" => ~lost \/ Gap
+\* Only a closure is lost that the process had seen, and somebody has closed
+\* the epoch again before it looks.
+Again == /\ replica.tried /\ saved.epoch = "open" /\ keeper.epoch = "closed"
+         /\ Newest(saved) >= Known
+Noticed == replica.phase = "rejoined" => ~lost \/ Gap \/ Again
 NoAlarm == replica.phase = "refused" => lost
-NoGapWitness == Fault # "GapProbe" \/ ~(replica.phase = "rejoined" /\ lost)
+NoGapWitness == Fault # "GapProbe" \/ ~(replica.phase = "rejoined" /\ lost /\ ~Again)
+NoAgainWitness == Fault # "AgainProbe" \/ ~(replica.phase = "rejoined" /\ lost /\ ~Gap)
 NoCloseWitness == Fault # "CloseProbe" \/
     ~(replica.phase = "refused" /\ keeper.epoch = "closed" /\ saved.epoch = "open" /\ Known < Newest(keeper))
 =============================================================================

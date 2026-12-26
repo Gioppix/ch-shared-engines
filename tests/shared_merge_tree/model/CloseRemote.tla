@@ -127,6 +127,8 @@ Damage ==
 Read ==
     LET open == \/ node.open /\ Fault # "HideDamage"
                 \/ Fault = "TableEpoch" /\ replica.rejoined
+                \* Without sync a Keeper node that lags still shows it.
+                \/ Fault = "NoSync"
     IN /\ replica.query = "pinned"
        /\ replica' = [replica EXCEPT !.query =
               IF blob THEN "rows" ELSE IF open THEN "corrupted" ELSE "readonly"]
