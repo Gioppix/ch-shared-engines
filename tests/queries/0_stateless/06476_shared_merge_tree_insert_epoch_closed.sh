@@ -3,6 +3,8 @@
 # no-fasttest: needs S3
 # no-parallel: failpoints, and SYSTEM RECONNECT ZOOKEEPER
 
+# The client also prints log messages of the server, and one of them can name another error than the statement.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
