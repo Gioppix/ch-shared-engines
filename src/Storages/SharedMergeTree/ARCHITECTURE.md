@@ -836,6 +836,33 @@ A `retired` node is checked again later. When its last reference is gone, its ui
 
 **Cost of positions.** A replica writes its position node, at most once in each period with jitter, if entries wait for cleaning and its answer changed, **if a discard is pending**, or once at the end of a join. For each kind, the replica remembers the highest counter it discarded, until a position write or log entry with a mark **above** that counter is confirmed. While it is pending, each progress of the mark is a reason to write. One write is not always enough: if attempt 1 is discarded while attempt 0 is still open, the mark stays at 0 and passes 1 only after 0 is resolved. Without this, a late `PUT` of attempt 1 on an idle table would never become final. An idle table without a pending discard causes no writes.
 
+### Stopping and undoing a deletion
+
+A deleted object is the one thing here that nobody can repair. So these nets are required before production (section 17). None of them proves anything: only the conditions above allow a delete, and the nets hold it back or delay it.
+
+- **The brake** is the server setting `shared_merge_tree_delete_objects` (1 by default, read again without a restart). With 0 this server deletes no object of any table, also after a restart. The check is in the one function that deletes (C11), so it covers discards, sweeps and dropped tables too. A discarded attempt still counts as discarded, and the sweep finds its objects later. The cleaner asks in addition before it writes a uid into `T/cleaning` and before each request. A uid that is already in `T/cleaning` waits as well. Tokens, void ranges and entries without removed records go as usual.
+- **The delay** is `old_parts_lifetime` of the table (480 s by default). An entry with removed records goes only when it is older than that. Its age is the `ctime` of the lease node that this round has created minus the `ctime` of the entry, so no clock of a server counts. After a change of the leader the difference can be negative, then the entry is young. The delay counts only for the cleaner: a removed part leaves the memory of a replica as soon as no query uses it. `MODIFY SETTING` is local, so the smallest value of all replicas counts.
+- **The limit** is a number of objects that a table deletes in a period, with an alert (see "Deleting carefully").
+
+**What is held back stays in the log.** The cleaner remembers the number and the `ctime` of such entries and skips them, so that they do not use up the entries of a step and are not read again in every round. That only chooses what to look at, and an entry that may go is read again. With the brake the log grows: the alert fires at 10,000 entries, and at `shared_merge_tree_max_log_entries` inserts are delayed and then rejected. So the brake is for hours or a few days. A round that leaves something because of it ends with an error in `T/last_cleaning`, so a forgotten brake raises an alert.
+
+**To stop all servers at once** (runbook):
+
+1. Deny `DeleteObject` for the prefix of the disk in the policy of the bucket. This also stops a server that nobody has thought of. A refused delete leaves the record, and a later round tries again.
+2. `SYSTEM STOP CLEANUP ON CLUSTER` works at once, but only until a restart, and not for discards.
+3. Set the brake in the config of every server and compare `system.server_settings` on all of them. One forgotten server is enough to delete.
+
+**To get a dropped partition back** (`DROP PARTITION`, `DROP PART`, `TRUNCATE`), as long as the entry of the statement is in the log and none of its uids is in `T/cleaning`:
+
+1. Stop all servers as above. With the default delay this has to happen within 8 minutes.
+2. Read the `drop` entry. Its `remove` lines name each part, its uid, the number of its objects, and the uids it depends on. **The records of the parts are gone**, so what each object is follows from the objects: a full part has its manifest in the last one, with the path of every other object. A packed part has `data.packed`, and one more object for each projection.
+3. Download the objects into one directory for each part, under the names that they have in a part. A script does steps 2 and 3, it changes nothing in Keeper or in the bucket.
+4. Attach these parts to a new `MergeTree` table with the same structure, keys and partitioning, and compare the rows with `system.part_log` or with what is expected.
+5. Bring them back with `ATTACH PARTITION FROM` (M10). Until that exists, only `INSERT ... SELECT` is left, and it writes into the materialized views of the table a second time. The tokens of the dropped rows are void, so nothing is taken for a duplicate.
+6. Switch the deletion on again only after that.
+
+Projections do not have to come back, they can be built again. Updates in patch parts that were not applied yet are in parts of their own, which the same entry removes, so the script has to name them and not skip them silently. The steps count as documented when a test has gone through them, for packed and for full parts. After the objects are gone only versioning of the bucket helps. **The better way is not to need this:** `DETACH PARTITION`, look, and `DROP DETACHED PARTITION` later.
+
 ### Slow replicas
 
 A replica that is alive but does not advance keeps log entries and blobs from being cleaned. This is bounded:
@@ -1077,6 +1104,7 @@ Each item is one or a few pull requests, leaves `master` working, and brings its
 - **Gate:** no change that deletes blobs is merged before the reconciler runs in the tests, understands the formats of section 20, and has shown in a test that it finds a missing blob and an orphan.
 - **In parallel from the start:** M1 and M2 touch different directories. After M3, the tracks work in different files of `src/Storages/SharedMergeTree/`. The common file is `StorageSharedMergeTree.cpp`, so M3 creates all its overrides, with `NOT_IMPLEMENTED` where the feature is missing.
 - **Between M6 and M7 merged sources are not deleted**, so tables only grow. The engine is documented as unfinished until M10.
+- **Before production**, in addition to the milestones: the brake, the delay and the limit of section 10 ("Stopping and undoing a deletion"), and the steps to get a dropped partition back, each with a test.
 - **Independent of the engine:** the fix of the replacer in `tests/clickhouse-test` and the reconciler.
 
 ## 18. Open questions
