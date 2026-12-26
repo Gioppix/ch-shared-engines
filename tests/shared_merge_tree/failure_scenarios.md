@@ -1,6 +1,6 @@
 # Failure scenarios for `SharedMergeTree`
 
-These are test cases to implement. The IDs identify schedules, so the same schedule can be used in a model, a fault test and a history checker. A registration in [FailPoint.cpp](../../src/Common/FailPoint.cpp) suggests a boundary to test. It does not show that the engine reaches that boundary. In the base tree only `smt_insert_fake_hardware_error` and `smt_force_txn_rollback_invalidation` have direct `FailPoints::smt_*` uses under `src/`.
+These are test cases to implement. The IDs identify schedules, so the same schedule can be used in a model, a fault test and a history checker. A registration in [FailPoint.cpp](../../src/Common/FailPoint.cpp) suggests a boundary to test. It does not show that the engine reaches that boundary.
 
 ## How to observe a failure
 
@@ -24,7 +24,7 @@ Audit Keeper and object storage independently. Include inactive but protected da
 | S2 | [Disk transaction](../../src/Disks/DiskObjectStorage/DiskObjectStorageTransaction.cpp), `canRollbackBlobs` | Interrupt between the last upload and metadata commit. Delay an upload until after the first sweep saw no object and the table was dropped. It must remain discoverable for collection without a live table. Delay an old `DeleteObject` past recreation. Its key must never be reused for live data. Include a lost deletion reply and per-key failures in bulk deletion. |
 | K1 | [Keeper preprocessing](../../src/Coordination/KeeperStorageImpl.cpp), `FailedMultiDelta` | Fail a version check at the start, middle and end of a write `multi` that changes parts, dedup and ownership. No prefix may survive a rejected transaction. For a lost reply allow the complete transaction or none. Check each result of a multi-read independently. |
 | K2 | [Session check](../../src/Common/ZooKeeper/ZooKeeper.h), `addCheckSessionOp`, and [session cleanup](../../src/Coordination/KeeperDispatcher.cpp) | Delay a write, reconnect, observe absence on the new session, revoke the old attempt and release the packet. Its old ownership proof must fail in the same `multi` that publishes. Also order the write before session close and lose its reply. Persistent effects survive ephemeral removal. Test path recreation with the same znode version. |
-| K3 | [Session ordering](../../src/Coordination/KeeperStorageImpl.cpp), upstream PR 135625 | Queue a write, watched read and close. Disconnect before any notification, advance the head several times, then reconnect. Rebuild a consistent snapshot from authoritative state without requiring a watch per change. A successful fenced read includes all commits through its fence. |
+| K3 | [Session ordering](../../src/Coordination/KeeperRequestDispatcher.cpp), upstream PR 135625 | Queue a write, watched read and close. Disconnect before any notification, advance the head several times, then reconnect. Rebuild a consistent snapshot from authoritative state without requiring a watch per change. A successful fenced read includes all commits through its fence. |
 
 ## Other schedules from the failpoint registry
 
