@@ -4,6 +4,7 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
+#include <Common/ProfileEvents.h>
 #include <Common/SipHash.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -19,6 +20,11 @@
 #include <base/EnumReflection.h>
 #include <base/scope_guard.h>
 
+
+namespace ProfileEvents
+{
+    extern const Event SharedMergeTreeSessionsEndedByFence;
+}
 
 namespace DB
 {
@@ -1352,7 +1358,11 @@ SharedMergeTreeKeeper::Commit::~Commit() noexcept
     try
     {
         if (!session->expired())
+        {
+            ProfileEvents::increment(ProfileEvents::SharedMergeTreeSessionsEndedByFence);
+            LOG_ERROR(getLogger("SharedMergeTreeKeeper"), "Ending the Keeper session, because the fence {} could not be released", fence);
             session->finalize("Cannot release a SharedMergeTree commit fence");
+        }
     }
     catch (...)
     {
