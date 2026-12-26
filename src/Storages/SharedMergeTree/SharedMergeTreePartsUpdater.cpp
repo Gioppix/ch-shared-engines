@@ -748,7 +748,8 @@ bool SharedMergeTreePartsUpdater::isReadable() const
     return readable;
 }
 
-MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(const CheckCancelled & check_cancelled)
+MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(
+    const CheckCancelled & check_cancelled, const std::optional<String> & partition_id)
 {
     while (true)
     {
@@ -757,8 +758,10 @@ MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(const
         {
             auto lock = storage.readLockParts();
             std::lock_guard opening_lock(opening_mutex);
-            for (const auto & [_, part] : parts)
+            for (const auto & [info, part] : parts)
             {
+                if (partition_id && info.getPartitionId() != *partition_id)
+                    continue;
                 snapshot.push_back(part);
                 failures_before.push_back(part->failures);
                 /// Does not wait for the next retry.

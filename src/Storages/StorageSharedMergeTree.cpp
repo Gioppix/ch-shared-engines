@@ -41,6 +41,7 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
+#include <Common/formatReadable.h>
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
 #include <base/EnumReflection.h>
@@ -72,6 +73,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool allow_remote_fs_zero_copy_replication;
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
     extern const MergeTreeSettingsBool leader_election;
+    extern const MergeTreeSettingsUInt64 min_bytes_for_full_part_storage_on_object_storage;
     extern const MergeTreeSettingsBool table_disk;
     extern const MergeTreeSettingsBool table_readonly;
 }
@@ -715,6 +717,14 @@ std::unique_ptr<SharedMergeTreeJobs::Assignment> StorageSharedMergeTree::tryAssi
         joined.keeper, joined.epoch, candidates.predicate->getPartition(partition_id), session->makeFence(joined), job);
 }
 
+UInt64 StorageSharedMergeTree::getMaxSourceBytesForMerge() const
+{
+    /// 0 asks for full storage in all cases. Inserts write packed parts then too, as long as there is nothing else.
+    constexpr UInt64 limit_if_unset = 1ULL << 30;
+    const UInt64 limit = (*getSettings())[MergeTreeSetting::min_bytes_for_full_part_storage_on_object_storage];
+    return limit ? limit : limit_if_unset;
+}
+
 std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSharedMergeTree::selectPartitionMerge(
     const String & partition_id, const CheckCancelled & check_cancelled)
 {
@@ -741,24 +751,32 @@ std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSha
     /// Exactly the parts that the predicate has seen, and not those with the same names at a later moment.
     DataPartsVector parts;
     size_t bytes = 0;
+    size_t uncompressed_bytes = 0;
     for (const auto & state : candidates.snapshot->parts)
     {
         if (parts.size() == range.size() || state.info != range[parts.size()].info)
             continue;
         parts.push_back(state.part);
         bytes += state.record->bytes;
+        uncompressed_bytes += state.record->uncompressed_bytes;
         res.job.inputs.push_back(state.record->name);
         res.removed.push_back({state.record->uid, state.record->name, state.record->own_blobs, state.record->own_bytes, state.record->deps});
     }
     if (parts.size() != range.size())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Selected {} parts to merge, but only {} of them are candidates", range.size(), parts.size());
 
+    if (const auto limit = getMaxSourceBytesForMerge(); uncompressed_bytes >= limit)
+        return std::unexpected(SelectMergeFailure{
+            .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
+            .explanation = PreformattedMessage::create(
+                "The {} parts of the partition {} have {} of uncompressed data, and merges of {} and more are not supported yet, see the setting "
+                "`min_bytes_for_full_part_storage_on_object_storage`",
+                parts.size(), partition_id, ReadableSize(uncompressed_bytes), ReadableSize(limit))});
+
     res.future_part = std::make_shared<FutureMergedMutatedPart>();
     res.future_part->merge_type = choices->front().merge_type;
     res.future_part->final = choices->front().merge_coverage == MergeCoverage::FullPartition;
     res.future_part->assign(std::move(parts), /*patch_parts_=*/ {}, /*projection=*/ nullptr);
-    /// Large parts need a manifest, see section 4 of `ARCHITECTURE.md`.
-    res.future_part->part_format.storage_type = MergeTreeDataPartStorageType::Packed;
     res.reserved_space = reserveSpace(bytes);
     res.future_part->updatePath(*this, res.reserved_space.get());
 
@@ -876,9 +894,6 @@ bool StorageSharedMergeTree::optimize(
         return false;
     };
 
-    /// A part that is not open yet cannot be merged.
-    updater->getOpenedParts(check_cancelled);
-
     String partition_id;
     if (partition)
     {
@@ -894,6 +909,9 @@ bool StorageSharedMergeTree::optimize(
             return cannot_optimize("There are no parts");
         partition_id = std::ranges::max_element(counts, {}, [](const auto & count) { return count.second; })->first;
     }
+
+    /// A part that is not open yet cannot be merged.
+    updater->getOpenedParts(check_cancelled, partition_id);
 
     auto selected = selectPartitionMerge(partition_id, check_cancelled);
     if (!selected)

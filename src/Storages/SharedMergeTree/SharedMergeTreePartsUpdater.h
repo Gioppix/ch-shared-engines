@@ -106,8 +106,9 @@ public:
     bool isReadable() const;
     /// Before a query takes its snapshot. Throws if this replica has no state that it may show.
     void waitForQuery(bool sequential_consistency, const JoinedPtr & joined_, const CheckCancelled & check_cancelled);
-    /// All parts at one position, opened.
-    MergeTreeData::DataPartsVector getOpenedParts(const CheckCancelled & check_cancelled);
+    /// All parts at one position, opened. With a partition only its parts, so that an unreadable part of another one does not
+    /// matter.
+    MergeTreeData::DataPartsVector getOpenedParts(const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {});
     /// Changes with each part that is added without being opened.
     UInt64 getUnopenedGeneration() const { return unopened_generation; }
     size_t getUnopenedCount() const { return unopened_count; }

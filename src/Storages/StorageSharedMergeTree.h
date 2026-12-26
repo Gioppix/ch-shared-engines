@@ -181,6 +181,9 @@ private:
     std::unique_ptr<SharedMergeTreeJobs::Assignment> tryAssign(
         const MergeCandidates & candidates, const String & partition_id, const SharedMergeTree::Job & job) const;
 
+    /// Larger merges need parts with full storage, which this version cannot write. A packed part is written to a temporary file
+    /// first, so without the limit one statement could fill the local disk.
+    UInt64 getMaxSourceBytesForMerge() const;
     /// Assigns a merge of all parts of the partition to this replica.
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectPartitionMerge(
         const String & partition_id, const CheckCancelled & check_cancelled);
