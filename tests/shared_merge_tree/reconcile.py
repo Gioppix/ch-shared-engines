@@ -1111,9 +1111,16 @@ def main():
         threading.Thread(target=keep_session, args=(client, stop), daemon=True).start()
         keeper = KeeperSnapshot(client, args.root)
         bucket = Bucket(endpoint, os.environ["SMT_BUCKET"])
-        return Audit(
+        audit = Audit(
             keeper, bucket, endpoints, prefix, args.gc_seconds, args.allow_waiting, args.expect_retained_drops
-        ).run()
+        )
+        try:
+            return audit.run()
+        except Exception:
+            # Whoever repeats an incomplete audit must see them, because a server can repair the state meanwhile.
+            for finding in sorted(audit.errors):
+                print("found by the incomplete audit:", finding, file=sys.stderr)
+            raise
     finally:
         stop.set()
         client.stop()
