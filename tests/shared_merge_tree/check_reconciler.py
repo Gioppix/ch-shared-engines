@@ -374,6 +374,28 @@ class RecordTest(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 read_log(data, 1)
 
+    def test_merge_without_rows(self):
+        def log(*inputs, kind="merge", identity=EPOCH + "-m7"):
+            removals = "".join(f"remove: {name}\t{EPOCH}-m{i}\t1\t4\n" for i, name in enumerate(inputs))
+            return encode(
+                f"type: {kind}\nepoch: {EPOCH}\nid: {identity}\nresolved: 2\t0\t8\t0\nreplica: r\ncreated: 1\n{removals}"
+            )
+
+        self.assertEqual(read_log(log("p_1_1_1", "p_3_4_1"), 1).unused_uid, EPOCH + "-m7")
+        for data, reason in (
+            (log(), "wrong merge partition"),
+            (log("p_1_1_1", "q_2_2_1"), "wrong merge partition"),
+            (log("p_3_3_1", "p_1_1_1"), "unordered"),
+            (log("p_1_2_1", "p_2_2_1"), "unordered"),
+            (log("p_1_1_1", identity=EPOCH + "-f7"), "invalid"),
+            (log("p_1_1_1", identity=EPOCH + "-i7"), "invalid"),
+            (log("p_1_1_1", identity=CREATOR + "-m7"), "wrong epoch"),
+            (log("p_1_1_1", kind="mutate"), "expected one addition"),
+            (log("p_1_1_1") + b"void: p\t1\t1\n", "invalid log entry"),
+        ):
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, reason):
+                read_log(data, 1)
+
     def test_void_ranges(self):
         def log(kind, ranges="", name="p_1_2_1", uid=EPOCH + "-m0"):
             extra = f"cross: {EPOCH}-f9\t{INC}\n" if kind == "move out" else ""
@@ -1151,6 +1173,58 @@ class AuditTest(unittest.TestCase):
             self.audit()
         self.nodes[removal] += "void: p\t1\t1\n"
         self.assertEqual(self.audit(), (0, ""))
+
+    def test_merge_without_rows(self):
+        uid = EPOCH + "-m0"
+        one, two = "/t/log/log-0000000001", "/t/log/log-0000000002"
+        self.nodes.pop("/t/parts/p_1_1_1")
+        self.nodes[two] = (
+            f"type: merge\nepoch: {EPOCH}\nid: {uid}\nresolved: 1\t0\t1\t0\nreplica: r\ncreated: 1\n"
+            f"remove: p_1_1_1\t{UID}\t1\t4\n"
+        )
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 2\nresolved: 1\t0\t1\t0\n"
+        self.assertEqual(self.audit(), (0, ""))
+        self.assertIn("unknown origin in /t at 2", self.output.getvalue())
+        zero = "/t/log/log-0000000000"
+        self.nodes[zero] = CREATE
+        self.nodes[f"/t/closed_epochs/{CREATOR}"] = "created: 1\n"
+        lost = 1, "merge lost all rows without a reason in /t at 2"
+        self.assertEqual(self.audit(), lost)
+        # Rows of a clone can have been deleted in the table that it came from.
+        three = "/t/log/log-0000000003"
+        clone = EPOCH + "-c5"
+        clone_blob = BLOB.replace("/i0/", "/c5/")
+        with (
+            patch.dict(
+                self.nodes,
+                {
+                    three: self.nodes[one]
+                    .replace("type: insert", "type: attach")
+                    .replace("p_1_1_1", "p_3_3_1")
+                    .replace(UID, clone)
+                    .replace(BLOB, clone_blob),
+                    "/t/parts/p_3_3_1": PART.replace("p_1_1_1", "p_3_3_1")
+                    .replace(UID, clone)
+                    .replace(BLOB, clone_blob),
+                },
+            ),
+            patch.dict(self.objects, {clone_blob: b"data"}),
+        ):
+            self.assertEqual(self.audit(), (0, ""))
+            self.assertIn("unknown origin in /t at 2", self.output.getvalue())
+        empty = self.nodes[one].replace("rows: 1\n", "rows: 0\n")
+        self.assertNotEqual(empty, self.nodes[one])
+        with patch.dict(self.nodes, {one: empty}):
+            self.assertEqual(self.audit(), (0, ""))
+        self.nodes["/t/metadata"] = SCHEMA + b"ttl: d + toIntervalDay(1)\n"
+        self.assertEqual(self.audit(), (0, ""))
+        # The uid of the job must not come back, and nothing may keep its objects.
+        self.nodes["/t/log/log-0000000003"] = self.nodes[two].replace(f"p_1_1_1\t{UID}", f"p_2_2_0\t{EPOCH}-i1")
+        with self.assertRaisesRegex(ValueError, "uid reused"):
+            self.audit()
+        self.nodes.pop("/t/log/log-0000000003")
+        self.objects[BLOB.replace("/i0/", "/m0/")] = b"data"
+        self.assertRegex(self.audit()[1], "orphan")
 
     def test_job_ranges(self):
         path = f"/t/jobs/p/{EPOCH}-f1"
