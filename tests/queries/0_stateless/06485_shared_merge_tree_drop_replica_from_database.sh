@@ -23,6 +23,7 @@ trap disable_failpoints EXIT
 # SYSTEM DROP REPLICA for a database: the tables are observed at the same time, so the statement waits only once.
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
+replicated_path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/replicated"
 
 function sql()
 {
@@ -39,7 +40,7 @@ function replicas()
     for t in a b; do
         sql "SELECT '$t', groupArray(name) FROM (SELECT name FROM system.zookeeper WHERE path = '$path/$t/members' ORDER BY name)"
     done
-    sql "SELECT 'replicated', groupArray(name) FROM (SELECT name FROM system.zookeeper WHERE path = '$path/replicated/replicas' ORDER BY name)"
+    sql "SELECT 'replicated', groupArray(name) FROM (SELECT name FROM system.zookeeper WHERE path = '$replicated_path/replicas' ORDER BY name)"
 }
 
 for t in a b; do
@@ -48,7 +49,7 @@ for t in a b; do
     done
 done
 for i in 1 2; do
-    sql "CREATE TABLE z$i (k UInt64) ENGINE = ReplicatedMergeTree('$path/replicated', '$i') ORDER BY k"
+    sql "CREATE TABLE z$i (k UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/replicated', '$i') ORDER BY k"
 done
 replicas
 
@@ -71,7 +72,8 @@ $CLICKHOUSE_CLIENT --query_id "$query_id" -q "SYSTEM DROP REPLICA '2' FROM DATAB
 sql "SYSTEM WAIT FAILPOINT smt_drop_replica_pause_before_removal PAUSE"
 replicas
 sql "SYSTEM FLUSH LOGS text_log"
-sql "SELECT count() FROM system.text_log WHERE event_date >= yesterday() AND query_id = '$query_id' AND message LIKE 'Will see for % ms whether anybody uses the epoch%'"
+sql "SELECT count() FROM system.text_log WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 1 HOUR
+    AND query_id = '$query_id' AND message LIKE 'Will see for % ms whether anybody uses the epoch%'"
 
 echo "-- each table is still checked on its own: b gives a sign of life"
 # The same as a real sign of life. The client of Keeper does not parse an empty value.
