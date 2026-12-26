@@ -1,0 +1,7 @@
+format version: 1
+incarnation: 01230123012301230123012301230123
+T: /t
+root: /smt
+root id: abcdefffabcdefffabcdefffabcdefff
+shards: 16
+created: 1
