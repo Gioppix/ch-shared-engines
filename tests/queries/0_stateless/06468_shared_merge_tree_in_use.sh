@@ -41,6 +41,8 @@ function wait_for_position()
 
 function show_parts()
 {
+    # `system.parts` has the part of another replica only when it is open. A query that reads the data waits for that.
+    for i in 1 2; do sql "SELECT count() FROM r$i WHERE NOT ignore(k) FORMAT Null"; done
     sql "SELECT table, active, count() FROM system.parts WHERE database = currentDatabase() GROUP BY table, active ORDER BY table, active"
 }
 
