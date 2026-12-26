@@ -25,10 +25,10 @@
 #include <base/sleep.h>
 
 #include <algorithm>
-#include <filesystem>
 #include <random>
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 
 namespace CurrentMetrics
@@ -144,7 +144,7 @@ void waitForChange(zkutil::ZooKeeper & keeper, const String & path, UInt64 max_w
 std::optional<String> SharedMergeTreeSession::getDataDirectoryID(const String & path)
 {
     constexpr auto boot_id_path = "/proc/sys/kernel/random/boot_id";
-    if (!std::filesystem::exists(boot_id_path))
+    if (0 != ::access(boot_id_path, R_OK))
         return {};
 
     String boot_id;
