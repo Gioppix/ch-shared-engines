@@ -48,6 +48,16 @@ struct File
     String data;
 };
 
+/// A projection of a packed part has an archive of its own, the blob `<name>.proj/data.packed`.
+struct PackedProjection
+{
+    String name;
+    /// The end of the files in this archive that are read to open the projection.
+    UInt64 metadata_end = 0;
+    /// `sipHash128String` of the archive up to there.
+    String metadata_hash;
+};
+
 struct Manifest
 {
     String uid;
@@ -69,6 +79,12 @@ struct PartRecord : RemovedPart
     String storage;
     UInt64 metadata_end = 0;
     UInt64 index_end = 0;
+    /// `sipHash128String` of the bytes that are read to open the part: `data.packed` up to `metadata_end`, or the whole manifest of
+    /// a full part. Compare it before parsing them.
+    String metadata_hash;
+    VectorWithMemoryTracking<PackedProjection> projections;
+    /// The content of `invalidated_system_columns.txt` of a packed part, which is not in the archive. A full part has it in the manifest.
+    std::optional<String> invalidated_columns;
     VectorWithMemoryTracking<Blob> blobs;
     std::optional<ManifestLocation> manifest;
     Extensions extensions;
@@ -86,7 +102,12 @@ struct PartRecord : RemovedPart
 struct AddedPart
 {
     PartRecord part;
+    /// A copy of the bytes that `metadata_hash` covers. An entry with a damaged copy can be read, because the part can be opened
+    /// without it, and otherwise one copy would stop the whole log. So compare size and hash before parsing it.
     std::optional<String> small_files;
+
+    /// Throws `CORRUPTED_DATA` if the copy does not belong to the part. Nothing is written without this check.
+    void checkSmallFiles() const;
 };
 
 template <> Manifest parseRecord<Manifest>(std::string_view text);

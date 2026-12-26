@@ -2,6 +2,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
+#include <Common/SipHash.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -204,6 +205,7 @@ protected:
         part.storage = "packed";
         part.metadata_end = 10;
         part.index_end = 20;
+        part.metadata_hash = String(32, '0');
         part.own_blobs = 1;
         part.own_bytes = 100;
         part.blobs.push_back({AttemptID::parse(result.id).blobKey(marker.incarnation, marker.shards, 0), 100, "data.packed"});
@@ -1551,6 +1553,7 @@ TEST_F(SharedMergeTreeKeeperTest, CheckKeysInsideInlineManifest)
     added.small_files = serializeRecord(manifest);
     part.manifest = ManifestLocation{
         AttemptID::parse(part.uid).blobKey(marker.incarnation, marker.shards, 1), added.small_files->size()};
+    part.metadata_hash = sipHash128String(*added.small_files);
     part.own_bytes += added.small_files->size();
     EXPECT_NO_THROW(serializeRecord(change));
     EXPECT_THROW(insert->send(change, pin(0)), Exception);

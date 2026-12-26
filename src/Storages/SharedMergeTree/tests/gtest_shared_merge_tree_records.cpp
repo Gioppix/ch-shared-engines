@@ -2,6 +2,7 @@
 #include <Storages/SharedMergeTree/PartRecord.h>
 #include <Storages/SharedMergeTree/Records.h>
 #include <Common/Exception.h>
+#include <Common/SipHash.h>
 #include <Poco/AutoPtr.h>
 #include <Poco/ConsoleChannel.h>
 #include <Poco/Logger.h>
@@ -545,6 +546,18 @@ TEST(SharedMergeTreeRecords, PackedPart)
     reject("03/", "f/");
     reject("own bytes: 100", "own bytes: 99");
     reject("own blobs: 2", "own blobs: 1");
+    reject("metadata hash: 47e8", "metadata hash: 47E8");
+    reject("metadata hash: 47e8", "metadata hash: 7e8");
+    reject("metadata hash: 47e8b52dc506e03e34ab77aab3852e54\n", "");
+    reject("projection: p\t12\tf1ef4e1aaf98b116874d2e9c279cbabe\n", "");
+    reject("p\t12\tf1ef", "p\t12\tF1ef");
+    reject("p\t12\t", "q\t12\t");
+    reject("p\t12\t", "p.proj\t12\t");
+    reject("p\t12\t", "p\t0\t");
+    reject("p\t12\t", "p\t21\t");
+    /// One more line than there are archives.
+    for (const auto * name : {"p", "q"})
+        reject("own blobs", String("projection: ") + name + "\t12\tf1ef4e1aaf98b116874d2e9c279cbabe\nown blobs");
     part.own_blobs = 3;
     part.own_bytes += 10;
     part.blobs[1].key.back() = '2';
@@ -599,6 +612,111 @@ TEST(SharedMergeTreeRecords, ManifestAndClone)
     expectInvalidRecord(full);
 }
 
+TEST(SharedMergeTreeRecords, FullPartHasManifestAndNoProjections)
+{
+    auto part = checkFixture<PartRecord>(full_record);
+    part.projections.push_back({"p", 12, String(32, '0')});
+    expectInvalidRecord(part);
+    part.projections.clear();
+    part.manifest.reset();
+    part.blobs = checkFixture<Manifest>(manifest_record).blobs;
+    part.own_blobs = 1;
+    part.own_bytes = 100;
+    expectInvalidRecord(part);
+}
+
+TEST(SharedMergeTreeRecords, InvalidatedColumns)
+{
+    auto part = checkFixture<PartRecord>(packed_record);
+    EXPECT_FALSE(part.invalidated_columns);
+    part.invalidated_columns = "_block_number\n_block_offset\n";
+    const auto text = serializeRecord(part);
+    EXPECT_TRUE(text.contains("\ninvalidated columns: _block_number\\n_block_offset\\n\n"));
+    EXPECT_EQ(parseRecord<PartRecord>(text).invalidated_columns, part.invalidated_columns);
+    part.invalidated_columns = "";
+    expectInvalidRecord(part);
+
+    /// It would cost a request whenever the part is opened.
+    part.invalidated_columns.reset();
+    auto wrong = part;
+    wrong.own_blobs = 3;
+    wrong.own_bytes += 10;
+    wrong.blobs.push_back({AttemptID::parse(part.uid).blobKey(incarnation, 16, 2), 10, "other.txt"});
+    EXPECT_NO_THROW(serializeRecord(wrong));
+    wrong.blobs.back().path = "invalidated_system_columns.txt";
+    expectInvalidRecord(wrong);
+
+    /// A full part has it in the manifest.
+    auto full = checkFixture<PartRecord>(full_record);
+    full.invalidated_columns = "_block_number\n";
+    expectInvalidRecord(full);
+    auto manifest = checkFixture<Manifest>(manifest_record);
+    manifest.files.push_back({"invalidated_system_columns.txt", "_block_number\n"});
+    EXPECT_EQ(parseRecord<Manifest>(serializeRecord(manifest)).files.back().data, "_block_number\n");
+    full.invalidated_columns.reset();
+    EXPECT_NO_THROW(full.checkManifest(manifest));
+
+    /// The block numbers of a patch part always count. A merge can write one with either storage.
+    const AttemptID id{epoch, 'm', 0};
+    const auto patch = String("patch-") + epoch + "-all_1_2_1_5";
+    part.uid = full.uid = manifest.uid = id.toString();
+    part.name = full.name = patch;
+    for (size_t i = 0; i < part.blobs.size(); ++i)
+        part.blobs[i].key = id.blobKey(incarnation, 16, i);
+    EXPECT_NO_THROW(serializeRecord(part));
+    part.invalidated_columns = "_block_number\n";
+    expectInvalidRecord(part);
+    manifest.blobs.front().key = id.blobKey(incarnation, 16, 0);
+    full.manifest->key = id.blobKey(incarnation, 16, 1);
+    EXPECT_THROW(full.checkManifest(manifest), Exception);
+    manifest.files.pop_back();
+    EXPECT_NO_THROW(full.checkManifest(manifest));
+}
+
+TEST(SharedMergeTreeRecords, MetadataHashOfSmallFiles)
+{
+    /// The function is a part of the format. `getSipHash128AsHexString` writes the bytes in the other order.
+    EXPECT_EQ(sipHash128String(String{}), "f711edcba8b6b5e5e983a656dbc1b532");
+
+    const auto packed = serializeRecord(checkFixture<LogEntry>(insert_record));
+    auto change = [](String text, std::string_view from, std::string_view to)
+    {
+        return text.replace(text.find(from), from.size(), to);
+    };
+    /// One damaged copy must not stop the log, because the part can be opened without it. But nobody writes such an entry.
+    EXPECT_NO_THROW(checkFixture<LogEntry>(insert_record).added.front().checkSmallFiles());
+    for (const auto & [from, to] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+             {"cdef\n", "cdeg\n"}, {"cdef\n", "cde\n"}, {"metadata hash: 4", "metadata hash: 5"}})
+    {
+        const auto damaged = parseRecord<LogEntry>(change(packed, from, to));
+        EXPECT_THROW(damaged.added.front().checkSmallFiles(), Exception);
+        expectInvalidRecord(damaged);
+    }
+
+    const std::string_view manifest(reinterpret_cast<const char *>(manifest_record), sizeof(manifest_record));
+    auto entry = checkFixture<LogEntry>(insert_record);
+    auto & added = entry.added.front();
+    added.part = checkFixture<PartRecord>(full_record);
+    added.small_files = manifest;
+    entry.id = added.part.uid;
+    EXPECT_EQ(sipHash128String(*added.small_files), added.part.metadata_hash);
+    EXPECT_EQ(parseRecord<LogEntry>(serializeRecord(entry)).added.front().small_files, manifest);
+    const auto full = serializeRecord(entry);
+    /// Still a valid manifest of the same size.
+    added.small_files = change(String(manifest), "10\na\nb", "11\na\nb");
+    EXPECT_NO_THROW(added.part.checkManifest(parseRecord<Manifest>(*added.small_files)));
+    expectInvalidRecord(entry);
+    /// Not a manifest at all. Reading does not parse it.
+    const auto damaged = parseRecord<LogEntry>(change(full, "small files: format version: 1", "small files: format version: x"));
+    EXPECT_THROW(parseRecord<Manifest>(*damaged.added.front().small_files), Exception);
+    EXPECT_THROW(damaged.added.front().checkSmallFiles(), Exception);
+    /// The hash fits, but not the owner.
+    added.small_files = change(String(manifest), "-i1", "-i2");
+    added.part.metadata_hash = sipHash128String(*added.small_files);
+    EXPECT_THROW(added.checkSmallFiles(), Exception);
+    expectInvalidRecord(entry);
+}
+
 TEST(SharedMergeTreeRecords, EmptyFileInPackedPart)
 {
     auto manifest = checkFixture<Manifest>(empty_file_record);
@@ -609,6 +727,9 @@ TEST(SharedMergeTreeRecords, EmptyFileInPackedPart)
     part.manifest = ManifestLocation{part.blobs.back().key, sizeof(empty_file_record)};
     part.blobs.clear();
     part.own_bytes = 80 + sizeof(empty_file_record);
+    /// The record alone does not say which archives there are.
+    EXPECT_THROW(parseRecord<PartRecord>(serializeRecord(part)).checkManifest(manifest), Exception);
+    part.projections.clear();
     EXPECT_NO_THROW(parseRecord<PartRecord>(serializeRecord(part)).checkManifest(manifest));
 }
 
@@ -683,7 +804,7 @@ TEST(SharedMergeTreeRecords, RejectInvalidChanges)
     reject("uid: ", "format version: 1\nuid: ");
     reject("epoch: 0", "epoch: 1");
     reject("-i0\nresolved", "-i1\nresolved");
-    reject("small files: a", "small files: ab");
+    reject("small files: a", "small files: \\x61");
     reject("\n\nx-a:", "\nx-a:");
     reject("x-extra:", "unknown:");
     reject("x-a:", "unknown:");
@@ -936,10 +1057,10 @@ TEST(SharedMergeTreeRecords, PatchRequiresOriginalPartitionVersion)
 {
     auto entry = checkFixture<LogEntry>(insert_record);
     entry.type = "update";
+    entry.id = String(epoch) + "-f0";
     const AttemptID id{epoch, 'u', 0};
-    entry.id = id.toString();
     auto & part = entry.added.front().part;
-    part.uid = entry.id;
+    part.uid = id.toString();
     for (size_t i = 0; i < part.blobs.size(); ++i)
         part.blobs[i].key = id.blobKey(incarnation, 16, i);
     const auto patch = String("patch-") + epoch + "-all";
@@ -955,6 +1076,74 @@ TEST(SharedMergeTreeRecords, PatchRequiresOriginalPartitionVersion)
     part.name = patch + "_7_7_1_5";
     expectInvalidRecord(entry);
     part.name = patch + "_7_8_0_5";
+    expectInvalidRecord(entry);
+}
+
+TEST(SharedMergeTreeRecords, UpdateAddsManyPatchParts)
+{
+    const auto source = checkFixture<LogEntry>(insert_record).added.front().part;
+    auto patch = [&](UInt64 number, const String & partition = "all")
+    {
+        const AttemptID id{epoch, 'u', number};
+        auto part = source;
+        part.uid = id.toString();
+        part.name = fmt::format("patch-{}-{}_{}_{}_0_5", epoch, partition, number, number);
+        for (size_t i = 0; i < part.blobs.size(); ++i)
+            part.blobs[i].key = id.blobKey(incarnation, 16, i);
+        return AddedPart{part, {}};
+    };
+    auto entry = checkFixture<LogEntry>(insert_record);
+    entry.type = "update";
+    entry.id = String(epoch) + "-f0";
+
+    entry.added.clear();
+    expectInvalidRecord(entry);
+    /// Two parts of one original partition, and one of another.
+    entry.added = {patch(0), patch(1), patch(2, "other")};
+    EXPECT_EQ(parseRecord<LogEntry>(serializeRecord(entry)).added.size(), 3);
+
+    auto wrong = entry;
+    wrong.added[2].part.name = wrong.added[1].part.name;
+    expectInvalidRecord(wrong);
+    wrong = entry;
+    wrong.added[2] = patch(1, "other");
+    expectInvalidRecord(wrong);
+    /// There can be several parts, so none of them is the id.
+    wrong = entry;
+    wrong.id = wrong.added[0].part.uid;
+    expectInvalidRecord(wrong);
+    /// Another epoch has written this part.
+    wrong = entry;
+    wrong.added[2].part.uid.replace(0, 32, 32, 'f');
+    for (auto & blob : wrong.added[2].part.blobs)
+        blob.key.replace(blob.key.find(epoch), 32, 32, 'f');
+    expectInvalidRecord(wrong);
+    /// A merge writes patch parts, too.
+    wrong = entry;
+    wrong.added[2].part.uid = String(epoch) + "-m2";
+    for (auto & blob : wrong.added[2].part.blobs)
+        blob.key.replace(blob.key.find("/u2/"), 4, "/m2/");
+    EXPECT_NO_THROW(serializeRecord(wrong.added[2].part));
+    expectInvalidRecord(wrong);
+
+    entry.added.clear();
+    for (size_t i = 0; i < max_parts_of_update; ++i)
+        entry.added.push_back(patch(i));
+    EXPECT_EQ(max_parts_of_update, 1000);
+    EXPECT_EQ(parseRecord<LogEntry>(serializeRecord(entry)).added.size(), 1000);
+    entry.added.push_back(patch(max_parts_of_update));
+    expectInvalidRecord(entry);
+
+    /// An insert has only one.
+    entry = checkFixture<LogEntry>(insert_record);
+    const AttemptID second{epoch, 'i', 5};
+    auto part = source;
+    part.uid = second.toString();
+    part.name = "202601_5_5_0";
+    for (size_t i = 0; i < part.blobs.size(); ++i)
+        part.blobs[i].key = second.blobKey(incarnation, 16, i);
+    EXPECT_NO_THROW(serializeRecord(part));
+    entry.added.push_back({part, {}});
     expectInvalidRecord(entry);
 }
 
