@@ -163,6 +163,10 @@ private:
     void run();
     /// Takes the small files out of the entry.
     void applyEntry(Int64 number, SharedMergeTree::LogEntry & entry);
+    /// Whether a watch on the next entry is set and has not fired. Then there is no newer entry that this server was told about.
+    bool isWatchingNextEntry() const;
+    /// Sets the watch and looks in one step, so no entry is missed in between. Returns true if the entry is already there.
+    bool watchNextEntry(const Joined & current);
     /// Everything that belongs to one position changes under one lock.
     void change(TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, Int64 new_position);
     void writePosition(const Joined & current);
@@ -188,9 +192,17 @@ private:
     std::atomic<UInt64> unopened_generation = 0;
     std::atomic<size_t> unopened_count = 0;
 
+    struct EntryWatch
+    {
+        Int64 entry = -1;
+        std::shared_ptr<std::atomic<bool>> has_fired;
+    };
+
     /// Held while entries are applied, so by the task or by `activate`. Taken before the lock of the parts.
     std::mutex apply_mutex;
     LoadedState loaded;
+    /// The last watch that was set in this session.
+    EntryWatch next_entry_watch;
     /// The last content of the position node, and when it can be written again.
     SharedMergeTree::Position published;
     /// False after a write that has failed, because only its reply can be lost.

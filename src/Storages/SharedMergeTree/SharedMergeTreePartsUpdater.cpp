@@ -295,6 +295,8 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
             loaded.parts.size(), loaded.position, added.size(), removed.size());
 
         change(std::move(added), removed, loaded.position);
+        /// It belongs to the last session.
+        next_entry_watch = {};
         /// The session has written this at the end of the join.
         published = {};
         published.writes = 1;
@@ -356,6 +358,29 @@ void SharedMergeTreePartsUpdater::handleClosedEpoch(const Joined & joined_)
     storage.session->schedule();
 }
 
+bool SharedMergeTreePartsUpdater::isWatchingNextEntry() const
+{
+    return next_entry_watch.has_fired && !*next_entry_watch.has_fired && next_entry_watch.entry == position + 1;
+}
+
+bool SharedMergeTreePartsUpdater::watchNextEntry(const Joined & current)
+{
+    auto has_fired = std::make_shared<std::atomic<bool>>(false);
+    auto callback = std::make_shared<Coordination::WatchCallback>(
+        [has_fired, schedule = task->getWatchCallback()](const Coordination::WatchResponse & response)
+        {
+            /// First of all, so that the run which this starts reads the log.
+            *has_fired = true;
+            (*schedule)(response);
+        });
+
+    const Int64 entry = position + 1;
+    if (current.keeper->existsWatch(current.table->logPath(entry), nullptr, callback))
+        return true;
+    next_entry_watch = {entry, std::move(has_fired)};
+    return false;
+}
+
 void SharedMergeTreePartsUpdater::run()
 {
     FailPointInjection::pauseFailPoint(FailPoints::smt_updater_pause);
@@ -380,7 +405,9 @@ void SharedMergeTreePartsUpdater::run()
         if (request)
             current->keeper->sync(current->table->logPath());
 
-        for (size_t max_entries = min_entries_in_one_read;; max_entries = std::min(2 * max_entries, max_entries_in_one_read))
+        /// An own commit wakes the task up twice, through its watch and through `acknowledge`. The second time, nothing is new.
+        const bool has_news = request || position < acknowledged || !isWatchingNextEntry();
+        for (size_t max_entries = min_entries_in_one_read; has_news; max_entries = std::min(2 * max_entries, max_entries_in_one_read))
         {
             auto entries = readLog(*current, position, max_entries);
             if (!entries)
@@ -391,9 +418,7 @@ void SharedMergeTreePartsUpdater::run()
             for (auto & [number, entry] : *entries)
                 applyEntry(number, entry);
 
-            /// Sets the watch and looks in one step, so no entry is missed in between.
-            if (entries->size() < max_entries
-                && !current->keeper->existsWatch(current->table->logPath(position + 1), nullptr, task->getWatchCallback()))
+            if (entries->size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))
                 break;
         }
 
