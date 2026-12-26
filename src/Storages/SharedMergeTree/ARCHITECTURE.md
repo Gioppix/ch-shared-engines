@@ -495,15 +495,15 @@ Every replica selects work **for itself** when it has a free slot. No coordinato
 
 The order of these steps matters. It is the order of `ReplicatedMergeTreeZooKeeperMergePredicate`, whose proof is in `DistributedMergePredicate`.
 
-1. Apply the log to the head and keep this part set as `before`.
+1. Keep the current part set as `before`. It does not have to be at the head, but it has to come from log entries that were read **in this session**. After a new session, apply the log once first.
 2. In **one multi-read**: list `jobs/<partition>`, whose stat has the version, and `block_numbers/<partition>` with its `base`. This gives the version, the jobs and the fences, as block numbers with the base added, from one state. The content of jobs that are not known yet is read afterwards, but **before step 3**. A job never changes, and its id never recurs. If it is gone by then, it has ended: its result is in `now`, or its inputs are free. That is only true in this order. Read after step 3, a job could end in between, and its inputs would look free although its result is not in `now` yet. The commit would still refuse, but the merge would be done for nothing.
-3. Apply the log to the head again. This part set is `now`.
+3. Apply the log to the head. This part set is `now`.
 4. Select with the existing selectors and `DistributedMergePredicate`. Only parts that are in `before` **and** in `now` are candidates. Inputs of listed jobs count as taken, through a map from each input to its `target`. The targets are **not** added to the part set: a job from step 2 can end and be overtaken by another commit before step 3, and then its target would intersect a live part. A range is refused if a fence or a part of `now` lies in a gap of it.
 5. One multi: check `epochs/<e>`, `set jobs/<partition>` at the version from step 2 and `create jobs/<partition>/<fence id>`.
 
 **Steps 1 to 3 run in one session**, on the connection that also applied the log. If it changes, start again. The proof needs that the fences are not older than `before`, and `now` not older than the fences. Two connections to different Keeper nodes do not guarantee that. Only the order counts, not the age, so no `sync` is needed.
 
-Without step 1, two blocks could be allocated after the fences were listed, and the higher one could become a candidate in step 3 while the lower one is still open and invisible.
+Without step 1, two blocks could be allocated after the fences were listed, and the higher one could become a candidate in step 3 while the lower one is still open and invisible. An older `before` is never wrong, it only leaves out parts that arrived just now. They become candidates one selection later. `ReplicatedMergeTree` does the same.
 
 Two replicas that choose overlapping inputs also conflict on the version, so only one assignment succeeds. Two things protect the data, and the reservation is neither of them: the commit removes its **exact inputs**, and the **gap check** in step 4 proves that no block can appear later inside the merged range. A gap that was free once stays free, since new blocks get higher numbers. The reservation only avoids duplicate work.
 
