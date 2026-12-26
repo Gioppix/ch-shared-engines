@@ -2,6 +2,11 @@
 #include <IO/Deflate/Checksums.h>
 
 
+namespace DB::ErrorCodes
+{
+    extern const int UNKNOWN_FORMAT_VERSION;
+}
+
 namespace DB::SharedMergeTree
 {
 
@@ -142,7 +147,9 @@ template <> struct Codec<Recovery>
         io.field("generation", r.generation);
         io.field("state", r.state);
         io.field("position", r.position);
-        require(r.generation == 0 && r.state == "off" && r.position == 0, "recovery");
+        if (r.state != "off" || r.generation != 0 || r.position != 0)
+            throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION,
+                "Unsupported SharedMergeTree recovery state '{}' at generation {} and position {}", r.state, r.generation, r.position);
     }
 };
 
@@ -158,7 +165,7 @@ template <> struct Codec<Epoch>
         io.field("created", r.created);
         checkName(r.replica);
         checkUUID(r.server);
-        require(r.supported_layout == 1, "supported layout");
+        require(r.supported_layout >= 1, "supported layout");
     }
 };
 

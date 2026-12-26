@@ -346,18 +346,19 @@ template <> Manifest parseRecord<Manifest>(std::string_view text)
 
 template <> String serializeRecord<Manifest>(const Manifest & record)
 {
-    checkManifestFields(record);
-    WriteBufferFromOwnString out;
-    out << "format version: 1\n";
-    Writer writer(out);
-    writer.field("uid", record.uid);
-    blobFields(writer, record.blobs);
-    writer.each("file", record.files, [](Row & row, const File & file) { row(file.path, file.data.size()); });
-    writer.finish(record.extensions);
-    out << '\n';
-    for (const auto & file : record.files)
-        out << file.data;
-    return std::move(out.str());
+    return RecordIO::serialize<Manifest>([&](WriteBuffer & out)
+    {
+        checkManifestFields(record);
+        out << "format version: 1\n";
+        Writer writer(out);
+        writer.field("uid", record.uid);
+        blobFields(writer, record.blobs);
+        writer.each("file", record.files, [](Row & row, const File & file) { row(file.path, file.data.size()); });
+        writer.finish(record.extensions);
+        out << '\n';
+        for (const auto & file : record.files)
+            out << file.data;
+    });
 }
 
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(PartRecord);
