@@ -2,6 +2,7 @@
 
 #include <Common/ObjectStorageKeyGenerator.h>
 #include <Common/SharedMutex.h>
+#include <Common/VectorWithMemoryTracking.h>
 
 #include <Disks/IDisk.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/DiskObjectStorageMetadata.h>
@@ -27,12 +28,24 @@ class MetadataStorageFromMemory final : public IMetadataStorage
 
     void assertExists(const std::string & path) const;
 
-    /// The unique record whose objects contain `remote_path`; throws if none.
+    /// The unique record whose objects contain `remote_path`; throws if none. Not for a blob with
+    /// several records, see `createHardLink`.
     DiskObjectStorageMetadata & findRecordOfBlobUnlocked(const std::string & remote_path);
 
 public:
-    /// `key_generator_` may be null for a storage that only resolves existing blobs.
-    MetadataStorageFromMemory(std::string compatible_key_prefix_, ObjectStorageKeyGeneratorPtr key_generator_);
+    /// Chooses the key of a new blob for the file at `path`. Called once for each blob, right before its
+    /// upload starts, possibly from several threads. It must never return the same key twice.
+    /// Who chooses the keys also deletes the blobs: the records of new blobs are marked as shared, so unlinking
+    /// or overwriting a file never releases them. `IDiskTransaction::undo` still deletes the blobs that
+    /// the transaction has uploaded.
+    using ObjectKeyForPathFunction = std::function<ObjectStorageKey(const std::string & path)>;
+
+    /// `key_generator_` may be null for a storage that only resolves existing blobs, and is not used
+    /// if there is `object_key_for_path_`.
+    MetadataStorageFromMemory(
+        std::string compatible_key_prefix_,
+        ObjectStorageKeyGeneratorPtr key_generator_,
+        ObjectKeyForPathFunction object_key_for_path_ = {});
 
     ~MetadataStorageFromMemory() override = default;
 
@@ -87,8 +100,24 @@ public:
 
     ObjectStorageKeyGeneratorPtr getKeyGenerator() const override { return key_generator; }
 
+    /// A file of `mountDirectory`: either blobs or inline data, or none of them if the file is empty.
+    struct MountedFile
+    {
+        /// Relative to the mounted directory. Missing subdirectories are created.
+        std::string path;
+        StoredObjects objects;
+        std::string inline_data;
+    };
+
+    /// Creates the directory at `path`, which must not exist, with `files` that are stored already. The
+    /// blobs belong to another owner: every record is marked as shared. Readers see the whole directory
+    /// or nothing. Throws if a file is listed twice, has blobs and inline data, or has a path that is not a
+    /// plain relative one.
+    void mountDirectory(const std::string & path, VectorWithMemoryTracking<MountedFile> files);
+
     /// True if any shared-blob (`ref_count > 0`) mark is present. Marks are consumed by the
-    /// storage's owner, so a freshly created or loaded storage must have none.
+    /// storage's owner, so a freshly created or loaded storage must have none. Not for a storage with
+    /// `ObjectKeyForPathFunction` or mounted directories, whose records are marked for good.
     bool hasTransientBuildState() const;
 
 private:
@@ -96,6 +125,7 @@ private:
 
     std::string compatible_key_prefix;
     ObjectStorageKeyGeneratorPtr key_generator;
+    ObjectKeyForPathFunction object_key_for_path;
 
     InMemoryDirectoryTree tree;
 
@@ -128,6 +158,8 @@ public:
     void replaceFile(const std::string & path_from, const std::string & path_to) override;
     void moveDirectory(const std::string & path_from, const std::string & path_to) override;
 
+    /// The new record has the same blobs. The records do not know about each other, so both are marked as
+    /// shared, and unlinking the last of them does not release the blobs either.
     void createHardLink(const std::string & path_from, const std::string & path_to) override;
 
     void setLastModified(const std::string & path, const Poco::Timestamp & timestamp) override;

@@ -1,6 +1,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/Memory/MetadataStorageFromMemory.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/StaticDirectoryIterator.h>
 #include <IO/WriteBufferFromString.h>
+#include <base/pathToString.h>
 
 
 namespace DB
@@ -8,14 +9,20 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int CORRUPTED_DATA;
+    extern const int FILE_ALREADY_EXISTS;
     extern const int FILE_DOESNT_EXIST;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
 }
 
-MetadataStorageFromMemory::MetadataStorageFromMemory(std::string compatible_key_prefix_, ObjectStorageKeyGeneratorPtr key_generator_)
+MetadataStorageFromMemory::MetadataStorageFromMemory(
+    std::string compatible_key_prefix_,
+    ObjectStorageKeyGeneratorPtr key_generator_,
+    ObjectKeyForPathFunction object_key_for_path_)
     : compatible_key_prefix(std::move(compatible_key_prefix_))
     , key_generator(std::move(key_generator_))
+    , object_key_for_path(std::move(object_key_for_path_))
 {
 }
 
@@ -165,7 +172,7 @@ DiskObjectStorageMetadata & MetadataStorageFromMemory::findRecordOfBlobUnlocked(
         {
             if (object.remote_path == remote_path)
             {
-                /// A blob belongs to exactly one record within the storage.
+                /// Callers count the references of blobs that belong to exactly one record.
                 chassert(!found);
                 found = &record;
             }
@@ -175,6 +182,55 @@ DiskObjectStorageMetadata & MetadataStorageFromMemory::findRecordOfBlobUnlocked(
     if (!found)
         throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "No file record references blob `{}`", remote_path);
     return *found;
+}
+
+/// `normalizePath` gives a file with such a path another name, or puts it outside of the directory.
+static bool isPathInsideDirectory(std::string_view path)
+{
+    while (true)
+    {
+        const size_t slash = path.find('/');
+        /// Also true if the component is empty.
+        if (path.substr(0, slash).find_first_not_of('.') == std::string_view::npos)
+            return false;
+        if (slash == std::string_view::npos)
+            return true;
+        path.remove_prefix(slash + 1);
+    }
+}
+
+void MetadataStorageFromMemory::mountDirectory(const std::string & path, VectorWithMemoryTracking<MountedFile> files)
+{
+    const auto directory_path = normalizePath(path);
+
+    /// Built aside: a table can mount many large parts while queries read others.
+    InMemoryDirectoryTree mounted;
+    mounted.createDirectoryRecursive(directory_path);
+    for (auto & file : files)
+    {
+        if (!isPathInsideDirectory(file.path))
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Invalid path `{}` of a file in directory `{}`", file.path, path);
+        if (!file.objects.empty() && !file.inline_data.empty())
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "File `{}` in directory `{}` has both blobs and inline data", file.path, path);
+
+        /// As a whole, like the paths of all lookups: the leading dots of a relative path would be lost.
+        const auto file_path = normalizePath(pathToGenericString(directory_path / pathFromString(file.path)));
+        const auto local_path = pathToGenericString(file_path);
+
+        DiskObjectStorageMetadata record(compatible_key_prefix, local_path);
+        record.objects = std::move(file.objects);
+        for (auto & object : record.objects)
+            object.local_path = local_path;
+        record.inline_data = std::move(file.inline_data);
+        record.ref_count = 1;
+
+        mounted.createDirectoryRecursive(file_path.parent_path());
+        if (mounted.putFile(file_path, std::move(record)))
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "File `{}` is listed twice in directory `{}`", file.path, path);
+    }
+
+    std::unique_lock lock(metadata_mutex);
+    tree.attachDirectory(directory_path, std::move(mounted));
 }
 
 bool MetadataStorageFromMemory::hasTransientBuildState() const
@@ -249,6 +305,7 @@ void MetadataStorageFromMemoryTransaction::createMetadataFile(const std::string 
 
     DiskObjectStorageMetadata record(storage.compatible_key_prefix, path);
     record.objects = objects;
+    record.ref_count = storage.object_key_for_path ? 1 : 0;
 
     putRecordUnlocked(path, std::move(record));
 }
@@ -343,17 +400,38 @@ void MetadataStorageFromMemoryTransaction::moveDirectory(const std::string & pat
     });
 }
 
-void MetadataStorageFromMemoryTransaction::createHardLink(const std::string & /*path_from*/, const std::string & /*path_to*/)
+void MetadataStorageFromMemoryTransaction::createHardLink(const std::string & path_from, const std::string & path_to)
 {
-    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Hardlinks are not supported by in-memory metadata storage");
+    /// Otherwise this disk deletes its blobs, and it does not know how many files use one.
+    if (!storage.object_key_for_path)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Hard links need an owner of the blobs outside of the memory metadata storage");
+
+    std::unique_lock lock(storage.metadata_mutex);
+
+    auto * source = storage.tree.getMetadata(normalizePath(path_from));
+    if (!source)
+        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "File `{}` doesn't exist", path_from);
+    if (storage.tree.existsFileOrDirectory(normalizePath(path_to)))
+        throw Exception(ErrorCodes::FILE_ALREADY_EXISTS, "File or directory `{}` already exists", path_to);
+
+    DiskObjectStorageMetadata record(storage.compatible_key_prefix, path_to);
+    record.objects = source->objects;
+    for (auto & object : record.objects)
+        object.local_path = path_to;
+    record.inline_data = source->inline_data;
+    record.ref_count = 1;
+
+    putRecordUnlocked(path_to, std::move(record));
 }
 
 void MetadataStorageFromMemoryTransaction::setLastModified(const std::string & /*path*/, const Poco::Timestamp & /*timestamp*/)
 {
 }
 
-ObjectStorageKey MetadataStorageFromMemoryTransaction::generateObjectKeyForPath(const std::string & /*path*/)
+ObjectStorageKey MetadataStorageFromMemoryTransaction::generateObjectKeyForPath(const std::string & path)
 {
+    if (storage.object_key_for_path)
+        return storage.object_key_for_path(path);
     if (!storage.key_generator)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Memory metadata storage has no object storage key generator");
     return storage.key_generator->generate();

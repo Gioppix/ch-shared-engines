@@ -59,6 +59,7 @@ def run(k, bucket, endpoint, proxy):
             "detached",
             "retired",
             "block_numbers",
+            "deduplication_hashes",
             "epochs",
             "closed_epochs",
             "members",
@@ -91,12 +92,13 @@ def run(k, bucket, endpoint, proxy):
         assert status == code and contains in text, (label, code, status, text)
         print(label, status, flush=True)
 
-    def cli(code):
+    def cli(code, *args):
         result = subprocess.run(
-            [sys.executable, Path(__file__).with_name("reconcile.py")], capture_output=True, text=True
+            [sys.executable, Path(__file__).with_name("reconcile.py"), *args], capture_output=True, text=True
         )
         assert result.returncode == code, (code, result.stdout, result.stderr)
         print("cli", code)
+        return result.stdout
 
     def flip(path, contents, code, message):
         original = k.get(path)[0]
@@ -118,7 +120,6 @@ def run(k, bucket, endpoint, proxy):
     put(man, manifest)
     extras = f"manifest: {man}\t{len(manifest)}\n"
     source = part("p_1_1_0", uid, 2, extras)
-    create(t + "/parts/p_1_1_0", source)
     copy = part("p_2_2_0", clone, 0, extras + f"dep: {uid}\t{a}\t2\t{3 + len(manifest)}\n")
     create(t + "/detached/" + clone, copy)
     ref = root + "/refs/" + uid + "/" + clone
@@ -126,8 +127,6 @@ def run(k, bucket, endpoint, proxy):
     create(t + "/retired/" + ret, f"uid: {ret}\nname: p_0_0_0\nown blobs: 1\nown bytes: 5\n")
     put(key(a, ret), b"12345")
     put(key(a, rem), b"xyz")
-    for i in "12347":
-        create(t + "/closed_epochs/" + i * 32, "created: 1\n")
     server = "a" * 32
     registration = f"epoch: {epoch}\nserver: {server}\ntable uuid: {'d' * 32}\n"
     owner = f"replica: r\nserver: {server}\nhost: test\nsupported layout: 1\ncreated: 1\n"
@@ -143,9 +142,21 @@ def run(k, bucket, endpoint, proxy):
         )
 
     log1 = t + "/log/log-0000000001"
-    create(log1, log(1) + "add: p_1_1_0\n" + source + "\n")
+    token = t + "/deduplication_hashes/p-1"
+    other_token = t + "/deduplication_hashes/p-2"
+    value = f"name: p_1_1_0\nuid: {uid}\nblock: 1\n"
+    transaction = k.transaction()
+    transaction.create(t + "/parts/p_1_1_0", (header + source).encode())
+    transaction.create(log1, (header + log(1) + "token: p-1\ntoken: p-2\nadd: p_1_1_0\n" + source + "\n").encode())
+    transaction.create(token, (header + value).encode())
+    transaction.create(other_token, (header + value).encode())
+    for result in transaction.commit():
+        if isinstance(result, Exception):
+            raise result
     log2 = t + "/log/log-0000000002"
     create(log2, log(2) + f"remove: p_3_3_0\t{rem}\t1\t3\nvoid: p\t3\t3\n")
+    for i in "12347":
+        create(t + "/closed_epochs/" + i * 32, "created: 1\n")
     for table in (t, u):
         transaction = k.transaction()
         transaction.create(table + "/block_numbers/p", (header + "base: 10\n").encode())
@@ -212,6 +223,21 @@ def run(k, bucket, endpoint, proxy):
     k.delete(packed_drop)
     write(u + "/cleaning", "")
     check("healthy")
+    k.delete(other_token)
+    check("one token expired")
+    k.delete(t + "/parts/p_1_1_0")
+    create(t + "/parts/p_1_1_0", source)
+    check("separate part", 2, "separate token and part")
+    write(token, value)
+    check("rewritten token", 2, "rewritten token")
+    k.delete(token)
+    create(token, value)
+    check("separate token", 2, "separate token creation")
+    k.delete(token)
+    create(token, value.replace("block: 1", "block: 2"))
+    check("bad block", 2, "wrong token block")
+    k.delete(token)
+    check("expired token")
     flip(t + "/detached/" + clone, copy.replace("p_2_2_0", "patch-a-p_2_2_0_2"), 2, "patch")
     extra = t + "/jobs/q"
     numbers = t + "/block_numbers/q"
@@ -362,7 +388,16 @@ def run(k, bucket, endpoint, proxy):
     )
     put(wrong, b"123")
     check("unreferenced dropped uid", 1, "orphan")
+    assert f"orphan {prefix}{wrong}" in cli(1, "--expect-retained-drops")
     delete(wrong)
+    retained = key(c, "6" * 32 + "-i9")
+    put(retained, b"123")
+    check("retained blob without opt-in", 1, "orphan")
+    report = cli(0, "--expect-retained-drops")
+    assert f"not deleted {c} {prefix}{retained} bytes=3\n" in report
+    assert f"not deleted {c} {prefix}recovery/{c}/table bytes=" in report
+    assert "retained incarnations=1 objects=2 bytes=" in report
+    delete(retained)
     stale = KeeperSnapshot(k, root)
     stale.get(t + "/table-" + a)
     k.set(t + "/table-" + a, original)
