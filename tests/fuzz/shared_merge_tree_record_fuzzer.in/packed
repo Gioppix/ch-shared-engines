@@ -1,0 +1,19 @@
+Eformat version: 1
+uid: 0123456789abcdef0123456789abcdef-i0
+name: 202601_0_0_0
+rows: 10
+bytes: 100
+uncompressed bytes: 200
+metadata version: 0
+partition: 0100ab00
+minmax: minmax_x.idx	01fe
+minmax: minmax_y.idx	02fd
+checksum: 0123456789ABCDEF0123456789ABCDEF
+created: 1
+storage: packed
+head: 8	16
+own blobs: 2
+blob: 03/01230123012301230123012301230123/0123456789abcdef0123456789abcdef/i0/0	80	data.packed
+blob: 03/01230123012301230123012301230123/0123456789abcdef0123456789abcdef/i0/1	20	p.proj/data.packed
+own bytes: 100
+x-extra: with: colon

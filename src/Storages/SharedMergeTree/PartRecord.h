@@ -73,7 +73,9 @@ struct PartRecord : RemovedPart
     std::optional<ManifestLocation> manifest;
     Extensions extensions;
 
-    /// After fetching an external manifest, verify the complete set of owners.
+    /// Parsing a record with an external manifest only verifies the manifest
+    /// location. After fetching its contents, call both this check for all
+    /// owners and the location check below with the same contents.
     void checkManifest(const Manifest & contents) const;
 
     /// Validate the location of our own objects against the table identity.

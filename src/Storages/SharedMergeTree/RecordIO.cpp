@@ -3,6 +3,12 @@
 #include <IO/ReadHelpers.h>
 
 
+namespace DB::ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+    extern const int UNKNOWN_FORMAT_VERSION;
+}
+
 namespace DB::SharedMergeTree::RecordIO
 {
 
@@ -84,6 +90,16 @@ Reader::Reader(std::string_view text, Kind kind)
     require(kind != Kind::Manifest, "manifest terminator");
 }
 
+void Reader::addContext(Exception & e, const Line & line)
+{
+    /// Do not include an endpoint, a query or the bytes of a file in a diagnostic.
+    if (line.key == "next" || line.key == "base" || line.key == "created" || line.key == "applied"
+        || line.key == "writes" || line.key == "supported layout" || line.key == "layout version" || line.key == "shards")
+        e.addMessage("while reading '{}' with value '{}'", line.key, line.value.substr(0, 64));
+    else
+        e.addMessage("while reading '{}'", line.key.substr(0, 64));
+}
+
 void Reader::applied(Int64 & value)
 {
     one("applied", [&](Columns & columns)
@@ -99,6 +115,18 @@ void Writer::applied(Int64 value)
     out << "applied: " << value << '\n';
 }
 
+namespace
+{
+
+void checkExtension(std::string_view value)
+{
+    Columns columns(value);
+    while (!columns.done())
+        unescape(columns.next());
+}
+
+}
+
 void Reader::finish(Extensions & extensions)
 {
     for (const auto & line : lines)
@@ -106,7 +134,8 @@ void Reader::finish(Extensions & extensions)
         if (line.key.empty())
             continue;
         if (!line.key.starts_with("x-"))
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unknown SharedMergeTree key '{}'", line.key);
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unknown SharedMergeTree key '{}'", line.key.substr(0, 64));
+        checkExtension(line.value);
         extensions.emplace_back(fmt::format("{}: {}", line.key, line.value));
     }
 }
@@ -118,6 +147,7 @@ void Writer::finish(const Extensions & extensions)
         auto separator = line.find(": ");
         require(line.starts_with("x-") && separator != std::string_view::npos && line.find('\n') == std::string_view::npos
                 && line.substr(0, separator).find_first_of("\t\r\0", 0, 3) == std::string_view::npos, "extension");
+        checkExtension(line.substr(separator + 2));
         out << line << '\n';
     }
 }

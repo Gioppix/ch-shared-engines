@@ -7,6 +7,13 @@
 #include <limits>
 
 
+namespace DB::ErrorCodes
+{
+    extern const int BAD_ARGUMENTS;
+    extern const int CORRUPTED_DATA;
+    extern const int UNKNOWN_FORMAT_VERSION;
+}
+
 namespace DB::SharedMergeTree
 {
 namespace
@@ -173,6 +180,103 @@ TEST(SharedMergeTreeRecords, StrictVersionAndKeys)
     EXPECT_EQ(serializeRecord(format), extended);
     format.extensions.emplace_back("x-bad: data\nfeature: magic");
     EXPECT_THROW(serializeRecord(format), Exception);
+}
+
+TEST(SharedMergeTreeRecords, EpochCapabilitiesAreNotRequiredFeatures)
+{
+    const String prefix = String("format version: 1\nreplica: r\nserver: ") + epoch + "\nhost: host\nsupported layout: ";
+    const String suffix = "\nsupported feature: future\ncreated: 1\n";
+    EXPECT_THROW(parseRecord<Epoch>(prefix + "0" + suffix), Exception);
+    for (const auto * version : {"1", "2"})
+    {
+        const auto text = prefix + version + suffix;
+        const auto value = parseRecord<Epoch>(text);
+        EXPECT_EQ(value.supported_features, (VectorWithMemoryTracking<String>{"future"}));
+        EXPECT_EQ(serializeRecord(value), text);
+    }
+    EXPECT_EQ(Epoch{}.supported_layout, 1);
+}
+
+TEST(SharedMergeTreeRecords, UnsupportedRecovery)
+{
+    const String data = "format version: 1\ngeneration: 0\nstate: off\nposition: 0\n";
+    EXPECT_EQ(serializeRecord(parseRecord<Recovery>(data)), data);
+    try
+    {
+        parseRecord<Recovery>("format version: 1\ngeneration: 0\nstate: future\nposition: 0\n");
+        FAIL() << "Accepted an unsupported recovery state";
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::UNKNOWN_FORMAT_VERSION);
+    }
+}
+
+TEST(SharedMergeTreeRecords, CanonicalExtensions)
+{
+    const String header = "format version: 1\nlayout version: 1\n";
+    const auto text = header + "x-test: \\r\t\\0\t\t\\t\t\\'\t\\\\\n";
+    EXPECT_EQ(serializeRecord(parseRecord<Format>(text)), text);
+    for (const auto & bad : VectorWithMemoryTracking<String>{"\r", String("a\0b", 3), "\\N", "\\x42", "trailing\\", "a'b"})
+    {
+        auto line = "x-test: good\t" + bad;
+        EXPECT_THROW(parseRecord<Format>(header + line + "\n"), Exception);
+        Format format;
+        format.extensions.push_back(line);
+        EXPECT_THROW(serializeRecord(format), Exception);
+    }
+}
+
+TEST(SharedMergeTreeRecords, InvalidFieldContext)
+{
+    try
+    {
+        parseRecord<Mutations>("format version: 1\nnext: 123bad" + String(1000, 'x') + "\n");
+        FAIL() << "Accepted an invalid number";
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::CORRUPTED_DATA);
+        EXPECT_TRUE(e.message().contains("next"));
+        EXPECT_TRUE(e.message().contains("123bad"));
+        EXPECT_LT(e.message().size(), 512);
+    }
+    try
+    {
+        serializeRecord(Mutations{10'000'000'000ULL, {}});
+        FAIL() << "Serialized a mutation number with eleven digits";
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::BAD_ARGUMENTS);
+        EXPECT_TRUE(e.message().contains("Mutations"));
+    }
+}
+
+TEST(SharedMergeTreeRecords, MembershipAndCleaning)
+{
+    const String header = "format version: 1\n";
+    const String id = epoch;
+    auto check = [&]<typename T>(const T &, const String & valid, const String & invalid)
+    {
+        EXPECT_EQ(serializeRecord(parseRecord<T>(header + valid)), header + valid);
+        EXPECT_THROW(parseRecord<T>(header + invalid), Exception);
+    };
+    check(RootID{}, "root id: " + id + "\n", "root id: bad\n");
+    check(Active{}, "server: " + id + "\n", "server: bad\n");
+    check(ClosedEpochs{}, "epoch: " + id + "\n", "epoch: bad\n");
+    check(ClosedEpoch{}, "created: 1\n", "created: -1\n");
+    check(Token{}, "name: all_1_1_0\nuid: " + id + "-i1\nblock: 1\n", "name: all_1_1_0\nuid: " + id + "-f1\nblock: 1\n");
+    check(BlockNumbers{}, "base: 100\nvoid: 1\t2\n", "base: 100\nvoid: 2\t1\n");
+    check(Mutations{}, "next: 9999999999\n", "next: 10000000000\n");
+    check(Cleaning{}, "uid: " + id + "-i0\n", "uid: " + id + "-f0\n");
+    check(Attempt{}, "type: insert\ncreated: 1\n", "type: other\ncreated: 1\n");
+    const auto job = header + "type: mutate\nuid: " + id;
+    const String fields = "\ntarget: all_1_1_0_1\ninput: all_1_1_0\ncreated: 1\n";
+    EXPECT_EQ(serializeRecord(parseRecord<Job>(job + "-m0" + fields)), job + "-m0" + fields);
+    EXPECT_THROW(parseRecord<Job>(job + "-i0" + fields), Exception);
+    EXPECT_THROW(parseRecord<Job>(job + "-m0" + fields + "input: all_2_2_0\n"), Exception);
+    EXPECT_THROW(parseRecord<Job>(job + "-m0\ntarget: all_1_1_0_1\ncreated: 1\n"), Exception);
 }
 
 TEST(SharedMergeTreeRecords, Escapes)

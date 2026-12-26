@@ -62,7 +62,7 @@ The [design](../../../src/Storages/SharedMergeTree/ARCHITECTURE.md) requires mod
 | M10, partition operations | `Partition`, `VoidRange`, `MergeGap`, `ReplicaLog` | Chunked drops, full attach and replace, cross-table moves with copies and stale reads. |
 | M11 and M12, patches and deferred reads | `ReplicaLog`, `ReadFence`, `Drain` | Patch-part dependencies, cache and deferred-switch behavior under load. |
 | M13 and M14, compatibility and operations | `Join` checks the format feature barrier. | Backup, restore, conversion and rolling upgrade tests. |
-| M15, recovery from lost Keeper | Separate experimental suite below | Match the accepted recovery protocol, including repeated losses and concurrent recovery workers. |
+| M15, recovery from lost Keeper | Separate experimental suite below | More than one concurrent compaction, reservation races with nested tables and full recovery drills. |
 
 Only `FailureWindows` and `Recovery` use the shared fault environment. The other models isolate specific interleavings. A combined check of those protocols under process failures, lost replies, session expiry and slow workers remains open.
 
@@ -70,13 +70,37 @@ Only `FailureWindows` and `Recovery` use the shared fault environment. The other
 
 The runner explores independent, finite models. Each fixes all behaviors outside its stated scope. For instance, the partition check assumes an atomic Keeper transaction for each change. The job recovery check examines the gap between that transaction and its reply. The numbers refer to design invariants. `Ownership`, `DropTable` and `Takeover` also exercise proposed sharing across tables. Version 1 copies between tables.
 
-Six models of an earlier Keeper-loss recovery proposal run separately. To exercise `Takeover`, `ResolvedMark`, `EnableRecovery`, `Move`, `MoveOrder` and `MoveMode` with their controls, run
+The models of recovery after losing Keeper run separately, including the six older experiments `Takeover`, `ResolvedMark`, `EnableRecovery`, `Move`, `MoveOrder` and `MoveMode`. To run all recovery experiments and their controls, use
 
 ```sh
 tests/shared_merge_tree/model/run.sh tmp/tlc/tla2tools.jar tmp/tlc/build --recovery-only
 ```
 
 These results do not authorize recovery in layout version 1. The default `Recovery` model concerns a commit with an unknown outcome, even when Keeper remains intact.
+
+### Keeper-loss experiments
+
+The first three checks follow [the recovery rules at `b4e14c11548`](https://github.com/Gioppix/ch-shared-engines/blob/b4e14c11548/src/Storages/SharedMergeTree/RECOVERY.md). The next eight follow [the earlier proposal at `07875ce1572`](https://github.com/Gioppix/ch-shared-engines/blob/07875ce1572/src/Storages/SharedMergeTree/RECOVERY.md). The six older models retain their original hypotheses. In particular, `Takeover` uses claims that have since been replaced by permanent decisions.
+
+| Model | Bounds and questions |
+| --- | --- |
+| [ActivateChain](ActivateChain.tla) | Two workers took snapshots at 10 and 11 before activation. Entry 12 drops a row. Can a late candidate hide a delta from 10 to 12, restoring the row (I22)? |
+| [ValidateChain](ValidateChain.tla) | One session validates an intact Keeper history with up to three entries. A base at 2 can replace the first delta while a delayed shorter write arrives. Can the chain fall behind the confirmed position (I22)? Can a healthy history be rejected? |
+| [DelayedStop](DelayedStop.tla) | A delayed request to create `T/replaced` can reach a new table or a directory with the old marker name and version. Does the multi check the original marker and generation? A different generation of the original table is also supplied as an inconsistent input to this guard. |
+| [Successor](Successor.tla) | A is being recovered as B by two workers with different candidates. A second loss starts C, which must recover A or B according to the first decision. Earlier workers can resume. A can disable recovery, drop or receive an insert outstanding when a worker creates `T/replaced`. Each conditional decision on generation, first base and successor can lose its response. Is a closed source barred from deleting until the decision? Is every selected successor eventually published with the correct base (I24, I31, I32, I34)? |
+| [Abandon](Abandon.tla) | Two delayed record writes, a competing winner and a worker that undoes the losing attempt. The losing root may remove a prepared reference with its exact record under the abandoning marker. It may delete no blob. Can the path always be used again (I10, I31)? |
+| [AttemptCleanup](AttemptCleanup.tla) | One losing attempt can stop at any point in its announcement. A copy can arrive before, during or after a sweep. Is every copy found by the winning root or reported by the audit? A copy after the quiet period can require operator action. |
+| [CreateFollow](CreateFollow.tla) | Up to two handovers can overlap the index listing, decision reads and index cleanup. Can a creator miss a successor absent from the initial list (I26)? |
+| [FirstBase](FirstBase.tla) | An outstanding lower counter pins an old epoch's mark. Can a late duplicate upload of an already dropped and trimmed insert be offered if the epoch is left open during activation (I25)? This checks one candidate snapshot. |
+| [Replaced](Replaced.tla) | One replica detects a closed generation while another can still send a commit. Does the commit check the marker in its own multi (I34)? The path stays in one incarnation. |
+| [DeltaFloor](DeltaFloor.tla) | Fold the first delta into a base, trim it, allow a late duplicate and restore a Keeper snapshot. A different id at the same stored position is an explicit bad input. Does checking just the listed deltas miss a conflicting log entry (I33)? |
+| [DeltaWrite](DeltaWrite.tla) | The old delta request can arrive after a new session saw an empty slot. Can both histories win, or can the writer advance the position after reading back a different id (I33)? |
+
+`ValidateChain` assumes one generation, immutable ids and a log with all entries after the durable position. A successful position change increments the version. An unchanged version lets the reader compare the end it observed with the log after `sync`. Validation must finish under weak fairness because the writer has finitely many steps. `EarlyFold` is checked twice. Confirming a new delta that begins below the base can advance Keeper beyond the recoverable history. Independently, the base can make a healthy table look damaged. `DeltaFloor` tests actual rollback and mismatched ids separately.
+
+`Successor` checks permission to start a delete. The data plane and revocation of a delete already sent are outside that model. A failed conditional write and a lost successful reply both require reading the permanent decision. The model assumes atomic conditional creation and collapses repeated reads into one eventual read. Weak fairness for worker steps, at most one further loss and finitely many old requests give eventual publication and permission to clean. `Abandon` requires a worker to resume the rollback. `AttemptCleanup` assumes that listing, completion of the quiet period, a final sweep and audit eventually run when continuously enabled.
+
+### Core checks and earlier experiments
 
 | Model | Bounds and safety questions |
 | --- | --- |

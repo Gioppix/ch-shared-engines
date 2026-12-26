@@ -61,8 +61,51 @@ public:
         zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica = {});
 
     static SharedMergeTree::RootID initializeRoot(zkutil::ZooKeeper & keeper, const String & root, const String & candidate_id);
-    Coordination::Requests prepareCreate(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create) const;
-    void createTable(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create) const;
+
+    /// Reserve before writing the identity object. Never retry a send, even
+    /// after a lost reply. A resolution can use another session and be repeated.
+    class Creation
+    {
+    public:
+        Creation(const Creation &) = delete;
+        Creation & operator=(const Creation &) = delete;
+        Creation(Creation &&) = default;
+        const String & incarnation() const
+        {
+            return id;
+        }
+
+        const String & fencePath() const
+        {
+            return fence;
+        }
+
+        void cancel(zkutil::ZooKeeper & keeper);
+
+        bool wasRefused() const
+        {
+            return state == State::Refused;
+        }
+
+    private:
+        friend class SharedMergeTreeKeeper;
+        Creation(String id_, String fence_, String root_id_)
+            : id(std::move(id_)), fence(std::move(fence_)), root_id(std::move(root_id_)) {}
+
+        enum class State { Reserved, Sent, Refused, Absent, Created };
+        State state = State::Reserved;
+        String id;
+        String fence;
+        String root_id;
+    };
+
+    static Creation reserveIncarnation(
+        zkutil::ZooKeeper & keeper, const String & root, const String & root_id, const UUID & random = UUIDHelpers::generateV4());
+    Coordination::Requests prepareCreate(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create, Creation & creation) const;
+    void createTable(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create, Creation & creation) const;
+    /// False disarms a late multi. It does not authorize removal of the table
+    /// object. Keeper could have lost a committed table after a lost reply.
+    bool resolveCreate(zkutil::ZooKeeper & keeper, Creation & creation) const;
     String newEpoch(const UUID & random = UUIDHelpers::generateV4()) const;
 
     enum class JoinMode
@@ -86,7 +129,7 @@ public:
     /// `owner.epoch` is closed. Read the name again before attempting another join.
     JoinedEpoch join(
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
-        JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr) const;
+        JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr, std::optional<Int32> inactive_cversion = {}) const;
 
     /// Include in every position write and reconnect multi.
     Coordination::RequestPtr checkEpoch(const JoinedEpoch & joined) const;
@@ -94,7 +137,7 @@ public:
     /// Send once, on the same session that read the name. A retry must build a new multi.
     Coordination::Requests prepareJoin(
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
-        JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr) const;
+        JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr, std::optional<Int32> inactive_cversion = {}) const;
 
     enum class DropResult
     {
@@ -228,6 +271,7 @@ private:
         zkutil::ZooKeeper & keeper, const String & path, const String & root, const String & incarnation,
         bool dropping, const String & replica, OpenResult * result);
     TableState readTable(zkutil::ZooKeeper & keeper, bool dropping = false) const;
+    void checkCreation(const Creation & creation) const;
 
     struct LeaveResult
     {
@@ -256,6 +300,8 @@ struct SharedMergeTreeKeeper::OpenResult
     std::optional<SharedMergeTree::Replica> member;
     bool member_open = false;
     bool member_active = false;
+    /// The child version of the open epoch, for the wait before a takeover.
+    Int32 member_cversion = -1;
     String metadata;
     String columns;
     Int32 metadata_version = 0;
