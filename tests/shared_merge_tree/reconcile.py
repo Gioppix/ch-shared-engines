@@ -40,7 +40,28 @@ from records import (
 
 
 # Merges of an ordinary, aggregating, replacing, graphite or coalescing table keep at least one row.
+# Any other line in the schema, such as `ttl` or `is_deleted column`, can be a reason to remove them all.
 KEEPING_MODES = {"0", "3", "5", "6", "8"}
+KEEPING_KEYS = {
+    "metadata format version",
+    "date column",
+    "sampling expression",
+    "index granularity",
+    "mode",
+    "sign column",
+    "primary key",
+    "data format version",
+    "partition key",
+    "sorting key",
+    "indices",
+    "projections",
+    "granularity bytes",
+    "constraints",
+    "merge parameters format version",
+    "version column",
+    "columns to sum",
+    "graphite hash",
+}
 
 
 def covered_blocks(blocks, ranges):
@@ -463,13 +484,13 @@ class Audit:
         """Whether no merge can ever have left a part of this table without rows."""
         paths = f"{table}/metadata", f"{table}/mutations"
         data, _ = (self.k.get(path) for path in paths)
-        schema = dict(line.partition(": ")[::2] for line in data.decode(errors="surrogateescape").split("\n"))
+        text = data.decode(errors="surrogateescape")
+        schema = dict(line.partition(": ")[::2] for line in text.removesuffix("\n").split("\n"))
         require("mode" in schema, f"invalid schema of {table}")
         # A former TTL or a mutation may have deleted rows as well.
         return (
             schema["mode"] in KEEPING_MODES
-            and "ttl" not in schema
-            and "is_deleted column" not in schema
+            and schema.keys() <= KEEPING_KEYS
             and not any(self.k.was_rewritten(path) for path in paths)
             and not any(partition.startswith("patch-") for partition in partitions)
         )

@@ -635,7 +635,8 @@ class AuditTest(unittest.TestCase):
         for schema, expected in (
             (SCHEMA + b"ttl: d + toIntervalDay(1)\n", (0, "")),
             (SCHEMA + b"is_deleted column: b\n", (0, "")),
-            (SCHEMA + b"constraints: ttl\n", lost),
+            (SCHEMA + b"unknown: 1\n", (0, "")),
+            (SCHEMA + b"constraints: ttl\ncolumns to sum: a\n", lost),
             *((SCHEMA.replace(b"mode: 0", f"mode: {mode}".encode()), (0, "")) for mode in (1, 2, 7)),
             *((SCHEMA.replace(b"mode: 0", f"mode: {mode}".encode()), lost) for mode in (3, 5, 6, 8)),
         ):
