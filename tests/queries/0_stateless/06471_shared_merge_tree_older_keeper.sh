@@ -62,7 +62,8 @@ function wait_until_writable()
 
 function create()
 {
-    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$2', '$3') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    # The cleaner must not remove entries of the log that the test looks at.
+    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$2', '$3') ORDER BY k SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000"
 }
 
 function get_epoch()
