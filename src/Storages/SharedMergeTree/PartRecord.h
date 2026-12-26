@@ -1,0 +1,89 @@
+#pragma once
+
+#include <Storages/SharedMergeTree/Records.h>
+
+
+namespace DB::SharedMergeTree
+{
+
+struct Dependency
+{
+    String uid;
+    String incarnation;
+    UInt64 own_blobs = 0;
+    UInt64 own_bytes = 0;
+};
+
+/// The log and `retired` need only this much of a removed part.
+struct RemovedPart
+{
+    String uid;
+    String name;
+    UInt64 own_blobs = 0;
+    UInt64 own_bytes = 0;
+    VectorWithMemoryTracking<Dependency> deps;
+};
+
+struct Retired : RemovedPart
+{
+    Extensions extensions;
+};
+
+struct Blob
+{
+    String key;
+    UInt64 size = 0;
+    String path;
+};
+
+struct ManifestLocation
+{
+    String key;
+    UInt64 size = 0;
+};
+
+struct File
+{
+    String path;
+    String data;
+};
+
+struct Manifest
+{
+    String uid;
+    VectorWithMemoryTracking<Blob> blobs;
+    VectorWithMemoryTracking<File> files;
+    Extensions extensions;
+};
+
+struct PartRecord : RemovedPart
+{
+    UInt64 rows = 0;
+    UInt64 bytes = 0;
+    UInt64 uncompressed_bytes = 0;
+    Int32 metadata_version = 0;
+    std::optional<String> partition;
+    VectorWithMemoryTracking<File> minmax;
+    String checksum;
+    Int64 created = 0;
+    String storage;
+    UInt64 metadata_end = 0;
+    UInt64 index_end = 0;
+    VectorWithMemoryTracking<Blob> blobs;
+    std::optional<ManifestLocation> manifest;
+    Extensions extensions;
+
+    /// After fetching an external manifest, verify the complete set of owners.
+    void checkManifest(const Manifest & contents) const;
+};
+
+struct AddedPart
+{
+    PartRecord part;
+    std::optional<String> small_files;
+};
+
+template <> Manifest parseRecord<Manifest>(std::string_view text);
+template <> String serializeRecord<Manifest>(const Manifest & record);
+
+}

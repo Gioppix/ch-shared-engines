@@ -1,3 +1,4 @@
+#include <Storages/SharedMergeTree/PartRecord.h>
 #include <Storages/SharedMergeTree/Records.h>
 #include <Common/Exception.h>
 #include <gtest/gtest.h>
@@ -32,6 +33,27 @@ constexpr unsigned char position[] =
 constexpr unsigned char reference[] =
 {
 #embed "data/ref"
+};
+
+constexpr unsigned char packed_record[] =
+{
+#embed "data/packed"
+};
+constexpr unsigned char full_record[] =
+{
+#embed "data/full"
+};
+constexpr unsigned char clone_record[] =
+{
+#embed "data/clone"
+};
+constexpr unsigned char manifest_record[] =
+{
+#embed "data/manifest"
+};
+constexpr unsigned char retired_record[] =
+{
+#embed "data/retired"
 };
 
 template <typename T, size_t N>
@@ -132,6 +154,94 @@ TEST(SharedMergeTreeRecords, Escapes)
     for (const auto * invalid : {"\\N", "\\xzz", "x\\", "x\ty", "x\ry"})
         EXPECT_THROW(parseRecord<Epoch>(String("format version: 1\nreplica: r\nserver: ") + epoch + "\nhost: " + invalid
             + "\nsupported layout: 1\ncreated: 1\n"), Exception);
+}
+
+TEST(SharedMergeTreeRecords, PackedPart)
+{
+    auto part = checkFixture<PartRecord>(packed_record);
+    EXPECT_EQ(part.partition, String("\x01\x00\xab\x00", 4));
+    ASSERT_EQ(part.minmax.size(), 2);
+    EXPECT_EQ(part.minmax[1].data, "\x02\xfd");
+    ASSERT_EQ(part.blobs.size(), 2);
+    EXPECT_EQ(part.blobs[1].path, "p.proj/data.packed");
+    EXPECT_LT(serializeRecord(part).size(), 1024);
+
+    const auto text = serializeRecord(part);
+    auto reject = [&](std::string_view from, std::string_view to)
+    {
+        auto malformed = text;
+        ASSERT_NE(malformed.find(from), String::npos);
+        malformed.replace(malformed.find(from), from.size(), to);
+        EXPECT_THROW(parseRecord<PartRecord>(malformed), Exception) << to;
+    };
+    reject("01fe", "01FE");
+    reject("0100ab00", "0100ab0");
+    reject("ABCDEF", "abcdef");
+    reject("packed\nhead", "new\nhead");
+    reject("8\t16", "20\t16");
+    reject("8\t16", "8\t81");
+    reject("p.proj/data.packed", "../data.packed");
+    reject("p.proj/data.packed", "data.packed");
+    reject("i0/1", "i0/0");
+    reject("i0/1", "i1/1");
+    reject("i0/1", "i0/01");
+    reject("03/", "f/");
+    reject("own bytes: 100", "own bytes: 99");
+    reject("own blobs: 2", "own blobs: 18446744073709551615");
+    EXPECT_THROW(parseRecord<PartRecord>(text + "small files: data\n"), Exception);
+}
+
+TEST(SharedMergeTreeRecords, ManifestAndClone)
+{
+    auto full = checkFixture<PartRecord>(full_record);
+    auto clone = checkFixture<PartRecord>(clone_record);
+    auto retired = checkFixture<Retired>(retired_record);
+    auto manifest = checkFixture<Manifest>(manifest_record);
+    EXPECT_EQ(retired.uid, clone.uid);
+    EXPECT_NE(clone.uid, manifest.uid);
+    ASSERT_EQ(manifest.files.size(), 2);
+    EXPECT_EQ(manifest.files[1].data, "a\nb\n");
+    ASSERT_TRUE(full.manifest);
+    EXPECT_EQ(full.manifest->size, sizeof(manifest_record));
+    EXPECT_NO_THROW(full.checkManifest(manifest));
+    EXPECT_NO_THROW(clone.checkManifest(manifest));
+    auto text = serializeRecord(manifest);
+    EXPECT_THROW(parseRecord<Manifest>(text + "x"), Exception);
+    EXPECT_THROW(parseRecord<Manifest>(text.substr(0, text.size() - 1)), Exception);
+    text.replace(text.find("count.txt\t3"), 11, "count.txt\t18446744073709551615");
+    EXPECT_THROW(parseRecord<Manifest>(text), Exception);
+    manifest.files[0].data = String("a\0\nb", 4);
+    EXPECT_EQ(parseRecord<Manifest>(serializeRecord(manifest)).files[0].data, manifest.files[0].data);
+
+    manifest.uid = clone.uid;
+    EXPECT_THROW(clone.checkManifest(manifest), Exception);
+    clone.deps.clear();
+    EXPECT_THROW(serializeRecord(clone), Exception);
+    full.manifest->key.back() = '0';
+    EXPECT_THROW(serializeRecord(full), Exception);
+}
+
+TEST(SharedMergeTreeRecords, WidePart)
+{
+    auto part = checkFixture<PartRecord>(full_record);
+    auto manifest = checkFixture<Manifest>(manifest_record);
+    auto id = AttemptID::parse(part.uid);
+    manifest.blobs.clear();
+    constexpr UInt64 columns = 1000;
+    for (UInt64 i = 0; i < columns; ++i)
+        for (const auto * suffix : {".bin", ".mrk2"})
+        {
+            auto key = id.blobKey(incarnation, 16, manifest.blobs.size());
+            manifest.blobs.push_back({key, 1024, fmt::format("column_{}{}", i, suffix)});
+        }
+    auto bytes = serializeRecord(manifest);
+    part.manifest = ManifestLocation{id.blobKey(incarnation, 16, manifest.blobs.size()), bytes.size()};
+    part.own_blobs = manifest.blobs.size() + 1;
+    part.own_bytes = bytes.size() + manifest.blobs.size() * 1024;
+    auto record = serializeRecord(part);
+    EXPECT_LT(record.size(), 1024);
+    EXPECT_GT(bytes.size(), 100 * 1024);
+    EXPECT_NO_THROW(parseRecord<PartRecord>(record).checkManifest(parseRecord<Manifest>(bytes)));
 }
 
 }
