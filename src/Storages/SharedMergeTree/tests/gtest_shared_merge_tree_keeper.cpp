@@ -16,6 +16,7 @@ namespace DB
 {
 namespace ErrorCodes
 {
+    extern const int BAD_ARGUMENTS;
     extern const int SUPPORT_IS_DISABLED;
 }
 
@@ -59,9 +60,30 @@ public:
     bool reject_multi = false;
     bool protected_allocation = false;
 
+    /// The reads and syncs in their order, with the paths.
+    VectorWithMemoryTracking<Strings> reads;
+
+    void sync(const String & path, Coordination::SyncCallback callback) override
+    {
+        reads.push_back({"sync", path});
+        TestKeeper::sync(path, std::move(callback));
+    }
+
+    void get(const String & path, Coordination::GetCallback callback, Coordination::WatchCallbackPtrOrEventPtr watch) override
+    {
+        reads.push_back({"get", path});
+        TestKeeper::get(path, std::move(callback), std::move(watch));
+    }
+
     using TestKeeper::multi;
     void multi(std::span<const Coordination::RequestPtr> requests, Coordination::MultiCallback callback) override
     {
+        if (!requests.empty() && dynamic_cast<const Coordination::GetRequest *>(requests.front().get()))
+        {
+            auto & read = reads.emplace_back(Strings{"multi-read"});
+            for (const auto & request : requests)
+                read.push_back(request->getPath());
+        }
         if (std::exchange(reject_multi, false))
         {
             Coordination::MultiResponse refused;
@@ -507,6 +529,43 @@ TEST_F(SharedMergeTreeKeeperTest, ReplacedTokenNeedsCurrentVoidRanges)
     EXPECT_EQ(refused.path, table.blockNumbersPath("all"));
     EXPECT_EQ(readToken("all_1").block, 0);
     EXPECT_EQ(readTokens({"all_1"}).tokens.at(0).state, TokenState::Duplicate);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, TokensAreReadAtOnceAfterSync)
+{
+    /// `TestKeeper` never lags, so only the requests themselves show this. A lagging node could show a token whose rows
+    /// were removed by an acknowledged statement, and so could a token that is read before the void ranges.
+    keeper->reads.clear();
+    readTokens({"all_1", "all_2"});
+    const VectorWithMemoryTracking<Strings> expected{
+        {"sync", "/t"},
+        {"multi-read", table.markerPath(), table.epochPath(joined.epoch), table.blockNumbersPath("all"),
+            table.tokenPath("all_1"), table.tokenPath("all_2")}};
+    EXPECT_EQ(keeper->reads, expected);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, HashBeginsWithPartition)
+{
+    auto refuses = [](auto && call)
+    {
+        try
+        {
+            call();
+        }
+        catch (const Exception & e)
+        {
+            return e.code() == ErrorCodes::BAD_ARGUMENTS;
+        }
+        return false;
+    };
+    for (const String hash : {"1", "all", "other_1"})
+    {
+        EXPECT_TRUE(refuses([&] { table.allocateInsert(client, joined, "all", {hash}); }));
+        EXPECT_TRUE(refuses([&] { readTokens({hash}); }));
+        auto insert = allocate();
+        EXPECT_TRUE(refuses([&] { insert->send(insertWithTokens(*insert, 0, {"all_1", hash}), pin(0)); }));
+    }
+    EXPECT_TRUE(zk->getChildren("/t/deduplication_hashes").empty());
 }
 
 TEST_F(SharedMergeTreeKeeperTest, OwnTokenProvesCommitUnderClosedEpoch)
