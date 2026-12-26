@@ -2782,33 +2782,36 @@ TEST_F(SharedMergeTreeKeeperTest, DropGoesOnAfterDamagedRecords)
 {
     auto part = insertEntry(0).added.front().part;
     const auto uid = AttemptID{owner.epoch, 'c', 1}.toString();
-    Strings paths{table.partsPath() + "/" + part.name, "/t/detached/" + uid, "/t/retired/" + uid, table.logPath(1)};
-    for (const auto & path : paths)
-        zk->create(path, "format version: 1\nuid: x", zkutil::CreateMode::Persistent);
+    Strings unknown{table.partsPath() + "/" + part.name, "/t/detached/" + uid, "/t/retired/" + uid, table.logPath(1)};
+    for (const auto & path : unknown)
+        zk->create(path, "format version: 2\n", zkutil::CreateMode::Persistent);
     /// These cannot hold a reference, so nobody looks at them.
     zk->create("/t/deduplication_hashes/all_1", "format version: 2\n", zkutil::CreateMode::Persistent);
     zk->create("/t/closed_epochs/" + String(32, '7'), "x", zkutil::CreateMode::Persistent);
     ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
 
-    /// A newer server can know more about each of these.
-    for (const auto & path : paths)
+    /// A newer server can know more about each of these, so each one stops the drop. Everything else can be gone by then.
+    while (!unknown.empty())
     {
-        const auto damaged = zk->get(path);
-        zk->set(path, "format version: 2\n");
+        String message;
         try
         {
             table.finishDrop(*zk);
-            FAIL() << "Removed a record of an unknown version at " << path;
         }
         catch (const Exception & e)
         {
             EXPECT_EQ(e.code(), ErrorCodes::UNKNOWN_FORMAT_VERSION);
-            EXPECT_TRUE(e.message().contains(path));
+            message = e.message();
         }
-        EXPECT_TRUE(zk->exists(path));
+        const auto found = std::ranges::find_if(unknown, [&](const auto & path) { return message.contains(path); });
+        ASSERT_NE(found, unknown.end()) << message;
+        for (const auto & path : unknown)
+            EXPECT_TRUE(zk->exists(path)) << path;
         EXPECT_TRUE(zk->exists("/t/dropping-" + marker.incarnation));
-        if (zk->exists(path))
-            zk->set(path, damaged);
+
+        /// Damage does not stop it.
+        zk->set(*found, "format version: 1\nuid: x");
+        unknown.erase(found);
     }
     table.finishDrop(*zk);
     EXPECT_FALSE(zk->exists("/t"));
