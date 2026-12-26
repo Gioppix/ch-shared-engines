@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
@@ -62,20 +63,30 @@ public:
         std::function<void(const SharedMergeTree::TableObject &)> remove_table_object;
     };
 
-    /// Throws if the definition or the disk of this server does not fit the table.
-    using CheckTable = std::function<void(const SharedMergeTreeKeeper::OpenResult &)>;
-
     struct Joined
     {
         zkutil::ZooKeeperPtr keeper;
         std::shared_ptr<const SharedMergeTreeKeeper> table;
         SharedMergeTreeKeeper::JoinedEpoch epoch;
-        /// The newest entry of the log when the replica joined.
-        Int64 head = 0;
+        /// The parts that this epoch writes.
+        mutable SharedMergeTreeAttempts attempts;
     };
     using JoinedPtr = std::shared_ptr<const Joined>;
 
-    SharedMergeTreeSession(ContextPtr context_, const StorageID & table_id, Identity identity_, CheckTable check_table_);
+    /// How the storage takes part in joining.
+    struct Callbacks
+    {
+        /// Throws if the definition or the disk of this server does not fit the table.
+        std::function<void(const SharedMergeTreeKeeper::OpenResult &)> check_table;
+        /// Reads the parts in the new epoch. Returns the number of the last entry of the log that they contain.
+        std::function<Int64(const Joined &)> load;
+        /// The parts that were loaded become the parts of the table. Called before anybody else gets the new epoch.
+        std::function<void(const JoinedPtr &)> activate;
+        /// `can_read` is false if other replicas do not have to keep the data of this one any more.
+        std::function<void(bool can_read)> deactivate;
+    };
+
+    SharedMergeTreeSession(ContextPtr context_, const StorageID & table_id, Identity identity_, Callbacks callbacks_);
     ~SharedMergeTreeSession();
 
     /// For `CREATE`: creates the table if there is none, and joins it.
@@ -83,6 +94,9 @@ public:
 
     /// Starts the background task. Returns after its first attempt to join, whether it succeeded or not.
     void start();
+
+    /// Looks at the epoch as soon as possible, without waiting for its watch.
+    void schedule();
 
     /// Stops the background task and removes the liveness node. The epoch stays open, and the next process takes
     /// the name back. Can be called repeatedly, also before `start`. Nothing starts again after that.
@@ -159,13 +173,13 @@ private:
     void removeUnconfirmedLivenessNode(
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const SharedMergeTree::Epoch & record) const;
     void setJoined(JoinedPtr joined_);
-    void setReadonly(const String & reason);
+    void setReadonly(const String & reason, bool can_read);
 
     SharedMergeTree::LogEntry closeEntry(const String & author, UInt64 fence, const String & closed) const;
 
     const ContextPtr context;
     const Identity identity;
-    const CheckTable check_table;
+    const Callbacks callbacks;
     const LoggerPtr log;
     /// A table in a database without UUIDs cannot be told apart from another one, so it never joins.
     const bool has_uuid;

@@ -2,7 +2,10 @@
 
 #include <Storages/MergeTree/IReplicatedMergeTree.h>
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/TableZnodeInfo.h>
 
@@ -22,7 +25,8 @@ struct ZooKeeperRetriesInfo;
   * and a replica keeps nothing on its own disk, so it can be added or lost without copying data.
   * See `src/Storages/SharedMergeTree/ARCHITECTURE.md`.
   *
-  * The engine is not finished: tables can be created, joined, attached and dropped. Everything else throws.
+  * The engine is not finished: tables can be created, joined, attached and dropped, and rows can be inserted and read.
+  * Everything else throws.
   */
 class StorageSharedMergeTree final : public MergeTreeData, public IReplicatedMergeTree
 {
@@ -69,6 +73,11 @@ public:
         QueryProcessingStage::Enum processed_stage,
         size_t max_block_size,
         size_t num_streams) override;
+
+    /// Waits for the inserts that were acknowledged on this replica and for the parts that are not open yet.
+    std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr> getPartsForStorageSnapshot(ContextPtr local_context) const override;
+
+    bool canUseFullPartStorage() const override { return false; }
 
     bool supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
     std::optional<UInt64> totalRows(ContextPtr query_context) const override;
@@ -130,7 +139,10 @@ public:
     bool dropReplica(const String & replica, const QueryStatusPtr & query_status);
 
 private:
-    void initializeOverlay();
+    friend class SharedMergeTreePartsUpdater;
+    friend class SharedMergeTreeSink;
+
+    void initializeOverlay(const String & relative_data_path_);
     void checkDefinition(const StorageInMemoryMetadata & metadata_) const;
 
     SharedMergeTreeSession::Definition getDefinition() const;
@@ -138,6 +150,13 @@ private:
     void checkTable(const SharedMergeTreeKeeper::OpenResult & table) const;
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
+
+    /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`.
+    SharedMergeTreePartAttemptPtr startPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
+    /// Makes a part of the table usable on this server. Reads from object storage.
+    MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record);
+    /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
+    static void forgetPart(MutableDataPartPtr part);
 
     [[noreturn]] void throwNotImplemented(std::string_view what) const;
 
@@ -155,15 +174,18 @@ private:
     void attachRestoredParts(MutableDataPartsVector && parts, const ContextPtr & query_context, const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;
 
     const TableZnodeInfo zookeeper_info;
+    MergeTreeDataWriter writer;
 
     /// Set once in the constructor. Before that `getStoragePolicy` returns the configured policy.
     StoragePolicyPtr overlay_policy;
     DiskObjectStoragePtr overlay_disk;
+    std::shared_ptr<SharedMergeTreePartDirectories> part_directories;
 
     std::mutex shutdown_mutex;
     std::atomic<bool> shutdown_called = false;
 
-    /// Declared last: its task calls `checkTable`.
+    std::unique_ptr<SharedMergeTreePartsUpdater> updater;
+    /// Declared last: its task calls the updater and `checkTable`.
     std::unique_ptr<SharedMergeTreeSession> session;
 };
 

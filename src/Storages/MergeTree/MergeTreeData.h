@@ -952,6 +952,11 @@ public:
     DataPartsVector getVisibleDataPartsVector(ContextPtr local_context) const;
     /// If using a shared lock (it guarantees no mutation has happened) and there is no transactions, we can return a shared copy of parts ranges
     std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr> getPossiblySharedVisibleDataPartsRanges(ContextPtr local_context) const;
+    /// The parts of a new storage snapshot. An engine that opens parts in the background waits here for those that are missing.
+    virtual std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr> getPartsForStorageSnapshot(ContextPtr local_context) const
+    {
+        return getPossiblySharedVisibleDataPartsRanges(local_context);
+    }
     /// Whereas if a unique lock is used, mutations could have happened, meaning shared part list *may* have been invalidated.
     DataPartsVector getVisibleDataPartsVectorUnlocked(ContextPtr local_context, const DataPartsLock & lock) const;
     DataPartsVector getVisibleDataPartsVector(const MergeTreeTransactionPtr & txn) const;
@@ -1146,6 +1151,11 @@ public:
     /// for new parts which aren't already present in table.
     void removePartsFromWorkingSetImmediatelyAndSetTemporaryState(const DataPartsVector & remove);
     void removePartsFromWorkingSetImmediatelyAndSetTemporaryState(const DataPartsVector & remove, DataPartsLock & lock);
+
+    /// Adds and removes parts in one step. Somebody else has decided about this change, for example the log of a shared table,
+    /// so it must fit exactly: the added parts replace nothing except the removed ones. If it throws, nothing has changed.
+    /// The added parts have their final names and directories already.
+    void applyPartChanges(MutableDataPartsVector & added, const DataPartsVector & removed, DataPartsLock & lock);
 
     /// Removes parts from the working set parts.
     /// Parts in add must already be in data_parts with PreActive, Active, or Outdated states.
@@ -1605,6 +1615,9 @@ public:
     /// Returns true if table can create new parts with adaptive granularity
     /// Has additional constraint in replicated version
     virtual bool canUseAdaptiveGranularity() const;
+
+    /// If false, all new parts are written into one archive, regardless of their size and the settings.
+    virtual bool canUseFullPartStorage() const { return true; }
 
     /// Get constant pointer to storage settings.
     /// Copy this pointer into your scope and you will get consistent settings.
