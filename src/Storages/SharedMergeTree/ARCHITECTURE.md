@@ -205,7 +205,7 @@ With other names both statements fail and change nothing. A check in new code wo
 | `parts` | 100,000 | about 40 MB at 400 bytes for each record |
 | replicas and epochs | 400 | below 0.1 MB |
 | `deduplication_hashes` | up to 10,000 (default window) | about 1.5 MB |
-| `log` | commit rate times the slowest replica's lag | about 1 KB for each entry |
+| `log` | commit rate times the slowest replica's lag, at most 100,000 entries (section 10) | for an insert 0.5 KB without small files. With them 2 KB for 2 columns and 13 KB for 41 columns in wide parts (measured on 2026-12-26). At most about 200 MB for the table with 41 columns, because a long log gets no more small files (section 8) |
 | watches | 1 for each replica and table on the next log entry | |
 
 The overhead of Keeper for each znode is not included and has to be measured.
@@ -430,7 +430,7 @@ Every multi in steps 2 and 3 checks `dropping-<incarnation>`, with its `czxid`, 
 
 A replica reads entries after its position in batches with multi-read until `ZNONODE`, and applies them **in order**. Each multi-read also reads its own `epochs/<e>`. Then it calls `exists` with a watch on the next entry. Keeper sets the watch and answers in one step. If the entry exists by now, the replica goes on reading at once instead of waiting, so no commit can be missed between the read and the watch.
 
-**Applying an entry needs nothing but the entry.** The position never waits for object storage. An entry contains the records of the added parts and, up to a size limit, also their small metadata files (`small files`, by default up to 16 KiB for each part and 256 KiB for the whole entry; what exceeds this is left out). With them the part is **opened** at once. Otherwise it is added as **unopened**, and a background pool opens it with one `GET`, as often as necessary. An unopened part is in the part set like any other:
+**Applying an entry needs nothing but the entry.** The position never waits for object storage. An entry contains the records of the added parts and, up to a size limit, also their small metadata files (`small files`, by default up to 16 KiB for each part and 256 KiB for the whole entry, counted before they are escaped, which can double them in the worst case; what exceeds this is left out). **While the log has more than 10,000 entries, nobody writes small files into it.** They save a request only for replicas that are close to the head, but they stay in Keeper as long as the slowest replica holds back the log. Without this rule, one replica that lags could make Keeper hold more than 1 GB for one table with many columns. The limit needs no additional setting and no exact number: a replica knows the length of the log from its join, adds the entries that it applies, and reads `numChildren` of `log` again with each write of its position. With them the part is **opened** at once. Otherwise it is added as **unopened**, and a background pool opens it with one `GET`, as often as necessary. An unopened part is in the part set like any other:
 
 - A query first prunes by the records (partition, min/max). If it needs an unopened part, it waits until its time limit and then throws an exception that names the part and the error. It never skips the part.
 - `DROP`, `DETACH` and `REPLACE` need only the record. So an unreadable part can be removed.
