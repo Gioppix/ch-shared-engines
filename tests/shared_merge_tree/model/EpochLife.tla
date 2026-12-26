@@ -12,9 +12,12 @@ Longer == IF Observer > owner THEN Observer ELSE owner
 Wait == CASE Fault = "OwnTimeout" -> Observer
           [] Fault = "OwnerTimeout" -> owner
           [] Fault = "OldWait" -> Longer
+          [] Fault = "ShortWait" -> Longer + (owner \div 3) - 1
+          [] Fault = "ObserverPeriod" -> Longer + (Observer \div 3)
           [] OTHER -> Longer + (owner \div 3)
 Period == CASE Fault = "SlowSign" -> owner
             [] Fault = "SlowerSign" -> 2 * owner
+            [] Fault = "HalfTimeout" -> owner \div 2
             [] OTHER -> owner \div 3
 Versions == [cv |-> children, v |-> signs]
 Reading == phase \in {"observe", "ready"}
@@ -113,7 +116,10 @@ Next ==
 Protected == Taken => ~evidence
 SignsDue == Taken => ~missed
 FullInterval == Taken => sinceRestart >= owner /\ sinceRestart >= Observer
-LastContact == Taken => sinceSeen >= owner
+\* Contact in tick m can last until just before m + 1. At the start
+\* of tick n only n - m - 1 complete ticks without contact are certain.
+LastContact == Taken => sinceSeen > owner
 Quiet == phase = "refused" => evidence
 NoQuietWitness == Fault # "QuietProbe" \/ ~(Taken /\ children = 1 /\ restarted)
+NoBoundaryWitness == Fault # "BoundaryProbe" \/ ~(Taken /\ owner = 6 /\ elapsed = 8 /\ sinceSeen = 7 /\ ~restarted)
 =============================================================================
