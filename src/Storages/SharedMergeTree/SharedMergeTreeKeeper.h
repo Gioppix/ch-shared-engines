@@ -4,6 +4,8 @@
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 
 #include <Common/UnorderedMapWithMemoryTracking.h>
+#include <Common/ZooKeeper/IKeeper.h>
+#include <Core/UUID.h>
 
 #include <memory>
 #include <mutex>
@@ -40,10 +42,16 @@ public:
 
     static SharedMergeTree::RootID initializeRoot(zkutil::ZooKeeper & keeper, const String & root, const String & candidate_id);
     void createTable(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create) const;
+    String newEpoch(const UUID & random = UUIDHelpers::generateV4()) const;
 
     /// A takeover needs the entry that closes the previous epoch. On concurrent changes
     /// the caller must read the name again. No join or leave is silently retried.
     void join(
+        zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
+        const SharedMergeTree::LogEntry * close_previous = nullptr) const;
+
+    /// Send once, on the same session that read the name. A retry must build a new multi.
+    Coordination::Requests prepareJoin(
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
         const SharedMergeTree::LogEntry * close_previous = nullptr) const;
 
@@ -61,7 +69,11 @@ public:
         zkutil::ZooKeeper & keeper, const String & replica, const SharedMergeTree::Replica & owner,
         const SharedMergeTree::LogEntry & close) const;
 
-    const String & tablePath() const { return registry.table_path; }
+    const String & tablePath() const
+    {
+        return registry.table_path;
+    }
+
     String partsPath() const;
     String mutationsPath() const;
     String replicaPath(const String & name) const;
@@ -79,10 +91,20 @@ public:
         /// Release only a confirmed, unused fence. An unknown send remains the
         /// responsibility of the resolver, even after query cancellation.
         ~Insert() noexcept;
-        bool mayBeCommitted() const { return state == State::Unknown || state == State::Committed; }
+        bool mayBeCommitted() const
+        {
+            return state == State::Unknown || state == State::Committed;
+        }
 
-        Int64 blockNumber() const { return block; }
-        const String & fencePath() const { return fence; }
+        Int64 blockNumber() const
+        {
+            return block;
+        }
+
+        const String & fencePath() const
+        {
+            return fence;
+        }
 
         /// A single send. The caller pins the floor before sending and raises its
         /// acknowledged minimum to the returned sequence before reporting success.
@@ -94,11 +116,13 @@ public:
 
     private:
         friend class SharedMergeTreeKeeper;
-        Insert(std::shared_ptr<ZooKeeperWithFaultInjection> client_, String marker_, String epoch_path_, String partition_);
+        Insert(std::shared_ptr<ZooKeeperWithFaultInjection> client_, const SharedMergeTreeKeeper & table, String epoch_path_, String partition_);
 
         enum class State { Allocated, Unknown, Committed, Absent, Rejected };
         std::shared_ptr<ZooKeeperWithFaultInjection> client;
         String marker;
+        String incarnation;
+        UInt64 shards;
         String epoch_path;
         String partition;
         String fence;
@@ -112,6 +136,9 @@ public:
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const String & epoch, const String & partition) const;
 
 private:
+    struct TableState;
+    TableState readTable(zkutil::ZooKeeper & keeper) const;
+
     Int64 partitionBase(ZooKeeperWithFaultInjection & client, const String & epoch_path, const String & partition) const;
 
     mutable std::mutex bases_mutex;
