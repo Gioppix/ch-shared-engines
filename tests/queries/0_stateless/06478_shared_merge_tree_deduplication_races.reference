@@ -1,0 +1,16 @@
+-- both are uploaded before one of them is committed
+1	1
+-- an async insert has its block number already. Only its rows that are not in the table yet are uploaded again
+2	1	2	2
+2	2	2	2
+2	3	2	2
+-- this replica is late. The insert is a duplicate, but it ends only when the next query on this replica sees the rows
+1
+-- the client does not know the outcome and repeats the insert. The first one was committed
+The insert can be repeated without changes
+UNKNOWN_STATUS_OF_INSERT
+1
+-- the first one was not committed
+The insert can be repeated without changes
+UNKNOWN_STATUS_OF_INSERT
+1
