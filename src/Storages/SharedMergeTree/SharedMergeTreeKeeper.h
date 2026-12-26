@@ -455,8 +455,7 @@ public:
         Int64 last_sign_time = 0;
         std::optional<SharedMergeTree::Position> position;
         std::optional<UInt64> supported_layout;
-        /// Whether everything before an entry of the log was cleaned, and this entry waits for the replica. Nothing if that is not
-        /// known.
+        /// Whether no open epoch has applied less than this one, and the log goes on after that. Nothing if that is not known.
         std::optional<bool> holds_cleaning;
         /// What is wrong with the records. Damage of one replica does not hide the others.
         String exception;

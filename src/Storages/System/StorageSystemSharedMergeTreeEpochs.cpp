@@ -67,10 +67,11 @@ ColumnsDescription StorageSystemSharedMergeTreeEpochs::getColumnsDescription()
             "The number of commits of this server whose outcome is not known, because the reply of ClickHouse Keeper was lost. "
             "NULL for all other replicas, only their servers know it."},
         {"holds_cleaning", nullable(make_intrusive<DataTypeUInt8>()),
-            "Whether everything before some entry of the log was cleaned, and this entry waits for the replica. "
-            "If it is 0 for all replicas, no replica holds back the cleaning. NULL if it is not known. "
-            "On a table with writes, a replica that is not behind also gets 1 after a cleaning, until it publishes its position again. "
-            "So a replica is only a problem if it still has 1 after a minute, with the same `applied` or the same `oldest_entry_in_use`."},
+            "Whether this is the replica that has applied the fewest log entries, and the next entry waits for it. All later entries stay too. "
+            "If it is 0 for all replicas, no replica holds back the cleaning of the log. NULL if it is not known. "
+            "On a table with writes, 1 for a moment is normal for the slowest replica, because positions are published only now and then. "
+            "A replica is only a problem if it still has 1 after a minute, with the same `applied`. "
+            "Entries in use do not count here, because each of them holds back only itself."},
         {"format_version", nullable(make_intrusive<DataTypeUInt64>()), "The latest version of the format of the table that the server of the replica supports."},
         {"exception", make_intrusive<DataTypeString>(),
             "What is wrong with the records of the replica, or why ClickHouse Keeper could not be asked. "
