@@ -346,7 +346,7 @@ protected:
     ColumnsCacheStripes stripes;
     std::vector<UInt128> column_identities;
 
-    /// The name of the part in the cache, see `getColumnsCachePartName`.
+    /// The name of the part in the cache, see `IMergeTreeDataPart::getNameForCacheKey`.
     String columns_cache_part_name;
 
     /// Names of the result columns as the query requests them, position by position with

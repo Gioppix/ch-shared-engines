@@ -674,8 +674,7 @@ std::optional<Int64> SharedMergeTreeSink::send(
     part->info.min_block = insert->blockNumber();
     part->info.max_block = insert->blockNumber();
     part->setName(part->getNewName(part->info));
-    part->is_temp = false;
-    part->renameTo(part->name, /*remove_new_dir_if_exists=*/ false);
+    StorageSharedMergeTree::moveToFinalDirectory(*part, attempt.uid());
     record.name = part->name;
 
     LogEntry entry;
