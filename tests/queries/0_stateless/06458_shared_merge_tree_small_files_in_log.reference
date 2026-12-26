@@ -4,12 +4,12 @@
 1000	499500	2890
 1000	499500	2890
 1000	499500	2890
--- a replica that starts again reads the parts from their records, which have no small files
-1000	499500
--- type of the part, whether its files are in the log, and the requests of each time it was opened
-compact	Compact	1	[0,1]
-disabled	Compact	0	[1]
-projection	Compact	1	[1]
-spilled	Compact	0	[1]
-too_long	Compact	0	[1]
-wide	Wide	1	[0]
+1000	499500	2890
+-- type of the part, entries with small files, requests to open the part
+compact2	Compact	1	[0]
+compact3	Compact	1	[1]
+wide2	Wide	1	[0]
+projection2	Compact	1	[1]
+too_long2	Compact	0	[1]
+disabled2	Compact	0	[1]
+spilled2	Compact	0	[1]

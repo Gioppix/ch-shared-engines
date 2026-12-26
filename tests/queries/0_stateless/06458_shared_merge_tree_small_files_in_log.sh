@@ -9,46 +9,63 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # An insert writes the files that are read to open its part into the log entry. So the other replicas open the part without a
 # request to object storage. Otherwise they need one, and one more for each projection, which has an archive of its own.
 
+path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
+
 function sql()
 {
-    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1"
+    # Nobody has read the new objects before the other replicas open them, so they are not in the cache.
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --enable_filesystem_cache_on_write_operations 0 -q "$1"
 }
 
 # Settings that change the files of a part, or when they are read, are fixed, because the test runner randomizes them.
-function check()
+function create()
 {
-    local table=$1 settings=$2 projection=$3
-    for replica in 1 2; do
-        sql "CREATE TABLE ${table}$replica (k UInt64, s String $projection)
-            ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/$table', '$replica') ORDER BY k
-            SETTINGS storage_policy = 's3_no_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
-                min_rows_for_wide_part = 0, primary_key_lazy_load = 1, columns_and_secondary_indices_sizes_lazy_calculation = 1,
-                prewarm_mark_cache = 0, prewarm_primary_key_cache = 0, use_primary_key_cache = 0, $settings"
-    done
-    sql "INSERT INTO ${table}1 SELECT number, toString(number) FROM numbers(1000)"
-    sql "SYSTEM SYNC REPLICA ${table}2"
-    sql "SELECT count(), sum(k), sum(length(s)) FROM ${table}2"
+    local table=$1 replica=$2 settings=$3 projection=$4
+    sql "CREATE TABLE ${table}$replica (k UInt64, s String $projection)
+        ENGINE = SharedMergeTree('$path/$table', '$replica') ORDER BY k
+        SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
+            min_rows_for_wide_part = 0, primary_key_lazy_load = 1, columns_and_secondary_indices_sizes_lazy_calculation = 1,
+            prewarm_mark_cache = 0, prewarm_primary_key_cache = 0, use_primary_key_cache = 0, $settings"
+}
+
+function insert()
+{
+    create "$1" 1 "$2" "$3"
+    create "$1" 2 "$2" "$3"
+    sql "INSERT INTO ${1}1 SELECT number, toString(number) FROM numbers(1000)"
+    sql "SYSTEM SYNC REPLICA ${1}2"
+}
+
+function check_rows()
+{
+    sql "SELECT count(), sum(k), sum(length(s)) FROM $1"
 }
 
 compact="min_bytes_for_wide_part = '1T', max_bytes_to_buffer_for_packed_part = 0"
-check compact "$compact"
-check wide "min_bytes_for_wide_part = 0, max_bytes_to_buffer_for_packed_part = 0"
-check projection "$compact" ", PROJECTION p (SELECT s, count() GROUP BY s)"
-check too_long "$compact, shared_merge_tree_max_bytes_of_small_files_in_log = 100"
-check disabled "$compact, shared_merge_tree_max_bytes_of_small_files_in_log = 0"
+insert compact "$compact"
+# It reads the parts from their records, which have no small files. Before the first query, because of the cache.
+create compact 3 "$compact"
+check_rows compact2
+check_rows compact3
+
+insert wide "min_bytes_for_wide_part = 0, max_bytes_to_buffer_for_packed_part = 0"
+check_rows wide2
+insert projection "$compact" ", PROJECTION p (SELECT s, count() GROUP BY s)"
+check_rows projection2
+insert too_long "$compact, shared_merge_tree_max_bytes_of_small_files_in_log = 100"
+check_rows too_long2
+insert disabled "$compact, shared_merge_tree_max_bytes_of_small_files_in_log = 0"
+check_rows disabled2
 # The small files are in a temporary file when the archive is written.
-check spilled "min_bytes_for_wide_part = '1T', max_bytes_to_buffer_for_packed_part = 1"
+insert spilled "min_bytes_for_wide_part = '1T', max_bytes_to_buffer_for_packed_part = 1"
+check_rows spilled2
 
-echo "-- a replica that starts again reads the parts from their records, which have no small files"
-sql "DETACH TABLE compact2"
-sql "ATTACH TABLE compact2"
-sql "SELECT count(), sum(k) FROM compact2"
-
-echo "-- type of the part, whether its files are in the log, and the requests of each time it was opened"
+echo "-- type of the part, entries with small files, requests to open the part"
 sql "SYSTEM FLUSH LOGS part_log"
-sql "
-    SELECT substring(table, 1, length(table) - 1) AS name, any(part_type),
-        (SELECT countIf(value LIKE '%\nsmall files: %') FROM system.zookeeper WHERE path = '/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/' || name || '/log'),
-        groupArray(ProfileEvents['S3GetObject'])
-    FROM (SELECT * FROM system.part_log WHERE database = currentDatabase() AND event_type = 'DownloadPart' ORDER BY event_time_microseconds)
-    GROUP BY table ORDER BY table"
+for replica in compact2 compact3 wide2 projection2 too_long2 disabled2 spilled2; do
+    sql "
+        SELECT '$replica', any(part_type),
+            (SELECT countIf(value LIKE '%\nsmall files: %') FROM system.zookeeper WHERE path = '$path/${replica%?}/log'),
+            groupArray(ProfileEvents['S3GetObject'])
+        FROM system.part_log WHERE database = currentDatabase() AND table = '$replica' AND event_type = 'DownloadPart'"
+done
