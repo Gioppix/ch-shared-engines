@@ -7,22 +7,34 @@
   },
   "decision": {
     "ratio": "Time of ours / time of Cloud, of the medians. For a throughput the other way round. Below 1 means that ours is faster.",
-    "class_score": "Geometric mean of the ratios of the items of the class, each item with the same weight. There is no score over all classes.",
-    "interval": "95 %, bootstrap that resamples the sessions first and then the runs, 2000 samples, seed 1",
+    "class_score": "For each session: the mean of the logarithms of the ratios of the items of the class, each item with the same weight. Over the sessions: the mean of that, as a ratio. There is no score over all classes.",
+    "interval": "95 %, two-sided t interval over the scores of the sessions (their logarithms), sessions - 1 degrees of freedom. Runs of one session are not independent, so they do not count as single values.",
     "class_is_met": {
       "point_estimate_at_most": 1,
       "upper_end_of_interval_at_most": 1.05
     },
+    "all_classes": "The claim \"at least as fast as Cloud\" needs all classes to be met. So there is no correction for the number of classes.",
+    "single_item": "The ratio of an item is the geometric mean over the sessions.",
     "single_item_at_most": 1.25,
     "single_item_above": "Lost, unless it is listed, explained and accepted by the project lead. Every item with a ratio above 1 is listed.",
     "not_supported_by_ours": "The class is lost. It is reported as not supported, without a number.",
-    "refused_by_cloud": "The class is not compared, and the report says what was refused.",
+    "refused_by_cloud": "Other than the cold state, see cache_states: the class is not compared, and the report says what was refused.",
     "failed_query": "Lost for the side on which it fails. If it fails on both, it is left out and listed.",
     "invalid_run": "A run whose evidence contradicts its label is kept, marked, and not used. More than 20 % invalid runs of an item make the item invalid, and it is measured again."
   },
   "sessions": {
-    "at_least": 3,
+    "first": {
+      "rig": "small",
+      "count": 1,
+      "purpose": "Shows that everything works and how much the values vary. No claim. It may start before our engine supports all classes, those are reported as lost."
+    },
+    "final_claim": {
+      "rig": "full",
+      "count": 5,
+      "needs": "all classes supported by our engine"
+    },
     "rule": "On different days or at least 6 hours apart, each with new machines and a new Cloud service.",
+    "no_stopping_by_result": "The number of sessions is fixed before the first one of a series. No session is added or left out because of its result. If the interval is too wide for a verdict, the class is undecided. Then a new series with more sessions is planned from the variation, and only the new series counts.",
     "noise": "Each session measures one side against itself (clickbench_hot, 5 runs) before the comparison."
   },
   "order": "The two sides alternate for each query and run, the first side is random (seed = session number). One client machine drives both.",
@@ -85,9 +97,30 @@
     "layout_for_reads": "One part for each partition (OPTIMIZE FINAL), then merges stopped. If a side does not allow that: wait until the number of parts is the same for 10 minutes. The parts are recorded."
   },
   "cache_states": {
-    "cold": "Before each run, on every replica: SYSTEM DROP of FILESYSTEM CACHE, PAGE CACHE, MARK CACHE, PRIMARY INDEX CACHE, UNCOMPRESSED CACHE, INDEX MARK CACHE, INDEX UNCOMPRESSED CACHE, QUERY CONDITION CACHE, QUERY CACHE, and SYSTEM UNLOAD PRIMARY KEY. The filesystem cache must be empty and no primary key in memory right before the query.",
     "hot": "2 runs that do not count, then the measured ones. A measured run must not read from S3.",
-    "cold_is_compared": "Only if both sides accept every command above and the evidence is available on both. Otherwise the cold classes are not compared."
+    "cold": {
+      "meaning": "No data, marks or primary key of the table on the local disks or in the memory of any replica.",
+      "rule": "The first of these steps that both sides allow is used, the same one on both sides. The report names it.",
+      "steps": [
+        {
+          "id": "drop",
+          "how": "Before each run, on every replica: SYSTEM DROP of FILESYSTEM CACHE, PAGE CACHE, MARK CACHE, PRIMARY INDEX CACHE, UNCOMPRESSED CACHE, INDEX MARK CACHE, INDEX UNCOMPRESSED CACHE, QUERY CONDITION CACHE, QUERY CACHE, and SYSTEM UNLOAD PRIMARY KEY.",
+          "runs": "as given in the class"
+        },
+        {
+          "id": "restart",
+          "how": "Stop and start the Cloud service. Stop our servers, delete their filesystem cache, start the machines again.",
+          "runs": "One pass for each run of the class: after a start every item once, in a random order that is the same on both sides."
+        },
+        {
+          "id": "fresh_replicas",
+          "how": "New replicas with empty disks on both sides: a new service on Cloud restored from the same data, new machines on ours.",
+          "runs": "as for restart"
+        }
+      ],
+      "evidence": "Before the first query FilesystemCacheSize is 0 on every replica, and each query reads from S3 (ReadBufferFromS3Bytes above 0 on ours, the same counter or the bytes read from the source of the cache on Cloud). A run without this evidence is invalid. A cache that outlives the step, for example one that several services share, shows as a query without reads from S3.",
+      "not_compared": "Only if none of the steps gives this evidence on both sides."
+    }
   },
   "classes": [
     {
