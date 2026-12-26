@@ -18,7 +18,9 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+    extern const int CORRUPTED_DATA;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int UNKNOWN_FORMAT_VERSION;
 }
 
 namespace SharedMergeTree
@@ -3176,6 +3178,64 @@ TEST_F(SharedMergeTreeKeeperTest, DropRefusesMalformedPartitionAndFenceNames)
     zk->remove(jobs + "/bad");
     table.finishDrop(*zk);
     EXPECT_FALSE(zk->exists("/t"));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropGoesOnAfterDamagedRecords)
+{
+    auto part = insertEntry(0).added.front().part;
+    const auto uid = AttemptID{owner.epoch, 'c', 1}.toString();
+    Strings unknown{table.partsPath() + "/" + part.name, "/t/detached/" + uid, "/t/retired/" + uid, table.logPath(1)};
+    for (const auto & path : unknown)
+        zk->create(path, "format version: 2\n", zkutil::CreateMode::Persistent);
+    /// These cannot hold a reference, so nobody looks at them.
+    zk->create("/t/deduplication_hashes/all_1", "format version: 2\n", zkutil::CreateMode::Persistent);
+    zk->create("/t/closed_epochs/" + String(32, '7'), "x", zkutil::CreateMode::Persistent);
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+
+    /// A newer server can know more about each of these, so each one stops the drop. Everything else can be gone by then.
+    while (!unknown.empty())
+    {
+        String message;
+        try
+        {
+            table.finishDrop(*zk);
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), ErrorCodes::UNKNOWN_FORMAT_VERSION);
+            message = e.message();
+        }
+        const auto found = std::ranges::find_if(unknown, [&](const auto & path) { return message.contains(path); });
+        ASSERT_NE(found, unknown.end()) << message;
+        for (const auto & path : unknown)
+            EXPECT_TRUE(zk->exists(path)) << path;
+        EXPECT_TRUE(zk->exists("/t/dropping-" + marker.incarnation));
+
+        /// Damage does not stop it.
+        zk->set(*found, "format version: 1\nuid: x");
+        unknown.erase(found);
+    }
+    table.finishDrop(*zk);
+    EXPECT_FALSE(zk->exists("/t"));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, NobodyUsesTableWithDamagedRecovery)
+{
+    for (const auto & [data, code] : {std::pair("", ErrorCodes::CORRUPTED_DATA), std::pair("format version: 1\ngeneration", ErrorCodes::CORRUPTED_DATA),
+             std::pair("format version: 1\ngeneration: 0\nstate: future\nposition: 0\n", ErrorCodes::UNKNOWN_FORMAT_VERSION)})
+    {
+        zk->set("/t/recovery", data);
+        const auto opened = SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root);
+        ASSERT_EQ(opened.state, OpenState::Damaged) << data;
+        try
+        {
+            std::rethrow_exception(opened.error);
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), code) << data;
+        }
+    }
 }
 
 TEST_F(SharedMergeTreeKeeperTest, DropDoesNotParseAnotherTablesRecords)
