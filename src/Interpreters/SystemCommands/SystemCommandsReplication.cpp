@@ -180,7 +180,7 @@ StoragePtr ReplicationCommands::doRestartReplica(const StorageID & replica, bool
 
     /// The resolved pointer must not outlive this check. `waitDetachedTableNotInUse` below waits
     /// for the last reference to the detached table to be released.
-    if (!castStorage<StorageReplicatedMergeTree>(table, DeferredTable::Load))
+    if (!castStorage<IReplicatedMergeTree>(table, DeferredTable::Load))
     {
         if (throw_on_error)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, table_is_not_replicated.data(), replica.getNameForLogs());
@@ -370,7 +370,7 @@ void ReplicationCommands::restartReplicas()
 
         for (auto it = elem.second->getTablesIterator(getContext()); it->isValid(); it->next())
         {
-            if (castStorage<StorageReplicatedMergeTree>(it->table(), DeferredTable::Skip))
+            if (castStorage<IReplicatedMergeTree>(it->table(), DeferredTable::Skip))
             {
                 if (!access_is_granted_globally && !access->isGranted(AccessType::SYSTEM_RESTART_REPLICA, elem.first, it->name()))
                 {
@@ -595,7 +595,7 @@ bool trySyncReplica(StoragePtr table, SyncReplicaMode sync_replica_mode, const s
     }
 
     auto log = getLogger("InterpreterSystemQuery");
-    if (auto * storage_replicated = castStorage<StorageReplicatedMergeTree>(table, DeferredTable::Load).get())
+    if (auto * storage_replicated = castStorage<IReplicatedMergeTree>(table, DeferredTable::Load).get())
     {
         LOG_TRACE(log, "Synchronizing entries in replica's queue with table's log and waiting for current last entry to be processed");
         auto sync_timeout = context_->getSettingsRef()[Setting::receive_timeout].totalMilliseconds();
