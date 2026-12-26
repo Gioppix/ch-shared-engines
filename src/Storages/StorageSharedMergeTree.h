@@ -178,6 +178,9 @@ private:
     MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files);
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
     static void forgetPart(MutableDataPartPtr part);
+    /// The same for all parts that were removed from the table and are not used any more. The setting `old_parts_lifetime` has no
+    /// meaning here, because a part never comes back. Returns whether there are removed parts that are still used.
+    bool removeUnusedParts();
 
     using CheckCancelled = SharedMergeTreePartsUpdater::CheckCancelled;
 
