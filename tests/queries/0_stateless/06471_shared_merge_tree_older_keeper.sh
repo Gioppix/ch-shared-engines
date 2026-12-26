@@ -170,8 +170,9 @@ prove_that_epoch_was_closed trimmed
 keeper "rmr '$path/trimmed/epochs/$epoch'; create '$path/trimmed/log/$next' '$record'"
 for name in $(sql "SELECT name FROM system.zookeeper WHERE path = '$path/trimmed/log' AND name <= '$entry'"); do keeper "rm '$path/trimmed/log/$name'"; done
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+# The replica looks writable until it has noticed that its epoch is closed.
+wait_for "SELECT extract(value, 'epoch: ([0-9a-f]*)') != '$epoch' FROM system.zookeeper WHERE path = '$path/trimmed/members' AND name = '1'"
 wait_until_writable trimmed
-[[ $(get_epoch trimmed 1) != "$epoch" ]] || echo "the epoch is the same"
 sql "DROP TABLE trimmed SYNC"
 
 echo "-- Keeper was restored from a snapshot from before the replica was created. Nobody has removed its name"

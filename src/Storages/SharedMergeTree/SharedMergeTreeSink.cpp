@@ -85,6 +85,7 @@ namespace
 /// log, such as reads from `system.parts`, see its part.
 constexpr UInt64 max_wait_for_own_entry_ms = 1000;
 /// For one log entry, whatever the setting allows for a part. An entry of an insert adds one part. Every replica reads it.
+/// The bytes are counted before they are escaped, which doubles them at most.
 constexpr UInt64 max_bytes_of_small_files_in_entry = 256 * 1024;
 
 /// For work that comes after the commit and that the insert does not depend on. With an exception, the client would insert the

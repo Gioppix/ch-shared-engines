@@ -57,6 +57,17 @@ function wait_until_writable()
     wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '$1'"
 }
 
+# A replica looks writable until it has noticed that its session is gone. Only an answer of Keeper proves that it has a new one.
+function sync()
+{
+    local output
+    for _ in {1..600}; do
+        output=$(sql "SYSTEM SYNC REPLICA $1") && return
+        sleep 0.1
+    done
+    echo "timeout: $output"
+}
+
 function get_epoch()
 {
     sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/$1/members' AND name = '1'"
@@ -144,8 +155,7 @@ start_insert_with_lost_reply smt_commit_write_zk_fail_after_op "INSERT INTO t VA
 sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_resolve"
 get_error
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
-wait_until_writable t
-sql "SYSTEM SYNC REPLICA t"
+sync t
 sql "SELECT k FROM t ORDER BY k"
 
 function get_last_entry()
@@ -174,7 +184,7 @@ get_error
 wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%has lost writes%' FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
 keeper "set '$path/t/log/$earlier' '$earlier_value'; create '$path/t/log/$last' '$last_value'"
 wait_until_writable t
-sql "SYSTEM SYNC REPLICA t"
+sync t
 sql "SELECT k FROM t ORDER BY k"
 
 echo "-- the table is detached before the outcome is known"

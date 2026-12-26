@@ -36,6 +36,7 @@ namespace ErrorCodes
     extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNKNOWN_STATUS_OF_INSERT;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
 namespace FailPoints
@@ -390,7 +391,24 @@ std::optional<String> SharedMergeTreePartsUpdater::compareEntries(
         std::lock_guard lock(state_mutex);
         entries[1] = last_acknowledged;
     }
+    /// After the entries are known, because an insert can be confirmed in the old session until now.
+    keeper.sync(table.logPath());
 
+    VectorWithMemoryTracking<EntryID> missing;
+    for (const auto & entry : entries)
+    {
+        if (entry.number < 0)
+            continue;
+        String data;
+        if (!keeper.tryGet(table.logPath(entry.number), data))
+            missing.push_back(entry);
+        else if (const auto record = parseRecord<LogEntry>(data); record.id != entry.id)
+            return fmt::format("The log entry {} was {} and is {} now", entry.number, entry.id, record.id);
+    }
+    if (missing.empty())
+        return {};
+
+    /// The log can be long, so it is listed only now. If an entry was trimmed before it was read above, then there is a later one.
     Int64 head = -1;
     for (const auto & name : keeper.getChildren(table.logPath()))
         head = std::max(head, SharedMergeTreeKeeper::parseLogName(name));
@@ -398,21 +416,10 @@ std::optional<String> SharedMergeTreePartsUpdater::compareEntries(
     if (const auto last = std::max(entries[0].number, entries[1].number); head < last)
         return fmt::format("The log ends with the entry {}, but the entries {} to {} were confirmed", head, head + 1, last);
 
-    for (const auto & entry : entries)
-    {
-        if (entry.number < 0)
-            continue;
-        String data;
-        if (!keeper.tryGet(table.logPath(entry.number), data))
-        {
-            /// Entries are trimmed when the positions of all open epochs have passed them, except for the last one.
-            if (entry.number < head && entry.number <= last_trimmable)
-                continue;
+    for (const auto & entry : missing)
+        /// Entries are trimmed when the positions of all open epochs have passed them, except for the last one.
+        if (entry.number >= head || entry.number > last_trimmable)
             return fmt::format("The log entry {} ({}) has disappeared from Keeper", entry.number, entry.id);
-        }
-        if (const auto record = parseRecord<LogEntry>(data); record.id != entry.id)
-            return fmt::format("The log entry {} was {} and is {} now", entry.number, entry.id, record.id);
-    }
     return {};
 }
 
@@ -1111,7 +1118,8 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
             }
             catch (...)
             {
-                if (getCurrentExceptionCode() == ErrorCodes::UNKNOWN_STATUS_OF_INSERT)
+                const auto code = getCurrentExceptionCode();
+                if (code == ErrorCodes::UNKNOWN_STATUS_OF_INSERT || code == ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION)
                 {
                     /// The evidence is gone, for example an entry of the log. So the position does not wait for it any more. If the log
                     /// has the entry after all, the part is read from its objects.
