@@ -139,7 +139,12 @@ constexpr size_t max_partitions_in_round = 3;
 class LocalMergePredicate final : public IMergePredicate
 {
 public:
-    std::expected<void, PreformattedMessage> canMergeParts(const PartProperties &, const PartProperties &) const override { return {}; }
+    std::expected<void, PreformattedMessage> canMergeParts(const PartProperties & left, const PartProperties & right) const override
+    {
+        if (left.info.getPartitionId() != right.info.getPartitionId())
+            return std::unexpected(PreformattedMessage::create("Parts {} and {} belong to different partitions", left.name, right.name));
+        return {};
+    }
     PartsRange getPatchesToApplyOnMerge(const PartsRange &) const override { return {}; }
 };
 
