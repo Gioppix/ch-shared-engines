@@ -108,13 +108,13 @@ function check()
 
 # insert:          one object, and in Keeper a block number and the commit.
 # replication:     each replica writes its own copy of each part, and format_version.txt of its table.
-# restart:         eight files and the index of the archive for each part, and format_version.txt.
+# restart:         the head of the archive of each part, which has its index and its small files, and format_version.txt.
 # cold_lookup:     primary index, marks and data of each part, and more columns from the part with the key.
 # repeated_lookup: data of each part, and more columns from the part with the key.
 check replicated "ReplicatedMergeTree('/clickhouse/tables/{database}/replicated', 'REPLICA')" << EOF
 insert $INSERTS 0 0 $((2 * INSERTS))
-replication $((PARTS + 1)) $((17 * PARTS)) 0 -
-restart 0 $((9 * PARTS + 1)) 0 -
+replication $((PARTS + 1)) $((9 * PARTS)) 0 -
+restart 0 $((PARTS + 1)) 0 -
 cold_lookup 0 $((3 * PARTS + 1)) 0 0
 repeated_lookup 0 $((PARTS + 1)) 0 0
 EOF
