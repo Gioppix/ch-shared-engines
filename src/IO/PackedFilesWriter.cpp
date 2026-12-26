@@ -1,6 +1,7 @@
 #include <Common/UnorderedSetWithMemoryTracking.h>
 #include <IO/ReadBuffer.h>
 #include <IO/WriteSettings.h>
+#include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <IO/PackedFilesWriter.h>
 #include <IO/copyData.h>
@@ -271,7 +272,7 @@ PackedFilesWriter::FinalizePlan PackedFilesWriter::prepareFinalize(const Strings
     return {std::move(index), std::move(ordered_file_names), version, need_sync};
 }
 
-void PackedFilesWriter::finalize(WriteBuffer & out, const FinalizePlan & plan) const
+void PackedFilesWriter::writeIndex(WriteBuffer & out, const FinalizePlan & plan)
 {
     const bool with_uncompressed_size = plan.version >= PackedFilesIO::VERSION_WITH_UNCOMPRESSED_SIZE;
     const UInt64 num_files = plan.ordered_file_names.size();
@@ -288,6 +289,31 @@ void PackedFilesWriter::finalize(WriteBuffer & out, const FinalizePlan & plan) c
         if (with_uncompressed_size)
             writeIntBinary(offset.uncompressed_size, out);
     }
+}
+
+String PackedFilesWriter::getHead(const FinalizePlan & plan, size_t max_size) const
+{
+    if (getSerializedIndexSize(plan.ordered_file_names, plan.version) > max_size)
+        return {};
+
+    WriteBufferFromOwnString out;
+    writeIndex(out, plan);
+    for (const auto & name : plan.ordered_file_names)
+    {
+        const auto & location = plan.index.at(name);
+        const auto & data = written_files.at(name);
+        if (location.offset + location.size > max_size || !data->ranges_in_temporary_file.empty())
+            break;
+
+        for (size_t i = 0; i < data->chunks.size(); ++i)
+            out.write(data->chunks[i].data(), data->getChunkDataSize(i));
+    }
+    return std::move(out.str());
+}
+
+void PackedFilesWriter::finalize(WriteBuffer & out, const FinalizePlan & plan) const
+{
+    writeIndex(out, plan);
 
     /// The data cannot be moved out of memory anymore: the temporary file is read only after all writes to it.
     if (temporary_file)

@@ -22,6 +22,7 @@
 #include <Processors/Sinks/SinkToStorage.h>
 #include <QueryPipeline/QueryPipeline.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -66,6 +67,7 @@ namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsBool allow_remote_fs_zero_copy_replication;
     extern const MergeTreeSettingsBool leader_election;
+    extern const MergeTreeSettingsUInt64 packed_part_head_size;
     extern const MergeTreeSettingsBool table_disk;
     extern const MergeTreeSettingsBool table_readonly;
 }
@@ -95,6 +97,8 @@ namespace
 
 /// The number of key prefixes over which the objects of a new table are spread.
 constexpr UInt64 shards_of_new_table = 16;
+/// The shutdown of a server must not take long because of commits whose outcome is unknown.
+constexpr UInt64 max_resolve_on_shutdown_ms = 3000;
 
 constexpr size_t max_table_object_size = 1 << 20;
 
@@ -190,6 +194,8 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             .check_table = [this](const auto & table) { checkTable(table); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
+            .resume = [this](const auto & joined) { return updater->resume(joined); },
+            .find_lost_entries = [this](auto & keeper, const auto & table) { return updater->findLostEntries(keeper, table); },
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
         });
 
@@ -377,6 +383,9 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
     std::lock_guard lock(shutdown_mutex);
     shutdown_called = true;
 
+    /// Afterwards nobody can ask any more, and the objects would stay.
+    if (updater)
+        updater->resolveCommits(max_resolve_on_shutdown_ms);
     /// Everything here can be repeated, because a late `startup` can overtake the first call.
     if (session)
         session->stop();
@@ -571,8 +580,8 @@ void StorageSharedMergeTree::throwNotImplemented(std::string_view what) const
 SinkToStoragePtr StorageSharedMergeTree::write(
     const ASTPtr &, const StorageMetadataPtr & metadata_snapshot, ContextPtr local_context, bool /*async_insert*/)
 {
-    /// A readonly replica refuses the insert before any row is read.
-    session->getJoined();
+    /// Throws if the replica stays readonly until somebody acts. Otherwise the sink waits.
+    session->tryGetJoinedForInsert();
     return std::make_shared<SharedMergeTreeSink>(
         *this, metadata_snapshot, local_context->getSettingsRef()[Setting::max_partitions_per_insert_block], local_context);
 }
@@ -597,7 +606,7 @@ SharedMergeTreePartAttemptPtr StorageSharedMergeTree::startPart(
     return attempt;
 }
 
-MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRecord & record)
+MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRecord & record, const std::optional<String> & small_files)
 {
     Stopwatch watch;
     ProfileEvents::Counters counters;
@@ -621,7 +630,15 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         });
 
         const auto volume = std::make_shared<SingleDiskVolume>("volume_" + record.name, overlay_disk, 0);
-        part = getDataPartBuilder(record.name, volume, record.name, getReadSettings(), PartDirIntent::OpenExisting)
+        PackedPartHead head;
+        head.size_to_try = (*getSettings())[MergeTreeSetting::packed_part_head_size];
+        if (small_files)
+            head.data = PackedFilesHead::create(*small_files);
+        else
+            head.exact_size = record.metadata_end;
+        const auto part_storage = std::make_shared<DataPartStorageOnDiskPacked>(
+            volume, relative_data_path, record.name, getReadSettings(), /*initialize_=*/ true, head);
+        part = MergeTreeDataPartBuilder(*this, record.name, part_storage, getReadSettings(), PartDirIntent::OpenExisting)
             .withPartInfo(MergeTreePartInfo::fromPartName(record.name, format_version))
             .withPartFormatFromDisk()
             .build();

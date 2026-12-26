@@ -76,8 +76,8 @@ public:
         zkutil::ZooKeeperPtr keeper;
         std::shared_ptr<const SharedMergeTreeKeeper> table;
         SharedMergeTreeKeeper::JoinedEpoch epoch;
-        /// The parts that this epoch writes.
-        mutable SharedMergeTreeAttempts attempts;
+        /// The parts that this epoch writes. The same object in each session of the epoch.
+        std::shared_ptr<SharedMergeTreeAttempts> attempts;
     };
     using JoinedPtr = std::shared_ptr<const Joined>;
 
@@ -90,6 +90,11 @@ public:
         std::function<Int64(const Joined &)> load;
         /// The parts that were loaded become the parts of the table. Called before anybody else gets the new epoch.
         std::function<void(const JoinedPtr &)> activate;
+        /// The epoch goes on in a new session, so the parts are still the right ones. Returns why this is not possible, if Keeper
+        /// does not have everything that it has confirmed before.
+        std::function<std::optional<String>(const JoinedPtr &)> resume;
+        /// Before a join with a new epoch. Returns which entries of the log are missing although this process knows them.
+        std::function<std::optional<String>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &)> find_lost_entries;
         /// `can_read` is false if other replicas do not have to keep the data of this one any more.
         std::function<void(bool can_read)> deactivate;
     };
@@ -125,6 +130,9 @@ public:
     JoinedPtr tryGetJoined() const;
     /// Throws an exception with the reason if the replica is readonly.
     JoinedPtr getJoined() const;
+    /// For an insert, which can wait. Returns nothing if the replica is readonly only until something ends by itself, for example
+    /// because its session was lost. Throws an exception with the reason if somebody has to act first.
+    JoinedPtr tryGetJoinedForInsert() const;
 
     /// Empty if the replica has joined.
     String getReadonlyReason() const;
@@ -132,11 +140,13 @@ public:
 
     const Identity & getIdentity() const { return identity; }
 
+    /// Any session of this server, also if the replica has not joined.
+    zkutil::ZooKeeperPtr getKeeper() const;
+
 private:
     using OpenResult = SharedMergeTreeKeeper::OpenResult;
     using JoinMode = SharedMergeTreeKeeper::JoinMode;
 
-    zkutil::ZooKeeperPtr getKeeper() const;
     OpenResult open(zkutil::ZooKeeper & keeper) const;
 
     /// An attempt to create the table that did not succeed, or for which the reply was lost.
@@ -191,9 +201,19 @@ private:
         /// Empty if somebody has to act first.
         std::optional<UInt64> retry_ms = {};
         bool can_read = false;
+        /// Nobody has to act, and it does not take long. So an insert waits.
+        bool ends_by_itself = false;
     };
 
-    /// Returns nothing if the replica has joined.
+    static Obstacle describePause(UInt64 pause_ms);
+    static String describeLostWrites(const String & evidence);
+    /// If Keeper was restored from an older snapshot, it does not have everything that it has confirmed to this process. Only for
+    /// a process whose last epoch is gone, so before it joins with a new one.
+    std::optional<String> findLostWrites(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table) const;
+    /// Goes on with the epoch `held` in a new session. Returns nothing if the replica is connected again, or if the epoch was
+    /// closed. Then `held` is empty.
+    std::optional<Obstacle> reconnect(const zkutil::ZooKeeperPtr & keeper);
+    /// Joins with a new epoch. Returns nothing if the replica has joined.
     std::optional<Obstacle> attach(const zkutil::ZooKeeperPtr & keeper);
     /// Returns nothing if the replica has joined, and otherwise the milliseconds to wait, because Keeper is out of memory.
     [[nodiscard]] std::optional<UInt64> join(
@@ -218,7 +238,7 @@ private:
     void removeUnconfirmedLivenessNode(
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const SharedMergeTree::Epoch & record) const;
     void setJoined(JoinedPtr joined_);
-    void setReadonly(const String & reason, bool can_read);
+    void setReadonly(const String & reason, bool can_read, bool ends_by_itself);
 
     SharedMergeTree::LogEntry closeEntry(const String & author, UInt64 fence, const String & closed) const;
 
@@ -232,6 +252,8 @@ private:
     mutable std::mutex mutex;
     JoinedPtr joined;
     String readonly_reason;
+    /// See `Obstacle`.
+    bool readonly_ends_by_itself;
     time_t readonly_start_time = 0;
     std::optional<CurrentMetrics::Increment> readonly_metric;
 
@@ -266,6 +288,8 @@ private:
     };
     std::optional<ObservedEpoch> observed;
 
+    /// The last epoch in which this process could write, also after it was closed.
+    std::optional<SharedMergeTreeKeeper::JoinedEpoch> last_joined_epoch;
     /// The last epoch of this process, until it is known to be closed. In contrast to `joined`, it stays without a session.
     JoinedPtr held;
     /// The parts were loaded in this epoch. Otherwise the ones that the table still has are from an earlier epoch, and nobody

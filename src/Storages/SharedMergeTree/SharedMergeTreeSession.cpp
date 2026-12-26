@@ -25,10 +25,10 @@
 #include <base/sleep.h>
 
 #include <algorithm>
-#include <filesystem>
 #include <random>
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 
 namespace CurrentMetrics
@@ -71,6 +71,7 @@ namespace
 
 /// How often the task looks at the session. A closed epoch and the end of the session wake it up at once.
 constexpr size_t check_period_ms = 60'000;
+constexpr size_t min_retry_ms = 100;
 constexpr size_t max_retry_ms = 10'000;
 /// Closing the epoch only saves time for the next process, so it must not hold up the shutdown of a server.
 constexpr size_t max_close_ms = 3'000;
@@ -143,7 +144,7 @@ void waitForChange(zkutil::ZooKeeper & keeper, const String & path, UInt64 max_w
 std::optional<String> SharedMergeTreeSession::getDataDirectoryID(const String & path)
 {
     constexpr auto boot_id_path = "/proc/sys/kernel/random/boot_id";
-    if (!std::filesystem::exists(boot_id_path))
+    if (0 != ::access(boot_id_path, R_OK))
         return {};
 
     String boot_id;
@@ -171,6 +172,7 @@ SharedMergeTreeSession::SharedMergeTreeSession(
     , log(getLogger(table_id.getNameForLogs() + " (SharedMergeTreeSession)"))
     , has_uuid(table_id.hasUUID())
     , readonly_reason(has_uuid ? "The replica has not joined yet" : no_uuid_message)
+    , readonly_ends_by_itself(has_uuid)
     , readonly_start_time(time(nullptr))
     , readonly_metric(CurrentMetrics::ReadonlyReplica)
 {
@@ -210,6 +212,18 @@ SharedMergeTreeSession::JoinedPtr SharedMergeTreeSession::getJoined() const
     return joined;
 }
 
+SharedMergeTreeSession::JoinedPtr SharedMergeTreeSession::tryGetJoinedForInsert() const
+{
+    {
+        std::lock_guard lock(mutex);
+        if (joined)
+            return joined;
+        if (readonly_ends_by_itself && !stopped)
+            return {};
+    }
+    return getJoined();
+}
+
 String SharedMergeTreeSession::getReadonlyReason() const
 {
     std::lock_guard lock(mutex);
@@ -230,7 +244,7 @@ void SharedMergeTreeSession::setJoined(JoinedPtr joined_)
     readonly_reason.clear();
 }
 
-void SharedMergeTreeSession::setReadonly(const String & reason, bool can_read)
+void SharedMergeTreeSession::setReadonly(const String & reason, bool can_read, bool ends_by_itself)
 {
     {
         std::lock_guard lock(mutex);
@@ -241,6 +255,7 @@ void SharedMergeTreeSession::setReadonly(const String & reason, bool can_read)
             joined.reset();
         }
         readonly_reason = reason;
+        readonly_ends_by_itself = ends_by_itself;
     }
     callbacks.deactivate(can_read);
 }
@@ -582,6 +597,7 @@ std::optional<UInt64> SharedMergeTreeSession::join(
 
     auto result = std::make_shared<Joined>();
     result->keeper = keeper;
+    result->attempts = std::make_shared<SharedMergeTreeAttempts>();
     request.run([&]
     {
         fiu_do_on(FailPoints::smt_join_out_of_memory,
@@ -632,6 +648,7 @@ std::optional<UInt64> SharedMergeTreeSession::join(
 
     callbacks.activate(result);
     is_held_loaded = true;
+    last_joined_epoch = result->epoch;
     /// The name never goes back to an earlier epoch.
     UnorderedSetWithMemoryTracking<String> only_this_epoch{epoch};
     own_epochs.swap(only_this_epoch);
@@ -662,6 +679,92 @@ String SharedMergeTreeSession::describeOtherOwner(zkutil::ZooKeeper & keeper, co
         identity.replica, identity.table_path, host);
 }
 
+SharedMergeTreeSession::Obstacle SharedMergeTreeSession::describePause(UInt64 pause_ms)
+{
+    return {
+        .reason = "Keeper has refused a request for lack of memory, so all tables wait for a while before they send the next one",
+        .retry_ms = pause_ms,
+        .can_read = true,
+        .ends_by_itself = true};
+}
+
+String SharedMergeTreeSession::describeLostWrites(const String & evidence)
+{
+    return fmt::format(
+        "Keeper has lost writes that it had confirmed, for example because it was restored from an older snapshot. {}. "
+        "Inserts that were acknowledged can be missing. Their objects still exist. The replica goes on by itself if Keeper gets its data "
+        "back. To detach and attach the table accepts the loss, and then these objects can be deleted, so save the data first", evidence);
+}
+
+std::optional<String> SharedMergeTreeSession::findLostWrites(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table) const
+{
+    using EpochStatus = SharedMergeTreeKeeper::EpochStatus;
+
+    if (!last_joined_epoch)
+        return {};
+    const auto status = table.getEpochStatus(keeper, *last_joined_epoch);
+    if (status == EpochStatus::OtherTable)
+        return {};
+    /// Nobody looks for lost writes here before it is known that this epoch is gone, and an epoch is never created again.
+    if (status == EpochStatus::Open)
+        return describeLostWrites(fmt::format("The last epoch {} of this replica was closed, and now it is open again", last_joined_epoch->epoch));
+    /// The epoch can have been closed after Keeper was restored, so the proof alone does not say that nothing is missing.
+    if (const auto entries = callbacks.find_lost_entries(keeper, table))
+        return describeLostWrites(*entries);
+    if (status == EpochStatus::Lost)
+        return describeLostWrites(fmt::format("It does not know the last epoch {} of this replica any more", last_joined_epoch->epoch));
+    return {};
+}
+
+std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::reconnect(const zkutil::ZooKeeperPtr & keeper)
+{
+    using ReconnectResult = SharedMergeTreeKeeper::ReconnectResult;
+
+    auto request = SharedMergeTreeKeeperBackoff::get(*keeper)->tryStart();
+    if (const auto pause_ms = request.remainingPauseMs())
+        return describePause(pause_ms);
+
+    auto result = ReconnectResult::Retry;
+    request.run([&]
+    {
+        fiu_do_on(FailPoints::smt_join_out_of_memory,
+        {
+            throw Coordination::Exception(Error::ZOUTOFMEMORY);
+        });
+        result = held->table->reconnect(*keeper, held->epoch);
+        return result == ReconnectResult::Active;
+    });
+
+    switch (result)
+    {
+        case ReconnectResult::Closed:
+            setReadonly("The epoch of the replica was closed", /*can_read=*/ false, /*ends_by_itself=*/ true);
+            forgetHeld();
+            return {};
+        case ReconnectResult::Retry:
+            return Obstacle{
+                .reason = fmt::format("The epoch {} has changed while the replica was connecting to Keeper again", held->epoch.epoch),
+                .retry_ms = min_retry_ms,
+                .can_read = true,
+                .ends_by_itself = true};
+        case ReconnectResult::Active:
+            break;
+    }
+
+    /// `active` belongs to this session now, so `disconnect` has to use it too.
+    const auto current = std::make_shared<const Joined>(keeper, held->table, held->epoch, held->attempts);
+    held = current;
+    const auto epoch_path = current->table->epochPath(current->epoch.epoch);
+    if (!keeper->existsWatch(epoch_path, nullptr, task->getWatchCallback()))
+        throw Coordination::Exception::fromPath(Error::ZNONODE, epoch_path);
+
+    if (const auto problem = callbacks.resume(current))
+        return Obstacle{.reason = describeLostWrites(*problem), .can_read = true};
+    setJoined(current);
+    LOG_INFO(log, "Replica {} goes on with the epoch {} in a new session", identity.replica, current->epoch.epoch);
+    return {};
+}
+
 std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(const zkutil::ZooKeeperPtr & keeper)
 {
     auto opened = open(*keeper);
@@ -682,6 +785,11 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
         case SharedMergeTreeKeeper::OpenState::Damaged:
             return Obstacle{getExceptionMessage(opened.error, /*with_stacktrace=*/ false)};
     }
+
+    /// First of all: if Keeper has gone back to a time before this replica was created, its name is missing too, but nobody has
+    /// removed it.
+    if (auto problem = findLostWrites(*keeper, *opened.table))
+        return Obstacle{.reason = std::move(*problem), .retry_ms = max_retry_ms};
 
     rememberFirstLook(opened);
     if (!opened.member)
@@ -726,15 +834,13 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
                     "The epoch {} of the replica {} of the table at {} was not closed, and this server cannot tell whether its process has "
                     "ended. The replica joins if nobody has used the epoch for more than a session timeout",
                     epoch, identity.replica, identity.table_path),
-                .retry_ms = ownership.wait_ms};
+                .retry_ms = ownership.wait_ms,
+                .ends_by_itself = true};
     }
 
     callbacks.check_table(opened);
     if (const auto pause_ms = join(keeper, std::move(opened), mode, ownership.observation))
-        return Obstacle{
-            .reason = "Keeper has refused a request for lack of memory, so all tables wait for a while before they send the next one",
-            .retry_ms = pause_ms,
-            .can_read = true};
+        return describePause(*pause_ms);
     return {};
 }
 
@@ -808,12 +914,12 @@ void SharedMergeTreeSession::run()
         if (current && current->keeper->expired())
         {
             /// As long as the epoch is open, the parts that it can see are not deleted. An expired session does not close it.
-            setReadonly("The session in Keeper has expired", /*can_read=*/ true);
+            setReadonly("The session in Keeper has expired", /*can_read=*/ true, /*ends_by_itself=*/ true);
             since_last_sign.emplace();
         }
         else if (current)
         {
-            setReadonly("The epoch of the replica was closed", /*can_read=*/ false);
+            setReadonly("The epoch of the replica was closed", /*can_read=*/ false, /*ends_by_itself=*/ true);
             forgetHeld();
         }
 
@@ -821,15 +927,21 @@ void SharedMergeTreeSession::run()
         /// Before anything that Keeper can refuse for lack of memory, because that ends the session.
         if (held && !signLife(*keeper))
         {
-            setReadonly("The epoch of the replica was closed", /*can_read=*/ false);
+            setReadonly("The epoch of the replica was closed", /*can_read=*/ false, /*ends_by_itself=*/ true);
             forgetHeld();
         }
 
-        if (const auto obstacle = attach(keeper))
+        std::optional<Obstacle> obstacle;
+        if (held && is_held_loaded)
+            obstacle = reconnect(keeper);
+        if (!obstacle && !tryGetJoined())
+            obstacle = attach(keeper);
+
+        if (obstacle)
         {
             if (getReadonlyReason() != obstacle->reason)
                 LOG_ERROR(log, "The table stays in readonly mode: {}", obstacle->reason);
-            setReadonly(obstacle->reason, obstacle->can_read && is_held_loaded);
+            setReadonly(obstacle->reason, obstacle->can_read && is_held_loaded, obstacle->ends_by_itself);
             next_run_ms = obstacle->retry_ms;
         }
         else
@@ -862,10 +974,10 @@ void SharedMergeTreeSession::run()
         {
         }
 
-        setReadonly(reason, /*can_read=*/ retry && is_held_loaded);
+        setReadonly(reason, /*can_read=*/ retry && is_held_loaded, /*ends_by_itself=*/ retry);
         if (retry)
         {
-            next_run_ms = std::min<size_t>(max_retry_ms, 100ul << std::min<size_t>(failures, 10));
+            next_run_ms = std::min<size_t>(max_retry_ms, min_retry_ms << std::min<size_t>(failures, 10));
             ++failures;
             LOG_WARNING(log, "Cannot join, will try again in {} ms: {}", *next_run_ms, reason);
         }
@@ -904,7 +1016,7 @@ void SharedMergeTreeSession::stop()
     task->deactivate();
 
     if (tryGetJoined())
-        setReadonly("The table is shut down", /*can_read=*/ true);
+        setReadonly("The table is shut down", /*can_read=*/ true, /*ends_by_itself=*/ false);
 }
 
 void SharedMergeTreeSession::disconnect(bool close_epoch)

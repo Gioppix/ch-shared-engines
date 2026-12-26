@@ -74,7 +74,14 @@ public:
     /// The record of the finished part under its final name.
     SharedMergeTree::PartRecord makeRecord(const IMergeTreeDataPart & part) const;
 
-    /// Directly before the request is sent. From here on nothing is deleted, unless `discard` is called.
+    /// For the log entry: the beginning of the archive up to `metadata_end`. With it, a replica opens the part without a request
+    /// to object storage. `keepSmallFiles` has to be called before the archive is written. Returns nothing if it is longer than
+    /// `max_bytes`.
+    static void keepSmallFiles(IMergeTreeDataPart & part, size_t max_bytes);
+    static std::optional<String> takeSmallFiles(IMergeTreeDataPart & part, const SharedMergeTree::PartRecord & record);
+
+    /// Directly before a request is sent. From here on nothing is deleted, unless `discard` is called. Another request can be sent
+    /// as soon as it is proven that the last one is not in the log and never will be.
     void setSent();
     void setCommitted();
     /// The part was never sent, or Keeper has definitely refused it. The uid is never used again.

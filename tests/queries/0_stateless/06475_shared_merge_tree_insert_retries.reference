@@ -1,0 +1,30 @@
+-- faults before and after the requests
+30	30	465
+30	1	[1]
+-- the session is lost before the request
+1
+1
+2
+-- the session is lost with the reply of a request that Keeper has executed
+1
+2
+3
+-- the same with a request that has not arrived
+1
+2
+3
+4
+-- the time is over before the outcome is known, so the client gets no other answer, and the part stays
+(UNKNOWN_STATUS_OF_INSERT)
+1
+2
+3
+4
+5
+-- others have closed the epoch before the outcome is known. An entry in the log is still certain
+1
+-- without an entry nobody can tell any more
+(UNKNOWN_STATUS_OF_INSERT)
+-- an epoch that was closed before the request ends the insert
+(TABLE_IS_READ_ONLY)
+1

@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-parallel, long
+# no-fasttest: needs S3
+# no-parallel: failpoints, and SYSTEM RECONNECT ZOOKEEPER
+# long: a replica writes its position every 10 to 20 seconds
+
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_after_op;
+        SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_before_op;
+        SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit;
+        SYSTEM DISABLE FAILPOINT smt_join_lose_reply;
+        SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome;
+        SYSTEM DISABLE FAILPOINT smt_session_pause;
+    "
+}
+trap disable_failpoints EXIT
+
+# The end of the session in Keeper does not end the epoch of a replica: it goes on in the next session.
+
+path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
+
+function sql()
+{
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
+}
+
+function expect()
+{
+    local error=$1 output
+    output=$(sql "$2")
+    grep -o "($error)" <<< "$output" | head -n 1 | grep . || echo "expected $error, got: $output"
+}
+
+function wait_for()
+{
+    for _ in {1..600}; do
+        [[ $(sql "$1") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: $1"
+}
+
+function get_epoch()
+{
+    sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/members' AND name = '1'"
+}
+
+function reconnect()
+{
+    local owner
+    owner=$(sql "SELECT ephemeralOwner FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'active'")
+    sql "SYSTEM RECONNECT ZOOKEEPER"
+    wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'active' AND ephemeralOwner != $owner"
+}
+
+function wait_until_writable()
+{
+    wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
+}
+
+sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+epoch=$(get_epoch)
+sql "INSERT INTO t VALUES (1)"
+
+echo "-- an insert that has begun in the last session is committed in the next one"
+sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_commit"
+sql "INSERT INTO t VALUES (2)" &
+sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_commit PAUSE"
+reconnect
+wait_until_writable
+sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit"
+wait
+sql "SELECT k FROM t ORDER BY k"
+
+echo "-- commits whose outcome is unknown at the end of a session are resolved in the next one"
+sql "SYSTEM ENABLE FAILPOINT smt_keep_unknown_outcome"
+sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_before_op"
+expect UNKNOWN_STATUS_OF_INSERT "INSERT INTO t VALUES (3)"
+sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_after_op"
+expect UNKNOWN_STATUS_OF_INSERT "INSERT INTO t VALUES (4)"
+reconnect
+wait_until_writable
+sql "SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome"
+# As long as an outcome is unknown, the replica holds back its position. The audit after the test finds the object of the part
+# that was not inserted, if it is still there.
+wait_for "SELECT extract(value, 'applied: ([0-9-]*)') = (SELECT toString(toUInt64(max(substring(name, 5)))) FROM system.zookeeper WHERE path = '$path/log')
+    FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'position'"
+sql "SELECT k FROM t ORDER BY k"
+
+echo "-- Keeper was restored from an older snapshot and has given out the numbers of lost entries again"
+last=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
+record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' AND name = '$last'")
+# Any other entry will do, but it must be a valid one.
+changed=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' ORDER BY name DESC LIMIT 1 OFFSET 1")
+[[ $changed != "$record" ]] || echo "the entry is the same"
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$path/log/$last' '$changed'"
+reconnect
+wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%The log entry % was % and is % now%'
+    FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
+expect TABLE_IS_READ_ONLY "INSERT INTO t VALUES (5)"
+sql "SELECT count() FROM t"
+
+echo "-- as soon as Keeper has its data again, the replica goes on"
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$path/log/$last' '$record'"
+wait_until_writable
+sql "INSERT INTO t VALUES (6)"
+sql "SELECT k FROM t ORDER BY k"
+
+echo "-- a replica never closes the epoch whose parts it shows. Otherwise it could show them for long after it has lost a reply"
+sql "SYSTEM ENABLE FAILPOINT smt_join_lose_reply"
+sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+sql "SYSTEM RECONNECT ZOOKEEPER"
+sql "SYSTEM WAIT FAILPOINT smt_session_pause PAUSE"
+# The replica looks at Keeper once, and then not again, as if Keeper was gone.
+sql "SYSTEM NOTIFY FAILPOINT smt_session_pause"
+wait_until_writable
+sql "SELECT count() FROM t"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path/epochs' AND name = '$epoch'"
+sql "SYSTEM DISABLE FAILPOINT smt_join_lose_reply"
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+
+[[ $(get_epoch) == "$epoch" ]] || echo "the epoch has changed"

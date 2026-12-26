@@ -61,8 +61,8 @@ void collectBlobs(
     }
 }
 
-/// The archive begins with its index and the small files that are needed to open the part. They are followed by marks and
-/// the primary index, and then by the data. Returns the ends of the first two groups.
+/// The archive begins with its index and the files that are read to open the part. They are followed by the other marks and the
+/// primary index, and then by the data. Returns the ends of the first two groups.
 std::pair<UInt64, UInt64> getHead(const IMergeTreeDataPart & part)
 {
     const auto & storage = assert_cast<const DataPartStorageOnDiskPacked &>(part.getDataPartStorage());
@@ -101,6 +101,14 @@ std::pair<UInt64, UInt64> getHead(const IMergeTreeDataPart & part)
         metadata_end = it->offset + it->size;
     if (!metadata_end)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "The archive of the part {} does not begin with its metadata files", part.name);
+
+    /// `loadIndexGranularity` reads this one when a part is opened. The other marks are read by queries.
+    if (const auto first_column = part.getFirstFileNameForColumn(part.getColumns().front());
+        first_column && it != files.end() && it->name == *first_column + part.getMarksFileExtension())
+    {
+        metadata_end = it->offset + it->size;
+        ++it;
+    }
 
     UInt64 index_end = metadata_end;
     for (; it != files.end() && is_index(it->name); ++it)
@@ -224,7 +232,7 @@ SharedMergeTreePartAttempt::SharedMergeTreePartAttempt(
     writer->id.kind = kind;
     writer->incarnation = marker.incarnation;
     writer->shards = marker.shards;
-    writer->id.counter = joined->attempts.open(kind);
+    writer->id.counter = joined->attempts->open(kind);
     try
     {
         id_string = writer->id.toString();
@@ -232,7 +240,7 @@ SharedMergeTreePartAttempt::SharedMergeTreePartAttempt(
     }
     catch (...)
     {
-        joined->attempts.discard(kind, writer->id.counter);
+        joined->attempts->discard(kind, writer->id.counter);
         throw;
     }
 }
@@ -289,10 +297,25 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(const IMergeTreeDataPart & par
     return record;
 }
 
+void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, size_t max_bytes)
+{
+    if (auto * storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&part.getDataPartStorage()))
+        storage->keepWrittenHead(max_bytes);
+}
+
+std::optional<String> SharedMergeTreePartAttempt::takeSmallFiles(IMergeTreeDataPart & part, const PartRecord & record)
+{
+    auto head = assert_cast<DataPartStorageOnDiskPacked &>(part.getDataPartStorage()).takeWrittenHead();
+    if (head.size() < record.metadata_end)
+        return {};
+    head.resize(record.metadata_end);
+    return head;
+}
+
 void SharedMergeTreePartAttempt::setSent()
 {
-    if (state != State::Writing)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "The part {} was sent already", id_string);
+    if (state != State::Writing && state != State::Sent)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The part {} is not used any more", id_string);
     state = State::Sent;
 }
 
@@ -300,7 +323,7 @@ void SharedMergeTreePartAttempt::setCommitted()
 {
     state = State::Committed;
     directories->remove(writing_directory);
-    joined->attempts.commit(writer->id.kind, writer->id.counter);
+    joined->attempts->commit(writer->id.kind, writer->id.counter);
 }
 
 void SharedMergeTreePartAttempt::discard() noexcept
@@ -312,7 +335,7 @@ void SharedMergeTreePartAttempt::discard() noexcept
         LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
         const auto keys = directories->getKeys(*writer);
         directories->remove(writing_directory);
-        joined->attempts.discard(writer->id.kind, writer->id.counter);
+        joined->attempts->discard(writer->id.kind, writer->id.counter);
         on_discard();
 
         StoredObjects objects;
