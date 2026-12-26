@@ -328,7 +328,8 @@ SharedMergeTreeSession::JoinedPtr SharedMergeTreeMergeTask::waitForSession()
     while (true)
     {
         throwIfStopped();
-        if (auto joined = storage.session->tryGetJoined())
+        /// Throws if somebody has to act before the replica can join again. Then waiting would only block a thread.
+        if (auto joined = storage.session->tryGetJoinedForInsert())
             return isOf(*joined) ? joined : nullptr;
         if (isWaitOver())
             throw Exception(ErrorCodes::ABORTED, "The merge into {} has waited for {} ms and does not wait any longer for a session in Keeper",

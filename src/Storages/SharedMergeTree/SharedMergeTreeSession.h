@@ -134,6 +134,9 @@ public:
     JoinedPtr tryGetJoined() const;
     /// Throws an exception with the reason if the replica is readonly.
     JoinedPtr getJoined() const;
+    /// For an insert or a finished merge, which can wait. Returns nothing if the replica is readonly only until something ends by itself, for example
+    /// because its session was lost. Throws an exception with the reason if somebody has to act first.
+    JoinedPtr tryGetJoinedForInsert() const;
 
     /// Empty if the replica has joined.
     String getReadonlyReason() const;
@@ -200,6 +203,8 @@ private:
         /// Empty if somebody has to act first.
         std::optional<UInt64> retry_ms = {};
         bool can_read = false;
+        /// Nobody has to act, and it does not take long. So an insert waits.
+        bool ends_by_itself = false;
     };
 
     static Obstacle describePause(UInt64 pause_ms);
@@ -235,7 +240,7 @@ private:
     void removeUnconfirmedLivenessNode(
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const SharedMergeTree::Epoch & record) const;
     void setJoined(JoinedPtr joined_);
-    void setReadonly(const String & reason, bool can_read);
+    void setReadonly(const String & reason, bool can_read, bool ends_by_itself);
 
     SharedMergeTree::LogEntry closeEntry(const String & author, UInt64 fence, const String & closed) const;
 
@@ -249,6 +254,8 @@ private:
     mutable std::mutex mutex;
     JoinedPtr joined;
     String readonly_reason;
+    /// See `Obstacle`.
+    bool readonly_ends_by_itself;
     time_t readonly_start_time = 0;
     std::optional<CurrentMetrics::Increment> readonly_metric;
 
@@ -290,6 +297,8 @@ private:
     /// The parts were loaded in this epoch. Otherwise the ones that the table still has are from an earlier epoch, and nobody
     /// keeps their objects any more.
     bool is_held_loaded = false;
+    /// In the session of `held`, Keeper still has everything that it has confirmed to this process, as far as the process knows.
+    bool is_held_checked = false;
     /// The time since `active` of this epoch was lost, or since Keeper has accepted the last sign of life. If nobody knows it, a
     /// sign is due.
     std::optional<Stopwatch> since_last_sign;
