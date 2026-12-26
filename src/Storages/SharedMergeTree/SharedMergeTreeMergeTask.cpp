@@ -326,8 +326,28 @@ SharedMergeTreeSession::JoinedPtr SharedMergeTreeMergeTask::waitForSession()
 
 bool SharedMergeTreeMergeTask::assignAgain()
 {
-    const auto joined = waitForSession();
-    return joined && storage.tryAssignAgain(selected, joined, [this] { throwIfStopped(); });
+    auto period = min_retry_period;
+    while (true)
+    {
+        const auto joined = waitForSession();
+        if (!joined)
+            return false;
+        try
+        {
+            return storage.tryAssignAgain(selected, joined, [this] { throwIfStopped(); });
+        }
+        catch (...)
+        {
+            /// If this session has ended too, the finished part can be committed in the next one.
+            if (!joined->keeper->expired() || isWaitOver())
+                throw;
+            tryLogCurrentException(storage.log, "Another session has ended before a merge got a new job", LogsLevel::information);
+        }
+
+        std::unique_lock lock(stop_mutex);
+        stop_event.wait_for(lock, period, [this] { return stopped; });
+        period = std::min(2 * period, max_retry_period);
+    }
 }
 
 std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMergeTreeKeeper::Commit> commit, const std::exception_ptr & error)
