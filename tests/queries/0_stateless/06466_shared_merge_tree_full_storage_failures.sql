@@ -9,7 +9,7 @@
 SET insert_keeper_fault_injection_probability = 0, async_insert = 0;
 
 CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '1') ORDER BY k
-SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage_on_object_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
 INSERT INTO t SELECT number FROM numbers(10);
 
 SELECT 'an insert';
