@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
@@ -84,8 +85,6 @@ public:
     /// Waits for the inserts that were acknowledged on this replica and for the parts that are not open yet.
     std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr> getPartsForStorageSnapshot(ContextPtr local_context) const override;
 
-    bool canUseFullPartStorage() const override { return false; }
-
     bool supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
     std::optional<UInt64> totalRows(ContextPtr query_context) const override;
     std::optional<UInt64> totalRowsByPartitionPredicate(const ActionsDAG & filter_actions_dag, ContextPtr query_context) const override;
@@ -106,6 +105,7 @@ public:
 
     /// For `SYSTEM STOP MERGES`.
     ActionLock getActionLock(StorageActionBlockType action_type) override;
+    void onActionLockRemove(StorageActionBlockType action_type) override;
 
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;
@@ -149,6 +149,7 @@ public:
     bool dropReplica(const String & replica, const QueryStatusPtr & query_status);
 
 private:
+    friend class SharedMergeTreeCleaner;
     friend class SharedMergeTreeMergeTask;
     friend class SharedMergeTreePartsUpdater;
     friend class SharedMergeTreeSink;
@@ -174,8 +175,9 @@ private:
     /// Gives a part that this server has written its final directory.
     static void moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid);
     /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
-    /// object storage. Each projection needs a request of its own.
+    /// object storage. For a part with full storage they are its manifest. Each projection of a packed part needs a request of its own.
     MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files);
+    SharedMergeTree::Manifest readManifest(const SharedMergeTree::PartRecord & record) const;
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
     static void forgetPart(MutableDataPartPtr part);
 
@@ -196,9 +198,6 @@ private:
     std::unique_ptr<SharedMergeTreeJobs::Assignment> tryAssign(
         const MergeCandidates & candidates, const String & partition_id, const SharedMergeTree::Job & job) const;
 
-    /// Larger merges need parts with full storage, which this version cannot write. A packed part is written to a temporary file
-    /// first, so without the limit one statement could fill the local disk.
-    UInt64 getMaxSourceBytesForMerge() const;
     /// Assigns a merge of all parts of the partition to this replica. The result has no assignment if another job was assigned in
     /// the partition at the same moment. Then the parts have to be selected again.
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectPartitionMerge(
@@ -247,6 +246,8 @@ private:
     std::mutex shutdown_mutex;
     std::atomic<bool> shutdown_called = false;
 
+    /// Declared first: the updater tells it about new deduplication tokens.
+    std::unique_ptr<SharedMergeTreeCleaner> cleaner;
     std::unique_ptr<SharedMergeTreePartsUpdater> updater;
     /// Declared last: its task calls the updater and `checkTable`.
     std::unique_ptr<SharedMergeTreeSession> session;

@@ -30,6 +30,7 @@ public:
 
     bool supportsEmptyFilesWithoutBlobs() const override;
     bool supportsInlineData() const override;
+    size_t getMaxInlineBytes(const std::string & path, const WriteSettings & settings) const override;
     bool appliesOperationsEagerly() const override;
     bool areBlobPathsRandom() const override;
     ObjectStorageKeyGeneratorPtr getKeyGenerator() const override;
