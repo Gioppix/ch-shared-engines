@@ -97,7 +97,8 @@ The table takes the disk of its storage policy, which must be backed by object s
 - Mounting inserts all files of a part in one call, already marked. `incrementBlobRefCount` is not used: it scans the whole tree for each blob and assumes that a blob has one path. Here a blob may have several, so each record carries its own mark. `createHardLink`, which throws today, adds a second marked record.
 - **Every record is marked when it is created**, also for files that this server is writing. Whoever chooses the keys owns the deletion, so this belongs to the function from path to key. No local removal ever releases a blob, before or after the commit, and no caller can forget to set the mark.
 - A failed upload still deletes its own blobs: `DiskObjectStorageTransaction::undo` uses its list of written blobs and does not look at the mark. The attempt is then discarded and its uid is never used again. After the disk transaction was committed, a failed attempt is discarded explicitly by key.
-- Blob numbers are given out one after the other. A file that is written twice within one attempt leaves its first blob behind, which no record names. So `own blobs` counts the numbers given out, and deletes go through all numbers, not through the manifest. An attempt with a number whose object was not written must not be committed.
+- Blob numbers are given out one after the other. A file that is written twice within one attempt leaves its first blob behind, which no record names. So `own blobs` counts the numbers given out, and deletes go through all numbers, not through the manifest. An attempt with a number whose object was not written must not be committed: the sink compares the numbers given out with the objects written.
+- A file that is stored inline takes no number. The engine always sets `inline_file_max_bytes` to at least 1, so that an empty file is inline too.
 - `supportZeroCopyReplication` is already `false` for this metadata type, so zero-copy code stays inactive.
 
 ### Keys
@@ -165,6 +166,10 @@ A fence id is `<epoch>-f<counter>`. Each kind of an epoch has its own counter.
 **Block numbers.** The number of a block is `base` plus the suffix of its node. Allocation, the merge predicate, mutations, lightweight updates and drops use only this number. One class converts it, and the node path is kept separately for removing the fence. `getCommittingBlocks` and `EphemeralLockInZooKeeper` return the suffix today, so they get the base as a parameter.
 
 **Rule P0.** A path that a commit checks or removes either never recurs, or is never deleted during the incarnation, or is compared by `czxid` with `CheckStat`. A znode version alone is not enough, since a recreated node starts at version 0 again. A multi that relies on the second case also checks `epochs/<e>` or `table-<incarnation>`.
+
+**Limits of the numbers.** Suffixes are `Int64`. They are read as numbers, may have more than 10 digits, and are never compared as strings. Block numbers end at `MergeTreePartInfo::MAX_BLOCK_NUMBER`, which is 2^31 - 1. An allocation above it throws. With 100 inserts a second into one partition that is after about 8 months, so a warning comes at half of it. The way out is a new table and `ATTACH PARTITION FROM`, which gives new numbers.
+
+**A lost reply to an allocation** leaves a fence that nobody knows. The client ends its session after every lost reply, so the node disappears with the session. Until then it only holds back merges across this gap. The writer takes a new session and allocates again with the same uid.
 
 **Log sequence numbers are dense.** Keeper takes the suffix from a counter of the parent that only creates advance, and a failed multi leaves it unchanged (`KeeperStorageImpl.cpp`). Only sequential children are ever created in `log`. So entry `N + 1` either exists, does not exist yet, or was trimmed after all replicas had passed it.
 
@@ -258,7 +263,7 @@ The layout already allows sharing between tables: references are global and carr
 2. Allocate a block number, with a check of `epochs/<e>` and that the token does not exist. This may overlap with step 1.
 3. Commit.
 
-- **Token exists**, seen by the hint or by the commit. Only a fresh view decides: in one session `sync`, then one multi-read of the token, `block_numbers/<partition>`, `table-<incarnation>`, the own `epochs/<e>` and the list of `log`. Without the `sync`, a Keeper node that lags could show a token whose rows were dropped by an acknowledged statement, and the insert would succeed without storing anything. If the read fails or the session changes, start again. That never proves a duplicate. For async inserts the same view decides which rows are filtered. Same uid: it is our own commit. Block number inside a void range: the token is void, and the retry replaces it, checking the `czxid` of the token and the version of `block_numbers/<partition>`. Otherwise the block is a duplicate and the insert succeeds without adding rows. Before it answers, the acknowledged minimum is raised to the newest entry of the same view, so a following query on this node sees the rows of the original insert. A cache may suggest a duplicate, but only Keeper decides.
+- **Token exists**, seen by the hint or by the commit. Only a fresh view decides: in one session `sync`, then one multi-read of the token, `block_numbers/<partition>`, `table-<incarnation>` and the own `epochs/<e>`. Without the `sync`, a Keeper node that lags could show a token whose rows were dropped by an acknowledged statement, and the insert would succeed without storing anything. If the read fails or the session changes, start again. That never proves a duplicate. For async inserts the same view decides which rows are filtered. Same uid: it is our own commit. Block number inside a void range: the token is void, and the retry replaces it, checking the `czxid` of the token and the version of `block_numbers/<partition>`. Otherwise the block is a duplicate and the insert succeeds without adding rows. Before it answers, the replica reads the log forward from its position to the head **in the same session**, and raises the acknowledged minimum to the last entry it read. That entry is not older than the view, so a following query on this node sees the rows of the original insert. The replica has to read these entries anyway, knows their ids from it, and never lists `log`. A cache may suggest a duplicate, but only Keeper decides.
 - **Async inserts** carry one token for each source insert. On a conflict only the duplicate rows are filtered and the part is written again, as in `ReplicatedMergeTree`.
 - **Metadata changed.** Apply the log up to the change, then retry. If the change affects how the block is written, the insert throws a retryable exception.
 - **Committed.** The insert answers with success as soon as the commit is proven. It does not wait for object storage. It first waits up to one second for its replica to reach the own entry, so that system tables usually show the part, but it succeeds in any case. Later queries on this node see the rows, because they wait (section 8).
@@ -356,7 +361,7 @@ The replica becomes readonly, but still answers ordinary queries from its last p
 - It names no other epoch: a cleaner closed the epoch. The replica joins again.
 - It names an epoch of another server: the name was taken. The replica stays readonly, reports the other server and does **not** join by itself. Otherwise two servers with one name would close each other forever.
 
-**Keeper went back in time.** Only the replica writes its own position node, and every write raises a number in it. On each new session the replica compares the node with the last write that was confirmed, and the log with what it knows: the highest entry it applied and the highest one it acknowledged, which can be larger, since an insert does not wait until its entry is applied. For both it remembers the number **and the `id`**. The newest entry must not have a smaller number, and the entry with that number must still have that `id`. The number alone is not enough: other replicas may have committed new entries under the lost numbers. While the own epoch is open, these entries cannot have been trimmed unless the position node says so. If anything differs, Keeper has lost writes. The replica then becomes readonly, reports it, and neither writes nor cleans until an operator decides. A cleaner needs a successful check in its session before it deletes anything.
+**Keeper went back in time.** Only the replica writes its own position node, and every write raises a number in it. On each new session the replica compares the node with the last write that was confirmed, and the log with what it knows: the highest entry it applied and the highest one it acknowledged, which can be larger, since an insert does not wait until its entry is applied. For both it remembers the number **and the `id`**. The newest entry must not have a smaller number, and the entry with that number must still have that `id`. The number alone is not enough: other replicas may have committed new entries under the lost numbers. While the own epoch is open, these entries cannot have been trimmed unless the position node says so. If anything differs, Keeper has lost writes. An entry that was trimmed because all positions had passed it is no difference: the confirmed position of this replica covers it. The replica then becomes readonly, reports it, and neither writes nor cleans until an operator decides. A cleaner needs a successful check in its session before it deletes anything.
 
 This works while at least one process remembers. If all servers were restarted too, only epochs that Keeper does not know give a hint (section 10). So the runbook says: after restoring a snapshot of Keeper, start with cleaning switched off, run the reconciler, and only then switch it on.
 
@@ -447,7 +452,7 @@ Orphans are blobs that no record names: of failed attempts, and of a `PUT` that 
 
 If no attempt is open, the mark is the next counter that will be given out.
 
-An epoch is **closed** if `closed_epochs/<e>` exists or the list in `closed_epochs` contains it. Both are read in one multi-read. The cleaner moves old nodes into the list, in one multi that sets the list at the version it read and removes the nodes. So the proof is kept for the life of the table, at 33 bytes for each start of a replica instead of one node: 10 replicas that restart every week need 17 KB a year.
+An epoch is **closed** if `closed_epochs/<e>` exists or the list in `closed_epochs` contains it. Both are read in one multi-read. The cleaner moves old nodes into the list, in one multi that sets the list at the version it read and removes the nodes. So the proof is kept for the life of the table, at 40 bytes for each start of a replica instead of one node: 10 replicas that restart every week need 21 KB a year. The list holds at most 10,000 epochs (400 KB), far below the limit of a request. If it is full, further proofs stay as nodes, and an alert points to replicas that restart too often. A proof is never dropped.
 
 A uid is **final** if its epoch is closed or its counter is below the mark of its epoch and kind. No commit of a final uid can still succeed. The order of a sweep matters: **candidates first, owners afterwards.**
 
@@ -487,7 +492,7 @@ Counts from the design, for one partition and a packed part. To be verified by c
 | Action | Object storage | Keeper |
 |---|---|---|
 | Insert | 1 `PUT` (multipart when large) | 1 read of the tokens, 2 writes, of which 1 after the upload |
-| Insert that is a duplicate | 0 | 1 read, 1 `sync`, 1 multi-read |
+| Insert that is a duplicate | 0 | 1 read, 1 `sync`, 1 multi-read, and the entries the replica had not read yet |
 | New part on another replica, until it is visible | 0, or 1 `GET` without small files in the entry | 1 notification, 1 read, 1 `exists` with a new watch |
 | Index and marks of a new part, in the background | 1 `GET` for each replica, together with the open if that needs one | 0 |
 | Merge | reads of the sources, 1 `PUT` | 1 assignment, 1 commit |
@@ -620,6 +625,7 @@ Each item is one or a few pull requests, leaves `master` working, and brings its
 7. How long queries on a writing node wait for their position and for unopened parts, measured at p99 with a slow writer, several waves of new parts, and throttled object storage.
 8. Joining when segments cover only a part of the live set, and hot reads on a replica that did not merge. The local figures so far do not show that the speed of ClickHouse Cloud is reached.
 9. Sharing blobs between tables instead of copying. To be taken up if measurements show that copying is a disadvantage in practice.
+10. How many dead bytes merges leave in a part, for example from files of projections that are written and removed again. They stay until the part is retired. To be measured in M6. If it matters, the writer can delete such blobs before it sends the commit.
 
 ## 19. Constraints from recovery
 
@@ -639,7 +645,7 @@ Recovery needs some things in the layout from the first format version on, becau
 | C8 | `CREATE` writes the object `recovery/<incarnation>/table`. | 4, 20 |
 | C9 | `T/recovery` exists from `CREATE` on with the state `off`, and is never deleted. An entry is drained only if the state is `off` or its position has passed the entry. | 5, 10 |
 | C10 | The entries of a move between two tables name each other (`cross`). The multi checks the versions of both `T/recovery` nodes and requires both to be `off`, until `RECOVERY.md` defines the other states. | 7, 20 |
-| C11 | All code that deletes a blob or releases a reference goes through one function. It is the place where recovery adds its last check. | 10 |
+| C11 | All code that deletes a blob or releases a reference goes through one function. It is the place where recovery adds its last check. The only exception is the undo of a failed upload in the disk transaction: that uid was never sent, and its discard is recorded before the undo runs. | 10 |
 | C12 | `DROP TABLE` releases no reference and deletes nothing in its first multi. Recovery adds its steps directly after that multi. | 7 |
 | C13 | A server that finds a state of `T/recovery` it does not know, or a required feature in `T/format` it does not know, does not clean and does not write. | 14 |
 
@@ -744,6 +750,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 
 **Whose keys a record names**
 
+- A file without an object, because it is empty or stored inline, has no `blob` line. It is a `file` line of the manifest, with size 0 or with its bytes. So a part with such a file always has a manifest, also in packed storage.
 - The `blob` lines, in the record or in its manifest, name **every** object that holds data of the part, whoever owns it. A clone or a mutation therefore lists the keys of other uids too.
 - A manifest is itself an object of the uid that wrote it. It is written last and has the highest number, `own blobs` - 1. It is counted in `own blobs`, but no `blob` line names it.
 - A clone needs no manifest of its own. Its record may point to the manifest of another uid and then has `own blobs: 0`. The `uid` line inside a manifest is the uid that wrote it, which can differ from the uid of the record.
