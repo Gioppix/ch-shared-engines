@@ -215,6 +215,8 @@ private:
     bool allow_in_expression_alias = true;
     bool allow_subqueries = true;
     bool enforce_final = false;
+    /// The table being created has no random expressions in its definition
+    bool plain_table = false;
     bool allow_engine_udf = true;
     bool chain_views = false; ///< When set, next joinedTableOrFunction call picks a view (for MV chaining)
 
