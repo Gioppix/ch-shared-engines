@@ -304,7 +304,7 @@ A large multi delays every other client of the same Keeper. Measured on 2026-12-
 
 ### Mutations and `ALTER`
 
-The entry in `mutations` holds a block number for each affected partition, allocated under fences as in `ReplicatedMergeTree`, and every create of a mutation sets `mutations` at the version that was read. The id is taken from the content of `mutations` and written by the same multi. A sequential node would get its id only during the commit, and the log entry could not contain it. Both commits also append a log entry. Every replica therefore applies parts, schema and mutations in one order, and a part never becomes visible before the schema it was written with.
+The entry in `mutations` holds a block number for each affected partition, allocated under fences as in `ReplicatedMergeTree`, and every create of a mutation sets `mutations` at the version that was read. **The order is fixed:** read `mutations` with its version, *then* allocate the block numbers, then send the multi. If the version has changed, release the block numbers and start again with new ones. So a mutation with a lower block number is never committed after one with a higher number, and none can appear below a mutation that is known already. With the version read after the allocation, a part could be mutated to 12 while mutation 11 is still being created, and 11 would be skipped for good. The id is taken from the content of `mutations` and written by the same multi. A sequential node would get its id only during the commit, and the log entry could not contain it. Both commits also append a log entry. Every replica therefore applies parts, schema and mutations in one order, and a part never becomes visible before the schema it was written with.
 
 A mutation is done when no live part and no fence below its number is left in the affected partitions. A part that cannot be opened keeps it unfinished, and `system.mutations` then names the part and the error, as a query does. Each part is mutated once for the whole table, so functions that are not deterministic are allowed.
 
@@ -511,6 +511,17 @@ Two replicas that choose overlapping inputs also conflict on the version, so onl
 - **A worker that only lost its session** keeps working. If it already sent its commit, it first resolves that outcome (section 6). Only when the commit is proven absent does it take a new fence with a new id, in the same way as above, if its inputs are still live and free. The uid and its blobs stay the same. A long merge survives a short Keeper outage.
 - **Contention.** Replicas try partitions and block ranges in the order of a rendezvous hash. `shared_merge_tree_max_replicas_to_merge_parts_for_each_parts_range` limits how many compete for the same range.
 - `shared_merge_tree_disable_merges_and_mutations_assignment` stops background assignment. `OPTIMIZE` still works.
+- **The owner of a job can be unknown.** The job lives as long as its session, and that can be longer than its epoch. System tables then show no replica. Its inputs count as taken all the same, as long as the node exists.
+
+### Assigning the mutation of a part
+
+The mutation of one part uses the same steps, but the gap check says nothing here, because there is only one source. Without further checks a **lightweight update** could be lost: part 10 is there, an `UPDATE` holds block 11 and has not committed yet, and mutation 12 is committed. A job that builds version 12 now does not see patch 11. The result has a higher version than the patch, so nobody ever applies it, and the exact inputs and the version of `jobs/<partition>` do not notice anything. So let `m` be the version that the job wants to produce:
+
+1. Every mutation that the job applies has to be known in `before`, and still be there in `now` (not killed). Then each update with a number below it was allocated before step 2, so it is still in the list of fences, or its patch part is in `now`, or it will never exist.
+2. No fence from step 2 with the operation `Update` or `Unknown` may lie between the first block of the source and `m`. Otherwise use the last mutation below that fence as `m`, or wait.
+3. The job applies the patch parts of `now` that concern the source and are below `m`. They are applied before the commands of the mutations. So one job must not contain mutations on both sides of a patch: `m` ends before the first patch that lies above one of its mutations.
+
+Checks 1 and 2 are both needed, each alone misses updates. `StorageMergeTree::selectPartsToMutate` and `ReplicatedMergeTreeQueue::havePendingPatchPartsForMutation` do the same for their engines. Before M11 there are no updates, but M9 builds the selection with these checks from the start.
 
 ## 10. Garbage collection
 
