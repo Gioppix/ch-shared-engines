@@ -112,6 +112,8 @@ wait
 members
 
 echo "-- the process gives a sign of life just before the name is removed"
+# Without the name, the statement would not get to the failpoint.
+[[ $(members) == *$'\n2\t1' ]] || exit 1
 sql "SYSTEM ENABLE FAILPOINT smt_drop_replica_pause_before_removal"
 drop_replica sign 2 TABLE_WAS_NOT_DROPPED &
 sql "SYSTEM WAIT FAILPOINT smt_drop_replica_pause_before_removal PAUSE"
