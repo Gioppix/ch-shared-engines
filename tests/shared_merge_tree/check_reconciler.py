@@ -170,6 +170,18 @@ class RecordTest(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "patch"):
                             read_retired(data)
 
+    def test_retired_names(self):
+        for kind, good, invalid in (
+            ("i", "p_1_1_1", ("p_1_2_1", "p_1_1_2", "p_1_1_0_3")),
+            ("u", "patch-a-p_1_1_0_2", ("patch-a-p_1_2_0_2", "patch-a-p_1_1_1_2", "patch-a-p_1_1_0")),
+            ("c", "p_1_2_3_4", ()),
+        ):
+            data = f"uid: {EPOCH}-{kind}0\nname: {good}\nown blobs: 1\nown bytes: 4\n"
+            read_retired(encode(data))
+            for name in invalid:
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    read_retired(encode(data.replace(good, name)))
+
     def test_manifest(self):
         header = f"uid: {UID}\nfile: x\t1\n"
         self.assertEqual(read_manifest(encode(header + "file: y\t0\n\n") + b"\0", UID), [])
@@ -300,7 +312,7 @@ class RecordTest(unittest.TestCase):
                 read_log(data, 1)
 
     def test_void_ranges(self):
-        def log(kind, ranges="", name="p_1_2_1", uid=UID):
+        def log(kind, ranges="", name="p_1_2_1", uid=EPOCH + "-m0"):
             extra = f"cross: {EPOCH}-f9\t{INC}\n" if kind == "move out" else ""
             return encode(
                 f"type: {kind}\nepoch: {EPOCH}\nid: {EPOCH}-f8\nresolved: 2\t0\t0\t0\nreplica: r\ncreated: 1\n"
@@ -309,8 +321,12 @@ class RecordTest(unittest.TestCase):
 
         read_log(log("drop", name="patch-a-p_1_1_0_2", uid=EPOCH + "-u0"), 1)
         with self.assertRaisesRegex(ValueError, "patch"):
-            read_log(log("drop", name="patch-a-p_1_1_0_2"), 1)
+            read_log(log("drop", name="patch-a-p_1_1_0_2", uid=UID), 1)
         read_log(log("drop", uid=EPOCH + "-c1"), 1)
+        for uid in (UID, EPOCH + "-c1"):
+            for name in ("p_1_2_1", "p_1_1_1_2"):
+                with self.subTest(uid=uid, name=name), self.assertRaises(ValueError):
+                    read_log(log("drop", "void: p\t1\t2\n", name, uid), 1)
         read_log(log("replace", "void: p\t0\t2\nvoid: p\t1\t1\n"), 1)
         for kind in ("drop", "replace", "move out"):
             read_log(log(kind, "void: p\t1\t2\n"), 1)
@@ -348,9 +364,12 @@ class RecordTest(unittest.TestCase):
         other = entry.split("void: ")[1].split("\n", 1)[1]
         other = other.replace("p_1_1_1", "p_2_2_1").replace(clone, EPOCH + "-c2").replace("-i0", "-i2")
         read_log(encode(entry + other), 1)
+        prior = "d" * 32
         with self.assertRaisesRegex(ValueError, "wrong epoch"):
-            read_log(encode(entry + other.replace(EPOCH + "-c2", CREATOR + "-c2")), 1)
-        read_log(encode(entry.replace(EPOCH + "-i0", CREATOR + "-i0").replace(f"/{EPOCH}/", f"/{CREATOR}/")), 1)
+            read_log(encode(entry + other.replace(EPOCH + "-c2", prior + "-c2")), 1)
+        read_log(encode(entry.replace(EPOCH + "-i0", prior + "-i0").replace(f"/{EPOCH}/", f"/{prior}/")), 1)
+        with self.assertRaisesRegex(ValueError, "duplicate detach source"):
+            read_log(encode(entry + other.replace("p_2_2_1", "p_1_1_1")), 1)
         first = "detach: " + entry.split("detach: ")[1]
         second = "detach: " + other.split("detach: ")[1]
         with self.assertRaisesRegex(ValueError, "detach name"):
@@ -1278,8 +1297,33 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "removal before addition"):
             self.audit()
 
+    def test_trimmed_clone(self):
+        self.nodes.pop("/t/parts/p_1_1_1")
+        self.nodes.pop("/t/log/log-0000000001")
+        self.nodes["/t/log/log-0000000002"] = (
+            f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 1\t0\t0\t1\nreplica: r\ncreated: 1\n"
+        )
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 1\nresolved: 1\t0\t0\t1\n"
+        key = BLOB.replace("i0", "c0")
+        self.objects[key] = self.objects.pop(BLOB)
+        part = PART.replace("-i0", "-c0").replace(BLOB, key)
+        for name in ("p_1_2_1", "p_1_1_1_2"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "live clone"):
+                self.nodes[f"/t/parts/{name}"] = part.replace("p_1_1_1", name)
+                self.audit()
+            self.nodes.pop(f"/t/parts/{name}")
+        self.nodes["/t/parts/p_1_1_1"] = part
+        self.assertEqual(self.audit(), (0, ""))
+
     def test_void_endpoints(self):
-        self.nodes["/t/parts/p_1_2_1"] = self.nodes.pop("/t/parts/p_1_1_1").replace("p_1_1_1", "p_1_2_1")
+        key = BLOB.replace("i0", "m0")
+        self.objects[key] = self.objects.pop(BLOB)
+        self.nodes["/t/parts/p_1_2_1"] = (
+            self.nodes.pop("/t/parts/p_1_1_1")
+            .replace("p_1_1_1", "p_1_2_1")
+            .replace("-i0", "-m0")
+            .replace(BLOB, key)
+        )
         self.nodes["/t/log/log-0000000001"] = (
             f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
         )
@@ -1302,8 +1346,8 @@ class AuditTest(unittest.TestCase):
         self.assertIn("missing manifest", self.audit()[1])
 
     def test_overlap(self):
-        uid = EPOCH + "-i1"
-        key = BLOB.replace("i0", "i1")
+        uid = EPOCH + "-m1"
+        key = BLOB.replace("i0", "m1")
         self.nodes["/t/parts/p_0_1_1"] = PART.replace(UID, uid).replace(BLOB, key).replace("1_1_1", "0_1_1")
         self.objects[key] = b"data"
         self.assertIn("overlap", self.audit()[1])

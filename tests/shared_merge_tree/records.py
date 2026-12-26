@@ -142,15 +142,17 @@ class Part:
     def __post_init__(self):
         match(UID, self.uid)
         number(self.uid[34:])
-        self.info = part_name(self.name)
+        p = self.info = part_name(self.name)
         kind = self.uid[33]
         if kind == "i":
-            require(not self.info.patch, f"insert with patch name {self.name}")
+            require(not p.patch, f"insert with patch name {self.name}")
+            require(p.first == p.last and p.level <= 1 and not p.mutation, f"invalid insert part {self.name}")
         if kind == "u":
-            require(self.info.patch, f"update without patch name {self.name}")
+            require(p.patch, f"update without patch name {self.name}")
+            require(p.first == p.last and p.level == 0 and p.mutation, f"invalid patch part {self.name}")
         if kind == "c":
             # Only recovery can clone a patch. This audit requires recovery to be off.
-            require(not self.info.patch, f"cloned patch {self.name}")
+            require(not p.patch, f"cloned patch {self.name}")
         require(self.count or kind in "mc", f"no own blobs for {self.uid}")
         require(self.count or not self.size, "positive bytes without any blobs")
         for dep, (incarnation, count, _) in self.deps.items():
@@ -159,6 +161,12 @@ class Part:
             require(dep != self.uid, f"self reference {dep}")
             match(HEX, incarnation)
             require(count > 0, f"dependency owns no blobs {dep}")
+
+    def check_live(self):
+        # A detached clone can keep its old range and version even in retirement.
+        if self.uid[33] == "c":
+            p = self.info
+            require(p.first == p.last and not p.mutation, f"invalid live clone {self.name}")
 
     @property
     def blobs(self):
@@ -316,16 +324,6 @@ class LogEntry(NamedTuple):
 def check_ranges(kind, additions, removals, voids):
     if kind in {"merge", "mutate"}:
         check_replacement(kind, additions[0].info, [part.info for part in removals])
-    if kind in {"insert", "update", "attach", "replace", "move in"}:
-        for part in additions:
-            p = part.info
-            require(p.first == p.last, f"multiple blocks in {kind}")
-            if kind == "update":
-                require(p.level == 0 and p.mutation > 0, "invalid patch part")
-            else:
-                require(p.mutation == 0, f"unexpected mutation in {kind}")
-                if kind == "insert":
-                    require(p.level <= 1, "invalid insert level")
     if kind == "attach":
         require(len(removals) <= 1, "multiple detached inputs")
         require(all(p.uid[33] == "c" for p in removals), "invalid detached uid")
@@ -421,10 +419,16 @@ def read_log(data, sequence):
     require(len({part.name for part in additions}) == len(additions), "duplicate addition name")
     if kind == "detach":
         require(detached and removals and fields["void"], "incomplete detach")
+        require(len({part.name for part in removals}) == len(removals), "duplicate detach source")
         require(
             [part.name for part in detached] == [part.name for part in removals],
             "detach name mismatch",
         )
     check_owners(additions + detached + removals)
     from_detached = check_ranges(kind, additions, removals, voids)
+    for part in additions:
+        part.check_live()
+    for part in removals:
+        if part.uid not in from_detached:
+            part.check_live()
     return LogEntry(additions, detached, removals, fields["epoch"], fields.get("closed"), from_detached)
