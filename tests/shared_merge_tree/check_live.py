@@ -59,6 +59,7 @@ def run(k, bucket, endpoint, proxy):
             "detached",
             "retired",
             "block_numbers",
+            "deduplication_hashes",
             "epochs",
             "closed_epochs",
             "members",
@@ -143,7 +144,16 @@ def run(k, bucket, endpoint, proxy):
         )
 
     log1 = t + "/log/log-0000000001"
-    create(log1, log(1) + "add: p_1_1_0\n" + source + "\n")
+    token = t + "/deduplication_hashes/p-1"
+    other_token = t + "/deduplication_hashes/p-2"
+    value = f"name: p_1_1_0\nuid: {uid}\nblock: 1\n"
+    transaction = k.transaction()
+    transaction.create(log1, (header + log(1) + "token: p-1\ntoken: p-2\nadd: p_1_1_0\n" + source + "\n").encode())
+    transaction.create(token, (header + value).encode())
+    transaction.create(other_token, (header + value).encode())
+    for result in transaction.commit():
+        if isinstance(result, Exception):
+            raise result
     log2 = t + "/log/log-0000000002"
     create(log2, log(2) + f"remove: p_3_3_0\t{rem}\t1\t3\nvoid: p\t3\t3\n")
     for table in (t, u):
@@ -212,6 +222,18 @@ def run(k, bucket, endpoint, proxy):
     k.delete(packed_drop)
     write(u + "/cleaning", "")
     check("healthy")
+    k.delete(other_token)
+    check("one token expired")
+    write(token, value)
+    check("rewritten token", 2, "rewritten token")
+    k.delete(token)
+    create(token, value)
+    check("separate token", 2, "separate token creation")
+    k.delete(token)
+    create(token, value.replace("block: 1", "block: 2"))
+    check("bad block", 2, "wrong token block")
+    k.delete(token)
+    check("expired token")
     flip(t + "/detached/" + clone, copy.replace("p_2_2_0", "patch-a-p_2_2_0_2"), 2, "patch")
     extra = t + "/jobs/q"
     numbers = t + "/block_numbers/q"

@@ -311,6 +311,7 @@ class LogEntry(NamedTuple):
     epoch: str
     closed: str | None
     from_detached: set[str]
+    tokens: set[str]
 
 
 def check_ranges(kind, additions, removals, voids):
@@ -426,4 +427,5 @@ def read_log(data, sequence):
         )
     check_owners(additions + detached + removals)
     from_detached = check_ranges(kind, additions, removals, voids)
-    return LogEntry(additions, detached, removals, fields["epoch"], fields.get("closed"), from_detached)
+    tokens = {token for (token,) in fields["token"]}
+    return LogEntry(additions, detached, removals, fields["epoch"], fields.get("closed"), from_detached, tokens)
