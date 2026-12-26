@@ -40,12 +40,19 @@ Now ==
     /\ UNCHANGED <<update, mutation, Part, before, listed>>
 
 Pending == earlier /\ version < 10
+Blocked == listed \in {"Update", "Unknown"}
 
-\* End the first job at 10 if a patch separates the commands.
+\* End the first job at 10 if a patch separates the commands or the
+\* fence at 11 is still open. The fence does not block mutation 10.
 Split ==
-    /\ phase = "run" /\ Pending /\ patch /\ Fault # "Group"
-    /\ version' = 10 /\ value' = value + 1 /\ phase' = "before"
+    /\ phase = "run" /\ Pending /\ (Blocked \/ (patch /\ Fault # "Group"))
+    /\ version' = 10 /\ phase' = "before"
+    /\ value' = IF Fault = "SkipFirst" THEN value ELSE value + 1
     /\ UNCHANGED <<earlier, update, mutation, before, listed, patch>>
+
+Retry ==
+    /\ phase = "run" /\ (~before \/ Blocked) /\ phase' = "before"
+    /\ UNCHANGED <<update, mutation, Part, before, listed, patch>>
 
 Apply ==
     /\ phase = "run" /\ (~Pending \/ ~patch \/ Fault = "Group")
@@ -58,11 +65,14 @@ Apply ==
     /\ version' = 12 /\ phase' = "done"
     /\ UNCHANGED <<earlier, update, mutation, before, listed, patch>>
 
-Next == Allocate \/ Resolve \/ Publish \/ Before \/ Fences \/ Now \/ Split \/ Apply
+Next == Allocate \/ Resolve \/ Publish \/ Before \/ Fences \/ Now \/ Split \/ Retry \/ Apply
 
 \* Patches below the part version will never be applied again.
 Expected == IF update = "patch" THEN 9 ELSE IF earlier THEN 3 ELSE 1
-InOrder == (version = 12 /\ update \in {"patch", "cancel"}) => value = Expected
+InOrder == /\ version = 10 => earlier /\ value = 1
+           /\ (version = 12 /\ update \in {"patch", "cancel"}) => value = Expected
 NoSplitWitness == Fault # "SplitProbe" \/ ~(version = 12 /\ earlier /\ update = "patch")
 NoCancelWitness == Fault # "CancelProbe" \/ ~(version = 12 /\ update = "cancel")
+NoBelowWitness == Fault # "BelowProbe" \/ ~(version = 10 /\ update \in {"Update", "Unknown"})
+NoRetryWitness == Fault # "RetryProbe" \/ ~(phase = "before" /\ Blocked /\ ~earlier)
 =============================================================================
