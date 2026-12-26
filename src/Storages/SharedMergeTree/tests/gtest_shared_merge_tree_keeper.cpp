@@ -188,6 +188,29 @@ TEST_F(SharedMergeTreeKeeperTest, CreateJoinInsert)
     EXPECT_EQ(allocate()->blockNumber(), 1);
 }
 
+TEST_F(SharedMergeTreeKeeperTest, InsertOptimizedBlock)
+{
+    auto insert = allocate();
+    auto change = insertEntry(insert->blockNumber());
+    auto & part = change.added.front().part;
+    part.name = "all_0_0_1";
+    EXPECT_EQ(insert->commit(change, 0), 1);
+    EXPECT_EQ(zk->get("/t/parts/all_0_0_1"), serializeRecord(part));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, InsertRequiresExactBlock)
+{
+    auto insert = allocate();
+    auto change = insertEntry(insert->blockNumber());
+    for (const auto * name : {"other_0_0_1", "all_0_1_1", "all_1_1_1", "all_0_0_2", "all_0_0_0_1"})
+    {
+        change.added.front().part.name = name;
+        EXPECT_THROW(insert->commit(change, 0), Exception);
+        EXPECT_TRUE(zk->exists(insert->fencePath()));
+        EXPECT_FALSE(insert->mayBeCommitted());
+    }
+}
+
 TEST_F(SharedMergeTreeKeeperTest, PartitionAndJobsStartTogether)
 {
     Coordination::Stat blocks;
@@ -973,6 +996,17 @@ TEST_F(SharedMergeTreeKeeperTest, DiscoveryPreservesDamage)
     EXPECT_TRUE(zk->exists(table.activePath(owner.epoch)));
 }
 
+TEST_F(SharedMergeTreeKeeperTest, DiscoveryPreservesInvalidEscapes)
+{
+    auto bytes = zk->get(table.markerPath()) + "x-data: trailing\\\n";
+    zk->set(table.markerPath(), bytes);
+    auto result = SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root);
+    ASSERT_EQ(result.state, OpenState::Damaged);
+    EXPECT_FALSE(result.table);
+    EXPECT_TRUE(result.error);
+    EXPECT_EQ(zk->get(table.markerPath()), bytes);
+}
+
 TEST_F(SharedMergeTreeKeeperTest, DelayedCreateAfterAnotherTableWasDropped)
 {
     auto stale = reserve();
@@ -1049,6 +1083,10 @@ TEST_F(SharedMergeTreeKeeperTest, DropRequiresOriginalIdentityAndKnownFormat)
     EXPECT_THROW(table.finishDrop(*zk), Exception);
     EXPECT_TRUE(zk->exists(table.logPath(1)));
     zk->set("/t/format", serializeRecord(Format{}));
+    zk->set("/t/recovery", "format version: 1\ngeneration: 0\nstate: future\nposition: 0\n");
+    EXPECT_THROW(table.finishDrop(*zk), Exception);
+    EXPECT_TRUE(zk->exists(table.logPath(1)));
+    zk->set("/t/recovery", serializeRecord(Recovery{}));
 
     bool replaced = false;
     table.finishDrop(*zk, [&]
@@ -1063,6 +1101,37 @@ TEST_F(SharedMergeTreeKeeperTest, DropRequiresOriginalIdentityAndKnownFormat)
     EXPECT_TRUE(replaced);
     EXPECT_TRUE(zk->exists(table.logPath(1)));
     EXPECT_TRUE(zk->exists("/t/parts/all_0_0_0"));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropRefusesMalformedPartitionAndFenceNames)
+{
+    auto insert = allocate();
+    const auto jobs = table.jobsPath("all");
+    const auto invalid_partition = "/t/jobs/p.q";
+    zk->create(invalid_partition, "", zkutil::CreateMode::Persistent);
+    zk->create(jobs + "/bad", serializeRecord(Job{"merge", AttemptID{owner.epoch, 'm', 0}.toString(), "all_0_1_1",
+        {"all_0_0_0", "all_1_1_0"}, 1, {}}), zkutil::CreateMode::Ephemeral);
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    auto refused = [&](const String & path)
+    {
+        try
+        {
+            table.finishDrop(*zk);
+            FAIL() << "Dropped an unrecognized node";
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_TRUE(e.message().contains(path));
+        }
+        EXPECT_TRUE(zk->exists(path));
+        EXPECT_TRUE(zk->exists("/t/dropping-" + marker.incarnation));
+    };
+    refused(invalid_partition);
+    zk->remove(invalid_partition);
+    refused(jobs + "/bad");
+    zk->remove(jobs + "/bad");
+    table.finishDrop(*zk);
+    EXPECT_FALSE(zk->exists("/t"));
 }
 
 TEST_F(SharedMergeTreeKeeperTest, ConcurrentDropCanFinishFirst)

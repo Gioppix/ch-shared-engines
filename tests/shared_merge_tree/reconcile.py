@@ -62,14 +62,15 @@ class KeeperSnapshot:
         _, updated, _, _ = self.versions[other]
         return created > updated
 
-    def get(self, path):
+    def get(self, path, *, ephemeral=False):
         data, stat = self.client.get(path)
         self.remember(path, stat)
+        require((stat.ephemeralOwner != 0) == ephemeral, f"wrong Keeper lifetime for {path}")
         self.created[path] = stat.ctime / 1000
         return data
 
-    def fields(self, path, *args, **kwargs):
-        return record(lines(self.get(path)), *args, **kwargs)
+    def fields(self, path, *args, ephemeral=False, **kwargs):
+        return record(lines(self.get(path, ephemeral=ephemeral)), *args, **kwargs)
 
     def verify(self):
         self.client.sync(self.root)
@@ -161,7 +162,7 @@ class Audit:
     def registry(self):
         self.root_id = self.k.fields(f"{self.k.root}/id", {"root id": 1})["root id"]
         match(HEX, self.root_id)
-        for kind in ("tables", "dropped"):
+        for kind in ("tables", "dropped_tables"):
             path = f"{self.k.root}/{kind}"
             for inc in self.k.children(path):
                 match(HEX, inc)
@@ -197,7 +198,7 @@ class Audit:
                 self.tables[inc] = fields["T"]
                 self.shards[inc] = number(fields["shards"])
                 require(1 <= self.shards[inc] <= 256, "invalid shard count")
-                if kind == "dropped":
+                if kind == "dropped_tables":
                     self.dropped[inc] = self.k.created[f"{path}/{inc}"]
 
         path = f"{self.k.root}/refs"
@@ -219,6 +220,39 @@ class Audit:
         require(part.uid not in self.parts, f"duplicate uid {part.uid} in {kind}")
         self.parts[part.uid] = inc, kind, part
 
+    def replicas(self, table, opened, closed):
+        owners = {}
+        for name in self.k.children(f"{table}/members"):
+            require(name not in {"dropped", "replicas"}, f"reserved replica name {name} in {table}")
+            path = f"{table}/members/{name}"
+            fields = self.k.fields(path, {"epoch": 1, "server": 1, "table uuid": 1})
+            for value in fields.values():
+                match(HEX, value)
+            require(fields["table uuid"] != "0" * 32, f"zero table uuid in {path}")
+            epoch = fields["epoch"]
+            if epoch not in opened and epoch not in closed:
+                self.errors.append(f"unknown epoch {epoch} in {path}")
+            if epoch in owners:
+                self.errors.append(f"duplicate replica for epoch {epoch} in {table}")
+            owners[epoch] = name, fields["server"]
+        for epoch in opened:
+            match(HEX, epoch)
+            path = f"{table}/epochs/{epoch}"
+            fields = self.k.fields(
+                path,
+                dict.fromkeys(("replica", "server", "host", "supported layout", "created"), 1),
+                repeated={"supported feature": 1},
+            )
+            match(HEX, fields["server"])
+            number(fields["created"], 63)
+            require(number(fields["supported layout"]) >= 1, f"unsupported layout in {path}")
+            if owners.get(epoch) != (fields["replica"], fields["server"]):
+                self.errors.append(f"wrong replica for {path}")
+            if "active" in self.k.children(path):
+                active = self.k.fields(f"{path}/active", {"server": 1}, ephemeral=True)
+                if active["server"] != fields["server"]:
+                    self.errors.append(f"wrong active server for {path}")
+
     def positions(self, inc, table):
         positions = {}
         in_use = set()
@@ -227,18 +261,19 @@ class Audit:
         recent = set(self.k.children(path))
         fields = self.k.fields(path, {}, repeated={"epoch": 1})
         compacted = {epoch for (epoch,) in fields["epoch"]}
+        require(len(compacted) <= 10000, f"too many compacted epochs in {table}")
         require(not recent & compacted and len(compacted) == len(fields["epoch"]), f"duplicate closure in {table}")
         for epoch in compacted:
             match(HEX, epoch)
         closed = recent | compacted
         require(not opened & closed, f"epoch both open and closed in {table}")
         self.epochs[inc] = opened | closed
+        self.replicas(table, opened, closed)
         for epoch in recent:
             match(HEX, epoch)
             fields = self.k.fields(f"{table}/closed_epochs/{epoch}", {"created": 1})
             number(fields["created"], 63)
         for epoch in opened:
-            match(HEX, epoch)
             path = f"{table}/epochs/{epoch}/position"
             fields = self.k.fields(
                 path,

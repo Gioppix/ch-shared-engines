@@ -1,4 +1,5 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+#include <Storages/SharedMergeTree/RecordValidation.h>
 
 #include <Common/Exception.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -37,6 +38,28 @@ bool isDirectory(std::string_view name)
     return std::ranges::contains(directories, name);
 }
 
+/// Check a whole listing before acting on its first batch, including any
+/// partition about to be traversed. A foreign child needs operator attention.
+void checkChild(std::string_view parent, std::string_view name)
+{
+    if (parent == "block_numbers" || parent == "jobs")
+        RecordIO::require(isValidPartitionID(name), "partition id");
+    else if (parent.starts_with("jobs/") || parent == "attempts")
+        RecordIO::require(AttemptID::parse(name).isFence(), "fence id");
+    else if (parent.starts_with("block_numbers/"))
+        SharedMergeTreeBlockNumbers(String(parent.substr(parent.find('/') + 1)), 0).fromNodeName(name);
+    else if (parent == "parts")
+        RecordIO::checkPartName(name);
+    else if (parent == "detached" || parent == "retired")
+        RecordIO::require(!AttemptID::parse(name).isFence(), "part uid");
+    else if (parent == "closed_epochs")
+        RecordIO::checkUUID(name);
+    else if (parent == "log")
+        SharedMergeTreeKeeper::parseLogName(name);
+    else if (parent == "mutations")
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot remove SharedMergeTree mutations yet");
+}
+
 void checkNode(std::string_view path, std::string_view data)
 {
     auto slash = path.find('/');
@@ -73,7 +96,6 @@ void checkNode(std::string_view path, std::string_view data)
     }
     else if (parent == "log")
     {
-        SharedMergeTreeKeeper::parseLogName(name);
         auto entry = parseRecord<LogEntry>(data);
         for (const auto & part : entry.removed)
             checkDependencies(part);
@@ -117,6 +139,9 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
     if (!keeper.exists(dropping))
         return;
     auto table = readTable(keeper, true);
+    String recovery;
+    if (keeper.tryGet(tablePath() + "/recovery", recovery))
+        parseRecord<Recovery>(recovery);
 
     /// Every successful batch makes the remaining tree smaller. Nothing can
     /// add nodes after the last replica replaced the table marker. A failed
@@ -137,7 +162,15 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
                     continue;
                 if (record.error != Error::ZOK)
                     throw Coordination::Exception::fromPath(record.error, paths[i]);
-                checkNode(std::string_view(paths[i]).substr(tablePath().size() + 1), record.data);
+                try
+                {
+                    checkNode(std::string_view(paths[i]).substr(tablePath().size() + 1), record.data);
+                }
+                catch (Exception & e)
+                {
+                    e.addMessage("while dropping {}", paths[i]);
+                    throw;
+                }
                 ops.emplace_back(zkutil::makeRemoveRequest(paths[i], record.stat.version));
             }
 
@@ -164,8 +197,20 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
         Strings children;
         if (keeper.tryGetChildren(path, children) == Error::ZNONODE)
             return Strings{};
+        const auto parent = std::string_view(path).substr(tablePath().size() + 1);
         for (auto & child : children)
+        {
+            try
+            {
+                checkChild(parent, child);
+            }
+            catch (Exception & e)
+            {
+                e.addMessage("while dropping {}/{}", path, child);
+                throw;
+            }
             child = zkutil::joinZooKeeperPath(path, child);
+        }
         return children;
     };
 
@@ -177,7 +222,7 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
     for (const auto & name : top)
         if (name != dropping_name && name != "format" && name != "metadata" && name != "columns"
             && name != "cleaning" && name != "recovery" && !isDirectory(name))
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected node {} under dropping table {}", name, tablePath());
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected node {}/{} under dropping table", tablePath(), name);
 
     /// A table has only two levels below its directories, with the extra
     /// level used by partition fences. Never recurse into an unknown tree.
