@@ -95,7 +95,9 @@ The table takes the disk of its storage policy, which must be backed by object s
 - **Mounting** a part creates its directory in that tree from the manifest. After that, all code that reads parts works unchanged.
 - Mounted files are marked as shared (`ref_count > 0`). `MetadataStorageFromMemory` never releases the blobs of such a file. So no local cleanup path of `MergeTreeData` can delete shared data. Only `SharedMergeTreeCleaner` deletes blobs, by key.
 - Mounting inserts all files of a part in one call, already marked. `incrementBlobRefCount` is not used: it scans the whole tree for each blob and assumes that a blob has one path. Here a blob may have several, so each record carries its own mark. `createHardLink`, which throws today, adds a second marked record.
-- Files written by this server are marked after the upload and **before** the commit is sent. From then on, removing them locally deletes nothing, and discarding a failed attempt is an explicit delete by key.
+- **Every record is marked when it is created**, also for files that this server is writing. Whoever chooses the keys owns the deletion, so this belongs to the function from path to key. No local removal ever releases a blob, before or after the commit, and no caller can forget to set the mark.
+- A failed upload still deletes its own blobs: `DiskObjectStorageTransaction::undo` uses its list of written blobs and does not look at the mark. The attempt is then discarded and its uid is never used again. After the disk transaction was committed, a failed attempt is discarded explicitly by key.
+- Blob numbers are given out one after the other. A file that is written twice within one attempt leaves its first blob behind, which no record names. So `own blobs` counts the numbers given out, and deletes go through all numbers, not through the manifest. An attempt with a number whose object was not written must not be committed.
 - `supportZeroCopyReplication` is already `false` for this metadata type, so zero-copy code stays inactive.
 
 ### Keys
