@@ -37,6 +37,34 @@ function replicas()
     sql "SELECT table, is_readonly, total_replicas, active_replicas, replaceAll(zookeeper_exception, currentDatabase(), 'default') FROM system.replicas WHERE database = currentDatabase() ORDER BY table"
 }
 
+function wait_for()
+{
+    for _ in {1..300}; do
+        [[ $(sql "$1") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: $1"
+}
+
+function keeper()
+{
+    $CLICKHOUSE_KEEPER_CLIENT -q "$1"
+}
+
+function get_epoch()
+{
+    sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1'"
+}
+
+# What a cleaner does with the epoch of a replica that is gone for too long. The nodes are written by hand.
+function close_epoch()
+{
+    local value
+    value=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/closed_epochs' LIMIT 1")
+    keeper "create '$path/t/closed_epochs/$1' '$value'"
+    keeper "rm '$path/t/epochs/$1/active'; rm '$path/t/epochs/$1/position'; rm '$path/t/epochs/$1'"
+}
+
 echo "-- only a replica that is not connected can be dropped"
 create r1 1
 create r2 2
@@ -47,6 +75,21 @@ replicas
 sql "DETACH TABLE r2"
 sql "SYSTEM DROP REPLICA '2' FROM TABLE r1"
 replicas
+
+echo "-- the name is taken again while SYSTEM DROP REPLICA runs"
+create r3 3
+sql "DETACH TABLE r3"
+sql "SYSTEM ENABLE FAILPOINT smt_drop_replica_pause_before_removal"
+expect TABLE_WAS_NOT_DROPPED sql "SYSTEM DROP REPLICA '3' FROM TABLE r1" &
+sql "SYSTEM WAIT FAILPOINT smt_drop_replica_pause_before_removal PAUSE"
+sql "ATTACH TABLE r3"
+sql "DETACH TABLE r3"
+sql "SYSTEM NOTIFY FAILPOINT smt_drop_replica_pause_before_removal"
+wait
+sql "SYSTEM DISABLE FAILPOINT smt_drop_replica_pause_before_removal"
+sql "ATTACH TABLE r3"
+sql "SELECT table, is_readonly, total_replicas, active_replicas FROM system.replicas WHERE database = currentDatabase() AND table = 'r3'"
+sql "DROP TABLE r3 SYNC"
 
 echo "-- the dropped replica stays readonly, and can be created again"
 sql "ATTACH TABLE r2"
@@ -82,6 +125,37 @@ sql "ATTACH TABLE r1"
 sql "SELECT table, is_readonly, zookeeper_exception LIKE '%belongs to another table%' FROM system.replicas WHERE database = currentDatabase() ORDER BY table"
 sql "DROP TABLE r1 SYNC"
 sql "DROP TABLE r2 SYNC"
+
+echo "-- the session ends, and the replica joins again"
+create r1 1
+epoch=$(get_epoch)
+sql "SYSTEM RECONNECT ZOOKEEPER"
+wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1' AND position(value, '$epoch') = 0"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase()"
+replicas
+
+echo "-- the epoch of a running replica was closed, but the name still has it, so the replica joins again"
+epoch=$(get_epoch)
+close_epoch "$epoch"
+wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1' AND position(value, '$epoch') = 0"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase()"
+replicas
+
+echo "-- a copy of the server has taken the name, so the replica does not take it back"
+epoch=$(get_epoch)
+other=$(sql "SELECT lower(hex(generateUUIDv4()))")
+record=$(sql "SELECT replaceRegexpOne(value, 'host: [^\\n]*', 'host: another-host') FROM system.zookeeper WHERE path = '$path/t/epochs' AND name = '$epoch'")
+position=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'position'")
+member=$(sql "SELECT replaceOne(value, '$epoch', '$other') FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1'")
+keeper "create '$path/t/epochs/$other' '$record'; create '$path/t/epochs/$other/position' '$position'; set '$path/t/members/1' '$member'"
+close_epoch "$epoch"
+wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%taken by another process%on the host another-host%' FROM system.replicas WHERE database = currentDatabase()"
+[[ $(get_epoch) == "$other" ]] || echo "the replica has taken the name back"
+echo "-- after a restart it does"
+sql "DETACH TABLE r1"
+sql "ATTACH TABLE r1"
+replicas
+sql "DROP TABLE r1 SYNC"
 
 echo "-- all replicas are dropped at the same time"
 for _ in {1..5}; do

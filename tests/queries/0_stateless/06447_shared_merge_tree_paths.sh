@@ -46,8 +46,8 @@ function wait_for()
 }
 
 echo "-- a node with foreign children, and one without children"
-keeper "touch '/clickhouse'; touch '/clickhouse/tables'; touch '$path'; touch '$path/foreign'; touch '$path/foreign/child'; touch '$path/empty'"
-expect BAD_ARGUMENTS create t "$path/foreign" 1
+keeper "touch '/clickhouse'; touch '/clickhouse/tables'; touch '$path'; touch '$path/foreign'; touch '$path/foreign/child'; touch '$path/foreign/tree'; touch '$path/foreign/tree/leaf'; touch '$path/empty'"
+create t "$path/foreign" 1 | grep -o -m1 "It has .* children: .*, not recursively"
 create t "$path/empty" 1
 sql "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase()"
 
@@ -55,11 +55,38 @@ echo "-- a table inside a table or inside the registry"
 expect BAD_ARGUMENTS create inner "$path/empty/inner" 1
 expect BAD_ARGUMENTS create inner "/clickhouse/shared_merge_tree/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX" 1
 expect BAD_ARGUMENTS create inner "/clickhouse" 1
+# No reservation of a refused CREATE stays behind. It would live as long as the session of the server.
+sql "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/creating'"
 
 echo "-- a replica whose disk stores the data somewhere else"
 sql "CREATE TABLE other (k UInt64) ENGINE = SharedMergeTree('$path/empty', '2') ORDER BY k
     SETTINGS disk = disk(type = 'local_blob_storage', path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}/')" |
     grep -o -m1 "has its data in the bucket"
+
+echo "-- the object that identifies the table differs from Keeper in one field"
+incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/empty' AND name LIKE 'table-%'")
+url=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/recovery/$incarnation/table')
+    FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND name = '$incarnation'")
+object="s3('$(sed -E 's|([^:])/+|\1/|g' <<< "$url")', 'clickhouse', 'clickhouse', 'RawBLOB', 'data String')"
+data=$(sql "SELECT base64Encode(data) FROM $object")
+function replace_object()
+{
+    sql "INSERT INTO FUNCTION $object SELECT $1 SETTINGS s3_truncate_on_insert = 1"
+}
+for change in "'shards: 16', 'shards: 32'" "'root: /clickhouse', 'root: /another'" "'T: ', 'T: /another'"; do
+    sql "DETACH TABLE t"
+    members=$(sql "SELECT name, value, version FROM system.zookeeper WHERE path = '$path/empty/members'")
+    replace_object "replaceOne(base64Decode('$data'), $change)"
+    sql "SELECT base64Encode(data) = '$data' FROM $object"
+    sql "ATTACH TABLE t"
+    sql "SELECT is_readonly, zookeeper_exception LIKE '%describes another table%' FROM system.replicas WHERE database = currentDatabase()"
+    expect CORRUPTED_DATA create other "$path/empty" 2
+    [[ "$members" == "$(sql "SELECT name, value, version FROM system.zookeeper WHERE path = '$path/empty/members'")" ]] || echo "the members have changed"
+    replace_object "base64Decode('$data')"
+done
+sql "DETACH TABLE t"
+sql "ATTACH TABLE t"
+sql "SELECT is_readonly, total_replicas, active_replicas FROM system.replicas WHERE database = currentDatabase()"
 
 echo "-- ReplicatedMergeTree and its statements do not touch the table"
 expect REPLICA_ALREADY_EXISTS sql "CREATE TABLE replicated (k UInt64) ENGINE = ReplicatedMergeTree('$path/empty', '1') ORDER BY k"
@@ -87,6 +114,17 @@ sql "SELECT name FROM system.zookeeper WHERE path = '$path/repeated/members'"
 sql "SELECT count() FROM system.zookeeper WHERE name = 'active' AND path IN (
     SELECT concat('$path/repeated/epochs/', name) FROM system.zookeeper WHERE path = '$path/repeated/epochs')"
 create t "$path/repeated" 1 "$uuid"
+sql "SELECT is_readonly, total_replicas, active_replicas FROM system.replicas WHERE database = currentDatabase()"
+sql "DROP TABLE t SYNC"
+
+echo "-- CREATE fails after the epoch was created, but before the replica knows about it"
+uuid=$(sql "SELECT generateUUIDv4()")
+sql "SYSTEM ENABLE FAILPOINT smt_join_throw_before_confirmation"
+expect FAULT_INJECTED create t "$path/unconfirmed" 1 "$uuid"
+sql "SELECT name FROM system.zookeeper WHERE path = '$path/unconfirmed/members'"
+sql "SELECT count() FROM system.zookeeper WHERE name = 'active' AND path IN (
+    SELECT concat('$path/unconfirmed/epochs/', name) FROM system.zookeeper WHERE path = '$path/unconfirmed/epochs')"
+create t "$path/unconfirmed" 1 "$uuid"
 sql "SELECT is_readonly, total_replicas, active_replicas FROM system.replicas WHERE database = currentDatabase()"
 sql "DROP TABLE t SYNC"
 
@@ -124,4 +162,4 @@ sql "DROP DATABASE ${CLICKHOUSE_DATABASE}_ordinary"
 
 echo "-- nothing is left in Keeper"
 sql "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND position(value, '$path/') > 0"
-keeper "rm '$path/foreign/child'; rm '$path/foreign'"
+keeper "rm '$path/foreign/tree/leaf'; rm '$path/foreign/tree'; rm '$path/foreign/child'; rm '$path/foreign'"

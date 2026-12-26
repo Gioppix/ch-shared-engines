@@ -4,7 +4,9 @@
 
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Interpreters/Context_fwd.h>
+#include <Common/CurrentMetrics.h>
 #include <Common/Logger.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -116,9 +118,10 @@ private:
     /// An attempt to create the table that did not succeed, or for which the reply was lost.
     struct UnfinishedCreation
     {
-        std::unique_ptr<SharedMergeTreeKeeper> table;
         SharedMergeTreeKeeper::Creation creation;
-        SharedMergeTree::TableObject object;
+        std::unique_ptr<SharedMergeTreeKeeper> table = {};
+        /// Set before it is written to object storage.
+        std::optional<SharedMergeTree::TableObject> object = {};
     };
 
     void createOrJoin(
@@ -133,12 +136,19 @@ private:
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch,
         const std::function<void()> & check_cancelled) const;
 
+    /// Two processes can have the same identity, for example after a server was copied. If each took the name back from the
+    /// other one, this would never end. So the first look at the name goes by the identity, and from then on the name must
+    /// have an epoch that this process has found there or has tried to create.
+    bool mayTakeBack(const String & epoch);
+    String describeOtherOwner(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch) const;
+
     /// Returns why the replica must stay readonly, or nothing if it has joined.
     std::optional<String> attach();
     void join(const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode, std::optional<Int32> inactive_cversion = {});
 
     void run();
-    void removeLivenessNode(const Joined & current) const;
+    /// The name of an epoch is random and used once, so the node of another process is never removed.
+    void removeLivenessNode(zkutil::ZooKeeper & keeper, const String & path) const;
     void setJoined(JoinedPtr joined_);
     void setReadonly(const String & reason);
 
@@ -155,12 +165,15 @@ private:
     JoinedPtr joined;
     String readonly_reason;
     time_t readonly_start_time = 0;
+    std::optional<CurrentMetrics::Increment> readonly_metric;
 
     /// Set once the first attempt to join has ended.
     std::condition_variable first_attempt;
     bool attempted = false;
     bool stopped = false;
 
+    /// Both are used only by `create` and by the task, which starts later.
+    UnorderedSetWithMemoryTracking<String> known_epochs;
     size_t failures = 0;
     BackgroundSchedulePoolTaskHolder task;
 };

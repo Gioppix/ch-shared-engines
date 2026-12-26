@@ -88,6 +88,8 @@ namespace DB
     ONCE(smt_add_part_sleep_after_add_before_commit) \
     ONCE(smt_sleep_in_constructor) \
     ONCE(smt_create_table_throw_after_join) \
+    ONCE(smt_join_throw_before_confirmation) \
+    PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \

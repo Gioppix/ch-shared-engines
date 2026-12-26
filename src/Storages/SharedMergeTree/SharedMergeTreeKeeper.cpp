@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/SipHash.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -23,12 +24,18 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_PARSE_ESCAPE_SEQUENCE;
     extern const int CORRUPTED_DATA;
+    extern const int FAULT_INJECTED;
     extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
     extern const int REPLICA_ALREADY_EXISTS;
     extern const int SUPPORT_IS_DISABLED;
     extern const int UNKNOWN_FORMAT_VERSION;
     extern const int UNKNOWN_STATUS_OF_INSERT;
+}
+
+namespace FailPoints
+{
+    extern const char smt_join_throw_before_confirmation[];
 }
 
 using namespace SharedMergeTree;
@@ -731,6 +738,11 @@ SharedMergeTreeKeeper::JoinedEpoch SharedMergeTreeKeeper::join(
     if ((code == Error::ZNOTEMPTY || code == Error::ZBADVERSION) && mode == JoinMode::TakeOverInactive)
         throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "Replica {} reconnected during takeover", record.replica);
     zkutil::KeeperMultiException::check(code, ops, responses);
+
+    fiu_do_on(FailPoints::smt_join_throw_before_confirmation,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure after the epoch was created, before it was confirmed");
+    });
 
     /// A create response contains only the path. Read both identities in this
     /// session before allowing any operation to rely on the new epoch.

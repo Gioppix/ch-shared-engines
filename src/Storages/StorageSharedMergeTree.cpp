@@ -271,6 +271,12 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
             zookeeper_info.path, registry.bucket, registry.prefix,
             overlay_disk->getName(), storage->getObjectsNamespace(), storage->getCommonKeyPrefix());
 
+    /// Two addresses can lead to the same service, so this is allowed. But a bucket that is copied to another service under the
+    /// same name passes all checks, and then the replicas would not see each other's data.
+    if (registry.endpoint != storage->getDescription())
+        LOG_WARNING(log, "The table at {} was created with the object storage at {}, but the disk {} uses {}. Both must be the same service",
+            zookeeper_info.path, registry.endpoint, overlay_disk->getName(), storage->getDescription());
+
     /// The names can be equal in two different services, so compare what is stored there.
     const auto path = getObjectPath(fmt::format("recovery/{}/table", marker.incarnation));
     if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
@@ -280,8 +286,9 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
 
     const auto object = parseRecord<TableObject>(
         storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), getContext()->getReadSettings(), max_table_object_size).data);
-    if (object.incarnation != marker.incarnation || object.table_path != zookeeper_info.path || object.root_id != marker.root_id)
-        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} belongs to another table than the one at {}", path, zookeeper_info.path);
+    if (object.incarnation != marker.incarnation || object.table_path != zookeeper_info.path || object.root != marker.root
+        || object.root_id != marker.root_id || object.shards != marker.shards)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} describes another table than the one at {}", path, zookeeper_info.path);
 
     /// Strict, since the structure of a table cannot change yet.
     const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
