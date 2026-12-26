@@ -193,7 +193,7 @@ std::optional<String> recoverPrefixMintedFromDefaultReplicaPath(
 TableZnodeInfo TableZnodeInfo::resolve(
     const String & requested_path, const String & requested_replica_name,
     const StorageID & table_id, const ASTCreateQuery & query, LoadingStrictnessLevel mode,
-    const ContextPtr & context, bool validate_substitutions)
+    const ContextPtr & context, bool validate_substitutions, const std::optional<ReplicaMacros> & other_replica)
 {
     bool is_on_cluster = context->isDDLOrOnClusterInternal();
     bool is_replicated_database = context->isDDLOrOnClusterInternal() &&
@@ -261,6 +261,12 @@ TableZnodeInfo TableZnodeInfo::resolve(
         auto database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
         info.shard = getReplicatedDatabaseShardName(database);
         info.replica = getReplicatedDatabaseReplicaName(database);
+    }
+    if (other_replica)
+    {
+        info.shard = other_replica->shard;
+        info.replica = other_replica->replica;
+        info.prefer_given_shard_and_replica = true;
     }
     if (!allow_uuid_macro)
         info.table_id.uuid = UUIDHelpers::Nil;

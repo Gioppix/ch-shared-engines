@@ -275,7 +275,8 @@ static TableZnodeInfo extractZooKeeperPathAndReplicaNameFromEngineArgs(
     LoadingStrictnessLevel mode,
     const ContextPtr & local_context,
     bool validate_substitutions,
-    bool validate_injected_defaults)
+    bool validate_injected_defaults,
+    const std::optional<TableZnodeInfo::ReplicaMacros> & other_replica = {})
 {
     chassert(hasZooKeeperArguments(engine_name));
 
@@ -290,7 +291,7 @@ static TableZnodeInfo extractZooKeeperPathAndReplicaNameFromEngineArgs(
 
     auto expand_macro = [&] (ASTLiteral * ast_zk_path, ASTLiteral * ast_replica_name, String zookeeper_path, String replica_name, bool validate) -> TableZnodeInfo
     {
-        TableZnodeInfo res = TableZnodeInfo::resolve(zookeeper_path, replica_name, table_id, query, mode, local_context, validate);
+        TableZnodeInfo res = TableZnodeInfo::resolve(zookeeper_path, replica_name, table_id, query, mode, local_context, validate, other_replica);
         ast_zk_path->value = res.full_path_for_metadata;
         ast_replica_name->value = res.replica_name_for_metadata;
         return res;
@@ -384,7 +385,8 @@ static TableZnodeInfo extractZooKeeperPathAndReplicaNameFromEngineArgs(
 }
 
 std::optional<TableZnodeInfo> extractZnodeInfoFromReplicatedTableDef(
-    const ASTCreateQuery & query, const StorageID & table_id, LoadingStrictnessLevel mode, const ContextPtr & local_context)
+    const ASTCreateQuery & query, const StorageID & table_id, LoadingStrictnessLevel mode, const ContextPtr & local_context,
+    const std::optional<TableZnodeInfo::ReplicaMacros> & other_replica)
 {
     if (!query.storage || !query.storage->engine)
         return {};
@@ -401,7 +403,7 @@ std::optional<TableZnodeInfo> extractZnodeInfoFromReplicatedTableDef(
 
     return extractZooKeeperPathAndReplicaNameFromEngineArgs(
         query, table_id, engine_name, engine_args, mode, local_context,
-        /*validate_substitutions=*/ false, /*validate_injected_defaults=*/ false);
+        /*validate_substitutions=*/ false, /*validate_injected_defaults=*/ false, other_replica);
 }
 
 /// Extracts a zookeeper path from a specified CREATE TABLE query.

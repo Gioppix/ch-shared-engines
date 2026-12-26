@@ -277,6 +277,9 @@ private:
     void setReadonly(const String & reason, bool can_read, bool ends_by_itself);
 
     SharedMergeTree::LogEntry closeEntry(const String & author, UInt64 fence, const String & closed) const;
+    static bool removeMember(
+        const Location & location, const String & replica, MemberObservation & member, const std::function<void()> & check_cancelled,
+        const LoggerPtr & log, const std::function<SharedMergeTree::LogEntry()> & make_entry);
 
     const ContextPtr context;
     const Identity identity;

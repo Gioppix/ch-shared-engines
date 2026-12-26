@@ -121,6 +121,18 @@ bool belongsTo(const Replica & member, const SharedMergeTreeSession::Identity & 
     return member.server == identity.server && member.table_uuid == identity.table_uuid;
 }
 
+LogEntry makeCloseEntry(const String & replica, const String & author, UInt64 fence, const String & closed)
+{
+    LogEntry entry;
+    entry.type = "close epoch";
+    entry.epoch = author;
+    entry.id = AttemptID{author, 'f', fence}.toString();
+    entry.replica = replica;
+    entry.created = time(nullptr);
+    entry.closed = closed;
+    return entry;
+}
+
 /// Somebody else has changed the table at the same time. The pause keeps several of them from disturbing each other for long.
 void pauseBeforeRetry(size_t retries, const LoggerPtr & log, const String & what)
 {
@@ -271,14 +283,7 @@ void SharedMergeTreeSession::setReadonly(const String & reason, bool can_read, b
 
 LogEntry SharedMergeTreeSession::closeEntry(const String & author, UInt64 fence, const String & closed) const
 {
-    LogEntry entry;
-    entry.type = "close epoch";
-    entry.epoch = author;
-    entry.id = AttemptID{author, 'f', fence}.toString();
-    entry.replica = identity.replica;
-    entry.created = time(nullptr);
-    entry.closed = closed;
-    return entry;
+    return makeCloseEntry(identity.replica, author, fence, closed);
 }
 
 void SharedMergeTreeSession::create(const Definition & definition, const ZooKeeperRetriesInfo & retries_info)
@@ -1146,10 +1151,11 @@ std::optional<UInt64> SharedMergeTreeSession::observeMember(
     const auto opened = SharedMergeTreeKeeper::tryOpen(keeper, location.table_path, location.root, replica);
     if (opened.state == OpenState::Damaged)
         std::rethrow_exception(opened.error);
-    if (!member.table && (opened.state == OpenState::Missing || opened.state == OpenState::Empty || opened.state == OpenState::Dropping))
+    if (!member.joined && (opened.state == OpenState::Missing || opened.state == OpenState::Empty || opened.state == OpenState::Dropping))
         return {};
     if (opened.state != OpenState::Table)
-        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "There is no table of SharedMergeTree at {} any more", location.table_path);
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, 
+            "The path {} has no table of SharedMergeTree with the root {}, or the table is being recovered", location.table_path, location.root);
     if (!member.table)
         member.table = std::make_shared<const SharedMergeTreeKeeper>(opened.table->getMarker(), opened.table->getRegistry());
     else if (opened.table->getMarker().incarnation != member.table->getMarker().incarnation)
@@ -1202,9 +1208,10 @@ bool SharedMergeTreeSession::removeMember(
     const Location & location, const String & replica, MemberObservation & member, const std::function<void()> & check_cancelled,
     const LoggerPtr & log)
 {
+    /// Each entry has a fresh epoch, because the author of an entry has to be an epoch that is open or proven closed.
     return removeMember(location, replica, member, check_cancelled, log, [&]
     {
-        return closeEntry(member.table->newEpoch(*member.keeper), 0, *member.epoch);
+        return makeCloseEntry(replica, member.table->newEpoch(*member.keeper), 0, *member.epoch);
     });
 }
 

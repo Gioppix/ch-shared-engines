@@ -1121,6 +1121,12 @@ SharedMergeTreeKeeper::RemoveResult SharedMergeTreeKeeper::removeMember(
     return leave(keeper, replica, expected_epoch, close, nullptr, author, DropAuthor::FreshEpoch, observation).status;
 }
 
+bool SharedMergeTreeKeeper::hasNoMembers(zkutil::ZooKeeper & keeper) const
+{
+    Strings names;
+    return keeper.tryGetChildren(tablePath() + "/members", names) == Error::ZOK && names.empty();
+}
+
 SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch, const LogEntry & close,
     const Replica * owner, const JoinedEpoch * author, DropAuthor drop_author, std::optional<Observation> observation,

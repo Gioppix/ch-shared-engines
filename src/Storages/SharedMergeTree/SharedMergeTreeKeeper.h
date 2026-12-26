@@ -265,6 +265,9 @@ public:
         const SharedMergeTree::LogEntry & close, const JoinedEpoch * author = nullptr,
         std::optional<Observation> observation = {}) const;
 
+    /// The table exists, but nobody uses it. This is only possible after `removeMember`.
+    bool hasNoMembers(zkutil::ZooKeeper & keeper) const;
+
     const String & tablePath() const
     {
         return registry.table_path;
