@@ -1,0 +1,123 @@
+#pragma once
+
+#include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/MergeTree/MergeTreeCommittingBlock.h>
+
+#include <Common/UnorderedMapWithMemoryTracking.h>
+
+#include <memory>
+#include <mutex>
+
+
+namespace zkutil
+{
+class ZooKeeper;
+}
+
+namespace DB
+{
+
+class ZooKeeperWithFaultInjection;
+
+/// A suffix is local to one Keeper. Block numbers include the base of the partition.
+class SharedMergeTreeBlockNumbers
+{
+public:
+    SharedMergeTreeBlockNumbers(String partition_, Int64 base_);
+    Int64 fromNodeName(std::string_view name) const;
+    CommittingBlock parse(std::string_view name, std::string_view data) const;
+
+private:
+    String partition;
+    Int64 base;
+};
+
+/// One table incarnation. A caller supplies the same session throughout an operation.
+class SharedMergeTreeKeeper
+{
+public:
+    SharedMergeTreeKeeper(SharedMergeTree::TableMarker marker_, SharedMergeTree::RegistryEntry registry_);
+
+    static SharedMergeTree::RootID initializeRoot(zkutil::ZooKeeper & keeper, const String & root, const String & candidate_id);
+    void createTable(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create) const;
+
+    /// A takeover needs the entry that closes the previous epoch. On concurrent changes
+    /// the caller must read the name again. No join or leave is silently retried.
+    void join(
+        zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
+        const SharedMergeTree::LogEntry * close_previous = nullptr) const;
+
+    enum class DropResult
+    {
+        NotOwner,
+        Retry,
+        Left,
+        Dropping,
+    };
+
+    /// An empty `owner.epoch` is only for resuming a local drop after restart.
+    /// On `Retry` the caller must check cancellation and start again from the reads.
+    DropResult dropReplica(
+        zkutil::ZooKeeper & keeper, const String & replica, const SharedMergeTree::Replica & owner,
+        const SharedMergeTree::LogEntry & close) const;
+
+    const String & tablePath() const { return registry.table_path; }
+    String partsPath() const;
+    String mutationsPath() const;
+    String replicaPath(const String & name) const;
+    String positionPath(const String & epoch) const;
+    String markerPath() const;
+    String epochPath(const String & epoch) const;
+    String logPath(Int64 sequence) const;
+    static Int64 parseLogName(std::string_view name);
+
+    class Insert
+    {
+    public:
+        Insert(const Insert &) = delete;
+        Insert & operator=(const Insert &) = delete;
+        /// Release only a confirmed, unused fence. An unknown send remains the
+        /// responsibility of the resolver, even after query cancellation.
+        ~Insert() noexcept;
+        bool mayBeCommitted() const { return state == State::Unknown || state == State::Committed; }
+
+        Int64 blockNumber() const { return block; }
+        const String & fencePath() const { return fence; }
+
+        /// A single send. The caller pins the floor before sending and raises its
+        /// acknowledged minimum to the returned sequence before reporting success.
+        Int64 commit(const SharedMergeTree::LogEntry & entry, Int64 applied);
+
+        /// Only after an unknown outcome. Returns the entry number if committed,
+        /// nullopt if proven absent, and throws while the outcome is still unknown.
+        std::optional<Int64> resolve(zkutil::ZooKeeper & live_session);
+
+    private:
+        friend class SharedMergeTreeKeeper;
+        Insert(std::shared_ptr<ZooKeeperWithFaultInjection> client_, String marker_, String epoch_path_, String partition_);
+
+        enum class State { Allocated, Unknown, Committed, Absent, Rejected };
+        std::shared_ptr<ZooKeeperWithFaultInjection> client;
+        String marker;
+        String epoch_path;
+        String partition;
+        String fence;
+        Int64 block = 0;
+        State state = State::Allocated;
+        String id;
+        Int64 floor = -1;
+    };
+
+    std::unique_ptr<Insert> allocateInsert(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const String & epoch, const String & partition) const;
+
+private:
+    Int64 partitionBase(ZooKeeperWithFaultInjection & client, const String & epoch_path, const String & partition) const;
+
+    mutable std::mutex bases_mutex;
+    mutable UnorderedMapWithMemoryTracking<String, Int64> bases;
+    SharedMergeTree::TableMarker marker;
+    SharedMergeTree::RegistryEntry registry;
+};
+
+}
