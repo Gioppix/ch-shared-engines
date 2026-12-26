@@ -58,6 +58,13 @@ void checkComponent(std::string_view name)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid SharedMergeTree node name");
 }
 
+void checkPartition(std::string_view partition)
+{
+    checkComponent(partition);
+    if (!isValidPartitionID(partition))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid SharedMergeTree partition id");
+}
+
 Int64 suffix(std::string_view name, std::string_view prefix)
 {
     if (name.starts_with(prefix))
@@ -320,13 +327,13 @@ String SharedMergeTreeKeeper::mutationsPath() const
 
 String SharedMergeTreeKeeper::blockNumbersPath(const String & partition) const
 {
-    checkComponent(partition);
+    checkPartition(partition);
     return joinZooKeeperPath(tablePath(), "block_numbers", partition);
 }
 
 String SharedMergeTreeKeeper::jobsPath(const String & partition) const
 {
-    checkComponent(partition);
+    checkPartition(partition);
     return joinZooKeeperPath(tablePath(), "jobs", partition);
 }
 

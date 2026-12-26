@@ -207,6 +207,9 @@ TEST_F(SharedMergeTreeKeeperTest, PartitionAndJobsStartTogether)
     EXPECT_EQ(after.czxid, jobs.czxid);
     EXPECT_EQ(after.version, jobs.version + 1);
     EXPECT_THROW(table.jobsPath("a/b"), Exception);
+    EXPECT_THROW(table.jobsPath("p.q"), Exception);
+    EXPECT_THROW(table.blockNumbersPath("p.q"), Exception);
+    EXPECT_EQ(table.jobsPath("A-1"), "/t/jobs/A-1");
 }
 
 TEST_F(SharedMergeTreeKeeperTest, StaleMetadataRollsBackFenceRemoval)

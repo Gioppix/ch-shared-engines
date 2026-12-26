@@ -2,6 +2,9 @@
 #include <Storages/SharedMergeTree/PartRecord.h>
 #include <Storages/SharedMergeTree/Records.h>
 #include <Common/Exception.h>
+#include <Poco/AutoPtr.h>
+#include <Poco/ConsoleChannel.h>
+#include <Poco/Logger.h>
 #include <base/demangle.h>
 #include <gtest/gtest.h>
 
@@ -100,7 +103,15 @@ template <typename T>
 void expectInvalidRecord(const T & record)
 {
 #ifdef DEBUG_OR_SANITIZER_BUILD
-    EXPECT_DEATH(serializeRecord(record), "Cannot serialize");
+    /// The test runner can disable the root logger. Enable it only in the child.
+    EXPECT_DEATH(
+        {
+            Poco::AutoPtr<Poco::ConsoleChannel> channel(new Poco::ConsoleChannel);
+            Poco::Logger::root().setChannel(channel);
+            Poco::Logger::root().setLevel("fatal");
+            serializeRecord(record);
+        },
+        "Cannot serialize");
 #else
     try
     {
@@ -361,7 +372,10 @@ TEST(SharedMergeTreeRecords, PartNames)
     const auto job = header + "type: mutate\nuid: " + epoch + "-m0\ntarget: ";
     auto part = checkFixture<PartRecord>(packed_record);
     auto removed = checkFixture<LogEntry>(merge_record);
-    for (const String & name : VectorWithMemoryTracking<String>{"foo", "all_2_1_0", "all_1_1", "all_1_1_0_0_0", "a/b_1_1_0"})
+    const VectorWithMemoryTracking<String> invalid_names{
+        "foo", "all_2_1_0", "all_1_1", "all_1_1_0_0_0", "a/b_1_1_0", "p.q_1_1_0", "all_01_1_0", "all_-1_1_0",
+        "all_1_2147483648_0", "all_1_1_999999999", "all_1_1_4294967295", "all_1_1_0_0", "all_1_1_0_2147483648"};
+    for (const auto & name : invalid_names)
     {
         SCOPED_TRACE(name);
         auto replace = [&](String text, const String & from)
@@ -374,6 +388,14 @@ TEST(SharedMergeTreeRecords, PartNames)
         EXPECT_THROW(parseRecord<Job>(job + name + "\ninput: all_1_1_0\ncreated: 1\n"), Exception);
         EXPECT_THROW(parseRecord<Job>(job + "all_1_1_0_1\ninput: " + name + "\ncreated: 1\n"), Exception);
     }
+    for (const auto * name : {"A-1_3_5_1_4", "all_0_2147483647_999999998_2147483647"})
+    {
+        part.name = name;
+        EXPECT_EQ(parseRecord<PartRecord>(serializeRecord(part)).name, name);
+    }
+    auto detach = serializeRecord(checkFixture<LogEntry>(detach_record));
+    detach.replace(detach.find("void: all"), 9, "void: p.q");
+    EXPECT_THROW(parseRecord<LogEntry>(detach), Exception);
     part.name = "all_2_1_0";
     expectInvalidRecord(part);
 }

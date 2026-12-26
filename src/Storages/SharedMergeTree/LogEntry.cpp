@@ -106,7 +106,7 @@ void checkEntry(const LogEntry & entry)
     require(entry.void_ranges.empty() || type == "drop" || type == "detach" || type == "replace" || type == "move out", "void");
     for (const auto & range : entry.void_ranges)
     {
-        checkName(range.partition);
+        require(isValidPartitionID(range.partition), "void partition");
         require(range.first <= range.last, "void");
     }
 

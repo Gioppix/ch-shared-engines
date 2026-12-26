@@ -26,8 +26,11 @@ void checkName(std::string_view value, int error_code)
 
 void checkPartName(std::string_view value)
 {
-    checkName(value);
-    require(MergeTreePartInfo::tryParsePartName(value, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING).has_value(), "part name");
+    auto info = MergeTreePartInfo::tryParsePartName(value, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
+    require(info && isValidPartitionID(info->getPartitionId()) && info->min_block >= 0
+            && info->max_block <= MergeTreePartInfo::MAX_BLOCK_NUMBER && info->level < MergeTreePartInfo::MAX_LEVEL
+            && info->mutation <= MergeTreePartInfo::MAX_BLOCK_NUMBER && info->getPartNameV1() == value,
+            "part name");
 }
 
 String unescape(std::string_view value)
