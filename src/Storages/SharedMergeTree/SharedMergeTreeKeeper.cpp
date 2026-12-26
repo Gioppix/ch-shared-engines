@@ -25,6 +25,7 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_PARSE_ESCAPE_SEQUENCE;
     extern const int CORRUPTED_DATA;
+    extern const int LIMIT_EXCEEDED;
     extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
     extern const int REPLICA_ALREADY_EXISTS;
@@ -305,7 +306,7 @@ Int64 SharedMergeTreeBlockNumbers::fromNodeName(std::string_view name) const
 {
     Int64 value = suffix(name, "block-");
     if (value > MergeTreePartInfo::MAX_BLOCK_NUMBER - base)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "No block numbers left in partition {}", partition);
+        throw Exception(ErrorCodes::LIMIT_EXCEEDED, "No block numbers left in partition {}", partition);
     return value + base;
 }
 
@@ -777,7 +778,8 @@ SharedMergeTreeKeeper::JoinedEpoch SharedMergeTreeKeeper::join(
     auto ops = prepareJoin(keeper, owner, record, mode, close_previous, inactive_cversion);
     Responses responses;
     auto code = keeper.tryMulti(ops, responses);
-    if ((code == Error::ZNOTEMPTY || code == Error::ZBADVERSION) && mode == JoinMode::TakeOverInactive)
+    if ((code == Error::ZNOTEMPTY || code == Error::ZBADVERSION) && mode == JoinMode::TakeOverInactive && close_previous
+        && close_previous->closed && ops.at(zkutil::getFailedOpIndex(code, responses))->getPath() == epochPath(*close_previous->closed))
         throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "Replica {} reconnected during takeover", record.replica);
     zkutil::KeeperMultiException::check(code, ops, responses);
 
@@ -987,6 +989,25 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
 
     Responses responses;
     auto code = keeper.tryMulti(ops, responses);
+    if (last && code == Error::ZNOTEMPTY && ops.at(zkutil::getFailedOpIndex(code, responses))->getPath() == tablePath() + "/epochs")
+    {
+        /// A join changes the membership or replaces the member of the same
+        /// name. Check both versions before diagnosing an unowned epoch.
+        Strings paths{markerPath(), members, name, tablePath() + "/epochs"};
+        auto reads = keeper.tryGetChildren(paths);
+        for (size_t i = 0; i < paths.size(); ++i)
+        {
+            if (reads[i].error == Error::ZNONODE)
+                return {RemoveResult::Retry};
+            if (reads[i].error != Error::ZOK)
+                throw Coordination::Exception::fromPath(reads[i].error, paths[i]);
+        }
+        if (reads[0].stat.czxid == table.marker_czxid && reads[1].stat.cversion == membership.cversion
+            && reads[2].stat.czxid == stat.czxid && reads[2].stat.version == stat.version)
+            for (const auto & epoch : reads[3].names)
+                if (epoch != current.epoch)
+                    throw Exception(ErrorCodes::CORRUPTED_DATA, "SharedMergeTree epoch {}/{} has no member", paths[3], epoch);
+    }
     if ((code == Error::ZNOTEMPTY || code == Error::ZBADVERSION || code == Error::ZNONODE)
         && (!author || zkutil::getFailedOpIndex(code, responses) != 0))
         return {RemoveResult::Retry};
@@ -1065,8 +1086,9 @@ std::unique_ptr<SharedMergeTreeKeeper::Insert> SharedMergeTreeKeeper::allocateIn
                           serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart), zkutil::CreateMode::EphemeralSequential)};
     insert->fence = createSequentialFence(*client, client->getKeeper().get(), ops);
     insert->block = numbers.fromNodeName(zkutil::zooKeeperNodeName(insert->fence));
-    if (insert->block == (1LL << 30))
-        LOG_WARNING(getLogger("SharedMergeTreeKeeper"), "Half the block numbers for partition {} in {} are used", partition, tablePath());
+    if (insert->block >= (1LL << 30))
+        LOG_WARNING(LogFrequencyLimiter(getLogger("SharedMergeTreeKeeper"), 60),
+                    "At least half the block numbers for partition {} in {} are used", partition, tablePath());
     return insert;
 }
 
@@ -1252,24 +1274,37 @@ std::optional<Int64> SharedMergeTreeKeeper::Commit::resolve(zkutil::ZooKeeper & 
     std::ranges::sort(sequences);
     bool gap = sequences.empty() || sequences.back() < floor.position;
     Int64 previous = floor.position;
-    for (Int64 sequence : sequences)
+    /// Keep a batch small even when each entry includes its small files.
+    constexpr size_t batch_size = 16;
+    auto first = std::ranges::upper_bound(sequences, floor.position);
+    while (first != sequences.end())
     {
-        if (sequence <= floor.position)
-            continue;
-        gap |= sequence != previous + 1;
-        previous = sequence;
-        String bytes;
-        if (!live_session.tryGet(fmt::format("{}/log-{:010}", log, sequence), bytes))
+        const auto count = std::min<size_t>(batch_size, sequences.end() - first);
+        VectorWithMemoryTracking<String> paths;
+        paths.reserve(count);
+        for (size_t i = 0; i < count; ++i)
+            paths.push_back(fmt::format("{}/log-{:010}", log, first[i]));
+        auto reads = live_session.tryGet(paths.begin(), paths.end());
+        for (size_t i = 0; i < count; ++i)
         {
-            gap = true;
-            continue;
+            const auto sequence = first[i];
+            gap |= sequence != previous + 1;
+            previous = sequence;
+            if (reads[i].error == Error::ZNONODE)
+            {
+                gap = true;
+                continue;
+            }
+            if (reads[i].error != Error::ZOK)
+                throw Coordination::Exception::fromPath(reads[i].error, paths[i]);
+            if (parseRecord<LogEntry>(reads[i].data).id == id)
+            {
+                state = State::Committed;
+                floor.pin.reset();
+                return sequence;
+            }
         }
-        if (parseRecord<LogEntry>(bytes).id == id)
-        {
-            state = State::Committed;
-            floor.pin.reset();
-            return sequence;
-        }
+        first += count;
     }
 
     if (gap || live_session.tryMulti(
