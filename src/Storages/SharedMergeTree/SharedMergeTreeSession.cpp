@@ -56,6 +56,7 @@ namespace FailPoints
     extern const char smt_create_table_throw_after_join[];
     extern const char smt_drop_replica_pause_before_removal[];
     extern const char smt_disconnect_like_crash[];
+    extern const char smt_join_lose_reply[];
     extern const char smt_join_out_of_memory[];
     extern const char smt_join_throw_before_request[];
     extern const char smt_session_pause[];
@@ -589,7 +590,12 @@ std::optional<UInt64> SharedMergeTreeSession::join(
         {
             throw Coordination::Exception(Error::ZOUTOFMEMORY);
         });
-        confirmed = table->join(*keeper, owner, record, mode, close ? &*close : nullptr, observation);
+        const auto created = table->join(*keeper, owner, record, mode, close ? &*close : nullptr, observation);
+        fiu_do_on(FailPoints::smt_join_lose_reply,
+        {
+            throw Coordination::Exception(Error::ZCONNECTIONLOSS);
+        });
+        confirmed = created;
         return true;
     });
     result->epoch = *confirmed;
