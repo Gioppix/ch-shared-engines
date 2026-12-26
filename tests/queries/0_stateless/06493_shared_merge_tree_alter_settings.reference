@@ -1,0 +1,23 @@
+-- settings
+r1	0	100		
+r2	1000000000			
+3
+all_1_1_0	Compact
+all_2_2_0	Wide
+all_3_3_0	Compact
+-- comments, and both in one statement
+r1	0	100	of the table	of the column
+r2	1000000000			of the column
+r1	0		changed	changed too
+r2	1000000000			changed too
+-- the table can be attached again, and another replica can be created
+r1	0		changed	changed too
+r2	1000000000			changed too
+3	6
+3	6
+-- what CREATE refuses is refused here too, and nothing changes
+r1	0		changed	changed too
+r2	1000000000			changed too
+-- the merge uses the settings of its server
+all_1_3_1	Wide	3
+1

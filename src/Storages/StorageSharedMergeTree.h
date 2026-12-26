@@ -155,7 +155,7 @@ private:
     friend class SharedMergeTreeSink;
 
     void initializeOverlay(const String & relative_data_path_);
-    void checkDefinition(const StorageInMemoryMetadata & metadata_) const;
+    void checkDefinition(const StorageInMemoryMetadata & metadata_, const MergeTreeSettings & settings) const;
 
     SharedMergeTreeSession::Definition getDefinition() const;
     /// Throws if this server would read another place than the other replicas, or with another structure.
