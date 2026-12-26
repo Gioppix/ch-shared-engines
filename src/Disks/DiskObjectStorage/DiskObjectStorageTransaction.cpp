@@ -351,6 +351,7 @@ std::unique_ptr<WriteBufferFromFileBase> DiskObjectStorageTransaction::writeFile
             return;
         }
 
+        chassert(created_object && !created_object->remote_path.empty());
         StoredObject object = *created_object;
         object.bytes_size = std::get<WrittenBlob>(result).bytes_count;
 

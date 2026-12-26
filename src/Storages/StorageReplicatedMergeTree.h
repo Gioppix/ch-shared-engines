@@ -11,6 +11,7 @@
 #include <Storages/MergeTree/DataPartsExchange.h>
 #include <Storages/MergeTree/EphemeralLockInZooKeeper.h>
 #include <Storages/MergeTree/FutureMergedMutatedPart.h>
+#include <Storages/MergeTree/IReplicatedMergeTree.h>
 #include <Storages/MergeTree/MergeFromLogEntryTask.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
@@ -95,7 +96,7 @@ namespace DB
 class ZooKeeperWithFaultInjection;
 using ZooKeeperWithFaultInjectionPtr = std::shared_ptr<ZooKeeperWithFaultInjection>;
 
-class StorageReplicatedMergeTree final : public MergeTreeData
+class StorageReplicatedMergeTree final : public MergeTreeData, public IReplicatedMergeTree
 {
 public:
     /** For the system table replicas. */
@@ -217,25 +218,21 @@ public:
     void onActionLockRemove(StorageActionBlockType action_type) override;
 
     /// Wait till replication queue's current last entry is processed or till size becomes 0
-    /// If timeout is exceeded returns false
-    /// Throws if the current query is cancelled or exceeds `max_execution_time`, whatever its `timeout_overflow_mode`.
-    bool waitForProcessingQueue(UInt64 max_wait_milliseconds, SyncReplicaMode sync_mode, std::unordered_set<String> source_replicas);
+    bool waitForProcessingQueue(UInt64 max_wait_milliseconds, SyncReplicaMode sync_mode, std::unordered_set<String> source_replicas) override;
 
-    /// Get the status of the table. If with_zk_fields = false - do not fill in the fields that require queries to ZK.
-    void getStatus(ReplicatedStatus & res, bool with_zk_fields = true);
+    void getStatus(ReplicatedStatus & res, bool with_zk_fields) override;
 
     using LogEntriesData = std::vector<ReplicatedMergeTreeLogEntryData>;
     void getQueue(LogEntriesData & res, String & replica_name);
 
     std::vector<PartMovesBetweenShardsOrchestrator::Entry> getPartMovesBetweenShardsEntries();
 
-    /// Get replica delay relative to current time.
-    time_t getAbsoluteDelay() const;
+    time_t getAbsoluteDelay() const override;
 
     /// If the absolute delay is greater than min_relative_delay_to_measure,
     /// will also calculate the difference from the unprocessed time of the best replica.
     /// NOTE: Will communicate to ZooKeeper to calculate relative delay.
-    void getReplicaDelays(time_t & out_absolute_delay, time_t & out_relative_delay);
+    void getReplicaDelays(time_t & out_absolute_delay, time_t & out_relative_delay) override;
 
     /// Add a part to the queue of parts whose data you want to check in the background thread.
     void enqueuePartForCheck(const String & part_name, time_t delay_to_check_seconds = 0, bool after_read_error = false);
@@ -367,12 +364,12 @@ public:
 
     bool canUseZeroCopyReplication() const;
 
-    bool isTableReadOnly () { return is_readonly || isStaticStorage(); }
+    bool isTableReadOnly() const override { return is_readonly || isStaticStorage(); }
 
     std::optional<bool> hasMetadataInZooKeeper () { return has_metadata_in_zookeeper; }
 
     /// Get a sequential consistent view of current parts.
-    PartitionIdToMaxBlock getMaxAddedBlocks() const;
+    PartitionIdToMaxBlock getMaxAddedBlocks() const override;
 
     void addLastSentPart(const MergeTreePartInfo & info);
 
