@@ -187,6 +187,28 @@ TEST_F(SharedMergeTreeKeeperTest, CreateJoinInsert)
     EXPECT_EQ(allocate()->blockNumber(), 1);
 }
 
+TEST_F(SharedMergeTreeKeeperTest, PartitionAndJobsStartTogether)
+{
+    Coordination::Stat blocks;
+    Coordination::Stat jobs;
+    auto first = allocate();
+    ASSERT_TRUE(zk->exists(table.blockNumbersPath("all"), &blocks));
+    ASSERT_TRUE(zk->exists(table.jobsPath("all"), &jobs));
+    EXPECT_EQ(blocks.czxid, jobs.czxid);
+    EXPECT_EQ(jobs.ephemeralOwner, 0);
+    EXPECT_EQ(first->blockNumber(), 0);
+
+    zk->set(table.jobsPath("all"), "", jobs.version);
+    SharedMergeTreeKeeper reopened(marker, registry);
+    auto second = reopened.allocateInsert(client, joined, "all");
+    EXPECT_EQ(second->blockNumber(), 1);
+    Coordination::Stat after;
+    EXPECT_TRUE(zk->exists(table.jobsPath("all"), &after));
+    EXPECT_EQ(after.czxid, jobs.czxid);
+    EXPECT_EQ(after.version, jobs.version + 1);
+    EXPECT_THROW(table.jobsPath("a/b"), Exception);
+}
+
 TEST_F(SharedMergeTreeKeeperTest, StaleMetadataRollsBackFenceRemoval)
 {
     auto insert = allocate();

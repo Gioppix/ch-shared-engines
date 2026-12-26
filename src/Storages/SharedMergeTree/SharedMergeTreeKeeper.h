@@ -167,6 +167,8 @@ public:
     String partsPath() const;
     String detachedPath() const;
     String mutationsPath() const;
+    String blockNumbersPath(const String & partition) const;
+    String jobsPath(const String & partition) const;
     String replicaPath(const String & name) const;
     String activePath(const String & epoch) const;
     String positionPath(const String & epoch) const;

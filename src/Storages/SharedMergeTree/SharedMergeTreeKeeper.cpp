@@ -318,6 +318,18 @@ String SharedMergeTreeKeeper::mutationsPath() const
     return joinZooKeeperPath(tablePath(), "mutations");
 }
 
+String SharedMergeTreeKeeper::blockNumbersPath(const String & partition) const
+{
+    checkComponent(partition);
+    return joinZooKeeperPath(tablePath(), "block_numbers", partition);
+}
+
+String SharedMergeTreeKeeper::jobsPath(const String & partition) const
+{
+    checkComponent(partition);
+    return joinZooKeeperPath(tablePath(), "jobs", partition);
+}
+
 String SharedMergeTreeKeeper::replicaPath(const String & name) const
 {
     checkComponent(name);
@@ -767,8 +779,13 @@ Int64 SharedMergeTreeKeeper::partitionBase(ZooKeeperWithFaultInjection & client,
 
     /// The base is immutable for this incarnation. Read it in a session that has
     /// already seen the epoch, so a stale read cannot seed the cache after a drop.
-    auto path = joinZooKeeperPath(tablePath(), "block_numbers", partition);
-    client.multi({checkEpoch(joined), makeCreateRequest(path, serializeRecord(BlockNumbers{}), zkutil::CreateMode::Persistent, true)});
+    /// A partition with parts must already have the version that serializes
+    /// merge assignments. Neither parent is ever reset by a later insert.
+    auto path = blockNumbersPath(partition);
+    client.multi({
+        checkEpoch(joined),
+        makeCreateRequest(path, serializeRecord(BlockNumbers{}), zkutil::CreateMode::Persistent, true),
+        makeCreateRequest(jobsPath(partition), "", zkutil::CreateMode::Persistent, true)});
     auto base = parseRecord<BlockNumbers>(client.get(path)).base;
     std::lock_guard lock(bases_mutex);
     return bases.emplace(partition, base).first->second;
@@ -789,12 +806,11 @@ SharedMergeTreeKeeper::Insert::Insert(
 std::unique_ptr<SharedMergeTreeKeeper::Insert> SharedMergeTreeKeeper::allocateInsert(
     std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const
 {
-    checkComponent(partition);
     SharedMergeTreeBlockNumbers numbers(partition, partitionBase(*client, joined, partition));
     std::unique_ptr<Insert> insert(new Insert(client, *this, joined, partition));
     Requests ops{
         checkEpoch(joined),
-        makeCreateRequest(joinZooKeeperPath(tablePath(), "block_numbers", partition, "block-"),
+        makeCreateRequest(blockNumbersPath(partition) + "/block-",
                           serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart), zkutil::CreateMode::EphemeralSequential)};
     Responses responses;
     responses.reserve(ops.size());
