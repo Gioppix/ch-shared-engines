@@ -581,7 +581,9 @@ TEST(SharedMergeTreeRecords, LogEntries)
     EXPECT_EQ(merge.removed[0].own_bytes, 295);
 
     auto retired = checkFixture<Retired>(retired_record);
+    retired.name = "all_3_3_0";
     merge.removed.push_back(retired);
+    merge.added.front().part.name = "all_1_3_1";
     auto parsed = parseRecord<LogEntry>(serializeRecord(merge));
     ASSERT_EQ(parsed.removed.back().deps.size(), 1);
     EXPECT_EQ(parsed.removed.back().deps.front().own_bytes, 295);
@@ -708,6 +710,9 @@ TEST(SharedMergeTreeRecords, NamesInDetachAndReplace)
     second.name = "all_2_2_0";
     entry.detached.push_back(second);
     entry.removed.push_back({String(epoch) + "-m2", first.name, 0, 0, first.deps});
+    entry.void_ranges.front().last = 2;
+    expectInvalidRecord(entry);
+    std::swap(entry.removed[0], entry.removed[1]);
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
 
     entry.type = "replace";
@@ -729,6 +734,117 @@ TEST(SharedMergeTreeRecords, NamesInDetachAndReplace)
     second.name = first.name;
     entry.removed = {first, second};
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+}
+
+TEST(SharedMergeTreeRecords, JobInputsAndTarget)
+{
+    const auto id = String(epoch);
+    const auto read = [&](const String & type, const String & target, const VectorWithMemoryTracking<String> & inputs)
+    {
+        auto data = "format version: 1\ntype: " + type + "\nuid: " + id + "-m0\ntarget: " + target + "\n";
+        for (const auto & input : inputs)
+            data += "input: " + input + "\n";
+        return parseRecord<Job>(data + "created: 1\n");
+    };
+    auto job = read("merge", "all_1_4_2", {"all_1_1_0", "all_3_4_1"});
+    EXPECT_NO_THROW(job.checkNode("all", id + "-f1"));
+    EXPECT_THROW(job.checkNode("other", id + "-f1"), Exception);
+    EXPECT_THROW(job.checkNode("all", String(incarnation) + "-f1"), Exception);
+    EXPECT_THROW(job.checkNode("all", id + "-m1"), Exception);
+    EXPECT_NO_THROW(read("merge", "all_1_4_3", {"all_1_4_2"}));
+    EXPECT_NO_THROW(read("merge", "all_1_8_1_7", {"all_1_1_0_7", "all_8_8_0"}));
+    EXPECT_NO_THROW(read("mutate", "all_1_4_2_9", {"all_1_4_2_7"}));
+    EXPECT_THROW(read("merge", "all_1_2_1", {"all_1_1_0", "other_2_2_0"}), Exception);
+    EXPECT_THROW(read("merge", "all_1_2_1", {"all_2_2_0", "all_1_1_0"}), Exception);
+    EXPECT_THROW(read("merge", "all_1_2_2", {"all_1_2_1", "all_2_2_0"}), Exception);
+    EXPECT_THROW(read("merge", "all_0_2_1", {"all_1_1_0", "all_2_2_0"}), Exception);
+    EXPECT_THROW(read("merge", "all_1_3_1", {"all_1_1_0", "all_2_2_0"}), Exception);
+    EXPECT_THROW(read("merge", "all_1_3_1", {"all_1_1_0", "all_2_3_1"}), Exception);
+    EXPECT_THROW(read("merge", "all_1_8_1", {"all_1_1_0_7", "all_8_8_0"}), Exception);
+    EXPECT_THROW(read("mutate", "all_1_4_3_7", {"all_1_4_2"}), Exception);
+    EXPECT_THROW(read("mutate", "all_1_4_2_7", {"all_1_4_2_7"}), Exception);
+    EXPECT_THROW(read("mutate", "all_1_2_0_7", {"all_1_1_0", "all_2_2_0"}), Exception);
+    job.inputs.front() = "other_1_1_0";
+    expectInvalidRecord(job);
+}
+
+TEST(SharedMergeTreeRecords, ReplaceMergedAndMutatedSource)
+{
+    auto entry = checkFixture<LogEntry>(detach_record);
+    auto clone = entry.detached.front();
+    entry.detached.clear();
+    entry.type = "replace";
+    entry.removed.front().name = "all_1_2_2_3";
+    entry.void_ranges.front().last = 2;
+    clone.name = "all_4_4_0";
+    entry.added.push_back({clone, {}});
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+    auto & target = entry.added.front().part;
+    target.name = "all_4_5_0";
+    expectInvalidRecord(entry);
+    target.name = "all_4_4_0_3";
+    expectInvalidRecord(entry);
+    target.name = "patch-0123456789abcdef0123456789abcdef-all_4_4_0";
+    expectInvalidRecord(entry);
+}
+
+TEST(SharedMergeTreeRecords, PatchRequiresOriginalPartitionVersion)
+{
+    auto entry = checkFixture<LogEntry>(insert_record);
+    entry.type = "update";
+    const AttemptID id{epoch, 'u', 0};
+    entry.id = id.toString();
+    auto & part = entry.added.front().part;
+    part.uid = entry.id;
+    for (size_t i = 0; i < part.blobs.size(); ++i)
+        part.blobs[i].key = id.blobKey(incarnation, 16, i);
+    const auto patch = String("patch-") + epoch + "-all";
+    for (const auto * suffix : {"_0_0_0_1", "_7_7_0_5"})
+    {
+        part.name = patch + suffix;
+        EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+    }
+    part.name = patch + "_1_1_0";
+    expectInvalidRecord(entry);
+    part.name = "all_7_7_0_5";
+    expectInvalidRecord(entry);
+    part.name = patch + "_7_7_1_5";
+    expectInvalidRecord(entry);
+    part.name = patch + "_7_8_0_5";
+    expectInvalidRecord(entry);
+}
+
+TEST(SharedMergeTreeRecords, LogBlockRanges)
+{
+    auto merge = checkFixture<LogEntry>(merge_record);
+    auto text = serializeRecord(merge);
+    text.replace(text.find("all_2_2_0"), 9, "all_3_3_0");
+    EXPECT_THROW(parseRecord<LogEntry>(text), Exception);
+    auto insert = checkFixture<LogEntry>(insert_record);
+    insert.added.front().part.name = "202601_0_0_1";
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(insert)));
+    insert.added.front().part.name = "202601_0_1_1";
+    expectInvalidRecord(insert);
+    insert.added.front().part.name = "202601_0_0_2";
+    expectInvalidRecord(insert);
+
+    auto detach = checkFixture<LogEntry>(detach_record);
+    detach.removed.front().name = "all_2_4_1";
+    detach.detached.front().name = detach.removed.front().name;
+    detach.void_ranges = {{{1, 4}, "all"}, {{2, 2}, "all"}, {{1, 5}, "other"}};
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(detach)));
+    detach.void_ranges.front().last = 3;
+    expectInvalidRecord(detach);
+
+    detach.type = "drop";
+    detach.detached.clear();
+    detach.void_ranges.clear();
+    expectInvalidRecord(detach);
+    const auto patch = String("patch-") + epoch + "-all";
+    detach.removed.front().name = patch + "_2_4_1";
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(detach)));
+    detach.void_ranges.emplace_back(BlockRange{1, 4}, patch);
+    expectInvalidRecord(detach);
 }
 
 TEST(SharedMergeTreeRecords, MergeWithOneHundredSources)

@@ -113,8 +113,8 @@ void checkNode(std::string_view path, std::string_view data)
     }
     else if (parent == "jobs")
     {
-        if (name.contains('/'))
-            parseRecord<Job>(data);
+        if (auto split = name.find('/'); split != std::string_view::npos)
+            parseRecord<Job>(data).checkNode(name.substr(0, split), name.substr(split + 1));
         else if (!data.empty())
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected job partition data at {}", path);
     }
