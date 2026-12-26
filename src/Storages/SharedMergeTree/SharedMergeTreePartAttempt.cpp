@@ -138,14 +138,16 @@ PackedFilesIO::Index getArchiveIndex(const IMergeTreeDataPart & part)
     return res;
 }
 
-/// The bytes at the beginning of the archive that are read to open the part. They are not read again: if the memory or the network
-/// changes them, this has to be found when the part is opened.
-String takeMetadata(IMergeTreeDataPart & part)
+/// The bytes at the beginning of the archive that are read to open the part, and the end of its index. The bytes are those that were
+/// written. They are not read again, because then the hash would fit whatever has changed them on the way.
+std::pair<String, UInt64> takeHead(IMergeTreeDataPart & part)
 {
-    auto head = assert_cast<DataPartStorageOnDiskPacked &>(part.getDataPartStorage()).takeWrittenHead();
-    if (head.empty())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "The beginning of the archive of the new part {} was not kept", part.name);
-    return head;
+    const auto [metadata_end, index_end] = getEndsOfHead(getArchiveIndex(part));
+    auto metadata = assert_cast<DataPartStorageOnDiskPacked &>(part.getDataPartStorage()).takeWrittenHead();
+    if (metadata.size() != metadata_end)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Kept {} bytes of the archive of the new part {} instead of {}",
+            metadata.size(), part.name, metadata_end);
+    return {std::move(metadata), index_end};
 }
 
 /// The record repeats some files, so that parts can be pruned before they are opened. They are written again instead of being
@@ -331,12 +333,12 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
     record.storage = is_packed ? "packed" : "full";
     if (is_packed)
     {
-        small_files = takeMetadata(part);
-        std::tie(record.metadata_end, record.index_end) = getEndsOfHead(getArchiveIndex(part));
+        std::tie(small_files, record.index_end) = takeHead(part);
+        record.metadata_end = small_files.size();
         record.metadata_hash = sipHash128String(small_files);
         for (const auto & [name, projection] : part.getProjectionParts())
         {
-            const auto metadata = takeMetadata(*projection);
+            const auto [metadata, _] = takeHead(*projection);
             record.projections.push_back({name, metadata.size(), sipHash128String(metadata)});
         }
     }
