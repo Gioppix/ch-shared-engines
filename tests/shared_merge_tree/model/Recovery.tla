@@ -24,7 +24,7 @@ Init ==
     /\ blob = TRUE /\ abandoned = FALSE
 
 Submit ==
-    /\ client = "prepared"
+    /\ client = "prepared" /\ ~closed
     /\ Send(job)
     /\ client' = "sent"
     /\ UNCHANGED <<fence, closed, observed, head, applied, trimmed, blob, abandoned>>
@@ -33,7 +33,7 @@ Submit ==
 \* identity are persistent and ephemeral barriers respectively.
 Matches == fence = "own" \/ (fence = "successor" /\ Fault = "ReuseFence")
 Commit ==
-    LET ok == ~closed /\ (Matches \/ Fault = "NoConsume")
+    LET ok == (~closed \/ Fault = "IgnoreEpoch") /\ (Matches \/ Fault = "NoConsume")
     IN  /\ Respond(job, IF ok THEN "ok" ELSE "rejected")
         /\ head' = IF ok THEN 1 ELSE head
         /\ fence' = IF ok /\ Fault # "NoConsume" THEN "none" ELSE fence
@@ -119,7 +119,7 @@ Stop ==
 
 \* The inactivity interval has elapsed. Recovery can still race the multi.
 ObserveInactive ==
-    /\ ~Active
+    /\ ~Active /\ ~closed
     /\ observed' = epoch[writer]
     /\ UNCHANGED <<env, client, fence, closed, head, applied, trimmed, blob, abandoned>>
 
@@ -129,6 +129,14 @@ Close ==
     /\ closed' = TRUE
     /\ UNCHANGED <<env, client, fence, observed, head, applied, trimmed, blob, abandoned>>
 
+\* A replacement by the same server closes the old epoch without
+\* waiting for its session to die. Zero distinguishes this case from
+\* a cleaner acting on a positive observation generation.
+Replace ==
+    /\ Active /\ ~closed
+    /\ closed' = TRUE /\ observed' = 0
+    /\ UNCHANGED <<env, client, fence, head, applied, trimmed, blob, abandoned>>
+
 Sweep ==
     /\ abandoned \/ (head = 0 /\ (closed \/ Fault = "SweepOpen"))
     /\ blob' = FALSE
@@ -137,7 +145,7 @@ Sweep ==
 Next ==
     \/ Submit \/ Commit \/ Ack \/ Timeout \/ Resolve \/ Scan \/ Reassign
     \/ Advance \/ Apply \/ Trim \/ SessionLoss \/ Reconnect \/ Stop
-    \/ ObserveInactive \/ Close \/ Sweep
+    \/ ObserveInactive \/ Close \/ Replace \/ Sweep
     \/ /\ LoseRequest \/ LoseReply
        /\ UNCHANGED state
 
@@ -145,6 +153,7 @@ I5 == abandoned => head = 0
 I1 == head > 0 => blob
 I13 == trimmed => closed \/ applied >= 1
 I20 == (Pending /\ ~closed) => ~trimmed
-ActiveNotFenced == closed => ~Active
-FreshClosure == closed => observed = epoch[writer]
+CleanerRespectsActive == (closed /\ observed # 0) => ~Active
+FreshClosure == (closed /\ observed # 0) => observed = epoch[writer]
+NoReplacementWitness == Fault # "ReplaceProbe" \/ ~(closed /\ Active /\ job \in requests)
 =============================================================================

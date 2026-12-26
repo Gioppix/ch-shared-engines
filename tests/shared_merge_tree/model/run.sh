@@ -77,7 +77,9 @@ check AssumeAbsent 12 'Invariant I5 is violated'
 check SweepOpen 12 'Invariant I1 is violated'
 check TrimHead 12 'Invariant I13 is violated'
 check StaleClose 12 'Invariant FreshClosure is violated'
-check RecursiveClose 12 'Invariant ActiveNotFenced is violated'
+check RecursiveClose 12 'Invariant CleanerRespectsActive is violated'
+check ReplaceProbe 12 'Invariant NoReplacementWitness is violated'
+check IgnoreEpoch 12 'Invariant I1 is violated'
 check NoFloor 12 'Invariant I20 is violated'
 check ReuseFence 12 'Invariant I5 is violated'
 
@@ -191,3 +193,9 @@ model=TokenRead
 check None 0 'Model checking completed. No error has been found.'
 check NoTokenSync 12 'Invariant I14 is violated'
 check ForgetHead 12 'Invariant ReadYourWrites is violated'
+
+model=LogIdentity
+check None 0 'Model checking completed. No error has been found.'
+check NumbersOnly 12 'Invariant I30 is violated'
+check IgnoreApplied 12 'Invariant I30 is violated'
+check IgnoreAck 12 'Invariant I30 is violated'
