@@ -27,27 +27,27 @@ SET use_query_condition_cache = 0, enable_parallel_replicas = 0;
 -- A new object of the table has no index in memory.
 DETACH TABLE t_index;
 ATTACH TABLE t_index;
-SELECT sum(cityHash64(v)) FROM t_index SETTINGS load_primary_index_asynchronously = 1, log_comment = '06446: 1 no condition';
-SELECT v FROM t_index WHERE k = intHash64(12345) SETTINGS load_primary_index_asynchronously = 1, log_comment = '06446: 2 ahead';
-SELECT v FROM t_index WHERE k = intHash64(12345) SETTINGS load_primary_index_asynchronously = 1, log_comment = '06446: 3 again';
+SELECT sum(cityHash64(v)) FROM t_index SETTINGS load_primary_index_asynchronously = 1, log_comment = '06447: 1 no condition';
+SELECT v FROM t_index WHERE k = intHash64(12345) SETTINGS load_primary_index_asynchronously = 1, log_comment = '06447: 2 ahead';
+SELECT v FROM t_index WHERE k = intHash64(12345) SETTINGS load_primary_index_asynchronously = 1, log_comment = '06447: 3 again';
 
 DETACH TABLE t_index;
 ATTACH TABLE t_index;
-SELECT v FROM t_index WHERE k = intHash64(12345) SETTINGS load_primary_index_asynchronously = 0, log_comment = '06446: 4 by the analysis';
+SELECT v FROM t_index WHERE k = intHash64(12345) SETTINGS load_primary_index_asynchronously = 0, log_comment = '06447: 4 by the analysis';
 
-SELECT v FROM t_index_cache WHERE k = intHash64(12345) SETTINGS load_primary_index_asynchronously = 1, log_comment = '06446: 5 ahead, with the cache';
+SELECT v FROM t_index_cache WHERE k = intHash64(12345) SETTINGS load_primary_index_asynchronously = 1, log_comment = '06447: 5 ahead, with the cache';
 
 SYSTEM FLUSH LOGS query_log;
 
 SELECT log_comment, ProfileEvents['LoadedPrimaryIndexFiles']
 FROM system.query_log
-WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE '06446: %'
+WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE '06447: %'
 ORDER BY log_comment;
 
 SELECT 'the same number of requests', uniqExact(ProfileEvents['S3GetObject'])
 FROM system.query_log
 WHERE current_database = currentDatabase() AND type = 'QueryFinish'
-    AND log_comment IN ('06446: 2 ahead', '06446: 4 by the analysis');
+    AND log_comment IN ('06447: 2 ahead', '06447: 4 by the analysis');
 
 DROP TABLE t_index;
 DROP TABLE t_index_cache;
