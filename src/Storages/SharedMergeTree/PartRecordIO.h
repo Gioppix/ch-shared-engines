@@ -8,6 +8,7 @@ namespace DB::SharedMergeTree::RecordIO
 {
 
 void checkRemovedPart(const RemovedPart & part);
+std::string_view ownIncarnation(const PartRecord & part);
 
 inline void dependency(auto & row, auto & dep)
 {

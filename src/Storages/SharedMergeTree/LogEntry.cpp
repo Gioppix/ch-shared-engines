@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/PartRecordIO.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
 
 #include <algorithm>
@@ -26,6 +27,51 @@ void checkType(std::string_view type)
 void checkMutationID(std::string_view id)
 {
     require(id.size() == 10 && id.find_first_not_of("0123456789") == std::string_view::npos, "mutation id");
+}
+
+/// The cleaner uses just a removal to enumerate objects. A dependency on the
+/// same owner anywhere in this entry must give exactly the same inventory.
+void checkInventory(const LogEntry & entry)
+{
+    /// A single record already checked all of its dependencies.
+    if (entry.added.size() + entry.detached.size() + entry.removed.size() < 2)
+        return;
+
+    struct Owner
+    {
+        UInt64 blobs;
+        UInt64 bytes;
+        std::string_view incarnation;
+        bool seen_part;
+    };
+
+    UnorderedMapWithMemoryTracking<std::string_view, Owner> owners;
+    auto account = [&](const auto & record, std::string_view incarnation, bool is_part)
+    {
+        auto [it, inserted] = owners.try_emplace(record.uid, Owner{record.own_blobs, record.own_bytes, incarnation, is_part});
+        if (inserted)
+            return;
+
+        auto & owner = it->second;
+        require(!(is_part && owner.seen_part), "duplicate part uid");
+        owner.seen_part = owner.seen_part || is_part;
+        require(owner.blobs == record.own_blobs && owner.bytes == record.own_bytes, "inconsistent owner inventory");
+        if (owner.incarnation.empty())
+            owner.incarnation = incarnation;
+        require(incarnation.empty() || owner.incarnation == incarnation, "inconsistent owner incarnation");
+    };
+    auto visit = [&](const RemovedPart & part, std::string_view incarnation)
+    {
+        account(part, incarnation, true);
+        for (const auto & dep : part.deps)
+            account(dep, dep.incarnation, false);
+    };
+    for (const auto & part : entry.removed)
+        visit(part, {});
+    for (const auto & part : entry.detached)
+        visit(part, ownIncarnation(part));
+    for (const auto & added : entry.added)
+        visit(added.part, ownIncarnation(added.part));
 }
 
 void checkEntry(const LogEntry & entry)
@@ -97,20 +143,26 @@ void checkEntry(const LogEntry & entry)
     else
         require(entry.detached.empty(), "detach");
 
-    UnorderedSetWithMemoryTracking<std::string_view> uids;
-    for (const auto & part : entry.removed)
-        require(uids.emplace(part.uid).second, "duplicate removal");
-    for (const auto & part : entry.detached)
+    if (type == "detach")
     {
-        require(AttemptID::parse(part.uid).kind == 'c', "detach uid");
-        require(uids.emplace(part.uid).second, "duplicate detached uid");
+        UnorderedSetWithMemoryTracking<std::string_view> originals;
+        for (const auto & part : entry.removed)
+            require(originals.emplace(part.name).second, "duplicate detach source");
+        for (const auto & part : entry.detached)
+        {
+            require(AttemptID::parse(part.uid).kind == 'c', "detach uid");
+            require(originals.erase(part.name) == 1, "detach source name");
+        }
     }
+    UnorderedSetWithMemoryTracking<std::string_view> names;
     for (const auto & added : entry.added)
     {
         if (type == "replace" || type == "move in")
             require(AttemptID::parse(added.part.uid).kind == 'c', "clone uid");
-        require(uids.emplace(added.part.uid).second, "duplicate added uid");
+        if (entry.added.size() > 1)
+            require(names.emplace(added.part.name).second, "duplicate added name");
     }
+    checkInventory(entry);
 }
 
 void removal(Columns & row, RemovedPart & part)

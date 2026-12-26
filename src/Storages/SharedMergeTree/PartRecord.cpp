@@ -179,6 +179,21 @@ void checkSmallFiles(const PartRecord & part, const std::optional<String> & smal
 
 }
 
+std::string_view RecordIO::ownIncarnation(const PartRecord & part)
+{
+    if (part.own_blobs == 0)
+        return {};
+    if (part.manifest)
+        return parseKey(part.manifest->key).incarnation;
+    for (const auto & blob : part.blobs)
+    {
+        auto key = parseKey(blob.key);
+        if (key.uid == part.uid)
+            return key.incarnation;
+    }
+    return {};
+}
+
 void RecordIO::checkRemovedPart(const RemovedPart & part)
 {
     checkName(part.name);
