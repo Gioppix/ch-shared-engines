@@ -255,6 +255,23 @@ check OvertakeProbe 12 'Invariant NoOvertakeWitness is violated'
 check CancelProbe 12 'Invariant NoCancelWitness is violated'
 check CommitProbe 12 'Invariant NoCommitWitness is violated'
 
+model=PatchOrder
+check None 0 'Model checking completed. No error has been found.'
+check LateMutation 12 'Invariant InOrder is violated'
+check IgnoreUpdate 12 'Invariant InOrder is violated'
+check IgnoreUnknown 12 'Invariant InOrder is violated'
+check SkipPatch 12 'Invariant InOrder is violated'
+check Group 12 'Invariant InOrder is violated'
+check SplitProbe 12 'Invariant NoSplitWitness is violated'
+check CancelProbe 12 'Invariant NoCancelWitness is violated'
+
+model=MutationOrder
+check None 0 'Model checking completed. No error has been found.'
+check LateVersion 12 'Invariant NoSkip is violated'
+check SkipCheck 12 'Invariant NoSkip is violated'
+check KeepNumber 12 'Invariant NoSkip is violated'
+check RetryProbe 12 'Invariant NoRetryWitness is violated'
+
 model=Discard
 check None 0 'Model checking completed. No error has been found.'
 check Both 12 'Invariant I5 is violated'
