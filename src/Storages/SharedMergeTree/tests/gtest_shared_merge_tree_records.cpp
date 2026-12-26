@@ -378,6 +378,7 @@ TEST(SharedMergeTreeRecords, MembershipAndCleaning)
     };
     check(RootID{}, "root id: " + id + "\n", "root id: bad\n");
     check(Active{}, "server: " + id + "\n", "server: bad\n");
+    check(Cleaner{}, "epoch: " + id + "\n", "epoch: bad\n");
     check(ClosedEpochs{}, "epoch: " + id + "\n", "epoch: bad\n");
     check(ClosedEpoch{}, "created: 1\n", "created: -1\n");
     check(Token{}, "name: all_1_1_0\nuid: " + id + "-i1\nblock: 1\n", "name: all_1_1_0\nuid: " + id + "-f1\nblock: 1\n");

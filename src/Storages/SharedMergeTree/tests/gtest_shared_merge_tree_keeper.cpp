@@ -1,3 +1,4 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Common/FailPoint.h>
@@ -38,6 +39,7 @@ using Insert = SharedMergeTreeKeeper::Insert;
 using ExistingToken = SharedMergeTreeKeeper::ExistingToken;
 using TokenHashes = SharedMergeTreeKeeper::TokenHashes;
 using TokenState = SharedMergeTreeKeeper::TokenState;
+using TokenNodes = SharedMergeTreeKeeper::TokenNodes;
 
 Floor pin(Int64 position)
 {
@@ -264,6 +266,20 @@ protected:
     auto readTokens(const TokenHashes & hashes, const String & uid = {}) const
     {
         return table.readTokens(*zk, joined, "all", hashes, uid);
+    }
+
+    /// Tokens of the rows of one part each, without the part.
+    TokenHashes createTokens(size_t count) const
+    {
+        TokenHashes result;
+        for (size_t i = 0; i < count; ++i)
+        {
+            result.push_back(fmt::format("all_{}", i));
+            const auto name = fmt::format("all_{}_{}_0", i, i);
+            zk->create(table.tokenPath(result.back()),
+                serializeRecord(Token{name, AttemptID{owner.epoch, 'i', i}.toString(), static_cast<Int64>(i), {}}), zkutil::CreateMode::Persistent);
+        }
+        return result;
     }
 
     Token readToken(const String & hash) const
@@ -529,6 +545,135 @@ TEST_F(SharedMergeTreeKeeperTest, ReplacedTokenNeedsCurrentVoidRanges)
     EXPECT_EQ(refused.path, table.blockNumbersPath("all"));
     EXPECT_EQ(readToken("all_1").block, 0);
     EXPECT_EQ(readTokens({"all_1"}).tokens.at(0).state, TokenState::Duplicate);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, OnlyHolderRemovesLease)
+{
+    const auto first = table.takeLease(*zk, joined);
+    ASSERT_TRUE(first && first->is_own);
+    EXPECT_EQ(parseRecord<Cleaner>(zk->get(table.cleanerPath())).epoch, owner.epoch);
+    /// The reply to the first request can have been lost.
+    const auto again = table.takeLease(*zk, joined);
+    ASSERT_TRUE(again && again->is_own);
+    EXPECT_EQ(again->czxid, first->czxid);
+
+    table.removeLease(*zk, joined, *first);
+    EXPECT_FALSE(zk->exists(table.cleanerPath()));
+    table.removeLease(*zk, joined, *first);
+
+    /// An earlier session of the same epoch, and another replica in the same session.
+    for (const auto & [epoch, mode] : {std::pair(owner.epoch, zkutil::CreateMode::Persistent), std::pair(String(32, '7'), zkutil::CreateMode::Ephemeral)})
+    {
+        zk->create(table.cleanerPath(), serializeRecord(Cleaner{epoch, {}}), mode);
+        const auto other = table.takeLease(*zk, joined);
+        ASSERT_TRUE(other);
+        EXPECT_FALSE(other->is_own);
+        table.removeLease(*zk, joined, *first);
+        EXPECT_TRUE(zk->exists(table.cleanerPath()));
+        table.removeLease(*zk, joined, *other);
+        EXPECT_FALSE(zk->exists(table.cleanerPath()));
+    }
+
+    closeForCleanup();
+    EXPECT_THROW(table.takeLease(*zk, joined), Coordination::Exception);
+    EXPECT_FALSE(zk->exists(table.cleanerPath()));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, RemoveExactlyTheseTokens)
+{
+    const auto hashes = createTokens(251);
+    auto nodes = table.listTokens(*zk, [&](const String & hash) { return hash == hashes[250]; });
+    ASSERT_EQ(nodes.size(), 250);
+    for (const auto & node : nodes)
+    {
+        Coordination::Stat stat;
+        ASSERT_TRUE(zk->exists(table.tokenPath(node.hash), &stat));
+        EXPECT_EQ(node.czxid, stat.czxid);
+        EXPECT_EQ(node.ctime, stat.ctime);
+    }
+
+    /// Another cleaner was faster, and a retry has replaced a void token. The version of the new node is 0 again.
+    const auto gone = nodes[3].hash;
+    const auto replaced = nodes[120].hash;
+    zk->remove(table.tokenPath(gone));
+    const auto data = zk->get(table.tokenPath(replaced));
+    zk->remove(table.tokenPath(replaced));
+    zk->create(table.tokenPath(replaced), data, zkutil::CreateMode::Persistent);
+
+    const auto lease = table.takeLease(*zk, joined);
+    ASSERT_TRUE(lease && lease->is_own);
+    EXPECT_TRUE(table.removeTokens(*zk, joined, *lease, nodes));
+    auto left = zk->getChildren("/t/deduplication_hashes");
+    std::ranges::sort(left);
+    Strings expected{replaced, hashes[250]};
+    std::ranges::sort(expected);
+    EXPECT_EQ(left, expected);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, NoTokensRemovedWithoutLease)
+{
+    const auto hashes = createTokens(2);
+    const auto nodes = table.readTokenNodes(*zk, {hashes[1], "all_missing", hashes[0]});
+    ASSERT_EQ(nodes.size(), 2);
+    EXPECT_EQ(nodes[0].hash, hashes[1]);
+
+    const auto lost = table.takeLease(*zk, joined);
+    ASSERT_TRUE(lost);
+    table.removeLease(*zk, joined, *lost);
+    EXPECT_FALSE(table.removeTokens(*zk, joined, *lost, nodes));
+    const auto lease = table.takeLease(*zk, joined);
+    ASSERT_TRUE(lease);
+    EXPECT_FALSE(table.removeTokens(*zk, joined, *lost, nodes));
+    EXPECT_EQ(zk->getChildren("/t/deduplication_hashes").size(), 2);
+
+    /// Another table can use the path by now.
+    auto other = joined;
+    ++other.marker_czxid;
+    EXPECT_THROW(table.removeTokens(*zk, other, *lease, nodes), Exception);
+    EXPECT_THROW(table.removeTokens(*zk, joined, *lease, nodes, [] { throw std::runtime_error("cancelled"); }), std::runtime_error);
+    EXPECT_EQ(zk->getChildren("/t/deduplication_hashes").size(), 2);
+    EXPECT_TRUE(table.removeTokens(*zk, joined, *lease, nodes));
+    EXPECT_TRUE(zk->getChildren("/t/deduplication_hashes").empty());
+}
+
+TEST_F(SharedMergeTreeKeeperTest, OldTokensByCountAndAge)
+{
+    SharedMergeTreeKnownTokens tokens;
+    auto old = [&](UInt64 window, UInt64 window_seconds)
+    {
+        TokenHashes result;
+        for (const auto & node : tokens.getOld(window, window_seconds))
+            result.push_back(node.hash);
+        return result;
+    };
+    EXPECT_TRUE(old(0, 0).empty());
+
+    /// One each second.
+    for (Int64 i = 0; i < 5; ++i)
+        tokens.add({fmt::format("all_{}", i), 10 + i, 1000 * i});
+    EXPECT_TRUE(old(5, 4).empty());
+    EXPECT_TRUE(old(5, std::numeric_limits<UInt64>::max()).empty());
+    EXPECT_EQ(old(3, 4), (TokenHashes{"all_0", "all_1"}));
+    EXPECT_EQ(old(5, 2), (TokenHashes{"all_0", "all_1"}));
+    EXPECT_EQ(old(1, 2), (TokenHashes{"all_0", "all_1", "all_2", "all_3"}));
+    EXPECT_EQ(old(0, 4).size(), 5);
+
+    /// A retry has replaced a void token. The old node can be seen later than the new one.
+    tokens.add({"all_0", 20, 9000});
+    tokens.add({"all_0", 10, 0});
+    tokens.remove({"all_0", 10, 0});
+    EXPECT_EQ(old(5, 5), (TokenHashes{"all_1", "all_2", "all_3"}));
+    tokens.remove({"all_0", 20, 9000});
+    EXPECT_FALSE(tokens.contains("all_0"));
+    EXPECT_TRUE(old(5, 5).empty());
+
+    /// The clock of the next leader of Keeper is behind. Its tokens are the newest ones nevertheless.
+    tokens.add({"all_5", 30, 500});
+    tokens.add({"all_6", 31, 600});
+    EXPECT_EQ(old(2, 100), (TokenHashes{"all_1", "all_2", "all_3", "all_4"}));
+    EXPECT_TRUE(old(6, 1).empty());
+    tokens.add({"all_7", 32, 3500});
+    EXPECT_EQ(old(7, 1), (TokenHashes{"all_1", "all_2", "all_5", "all_6"}));
 }
 
 TEST_F(SharedMergeTreeKeeperTest, TokensAreReadAtOnceAfterSync)
@@ -2241,7 +2386,7 @@ TEST_F(SharedMergeTreeKeeperTest, DistinctEpochsAcrossIncarnationsAndSessions)
     struct AnotherSession final : Coordination::TestKeeper
     {
         using TestKeeper::TestKeeper;
-        int64_t getSessionID() const override { return 1; }
+        int64_t getSessionID() const override { return session_id + 1; }
     };
     auto other_session = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(
         std::unique_ptr<Coordination::IKeeper>(std::make_unique<AnotherSession>(zkutil::ZooKeeperArgs{})));
@@ -2768,6 +2913,7 @@ TEST_F(SharedMergeTreeKeeperTest, ResumeDropInBatches)
         zk->create(table.partsPath() + "/" + part.name, serializeRecord(part), zkutil::CreateMode::Persistent);
     }
     auto leftover = allocate();
+    ASSERT_TRUE(table.takeLease(*zk, joined));
     ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
 
     /// Cancel between two batches of records. A new process must need no
