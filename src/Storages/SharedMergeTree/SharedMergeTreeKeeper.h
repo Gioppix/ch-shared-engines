@@ -363,6 +363,7 @@ public:
     std::optional<Lease> takeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
     /// Removes only this node, never the one of a later holder.
     void removeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const;
+    bool isLeaseHeld(zkutil::ZooKeeper & keeper, const Lease & lease) const;
 
     struct TokenNode
     {
@@ -405,6 +406,10 @@ public:
         /// The newest entry always stays, because a join needs it. If it has removed parts too,
         /// another entry has to follow before they can go.
         bool is_newest_garbage = false;
+        Int64 newest_entry = -1;
+        /// Nothing is left, not even something that has to wait: the log has only one entry, which
+        /// each open epoch has passed and which has removed no part, and there is no `retired` record.
+        bool is_finished = false;
     };
 
     /// Reads at most `max_entries` entries, the oldest first, and as many that are still in use. What it
@@ -421,6 +426,8 @@ public:
         /// The content and the version of the node `cleaning` that has the unreferenced parts.
         SharedMergeTree::Cleaning list;
         Int32 list_version = 0;
+        /// False if all of the parts were announced before.
+        bool has_changed_list = false;
     };
 
     /// Announces the deletion of the unreferenced parts, so that an audit does not miss their objects.
@@ -433,6 +440,10 @@ public:
     bool finishCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const CleaningPlan & plan) const;
     /// Only for `GarbageList::empty_entries`. Needs no lease, and Keeper accepts it also when it is short of memory.
     void removeEntries(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const VectorWithMemoryTracking<Int64> & entries) const;
+    /// For `GarbageList::is_newest_garbage`. Does nothing if another entry has followed `newest_entry` already.
+    /// A lost reply does no harm. A write that grows.
+    void appendEmptyEntry(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const SharedMergeTree::LogEntry & entry, Int64 newest_entry) const;
 
     struct Floor
     {

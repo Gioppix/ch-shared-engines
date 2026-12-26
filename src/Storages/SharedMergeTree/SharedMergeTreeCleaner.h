@@ -7,6 +7,7 @@
 #include <Common/UnorderedMapWithMemoryTracking.h>
 
 #include <atomic>
+#include <functional>
 #include <mutex>
 
 
@@ -37,10 +38,13 @@ private:
     UnorderedMapWithMemoryTracking<String, TokenNode> nodes;
 };
 
-/** Removes what a table does not need any more. For now, these are only old deduplication tokens, and no object is deleted.
+/** Removes what a table does not need any more:
+  * - Parts that were merged or dropped: their objects, and the entries of the log that name them.
+  * - Old deduplication tokens. Every replica learns the new ones from the log. It reads the others from Keeper once in each epoch, and
+  *   only if there is a new one.
   *
-  * Each insert creates tokens, so without this they would grow with the number of inserts. Every replica learns the new ones from
-  * the log. It reads the others from Keeper once in each epoch, and only if there is a new one.
+  * A part can go when every open epoch has passed the entry that removed it, and no query uses it any more. So a replica that is dead
+  * or cut off from Keeper holds back all of that until `SYSTEM DROP REPLICA` closes its epoch.
   */
 class SharedMergeTreeCleaner
 {
@@ -57,23 +61,44 @@ public:
     /// For `SYSTEM START CLEANUP`: a round runs at once, and not only after `cleanup_delay_period`.
     void wakeup();
 
-    /// For each entry that is applied. Its multi has created these tokens, so they have its `czxid` and `ctime`.
-    void addTokens(const SharedMergeTreeKeeper::TokenHashes & hashes, Int64 czxid, Int64 ctime) noexcept;
+    /// For each entry that is applied. Its multi has created the tokens, so they have its `czxid` and `ctime`.
+    void onEntry(const SharedMergeTreeKeeper::TokenHashes & new_tokens, Int64 czxid, Int64 ctime) noexcept;
     /// For a new epoch: this replica may not have seen each entry of the log.
-    void forgetTokens();
+    void onNewEpoch();
 
 private:
     using Joined = SharedMergeTreeSession::Joined;
     using Lease = SharedMergeTreeKeeper::Lease;
     using TokenNodes = SharedMergeTreeKeeper::TokenNodes;
+    using Garbage = SharedMergeTreeKeeper::Garbage;
+    using RemovedParts = VectorWithMemoryTracking<SharedMergeTree::RemovedPart>;
 
     void run();
     void scheduleNextRun();
+
+    /// Returns false if something is left, also if it only has to wait.
+    bool removeGarbage(const Joined & current);
+    enum class Outcome
+    {
+        Done,
+        /// The object storage has refused something. The others can go on.
+        Failed,
+        /// The lease was lost, or Keeper is short of memory.
+        Stop,
+    };
+    Outcome removeGarbage(const Joined & current, const Lease & lease, const Garbage & garbage);
+    Outcome deleteObjects(const Joined & current, const Lease & lease, const RemovedParts & parts);
+    /// So that the last entry can go, too.
+    void appendEmptyEntry(const Joined & current, Int64 newest_entry);
+
     /// Returns false if old tokens can be left.
     bool removeOldTokens(const Joined & current);
     /// Asks Keeper which of these nodes are still there. Usually another replica has already removed them.
     TokenNodes findExisting(const Joined & current, TokenNodes nodes);
     std::optional<Lease> takeLease(const Joined & current);
+    void giveUpLease(const Joined & current, const Lease & lease) noexcept;
+    /// For writes that grow. Returns false without a call if Keeper is short of memory. `send` returns whether it has written.
+    static bool tryWrite(const Joined & current, const std::function<bool()> & send);
     bool isStopped() const { return stopped || cleanup_blocker.isCancelled(); }
     void checkStopped() const;
 
