@@ -307,7 +307,25 @@ A backup holds its parts in memory on the replica that reads them, and that repl
 
 ### `DROP TABLE`
 
-`DROP TABLE` on one replica waits until no local query uses the table, closes its epoch and removes `replicas/<replica>`. Losing a node never drops anything: its `replicas/<replica>` stays until `SYSTEM DROP REPLICA`.
+`DROP TABLE` has two parts: every replica leaves, and the last one also drops the table. It first waits until no local query uses the table and no attempt is open.
+
+**Leaving.** One multi:
+
+1. check `table-<incarnation>`,
+2. remove `active`, `position` and `epochs/<e>`, create `closed_epochs/<e>`, append a `close epoch` entry,
+3. remove `replicas/<replica>`.
+
+**The guard is the epoch, not the name.** `epochs/<e>` never recurs. While it is open, `replicas/<replica>` names it, because a join under the same name closes the old epoch in its own multi. So if step 2 works, the node in step 3 is the own one. No comparison with other replicas is needed, since leaving takes nothing from them, and the version of `epochs` is raised only by joins.
+
+If the own epoch is no longer open, `replicas/<replica>` decides:
+
+- It names **no** epoch, because a cleaner closed it: remove it after `CheckStat` of its `czxid` and `version` as read. A join under the same name in between changes them, and then everything is read again.
+- It names **another** epoch: the name belongs to someone else now. Only the local table is dropped, and nothing in Keeper is touched.
+- It does not exist: the replica has left already, for example before a crash. Go on with the next part.
+
+**Is this the last replica?** Nobody has to count. After leaving, the replica simply tries the first multi below. It removes `replicas` and `epochs`, and Keeper refuses that while either has a child. So a join that came first wins, and a join that comes later fails because its parent nodes are gone. If two replicas leave at the same time, both try, and exactly one succeeds. The other finds that `table-<incarnation>` is gone and is done. After a crash between the two parts, the repeated `DROP TABLE` tries again. Until then the table exists without replicas and can still be joined.
+
+**`SYSTEM DROP REPLICA`** for a replica that is gone does only the first part, with the epoch named in `replicas/<replica>`, and refuses if its `active` exists. It never tries the second part. Losing or removing compute nodes, even all of them, never drops a table.
 
 If no replica is left, the table itself is dropped:
 
