@@ -915,7 +915,7 @@ TEST_F(SharedMergeTreeKeeperTest, DropDetachedUsesUID)
     zk->create(path, serializeRecord(detached), zkutil::CreateMode::Persistent);
     zk->create(fence, serializeRecord(Attempt{"drop", 1, {}}), zkutil::CreateMode::Ephemeral);
     auto attempt = table.adoptFence(client, joined, fence);
-    auto result = attempt->send(change, pin(0), {}, SharedMergeTreeKeeper::Inputs::Detached);
+    auto result = attempt->send(change, pin(0));
     EXPECT_EQ(std::get<Committed>(result).sequence, 1);
     EXPECT_FALSE(zk->exists(path));
     EXPECT_TRUE(zk->exists(live));
@@ -1124,6 +1124,42 @@ TEST_F(SharedMergeTreeKeeperTest, FencesCannotCrossIncarnations)
     zk->create(insert->fencePath(), "replacement", zkutil::CreateMode::Ephemeral);
     EXPECT_THROW(insert->resolve(*zk), Exception);
     EXPECT_EQ(zk->get(insert->fencePath()), "replacement");
+}
+
+TEST_F(SharedMergeTreeKeeperTest, FaultAfterPathReuse)
+{
+    client = std::make_shared<ZooKeeperWithFaultInjection>(zk, 0.0, 1, "test", nullptr);
+    auto pending = allocate();
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    table.finishDrop(*zk);
+
+    auto reservation = reserve();
+    auto next = anotherTable("/t", reservation);
+    next.createTable(*zk, createEntry(), reservation);
+    auto replacement = owner;
+    replacement.epoch = next.newEpoch();
+    auto active = next.join(*zk, replacement, record, JoinMode::Create);
+    auto other = next.allocateInsert(std::make_shared<ZooKeeperWithFaultInjection>(zk), active, "all");
+    ASSERT_EQ(other->fencePath(), pending->fencePath());
+    ASSERT_TRUE(zk->exists(other->fencePath()));
+
+    client->forceFailureBeforeOperation();
+    ASSERT_NO_FATAL_FAILURE(expectUnknown(*pending));
+    EXPECT_TRUE(zk->exists(other->fencePath()));
+    pending.reset();
+    EXPECT_TRUE(zk->exists(other->fencePath()));
+    EXPECT_FALSE(zk->expired());
+}
+
+TEST_F(SharedMergeTreeKeeperTest, FaultAfterFenceRelease)
+{
+    client = std::make_shared<ZooKeeperWithFaultInjection>(zk, 0.0, 1, "test", nullptr);
+    auto path = allocate()->fencePath();
+    ASSERT_FALSE(zk->exists(path));
+    zk->create(path, "replacement", zkutil::CreateMode::Ephemeral);
+    client->forceFailureBeforeOperation();
+    EXPECT_THROW(client->get(table.metadataPath()), Coordination::Exception);
+    EXPECT_EQ(zk->get(path), "replacement");
 }
 
 TEST_F(SharedMergeTreeKeeperTest, RecreatedMarkerCannotReleaseFences)
