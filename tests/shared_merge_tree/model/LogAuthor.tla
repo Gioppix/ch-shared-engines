@@ -34,7 +34,8 @@ Append ==
 
 \* There is a pending upload but no record to protect it yet.
 Sweep ==
-    /\ blob /\ ~committed /\ proof # "none"
+    /\ blob /\ ~committed
+    /\ IF Fault = "SampleOnly" THEN sampled ELSE proof # "none"
     /\ blob' = FALSE
     /\ UNCHANGED <<prior, active, proof, sampled, appended, committed>>
 

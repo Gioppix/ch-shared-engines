@@ -56,6 +56,7 @@ Answer ==
     /\ query = "waiting"
     /\ query' = IF Fault = "ForgetReader" /\ ~present THEN "empty"
                 ELSE IF opened THEN "row"
+                ELSE IF Fault = "RowOnError" /\ request = "404" THEN "row"
                 ELSE IF Fault = "SkipUnreadable" THEN "empty" ELSE "exception"
     /\ UNCHANGED <<applied, present, opened, request, expected, selection>>
 
@@ -78,6 +79,7 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Apply) /\ WF_vars(Answer)
 I12 == present = (applied = 1)
 I17 == /\ query = "empty" => ~expected
        /\ query \in {"row", "exception"} => expected
+       /\ query = "row" => opened
 I3 == {1, 3} \subseteq selection.inputs => selection.records \subseteq selection.inputs
 Readable == selection.inputs \subseteq selection.ready
 Progress == <>(applied = 2) /\ (query = "waiting" ~> query # "waiting")

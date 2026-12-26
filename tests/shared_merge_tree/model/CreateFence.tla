@@ -15,7 +15,7 @@ Init ==
     /\ live = 0 /\ dropped = {} /\ late = FALSE
 
 Reserve(i) ==
-    /\ pc[i] = "idle" /\ (i # 2 \/ pc[1] = "discarded")
+    /\ pc[i] = "idle" /\ (i # 2 \/ pc[1] \in {"discarded", "revoked"})
     /\ fences' = fences \cup {i}
     /\ pc' = [pc EXCEPT ![i] = "put"]
     /\ UNCHANGED <<objects, pending, live, dropped, late>>
@@ -69,8 +69,9 @@ Revoke(i) ==
     /\ pc[i] = "lost"
     /\ fences' = IF Fault = "NoRevoke" THEN fences ELSE fences \ {i}
     /\ pc' = [pc EXCEPT ![i] =
-         IF i \in fences /\ Fault # "NoRevoke" THEN "discarded" ELSE "check"]
-    /\ UNCHANGED <<objects, pending, live, dropped, late>>
+         IF i \in fences /\ Fault # "NoRevoke" THEN "revoked" ELSE "check"]
+    /\ objects' = IF i \in fences /\ Fault = "DeleteRevoked" THEN objects \ {Key(i)} ELSE objects
+    /\ UNCHANGED <<pending, live, dropped, late>>
 
 \* A single read after sync covers both registries. A split read
 \* can miss the transfer if it visits dropped_tables first.
@@ -89,8 +90,8 @@ SecondRead(i) ==
     /\ pc' = [pc EXCEPT ![i] = IF live = i THEN "known" ELSE "discarded"]
     /\ UNCHANGED <<fences, objects, pending, live, dropped, late>>
 
-\* Only the original refusal permits deletion. The state "discarded"
-\* permits another attempt but leaves the object after a lost reply.
+\* Only the original refusal permits deletion. Revocation after a lost
+\* reply permits another attempt but leaves the object in place.
 Discard(i) ==
     /\ pc[i] = "refused"
     /\ objects' = objects \ {Key(i)} /\ fences' = fences \ {i}
@@ -115,7 +116,8 @@ Next ==
            \/ Lookup(i) \/ SecondRead(i) \/ Discard(i)
 
 Marker == \A i \in Ids : i = live \/ i \in dropped => Key(i) \in objects
-OneAttempt == \A i \in Ids : pc[i] \in {"discarded", "won", "known"} => i \notin (pending \cap fences)
-Recognized == \A i \in Ids : pc[i] = "discarded" => i # live /\ i \notin dropped
+OneAttempt == \A i \in Ids : pc[i] \in {"discarded", "revoked", "won", "known"} => i \notin (pending \cap fences)
+Recognized == \A i \in Ids : pc[i] \in {"discarded", "revoked"} => i # live /\ i \notin dropped
+Retained == \A i \in Ids : pc[i] = "revoked" => Key(i) \in objects
 AfterDrop == ~late
 =============================================================================
