@@ -302,6 +302,8 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
             loaded.parts.size(), loaded.position, added.size(), removed.size());
 
         change(std::move(added), removed, loaded.position);
+        /// These belong to the earlier epoch, and that one does not protect anything any more.
+        removed_parts_in_use.clear();
         last_applied_id = loaded.last_entry_id;
         /// The session has written this at the end of the join.
         published = {};
@@ -505,6 +507,9 @@ void SharedMergeTreePartsUpdater::run()
         return;
     }
 
+    if (has_removed_parts)
+        forgetRemovedParts();
+
     try
     {
         writePosition(*current);
@@ -573,14 +578,28 @@ void SharedMergeTreePartsUpdater::change(
         unopened.push_back(part);
     }
 
+    /// Complete before the parts change, because nothing may throw after that.
+    ListWithMemoryTracking<RemovedParts> new_removed_parts;
+    for (const auto & part : removed)
+    {
+        if (new_removed_parts.empty())
+            new_removed_parts.emplace_back().entry = new_position;
+        new_removed_parts.back().tracked_parts.push_back(part);
+    }
+
     {
         auto lock = storage.lockParts();
         std::lock_guard opening_lock(opening_mutex);
 
         MergeTreeData::DataPartsVector removed_parts;
         for (const auto & part : removed)
+        {
             if (part->part)
+            {
                 removed_parts.push_back(part->part);
+                new_removed_parts.back().parts.push_back(part->part);
+            }
+        }
 
         if (!added_parts.empty() || !removed_parts.empty())
             storage.applyPartChanges(added_parts, removed_parts, lock);
@@ -591,8 +610,11 @@ void SharedMergeTreePartsUpdater::change(
             part->is_removed = true;
             if (!part->part)
                 --unopened_count;
+            part->part.reset();
             parts.erase(part->info);
         }
+        has_removed_parts |= !removed_parts.empty();
+        removed_parts_in_use.splice(removed_parts_in_use.end(), new_removed_parts);
         for (size_t i = 0; i < local.size(); ++i)
             local[i]->part = added_parts[i];
         parts.merge(added);
@@ -933,24 +955,48 @@ SharedMergeTreePartsUpdater::Floor SharedMergeTreePartsUpdater::pinFloor()
     return res;
 }
 
+bool SharedMergeTreePartsUpdater::RemovedParts::isInUse() const
+{
+    auto is_used = [](const auto & part) { return !part.expired(); };
+    return std::ranges::any_of(tracked_parts, is_used) || std::ranges::any_of(parts, is_used);
+}
+
+void SharedMergeTreePartsUpdater::forgetRemovedParts() noexcept
+{
+    try
+    {
+        has_removed_parts = storage.removeUnusedParts();
+    }
+    catch (...)
+    {
+        /// They count as used until the next attempt.
+        tryLogCurrentException(log, "Cannot remove unused parts from memory");
+    }
+}
+
 void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
 {
     /// Only in the session that has `active`: `joined` is empty as long as the epoch is only kept by signs of life. Whoever observes
     /// the epoch relies on this, because a write of the position is not a sign of life.
     ///
-    /// Nothing deletes objects yet. Before anything does, the node also has to list the applied entries that have removed parts
-    /// which a query of this server still reads (`in_use`).
-    ///
     /// The marks come first: with older marks than the position, only less is final.
     Position record;
     record.resolved = current.attempts->getResolved();
+    /// No entry is applied during this function, so each removed part that is still in use belongs to an entry in the list.
+    removed_parts_in_use.remove_if([](const auto & entry) { return !entry.isInUse(); });
+    for (const auto & entry : removed_parts_in_use)
+        record.in_use.push_back(entry.entry);
     {
         std::lock_guard lock(floors->mutex);
         record.applied = position;
         if (!floors->positions.empty())
             record.applied = std::min(record.applied, *floors->positions.begin());
     }
-    if (is_published_known && record.applied == published.applied && !current.attempts->isWorthPublishing(published.resolved))
+    /// Nobody wakes this task when the last query ends that reads a removed part.
+    if (has_removed_parts || !removed_parts_in_use.empty())
+        task->scheduleAfter(1000 * position_period_seconds, /*overwrite=*/ false);
+    if (is_published_known && record.applied == published.applied && record.in_use == published.in_use
+        && !current.attempts->isWorthPublishing(published.resolved))
         return;
 
     const time_t now = time(nullptr);
