@@ -86,9 +86,11 @@ std::optional<Int64> SharedMergeTreeMergePredicate::chooseMutationVersion(
         return {};
 
     SharedMergeTreeMutations::Limits limits{.before = *before_mutations, .first_open_update = {}, .patches = std::move(patches), .max_mutations = max_mutations};
+    /// From the first block of the part and not from its data version, as in the design. An open update cannot be between the two, because
+    /// the last mutation of the part would have waited for it. So this only makes a difference if something is wrong, and then it waits.
     if (const auto it = committing_blocks.find(info.getPartitionId()); it != committing_blocks.end())
         for (const auto & block : it->second)
-            if ((block.op == CommittingBlock::Op::Update || block.op == CommittingBlock::Op::Unknown) && block.number > info.getDataVersion()
+            if ((block.op == CommittingBlock::Op::Update || block.op == CommittingBlock::Op::Unknown) && block.number > info.min_block
                 && (!limits.first_open_update || block.number < *limits.first_open_update))
                 limits.first_open_update = block.number;
     return now_mutations->chooseVersion(info, limits);
