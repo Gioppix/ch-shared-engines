@@ -82,7 +82,8 @@ All classes except the storage live in `src/Storages/SharedMergeTree/`.
 | `registerStorageMergeTree.cpp` | the `Shared` prefix: engine names, path and replica arguments, default settings |
 | `IStorage::isSharedStorage` | returns `true` for the new engine. The callers already exist |
 | one small interface, implemented by both replicated engines, for the `castStorage<StorageReplicatedMergeTree>` sites | `TCPHandler`, `ReplicasStatusHandler`, `StorageSystemReplicas`, `SelectStreamFactory` with `ReadFromRemote`, `projectionsCommon`, `SYSTEM SYNC / RESTART / DROP REPLICA`, `ServerAsynchronousMetrics` use it instead of a second cast |
-| `DDLAdjustingForBackupVisitor`, `extractZooKeeperPathFromReplicatedTableDef` | recognise the `Shared` prefix |
+| `DDLAdjustingForBackupVisitor`, `MutationsInterpreter::validateNonDeterministicMutationsForStorage` | recognise the `Shared` prefix |
+| `DropReplicaCommands::restoreDatabaseFromKeeperPath`, `SYSTEM DROP REPLICA ... FROM ZKPATH` | remove a name from our tables without creating them (section 7) |
 
 The build flag `CLICKHOUSE_CLOUD` stays `0`. Code under it refers to headers that the public tree does not contain.
 
@@ -411,7 +412,40 @@ The lower side matters as well. `MutateTask` keeps the version of the source in 
 
 **Queries** take the schema first and the parts later, as in `ReplicatedMergeTree`. A part can be newer than the schema of the query, and columns that the query does not know are not read. A query directly after an `ALTER` on another server may not know a new column. `alter_sync = 2` is for that.
 
-**Open:** how the definition gets into a `Replicated` database, which has its own copy in Keeper (M13).
+### `Replicated` databases
+
+ClickHouse recognises the engine there by its prefix `Shared` or by `supportsReplication`, so most of it works as for `ReplicatedMergeTree`: the path and the replica name come from `default_replica_path` and `default_replica_name`, all replicas give the table the same UUID, and a statement that changes data runs on one replica of a shard. These are the rules for the rest.
+
+**One Keeper cluster.** The next rule puts nodes of the database and of the table into one multi. So `CREATE` refuses a table whose path names another Keeper cluster (`zookeeper_name`) than its database, with `BAD_ARGUMENTS`. An existing one is loaded, but every statement that needs the rule is refused.
+
+**A statement commits together with the entry of the database.** The database gives its operations to the statement (`ZooKeeperMetadataTransaction`): the entry is committed and finished, and this replica has executed it (`executed`). **They belong into the multi that makes the statement effective**, after our own operations. Otherwise a server that dies between the two leaves an entry that looks as if nobody had executed it. Another replica executes it again, and `UPDATE ... SET v = v + 1` adds 2.
+
+- This holds for every statement that finds such a transaction in its context: `ALTER` of the schema and `TRUNCATE` always, and with several shards also mutations, lightweight `UPDATE` and `DELETE`, `MOVE PARTITION` and an `ALTER` with commands of several kinds (`shouldReplicateQuery`). An `ALTER` that only attaches, drops, replaces or freezes partitions never goes through the database.
+- A statement that needs several commits takes the operations into the last one. What was done before has to be harmless when it is repeated, which is true for `TRUNCATE` and `DROP PARTITION`. A statement for which it is not true has to fit into one commit, or it is refused in such a database.
+- A statement that finds nothing to do commits nothing. Then the database commits its operations itself (`DDLWorker::tryExecuteQuery`).
+- **The operations can be sent again** after a definite refusal, for example `ZBADVERSION`, because the client copies every request of a multi (`ZooKeeperMultiRequest`). So an `UPDATE` can repeat its commit as in any other database. `ReplicatedMergeTree` gives them away and has to throw. After an unknown outcome they are sent again only when the commit is resolved as not executed (section 6).
+- If one of these operations is refused, for example because the entry was cancelled in the meantime, nothing was executed. The attempt is discarded, and the exception names the node of the database.
+
+**`ALTER` of the schema.** The database has a copy of the definition in Keeper, `metadata/<table>`, for its new replicas. The multi of the `ALTER` sets it too, calculated from the definition of this server and the new schema (`applyMetadataChangesToCreateQuery`). Settings and comments stay local, but the database executes a statement for them on every replica (`taskShouldBeExecutedOnLeader`), and it changes the copy itself (`commitAlterTable`).
+
+- **The task that writes the definition** also has to correct the checksum of all definitions of this server (`digest`). Otherwise the database takes the replica for a lost one at the next start. So the task calls `IDatabase::alterTable` with a transaction of its own that is not the one of an initial query, on the Keeper client of the database. It does so only while `canExecuteReplicatedMetadataAlter` is true, and does not hold the `DDLGuard` while it waits for that.
+- If the reply is lost, the file and the checksum can differ. The task repeats both. If the server stops before, the database recovers the replica at the next start, which does not touch our tables (below).
+
+**A `CREATE` that the database repeats** (`LoadingStrictnessLevel::SECONDARY_CREATE`), from its log or while it recovers a replica, can be older than the schema of the table: a slow replica executes the `CREATE` when others have already executed an `ALTER` after it. So for this mode the join takes the schema as for `ATTACH`: what no `ALTER` can change has to be equal, the rest comes from Keeper. Every other `CREATE` still throws if the definition differs. If the table does not exist any more, because all others have executed a later `DROP` already, it is created again, empty, and the `DROP` that follows removes it.
+
+**Recovery of a database replica** (`recoverLostReplica`) compares our tables only by their UUID, and renames them if needed. It never closes an epoch and never removes a name. A table that the database does not have any more is moved to the database `<name>_broken_replicated_tables`. **It keeps its name in our table, and with it all data in the object storage**, until somebody drops it there. With `database_replicated_drop_broken_tables` it is dropped at once, and if it is the last replica, the data with it. That is right, since the others have dropped the table.
+
+**A replica that never comes back** keeps the data of every table that is dropped later, because it is still a replica of it. So the runbook says to use `SYSTEM DROP DATABASE REPLICA` first.
+
+**`SYSTEM DROP DATABASE REPLICA ... WITH TABLES`** works for a database that exists on this server. For a database that exists only in Keeper it creates all `ReplicatedMergeTree` tables in a temporary database, removes the replica from them, and drops them again (`restoreDatabaseFromKeeperPath`). **This must never happen with our tables.** Creating one would join it, and if the dead replica was the only other one, the `DROP` that follows would come from the last replica and delete the data in the object storage. With `ReplicatedMergeTree` that data was on the dead server. Today our tables are skipped without a word, and their names stay.
+
+- So the statement takes the path and the name of each of our tables from its definition (`extractZnodeInfoFromReplicatedTableDef`), without creating it, and removes the name like `SYSTEM DROP REPLICA` from a process that has not joined. `{shard}` and `{replica}` are the ones of the replica in the statement, not of this server.
+- A table that has no replica left keeps its data. The statement names such tables. They are removed with `CREATE` at the same path and `DROP TABLE`.
+- `SYSTEM DROP REPLICA ... FROM ZKPATH` uses the same function if the path has our marker `format`. Today it says that this is no path of a table.
+
+**Mutations with functions that are not deterministic, or with a subquery,** are refused unless `allow_nondeterministic_mutations` is set, as for `ReplicatedMergeTree`, also outside of a `Replicated` database. The reason is another one: each part is rewritten only once here, but nobody knows on which server. `DELETE WHERE id IN (SELECT id FROM local_table)` would use the local table of whichever server takes the part. `validateNonDeterministicMutationsForStorage` looks for the prefix `Replicated` today, so the check is missing.
+
+**Tests:** the integration tests of `Replicated` databases with the engine replaced, and the stateless tests with `--replicated-database`. New ones for what is different: a server that dies between the commit and the reply of an `UPDATE` with two shards (the value changes once), a `CREATE` that is repeated after an `ALTER`, and `SYSTEM DROP DATABASE REPLICA ... WITH TABLES` for the only replica of a database that is not on this server (the data is still there).
 
 ### Lightweight updates and deletes
 
@@ -859,7 +893,7 @@ Joining a table with 100,000 parts: about 40 MB from Keeper and 100,000 `GET` re
 
 - **Engines:** `SharedMergeTree` and the `Replacing`, `Summing`, `Aggregating`, `Collapsing`, `VersionedCollapsing`, `Coalescing` and `Graphite` variants, for example `SharedReplacingMergeTree`.
 - **Arguments:** `('path', 'replica'[, engine arguments])` or only the engine arguments. The defaults come from `default_replica_path` and `default_replica_name`. Macros are the same as for `ReplicatedMergeTree`.
-- **Databases:** `Atomic` and `Replicated`. Others, such as `Ordinary`, give a table no UUID. Then nothing would tell an old local table from a new one with the same path and name. `CREATE` and a `RENAME` into such a database throw `BAD_ARGUMENTS`, and `ATTACH` loads the table readonly. In a `Replicated` database the arguments are filled in as for `ReplicatedMergeTree`. `ON CLUSTER` needs nothing special. `RENAME TABLE` changes only local metadata.
+- **Databases:** `Atomic` and `Replicated`. Others, such as `Ordinary`, give a table no UUID. Then nothing would tell an old local table from a new one with the same path and name. `CREATE` and a `RENAME` into such a database throw `BAD_ARGUMENTS`, and `ATTACH` loads the table readonly. The rules for `Replicated` databases are in section 7. `ON CLUSTER` needs nothing special. `RENAME TABLE` changes only local metadata.
 - **`system.replicas`**, `SYSTEM SYNC / RESTART / DROP REPLICA` and `/replicas_status` work. Commands that only make sense with copies on each replica (`FETCH` from a replica) throw. `SYSTEM RESTORE REPLICA` is reserved for recovery (section 19).
 - **Conversion** from `MergeTree` or `ReplicatedMergeTree`: `ATTACH PARTITION FROM` or `RESTORE` with `restore_replicated_merge_tree_to_shared_merge_tree`. Data is copied by the object storage when both tables use the same service, otherwise through the server. There is no conversion in place.
 
