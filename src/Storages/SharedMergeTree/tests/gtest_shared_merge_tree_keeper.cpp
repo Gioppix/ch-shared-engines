@@ -3476,6 +3476,25 @@ TEST_F(SharedMergeTreeKeeperTest, Mutation)
     EXPECT_EQ(allocateMutation(table.readMutations(*zk))->mutationID(), "0000000001");
 }
 
+TEST_F(SharedMergeTreeKeeperTest, MutationsKeepTheVersionOfTheLastAlter)
+{
+    createPartition("all");
+    zk->set(table.mutationsPath(), "format version: 1\nnext: 0\naltered: 3\n");
+    auto mutation = allocateMutation(table.readMutations(*zk));
+    ASSERT_TRUE(std::holds_alternative<Committed>(mutation->send(mutationEntry(*mutation), pin(0), 0)));
+    const String expected = "format version: 1\nnext: 1\naltered: 3\n";
+    EXPECT_EQ(zk->get(table.mutationsPath()), expected);
+
+    /// As `KILL MUTATION` does it.
+    auto kill = entry("forget mutation", 'f', 2);
+    kill.forget_mutations.push_back("0000000000");
+    auto attempt = table.createAttempt(client, joined, AttemptID::parse(kill.id), kill.type);
+    ASSERT_TRUE(std::holds_alternative<Committed>(
+        attempt->send(kill, pin(0), {zkutil::makeRemoveRequest(table.mutationsPath() + "/0000000000", -1)})));
+    EXPECT_TRUE(zk->getChildren(table.mutationsPath()).empty());
+    EXPECT_EQ(zk->get(table.mutationsPath()), expected);
+}
+
 TEST_F(SharedMergeTreeKeeperTest, MutationsKeepTheirOrder)
 {
     createPartition("all");

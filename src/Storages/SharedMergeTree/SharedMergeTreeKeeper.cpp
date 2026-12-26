@@ -1829,7 +1829,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(const 
     for (const auto & block_fence : block_fences)
         extra.emplace_back(makeRemoveRequest(block_fence, -1));
 
-    auto result = Commit::send(entry, std::move(floor_), extra, nullptr, metadata_version);
+    auto result = Commit::send(entry, std::move(floor_), extra, /*tokens=*/ nullptr, /*partitions=*/ nullptr, metadata_version);
     if (auto * refused = std::get_if<Refused>(&result); refused && refused->extra_index)
     {
         if (*refused->extra_index == 0)

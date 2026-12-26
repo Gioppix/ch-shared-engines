@@ -12,7 +12,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # The tables are not dropped at the end: the merge gate compares them with the object storage after the test.
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
-settings="SETTINGS storage_policy = 's3_cache', merge_with_ttl_timeout = 0"
+settings="SETTINGS storage_policy = 's3_cache', merge_with_ttl_timeout = 0, cleanup_delay_period = 1000000"
 
 function sql()
 {
