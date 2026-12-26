@@ -57,7 +57,6 @@ constexpr UInt64 max_wait_for_own_entry_ms = 1000;
 template <typename Function>
 void tryAfterCommit(const AtomicLogger & log, const char * what, Function && function) noexcept
 {
-    LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
     try
     {
         fiu_do_on(FailPoints::smt_insert_memory_limit_after_commit, { CurrentMemoryTracker::injectFault(); });
