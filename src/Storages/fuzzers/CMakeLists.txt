@@ -11,6 +11,9 @@ target_link_libraries (skip_index_granule_fuzzer PRIVATE clickhouse_functions db
 clickhouse_add_executable (replication_log_fuzzer replication_log_fuzzer.cpp)
 target_link_libraries (replication_log_fuzzer PRIVATE dbms)
 
+clickhouse_add_executable (shared_merge_tree_record_fuzzer shared_merge_tree_record_fuzzer.cpp)
+target_link_libraries (shared_merge_tree_record_fuzzer PRIVATE dbms)
+
 # `src/Storages` is added before the target `clickhouse_pulsar_proto` is defined.
 if (USE_PULSAR)
     clickhouse_add_executable (pulsar_frame_fuzzer pulsar_frame_fuzzer.cpp)

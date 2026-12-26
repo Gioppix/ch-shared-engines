@@ -1,0 +1,26 @@
+format version: 1
+type: detach
+epoch: 0123456789abcdef0123456789abcdef
+id: 0123456789abcdef0123456789abcdef-f1
+resolved: 2	0	0	0
+replica: r1
+created: 1
+void: all	1	1
+remove: all_1_1_0	0123456789abcdef0123456789abcdef-i1	2	295
+detach: 0123456789abcdef0123456789abcdef-c0
+uid: 0123456789abcdef0123456789abcdef-c0
+name: all_1_1_0
+rows: 10
+bytes: 100
+uncompressed bytes: 200
+metadata version: 0
+checksum: 0123456789ABCDEF0123456789ABCDEF
+created: 1
+storage: full
+head: 0	0
+own blobs: 0
+manifest: 05/01230123012301230123012301230123/0123456789abcdef0123456789abcdef/i1/1	195
+own bytes: 0
+dep: 0123456789abcdef0123456789abcdef-i1	01230123012301230123012301230123	2	295
+
+x-test: detaching

@@ -495,6 +495,7 @@ add_object_library(clickhouse_storages_mergetree_compaction_parts_finders Storag
 add_object_library(clickhouse_storages_mergetree_patch_parts Storages/MergeTree/PatchParts)
 add_object_library(clickhouse_storages_mergetree_projection_index Storages/MergeTree/ProjectionIndex)
 add_object_library(clickhouse_storages_mergetree_whatif Storages/MergeTree/WhatIf)
+add_object_library(clickhouse_storages_shared_mergetree Storages/SharedMergeTree)
 add_object_library(clickhouse_storages_statistics Storages/Statistics)
 add_object_library(clickhouse_storages_s3queue Storages/ObjectStorageQueue)
 add_object_library(clickhouse_storages_materializedview Storages/MaterializedView)
@@ -518,6 +519,9 @@ add_object_library(clickhouse_server_http Server/HTTP)
 add_object_library(clickhouse_server_iceberg_rest_catalog Server/IcebergRESTCatalog)
 
 # Track dependencies for #embed directives so that changes to embedded files trigger recompilation.
+file(GLOB shared_merge_tree_fixtures CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Storages/SharedMergeTree/tests/data/*")
+set_source_files_properties(Storages/SharedMergeTree/tests/gtest_shared_merge_tree_records.cpp PROPERTIES OBJECT_DEPENDS "${shared_merge_tree_fixtures}")
+
 set_source_files_properties(Interpreters/Lemmatizers.cpp PROPERTIES OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/Interpreters/LemmatizerModels/en.bin")
 
