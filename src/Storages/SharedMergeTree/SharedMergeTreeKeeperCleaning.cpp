@@ -1,3 +1,5 @@
+#include <Storages/MergeTree/MergeTreeDataFormatVersion.h>
+#include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperRequests.h>
 
@@ -31,6 +33,7 @@ namespace
 /// An entry can contain small files, so more of them would make the replies of Keeper long.
 constexpr size_t entries_in_one_read = 16;
 constexpr size_t records_in_one_read = 100;
+constexpr size_t tokens_in_one_read = 1000;
 /// So many can be left over by failures before nothing new is begun. The parts of one entry are never
 /// separated, so this keeps the node far below the limit of a request.
 constexpr size_t max_uids_in_list = 1000;
@@ -358,6 +361,133 @@ void SharedMergeTreeKeeper::removeEntries(
             batch.erase(batch.begin() + failed - 1);
         }
     }
+}
+
+SharedMergeTreeKeeper::VoidRangeCleaning SharedMergeTreeKeeper::removeVoidRanges(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const std::function<void()> & check_cancelled) const
+{
+    /// The order is the proof: after `sync` the ranges first and the tokens afterwards, all of it in this session. A token that is
+    /// created later has a block that nobody had resolved when the ranges were read, so it is in none of them. In the other order,
+    /// an insert and a drop of its part could come in between. Then the range would seem to have no token, and without the range
+    /// this token suppresses a retry although the rows are gone.
+    auto partitions = readAllPartitions(keeper, joined);
+    std::erase_if(partitions, [](const auto & item) { return item.second.numbers.void_ranges.empty(); });
+    VoidRangeCleaning result;
+    if (partitions.empty())
+        return result;
+
+    MapWithMemoryTracking<String, VectorWithMemoryTracking<std::optional<TokenNode>>> last_tokens;
+    for (const auto & [partition, view] : partitions)
+        last_tokens[partition].resize(view.numbers.void_ranges.size());
+
+    if (check_cancelled)
+        check_cancelled();
+    const auto hashes = keeper.getChildren(tablePath() + "/deduplication_hashes");
+    for (size_t start = 0; start < hashes.size(); start += tokens_in_one_read)
+    {
+        if (check_cancelled)
+            check_cancelled();
+        Strings paths;
+        for (size_t i = start; i < std::min(start + tokens_in_one_read, hashes.size()); ++i)
+            paths.push_back(tokenPath(hashes[i]));
+        auto reads = keeper.tryGet(paths);
+        for (size_t i = 0; i < paths.size(); ++i)
+        {
+            if (reads[i].error == Error::ZNONODE)
+                continue;
+            checkRead(reads[i], paths[i]);
+            const auto token = parseRecord<Token>(reads[i].data);
+            const auto info = MergeTreePartInfo::fromPartName(token.name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
+            const auto it = partitions.find(info.getPartitionId());
+            if (it == partitions.end())
+                continue;
+            const auto & ranges = it->second.numbers.void_ranges;
+            for (size_t range = 0; range < ranges.size(); ++range)
+            {
+                if (token.block < ranges[range].first || token.block > ranges[range].last)
+                    continue;
+                auto & last = last_tokens.at(it->first)[range];
+                if (!last || last->czxid < reads[i].stat.czxid)
+                    last = TokenNode{hashes[start + i], reads[i].stat.czxid, reads[i].stat.ctime};
+            }
+        }
+    }
+
+    for (auto & [partition, view] : partitions)
+    {
+        const auto & tokens = last_tokens.at(partition);
+        auto numbers = view.numbers;
+        numbers.void_ranges.clear();
+        for (size_t range = 0; range < tokens.size(); ++range)
+        {
+            if (!tokens[range])
+                continue;
+            numbers.void_ranges.push_back(view.numbers.void_ranges[range]);
+            result.last_tokens.push_back(*tokens[range]);
+        }
+        if (numbers.void_ranges.size() == tokens.size())
+            continue;
+
+        if (check_cancelled)
+            check_cancelled();
+        const Requests ops{checkMarker(joined), zkutil::makeSetRequest(blockNumbersPath(partition), serializeRecord(numbers), view.version)};
+        Responses responses;
+        const auto code = tryWrite(keeper, ops, responses);
+        if (code == Error::ZOK)
+        {
+            result.removed += tokens.size() - numbers.void_ranges.size();
+            continue;
+        }
+        if (code != Error::ZNONODE && code != Error::ZBADVERSION)
+            zkutil::KeeperMultiException::check(code, ops, responses);
+        if (zkutil::getFailedOpIndex(code, responses) == 0)
+            throwDropped(tablePath());
+        if (code != Error::ZBADVERSION)
+            zkutil::KeeperMultiException::check(code, ops, responses);
+        result.is_finished = false;
+    }
+    return result;
+}
+
+void SharedMergeTreeKeeper::writeLastCleaning(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & replica, Int64 now, std::string_view error) const
+{
+    const auto path = lastCleaningPath();
+    String data;
+    Coordination::Stat stat;
+    const bool exists = keeper.tryGet(path, data, &stat);
+
+    LastCleaning record;
+    record.replica = replica;
+    if (error.empty())
+        record.finished = now;
+    else
+    {
+        if (exists)
+            record.finished = parseRecord<LastCleaning>(data).finished;
+        size_t size = std::min(error.size(), LastCleaning::max_error_size);
+        /// Not in the middle of a character of UTF-8.
+        while (size && size < error.size() && (static_cast<UInt8>(error[size]) & 0xC0) == 0x80)
+            --size;
+        record.error = String(error.substr(0, size));
+    }
+
+    /// With the marker, because the path can belong to another table by now.
+    const Requests ops{
+        checkMarker(joined),
+        exists ? zkutil::makeSetRequest(path, serializeRecord(record), stat.version)
+               : zkutil::makeCreateRequest(path, serializeRecord(record), zkutil::CreateMode::Persistent)};
+    Responses responses;
+    const auto code = tryWrite(keeper, ops, responses);
+    /// Another cleaner has just written it.
+    if (code == Error::ZOK || code == Error::ZNODEEXISTS)
+        return;
+    if (code != Error::ZNONODE && code != Error::ZBADVERSION)
+        zkutil::KeeperMultiException::check(code, ops, responses);
+    if (zkutil::getFailedOpIndex(code, responses) == 0)
+        throwDropped(tablePath());
+    if (code != Error::ZBADVERSION)
+        zkutil::KeeperMultiException::check(code, ops, responses);
 }
 
 }

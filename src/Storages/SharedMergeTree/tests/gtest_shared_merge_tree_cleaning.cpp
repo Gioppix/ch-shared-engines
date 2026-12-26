@@ -178,6 +178,19 @@ protected:
             serializeRecord(Reference{marker.incarnation, "/t", owner.own_blobs, owner.own_bytes, {}}), zkutil::CreateMode::Persistent);
     }
 
+    void setVoidRanges(const String & partition, const VectorWithMemoryTracking<BlockRange> & ranges) const
+    {
+        const auto path = table.blockNumbersPath(partition);
+        zk->createIfNotExists(path, "");
+        zk->set(path, serializeRecord(BlockNumbers{0, ranges, {}}));
+    }
+
+    void addToken(const String & hash, const String & partition, Int64 block)
+    {
+        const Token token{fmt::format("{}_{}_{}_0", partition, block, block), AttemptID{first.owner.epoch, 'i', attempts++}.toString(), block, {}};
+        zk->create("/t/deduplication_hashes/" + hash, serializeRecord(token), zkutil::CreateMode::Persistent);
+    }
+
     void setList(const VectorWithMemoryTracking<String> & uids) const
     {
         zk->set(table.cleaningPath(), serializeRecord(Cleaning{uids, {}}));
@@ -357,6 +370,103 @@ TEST_F(SharedMergeTreeCleaningTest, LostLeaseIsNoticed)
     /// The node of the next holder is another one.
     ASSERT_TRUE(table.takeLease(*zk, second.joined));
     EXPECT_FALSE(table.isLeaseHeld(*zk, *lease));
+}
+
+TEST_F(SharedMergeTreeCleaningTest, VoidRangeGoesWithItsLastToken)
+{
+    const auto all = table.blockNumbersPath("all");
+    setVoidRanges("all", {{0, 3}, {7, 7}, {9, 9}});
+    setVoidRanges("p", {{0, 3}});
+    addToken("all_a", "all", 1);
+    addToken("all_b", "all", 3);
+    addToken("all_c", "all", 9);
+    /// Its rows are in the table, and the blocks of another partition have nothing to do with it.
+    addToken("all_d", "all", 5);
+    addToken("q_a", "q", 2);
+
+    auto result = table.removeVoidRanges(*zk, first.joined);
+    EXPECT_TRUE(result.is_finished);
+    EXPECT_EQ(result.removed, 2);
+    ASSERT_EQ(result.last_tokens.size(), 2);
+    EXPECT_EQ(result.last_tokens[0].hash, "all_b");
+    EXPECT_EQ(result.last_tokens[1].hash, "all_c");
+    EXPECT_EQ(zk->get(all), "format version: 1\nbase: 0\nvoid: 0\t3\nvoid: 9\t9\n");
+    EXPECT_EQ(zk->get(table.blockNumbersPath("p")), "format version: 1\nbase: 0\n");
+
+    zk->remove("/t/deduplication_hashes/all_b");
+    result = table.removeVoidRanges(*zk, first.joined);
+    EXPECT_EQ(result.removed, 0);
+    ASSERT_EQ(result.last_tokens.size(), 2);
+    EXPECT_EQ(result.last_tokens[0].hash, "all_a");
+
+    zk->remove("/t/deduplication_hashes/all_a");
+    zk->remove("/t/deduplication_hashes/all_c");
+    result = table.removeVoidRanges(*zk, first.joined);
+    EXPECT_EQ(result.removed, 2);
+    EXPECT_TRUE(result.last_tokens.empty());
+    EXPECT_EQ(zk->get(all), "format version: 1\nbase: 0\n");
+}
+
+TEST_F(SharedMergeTreeCleaningTest, InsertAndDropBetweenRangesAndTokens)
+{
+    setVoidRanges("all", {{0, 0}});
+    /// After the first of the two reads, whichever it is.
+    bool is_first = true;
+    auto insert_and_drop = [&]
+    {
+        if (!std::exchange(is_first, false))
+            return;
+        addToken("all_a", "all", 5);
+        setVoidRanges("all", {{0, 0}, {5, 5}});
+    };
+    auto result = table.removeVoidRanges(*zk, first.joined, insert_and_drop);
+    EXPECT_FALSE(is_first);
+    EXPECT_FALSE(result.is_finished);
+    EXPECT_EQ(result.removed, 0);
+
+    result = table.removeVoidRanges(*zk, first.joined);
+    EXPECT_TRUE(result.is_finished);
+    EXPECT_EQ(result.removed, 1);
+    EXPECT_EQ(zk->get(table.blockNumbersPath("all")), "format version: 1\nbase: 0\nvoid: 5\t5\n");
+}
+
+TEST_F(SharedMergeTreeCleaningTest, UnreadableTokenKeepsEachRange)
+{
+    setVoidRanges("all", {{0, 0}});
+    const auto before = zk->get(table.blockNumbersPath("all"));
+    zk->create("/t/deduplication_hashes/all_a", "x", zkutil::CreateMode::Persistent);
+    EXPECT_NE(errorOf([&] { table.removeVoidRanges(*zk, first.joined); }), 0);
+    EXPECT_EQ(zk->get(table.blockNumbersPath("all")), before);
+}
+
+TEST_F(SharedMergeTreeCleaningTest, FailedRoundKeepsTimeOfTheLastGoodOne)
+{
+    auto write = [&](Int64 now, const String & error) { table.writeLastCleaning(*zk, first.joined, "r1", now, error); };
+    auto read = [&] { return parseRecord<LastCleaning>(zk->get("/t/last_cleaning")); };
+
+    write(10, "Something\nis broken");
+    EXPECT_EQ(zk->get("/t/last_cleaning"), "format version: 1\nreplica: r1\nerror: Something\\nis broken\n");
+    write(20, "");
+    EXPECT_EQ(zk->get("/t/last_cleaning"), "format version: 1\nfinished: 20\nreplica: r1\n");
+    /// The limit is in the middle of a character of two bytes.
+    write(30, String(999, 'x') + "\xc3\xa4");
+    EXPECT_EQ(read().finished, 20);
+    EXPECT_EQ(read().error, String(999, 'x'));
+    write(40, "");
+    EXPECT_EQ(read().finished, 40);
+    EXPECT_FALSE(read().error);
+
+    /// The next good round repairs it.
+    zk->set("/t/last_cleaning", "x");
+    EXPECT_NE(errorOf([&] { write(50, "error"); }), 0);
+    write(60, "");
+    EXPECT_EQ(read().finished, 60);
+
+    /// The path belongs to another table now.
+    zk->remove("/t/last_cleaning");
+    zk->remove(table.markerPath());
+    EXPECT_EQ(errorOf([&] { write(70, ""); }), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_FALSE(zk->exists("/t/last_cleaning"));
 }
 
 TEST_F(SharedMergeTreeCleaningTest, OnlyOpenEpochsHoldBack)

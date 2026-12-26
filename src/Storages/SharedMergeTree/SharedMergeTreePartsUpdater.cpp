@@ -531,7 +531,7 @@ void SharedMergeTreePartsUpdater::run()
             {
                 FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
-                storage.cleaner->onEntry(entry.tokens, czxid, ctime);
+                storage.cleaner->onEntry(entry, czxid, ctime);
             }
 
             if (entries->size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))

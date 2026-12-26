@@ -413,6 +413,7 @@ TEST(SharedMergeTreeRecords, MembershipAndCleaning)
     check(BlockNumbers{}, "base: 100\nvoid: 1\t2\n", "base: 100\nvoid: 2\t1\n");
     check(Mutations{}, "next: 9999999999\n", "next: 10000000000\n");
     check(Cleaning{}, "uid: " + id + "-i0\n", "uid: " + id + "-f0\n");
+    check(LastCleaning{}, "finished: 1\nreplica: r1\nerror: x\n", "finished: 1\nreplica: r1\nerror: \n");
     check(Attempt{}, "type: insert\ncreated: 1\n", "type: other\ncreated: 1\n");
     const auto job = header + "type: mutate\nuid: " + id;
     const String fields = "\ntarget: all_1_1_0_1\ninput: all_1_1_0\ncreated: 1\n";

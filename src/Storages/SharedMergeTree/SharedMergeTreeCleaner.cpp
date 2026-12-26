@@ -8,6 +8,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/StorageSharedMergeTree.h>
+#include <Common/Exception.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
@@ -123,23 +124,24 @@ void SharedMergeTreeCleaner::wakeup()
     {
         std::lock_guard lock(mutex);
         is_round_requested = true;
+        must_check_ranges = true;
     }
     task->schedule();
 }
 
-void SharedMergeTreeCleaner::onEntry(const SharedMergeTreeKeeper::TokenHashes & new_tokens, Int64 czxid, Int64 ctime) noexcept
+void SharedMergeTreeCleaner::onEntry(const SharedMergeTree::LogEntry & entry, Int64 czxid, Int64 ctime) noexcept
 {
     try
     {
         /// First, because the entry itself has to go one day, too.
         scheduleNextRun();
-        if (new_tokens.empty())
-            return;
 
         std::lock_guard lock(mutex);
+        setDue();
+        must_check_ranges |= !entry.void_ranges.empty();
         /// If memory is short, the next round reads them from Keeper.
         const bool was_complete = std::exchange(is_complete, false);
-        for (const auto & hash : new_tokens)
+        for (const auto & hash : entry.tokens)
             tokens.add({hash, czxid, ctime});
         is_complete = was_complete;
     }
@@ -155,8 +157,25 @@ void SharedMergeTreeCleaner::onNewEpoch()
     tokens.clear();
     is_complete = false;
     ++generation;
+    must_check_ranges = true;
     /// The table can have garbage that nobody has removed yet.
+    setDue();
     scheduleNextRun();
+}
+
+void SharedMergeTreeCleaner::setDue()
+{
+    ++due_events;
+    if (!due)
+        due.emplace();
+}
+
+std::optional<UInt64> SharedMergeTreeCleaner::getSecondsSinceDue() const
+{
+    std::lock_guard lock(mutex);
+    if (!due)
+        return {};
+    return due->elapsedMilliseconds() / 1000;
 }
 
 void SharedMergeTreeCleaner::scheduleNextRun()
@@ -177,6 +196,13 @@ void SharedMergeTreeCleaner::run()
 
     const auto current = storage.session->tryGetJoined();
     bool is_done = current != nullptr;
+    had_lease = false;
+    round_error.clear();
+    UInt64 seen_events = 0;
+    {
+        std::lock_guard lock(mutex);
+        seen_events = due_events;
+    }
     auto run_step = [&](const char * what, auto && step)
     {
         if (!current || isStopped())
@@ -188,15 +214,49 @@ void SharedMergeTreeCleaner::run()
         catch (...)
         {
             is_done = false;
-            if (!isStopped())
-                tryLogCurrentException(log, fmt::format("Cannot remove {}, will try again", what));
+            if (isStopped())
+                return;
+            tryLogCurrentException(log, fmt::format("Cannot remove {}, will try again", what));
+            rememberError(getCurrentExceptionMessage(/*with_stacktrace=*/ false));
         }
     };
-    /// Each on its own, so that a problem with one of them does not hold back the other.
+    /// Each on its own, so that a problem with one of them does not hold back the others.
     run_step("old deduplication tokens", [&] { return removeOldTokens(*current); });
+    /// Afterwards, because a range goes when its last token is gone.
+    run_step("void ranges", [&] { return removeVoidRanges(*current); });
     run_step("unused parts", [&] { return removeGarbage(*current); });
+    if (isStopped())
+        return;
+    if (had_lease)
+        writeLastCleaning(*current);
     if (!is_done)
+    {
         scheduleNextRun();
+        return;
+    }
+    std::lock_guard lock(mutex);
+    if (due_events == seen_events)
+        due.reset();
+}
+
+void SharedMergeTreeCleaner::rememberError(String message)
+{
+    if (round_error.empty())
+        round_error = std::move(message);
+}
+
+void SharedMergeTreeCleaner::writeLastCleaning(const Joined & current) noexcept
+{
+    try
+    {
+        current.table->writeLastCleaning(
+            *current.keeper, current.epoch, storage.zookeeper_info.replica_name, time(nullptr), round_error);
+    }
+    catch (...)
+    {
+        /// The round is over, and nothing depends on this record.
+        tryLogCurrentException(log, "Cannot write the result of the last cleaning");
+    }
 }
 
 void SharedMergeTreeCleaner::checkStopped() const
@@ -317,8 +377,10 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(const Join
             const auto removed = SharedMergeTree::removeObjects(object_storage, step);
             if (removed.size() != step.size())
             {
-                LOG_WARNING(log, "The object storage has deleted only {} of {} objects, will try again. The first one of them is {}",
+                auto message = fmt::format("The object storage has deleted only {} of {} objects, will try again. The first one of them is {}",
                     removed.size(), step.size(), step.front().remote_path);
+                LOG_WARNING(log, "{}", message);
+                rememberError(std::move(message));
                 return Outcome::Failed;
             }
         }
@@ -326,6 +388,7 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(const Join
         {
             tryLogCurrentException(log, fmt::format("Cannot delete {} objects, will try again. The first one of them is {}",
                 step.size(), step.front().remote_path));
+            rememberError(getCurrentExceptionMessage(/*with_stacktrace=*/ false));
             return Outcome::Failed;
         }
         step.clear();
@@ -437,6 +500,53 @@ bool SharedMergeTreeCleaner::removeOldTokens(const Joined & current)
     return true;
 }
 
+bool SharedMergeTreeCleaner::removeVoidRanges(const Joined & current)
+{
+    bool must_check = false;
+    TokenNodes known;
+    {
+        std::lock_guard lock(mutex);
+        must_check = must_check_ranges;
+        known = range_tokens;
+    }
+    if (!must_check)
+    {
+        SharedMergeTreeKeeper::TokenHashes hashes;
+        for (const auto & node : known)
+            hashes.push_back(node.hash);
+        const auto existing = current.table->readTokenNodes(*current.keeper, hashes);
+        /// Whoever removes a token looks at the ranges afterwards, and so does the next round after any entry.
+        if (std::ranges::equal(existing, known, {}, &SharedMergeTreeKeeper::TokenNode::czxid, &SharedMergeTreeKeeper::TokenNode::czxid))
+            return true;
+    }
+
+    checkStopped();
+    const auto lease = takeLease(current);
+    if (!lease)
+        return false;
+    SCOPE_EXIT({ giveUpLease(current, *lease); });
+
+    {
+        std::lock_guard lock(mutex);
+        /// Before the ranges are read, so that an entry that is applied meanwhile sets it again.
+        must_check_ranges = false;
+    }
+    bool is_done = false;
+    SCOPE_EXIT({
+        if (is_done)
+            return;
+        std::lock_guard lock(mutex);
+        must_check_ranges = true;
+    });
+    auto result = current.table->removeVoidRanges(*current.keeper, current.epoch, [this] { checkStopped(); });
+    if (result.removed)
+        LOG_DEBUG(log, "Removed {} void ranges, {} are left", result.removed, result.last_tokens.size());
+    std::lock_guard lock(mutex);
+    range_tokens = std::move(result.last_tokens);
+    is_done = result.is_finished;
+    return is_done;
+}
+
 SharedMergeTreeCleaner::TokenNodes SharedMergeTreeCleaner::findExisting(const Joined & current, TokenNodes nodes)
 {
     if (nodes.empty())
@@ -498,6 +608,7 @@ std::optional<SharedMergeTreeCleaner::Lease> SharedMergeTreeCleaner::takeLease(c
         return {};
     if (lease->is_own)
     {
+        had_lease = true;
         observed_lease.reset();
         return lease;
     }
