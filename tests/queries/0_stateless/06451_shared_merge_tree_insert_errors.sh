@@ -67,10 +67,16 @@ sql "SELECT k FROM r2 ORDER BY k"
 
 echo "-- the next insert works, also after a new join"
 sql "INSERT INTO r1 VALUES (7)"
-# `ATTACH` destroys the detached table, which warns that the outcome of its two commits is still unknown.
-for statement in DETACH ATTACH; do
-    $CLICKHOUSE_CLIENT --send_logs_level fatal -q "$statement TABLE r1" 2>&1
+# As long as an outcome is unknown, the replica holds back its position. After that the object of the part that was not inserted is
+# gone, and nobody could delete it after a new join.
+epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/members' AND name = '1'")
+for _ in {1..600}; do
+    [[ $(sql "SELECT extract(value, 'applied: ([0-9-]*)') = (SELECT toString(toUInt64(max(substring(name, 5)))) FROM system.zookeeper WHERE path = '$path/log')
+        FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'position'") == 1 ]] && break
+    sleep 0.1
 done
+sql "DETACH TABLE r1"
+sql "ATTACH TABLE r1"
 sql "INSERT INTO r1 VALUES (9)"
 sql "SELECT k FROM r1 ORDER BY k"
 
