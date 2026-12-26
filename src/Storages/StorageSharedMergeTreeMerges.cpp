@@ -10,6 +10,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsCollector.h>
+#include <Common/CurrentMetrics.h>
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -24,6 +25,11 @@
 #include <algorithm>
 #include <ranges>
 
+
+namespace CurrentMetrics
+{
+    extern const Metric BackgroundMergesAndMutationsPoolTask;
+}
 
 namespace ProfileEvents
 {
@@ -86,6 +92,23 @@ public:
     }
     PartsRange getPatchesToApplyOnMerge(const PartsRange &) const override { return {}; }
 };
+
+/// With the limits for the size and the memory of a merge. Returns nothing if no merge is allowed at all: for the selector, 0 bytes
+/// would mean that there is no limit.
+std::optional<MergeSelectorApplier> tryMakeMergeSelector(const MergeTreeData & storage, bool aggressive)
+{
+    /// With few free slots in the pool, only small merges are allowed.
+    const auto max_bytes = CompactionStatistics::getMaxSourcePartsBytesForMerge(storage);
+    if (!max_bytes)
+        return {};
+    return std::make_optional<MergeSelectorApplier>(
+        std::vector<MergeConstraint>{
+            {max_bytes, CompactionStatistics::getMaxResultPartRowsCount(storage), CompactionStatistics::getMaxPartsToMergeAtOnceForMemory(storage)}},
+        /*merge_with_ttl_allowed_=*/ false,
+        aggressive,
+        /*range_filter_=*/ nullptr,
+        storage.getStorageID());
+}
 
 std::expected<void, PreformattedMessage> checkNotPostponed(const SharedMergeTreeMergeHints & hints, const String & part_name, UInt64 now)
 {
@@ -354,7 +377,7 @@ bool StorageSharedMergeTree::optimize(
     }
     else
     {
-        /// There is no selector yet, so take the partition with the most parts.
+        /// The usual selector chooses in the partition with the most parts.
         std::map<String, size_t> counts;
         for (const auto & part : updater->getSnapshot().parts)
             ++counts[part.info.getPartitionId()];
@@ -366,13 +389,26 @@ bool StorageSharedMergeTree::optimize(
     /// A part that is not open yet cannot be merged.
     updater->getOpenedParts(check_cancelled, partition_id);
 
-    auto choose_all_parts = [&](const MergeCandidates & candidates)
+    auto choose_parts = [&](const MergeCandidates & candidates) -> std::expected<MergeSelectorChoices, SelectMergeFailure>
     {
+        const auto collector = std::make_shared<SharedMergeTreePartsCollector>(
+            candidates.snapshot,
+            [&](const auto & name, const auto & info) { return candidates.predicate->canUsePartInMerges(name, info); });
+        /// As in `MergeTree`: whoever names a partition wants all of its parts to be merged. Otherwise the limits of merges in the
+        /// background apply, because many small parts can need more memory than the server has.
+        if (!partition)
+        {
+            const auto selector = tryMakeMergeSelector(*this, /*aggressive=*/ true);
+            if (!selector)
+                return std::unexpected(SelectMergeFailure{
+                    .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
+                    .explanation = PreformattedMessage::create("Current value of max_source_parts_bytes is zero"),
+                });
+            return merger_mutator.selectPartsToMerge(collector, candidates.predicate, *selector, PartitionIdsHint{partition_id});
+        }
         return merger_mutator.selectAllPartsToMergeWithinPartition(
             candidates.metadata_snapshot,
-            std::make_shared<SharedMergeTreePartsCollector>(
-                candidates.snapshot,
-                [&](const auto & name, const auto & info) { return candidates.predicate->canUsePartInMerges(name, info); }),
+            collector,
             candidates.predicate,
             partition_id,
             /*force_full_partition_merge=*/ false,
@@ -387,7 +423,7 @@ bool StorageSharedMergeTree::optimize(
         /// Without an assignment, another job was assigned in the partition at the same moment. If it has taken these parts, the
         /// next look says so. What was selected before still has the directory of the new part, so it goes first.
         selected = SharedMergeTreeMergeTask::Selected{};
-        selected = selectMerge(session->getJoined(), partition_id, choose_all_parts, check_cancelled);
+        selected = selectMerge(session->getJoined(), partition_id, choose_parts, check_cancelled);
     } while (selected && !selected->assignment);
     if (!selected)
         return cannot_optimize(selected.error().explanation.text);
@@ -447,22 +483,19 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     /// The merge would be refused by the memory limit, and then its parts would have to wait.
     if (!canEnqueueBackgroundTask())
         return false;
-    /// 0 if all threads for merges are busy.
-    const auto max_bytes = CompactionStatistics::getMaxSourcePartsBytesForMerge(*this);
-    if (!max_bytes)
+    /// Without a free slot the merge could not be started, and until its job is given up, no other replica could take the parts.
+    if (CurrentMetrics::get(CurrentMetrics::BackgroundMergesAndMutationsPoolTask)
+        >= static_cast<CurrentMetrics::Value>(getContext()->getMergeMutateExecutor()->getMaxTasksCount()))
         return false;
     const auto joined = session->tryGetJoined();
     if (!joined)
         return false;
 
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::scheduleDataProcessingJob");
-    const MergeSelectorApplier selector(
-        {{max_bytes, CompactionStatistics::getMaxResultPartRowsCount(*this), CompactionStatistics::getMaxPartsToMergeAtOnceForMemory(*this)}},
-        /*merge_with_ttl_allowed_=*/ false,
-        /*aggressive_=*/ false,
-        /*range_filter_=*/ nullptr,
-        getStorageID());
-    const auto partitions = getPartitionsToMerge(selector);
+    const auto selector = tryMakeMergeSelector(*this, /*aggressive=*/ false);
+    if (!selector)
+        return false;
+    const auto partitions = getPartitionsToMerge(*selector);
     if (partitions.empty())
         return false;
 
@@ -496,7 +529,7 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
                 return merger_mutator.selectPartsToMerge(
                     std::make_shared<SharedMergeTreePartsCollector>(candidates.snapshot, can_use_part),
                     candidates.predicate,
-                    selector,
+                    *selector,
                     PartitionIdsHint{partition_id});
             }, check_cancelled);
 

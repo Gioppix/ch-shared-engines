@@ -1,0 +1,12 @@
+the memory allows two parts
+no_merges	6
+simple	5
+stochastic	5
+a limit of 0 bytes allows no merge
+with a partition there is no limit
+no_merges	1
+simple	1
+stochastic	1
+6	15
+6	15
+6	15
