@@ -160,6 +160,27 @@ public:
     };
     EpochsStatus getEpochsStatus() const;
 
+    /// For `system.virtual_parts`.
+    using PartsSnapshot = SharedMergeTreePartsUpdater::Snapshot;
+    /// The parts at the position of this server. Needs no request.
+    PartsSnapshot getPartsSnapshot() const { return updater->getSnapshot(); }
+
+    struct RunningJobs
+    {
+        struct RunningJob
+        {
+            String partition_id;
+            SharedMergeTree::Job job;
+            /// Empty if the replica has just left the table.
+            String replica;
+        };
+        VectorWithMemoryTracking<RunningJob> jobs;
+        /// Why the jobs are not known.
+        String exception;
+    };
+    /// The merges and mutations of all replicas in these partitions.
+    RunningJobs getRunningJobs(const Strings & partition_ids) const;
+
     /// For `SYSTEM DROP REPLICA`. The first one does not wait and changes nothing. It returns nothing if there is no such replica.
     std::optional<SharedMergeTreeSession::MemberObservation> observeReplica(const String & replica, const QueryStatusPtr & query_status) const;
     /// Returns false if the replica has disappeared since then.

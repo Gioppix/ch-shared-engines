@@ -39,6 +39,7 @@
 #include <Common/FailPoint.h>
 #include <Common/ProfileEventsScope.h>
 #include <Common/Stopwatch.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
@@ -580,6 +581,52 @@ StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() c
         status.server = identity.server;
         status.epoch = res.local_epoch;
     }
+    return res;
+}
+
+StorageSharedMergeTree::RunningJobs StorageSharedMergeTree::getRunningJobs(const Strings & partition_ids) const
+{
+    /// Each partition needs three reads.
+    constexpr size_t partitions_in_one_read = 100;
+
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::getRunningJobs");
+    RunningJobs res;
+    try
+    {
+        /// Throws if the replica is readonly.
+        const auto joined = session->getJoined();
+        const SharedMergeTreeJobs jobs(joined->table);
+        for (size_t start = 0; start < partition_ids.size(); start += partitions_in_one_read)
+        {
+            const size_t end = std::min(start + partitions_in_one_read, partition_ids.size());
+            for (auto & state : jobs.read(*joined->keeper, Strings(partition_ids.begin() + start, partition_ids.begin() + end)))
+                for (auto & listed : state.jobs)
+                    res.jobs.push_back({state.partition, std::move(listed.job), AttemptID::parse(listed.fence_id).epoch});
+        }
+        if (res.jobs.empty())
+            return res;
+
+        UnorderedMapWithMemoryTracking<String, String> names;
+        for (auto & status : joined->table->readReplicas(*joined->keeper, joined->epoch))
+            names.emplace(std::move(status.epoch), std::move(status.replica));
+        for (auto & running : res.jobs)
+        {
+            const auto it = names.find(running.replica);
+            running.replica = it == names.end() ? "" : it->second;
+        }
+        return res;
+    }
+    catch (const Coordination::Exception & e)
+    {
+        res.exception = e.displayText();
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() != ErrorCodes::TABLE_IS_READ_ONLY && !isDamagedRecord(e))
+            throw;
+        res.exception = e.displayText();
+    }
+    res.jobs.clear();
     return res;
 }
 

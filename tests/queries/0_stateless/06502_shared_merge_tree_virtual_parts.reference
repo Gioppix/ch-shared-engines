@@ -1,0 +1,23 @@
+-- parts that cannot be opened
+3
+1	1_0_0_0	10	1	0	1			\N		
+1	1_1_1_0	20	1	0	1			\N		
+2	2_0_0_0	30	1	0	1			\N		
+0
+-- the reason needs SELECT, the rows need SHOW TABLES
+0	0
+3	0
+3	3
+-- open
+60
+1	1_0_0_0	10	1	1	1			\N		
+1	1_1_1_0	20	1	1	1			\N		
+2	2_0_0_0	30	1	1	1			\N		
+-- a merge of the other replica
+1	1_0_0_0	10	1	1	1	merge	1	1	1_0_1_1	
+1	1_0_1_1	\N	\N	0	1	merge	1	1	1_0_1_1	
+1	1_1_1_0	20	1	1	1	merge	1	1	1_0_1_1	
+2	2_0_0_0	30	1	1	1			\N		
+60
+1	1_0_1_1	30	1	1	1			\N		
+2	2_0_0_0	30	1	1	1			\N		

@@ -48,6 +48,12 @@ void checkPath(std::string_view path, int error_code)
 
 }
 
+bool isDamagedRecord(const Exception & e)
+{
+    return e.code() == ErrorCodes::CORRUPTED_DATA || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION
+        || e.code() == ErrorCodes::CANNOT_PARSE_ESCAPE_SEQUENCE;
+}
+
 void checkKeeperPath(std::string_view path)
 {
     checkPath(path, ErrorCodes::BAD_ARGUMENTS);

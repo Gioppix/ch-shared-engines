@@ -805,7 +805,7 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::getSnapshot()
     res.position = position;
     res.parts.reserve(parts.size());
     for (const auto & [info, part] : parts)
-        res.parts.push_back({info, part->record, part->part});
+        res.parts.push_back({info, part->record, part->part, part->part ? nullptr : part->error});
     return res;
 }
 
