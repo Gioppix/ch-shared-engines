@@ -516,34 +516,15 @@ TEST_F(SharedMergeTreeJobsTest, KeeperWithoutMemoryPausesAllTables)
     ASSERT_TRUE(pause->tryStart(start + 120s).run([] { return true; }));
 }
 
-TEST_F(SharedMergeTreeJobsTest, JobsThatMustNotBeWritten)
+/// The rules for inputs and targets are tested with the records.
+TEST_F(SharedMergeTreeJobsTest, WrongJobsAreNotWritten)
 {
-    auto is_valid = [&](const String & type, const Strings & inputs, const String & target)
-    {
-        auto job = makeJob(first, inputs, target);
-        job.type = type;
-        return !SharedMergeTreeJobs::findMistake(job, "all");
-    };
-
-    EXPECT_TRUE(is_valid("merge", {"all_1_1_0", "all_3_4_1"}, "all_1_4_2"));
-    EXPECT_TRUE(is_valid("merge", {"all_1_4_2"}, "all_1_4_3"));
-    EXPECT_TRUE(is_valid("merge", {"all_1_1_0_7", "all_8_8_0"}, "all_1_8_1_7"));
-    EXPECT_TRUE(is_valid("mutate", {"all_1_4_2"}, "all_1_4_2_7"));
-    EXPECT_TRUE(is_valid("mutate", {"all_1_4_2_7"}, "all_1_4_2_9"));
-
-    EXPECT_FALSE(is_valid("merge", {}, "all_1_4_2"));
-    EXPECT_FALSE(is_valid("merge", {"other_1_1_0", "other_2_2_0"}, "other_1_2_1"));
-    EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "all_2_2_0"}, "other_1_2_1"));
-    EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "other_2_2_0"}, "all_1_2_1"));
-    EXPECT_FALSE(is_valid("merge", {"all_2_2_0", "all_1_1_0"}, "all_1_2_1"));
-    EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "all_1_1_0", "all_2_2_0"}, "all_1_2_1"));
-    EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "all_2_2_0"}, "all_0_2_1"));
-    EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "all_2_2_0"}, "all_1_3_1"));
-    EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "all_2_3_1"}, "all_1_3_1"));
-    EXPECT_FALSE(is_valid("merge", {"all_1_1_0_7", "all_8_8_0"}, "all_1_8_1"));
-    EXPECT_FALSE(is_valid("mutate", {"all_1_4_2"}, "all_1_4_3_7"));
-    EXPECT_FALSE(is_valid("mutate", {"all_1_4_2_7"}, "all_1_4_2_7"));
-    EXPECT_FALSE(is_valid("mutate", {"all_1_1_0", "all_2_2_0"}, "all_1_2_0_7"));
+    const Strings parts{insert(), insert()};
+    const auto predicate = read();
+    EXPECT_THROW(assign(first, *predicate, makeJob(first, parts, "all_0_2_1")), Exception);
+    EXPECT_THROW(assign(first, *predicate, makeJob(first, {"other_0_0_0", "other_1_1_0"}, "other_0_1_1")), Exception);
+    EXPECT_TRUE(listJobs().empty());
+    EXPECT_TRUE(assign(first, *predicate, makeJob(first, parts, "all_0_1_1")));
 }
 
 TEST_F(SharedMergeTreeJobsTest, HandedOverJobStays)
@@ -591,6 +572,13 @@ TEST_F(SharedMergeTreeJobsTest, UnreadableJobIsNotFree)
     EXPECT_THROW(read(), Exception);
     zk->remove(path);
     EXPECT_NO_THROW(read());
+    /// A job of another epoch, and a job of another partition.
+    for (const auto & content : {makeJob(first, {"all_0_0_0"}, "all_0_0_1"), makeJob(second, {"other_0_0_0"}, "other_0_0_1")})
+    {
+        zk->create(path, serializeRecord(content), zkutil::CreateMode::Ephemeral);
+        EXPECT_THROW(read(), Exception);
+        zk->remove(path);
+    }
     zk->create(table->jobsPath("all") + "/unknown", "", zkutil::CreateMode::Ephemeral);
     EXPECT_THROW(read(), Exception);
 }
