@@ -38,7 +38,8 @@ function wait_for()
 
 function count_jobs()
 {
-    sql "SELECT value FROM system.events WHERE event = 'SharedMergeTreeMergeMutationAssignmentSuccessful'"
+    # The sum, because there is no row before the first job.
+    sql "SELECT sum(value) FROM system.events WHERE event = 'SharedMergeTreeMergeMutationAssignmentSuccessful'"
 }
 
 # Not from the settings, because a server with little memory makes the pool smaller than they say.
@@ -58,7 +59,8 @@ wait_for "SELECT value = $slots FROM system.metrics WHERE metric = 'BackgroundMe
 
 echo "-- each insert lets the replica look for a merge, but it takes no more jobs"
 for k in {1..5}; do sql "INSERT INTO r1 VALUES (0, $k)"; done
-sql "SELECT 'jobs', count() = $slots FROM system.zookeeper WHERE path = '$path/jobs'"
+paths=$(for ((p = 0; p <= slots + 3; ++p)); do echo -n ", '$path/jobs/$p'"; done)
+sql "SELECT 'jobs', count() = $slots FROM system.zookeeper WHERE path IN (${paths#, })"
 sql "SELECT 'taken', $(count_jobs) - $before = $slots"
 
 echo "-- all parts are merged as soon as there are free slots"
