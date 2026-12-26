@@ -313,19 +313,20 @@ void SharedMergeTreeSession::createOrJoin(
         try
         {
             /// Nobody closes an epoch while its owner is connected, so a closed one needs no wait.
-            std::optional<Int32> inactive_cversion;
+            std::optional<SharedMergeTreeKeeper::Observation> observation;
             if (is_foreign && opened.member_open)
             {
+                const auto timeout_ms = std::max<UInt64>(keeper->getSessionTimeoutMS(), opened.member_session_timeout_ms);
                 LOG_INFO(log, "Replica {} of the table at {} is not connected. Will take its name if it does not connect within {} ms",
-                    identity.replica, identity.table_path, keeper->getSessionTimeoutMS());
-                if (!staysInactive(*keeper, *opened.table, opened.member->epoch, check_cancelled))
+                    identity.replica, identity.table_path, timeout_ms);
+                if (!staysInactive(*keeper, *opened.table, opened.member->epoch, timeout_ms, check_cancelled))
                     throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
                         "Replica {} of the table at {} already exists, and its owner has connected again", identity.replica, identity.table_path);
-                inactive_cversion = opened.member_cversion;
+                observation = opened.observation;
             }
 
             const auto mode = is_foreign ? JoinMode::TakeOverInactive : JoinMode::Create;
-            join(keeper, std::move(opened), mode, inactive_cversion);
+            join(keeper, std::move(opened), mode, observation);
             return;
         }
         catch (const Coordination::Exception & e)
@@ -399,9 +400,9 @@ void SharedMergeTreeSession::createTable(
 }
 
 bool SharedMergeTreeSession::staysInactive(
-    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const std::function<void()> & check_cancelled)
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, UInt64 timeout_ms,
+    const std::function<void()> & check_cancelled)
 {
-    const auto timeout_ms = static_cast<UInt64>(keeper.getSessionTimeoutMS());
     auto event = std::make_shared<Poco::Event>();
     Stopwatch watch;
     for (UInt64 elapsed_ms = 0; elapsed_ms < timeout_ms; elapsed_ms = watch.elapsedMilliseconds())
@@ -415,7 +416,7 @@ bool SharedMergeTreeSession::staysInactive(
 }
 
 void SharedMergeTreeSession::join(
-    const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode, std::optional<Int32> inactive_cversion)
+    const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode, std::optional<SharedMergeTreeKeeper::Observation> observation)
 {
     std::shared_ptr<const SharedMergeTreeKeeper> table = std::move(opened.table);
 
@@ -432,6 +433,7 @@ void SharedMergeTreeSession::join(
     record.server = identity.server;
     record.host = identity.host;
     record.created = time(nullptr);
+    record.session_timeout_ms = keeper->getSessionTimeoutMS();
 
     std::optional<LogEntry> close;
     if (opened.member && opened.member_open)
@@ -459,7 +461,7 @@ void SharedMergeTreeSession::join(
 
     auto result = std::make_shared<Joined>();
     result->keeper = keeper;
-    confirmed = table->join(*keeper, owner, record, mode, close ? &*close : nullptr, inactive_cversion);
+    confirmed = table->join(*keeper, owner, record, mode, close ? &*close : nullptr, observation);
     result->epoch = *confirmed;
     result->table = table;
 
@@ -691,9 +693,9 @@ void SharedMergeTreeSession::removeUnconfirmedLivenessNode(
 }
 
 bool SharedMergeTreeSession::waitForDisconnect(
-    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const std::function<void()> & check_cancelled)
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, UInt64 timeout_ms,
+    const std::function<void()> & check_cancelled)
 {
-    const auto timeout_ms = static_cast<UInt64>(keeper.getSessionTimeoutMS());
     auto event = std::make_shared<Poco::Event>();
     Stopwatch watch;
     while (keeper.exists(table.activePath(epoch), nullptr, event))
@@ -766,7 +768,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
 
     auto keeper = getKeeper();
     bool had_connection = false;
-    std::optional<Int32> inactive_cversion;
+    std::optional<SharedMergeTreeKeeper::Observation> observation;
     size_t retries = 0;
     while (true)
     {
@@ -804,20 +806,21 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             /// this server has the same identity, and dropping the table here must not drop it there. The copy has the name
             /// if the epoch is not the one of the first look, because a name never goes back to an earlier epoch, or if the
             /// owner of the epoch lives. If the epoch was closed, nobody uses it.
-            bool is_copy = !mayTakeBack(epoch) || (opened.member_open && inactive_cversion && inactive_cversion != opened.member_cversion);
-            if (!is_copy && opened.member_open && !inactive_cversion)
+            bool is_copy = !mayTakeBack(epoch) || (opened.member_open && observation && observation != opened.observation);
+            if (!is_copy && opened.member_open && !observation)
             {
+                const auto timeout_ms = std::max<UInt64>(keeper->getSessionTimeoutMS(), opened.member_session_timeout_ms);
                 if (opened.member_active)
                 {
                     /// It can also be the session of this server from before the restart. That one expires and never comes back.
-                    is_copy = std::exchange(had_connection, true) || !waitForDisconnect(*keeper, *opened.table, epoch, check_cancelled);
+                    is_copy = std::exchange(had_connection, true) || !waitForDisconnect(*keeper, *opened.table, epoch, timeout_ms, check_cancelled);
                     if (!is_copy)
                         continue;
                 }
                 else
                 {
-                    is_copy = !staysInactive(*keeper, *opened.table, epoch, check_cancelled);
-                    inactive_cversion = opened.member_cversion;
+                    is_copy = !staysInactive(*keeper, *opened.table, epoch, timeout_ms, check_cancelled);
+                    observation = opened.observation;
                 }
             }
             if (is_copy)
@@ -827,7 +830,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
                 return;
             }
             result = opened.table->dropReplica(
-                *keeper, identity.replica, owner, closeEntry(opened.table->newEpoch(), 0, epoch), DropAuthor::FreshEpoch, inactive_cversion);
+                *keeper, identity.replica, owner, closeEntry(opened.table->newEpoch(), 0, epoch), DropAuthor::FreshEpoch, observation);
         }
 
         switch (result)

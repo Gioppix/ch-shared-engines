@@ -130,10 +130,10 @@ private:
     /// After this the attempt cannot take effect any more, or it already has.
     void resolve(zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const;
     /// Observes an epoch without a connection for one timeout of a session. Returns false as soon as its owner has connected.
-    /// `OpenResult::member_cversion` counts every change of `active`, so the value from before the wait must go into the
-    /// request that follows. An expired session throws, and the whole wait starts again in the next one.
+    /// A brief connection changes the child version. A sign of life without a connection changes the version of `alive`.
+    /// Pass both versions from before the wait into the next request. Start again if the session expires.
     static bool staysInactive(
-        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch,
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, UInt64 timeout_ms,
         const std::function<void()> & check_cancelled);
 
     /// Two processes can have the same identity, for example after a server was copied. If each took the name back from the
@@ -143,13 +143,13 @@ private:
 
     /// Waits for one timeout of a session until the epoch has no connection. Returns false if it still has one then.
     static bool waitForDisconnect(
-        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch,
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, UInt64 timeout_ms,
         const std::function<void()> & check_cancelled);
     String describeOtherOwner(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch) const;
 
     /// Returns why the replica must stay readonly, or nothing if it has joined.
     std::optional<String> attach();
-    void join(const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode, std::optional<Int32> inactive_cversion = {});
+    void join(const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode, std::optional<SharedMergeTreeKeeper::Observation> observation = {});
 
     void run();
     /// The liveness node is removed only together with a check that the epoch is still the one of this process.

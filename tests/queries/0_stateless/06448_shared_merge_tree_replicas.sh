@@ -62,7 +62,7 @@ function close_epoch()
     local value
     value=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/closed_epochs' LIMIT 1")
     keeper "create '$path/t/closed_epochs/$1' '$value'"
-    keeper "rm '$path/t/epochs/$1/active'; rm '$path/t/epochs/$1/position'; rm '$path/t/epochs/$1'"
+    keeper "rm '$path/t/epochs/$1/active'; rm '$path/t/epochs/$1/alive'; rm '$path/t/epochs/$1/position'; rm '$path/t/epochs/$1'"
 }
 
 echo "-- only a replica that is not connected can be dropped"
@@ -151,7 +151,7 @@ function copy_takes_name()
     position=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'position'")
     active=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'active'")
     member=$(sql "SELECT replaceOne(value, '$epoch', '$other') FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1'")
-    keeper "create '$path/t/epochs/$other' '$record'; create '$path/t/epochs/$other/position' '$position'; create '$path/t/epochs/$other/active' '$active'; set '$path/t/members/1' '$member'"
+    keeper "create '$path/t/epochs/$other' '$record'; create '$path/t/epochs/$other/alive' ''; create '$path/t/epochs/$other/position' '$position'; create '$path/t/epochs/$other/active' '$active'; set '$path/t/members/1' '$member'"
     close_epoch "$epoch"
     wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%taken by another process%on the host another-host%' FROM system.replicas WHERE database = currentDatabase()"
 }

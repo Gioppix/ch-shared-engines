@@ -135,12 +135,36 @@ public:
         Int64 epoch_czxid;
     };
 
+    /// Read together before waiting for a replica without an `active` node.
+    struct Observation
+    {
+        Int32 member_cversion;
+        Int32 alive_version;
+        bool operator==(const Observation &) const = default;
+    };
+
     /// A takeover needs the entry that closes the previous epoch. An exception,
     /// including one from the multi-read after joining, does not mean that
     /// `owner.epoch` is closed. Read the name again before attempting another join.
     JoinedEpoch join(
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
-        JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr, std::optional<Int32> inactive_cversion = {}) const;
+        JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr, std::optional<Observation> observation = {}) const;
+
+    /// While waiting to reconnect, send a due sign of life before any request
+    /// that Keeper can refuse for lack of memory. False means the epoch is gone.
+    bool signalLife(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
+    enum class CloseResult
+    {
+        Closed,
+        Gone,
+        Retry,
+    };
+
+    /// For shutdown and `DETACH`, once this epoch will serve no more queries
+    /// or attempts. Keep the member. On `Retry`, check the deadline and pause.
+    CloseResult closeOwnEpoch(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const SharedMergeTree::LogEntry & close) const;
 
     enum class ReconnectResult
     {
@@ -149,7 +173,7 @@ public:
         Retry,
     };
 
-    /// The first operation for this table on a new session. Remain read-only
+    /// After any due sign of life in a new session. Remain read-only
     /// until this session has installed its own `active` node. Serialize calls
     /// per table. Only the newest session may start an attempt, including
     /// after `Retry`. On `Closed`, read the member before considering a join.
@@ -167,7 +191,7 @@ public:
     /// Send once, on the same session that read the name. A retry must build a new multi.
     Coordination::Requests prepareJoin(
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
-        JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr, std::optional<Int32> inactive_cversion = {}) const;
+        JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr, std::optional<Observation> observation = {}) const;
 
     enum class DropResult
     {
@@ -186,8 +210,8 @@ public:
         /// UUIDs, but a copy of the server has the same UUIDs. So a fresh epoch is the author, and a connected owner stays:
         /// the result is `Active`, and nothing has changed.
         ///
-        /// A copy has no connection for a moment if it has lost its session. So an open epoch must have been observed for one
-        /// timeout of a session. `inactive_cversion` is the `OpenResult::member_cversion` from before that.
+        /// Unless the data directory proves that the previous process has stopped,
+        /// pass the observation from before waiting a full session timeout.
         FreshEpoch,
     };
 
@@ -196,7 +220,7 @@ public:
     DropResult dropReplica(
         zkutil::ZooKeeper & keeper, const String & replica, const SharedMergeTree::Replica & owner,
         const SharedMergeTree::LogEntry & close, DropAuthor author = DropAuthor::OwnEpoch,
-        std::optional<Int32> inactive_cversion = {}) const;
+        std::optional<Observation> observation = {}, const std::optional<String> & local_data_directory = {}) const;
 
     /// Complete a drop already committed by the last replica. A cancellation
     /// can interrupt any batch. The next caller starts from the remaining nodes.
@@ -242,6 +266,7 @@ public:
     String jobsPath(const String & partition) const;
     String replicaPath(const String & name) const;
     String activePath(const String & epoch) const;
+    String alivePath(const String & epoch) const;
     String positionPath(const String & epoch) const;
     String markerPath() const;
     String epochPath(const String & epoch) const;
@@ -416,7 +441,8 @@ private:
     LeaveResult leave(
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
         const SharedMergeTree::LogEntry & close, const SharedMergeTree::Replica * owner, const JoinedEpoch * author,
-        DropAuthor drop_author = DropAuthor::FreshEpoch, std::optional<Int32> inactive_cversion = {}) const;
+        DropAuthor drop_author = DropAuthor::FreshEpoch, std::optional<Observation> observation = {},
+        const std::optional<String> & local_data_directory = {}) const;
 
     Int64 partitionBase(
         ZooKeeperWithFaultInjection & client, zkutil::ZooKeeper & session, const JoinedEpoch & joined, const String & partition) const;
@@ -436,8 +462,10 @@ struct SharedMergeTreeKeeper::OpenResult
     std::optional<SharedMergeTree::Replica> member;
     bool member_open = false;
     bool member_active = false;
-    /// The child version of the open epoch, for the wait before a takeover.
-    Int32 member_cversion = -1;
+    /// Present only for an open epoch.
+    std::optional<Observation> observation;
+    std::optional<String> member_data_directory;
+    UInt64 member_session_timeout_ms = 0;
     String metadata;
     String columns;
     Int32 metadata_version = 0;
