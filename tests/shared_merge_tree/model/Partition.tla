@@ -47,11 +47,13 @@ Allocate ==
 Insert(i) ==
     /\ i \in locks \cap Attempts
     /\ locks' = locks \ {i}
-    /\ IF token = 0 \/ token \in void
+    \* A successful retry must contribute a row unless a row from an
+    \* earlier attempt is still present in the independent history.
+    /\ expected' = IF expected \cap Attempts = {} THEN expected \cup {i} ELSE expected
+    /\ IF token = 0 \/ (token \in void /\ Fault # "IgnoreVoid")
        THEN /\ parts' = parts \cup {Single(i)}
             /\ token' = i
-            /\ expected' = expected \cup {i}
-       ELSE UNCHANGED <<parts, token, expected>>
+       ELSE UNCHANGED <<parts, token>>
     /\ UNCHANGED <<staleMerge, next, plans, void, cleaning, merging, detached, droppedThrough>>
 
 Cancel(i, w) ==
