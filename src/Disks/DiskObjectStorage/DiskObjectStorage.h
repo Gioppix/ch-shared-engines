@@ -49,8 +49,10 @@ public:
     DiskTransactionPtr createTransaction() override;
 
     /// A shallow copy of this disk with a fresh writable in-memory metadata storage;
-    /// everything else is shared, no background threads are started.
-    DiskObjectStoragePtr wrapWithMemoryMetadata();
+    /// everything else is shared, no background threads are started. The keys of new blobs come from
+    /// `object_key_for_path`, or from the key generator of this disk if the function is empty.
+    using ObjectKeyForPathFunction = std::function<ObjectStorageKey(const std::string & path)>;
+    DiskObjectStoragePtr wrapWithMemoryMetadata(ObjectKeyForPathFunction object_key_for_path = {});
 
     DataSourceDescription getDataSourceDescription() const override;
 

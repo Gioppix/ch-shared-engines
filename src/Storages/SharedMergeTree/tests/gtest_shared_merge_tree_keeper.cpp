@@ -188,6 +188,29 @@ TEST_F(SharedMergeTreeKeeperTest, CreateJoinInsert)
     EXPECT_EQ(allocate()->blockNumber(), 1);
 }
 
+TEST_F(SharedMergeTreeKeeperTest, InsertOptimizedBlock)
+{
+    auto insert = allocate();
+    auto change = insertEntry(insert->blockNumber());
+    auto & part = change.added.front().part;
+    part.name = "all_0_0_1";
+    EXPECT_EQ(insert->commit(change, 0), 1);
+    EXPECT_EQ(zk->get("/t/parts/all_0_0_1"), serializeRecord(part));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, InsertRequiresExactBlock)
+{
+    auto insert = allocate();
+    auto change = insertEntry(insert->blockNumber());
+    for (const auto * name : {"other_0_0_1", "all_0_1_1", "all_1_1_1", "all_0_0_2", "all_0_0_0_1"})
+    {
+        change.added.front().part.name = name;
+        EXPECT_THROW(insert->commit(change, 0), Exception);
+        EXPECT_TRUE(zk->exists(insert->fencePath()));
+        EXPECT_FALSE(insert->mayBeCommitted());
+    }
+}
+
 TEST_F(SharedMergeTreeKeeperTest, PartitionAndJobsStartTogether)
 {
     Coordination::Stat blocks;

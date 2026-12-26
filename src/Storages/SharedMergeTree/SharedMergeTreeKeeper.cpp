@@ -979,12 +979,16 @@ Int64 SharedMergeTreeKeeper::Insert::commit(const LogEntry & entry, Int64 applie
 {
     if (state != State::Allocated || applied < -1)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid SharedMergeTree insert state or floor");
-    auto data = serializeRecord(entry);
-    if (entry.type != "insert" || entry.epoch != joined.epoch || !entry.tokens.empty())
+    if (entry.type != "insert" || entry.epoch != joined.epoch || entry.added.size() != 1 || !entry.tokens.empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an insert without deduplication for {}", epoch_path);
     const auto & part = entry.added.front().part;
-    if (part.name != MergeTreePartInfo(partition, block, block, 0).getPartNameV1() || !part.deps.empty())
+    /// With `optimize_on_insert`, `MergeTreeDataWriter` can merge the block
+    /// into a level-one part before it receives its block number.
+    auto info = MergeTreePartInfo::fromPartName(part.name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
+    if (info.getPartitionId() != partition || info.min_block != block || info.max_block != block || info.level > 1 || info.mutation
+        || !part.deps.empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Part {} does not match the insert fence {}", part.name, fence);
+    auto data = serializeRecord(entry);
     part.checkOwnKeys(incarnation, shards);
 
     auto table = zkutil::parentZooKeeperPath(marker);

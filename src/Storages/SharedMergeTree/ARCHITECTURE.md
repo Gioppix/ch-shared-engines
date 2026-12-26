@@ -139,8 +139,8 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/log/log-<seq>` | persistent sequential | one entry for each commit |
 | `T/block_numbers/<partition>` | persistent, never deleted | `base` (0, except after a recovery) and `void`, a list of block ranges whose rows were removed by a statement |
 | `T/block_numbers/<partition>/block-<n>` | ephemeral sequential | fence of an insert, a mutation or a partition operation |
-| `T/jobs/<partition>` | persistent, never deleted | its version serializes assignment |
-| `T/jobs/<partition>/<fence id>` | ephemeral | fence of a merge or part mutation: `{uid, target, inputs, replica}` |
+| `T/jobs/<partition>` | persistent, never deleted | its version serializes assignment. Created together with `block_numbers/<partition>`, by the first multi that needs the partition |
+| `T/jobs/<partition>/<fence id>` | ephemeral | fence of a merge or part mutation: `{type, uid, target, inputs, created}`. The replica follows from the epoch in the fence id |
 | `T/attempts/<fence id>` | ephemeral | fence of any other commit |
 | `T/mutations` | persistent, never deleted | `next`: the id of the next mutation |
 | `T/mutations/<n>` | persistent | as in `ReplicatedMergeTree`. `<n>` has 10 digits, but it is not a sequential node, see section 7 |
@@ -304,7 +304,7 @@ A large multi delays every other client of the same Keeper. Measured on 2026-12-
 
 ### Mutations and `ALTER`
 
-The entry in `mutations` holds a block number for each affected partition, allocated under fences as in `ReplicatedMergeTree`, and every create of a mutation sets `mutations` at the version that was read. The id is taken from the content of `mutations` and written by the same multi. A sequential node would get its id only during the commit, and the log entry could not contain it. Both commits also append a log entry. Every replica therefore applies parts, schema and mutations in one order, and a part never becomes visible before the schema it was written with.
+The entry in `mutations` holds a block number for each affected partition, allocated under fences as in `ReplicatedMergeTree`, and every create of a mutation sets `mutations` at the version that was read. **The order is fixed:** read `mutations` with its version, *then* allocate the block numbers, then send the multi. If the version has changed, release the block numbers and start again with new ones. So a mutation with a lower block number is never committed after one with a higher number, and none can appear below a mutation that is known already. With the version read after the allocation, a part could be mutated to 12 while mutation 11 is still being created, and 11 would be skipped for good. The id is taken from the content of `mutations` and written by the same multi. A sequential node would get its id only during the commit, and the log entry could not contain it. Both commits also append a log entry. Every replica therefore applies parts, schema and mutations in one order, and a part never becomes visible before the schema it was written with.
 
 A mutation is done when no live part and no fence below its number is left in the affected partitions. A part that cannot be opened keeps it unfinished, and `system.mutations` then names the part and the error, as a query does. Each part is mutated once for the whole table, so functions that are not deterministic are allowed.
 
@@ -418,9 +418,13 @@ So one unreadable part costs the queries that need it, and nothing else.
 
 - *It succeeded:* go on with the join.
 - *The server refused it:* the table of this incarnation will never exist. Delete the object, remove the fence, and look at the path again with a new incarnation.
-- *The reply was lost:* never send it again, but resolve it, in a new session. Remove the fence. If that succeeds, a multi that is still on its way can never be committed. If the fence is gone, `sync`, and read `<root>/tables/<incarnation>` and `<root>/dropped_tables/<incarnation>` in one multi-read. If one of them exists, the table was created: look at the path, with the proof of identity as always. Otherwise go on with a new incarnation. **The object stays in all cases of this kind.**
+- *The reply was lost:* never send it again, but resolve it, in a new session. Remove the fence.
+  - That succeeds: a multi that is still on its way can never be committed any more. The registries do not have to be read. This says nothing about the past: after a restored snapshot, the fence can be back although the multi was committed once.
+  - The fence is gone: `sync`, and read `<root>/tables/<incarnation>` and `<root>/dropped_tables/<incarnation>` in one multi-read. If one of them exists, the table was created: look at the path, with the proof of identity as always. If there is none, no registration was found, and a multi that is still on its way can never be committed either, because its fence is gone. The table may still have existed: during a long pause another replica can have joined it, dropped it, and cleaned it up completely.
 
-**The object is deleted only after a definite refusal.** Then no proofs of section 10 are needed, like for the blobs of a discarded attempt: nobody else has this incarnation, nothing else can exist under it, and it is never used again. After a lost reply, Keeper alone is not enough to prove that the table never existed. The multi may have been committed, another replica may have joined and turned recovery on, and then Keeper came back with an older snapshot. The object is what a recovery needs to find this table. What stays behind is one small object, which an audit reports as "unfinished `CREATE`" (section 7) if nothing else exists under the incarnation. A crash can leave the same.
+  Without a table, start the whole search of the path again, the one in the recovery index included, and take a new incarnation. **The object stays in all these cases.**
+
+**The object is deleted only after a definite refusal, or if the multi was never sent**, for example because the path was taken after the last look. The code sets a mark directly before it sends the multi, and an exception before that mark counts as never sent. Then no proofs of section 10 are needed, like for the blobs of a discarded attempt: nobody else has this incarnation, nothing else can exist under it, and it is never used again. After a lost reply, Keeper alone is not enough to prove that the table never existed. The multi may have been committed, another replica may have joined and turned recovery on, and then Keeper came back with an older snapshot. The object is what a recovery needs to find this table. What stays behind is one small object, which an audit reports as "unfinished `CREATE`" (section 7) if nothing else exists under the incarnation. A crash can leave the same. Nothing removes these objects, so such notes do not go away. The documentation of the audit has to say so.
 
 If the reply to step 1 is lost, nothing was written yet: the process starts again, and the unknown node disappears with its session. The reservation of a recovery uses the same kind of fence, but is resolved in its own way (`RECOVERY.md`).
 
@@ -456,7 +460,7 @@ All in one session. If the session changes, start again.
    - The same table on the same server (server and table UUID are equal, and the UUID is not zeros), after a restart or `ATTACH`: always. An `active` node left by the earlier process is then removed in the same multi.
    - Anyone else, only by `CREATE`, for example a new server with an empty disk that replaces one that is gone:
      - `active` exists: fail at once with `REPLICA_ALREADY_EXISTS`. Usually this is a second table with the same path and name. The message names the server and says that `CREATE` can be repeated one session timeout after it is gone.
-     - No `active`, and the epoch is open: wait for one session timeout, observed within one live session, so that an owner can reconnect. If `active` appears or the node of the name changes, fail like above. The multi of the join checks that the `cversion` of `epochs/<e>` is still the one from the beginning of the wait, as in section 10. So a short reconnect that no read has seen counts as well.
+     - No `active`, and the epoch is open: wait for one session timeout, observed within one live session, so that an owner can reconnect. Then read the name again. If it still names the same epoch, take it, also if a cleaner has proven that epoch closed meanwhile. If it names another epoch, open or closed, somebody else has taken the name during the wait: fail like above, as if `active` had appeared. If the name is gone, for example after `SYSTEM DROP REPLICA`, it is unused, and the join creates it. If the epoch is still open, the multi of the join checks that the `cversion` of `epochs/<e>` is the one from the beginning of the wait, as in section 10. So a short reconnect that no read has seen counts as well.
      - The epoch is proven closed: take the name at once. A name is left with a closed epoch only after a cleaner has seen no `active` for the whole cutoff. Waiting again would prove nothing new.
 
    Whoever takes a name whose epoch is **closed** compares `czxid` and `version` of `members/<replica>` with `CheckStat` in the same multi. If the epoch is open, removing it already has this effect. So if two servers take the same name at the same time, exactly one succeeds.
@@ -491,13 +495,15 @@ Every replica selects work **for itself** when it has a free slot. No coordinato
 
 The order of these steps matters. It is the order of `ReplicatedMergeTreeZooKeeperMergePredicate`, whose proof is in `DistributedMergePredicate`.
 
-1. Apply the log to the head and keep this part set as `before`.
-2. Read the version of `jobs/<partition>`, then its jobs, then the fences in `block_numbers/<partition>`, as block numbers with the base added.
-3. Apply the log to the head again. This part set is `now`.
-4. Select with the existing selectors and `DistributedMergePredicate`. Only parts that are in `before` **and** in `now` are candidates. Inputs of listed jobs count as taken. A range is refused if a fence or a part of `now` lies in a gap of it.
+1. Keep the current part set as `before`. It does not have to be at the head, but it has to come from log entries that were read **in this session**. After a new session, apply the log once first.
+2. In **one multi-read**: list `jobs/<partition>`, whose stat has the version, and `block_numbers/<partition>` with its `base`. This gives the version, the jobs and the fences, as block numbers with the base added, from one state. The content of jobs that are not known yet is read afterwards, but **before step 3**. A job never changes, and its id never recurs. If it is gone by then, it has ended: its result is in `now`, or its inputs are free. That is only true in this order. Read after step 3, a job could end in between, and its inputs would look free although its result is not in `now` yet. The commit would still refuse, but the merge would be done for nothing.
+3. Apply the log to the head. This part set is `now`.
+4. Select with the existing selectors and `DistributedMergePredicate`. Only parts that are in `before` **and** in `now` are candidates. Inputs of listed jobs count as taken, through a map from each input to its `target`. The targets are **not** added to the part set: a job from step 2 can end and be overtaken by another commit before step 3, and then its target would intersect a live part. A range is refused if a fence or a part of `now` lies in a gap of it.
 5. One multi: check `epochs/<e>`, `set jobs/<partition>` at the version from step 2 and `create jobs/<partition>/<fence id>`.
 
-Without step 1, two blocks could be allocated after the fences were listed, and the higher one could become a candidate in step 3 while the lower one is still open and invisible.
+**Steps 1 to 3 run in one session**, on the connection that also applied the log. If it changes, start again. The proof needs that the fences are not older than `before`, and `now` not older than the fences. Two connections to different Keeper nodes do not guarantee that. Only the order counts, not the age, so no `sync` is needed.
+
+Without step 1, two blocks could be allocated after the fences were listed, and the higher one could become a candidate in step 3 while the lower one is still open and invisible. An older `before` is never wrong, it only leaves out parts that arrived just now. They become candidates one selection later. `ReplicatedMergeTree` does the same.
 
 Two replicas that choose overlapping inputs also conflict on the version, so only one assignment succeeds. Two things protect the data, and the reservation is neither of them: the commit removes its **exact inputs**, and the **gap check** in step 4 proves that no block can appear later inside the merged range. A gap that was free once stays free, since new blocks get higher numbers. The reservation only avoids duplicate work.
 
@@ -505,6 +511,17 @@ Two replicas that choose overlapping inputs also conflict on the version, so onl
 - **A worker that only lost its session** keeps working. If it already sent its commit, it first resolves that outcome (section 6). Only when the commit is proven absent does it take a new fence with a new id, in the same way as above, if its inputs are still live and free. The uid and its blobs stay the same. A long merge survives a short Keeper outage.
 - **Contention.** Replicas try partitions and block ranges in the order of a rendezvous hash. `shared_merge_tree_max_replicas_to_merge_parts_for_each_parts_range` limits how many compete for the same range.
 - `shared_merge_tree_disable_merges_and_mutations_assignment` stops background assignment. `OPTIMIZE` still works.
+- **The owner of a job can be unknown.** The job lives as long as its session, and that can be longer than its epoch. System tables then show no replica. Its inputs count as taken all the same, as long as the node exists.
+
+### Assigning the mutation of a part
+
+The mutation of one part uses the same steps, but the gap check says nothing here, because there is only one source. Without further checks a **lightweight update** could be lost: part 10 is there, an `UPDATE` holds block 11 and has not committed yet, and mutation 12 is committed. A job that builds version 12 now does not see patch 11. The result has a higher version than the patch, so nobody ever applies it, and the exact inputs and the version of `jobs/<partition>` do not notice anything. So let `m` be the version that the job wants to produce:
+
+1. Every mutation that the job applies has to be known in `before`, and still be there in `now` (not killed). Then each update with a number below it was allocated before step 2, so it is still in the list of fences, or its patch part is in `now`, or it will never exist.
+2. No fence from step 2 with the operation `Update` or `Unknown` may lie between the first block of the source and `m`. Otherwise use the last mutation below that fence as `m`, or wait.
+3. The job applies the patch parts of `now` that concern the source and are below `m`. They are applied before the commands of the mutations. So one job must not contain mutations on both sides of a patch: `m` ends before the first patch that lies above one of its mutations.
+
+Checks 1 and 2 are both needed, each alone misses updates. `StorageMergeTree::selectPartsToMutate` and `ReplicatedMergeTreeQueue::havePendingPatchPartsForMutation` do the same for their engines. Before M11 there are no updates, but M9 builds the selection with these checks from the start.
 
 ## 10. Garbage collection
 
@@ -541,7 +558,7 @@ A `retired` node is checked again later. When its last reference is gone, its ui
 
 **The newest entry always stays**, also when it has removed records and they are reclaimable, because joining needs the head. If such an entry stays the newest, the cleaner appends an empty entry and then processes it.
 
-**Deleting carefully.** A bulk delete can report success and still fail for single keys, so the result of each key in its response is checked before the record goes. No extra request is needed. Incomplete listings delete nothing. A table deletes at most a set number of objects for each period, and an unusual volume raises an alert. The runbook recommends bucket versioning with a short retention, as a net under bugs of the engine itself.
+**Deleting carefully.** The object storage of a disk with a cache removes only its cache entry and reports success (`CachedObjectStorage::removeObjectsIfExist`). The object itself stays. So the one function that deletes goes through all layers down to the base storage, like `DiskObjectStorageTransaction::undo`, and **only the answer of the base storage counts**. A bulk delete can report success and still fail for single keys, so the result of each key in its response is checked before the record goes. No extra request is needed. Incomplete listings delete nothing. A table deletes at most a set number of objects for each period, and an unusual volume raises an alert. The runbook recommends bucket versioning with a short retention, as a net under bugs of the engine itself.
 
 **Order of position writes.** Each write contains the applied position, the floors, `in_use` and the marks **of one moment**, taken under one lock. Otherwise an entry applied in between could be published as applied without its part being in `in_use`. Each write is a multi: the check of the own `epochs/<e>` by its `czxid` (rule P0), and a `set` of `position` at the version of the last write the replica knows, never an unconditional one. After a lost answer, the replica reads both nodes in its new session after `sync`, and writes only then, at the version it has read, and only if `epochs/<e>` still has the `czxid` it has known since the join. So a delayed write of an earlier session cannot replace a newer one. Blobs would not be in danger: if the older write lacks a needed entry in `in_use`, its `applied` is below that entry, since both are from one moment. But the position would go back below entries that were trimmed because of the newer one (I13), `in_use` could name an entry that does not exist any more, and the next comparison with the last confirmed write would report lost writes of Keeper. **For the blobs, taking all values at one moment is what counts** (I1). The version alone would not be enough after the path was given up.
 
@@ -719,9 +736,9 @@ Each item is one or a few pull requests, leaves `master` working, and brings its
 | M3 | S | **Thin slice:** create, join with an epoch, insert, select on a second replica, `SYSTEM SYNC REPLICA`, restart, drop. Unopened parts, small files in the entry, one `GET` to open a part. No merges, no deduplication. Packed parts only. An unknown outcome throws and keeps the blobs. **Nothing is deleted:** `DROP TABLE` only registers the table in `<root>/dropped_tables` | M1, M2 |
 | M4 | S | **Model.** Sessions and faults: readonly state, reconnecting, resolving unknown outcomes, fences and discards, failpoints at every step | M3 |
 | M5 | S | Deduplication, sync and async | M4 |
-| M6 | B | Jobs, merges, `OPTIMIZE`, TTL | M4 |
+| M6 | B | Jobs, merges, `OPTIMIZE`, TTL. Full storage for merged parts, with own blobs only | M4 |
 | M7 | C | **Model.** Positions, cleaning, closing epochs, the check for lost writes, sweeps, dropped tables. Tested with real merges | M4, M6, **gate** |
-| M8 | C | References: full storage, hard links in mutations | M7 |
+| M8 | C | References between parts, hard links in mutations | M7 |
 | M9 | B | `ALTER`, mutations, lightweight deletes, `KILL MUTATION` | M6; full parts are copied until M8 |
 | M10 | C | **Model.** Partition operations: drop, truncate, detach, attach, then replace and move between tables | M8 |
 | M15 | C | Recovery after loss of Keeper, and joining from the same objects | `RECOVERY.md` merged, M7, M8, M10, **gate** |
@@ -773,15 +790,16 @@ Recovery needs some things in the layout from the first format version on, becau
 
 ## 20. Formats
 
-Text, in the style of the log entries of `ReplicatedMergeTree`: the first line is `format version: 1`, then one `key: value` for each line. Strings are escaped as in `TSV`. Binary values are lower-case hex. An unknown key is an error unless it starts with `x-`; those are kept as they are. They follow the same rules as all others: fields separated by one tab, each a string escaped as below. So a raw control character such as CR or NUL makes the record invalid, in every line and for every reader. This section is version 1. Changes after M2 is merged need a new version.
+Text, in the style of the log entries of `ReplicatedMergeTree`: the first line is `format version: 1`, then one `key: value` for each line. Strings are escaped as in `TSV`. Binary values are lower-case hex. An unknown key is an error unless it starts with `x-`; those are kept as they are. Such a key matches `^x-[a-z0-9]([a-z0-9 -]*[a-z0-9])?$`, that is, lower-case letters, digits, hyphens and spaces, ending with a letter or digit. Any other key is an error. The values follow the same rules as all others: fields separated by one tab, each a string escaped as below. So the escaping has one form for every line and every reader, see below. This section is version 1. Changes after M2 is merged need a new version.
 
 **Rules for a parser**
 
 - A line is split at the first `": "`. A value with several fields separates them by one tab. Since strings are escaped, a raw tab or newline is always a separator.
 - Every line ends with a newline, also the last one. A record that does not end with a newline is invalid, which detects a cut record.
 - An empty line only ends a nested record. Keys may come in any order, except that a nested record follows its `add` or `detach` line directly. Writers use the order of the tables below.
-- Strings are escaped by `writeEscapedString`. Integers are decimal, without sign or leading zeros. Only `applied` can be -1. Counters are `UInt64`. Sequence numbers, block numbers and times are `Int64`.
-- A repeated key is a list in the order of the lines. A list without lines is empty.
+- Strings are escaped by `writeEscapedString`. It escapes exactly eight bytes: backspace, form feed, LF, CR, tab, NUL, backslash and the single quote. **All other bytes stay as they are**, other control characters included, because `small files` contain arbitrary bytes. A field is valid only if decoding it and escaping it again gives the same bytes. So none of the eight can appear unescaped inside a field, and no other escape sequence is accepted, for example `\x01` or `\N`. The bytes after the empty line of a manifest object are not escaped at all.
+- Integers are decimal, without sign or leading zeros. Only `applied` can be -1. Counters are `UInt64`. Sequence numbers, block numbers and times are `Int64`.
+- A repeated key is a list in the order of the lines. A list without lines is empty. Where the list is a set, a duplicate makes the record invalid: closed epochs, `cleaning`, inputs of a job, `in use`, features, forgotten mutations, and tokens. Void ranges are no set, they may touch and overlap.
 - A missing required key, a second line for a key that is not a list, or an unknown version makes the record invalid. An invalid or unreadable record makes an audit incomplete. It never counts as "no reference".
 - A uid matches `^[0-9a-f]{32}-[iumc](0|[1-9][0-9]*)$`. A fence id has the kind `f`. Each kind of an epoch has its own counter.
 
@@ -798,7 +816,7 @@ Text, in the style of the log entries of `ReplicatedMergeTree`: the first line i
 | Key | Value |
 |---|---|
 | `uid` | `<epoch>-<kind><counter>`, the epoch as 32 hex digits |
-| `name` | part name; in `detached` the original name |
+| `name` | part name; in `detached` the original name. **Every part name in any record** has the form `<partition id>_<first block>_<last block>_<level>`, with `_<mutation>` if it was mutated, and parsing it and writing it again gives the same bytes. The numbers are decimal without leading zeros, the first block is not above the last one, the last one is at most `MAX_BLOCK_NUMBER`, and the level is below `MAX_LEVEL`, which is only for ranges. **`<mutation>` is not the id of the mutation**, but the block number that the mutation has in this partition (section 7). So it fits like any block number. It is never 0, and it can be below the last block, after a merge with a newer part. The partition id is not empty and has only ASCII letters, digits and hyphens. `MergeTreePartInfo::tryParsePartName` alone is not enough, since it accepts any character before the first underscore |
 | `rows`, `bytes`, `uncompressed bytes` | integers |
 | `metadata version` | version of the schema it was written with |
 | `partition` | the bytes of `partition.dat`, as hex |
@@ -893,7 +911,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `closed_epochs` | repeated `epoch`, empty at first |
 | `closed_epochs/<e>` | `created` |
 | `epochs/<e>/position` | `writes` (raised by each write, starts at 0), `applied`, repeated `in use` (sequence number), `resolved` (four fields, as in log entries) |
-| `members/<name>` | `epoch` (the last one, open or closed), `server`, `table uuid` (never zeros. A record with zeros names nobody) |
+| `members/<name>` | `epoch` (the last one, open or closed), `server`, `table uuid` (never zeros, such a record is invalid) |
 | `deduplication_hashes/<hash>` | `name` (part), `uid`, `block` |
 | `jobs/<partition>`, `epochs`, `parts`, `log`, `members`, `detached`, `retired`, `attempts`, `block_numbers` | empty |
 | `jobs/<partition>/<fence id>` | `type` (`merge` or `mutate`), `uid`, `target` (part name), repeated `input` (part name), `created` |
