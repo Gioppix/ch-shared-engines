@@ -172,16 +172,31 @@ public:
     enum class DropResult
     {
         NotOwner,
+        Active,
         Retry,
         Left,
         Dropping,
     };
 
-    /// An empty `owner.epoch` is only for resuming a local drop after restart.
+    enum class DropAuthor
+    {
+        /// This process has created the epoch or has tried to, so the epoch closes itself, and `active` is removed with it.
+        OwnEpoch,
+        /// A process that resumes a local drop after a restart does not know its epoch. It has found this one with its own
+        /// UUIDs, but a copy of the server has the same UUIDs. So a fresh epoch is the author, and a connected owner stays:
+        /// the result is `Active`, and nothing has changed.
+        ///
+        /// A copy has no connection for a moment if it has lost its session. So an open epoch must have been observed for one
+        /// timeout of a session. `inactive_cversion` is the `OpenResult::member_cversion` from before that.
+        FreshEpoch,
+    };
+
+    /// Only the epoch in `owner` leaves. If the name has another one, the result is `NotOwner`.
     /// On `Retry` the caller must check cancellation and start again from the reads.
     DropResult dropReplica(
         zkutil::ZooKeeper & keeper, const String & replica, const SharedMergeTree::Replica & owner,
-        const SharedMergeTree::LogEntry & close) const;
+        const SharedMergeTree::LogEntry & close, DropAuthor author = DropAuthor::OwnEpoch,
+        std::optional<Int32> inactive_cversion = {}) const;
 
     /// Complete a drop already committed by the last replica. A cancellation
     /// can interrupt any batch. The next caller starts from the remaining nodes.
@@ -400,7 +415,8 @@ private:
 
     LeaveResult leave(
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
-        const SharedMergeTree::LogEntry & close, const SharedMergeTree::Replica * owner, const JoinedEpoch * author) const;
+        const SharedMergeTree::LogEntry & close, const SharedMergeTree::Replica * owner, const JoinedEpoch * author,
+        DropAuthor drop_author = DropAuthor::FreshEpoch, std::optional<Int32> inactive_cversion = {}) const;
 
     Int64 partitionBase(ZooKeeperWithFaultInjection & client, const JoinedEpoch & joined, const String & partition) const;
 

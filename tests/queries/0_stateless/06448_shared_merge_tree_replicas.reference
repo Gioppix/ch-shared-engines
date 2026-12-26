@@ -1,0 +1,53 @@
+-- only a replica that is not connected can be dropped
+(TABLE_WAS_NOT_DROPPED)
+(TABLE_WAS_NOT_DROPPED)
+r1	0	2	2	
+r2	0	2	2	
+r1	0	1	1	
+-- the name is taken again while SYSTEM DROP REPLICA runs
+(TABLE_WAS_NOT_DROPPED)
+r3	0	2	2
+-- the dropped replica stays readonly, and can be created again
+r1	0	1	1	
+r2	1	0	0	The name 2 was removed from the table at /clickhouse/tables/default/t. To join again, drop this table and create it again. No data is copied
+(TABLE_IS_READ_ONLY)
+r1	0
+r2	0
+r1	0	2	2	
+r2	0	2	2	
+-- the table was dropped while a replica was detached
+r2	1	0	0	There is no table at /clickhouse/tables/default/t in Keeper. Nothing is created there, because Keeper can have lost its data
+-- another table at the same path
+r1	0	0
+r2	1	1
+r1	0	1	1	
+-- another table takes the name of a replica that is gone
+r2	0	1	1	
+r1	1	1
+r2	0	0
+-- the session ends, and the replica joins again
+r1	0	1	1	
+-- the epoch of a running replica was closed, but the name still has it, so the replica joins again
+r1	0	1	1	
+-- a copy of the server has taken the name, so the replica does not take it back
+-- after a restart it does
+r1	0	1	1	
+-- if the table is dropped where the name was lost, it stays for the copy
+1
+r2	0	2	2	
+r2	0	1	1	
+-- an epoch belongs to no name: the drop names it, and goes on when it is removed
+1
+0
+-- all replicas are dropped at the same time
+3	0	3
+0
+3	0	3
+0
+3	0	3
+0
+3	0	3
+0
+3	0	3
+0
+0

@@ -113,10 +113,11 @@ public:
     /// blobs belong to another owner: every record is marked as shared. Readers see the whole directory
     /// or nothing. Throws if a file is listed twice, has blobs and inline data, or has a path that is not a
     /// plain relative one.
-    void mountDirectory(const std::string & path, const VectorWithMemoryTracking<MountedFile> & files);
+    void mountDirectory(const std::string & path, VectorWithMemoryTracking<MountedFile> files);
 
     /// True if any shared-blob (`ref_count > 0`) mark is present. Marks are consumed by the
-    /// storage's owner, so a freshly created or loaded storage must have none.
+    /// storage's owner, so a freshly created or loaded storage must have none. Not for a storage with
+    /// `ObjectKeyForPathFunction` or mounted directories, whose records are marked for good.
     bool hasTransientBuildState() const;
 
 private:
