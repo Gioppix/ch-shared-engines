@@ -1,0 +1,21 @@
+-- all rows of the partition 1 are expired, so its merge reads and writes nothing
+drop1	2	10	45
+drop2	2	10	45
+merge	1	2	0
+TTLDropMerge	0	0	0
+-- a merge can span the hole
+drop1	1	6	15
+drop1	2	10	45
+drop2	1	6	15
+drop2	2	10	45
+1
+-- a merge removes some rows
+some1	1	5	25
+some2	1	5	25
+merge	1	1	1
+-- a merge that has to read finds out that no row is left. The reply to its commit is lost, and its query is killed. Its objects are deleted later
+UNKNOWN_STATUS_OF_TRANSACTION
+merge	1	2	0
+-- a merge without a reason to remove rows is not committed if they are missing
+has made 0 rows of 20 rows
+20	2

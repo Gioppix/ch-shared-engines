@@ -36,6 +36,7 @@ namespace FailPoints
 {
     extern const char smt_merge_pause_before_commit[];
     extern const char smt_merge_memory_limit[];
+    extern const char smt_merge_lose_rows[];
     extern const char smt_merge_resolve_fail[];
 }
 
@@ -245,7 +246,8 @@ void SharedMergeTreeMergeTask::checkRows() const
     may_remove_all_rows |= selected.metadata_snapshot->hasRowsTTL() || selected.metadata_snapshot->hasAnyRowsWhereTTL()
         || mode == Mode::Collapsing || mode == Mode::VersionedCollapsing || mode == Mode::Summing;
 
-    const auto rows = new_part->rows_count;
+    size_t rows = new_part->rows_count;
+    fiu_do_on(FailPoints::smt_merge_lose_rows, { rows = 0; });
     if (merge_task->keepsAllRows() ? rows != source_rows : (!rows && source_rows && !may_remove_all_rows))
         throw Exception(ErrorCodes::LOGICAL_ERROR,
             "The merge into {} has made {} rows of {} rows, and there is no reason for that", selected.job.target, rows, source_rows);
