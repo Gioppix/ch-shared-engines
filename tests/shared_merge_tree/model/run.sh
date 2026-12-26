@@ -31,8 +31,27 @@ check()
     grep '^[0-9]* states generated,' "$log"
 }
 
-# The proposal for recovery from a lost Keeper is under revision.
+# Recovery after Keeper loss has separate bounds and controls.
 if [[ ${3-} == --recovery-only ]]; then
+    model=ValidateChain
+    check None 0 'Model checking completed. No error has been found.'
+    check EarlyFold 12 'Invariant I22 is violated'
+    check EarlyFold 12 'Invariant Healthy is violated' Fault ValidateHealth
+    check SyncFirst 12 'Invariant Healthy is violated'
+    check SkipVersion 12 'Invariant Healthy is violated'
+    check NoRelist 12 'Invariant Healthy is violated'
+
+    model=ActivateChain
+    check None 0 'Model checking completed. No error has been found.'
+    check LatestCandidate 12 'Invariant I22 is violated'
+    check OwnSnapshot 12 'Invariant I22 is violated'
+
+    model=DelayedStop
+    check None 0 'Model checking completed. No error has been found.'
+    check NoTable 12 'Invariant RightTable is violated'
+    check NameOnly 12 'Invariant RightTable is violated'
+    check NoGeneration 12 'Invariant RightTable is violated'
+
     model=Successor
     check None 0 'Model checking completed. No error has been found.'
     check SkipMarker 12 'Invariant I34 is violated'
@@ -45,7 +64,9 @@ if [[ ${3-} == --recovery-only ]]; then
     check TrimStart 12 'Invariant I32 is violated'
     check ByPosition 12 'Invariant SelectedBase is violated'
     check FirstHop 12 'Invariant I31 is violated'
+    check EarlyDelete 12 'Invariant Frozen is violated'
     check NoRetry 13 'Temporal property EventuallyOwned was violated'
+    check MissEnd 13 'Temporal property EventuallyPublished was violated'
 
     model=Abandon
     check None 0 'Model checking completed. No error has been found.'

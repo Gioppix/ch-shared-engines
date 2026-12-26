@@ -45,7 +45,9 @@ Sent(w, next, retry) ==
 
 Retry(w, retry, next) ==
     /\ pc[w] = retry
-    /\ pc' = [pc EXCEPT ![w] = IF Fault = "NoRetry" THEN "stop" ELSE next]
+    /\ LET lost == (Fault = "NoRetry" /\ retry = "read generation")
+                   \/ (Fault = "MissEnd" /\ retry = "read end")
+       IN pc' = [pc EXCEPT ![w] = IF lost THEN "stop" ELSE next]
     /\ UNCHANGED <<replaced, oldWrite, source, generation, start, tree, ending, published, copies, readBase, commands, decisions>>
 
 Fence(w) ==
@@ -153,9 +155,9 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Work)
 \* generation with no end deliberately leaves a gap in authority.
 MayDelete ==
     {r \in Workers :
-        CASE r = 1 -> ending[1] = 1 \/ (ending[1] = 0 /\ generation[1] # "closed")
+        CASE r = 1 -> ending[1] = 1 \/ (ending[1] = 0 /\ (generation[1] # "closed" \/ Fault = "EarlyDelete"))
           [] r = 2 -> ending[1] = 2 /\
-                       (Fault = "FirstHop" \/ (ending[2] = 0 /\ generation[2] # "closed"))
+                       ((Fault = "FirstHop" /\ ending[2] # 0) \/ (ending[2] = 0 /\ generation[2] # "closed"))
           [] r = 3 -> ending[1] = 3 \/ ending[2] = 3}
 Last == IF ending[1] = 3 \/ ending[2] = 3 THEN 3 ELSE IF ending[1] = 2 THEN 2 ELSE 1
 
@@ -169,8 +171,11 @@ I24 ==
     /\ published[3] # 0 => ending[source] = 3
 
 I31 == MayDelete \subseteq {Last} /\ Cardinality(MayDelete) <= 1
+Frozen == \A a \in Sources : (generation[a] = "closed" /\ ending[a] = 0) => a \notin MayDelete
 I32 == \A b \in Attempts : published[b] # 0 => published[b] = start[b]
 I34 == oldWrite # "after"
 SelectedBase == readBase = 0 \/ readBase = start[2]
 EventuallyOwned == <>[](MayDelete # {})
+EventuallyPublished ==
+    \A a \in Sources : \A b \in Attempts : (ending[a] = b /\ b # a) ~> (published[b] # 0)
 =============================================================================
