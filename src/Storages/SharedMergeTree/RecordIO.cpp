@@ -39,6 +39,11 @@ void checkPartName(std::string_view value)
     parsePartName(value);
 }
 
+void checkMutationID(std::string_view value)
+{
+    require(value.size() == 10 && value.find_first_not_of("0123456789") == std::string_view::npos, "mutation id");
+}
+
 String unescape(std::string_view value)
 {
     if (value.find_first_of("\b\f\r\t\n\0\\'", 0, 8) == std::string_view::npos)

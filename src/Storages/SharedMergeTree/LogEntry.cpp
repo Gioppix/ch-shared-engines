@@ -27,11 +27,6 @@ void checkType(std::string_view type)
     require(std::ranges::contains(types, type), "log type");
 }
 
-void checkMutationID(std::string_view id)
-{
-    require(id.size() == 10 && id.find_first_not_of("0123456789") == std::string_view::npos, "mutation id");
-}
-
 /// The cleaner uses just a removal to enumerate objects. A dependency on the
 /// same owner anywhere in this entry must give exactly the same inventory.
 void checkInventory(const LogEntry & entry)

@@ -59,7 +59,7 @@ void checkChild(std::string_view parent, std::string_view name)
     else if (parent == "log")
         SharedMergeTreeKeeper::parseLogName(name);
     else if (parent == "mutations")
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot remove SharedMergeTree mutations yet");
+        RecordIO::checkMutationID(name);
 }
 
 void checkNode(std::string_view path, std::string_view data)
@@ -126,7 +126,8 @@ void checkNode(std::string_view path, std::string_view data)
         parseRecord<Token>(data);
     else if (parent == "closed_epochs")
         parseRecord<ClosedEpoch>(data);
-    else
+    /// The text of a mutation refers to no object and to no other table.
+    else if (parent != "mutations")
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot remove unsupported SharedMergeTree record at {}", path);
 }
 
