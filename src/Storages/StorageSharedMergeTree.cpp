@@ -22,6 +22,7 @@
 #include <Processors/Sinks/SinkToStorage.h>
 #include <QueryPipeline/QueryPipeline.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/DropBlockedException.h>
 #include <Storages/MergeTree/Compaction/PartsCollectors/Common.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/FutureMergedMutatedPart.h>
@@ -64,9 +65,12 @@ namespace ErrorCodes
     extern const int FILE_DOESNT_EXIST;
     extern const int INCOMPATIBLE_COLUMNS;
     extern const int LOGICAL_ERROR;
+    extern const int METADATA_MISMATCH;
     extern const int NOT_IMPLEMENTED;
     extern const int NO_SUCH_DATA_PART;
+    extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_WAS_NOT_DROPPED;
+    extern const int UNKNOWN_FORMAT_VERSION;
 }
 
 namespace MergeTreeSetting
@@ -433,13 +437,24 @@ void StorageSharedMergeTree::drop()
     /// `DatabaseCatalog` calls this on one of its threads, also for `SYNC`, and calls it again if the drop is postponed.
     const auto query_context = CurrentThread::tryGetQueryContext();
     const auto query_status = query_context ? query_context->getProcessListElementSafe() : nullptr;
-    session->leave([&]
+    try
     {
-        if (query_status)
-            query_status->checkTimeLimit();
-        if (DatabaseCatalog::instance().isShuttingDown())
-            throw Exception(ErrorCodes::ABORTED, "The server is shutting down. The table is dropped after the next start");
-    }, /*wait_for_owner=*/ query_status != nullptr);
+        session->leave([&]
+        {
+            if (query_status)
+                query_status->checkTimeLimit();
+            if (DatabaseCatalog::instance().isShuttingDown())
+                throw Exception(ErrorCodes::ABORTED, "The server is shutting down. The table is dropped after the next start");
+        }, /*wait_for_owner=*/ query_status != nullptr);
+    }
+    catch (const Exception & e)
+    {
+        /// Everything else can pass by itself, for example an error of Keeper.
+        if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION
+            && e.code() != ErrorCodes::SUPPORT_IS_DISABLED && e.code() != ErrorCodes::METADATA_MISMATCH)
+            throw;
+        throw DropBlockedException(e);
+    }
 
     /// Only the files in memory. The records of all blobs are marked as shared, so nothing is deleted in object storage.
     dropAllData();

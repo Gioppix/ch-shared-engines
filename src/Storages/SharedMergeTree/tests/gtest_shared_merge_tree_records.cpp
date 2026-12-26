@@ -270,6 +270,34 @@ TEST(SharedMergeTreeRecords, EpochLiveness)
     }
 }
 
+TEST(SharedMergeTreeRecords, DamageIsNotAnUnknownVersion)
+{
+    auto code = [](const String & text)
+    {
+        try
+        {
+            parseRecord<Format>(text);
+        }
+        catch (const Exception & e)
+        {
+            return e.code();
+        }
+        return 0;
+    };
+    const String text = "format version: 1\nlayout version: 1\n";
+    EXPECT_EQ(code(text), 0);
+    for (const auto * version : {"0", "2", "18446744073709551615"})
+        EXPECT_EQ(code(String("format version: ") + version + "\nlayout version: 1\n"), ErrorCodes::UNKNOWN_FORMAT_VERSION) << version;
+    for (size_t size = 0; size < text.size(); ++size)
+        EXPECT_EQ(code(text.substr(0, size)), ErrorCodes::CORRUPTED_DATA) << size;
+    for (const auto * damaged : {"x", "\n", "format version: 01\n", "format version: \n", "format version: -2\n", "format version: 2x\n",
+            "format version: 18446744073709551616\n", "format version:2\n", "Format version: 2\n"})
+        EXPECT_EQ(code(damaged), ErrorCodes::CORRUPTED_DATA) << damaged;
+    for (const auto * value : {"\\", "\\N", "\\x61", "\\u", "a\\\\\\"})
+        EXPECT_EQ(code(text + "x-test: " + value + "\n"), ErrorCodes::CORRUPTED_DATA) << value;
+    EXPECT_EQ(code(text + "x-test: \\\\N\n"), 0);
+}
+
 TEST(SharedMergeTreeRecords, UnsupportedRecovery)
 {
     const String data = "format version: 1\ngeneration: 0\nstate: off\nposition: 0\n";

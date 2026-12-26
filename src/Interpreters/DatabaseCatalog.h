@@ -293,6 +293,8 @@ public:
         /// must fail close: it must not run `removeRecursive` against disks because
         /// the data is shared with another node that still owns the lease.
         bool skip_disk_cleanup = false;
+        /// The last attempt has thrown `DropBlockedException`.
+        std::exception_ptr blocked = nullptr;
     };
     using TablesMarkedAsDropped = std::list<TableMarkedAsDropped>;
 
