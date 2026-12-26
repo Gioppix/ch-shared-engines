@@ -48,6 +48,16 @@ struct File
     String data;
 };
 
+/// A projection of a packed part has an archive of its own, the blob `<name>.proj/data.packed`.
+struct PackedProjection
+{
+    String name;
+    /// The end of the files in this archive that are read to open the projection.
+    UInt64 metadata_end = 0;
+    /// `sipHash128String` of the archive up to there.
+    String metadata_hash;
+};
+
 struct Manifest
 {
     String uid;
@@ -69,6 +79,10 @@ struct PartRecord : RemovedPart
     String storage;
     UInt64 metadata_end = 0;
     UInt64 index_end = 0;
+    /// `sipHash128String` of the bytes that are read to open the part: `data.packed` up to `metadata_end`, or the whole manifest of
+    /// a full part. Compare it before parsing them.
+    String metadata_hash;
+    VectorWithMemoryTracking<PackedProjection> projections;
     VectorWithMemoryTracking<Blob> blobs;
     std::optional<ManifestLocation> manifest;
     Extensions extensions;

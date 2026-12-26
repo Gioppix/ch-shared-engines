@@ -43,6 +43,9 @@ struct Mutation
     String text;
 };
 
+/// All patch parts of one lightweight `UPDATE` are in one entry, so that it is visible at once and as a whole.
+constexpr size_t max_parts_of_update = 1000;
+
 struct LogEntry
 {
     String type;

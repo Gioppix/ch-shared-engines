@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/PartRecordIO.h>
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Common/Hex.h>
+#include <Common/SipHash.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
 
@@ -13,9 +14,16 @@ using namespace RecordIO;
 namespace
 {
 
+constexpr std::string_view projection_archive_suffix = ".proj/data.packed";
+
 bool isLowerHex(std::string_view text)
 {
     return text.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
+void checkMetadataHash(std::string_view hash)
+{
+    require(hash.size() == 32 && isLowerHex(hash), "metadata hash");
 }
 
 String decodeHex(std::string_view text)
@@ -132,7 +140,11 @@ void checkOwners(const PartRecord & part, const VectorWithMemoryTracking<Blob> *
     if (!blobs)
         return;
 
+    UnorderedMapWithMemoryTracking<std::string_view, UInt64> projections;
+    for (const auto & projection : part.projections)
+        projections.emplace(projection.name, projection.metadata_end);
     bool has_packed = false;
+    size_t projection_archives = 0;
     for (const auto & blob : *blobs)
     {
         account(parseKey(blob.key), blob.size, false);
@@ -141,8 +153,16 @@ void checkOwners(const PartRecord & part, const VectorWithMemoryTracking<Blob> *
             require(part.index_end <= blob.size, "head");
             has_packed = true;
         }
+        else if (std::string_view path = blob.path; part.storage == "packed" && path.ends_with(projection_archive_suffix))
+        {
+            path.remove_suffix(projection_archive_suffix.size());
+            const auto it = projections.find(path);
+            require(it != projections.end() && it->second <= blob.size, "projection");
+            ++projection_archives;
+        }
     }
     require(part.storage != "packed" || has_packed, "data.packed");
+    require(projection_archives == projections.size(), "projection without an archive");
     for (const auto & [_, owner] : owners)
         require(owner.numbers.size() < owner.count || owner.bytes == 0, "own bytes");
     for (const auto & dep : part.deps)
@@ -169,13 +189,10 @@ void checkSmallFiles(const PartRecord & part, const std::optional<String> & smal
 {
     if (!small_files)
         return;
-    if (part.storage == "packed")
-        require(small_files->size() == part.metadata_end, "small files");
-    else
-    {
-        require(part.manifest && small_files->size() == part.manifest->size, "small files");
+    require(small_files->size() == (part.storage == "packed" ? part.metadata_end : part.manifest->size), "small files");
+    require(sipHash128String(*small_files) == part.metadata_hash, "hash of small files");
+    if (part.storage == "full")
         part.checkManifest(parseRecord<Manifest>(*small_files));
-    }
 }
 
 }
@@ -254,6 +271,11 @@ template <> struct Codec<PartRecord>
         io.field("created", r.created);
         io.field("storage", r.storage);
         io.field("head", r.metadata_end, r.index_end);
+        io.field("metadata hash", r.metadata_hash);
+        io.each("projection", r.projections, [](auto & row, auto & projection)
+        {
+            row(projection.name, projection.metadata_end, projection.metadata_hash);
+        });
         io.field("own blobs", r.own_blobs);
         blobFields(io, r.blobs);
         io.optionalRow("manifest", r.manifest, [](auto & row, auto & location) { row(location.key, location.size); });
@@ -269,6 +291,15 @@ template <> struct Codec<PartRecord>
         require(r.storage == "full" || r.storage == "packed", "storage");
         require(r.metadata_end <= r.index_end && (r.storage == "packed" || r.index_end == 0), "head");
         require(r.blobs.empty() == r.manifest.has_value(), "blob or manifest");
+        require(r.storage == "packed" || (r.manifest && r.projections.empty()), "full part");
+        checkMetadataHash(r.metadata_hash);
+        UnorderedSetWithMemoryTracking<std::string_view> projection_names;
+        for (const auto & projection : r.projections)
+        {
+            checkName(projection.name);
+            require(projection.metadata_end > 0 && projection_names.emplace(projection.name).second, "projection");
+            checkMetadataHash(projection.metadata_hash);
+        }
         checkFiles(r.blobs, {});
         checkOwners(r, r.manifest ? nullptr : &r.blobs);
     }

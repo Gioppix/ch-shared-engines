@@ -187,11 +187,18 @@ void checkEntry(const LogEntry & entry)
 
     if (type == "insert" || type == "update" || type == "attach" || type == "merge" || type == "mutate")
     {
-        require(entry.added.size() == 1 && entry.added.front().part.uid == entry.id, "add");
+        const size_t max_parts = type == "update" ? max_parts_of_update : 1;
+        require(!entry.added.empty() && entry.added.size() <= max_parts && entry.added.front().part.uid == entry.id, "add");
         if (type == "insert")
             require(id.kind == 'i', "insert uid");
         if (type == "update")
-            require(id.kind == 'u', "update uid");
+        {
+            for (const auto & added : entry.added)
+            {
+                const auto uid = AttemptID::parse(added.part.uid);
+                require(uid.kind == 'u' && uid.epoch == entry.epoch, "update uid");
+            }
+        }
         if (type == "merge" || type == "mutate")
             require(id.kind == 'm', "merge or mutation uid");
     }
