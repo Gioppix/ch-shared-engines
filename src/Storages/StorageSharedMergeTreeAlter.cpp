@@ -200,8 +200,12 @@ void StorageSharedMergeTree::alterLocally(
         throw;
     }
 
-    /// The settings can have allowed merges, or other ones.
-    background_operations_assignee.trigger();
+    /// What runs in the background uses the new settings at once, and not only when it looks the next time.
+    if (!commands.isCommentAlter())
+    {
+        cleaner->wakeup();
+        background_operations_assignee.trigger();
+    }
 }
 
 void StorageSharedMergeTree::alterSchema(
