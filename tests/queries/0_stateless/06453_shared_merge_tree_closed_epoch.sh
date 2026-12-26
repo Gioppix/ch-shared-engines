@@ -60,11 +60,13 @@ sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 echo "-- the replica joins again by itself"
 wait_for_join
 
-echo "-- the same after an insert that was refused for this reason"
+echo "-- the same after an insert that was refused for this reason, also if nobody reads the log"
 sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
 close_epoch 1
 expect TABLE_IS_READ_ONLY "INSERT INTO r1 VALUES (2)"
 expect TABLE_IS_READ_ONLY "SELECT count() FROM r1"
+sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 wait_for_join
 sql "SELECT count() FROM r2"

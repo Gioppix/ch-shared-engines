@@ -4,7 +4,7 @@
 (TABLE_IS_READ_ONLY)
 -- the replica joins again by itself
 1
--- the same after an insert that was refused for this reason
+-- the same after an insert that was refused for this reason, also if nobody reads the log
 (TABLE_IS_READ_ONLY)
 (TABLE_IS_READ_ONLY)
 1

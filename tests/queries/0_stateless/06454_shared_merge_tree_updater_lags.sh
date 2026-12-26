@@ -34,7 +34,7 @@ echo "-- the replica of the insert waits for it, the other one only if it is ask
 expect TIMEOUT_EXCEEDED "SELECT count() FROM r1 SETTINGS max_execution_time = 1"
 sql "SELECT count() FROM r2"
 expect TIMEOUT_EXCEEDED "SELECT count() FROM r2 SETTINGS max_execution_time = 1, select_sequential_consistency = 1"
-expect TIMEOUT_EXCEEDED "SYSTEM SYNC REPLICA r2 SETTINGS max_execution_time = 1"
+expect TIMEOUT_EXCEEDED "SET max_execution_time = 1; SYSTEM SYNC REPLICA r2"
 
 echo "-- all of them go on as soon as the log is read"
 sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
