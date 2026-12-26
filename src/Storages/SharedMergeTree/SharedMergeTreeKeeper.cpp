@@ -488,7 +488,7 @@ String SharedMergeTreeKeeper::logPath(Int64 sequence) const
     return fmt::format("{}/log-{:010}", logPath(), sequence);
 }
 
-Strings SharedMergeTreeKeeper::readReplicasWithOpenEpoch(zkutil::ZooKeeper & keeper) const
+Strings SharedMergeTreeKeeper::readActiveReplicas(zkutil::ZooKeeper & keeper) const
 {
     const auto names = keeper.getChildren(membersPath());
     Strings paths;
@@ -497,21 +497,20 @@ Strings SharedMergeTreeKeeper::readReplicasWithOpenEpoch(zkutil::ZooKeeper & kee
     auto members = keeper.tryGet(paths);
 
     Strings found;
-    Strings epoch_paths;
+    Strings active_paths;
     for (size_t i = 0; i < names.size(); ++i)
     {
         /// Removed in the meantime.
         if (members[i].error == Coordination::Error::ZNONODE)
             continue;
         found.push_back(names[i]);
-        epoch_paths.push_back(epochPath(parseRecord<Replica>(members[i].data).epoch));
+        active_paths.push_back(activePath(parseRecord<Replica>(members[i].data).epoch));
     }
 
-    /// Closing an epoch removes its node.
-    auto epochs = keeper.exists(epoch_paths);
+    auto active = keeper.exists(active_paths);
     Strings res;
     for (size_t i = 0; i < found.size(); ++i)
-        if (epochs[i].error != Coordination::Error::ZNONODE)
+        if (active[i].error != Coordination::Error::ZNONODE)
             res.push_back(found[i]);
     return res;
 }

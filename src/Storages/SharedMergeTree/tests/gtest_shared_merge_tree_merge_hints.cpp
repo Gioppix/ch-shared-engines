@@ -74,6 +74,12 @@ TEST_F(SharedMergeTreeMergeHintsTest, ReplicasTryOneAfterTheOther)
     for (auto * hint : hints)
         hint->onConflict("all");
     EXPECT_EQ(choose("all", 5, 5, start + 400), first);
+
+    /// And whoever was away.
+    ASSERT_EQ(choose("all", 5, 5, start + 1'400).size(), hints.size());
+    for (auto * hint : hints)
+        hint->onJoined();
+    EXPECT_EQ(choose("all", 5, 5, start + 1'500), first);
 }
 
 TEST_F(SharedMergeTreeMergeHintsTest, InsertsDoNotStartTheWaitAgain)

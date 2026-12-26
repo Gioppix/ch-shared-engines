@@ -1022,6 +1022,7 @@ void StorageSharedMergeTree::onApplied(const LogEntry & entry) noexcept
 void StorageSharedMergeTree::onJoined(const SharedMergeTreeSession::JoinedPtr & joined) noexcept
 {
     stopMerges([&](const auto & merge) { return !merge.isOf(*joined); });
+    merge_hints.onJoined();
 }
 
 ActionLock StorageSharedMergeTree::getActionLock(StorageActionBlockType action_type)
@@ -1260,7 +1261,7 @@ Strings StorageSharedMergeTree::getPartitionsToMerge(
     }
 
     if (merge_hints.needsReplicas(now))
-        merge_hints.setReplicas(joined->table->getMarker().incarnation, joined->table->readReplicasWithOpenEpoch(*joined->keeper), now);
+        merge_hints.setReplicas(joined->table->getMarker().incarnation, joined->table->readActiveReplicas(*joined->keeper), now);
     return merge_hints.choosePartitions(
         partitions, only_small_merges,
         (*getSettings())[MergeTreeSetting::shared_merge_tree_max_replicas_to_merge_parts_for_each_parts_range], now);

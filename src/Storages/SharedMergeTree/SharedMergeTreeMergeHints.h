@@ -25,8 +25,8 @@ public:
 
     static UInt64 getTime();
 
-    /// The names of all replicas with an open epoch, with this one. They only change the order in which the replicas try, so they
-    /// can be old. But not too old, because the names of replicas that are gone would take the first places.
+    /// The names of the replicas that can assign merges now, with this one. They only change the order in which the replicas try, so
+    /// they can be old. But not too old, because replicas that are gone would keep the first places.
     bool needsReplicas(UInt64 now) const;
     void setReplicas(const String & incarnation_, Strings replicas_, UInt64 now);
 
@@ -58,6 +58,8 @@ public:
     void onNothingSelected(const String & partition_id, UInt64 now);
     /// Another replica was faster, so the ones before this one do their work. It waits again.
     void onConflict(const String & partition_id);
+    /// This replica was away, and others have probably done its work. It waits like all others.
+    void onJoined();
 
 private:
     struct Wait

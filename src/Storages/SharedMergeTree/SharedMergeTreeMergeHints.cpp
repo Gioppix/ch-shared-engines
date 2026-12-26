@@ -168,4 +168,10 @@ void SharedMergeTreeMergeHints::onConflict(const String & partition_id)
     waits.erase(partition_id);
 }
 
+void SharedMergeTreeMergeHints::onJoined()
+{
+    std::lock_guard lock(mutex);
+    waits.clear();
+}
+
 }

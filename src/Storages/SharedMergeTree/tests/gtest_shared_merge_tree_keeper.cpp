@@ -2154,20 +2154,24 @@ TEST_F(SharedMergeTreeKeeperTest, CloseEntryRequiresAuthor)
     EXPECT_FALSE(zk->exists(table.logPath(1)));
 }
 
-TEST_F(SharedMergeTreeKeeperTest, ReplicasWithOpenEpoch)
+TEST_F(SharedMergeTreeKeeperTest, ActiveReplicas)
 {
     auto other = owner;
     other.epoch = table.newEpoch(*zk);
     auto second = record;
     second.replica = "r2";
     table.join(*zk, other, second, JoinMode::Create);
-    /// The server is gone, but nobody has closed its epoch yet.
-    zk->remove(table.activePath(other.epoch));
-    EXPECT_EQ(table.readReplicasWithOpenEpoch(*zk), (Strings{"r1", "r2"}));
+    EXPECT_EQ(table.readActiveReplicas(*zk), (Strings{"r1", "r2"}));
 
+    /// The first server has left properly.
     closeForCleanup();
+    EXPECT_EQ(table.readActiveReplicas(*zk), Strings{"r2"});
+
+    /// The second one has crashed, and nobody has closed its epoch yet.
+    zk->remove(table.activePath(other.epoch));
+    EXPECT_TRUE(zk->exists(table.epochPath(other.epoch)));
+    EXPECT_EQ(table.readActiveReplicas(*zk), Strings{});
     EXPECT_EQ(zk->getChildren(table.membersPath()).size(), 2);
-    EXPECT_EQ(table.readReplicasWithOpenEpoch(*zk), Strings{"r2"});
 }
 
 TEST_F(SharedMergeTreeKeeperTest, RemoveOnlyInactiveNameAndKeepTheTable)
