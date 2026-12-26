@@ -5,6 +5,8 @@ import io
 import os
 import subprocess
 import sys
+import threading
+import time
 import zlib
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -94,10 +96,13 @@ def run(k, bucket, endpoint, proxy):
         assert status == code and contains in text, (label, code, status, text)
         print(label, status, flush=True)
 
-    def cli(code, *args):
-        result = subprocess.run(
+    def reconcile(*args):
+        return subprocess.run(
             [sys.executable, Path(__file__).with_name("reconcile.py"), *args], capture_output=True, text=True
         )
+
+    def cli(code, *args):
+        result = reconcile(*args)
         assert result.returncode == code, (code, result.stdout, result.stderr)
         print("cli", code)
         return result.stdout
@@ -331,6 +336,25 @@ def run(k, bucket, endpoint, proxy):
     flip(active, f"server: {rid}\n", 1, "wrong active server")
     k.delete(active)
     cli(0)
+
+    # A server writes its position all the time, and then not any more. Only after that a reading can be complete.
+    quiet = time.monotonic() + 5
+    position = t + "/epochs/" + epoch + "/position"
+    unchanged = k.get(position)[0]
+
+    def change():
+        while time.monotonic() < quiet:
+            k.set(position, unchanged)
+
+    changes = threading.Thread(target=change)
+    changes.start()
+    result = reconcile()
+    finished = time.monotonic()
+    changes.join()
+    assert result.returncode == 0 and finished > quiet, (result.stdout, result.stderr)
+    # Keeper also changes the parent when a node is written.
+    assert result.stderr.startswith(f"audit starts again: changed node {t}/epochs/{epoch}"), result.stderr
+    print("changing table", result.returncode)
     delete(data)
     check("missing", 1, "missing blob")
     cli(1)
