@@ -30,6 +30,7 @@ public:
         /// Each assignment raises it, so an assignment that is based on an older state fails.
         Int32 version = 0;
         VectorWithMemoryTracking<ListedJob> jobs;
+        /// Merges only need the numbers. The operations are not read, so all of them are `Unknown`.
         CommittingBlocksSet committing_blocks;
     };
 
@@ -66,7 +67,7 @@ public:
     static std::optional<String> findMistake(const SharedMergeTree::Job & job, const String & partition);
 
     /// Returns nullptr if another job was assigned in the partition after `state` was read. After an exception
-    /// nothing stays assigned: a node that was created without a reply disappears together with its session.
+    /// nothing stays assigned: the node is removed by its name, or disappears together with its session.
     std::unique_ptr<Assignment> tryAssign(
         std::shared_ptr<ZooKeeperWithFaultInjection> client,
         const SharedMergeTreeKeeper::JoinedEpoch & joined,
