@@ -28,5 +28,5 @@ sql "SYSTEM FLUSH LOGS zookeeper_log"
 # The items of a multi request have the same xid. The replica can also read the log for other reasons.
 sql "SELECT uniqExact(session_id, xid) AS requests, if(requests BETWEEN 1 AND 9, 'one wait', toString(requests) || ' requests')
     FROM system.zookeeper_log
-    WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 10 MINUTE AND event_time_microseconds BETWEEN '$start' AND '$end'
+    WHERE event_date >= yesterday() AND event_time BETWEEN '$start' AND '$end'
         AND type = 'Request' AND startsWith(path, '$path/log')" | cut -f2
