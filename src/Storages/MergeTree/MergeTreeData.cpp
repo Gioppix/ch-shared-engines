@@ -9325,7 +9325,9 @@ MergeTreeDataPartFormat MergeTreeData::choosePartFormat(
 
     /// TODO(unique-key): support Packed storage; SSTIndexWriter needs Full parts.
     auto storage_type = PartStorageType::Full;
-    if (!hasUniqueKey()
+    if (!canUseFullPartStorage())
+        storage_type = PartStorageType::Packed;
+    else if (!hasUniqueKey()
         && satisfies(getMinBytesForFullPartStorage(*this, *settings), (*settings)[MergeTreeSetting::min_rows_for_full_part_storage], (*settings)[MergeTreeSetting::min_level_for_full_part_storage]))
         storage_type = PartStorageType::Packed;
 
@@ -18685,7 +18687,7 @@ MergeTreeData::createStorageSnapshot(const StorageMetadataPtr & metadata_snapsho
         query_parts = std::make_shared<const DataPartsVector>(std::move(parts));
     }
     else
-        std::tie(query_ranges, query_parts) = getPossiblySharedVisibleDataPartsRanges(query_context);
+        std::tie(query_ranges, query_parts) = getPartsForStorageSnapshot(query_context);
     snapshot_data->parts = query_ranges;
 
     auto parts_info = getPartsSnapshotInfo(*query_parts);
