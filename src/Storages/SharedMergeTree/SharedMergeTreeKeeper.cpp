@@ -1099,7 +1099,8 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     return {RemoveResult::Removed, last};
 }
 
-Int64 SharedMergeTreeKeeper::partitionBase(ZooKeeperWithFaultInjection & client, const JoinedEpoch & joined, const String & partition) const
+Int64 SharedMergeTreeKeeper::partitionBase(
+    ZooKeeperWithFaultInjection & client, zkutil::ZooKeeper & session, const JoinedEpoch & joined, const String & partition) const
 {
     {
         std::lock_guard lock(bases_mutex);
@@ -1117,7 +1118,7 @@ Int64 SharedMergeTreeKeeper::partitionBase(ZooKeeperWithFaultInjection & client,
         makeCreateRequest(path, serializeRecord(BlockNumbers{}), zkutil::CreateMode::Persistent, true),
         makeCreateRequest(jobsPath(partition), "", zkutil::CreateMode::Persistent, true)};
     Responses responses;
-    auto code = tryWrite(*client.getKeeper(), ops, responses, &client);
+    auto code = tryWrite(session, ops, responses, &client);
     zkutil::KeeperMultiException::check(code, ops, responses);
     auto base = parseRecord<BlockNumbers>(client.get(path)).base;
     std::lock_guard lock(bases_mutex);
@@ -1169,10 +1170,11 @@ std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::adoptFence
 std::unique_ptr<SharedMergeTreeKeeper::Insert> SharedMergeTreeKeeper::allocateInsert(
     std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const
 {
-    if (client->expired())
+    auto session = client->getKeeper();
+    if (!session || session->expired())
         throw Coordination::Exception(Error::ZSESSIONEXPIRED);
-    SharedMergeTreeBlockNumbers numbers(partition, partitionBase(*client, joined, partition));
-    std::unique_ptr<Insert> insert(new Insert(client, client->getKeeper(), *this, joined, partition));
+    SharedMergeTreeBlockNumbers numbers(partition, partitionBase(*client, *session, joined, partition));
+    std::unique_ptr<Insert> insert(new Insert(std::move(client), std::move(session), *this, joined, partition));
     Requests ops{
         checkEpoch(joined),
         makeCreateRequest(blockNumbersPath(partition) + "/block-",

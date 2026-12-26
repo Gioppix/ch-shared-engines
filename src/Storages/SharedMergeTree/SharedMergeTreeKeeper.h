@@ -402,7 +402,8 @@ private:
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
         const SharedMergeTree::LogEntry & close, const SharedMergeTree::Replica * owner, const JoinedEpoch * author) const;
 
-    Int64 partitionBase(ZooKeeperWithFaultInjection & client, const JoinedEpoch & joined, const String & partition) const;
+    Int64 partitionBase(
+        ZooKeeperWithFaultInjection & client, zkutil::ZooKeeper & session, const JoinedEpoch & joined, const String & partition) const;
 
     mutable std::mutex bases_mutex;
     mutable UnorderedMapWithMemoryTracking<String, Int64> bases;

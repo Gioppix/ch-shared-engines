@@ -18,25 +18,26 @@ namespace ErrorCodes
 
 using namespace std::chrono_literals;
 
-SharedMergeTreeKeeperBackoff::Ptr SharedMergeTreeKeeperBackoff::forConfig(const String & config_name)
+SharedMergeTreeKeeperBackoff::Ptr SharedMergeTreeKeeperBackoff::get(const String & zookeeper_name)
 {
     static std::mutex clusters_mutex;
     static MapWithMemoryTracking<String, Ptr> clusters;
     std::lock_guard lock(clusters_mutex);
-    auto & cluster = clusters[config_name];
+    auto & cluster = clusters[zookeeper_name];
     if (!cluster)
         cluster.reset(new SharedMergeTreeKeeperBackoff);
     return cluster;
 }
 
-SharedMergeTreeKeeperBackoff::Ptr SharedMergeTreeKeeperBackoff::get(const String & zookeeper_name)
-{
-    return forConfig(zookeeper_name == zkutil::DEFAULT_ZOOKEEPER_NAME ? "zookeeper" : "auxiliary_zookeepers." + zookeeper_name);
-}
-
 SharedMergeTreeKeeperBackoff::Ptr SharedMergeTreeKeeperBackoff::get(const zkutil::ZooKeeper & keeper)
 {
-    return forConfig(keeper.getArgs().zookeeper_name);
+    /// Only auxiliary sessions have a separate logical name. The default
+    /// session can come from `zookeeper`, `keeper` or `keeper_server`.
+    constexpr std::string_view prefix = "auxiliary_zookeepers.";
+    const auto & config_name = keeper.getArgs().zookeeper_name;
+    if (config_name.starts_with(prefix))
+        return get(config_name.substr(prefix.size()));
+    return get(String(zkutil::DEFAULT_ZOOKEEPER_NAME));
 }
 
 void SharedMergeTreeKeeperBackoff::reportIfRefused(Coordination::Error code, Time now)

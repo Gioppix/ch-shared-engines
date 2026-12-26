@@ -727,6 +727,34 @@ TEST_F(SharedMergeTreeKeeperTest, ReconnectsShareKeeperBackoff)
     EXPECT_TRUE(zk->exists(other.activePath(second.epoch)));
 }
 
+TEST_F(SharedMergeTreeKeeperTest, KeeperBackoffUsesLogicalClusterName)
+{
+    using namespace std::chrono_literals;
+    auto by_session = [](const String & config_name)
+    {
+        zkutil::ZooKeeperArgs args;
+        args.implementation = "testkeeper";
+        args.zookeeper_name = config_name;
+        auto session = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(args);
+        return SharedMergeTreeKeeperBackoff::get(*session);
+    };
+
+    auto primary = SharedMergeTreeKeeperBackoff::get("default");
+    auto auxiliary = SharedMergeTreeKeeperBackoff::get("keeper");
+    ASSERT_EQ(by_session("zookeeper"), primary);
+    ASSERT_EQ(by_session("keeper_server"), primary);
+    ASSERT_EQ(by_session("auxiliary_zookeepers.keeper"), auxiliary);
+    ASSERT_NE(primary, auxiliary);
+    ASSERT_NE(auxiliary, by_session("auxiliary_zookeepers.zookeeper"));
+
+    const auto now = std::chrono::steady_clock::now();
+    ASSERT_TRUE(primary->tryStart(now + 60s).run([] { return true; }));
+    by_session("keeper")->reportIfRefused(Coordination::Error::ZOUTOFMEMORY, now);
+    EXPECT_EQ(primary->tryStart(now).remainingPauseMs(), 1000);
+    EXPECT_EQ(auxiliary->tryStart(now).remainingPauseMs(), 0);
+    ASSERT_TRUE(primary->tryStart(now + 1s).run([] { return true; }));
+}
+
 TEST_F(SharedMergeTreeKeeperTest, KeeperBackoffGrowsOncePerPause)
 {
     using namespace std::chrono_literals;

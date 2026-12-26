@@ -59,11 +59,12 @@ public:
     [[nodiscard]] Request tryStart(Time now = Clock::now()) noexcept;
 
     /// Inserts and jobs can report a refusal without asking for a permit.
+    /// The reconnect must use `tryStart`. Only a confirmed write through
+    /// the first permit after a pause resets its duration.
     void reportIfRefused(Coordination::Error code, Time now = Clock::now());
 
 private:
     SharedMergeTreeKeeperBackoff() = default;
-    static Ptr forConfig(const String & config_name);
 
     std::mutex mutex;
     std::chrono::seconds pause{};
