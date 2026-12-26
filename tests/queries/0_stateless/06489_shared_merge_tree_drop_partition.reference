@@ -31,6 +31,8 @@ NOT_IMPLEMENTED
 1	0	13
 2	0	0
 4	0	4
+-- the session changes while the statement reads the log, and it goes on in the next one
+2	1	10
 -- everything
 5	1	1
 6	1	1

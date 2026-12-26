@@ -99,8 +99,19 @@ public:
                             return;
                     }
                 }
-                while (!step(joined))
-                    checkCancelled();
+                try
+                {
+                    while (!step(joined))
+                        checkCancelled();
+                }
+                catch (const Exception & e)
+                {
+                    /// The session has changed while the step waited for the log. Nothing is sent without a reply at that point, so
+                    /// the step begins again in the next session.
+                    if (e.code() != ErrorCodes::TABLE_IS_READ_ONLY || storage.session->tryGetJoined() == joined)
+                        throw;
+                    retries.setUserError(e);
+                }
             });
         }
         catch (const Exception & e)

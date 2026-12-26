@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tags: zookeeper, no-fasttest, no-parallel
 # no-fasttest: needs S3
-# no-parallel: failpoints
+# no-parallel: failpoints, and SYSTEM RECONNECT ZOOKEEPER
 
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
 
@@ -15,6 +15,7 @@ function disable_failpoints()
         SYSTEM DISABLE FAILPOINT smt_insert_pause_before_send;
         SYSTEM DISABLE FAILPOINT smt_drop_partition_pause_before_commit;
         SYSTEM DISABLE FAILPOINT smt_drop_partition_in_small_chunks;
+        SYSTEM DISABLE FAILPOINT smt_updater_pause;
     "
 }
 trap disable_failpoints EXIT
@@ -124,6 +125,21 @@ sql "SYSTEM DISABLE FAILPOINT smt_drop_partition_in_small_chunks"
 show
 sql "SELECT countSubstrings(value, 'remove: ') FROM system.zookeeper WHERE path = '$path/log' AND value LIKE '%\nvoid: 4\t%' ORDER BY name"
 voids
+
+echo "-- the session changes while the statement reads the log, and it goes on in the next one"
+sql "INSERT INTO r1 VALUES (7, 1)"
+sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
+sql "ALTER TABLE r1 DROP PARTITION 7" &
+# As soon as it has its block number, it waits for the log.
+end=$((SECONDS + 60))
+while [[ $(sql "SELECT count() FROM system.zookeeper WHERE path = '$path/block_numbers/7'") != 1 ]]; do
+    ((SECONDS < end)) || { echo "timeout"; break; }
+    sleep 0.1
+done
+sql "SYSTEM RECONNECT ZOOKEEPER"
+sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
+wait
+show
 
 echo "-- everything"
 sql "INSERT INTO r1 VALUES (5, 1), (6, 1)"
