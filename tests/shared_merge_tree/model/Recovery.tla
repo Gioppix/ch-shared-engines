@@ -115,9 +115,10 @@ Trim ==
     /\ UNCHANGED <<finalEpoch, env, client, fence, closed, observed, head, applied, blob, abandoned>>
 
 SessionLoss ==
+    LET owner == IF Fault = "CurrentOwner" THEN Session(writer) ELSE job.session IN
     \E s \in live :
         /\ Expire(s)
-        /\ fence' = IF s = job.session /\ fence = "own" THEN "none" ELSE fence
+        /\ fence' = IF (s = owner \/ Fault = "AnyExpiry") /\ fence = "own" THEN "none" ELSE fence
         /\ UNCHANGED <<finalEpoch, client, closed, observed, head, applied, trimmed, blob, abandoned>>
 
 Reconnect ==
@@ -176,4 +177,7 @@ I20 == (Pending /\ ~closed) => ~trimmed
 CleanerRespectsActive == (closed /\ observed # 0) => ~Active
 FreshClosure == (closed /\ observed # 0) => observed = epoch[writer]
 NoReplacementWitness == Fault # "ReplaceProbe" \/ ~(closed /\ Active /\ job \in requests)
+FenceLifetime ==
+    /\ fence = "own" => job.session \in live
+    /\ (client = "prepared" /\ job.session \in live) => fence = "own"
 =============================================================================
