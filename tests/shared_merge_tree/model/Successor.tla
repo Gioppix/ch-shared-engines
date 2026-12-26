@@ -58,10 +58,12 @@ Fence(w) ==
     /\ UNCHANGED <<replaced, oldWrite, source, start, tree, ending, published, copies, readBase, commands, decisions>>
 
 Check(w) ==
-    LET a == From(w) IN
+    LET a == From(w)
+        ours == ending[a] = Target(w) /\ Fault # "StopOnDecision"
+    IN
     /\ pc[w] = "check"
     /\ pc' = [pc EXCEPT ![w] =
-        IF (generation[a] = "closed" \/ Fault = "IgnoreDisabled") /\ ending[a] = 0
+        IF (generation[a] = "closed" \/ Fault = "IgnoreDisabled") /\ (ending[a] = 0 \/ ours)
         THEN "start" ELSE "stop"]
     /\ UNCHANGED <<replaced, oldWrite, source, generation, start, tree, ending, published, copies, readBase, commands, decisions>>
 
@@ -125,6 +127,13 @@ ReadOld(c) ==
         IF Fault = "AssumeSuccess" THEN "won" ELSE Result(c, generation, ending)]
     /\ UNCHANGED <<replaced, oldWrite, pc, source, generation, start, tree, ending, published, copies, readBase, decisions>>
 
+\* The first worker for B can die between deciding and publishing.
+\* The second must finish even if its first check already sees B.
+StopWorker ==
+    /\ pc[1] \in {"read end", "publish"}
+    /\ pc' = [pc EXCEPT ![1] = "stop"]
+    /\ UNCHANGED <<replaced, oldWrite, source, generation, start, tree, ending, published, copies, readBase, commands, decisions>>
+
 Worker(w) ==
     \/ Fence(w) \/ Check(w) \/ Fix(w) \/ Build(w) \/ Decide(w) \/ Publish(w)
     \/ Retry(w, "read generation", "check")
@@ -148,7 +157,7 @@ Commit ==
                    copies, readBase, commands, decisions>>
 
 Work == \E w \in Workers : Worker(w)
-Next == Loss \/ Report \/ Commit \/ Work \/ (\E c \in DOMAIN commands : Old(c) \/ ReadOld(c))
+Next == StopWorker \/ Loss \/ Report \/ Commit \/ Work \/ (\E c \in DOMAIN commands : Old(c) \/ ReadOld(c))
 Spec == Init /\ [][Next]_vars /\ WF_vars(Work)
 
 \* Compute rights for A's key independently at every root. A closed
