@@ -46,10 +46,10 @@ uuid=$(sql "SELECT uuid FROM system.tables WHERE database = '$db' AND name = 't'
 sql "SELECT zookeeper_path = '/clickhouse/tables/$uuid/' || getMacro('shard'), replica_name = getMacro('replica') FROM system.replicas WHERE database = '$db' AND table = 't'"
 
 echo "-- the table has to be in the same Keeper cluster as its database"
+# No table is created in the other Keeper, because the audit after the test reads only the first one.
 expect BAD_ARGUMENTS create "$db.other" "('zookeeper2:$path/{shard}/other', '{replica}')"
 expect BAD_ARGUMENTS create "$db2.other" "('$path/{shard}/other', '{replica}')"
 expect BAD_ARGUMENTS create "$db2.other"
-create "$db2.same" "('zookeeper2:$path/{shard}/same', '{replica}')"
 
 echo "-- the refused statements do not stop the databases"
 create "$db.next"

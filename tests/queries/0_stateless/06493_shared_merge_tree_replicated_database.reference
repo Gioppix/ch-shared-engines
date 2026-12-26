@@ -7,7 +7,6 @@
 -- the refused statements do not stop the databases
 1	next
 1	t
-2	same
 -- nothing stays in Keeper after the last replica, not even the node with the UUID
 1
 0
