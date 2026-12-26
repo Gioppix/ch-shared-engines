@@ -1034,17 +1034,18 @@ bool SharedMergeTreeSession::removeMember(const String & replica, const std::fun
             throw_active();
         if (opened.member_open)
         {
+            const auto timeout_ms = SharedMergeTreeKeeper::observationTimeoutMs(
+                keeper.getNegotiatedSessionTimeoutMS(), opened.member_session_timeout_ms);
             /// Its process can be connected without `active`, and then only gives signs of life.
             if (!observation)
             {
+                LOG_INFO(log, "Will see for {} ms whether anybody uses the epoch {} of the replica {}", timeout_ms, *epoch, replica);
                 observation = opened.observation;
                 since_observation.restart();
             }
             else if (observation != opened.observation)
                 throw_active();
 
-            const auto timeout_ms = SharedMergeTreeKeeper::observationTimeoutMs(
-                keeper.getNegotiatedSessionTimeoutMS(), opened.member_session_timeout_ms);
             const auto elapsed_ms = since_observation.elapsedMilliseconds();
             if (elapsed_ms < timeout_ms)
             {
