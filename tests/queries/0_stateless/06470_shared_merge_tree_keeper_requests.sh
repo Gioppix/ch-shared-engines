@@ -11,6 +11,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
 inserts=10
+start=$(date +%s)
 
 function sql()
 {
@@ -22,7 +23,8 @@ function count_requests()
     sql "SYSTEM FLUSH LOGS zookeeper_log"
     # The items of a multi request have the same xid. A replica also writes its position and looks at its epoch from time to time.
     sql "SELECT uniqExact(session_id, xid) FROM system.zookeeper_log
-        WHERE type = 'Request' AND startsWith(path, '$path/') AND match(substring(path, length('$path') + 1), '^/(log|parts|block_numbers|deduplication_hashes)')"
+        WHERE event_time >= toDateTime($start) AND type = 'Request' AND startsWith(path, '$path/')
+            AND match(substring(path, length('$path') + 1), '^/(log|parts|block_numbers|deduplication_hashes)')"
 }
 
 for replica in 1 2; do
