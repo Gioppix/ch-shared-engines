@@ -19,8 +19,8 @@ function disable_failpoints()
 }
 trap disable_failpoints EXIT
 
-# A table is dropped while the outcome of a commit is unknown. Then a background thread destroys the commit, which still has a request
-# to send to Keeper.
+# A replica is dropped while the outcome of its commit is unknown. Then a background thread destroys the commit, which still has a
+# request to send to Keeper. The other replica keeps the table, so that no object is left over.
 
 function sql()
 {
@@ -28,9 +28,12 @@ function sql()
 }
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
-sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+for replica in 1 2; do
+    sql "CREATE TABLE r$replica (k UInt64) ENGINE = SharedMergeTree('$path', '$replica') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+done
 sql "SYSTEM ENABLE FAILPOINT smt_keep_unknown_outcome"
 sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_after_op"
-sql "INSERT INTO t VALUES (1)" | grep -o "(UNKNOWN_STATUS_OF_INSERT)"
-sql "DROP TABLE t SYNC"
-sql "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX' AND name = 't'"
+sql "INSERT INTO r1 VALUES (1)" | grep -o "(UNKNOWN_STATUS_OF_INSERT)"
+sql "DROP TABLE r1 SYNC"
+sql "SYSTEM SYNC REPLICA r2"
+sql "SELECT k FROM r2"
