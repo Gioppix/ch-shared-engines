@@ -67,7 +67,7 @@ function get_epoch()
 }
 
 # The name gets another open epoch of the same process, and the last one disappears. The other one is taken from a real join,
-# because its nodes must belong together.
+# because its nodes must belong together. Afterwards the replica does not look at Keeper until the failpoint is switched off.
 function restore_earlier_epoch()
 {
     local earlier record member
@@ -79,6 +79,8 @@ function restore_earlier_epoch()
     sql "DROP TABLE shadow SYNC"
     record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/$1/epochs' AND name = '$epoch'")
     member=$(sql "SELECT replaceOne(value, '$epoch', '$earlier') FROM system.zookeeper WHERE path = '$path/$1/members' AND name = '1'")
+    # Not before: CREATE TABLE waits until the replica has looked at Keeper.
+    sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
     keeper "set '$path/$1/epochs/$earlier' '$record'; set '$path/$1/members/1' '$member'; rmr '$path/$1/epochs/$epoch'"
 }
 
@@ -98,7 +100,6 @@ create t t 1
 sql "INSERT INTO t VALUES (1)"
 
 echo "-- Keeper does not know the last epoch"
-sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
 restore_earlier_epoch t
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 wait_for_reason t "does not know the last epoch $epoch"
@@ -111,7 +112,6 @@ sql "INSERT INTO t VALUES (2)"
 sql "SELECT count() FROM t"
 
 echo "-- the epoch was closed after Keeper was restored, and the number of an acknowledged insert was given out again"
-sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
 entry=$(get_last_entry t)
 record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/log' AND name = '$entry'")
 another=$(sql "SELECT replaceRegexpOne(value, '\nid: [^\n]*', '\nid: another') FROM system.zookeeper WHERE path = '$path/t/log' AND name = '$entry'")
@@ -133,7 +133,6 @@ echo "-- the same, but the log ends before this number"
 create short short 1
 sql "DETACH TABLE short"
 sql "ATTACH TABLE short"
-sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
 restore_earlier_epoch short
 prove_that_epoch_was_closed short
 keeper "rm '$path/short/log/$(get_last_entry short)'"
