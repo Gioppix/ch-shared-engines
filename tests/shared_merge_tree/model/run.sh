@@ -67,6 +67,7 @@ if [[ ${3-} == --recovery-only ]]; then
     check EarlyDelete 12 'Invariant Frozen is violated'
     check NoRetry 13 'Temporal property EventuallyOwned was violated'
     check MissEnd 13 'Temporal property EventuallyPublished was violated'
+    check StopOnDecision 13 'Temporal property EventuallyPublished was violated'
 
     model=Abandon
     check None 0 'Model checking completed. No error has been found.'
