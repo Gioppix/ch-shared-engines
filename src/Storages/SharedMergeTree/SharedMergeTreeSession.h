@@ -1,0 +1,155 @@
+#pragma once
+
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+
+#include <Core/BackgroundSchedulePoolTaskHolder.h>
+#include <Interpreters/Context_fwd.h>
+#include <Common/Logger.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+
+
+namespace zkutil
+{
+using ZooKeeperPtr = std::shared_ptr<ZooKeeper>;
+}
+
+namespace DB
+{
+
+struct StorageID;
+struct ZooKeeperRetriesInfo;
+
+/// The membership of one replica in its table: the Keeper session, the epoch and the readonly state.
+///
+/// A replica has either joined or is readonly for a reason. Each join takes a new epoch. When the session ends
+/// or the epoch is closed, the replica becomes readonly and a background task joins again. If its name was
+/// removed or taken, or if there is no healthy table at the path, it stays readonly until somebody acts:
+/// joining on its own would undo a decision of the operator, or show the rows of another table.
+class SharedMergeTreeSession
+{
+public:
+    struct Identity
+    {
+        String zookeeper_name;
+        String table_path;
+        /// The path of the registry of all tables, see `shared_merge_tree_root_path`.
+        String root;
+        String replica;
+        /// The UUIDs of the server and of the table, as 32 hex digits.
+        String server;
+        String table_uuid;
+        String host;
+    };
+
+    /// The parts of a new table that only the storage knows.
+    struct Definition
+    {
+        /// Only the fields that describe the object storage are used.
+        SharedMergeTree::RegistryEntry location;
+        UInt64 shards = 0;
+        String metadata;
+        String columns;
+        /// Object storage has no transaction with Keeper, so this is called before the table is created there.
+        std::function<void(const SharedMergeTree::TableObject &)> write_table_object;
+        /// Called only if Keeper has refused to create the table with this object, so nothing can refer to it.
+        std::function<void(const SharedMergeTree::TableObject &)> remove_table_object;
+    };
+
+    /// Throws if the definition or the disk of this server does not fit the table.
+    using CheckTable = std::function<void(const SharedMergeTreeKeeper::OpenResult &)>;
+
+    struct Joined
+    {
+        zkutil::ZooKeeperPtr keeper;
+        std::shared_ptr<const SharedMergeTreeKeeper> table;
+        SharedMergeTreeKeeper::JoinedEpoch epoch;
+        /// The newest entry of the log when the replica joined.
+        Int64 head = 0;
+        /// The next number for an entry that this epoch writes without a block number. Joining has used 0.
+        mutable std::atomic<UInt64> next_fence = 1;
+    };
+    using JoinedPtr = std::shared_ptr<const Joined>;
+
+    SharedMergeTreeSession(ContextPtr context_, const StorageID & table_id, Identity identity_, CheckTable check_table_);
+    ~SharedMergeTreeSession();
+
+    /// For `CREATE`: creates the table if there is none, and joins it.
+    void create(const Definition & definition, const ZooKeeperRetriesInfo & retries_info);
+
+    /// Starts the background task. Returns after its first attempt to join, whether it succeeded or not.
+    void start();
+
+    /// Stops the background task and removes the liveness node. The epoch stays open, and the next process takes
+    /// the name back. Can be called repeatedly, also before `start`. Nothing starts again after that.
+    void stop();
+
+    /// For `DROP TABLE`, after `stop`: gives up the name. The last replica also drops the table. If the name
+    /// does not belong to this table any more, nothing in Keeper changes.
+    void leave(const std::function<void()> & check_cancelled);
+
+    /// For `SYSTEM DROP REPLICA`: removes the name of another replica that is gone for good. It never drops the table.
+    /// Returns false if there is no such name, and throws if that replica is connected.
+    bool removeMember(const String & replica, const std::function<void()> & check_cancelled);
+
+    JoinedPtr tryGetJoined() const;
+    /// Throws an exception with the reason if the replica is readonly.
+    JoinedPtr getJoined() const;
+
+    /// Empty if the replica has joined.
+    String getReadonlyReason() const;
+    time_t getReadonlyStartTime() const;
+
+    const Identity & getIdentity() const { return identity; }
+
+private:
+    using OpenResult = SharedMergeTreeKeeper::OpenResult;
+    using JoinMode = SharedMergeTreeKeeper::JoinMode;
+
+    zkutil::ZooKeeperPtr getKeeper() const;
+    OpenResult open(zkutil::ZooKeeper & keeper) const;
+
+    void createOrJoin(const Definition & definition, const std::function<void()> & check_cancelled);
+    /// Does nothing if another replica was faster.
+    void createTable(zkutil::ZooKeeper & keeper, const Definition & definition) const;
+    /// Throws if the owner of the name comes back.
+    void waitForInactiveOwner(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch,
+        const std::function<void()> & check_cancelled) const;
+
+    /// Returns why the replica must stay readonly, or nothing if it has joined.
+    std::optional<String> attach();
+    void join(const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode);
+
+    void run();
+    void setJoined(JoinedPtr joined_);
+    void setReadonly(const String & reason);
+
+    SharedMergeTree::LogEntry closeEntry(const String & author, UInt64 fence, const String & closed) const;
+
+    const ContextPtr context;
+    const Identity identity;
+    const CheckTable check_table;
+    const LoggerPtr log;
+    /// A table in a database without UUIDs cannot be told apart from another one, so it never joins.
+    const bool has_uuid;
+
+    mutable std::mutex mutex;
+    JoinedPtr joined;
+    String readonly_reason;
+    time_t readonly_start_time = 0;
+
+    /// Set once the first attempt to join has ended.
+    std::condition_variable first_attempt;
+    bool attempted = false;
+    bool stopped = false;
+
+    size_t failures = 0;
+    BackgroundSchedulePoolTaskHolder task;
+};
+
+}

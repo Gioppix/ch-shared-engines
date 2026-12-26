@@ -8,6 +8,7 @@
 #include <Storages/StorageFactory.h>
 #include <Storages/StorageMergeTree.h>
 #include <Storages/StorageReplicatedMergeTree.h>
+#include <Storages/StorageSharedMergeTree.h>
 #include <Storages/TableZnodeInfo.h>
 
 #include <Compression/CompressionFactory.h>
@@ -162,7 +163,7 @@ See details in documentation: https://clickhouse.com/docs/reference/engines/tabl
 If you use the Replicated version of engines, see https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/replication.
 )";
 
-static ColumnsDescription getColumnsDescriptionFromZookeeper(const TableZnodeInfo & zookeeper_info, ContextMutablePtr context)
+static ColumnsDescription getColumnsDescriptionFromZookeeper(const TableZnodeInfo & zookeeper_info, const String & replicas_node, ContextMutablePtr context)
 {
     zkutil::ZooKeeperPtr zookeeper;
     try
@@ -174,7 +175,7 @@ static ColumnsDescription getColumnsDescriptionFromZookeeper(const TableZnodeInf
         throw Exception{ErrorCodes::CANNOT_EXTRACT_TABLE_STRUCTURE, "Cannot get replica structure from zookeeper, because cannot get zookeeper: {}. You must specify structure manually", getCurrentExceptionMessage(false)};
     }
 
-    if (!zookeeper->exists(zookeeper_info.path + "/replicas"))
+    if (!zookeeper->exists(zkutil::joinZooKeeperPath(zookeeper_info.path, replicas_node)))
         throw Exception{ErrorCodes::CANNOT_EXTRACT_TABLE_STRUCTURE, "Cannot get replica structure, because there no other replicas in zookeeper. You must specify the structure manually"};
 
     Coordination::Stat columns_stat;
@@ -233,12 +234,26 @@ static bool isReplicated(const String & engine_name)
     return engine_name.starts_with("Replicated") && engine_name.ends_with("MergeTree");
 }
 
-/// Returns the part of the name of a table engine between "Replicated" (if any) and "MergeTree".
+/// Returns whether the replicas of this table engine share their data.
+static bool isShared(const String & engine_name)
+{
+    return engine_name.starts_with("Shared") && engine_name.ends_with("MergeTree");
+}
+
+/// Returns whether the first two arguments of this table engine are the path in ZooKeeper and the replica name.
+static bool hasZooKeeperArguments(const String & engine_name)
+{
+    return isReplicated(engine_name) || isShared(engine_name);
+}
+
+/// Returns the part of the name of a table engine between "Replicated" or "Shared" (if any) and "MergeTree".
 static std::string_view getNamePart(const String & engine_name)
 {
     std::string_view name_part = engine_name;
     if (name_part.starts_with("Replicated"))
         name_part.remove_prefix(strlen("Replicated"));
+    else if (name_part.starts_with("Shared"))
+        name_part.remove_prefix(strlen("Shared"));
 
     if (name_part.ends_with("MergeTree"))
         name_part.remove_suffix(strlen("MergeTree"));
@@ -248,7 +263,7 @@ static std::string_view getNamePart(const String & engine_name)
 
 /// Extracts zookeeper path and replica name from the table engine's arguments.
 /// The function can modify those arguments (that's why they're passed separately in `engine_args`) and also determines RenamingRestrictions.
-/// The function assumes the table engine is Replicated.
+/// The function assumes the table engine is Replicated or Shared.
 /// `validate_substitutions` judges a path the definition's own arguments supplied;
 /// `validate_injected_defaults` judges one minted here from `default_replica_path`.
 static TableZnodeInfo extractZooKeeperPathAndReplicaNameFromEngineArgs(
@@ -261,7 +276,7 @@ static TableZnodeInfo extractZooKeeperPathAndReplicaNameFromEngineArgs(
     bool validate_substitutions,
     bool validate_injected_defaults)
 {
-    chassert(isReplicated(engine_name));
+    chassert(hasZooKeeperArguments(engine_name));
 
     bool is_extended_storage_def = engine_args.empty() || isExtendedStorageDef(query);
 
@@ -374,7 +389,7 @@ std::optional<TableZnodeInfo> extractZnodeInfoFromReplicatedTableDef(
         return {};
 
     const String & engine_name = query.storage->engine->name;
-    if (!isReplicated(engine_name))
+    if (!hasZooKeeperArguments(engine_name))
         return {};
 
     ASTs engine_args;
@@ -529,10 +544,10 @@ void checkStoredExpressions(const StorageFactory::Arguments & args, const Column
 
 static StoragePtr create(const StorageFactory::Arguments & args)
 {
-    /** [Replicated][|Summing|VersionedCollapsing|Collapsing|Aggregating|Replacing|Graphite]MergeTree (2 * 7 combinations) engines
+    /** [Replicated|Shared][|Summing|VersionedCollapsing|Collapsing|Aggregating|Replacing|Coalescing|Graphite]MergeTree (3 * 8 combinations) engines
         * The argument for the engine should be:
-        *  - (for Replicated) The path to the table in ZooKeeper
-        *  - (for Replicated) Replica name in ZooKeeper
+        *  - (for Replicated and Shared) The path to the table in ZooKeeper
+        *  - (for Replicated and Shared) Replica name in ZooKeeper
         *  - the name of the column with the date;
         *  - (optional) expression for sampling
         *     (the query with `SAMPLE x` will select rows that have a lower value in this column than `x * UINT32_MAX`);
@@ -579,7 +594,9 @@ static StoragePtr create(const StorageFactory::Arguments & args)
 
     const Settings & local_settings = args.getLocalContext()->getSettingsRef();
 
-    bool replicated = isReplicated(args.engine_name);
+    bool shared = isShared(args.engine_name);
+    /// Also for a `Shared` engine, whose definition differs only in the name.
+    bool replicated = hasZooKeeperArguments(args.engine_name);
     std::string_view name_part = getNamePart(args.engine_name);
 
     MergeTreeData::MergingParams merging_params;
@@ -707,6 +724,11 @@ static StoragePtr create(const StorageFactory::Arguments & args)
         /// In new syntax argument can be literal or identifier or array/tuple of identifiers.
         evaluateEngineArgs(engine_args, args.getLocalContext());
     }
+    else if (shared)
+    {
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "{} does not support the deprecated syntax of the MergeTree engines. "
+                                                   "Use ORDER BY or PRIMARY KEY instead", args.engine_name);
+    }
     else if (isFreshDefinition(args.mode) && !local_settings[Setting::allow_deprecated_syntax_for_merge_tree])
     {
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "This syntax for *MergeTree engine is deprecated. "
@@ -823,7 +845,7 @@ static StoragePtr create(const StorageFactory::Arguments & args)
 
     ColumnsDescription columns;
     if (args.columns.empty() && replicated)
-        columns = getColumnsDescriptionFromZookeeper(zookeeper_info, context);
+        columns = getColumnsDescriptionFromZookeeper(zookeeper_info, shared ? "members" : "replicas", context);
     else
         columns = args.columns;
 
@@ -1457,15 +1479,27 @@ static StoragePtr create(const StorageFactory::Arguments & args)
             && (*storage_settings)[MergeTreeSetting::table_readonly])
             throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The `table_readonly` setting is not supported for ReplicatedMergeTree");
 
-        bool need_check_table_structure = true;
-        if (auto txn = args.getLocalContext()->getZooKeeperMetadataTransaction())
-            need_check_table_structure = txn->isInitialQuery();
-
         ZooKeeperRetriesInfo create_query_zk_retries_info{
             local_settings[Setting::keeper_max_retries],
             local_settings[Setting::keeper_retry_initial_backoff_ms],
             local_settings[Setting::keeper_retry_max_backoff_ms],
             args.getLocalContext()->getProcessListElementSafe()};
+
+        if (shared)
+            return std::make_shared<StorageSharedMergeTree>(
+                zookeeper_info,
+                args.mode,
+                args.table_id,
+                args.relative_data_path,
+                metadata,
+                context,
+                merging_params,
+                std::move(storage_settings),
+                create_query_zk_retries_info);
+
+        bool need_check_table_structure = true;
+        if (auto txn = args.getLocalContext()->getZooKeeperMetadataTransaction())
+            need_check_table_structure = txn->isInitialQuery();
 
         return std::make_shared<StorageReplicatedMergeTree>(
             zookeeper_info,
@@ -5135,6 +5169,27 @@ If the data in ClickHouse Keeper was lost or damaged, you can save data by movin
         .description = "Replicated version of the VersionedCollapsingMergeTree engine.",
         .syntax = "ENGINE = ReplicatedVersionedCollapsingMergeTree('zoo_path', 'replica_name', sign, version) ORDER BY expr",
         .related = {"VersionedCollapsingMergeTree"}});
+
+    for (const auto & [variant, arguments] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+            {"", ""},
+            {"Replacing", "[, ver [, is_deleted]]"},
+            {"Summing", "[, columns]"},
+            {"Aggregating", ""},
+            {"Coalescing", "[, columns]"},
+            {"Collapsing", ", sign"},
+            {"VersionedCollapsing", ", sign, version"},
+            {"Graphite", ", config_section"}})
+    {
+        const auto base = fmt::format("{}MergeTree", variant);
+        factory.registerStorage("Shared" + base, create, SecretArgumentsSpec{}, features, Documentation{
+            .description = fmt::format(
+                "Version of the `{}` engine whose replicas share one copy of the data in object storage. ClickHouse Keeper holds the list of data parts, "
+                "so a replica can be added or removed without copying data. The table needs a disk that is backed by object storage.\n\n"
+                "The engine is not finished: tables can be created, attached and dropped, but not written yet. "
+                "`DROP TABLE` does not delete objects from object storage.", base),
+            .syntax = fmt::format("ENGINE = Shared{}('zoo_path', 'replica_name'{}) ORDER BY expr", base, arguments),
+            .related = {base, "Replicated" + base}});
+    }
 }
 
 }

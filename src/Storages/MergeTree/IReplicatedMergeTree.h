@@ -33,7 +33,9 @@ public:
     /// Throws if the table is in readonly mode.
     virtual void getReplicaDelays(time_t & out_absolute_delay, time_t & out_relative_delay) = 0;
 
-    /// Waits until this replica has processed what is in the log of the table now. Returns false on timeout.
+    /// Reads what is in the log of the table now, and waits until this replica has processed it: all of it
+    /// (`DEFAULT`, `STRICT`), only what changes the visible data (`LIGHTWEIGHT`), or nothing (`PULL`).
+    /// Returns false on timeout.
     /// Throws if the current query is cancelled or exceeds `max_execution_time`, whatever its `timeout_overflow_mode`.
     virtual bool waitForProcessingQueue(UInt64 max_wait_milliseconds, SyncReplicaMode sync_mode, std::unordered_set<String> source_replicas) = 0;
 

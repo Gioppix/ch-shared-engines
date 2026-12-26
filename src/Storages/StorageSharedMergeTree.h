@@ -1,0 +1,169 @@
+#pragma once
+
+#include <Storages/MergeTree/IReplicatedMergeTree.h>
+#include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/ReplicatedTableStatus.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Storages/TableZnodeInfo.h>
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+
+
+namespace DB
+{
+
+class DiskObjectStorage;
+using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
+struct ZooKeeperRetriesInfo;
+
+/** A `MergeTree` whose replicas share one copy of the data in object storage. Keeper holds the list of parts,
+  * and a replica keeps nothing on its own disk, so it can be added or lost without copying data.
+  * See `src/Storages/SharedMergeTree/ARCHITECTURE.md`.
+  *
+  * The engine is not finished: tables can be created, joined, attached and dropped. Everything else throws.
+  */
+class StorageSharedMergeTree final : public MergeTreeData, public IReplicatedMergeTree
+{
+public:
+    /// For `system.replicas`.
+    using ReplicatedStatus = ReplicatedTableStatus;
+
+    /// Unless existing state is expected in `mode`, creates the table in Keeper or joins an existing one.
+    StorageSharedMergeTree(
+        const TableZnodeInfo & zookeeper_info_,
+        LoadingStrictnessLevel mode,
+        const StorageID & table_id_,
+        const String & relative_data_path_,
+        const StorageInMemoryMetadata & metadata_,
+        ContextMutablePtr context_,
+        const MergingParams & merging_params_,
+        std::unique_ptr<MergeTreeSettings> settings_,
+        const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info);
+
+    ~StorageSharedMergeTree() override;
+
+    std::string getName() const override { return "Shared" + merging_params.getModeName() + "MergeTree"; }
+
+    bool supportsReplication() const override { return true; }
+    bool supportsDeduplication() const override { return true; }
+    bool isSharedStorage() const override { return true; }
+
+    void startup() override;
+    void shutdown(bool is_drop) override;
+    void drop() override;
+
+    void checkTableCanBeRenamed(const StorageID & new_name) const override;
+    void rename(const String & new_path_to_table_data, const StorageID & new_table_id) override;
+
+    /// The disk of the configured policy with a private tree of files in memory.
+    StoragePolicyPtr getStoragePolicy() const override;
+
+    void read(
+        QueryPlan & query_plan,
+        const Names & column_names,
+        const StorageSnapshotPtr & storage_snapshot,
+        SelectQueryInfo & query_info,
+        ContextPtr local_context,
+        QueryProcessingStage::Enum processed_stage,
+        size_t max_block_size,
+        size_t num_streams) override;
+
+    std::optional<UInt64> totalRows(ContextPtr query_context) const override;
+    std::optional<UInt64> totalRowsByPartitionPredicate(const ActionsDAG & filter_actions_dag, ContextPtr query_context) const override;
+    std::optional<UInt64> totalBytes(ContextPtr query_context) const override;
+    std::optional<UInt64> totalBytesUncompressed(const Settings & settings) const override;
+
+    SinkToStoragePtr write(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr local_context, bool async_insert) override;
+
+    bool optimize(
+        const ASTPtr & query,
+        const StorageMetadataPtr & metadata_snapshot,
+        const ASTPtr & partition,
+        bool final,
+        bool deduplicate,
+        const Names & deduplicate_by_columns,
+        bool cleanup,
+        ContextPtr query_context) override;
+
+    void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
+    void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;
+    void checkAlterPartitionIsPossible(
+        const PartitionCommands & commands,
+        const StorageMetadataPtr & metadata_snapshot,
+        const Settings & settings,
+        ContextPtr query_context) const override;
+
+    void checkMutationIsPossible(const MutationCommands & commands, const Settings & settings) const override;
+    void mutate(const MutationCommands & commands, ContextPtr query_context) override;
+    std::expected<void, PreformattedMessage> supportsLightweightUpdate() const override;
+    QueryPipeline updateLightweight(const MutationCommands & commands, ContextPtr query_context) override;
+
+    /// There are no mutations yet.
+    std::vector<MergeTreeMutationStatus> getMutationsStatus() const override { return {}; }
+    std::map<std::string, MutationCommands> getUnfinishedMutationCommands() const override { return {}; }
+    MutationCounters getMutationCounters() const override { return {}; }
+    MutationsSnapshotPtr getMutationsSnapshot(const IMutationsSnapshot::Params & params) const override;
+
+    void truncate(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context, TableExclusiveLockHolder & table_lock) override;
+
+    void backupData(BackupEntriesCollector & backup_entries_collector, const String & data_path_in_backup, const std::optional<ASTs> & partitions) override;
+    void restoreDataFromBackup(RestorerFromBackup & restorer, const String & data_path_in_backup, const std::optional<ASTs> & partitions) override;
+
+    DataValidationTasksPtr getCheckTaskList(const CheckTaskFilter & check_task_filter, ContextPtr query_context) override;
+    std::optional<CheckResult> checkDataNext(DataValidationTasksPtr & check_task_list) override;
+
+    bool scheduleDataProcessingJob(BackgroundJobsAssignee & assignee) override;
+
+    void getStatus(ReplicatedTableStatus & res, bool with_zk_fields) override;
+    bool isTableReadOnly() const override;
+    time_t getAbsoluteDelay() const override;
+    void getReplicaDelays(time_t & out_absolute_delay, time_t & out_relative_delay) override;
+    bool waitForProcessingQueue(UInt64 max_wait_milliseconds, SyncReplicaMode sync_mode, std::unordered_set<String> source_replicas) override;
+    PartitionIdToMaxBlock getMaxAddedBlocks() const override;
+
+    const TableZnodeInfo & getZooKeeperInfo() const { return zookeeper_info; }
+
+    /// For `SYSTEM DROP REPLICA`. Returns false if there is no such replica.
+    bool dropReplica(const String & replica, const QueryStatusPtr & query_status);
+
+private:
+    void initializeOverlay();
+    void checkDefinition(const StorageInMemoryMetadata & metadata_) const;
+
+    SharedMergeTreeSession::Definition getDefinition() const;
+    /// Throws if this server would read another place than the other replicas, or with another structure.
+    void checkTable(const SharedMergeTreeKeeper::OpenResult & table) const;
+    /// The path of an object in the object storage of the table.
+    String getObjectPath(const String & key) const;
+
+    [[noreturn]] void throwNotImplemented(std::string_view what) const;
+
+    void startBackgroundMovesIfNeeded() override { }
+    bool partIsAssignedToBackgroundOperation(const DataPartPtr &) const override { return false; }
+    std::unique_ptr<MergeTreeSettings> getDefaultSettings() const override;
+    CursorPromotersMap buildPromoters() override;
+
+    void dropPartsNoWaitNoThrow(const Strings & part_names) override;
+    void dropPart(const String & part_name, bool detach, ContextPtr query_context) override;
+    void dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context) override;
+    PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;
+    void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr query_context) override;
+    void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr query_context) override;
+    void attachRestoredParts(MutableDataPartsVector && parts, const ContextPtr & query_context, const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;
+
+    const TableZnodeInfo zookeeper_info;
+
+    /// Set once in the constructor. Before that `getStoragePolicy` returns the configured policy.
+    StoragePolicyPtr overlay_policy;
+    DiskObjectStoragePtr overlay_disk;
+
+    std::mutex shutdown_mutex;
+    std::atomic<bool> shutdown_called = false;
+
+    /// Declared last: its task calls `checkTable`.
+    std::unique_ptr<SharedMergeTreeSession> session;
+};
+
+}

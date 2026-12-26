@@ -23,6 +23,7 @@
 #include <Storages/MergeTree/extractZooKeeperPathFromReplicatedTableDef.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageReplicatedMergeTree.h>
+#include <Storages/StorageSharedMergeTree.h>
 #include <base/pathToString.h>
 #include <base/scope_guard.h>
 #include <Common/Macros.h>
@@ -256,6 +257,13 @@ void DropReplicaCommands::dropReplica(ASTSystemQuery & query)
 bool DropReplicaCommands::dropStorageReplica(const String & query_replica, const StoragePtr & storage)
 {
     /// Dropping a replica from Keeper is what the command asks for, so loading the table is warranted.
+    if (auto shared = castStorage<StorageSharedMergeTree>(storage, DeferredTable::Load))
+    {
+        const bool dropped = shared->dropReplica(query_replica, getContext()->getProcessListElementSafe());
+        LOG_TRACE(log, "Replica {} of {} {}", query_replica, storage->getStorageID().getNameForLogs(), dropped ? "was dropped" : "does not exist");
+        return true;
+    }
+
     auto * storage_replicated = castStorage<StorageReplicatedMergeTree>(storage, DeferredTable::Load).get();
     if (!storage_replicated)
         return false;
