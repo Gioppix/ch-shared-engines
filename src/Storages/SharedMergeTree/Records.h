@@ -108,6 +108,12 @@ struct Active
     Extensions extensions;
 };
 
+struct ClosedEpochs
+{
+    VectorWithMemoryTracking<String> epochs;
+    Extensions extensions;
+};
+
 struct ClosedEpoch
 {
     Int64 created = 0;

@@ -92,8 +92,8 @@ void checkFiles(const VectorWithMemoryTracking<Blob> & blobs, const VectorWithMe
     }
 }
 
-/// No allocation may depend on a count read from the record. Check dense numbering by
-/// counting distinct numbers below the bound, including the manifest itself.
+/// A file written twice leaves the earlier blob outside the manifest. Only the inventory
+/// can prove that every number exists. Never allocate by a count read from the record.
 void checkOwners(const PartRecord & part, const VectorWithMemoryTracking<Blob> * blobs)
 {
     struct Owner
@@ -143,7 +143,7 @@ void checkOwners(const PartRecord & part, const VectorWithMemoryTracking<Blob> *
     }
     require(part.storage != "packed" || has_packed, "data.packed");
     const auto & own = owners.at(part.uid);
-    require(own.numbers.size() == own.count && own.bytes == 0, "own blobs or bytes");
+    require(own.numbers.size() < own.count || own.bytes == 0, "own bytes");
     for (const auto & dep : part.deps)
         require(!owners.at(dep.uid).numbers.empty(), "unused dependency");
 }
@@ -151,21 +151,6 @@ void checkOwners(const PartRecord & part, const VectorWithMemoryTracking<Blob> *
 void blobFields(auto & io, auto & blobs)
 {
     io.each("blob", blobs, [](auto & row, auto & blob) { row(blob.key, blob.size, blob.path); });
-}
-
-void manifestLocation(Reader & reader, std::optional<ManifestLocation> & location)
-{
-    reader.one("manifest", [&](Columns & row)
-    {
-        auto & value = location.emplace();
-        row(value.key, value.size);
-    }, false);
-}
-
-void manifestLocation(Writer & writer, const std::optional<ManifestLocation> & location)
-{
-    if (location)
-        writer.field("manifest", location->key, location->size);
 }
 
 void partitionField(Reader & reader, std::optional<String> & partition)
@@ -247,7 +232,7 @@ template <> struct Codec<PartRecord>
         io.field("head", r.metadata_end, r.index_end);
         io.field("own blobs", r.own_blobs);
         blobFields(io, r.blobs);
-        manifestLocation(io, r.manifest);
+        io.optionalRow("manifest", r.manifest, [](auto & row, auto & location) { row(location.key, location.size); });
         io.field("own bytes", r.own_bytes);
         io.each("dep", r.deps, [](auto & row, auto & dep) { dependency(row, dep); });
 

@@ -1,3 +1,4 @@
+#include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/PartRecord.h>
 #include <Storages/SharedMergeTree/Records.h>
 #include <Common/Exception.h>
@@ -54,6 +55,23 @@ constexpr unsigned char manifest_record[] =
 constexpr unsigned char retired_record[] =
 {
 #embed "data/retired"
+};
+
+constexpr unsigned char create_record[] =
+{
+#embed "data/create"
+};
+constexpr unsigned char insert_record[] =
+{
+#embed "data/insert"
+};
+constexpr unsigned char merge_record[] =
+{
+#embed "data/merge"
+};
+constexpr unsigned char detach_record[] =
+{
+#embed "data/detach"
 };
 
 template <typename T, size_t N>
@@ -187,7 +205,11 @@ TEST(SharedMergeTreeRecords, PackedPart)
     reject("i0/1", "i0/01");
     reject("03/", "f/");
     reject("own bytes: 100", "own bytes: 99");
-    reject("own blobs: 2", "own blobs: 18446744073709551615");
+    reject("own blobs: 2", "own blobs: 1");
+    part.own_blobs = 3;
+    part.own_bytes += 10;
+    part.blobs[1].key.back() = '2';
+    EXPECT_EQ(parseRecord<PartRecord>(serializeRecord(part)).own_blobs, 3);
     EXPECT_THROW(parseRecord<PartRecord>(text + "small files: data\n"), Exception);
 }
 
@@ -242,6 +264,83 @@ TEST(SharedMergeTreeRecords, WidePart)
     EXPECT_LT(record.size(), 1024);
     EXPECT_GT(bytes.size(), 100 * 1024);
     EXPECT_NO_THROW(parseRecord<PartRecord>(record).checkManifest(parseRecord<Manifest>(bytes)));
+}
+
+TEST(SharedMergeTreeRecords, LogEntries)
+{
+    auto create = checkFixture<LogEntry>(create_record);
+    EXPECT_EQ(create.metadata, "metadata format version: 1\nprimary key: x\n");
+    auto insert = checkFixture<LogEntry>(insert_record);
+    ASSERT_EQ(insert.added.size(), 1);
+    EXPECT_EQ(insert.added.front().small_files, String("a\nb\0cdef", 8));
+    EXPECT_EQ(serializeRecord(insert.added.front().part), serializeRecord(checkFixture<PartRecord>(packed_record)));
+
+    auto detach = checkFixture<LogEntry>(detach_record);
+    ASSERT_EQ(detach.detached.size(), 1);
+    EXPECT_EQ(serializeRecord(detach.detached.front()), serializeRecord(checkFixture<PartRecord>(clone_record)));
+    auto merge = checkFixture<LogEntry>(merge_record);
+    ASSERT_EQ(merge.removed.size(), 2);
+    EXPECT_EQ(merge.removed[0].own_bytes, 295);
+
+    auto retired = checkFixture<Retired>(retired_record);
+    merge.removed.push_back(retired);
+    auto parsed = parseRecord<LogEntry>(serializeRecord(merge));
+    ASSERT_EQ(parsed.removed.back().deps.size(), 1);
+    EXPECT_EQ(parsed.removed.back().deps.front().own_bytes, 295);
+
+    create.type = "alter";
+    create.mutation = Mutation{"0000000001", "format version: 1\ncommands: x\ty\n"};
+    EXPECT_EQ(parseRecord<LogEntry>(serializeRecord(create)).mutation->text, create.mutation->text);
+    create.mutation->id = "1";
+    EXPECT_THROW(serializeRecord(create), Exception);
+}
+
+TEST(SharedMergeTreeRecords, RejectInvalidChanges)
+{
+    const auto text = serializeRecord(checkFixture<LogEntry>(insert_record));
+    auto reject = [&](std::string_view from, std::string_view to)
+    {
+        auto malformed = text;
+        ASSERT_NE(malformed.find(from), String::npos);
+        malformed.replace(malformed.find(from), from.size(), to);
+        EXPECT_THROW(parseRecord<LogEntry>(malformed), Exception) << to;
+    };
+    reject("type: insert", "type: unknown");
+    reject("type: insert", "type: empty");
+    reject("add: 2", "add: 3");
+    reject("uid: ", "format version: 1\nuid: ");
+    reject("epoch: 0", "epoch: 1");
+    reject("-i0\nresolved", "-i1\nresolved");
+    reject("small files: a", "small files: ab");
+    reject("\n\nx-a:", "\nx-a:");
+    reject("x-extra:", "unknown:");
+    reject("x-a:", "unknown:");
+    EXPECT_THROW(parseRecord<LogEntry>(text + "remove: a\tbad\t0\t0\n"), Exception);
+    EXPECT_THROW(parseRecord<LogEntry>(text + "columns: data\n"), Exception);
+
+    auto detach = serializeRecord(checkFixture<LogEntry>(detach_record));
+    detach.insert(detach.find("own bytes: "), "small files: data\n");
+    EXPECT_THROW(parseRecord<LogEntry>(detach), Exception);
+    auto merge = checkFixture<LogEntry>(merge_record);
+    merge.removed.push_back(merge.removed.front());
+    EXPECT_THROW(serializeRecord(merge), Exception);
+}
+
+TEST(SharedMergeTreeRecords, MergeWithOneHundredSources)
+{
+    auto merge = checkFixture<LogEntry>(merge_record);
+    merge.removed.clear();
+    for (UInt64 i = 0; i < 100; ++i)
+    {
+        AttemptID id{epoch, 'i', i};
+        merge.removed.push_back({id.toString(), fmt::format("0123456789abcdef0123456789abcdef_{}_{}_0", i, i), 1, 1048576, {}});
+    }
+    auto & part = merge.added.front().part;
+    part.name = "0123456789abcdef0123456789abcdef_0_99_1";
+    merge.resolved[0] = 100;
+    auto text = serializeRecord(merge);
+    EXPECT_LT(text.size(), 15 * 1024);
+    EXPECT_EQ(parseRecord<LogEntry>(text).removed.size(), 100);
 }
 
 }

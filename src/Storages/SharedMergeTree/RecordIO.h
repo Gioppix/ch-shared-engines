@@ -143,6 +143,12 @@ public:
         require(seen || !required, key);
     }
 
+    template <typename T>
+    void optionalRow(std::string_view key, std::optional<T> & value, auto process)
+    {
+        one(key, [&](Columns & row) { process(row, value.emplace()); }, false);
+    }
+
     void applied(Int64 & value);
     void finish(Extensions & extensions);
 
@@ -195,6 +201,13 @@ public:
         out << '\n';
     }
 
+    template <typename T>
+    void optionalRow(std::string_view key, const std::optional<T> & value, auto process)
+    {
+        if (value)
+            one(key, [&](Row & row) { process(row, *value); });
+    }
+
     void applied(Int64 value);
     void finish(const Extensions & extensions);
 
@@ -211,15 +224,12 @@ T read(std::string_view text, auto visit, Reader::Kind kind = Reader::Kind::Reco
     return result;
 }
 
-inline void write(WriteBuffer & out, const auto & record, auto visit, bool nested = false)
+inline void write(WriteBuffer & out, const auto & record, auto visit)
 {
-    if (!nested)
-        out << "format version: 1\n";
+    out << "format version: 1\n";
     Writer writer(out);
     visit(writer, record);
     writer.finish(record.extensions);
-    if (nested)
-        out << '\n';
 }
 
 }
