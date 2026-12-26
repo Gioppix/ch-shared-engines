@@ -4,6 +4,7 @@
 #include <Storages/MergeTree/MergeTreeIndexGranularityInfo.h>
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Storages/MergeTree/MergeTreeDataPartType.h>
+#include <Storages/MergeTree/PackedPartHead.h>
 #include <Storages/MergeTree/PartDirIntent.h>
 #include <optional>
 
@@ -50,6 +51,9 @@ public:
     Self & withParentPart(const IMergeTreeDataPart * parent_part_);
     Self & withProjection(ProjectionDescriptionRawPtr projection_);
     Self & withPartType(MergeTreeDataPartType part_type_);
+    /// What the caller knows about the beginning of the archive of an existing part in packed storage. Without it, the
+    /// setting `packed_part_head_size` decides. Must be called before the methods that open the storage of the part.
+    Self & withPackedPartHead(PackedPartHead head);
     Self & withPartStorageType(MergeTreeDataPartStorageType storage_type_);
     Self & withPartFormat(MergeTreeDataPartFormat format_);
     Self & withPartFormatFromDisk();
@@ -64,7 +68,8 @@ public:
         const VolumePtr & volume_,
         const String & root_path_,
         const String & part_dir_,
-        const ReadSettings & read_settings);
+        const ReadSettings & read_settings,
+        const PackedPartHead & packed_part_head = {});
 
     /// The storage of an existing part directory for its removal. Loads only the manifests of a blob-list part and its projections.
     static MutableDataPartStoragePtr getPartStorageForRemoval(
@@ -83,7 +88,8 @@ private:
         const String & root_path_,
         const String & part_dir_,
         bool initialize,
-        const ReadSettings & read_settings);
+        const ReadSettings & read_settings,
+        const PackedPartHead & packed_part_head = {});
 
     const MergeTreeData & data;
     const String name;
@@ -100,6 +106,7 @@ private:
     const PartDirIntent intent;
     bool persist_version_metadata = true;
     const ReadSettings read_settings;
+    PackedPartHead packed_part_head;
 };
 
 }

@@ -64,6 +64,7 @@
 #include <Storages/StorageReplicatedMergeTree.h>
 #include <base/JSON.h>
 #include <base/getThreadId.h>
+#include <base/scope_guard.h>
 
 #include <unordered_set>
 
@@ -1990,6 +1991,9 @@ void IMergeTreeDataPart::loadColumnsChecksumsIndexes(bool require_columns_checks
     /// This is already true at the server startup but must be also ensured for manual table ATTACH.
     /// Motivation: memory for index is shared between queries - not belong to the query itself.
     ServerOwnedMemoryScope temporarily_disable_memory_tracker;
+
+    /// All small files are read below. Projections have archives and heads of their own.
+    SCOPE_EXIT({ getDataPartStorage().releaseHead(); });
 
     /// Long-lived per-part metadata (columns substreams, checksums, index granularity, patch part
     /// index, primary index, per-column sizes, partition / minmax index, TTL infos, projections)

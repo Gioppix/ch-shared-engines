@@ -1,0 +1,9 @@
+3000	4498500	10
+3000	4498500	10
+3000	4498500	10
+0	300
+1	300
+8192	8388608
+one request for each archive	1
+many requests without the head	1
+a cached disk downloads only the head	1	1

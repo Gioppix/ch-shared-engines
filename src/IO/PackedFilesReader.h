@@ -1,10 +1,14 @@
 #pragma once
 
+#include <IO/PackedFilesHead.h>
 #include <IO/PackedFilesIO.h>
 #include <IO/ReadSettings.h>
 #include <Core/Names.h>
+#include <base/defines.h>
 #include <base/types.h>
 #include <IO/ReadBuffer.h>
+
+#include <mutex>
 
 namespace DB
 {
@@ -15,17 +19,29 @@ using DiskPtr = std::shared_ptr<IDisk>;
 
 /// Class that allows to read files from archive written by PackedFilesWriter.
 ///
-/// Holds only the archive index (file name -> offset+size within the archive). The index is
-/// path-independent: it stays valid when the part is renamed or moved, because the offsets inside
-/// the archive do not change. The disk and the archive's current path are supplied by the caller
-/// to readFile, never cached here, so a concurrent rename cannot leave the reader pointing at a
-/// stale location, and the reader can be shared without locking.
+/// Holds the archive index (file name -> offset+size within the archive), and for a short time after
+/// opening possibly the first bytes of the archive. Both are path-independent: they stay valid when
+/// the part is renamed or moved, because the offsets inside the archive do not change. The disk and
+/// the archive's current path are supplied by the caller to readFile, never cached here, so a
+/// concurrent rename cannot leave the reader pointing at a stale location, and the reader can be
+/// shared between threads.
 class PackedFilesReader
 {
 public:
     /// Constructor that loads the index from an archive file on disk. The disk and path are used
     /// only to read the index here; they are not retained.
     PackedFilesReader(const DiskPtr & disk, const String & data_file_name, const ReadSettings & read_settings);
+
+    /// Constructor that loads the index from the first bytes of the archive, which are already in memory. The files inside
+    /// of them are read from memory until `releaseHead` is called.
+    /// If `is_exact`, they must end between two files after the whole index. Otherwise their length is only a guess,
+    /// and the rest of a longer index is read from the disk. Throws if the index does not fit the size of the archive.
+    PackedFilesReader(
+        const DiskPtr & disk,
+        const String & data_file_name,
+        const ReadSettings & read_settings,
+        PackedFilesHeadPtr head_,
+        bool is_exact);
 
     /// Constructor that initializes the index by the provided one.
     explicit PackedFilesReader(PackedFilesIO::Index index_);
@@ -48,6 +64,9 @@ public:
         const ReadSettings & settings,
         std::optional<size_t> read_hint) const;
 
+    /// Frees the first bytes of the archive. All files are read from the disk after that.
+    void releaseHead() const;
+
     [[nodiscard]] const PackedFilesIO::Index & getIndex() const { return index; }
 
     static PackedFilesIO::Index readIndex(ReadBuffer & in);
@@ -62,6 +81,10 @@ public:
 private:
     /// Index of archive: immutable and path-independent.
     const PackedFilesIO::Index index;
+
+    /// Belongs to the reader, so that whoever replaces the reader of a rewritten archive cannot keep the old bytes.
+    mutable std::mutex head_mutex;
+    mutable PackedFilesHeadPtr head TSA_GUARDED_BY(head_mutex);
 };
 
 }

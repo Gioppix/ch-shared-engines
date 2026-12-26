@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <Disks/tests/gtest_disk.h>
 #include <base/scope_guard.h>
+#include <IO/PackedFilesHead.h>
 #include <IO/PackedFilesWriter.h>
 #include <IO/PackedFilesReader.h>
 #include <IO/ReadBufferFromString.h>
@@ -224,4 +225,112 @@ TEST(PackedFilesWriter, IndexFileNames)
 
     for (const auto & file_name : {String(""), String("/data.bin"), String("./data.bin"), String("proj/../data.bin"), String("da\0ta.bin", 9)})
         ASSERT_THROW(round_trip(file_name), Exception) << file_name;
+}
+
+/// Opening an archive with its first bytes in memory must give the same files, wherever the bytes end.
+TEST(PackedFilesHead, AnyLength)
+{
+    static constexpr auto data_filename = "data.packed";
+
+    DiskPtr disk = createDisk("packed_files_head");
+    SCOPE_EXIT({ destroyDisk(disk); });
+
+    const std::map<String, String> files{{"a.txt", "first"}, {"b.txt", ""}, {"c.bin", String(100, 'c')}, {"d.txt", "last"}};
+    {
+        PackedFilesWriter writer;
+        for (const auto & [name, content] : files)
+        {
+            auto out = writer.writeFile(name);
+            writeString(content, *out);
+            out->finalize();
+        }
+        writeArchive(disk, data_filename, writer);
+    }
+
+    const PackedFilesReader expected(disk, data_filename, getReadSettings());
+    const size_t archive_size = disk->getFileSize(data_filename);
+
+    size_t index_size = archive_size;
+    for (const auto & [name, content] : files)
+        index_size = std::min(index_size, expected.getFileOffsetAndSize(name).offset);
+
+    auto open = [&](size_t size, bool is_exact)
+    {
+        auto head = PackedFilesHead::read(disk, data_filename, getReadSettings(), size);
+        PackedFilesReader reader(disk, data_filename, getReadSettings(), head, is_exact);
+
+        EXPECT_EQ(reader.getFileNames(), expected.getFileNames());
+        for (const auto & [name, content] : files)
+        {
+            const auto location = reader.getFileOffsetAndSize(name);
+            EXPECT_EQ(location.offset, expected.getFileOffsetAndSize(name).offset);
+            EXPECT_EQ(location.size, content.size());
+
+            const bool is_inside = location.offset + location.size <= size;
+            EXPECT_EQ(head->contains(location), is_inside);
+            if (is_inside)
+            {
+                String in_memory;
+                readStringUntilEOF(in_memory, *head->readFile(name, location));
+                EXPECT_EQ(in_memory, content);
+            }
+            else
+            {
+                EXPECT_THROW(head->readFile(name, location), Exception);
+            }
+        }
+
+        auto check_files = [&]
+        {
+            for (const auto & [name, content] : files)
+            {
+                String result;
+                readStringUntilEOF(result, *reader.readFile(disk, data_filename, name, getReadSettings(), {}));
+                EXPECT_EQ(result, content) << name << ", " << size;
+            }
+        };
+        check_files();
+
+        /// The reader is the last owner of the bytes, and it gives them up.
+        std::weak_ptr<const PackedFilesHead> weak_head = head;
+        head.reset();
+        EXPECT_FALSE(weak_head.expired());
+        reader.releaseHead();
+        EXPECT_TRUE(weak_head.expired());
+        check_files();
+    };
+
+    for (size_t size = 1; size <= archive_size; ++size)
+        open(size, /*is_exact=*/ false);
+
+    /// The caller promised the whole index and whole files.
+    size_t accepted = 0;
+    for (size_t size = 1; size <= archive_size; ++size)
+    {
+        bool is_valid = size >= index_size;
+        for (const auto & [name, content] : files)
+        {
+            const auto location = expected.getFileOffsetAndSize(name);
+            is_valid &= location.offset >= size || location.offset + location.size <= size;
+        }
+
+        if (is_valid)
+            open(size, /*is_exact=*/ true);
+        else
+            EXPECT_THROW(open(size, /*is_exact=*/ true), Exception) << size;
+        accepted += is_valid;
+    }
+    EXPECT_EQ(accepted, 4);
+
+    /// The archive is shorter than the caller says.
+    EXPECT_THROW(PackedFilesHead::read(disk, data_filename, getReadSettings(), archive_size + 1), Exception);
+
+    /// A file of the index is outside of the archive.
+    {
+        auto head = PackedFilesHead::read(disk, data_filename, getReadSettings(), archive_size);
+        auto out = disk->writeFile("truncated.packed");
+        writeString(head->getData().substr(0, archive_size - 1), *out);
+        out->finalize();
+        EXPECT_THROW(PackedFilesReader(disk, "truncated.packed", getReadSettings(), PackedFilesHead::create(head->getData()), true), Exception);
+    }
 }
