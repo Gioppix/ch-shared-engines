@@ -388,6 +388,7 @@ TEST(SharedMergeTreeRecords, PartNames)
         EXPECT_THROW(parseRecord<Job>(job + name + "\ninput: all_1_1_0\ncreated: 1\n"), Exception);
         EXPECT_THROW(parseRecord<Job>(job + "all_1_1_0_1\ninput: " + name + "\ncreated: 1\n"), Exception);
     }
+    part = checkFixture<LogEntry>(merge_record).added.front().part;
     for (const auto * name : {"A-1_3_5_1_4", "all_0_2147483647_999999998_2147483647"})
     {
         part.name = name;
@@ -423,6 +424,12 @@ TEST(SharedMergeTreeRecords, PartKindAfterRetirement)
     const String regular = "all_7_7_0";
     const String patch = "patch-x-all_2_2_0_5";
     EXPECT_NO_THROW(read(regular, "i0"));
+    EXPECT_NO_THROW(read("all_7_7_1", "i1"));
+    EXPECT_NO_THROW(read("all_7_8_2_3", "c0"));
+    for (const auto * name : {"all_7_8_1", "all_7_7_2", "all_7_7_1_9"})
+        EXPECT_THROW(read(name, "i0"), Exception);
+    for (const auto * name : {"patch-x-all_2_3_0_5", "patch-x-all_2_2_1_5", "patch-x-all_2_2_0"})
+        EXPECT_THROW(read(name, "u0"), Exception);
     EXPECT_NO_THROW(read(regular, "m0"));
     EXPECT_NO_THROW(read(patch, "u0"));
     EXPECT_NO_THROW(read(patch, "m0"));
@@ -837,7 +844,10 @@ TEST(SharedMergeTreeRecords, ReplaceMergedAndMutatedSource)
     auto clone = entry.detached.front();
     entry.detached.clear();
     entry.type = "replace";
+    entry.removed.front().uid = String(epoch) + "-m1";
     entry.removed.front().name = "all_1_2_2_3";
+    clone.deps.front().uid = entry.removed.front().uid;
+    clone.manifest->key = AttemptID::parse(clone.deps.front().uid).blobKey(incarnation, 16, 1);
     entry.void_ranges.front().last = 2;
     clone.name = "all_4_4_0";
     entry.added.push_back({clone, {}});
@@ -892,7 +902,11 @@ TEST(SharedMergeTreeRecords, LogBlockRanges)
     expectInvalidRecord(insert);
 
     auto detach = checkFixture<LogEntry>(detach_record);
+    detach.removed.front().uid = String(epoch) + "-m1";
     detach.removed.front().name = "all_2_4_1";
+    auto & clone = detach.detached.front();
+    clone.deps.front().uid = detach.removed.front().uid;
+    clone.manifest->key = AttemptID::parse(clone.deps.front().uid).blobKey(incarnation, 16, 1);
     detach.detached.front().name = detach.removed.front().name;
     detach.void_ranges = {{{1, 4}, "all"}, {{2, 2}, "all"}, {{1, 5}, "other"}};
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(detach)));
@@ -905,6 +919,7 @@ TEST(SharedMergeTreeRecords, LogBlockRanges)
     expectInvalidRecord(detach);
     const auto patch = String("patch-") + epoch + "-all";
     detach.removed.front().name = patch + "_2_4_1";
+    detach.removed.front().uid = String(epoch) + "-i1";
     expectInvalidRecord(detach);
     detach.removed.front().uid = AttemptID{epoch, 'm', 0}.toString();
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(detach)));
