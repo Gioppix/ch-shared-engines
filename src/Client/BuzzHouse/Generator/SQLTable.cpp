@@ -1,5 +1,6 @@
 #include <Common/checkStackSize.h>
 
+#include <algorithm>
 #include <fstream>
 
 #include <Client/BuzzHouse/Generator/SQLCatalog.h>
@@ -1512,7 +1513,8 @@ bool StatementGenerator::generateEngineDetails(
         {
             options.emplace_back(TReplicated);
         }
-        if (allow_shared_tbl)
+        /// The local probe covers only `SharedMergeTree`. Other shared engines still require cloud features.
+        if (allow_shared_tbl || (b.engine.value == MergeTree && !fc.shared_merge_tree_storage_policy.empty()))
         {
             options.emplace_back(TShared);
         }
@@ -1953,10 +1955,21 @@ bool StatementGenerator::generateEngineDetails(
         const bool smt_disk = (b.isShared() && fc.set_smt_disk);
         SettingValues * svs = te->has_setting_values() ? te->mutable_setting_values() : nullptr;
 
+        if (b.isSharedMergeTree() && !fc.shared_merge_tree_storage_policy.empty())
+        {
+            /// Replace random storage choices, including ones from hot table settings.
+            const auto is_storage = [](const SetValue & s) { return s.property() == "disk" || s.property() == "storage_policy"; };
+            svs = te->mutable_setting_values();
+            auto * others = svs->mutable_other_values();
+            others->erase(std::remove_if(others->begin(), others->end(), is_storage), others->end());
+            auto * policy = svs->has_set_value() && !is_storage(svs->set_value()) ? svs->add_other_values() : svs->mutable_set_value();
+            policy->set_property("storage_policy");
+            policy->set_value("'" + escapeSQLString(fc.shared_merge_tree_storage_policy) + "'");
+        }
         /// Use Keeper disk when needed
-        if ((b.isMergeTreeFamily() || b.isLogFamily() || smt_disk) && (smt_disk || rg.nextSmallNumber() < 3)
-            && (!fc.storage_policies.empty() || !fc.keeper_disks.empty())
-            && (!svs || (!hasSetting(*svs, "storage_policy") && !hasSetting(*svs, "disk"))))
+        else if ((b.isMergeTreeFamily() || b.isLogFamily() || smt_disk) && (smt_disk || rg.nextSmallNumber() < 3)
+                 && (!fc.storage_policies.empty() || !fc.keeper_disks.empty())
+                 && (!svs || (!hasSetting(*svs, "storage_policy") && !hasSetting(*svs, "disk"))))
         {
             const String pick = (fc.keeper_disks.empty() || rg.nextSmallNumber() < 3) ? "storage_policy" : "disk";
 
