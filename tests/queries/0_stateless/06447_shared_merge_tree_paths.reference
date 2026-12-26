@@ -25,6 +25,13 @@ has its data in the bucket
 (BAD_ARGUMENTS)
 (BAD_ARGUMENTS)
 0	1	1
+-- a table that has not joined is dropped, and the name has a connection: it stays
+1
+1	1
+1
+-- without a connection, the name goes, and the table with the last one
+1
+0
 -- the default path contains the UUID of the table
 0	1
 -- CREATE fails after the epoch was created, and is repeated

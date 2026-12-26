@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Tags: zookeeper, no-fasttest, no-parallel
+# Tags: zookeeper, no-fasttest, no-parallel, long
 # no-fasttest: needs S3
 # no-parallel: enables failpoints, which work for all tables of the server
+# long: waits for the timeout of a session
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -96,7 +97,32 @@ expect BAD_ARGUMENTS create inner "$path/replicated" 1
 expect BAD_ARGUMENTS create inner "$path/replicated/inner" 1
 sql "DROP TABLE replicated SYNC"
 sql "SELECT is_readonly, total_replicas, active_replicas FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
+
+# The object does not fit, so the replica does not join. As after a restart, it does not know the epoch of its name, which can
+# also belong to a copy of the server.
+function attach_without_joining()
+{
+    sql "DETACH TABLE $1"
+    replace_object "replaceOne(base64Decode('$data'), 'shards: 16', 'shards: 32')"
+    sql "ATTACH TABLE $1"
+    sql "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '$1'"
+}
+echo "-- a table that has not joined is dropped, and the name has a connection: it stays"
+attach_without_joining t
+epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/empty/members' AND name = '1'")
+keeper "create '$path/empty/epochs/$epoch/active' 'copy'"
 sql "DROP TABLE t SYNC"
+sql "SELECT name, value LIKE '%$epoch%' FROM system.zookeeper WHERE path = '$path/empty/members'"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path/empty/epochs/$epoch' AND name = 'active'"
+keeper "rm '$path/empty/epochs/$epoch/active'"
+replace_object "base64Decode('$data')"
+create other "$path/empty" 2
+sql "SYSTEM DROP REPLICA '1' FROM TABLE other"
+echo "-- without a connection, the name goes, and the table with the last one"
+attach_without_joining other
+sql "DROP TABLE other SYNC"
+replace_object "base64Decode('$data')"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'empty'"
 
 echo "-- the default path contains the UUID of the table"
 uuid=$(sql "SELECT generateUUIDv4()")

@@ -892,15 +892,17 @@ Requests SharedMergeTreeKeeper::prepareJoin(
 }
 
 SharedMergeTreeKeeper::DropResult SharedMergeTreeKeeper::dropReplica(
-    zkutil::ZooKeeper & keeper, const String & replica, const Replica & owner, const LogEntry & close) const
+    zkutil::ZooKeeper & keeper, const String & replica, const Replica & owner, const LogEntry & close, DropAuthor author) const
 {
-    auto result = leave(keeper, replica, owner.epoch, close, &owner, nullptr);
+    if (owner.epoch.empty())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Missing epoch of the leaving replica {}", replica);
+    auto result = leave(keeper, replica, owner.epoch, close, &owner, nullptr, author);
     switch (result.status)
     {
         case RemoveResult::NotFound: return DropResult::NotOwner;
         case RemoveResult::Retry: return DropResult::Retry;
         case RemoveResult::Removed: return result.dropping ? DropResult::Dropping : DropResult::Left;
-        case RemoveResult::Active: throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot leave own active replica {}", replica);
+        case RemoveResult::Active: return DropResult::Active;
     }
 }
 
@@ -914,8 +916,9 @@ SharedMergeTreeKeeper::RemoveResult SharedMergeTreeKeeper::removeMember(
 
 SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch, const LogEntry & close,
-    const Replica * owner, const JoinedEpoch * author) const
+    const Replica * owner, const JoinedEpoch * author, DropAuthor drop_author) const
 {
+    const bool is_own_epoch = owner && drop_author == DropAuthor::OwnEpoch;
     const auto name = replicaPath(replica);
     const auto members = tablePath() + "/members";
     keeper.sync(tablePath());
@@ -938,7 +941,7 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     if (!keeper.tryGet(name, data, &stat))
         return {RemoveResult::NotFound};
     const auto current = parseRecord<Replica>(data);
-    if (expected_epoch.empty() ? !owner || !sameOwner(current, *owner) : current.epoch != expected_epoch)
+    if (current.epoch != expected_epoch || (owner && !sameOwner(current, *owner)))
         return {RemoveResult::NotFound};
 
     TableState table;
@@ -954,7 +957,8 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
             return {RemoveResult::NotFound};
         throw;
     }
-    if (!owner && state.active)
+    /// If the owner connects after this read, its node makes the removal of the epoch fail.
+    if (!is_own_epoch && state.active)
         return {RemoveResult::Active};
 
     Requests ops;
@@ -975,7 +979,7 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
 
     if (state.open)
     {
-        if (author || (owner && !owner->epoch.empty()))
+        if (author || is_own_epoch)
         {
             if (close.epoch != (author ? author->epoch : current.epoch))
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected a close entry by the joined epoch");
@@ -992,7 +996,7 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
             ops.emplace_back(makeCheckRequest(epochPath(close.epoch), -1, true));
             closeFreshAuthor(ops, tablePath(), close);
         }
-        closeEpoch(ops, tablePath(), current.epoch, state.czxid, close, owner && state.active);
+        closeEpoch(ops, tablePath(), current.epoch, state.czxid, close, is_own_epoch && state.active);
     }
     ops.emplace_back(makeRemoveRequest(name, -1));
     if (last)

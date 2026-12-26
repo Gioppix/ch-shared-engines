@@ -25,6 +25,7 @@ namespace
 
 using JoinMode = SharedMergeTreeKeeper::JoinMode;
 using RemoveResult = SharedMergeTreeKeeper::RemoveResult;
+using DropAuthor = SharedMergeTreeKeeper::DropAuthor;
 using DropResult = SharedMergeTreeKeeper::DropResult;
 using OpenState = SharedMergeTreeKeeper::OpenState;
 using Floor = SharedMergeTreeKeeper::Floor;
@@ -1504,17 +1505,27 @@ TEST_F(SharedMergeTreeKeeperTest, CompactionCannotHideReusedEpoch)
 
 TEST_F(SharedMergeTreeKeeperTest, RestartDuringLastDrop)
 {
-    auto restarting = owner;
-    restarting.epoch.clear();
-    zk->remove(table.epochPath(owner.epoch) + "/active");
     auto registry_path = "/smt/tables/" + marker.incarnation;
     auto data = zk->get(registry_path) + "x-test: bucket\n";
     zk->set(registry_path, data);
-    auto another = restarting;
-    another.table_uuid = String(32, '1');
-    EXPECT_EQ(table.dropReplica(*zk, "r1", another, closeEntry()), DropResult::NotOwner);
     auto close = closeEntry(table.newEpoch());
-    EXPECT_EQ(table.dropReplica(*zk, "r1", restarting, close), DropResult::Dropping);
+
+    /// A copy of the server has the same UUIDs. While it is connected, it keeps the name.
+    EXPECT_EQ(table.dropReplica(*zk, "r1", owner, close, DropAuthor::FreshEpoch), DropResult::Active);
+    EXPECT_TRUE(zk->exists(table.activePath(owner.epoch)));
+    EXPECT_TRUE(zk->exists(table.markerPath()));
+    zk->remove(table.activePath(owner.epoch));
+
+    auto another = owner;
+    another.table_uuid = String(32, '1');
+    EXPECT_EQ(table.dropReplica(*zk, "r1", another, close, DropAuthor::FreshEpoch), DropResult::NotOwner);
+    another = owner;
+    another.epoch = table.newEpoch();
+    EXPECT_EQ(table.dropReplica(*zk, "r1", another, close, DropAuthor::FreshEpoch), DropResult::NotOwner);
+    another.epoch.clear();
+    EXPECT_THROW(table.dropReplica(*zk, "r1", another, close, DropAuthor::FreshEpoch), Exception);
+
+    EXPECT_EQ(table.dropReplica(*zk, "r1", owner, close, DropAuthor::FreshEpoch), DropResult::Dropping);
     EXPECT_TRUE(zk->exists("/t/closed_epochs/" + close.epoch));
     EXPECT_TRUE(zk->exists("/t/closed_epochs/" + owner.epoch));
     EXPECT_EQ(zk->get("/smt/dropped_tables/" + marker.incarnation), data);
@@ -1531,16 +1542,15 @@ TEST_F(SharedMergeTreeKeeperTest, CloseEntryRequiresAuthor)
     EXPECT_THROW(table.join(*zk, next, record, JoinMode::Attach, &close), Exception);
     EXPECT_THROW(table.dropReplica(*zk, "r1", owner, close), Exception);
 
-    auto restart = owner;
-    restart.epoch.clear();
-    EXPECT_THROW(table.dropReplica(*zk, "r1", restart, close), zkutil::KeeperMultiException);
-    EXPECT_THROW(table.dropReplica(*zk, "r1", restart, closeEntry(owner.epoch)), zkutil::KeeperMultiException);
+    zk->remove(table.activePath(owner.epoch));
+    EXPECT_THROW(table.dropReplica(*zk, "r1", owner, close, DropAuthor::FreshEpoch), zkutil::KeeperMultiException);
+    EXPECT_THROW(table.dropReplica(*zk, "r1", owner, closeEntry(owner.epoch), DropAuthor::FreshEpoch), zkutil::KeeperMultiException);
     auto fresh = closeEntry(next.epoch);
     fresh.resolved[0] = 1;
-    EXPECT_THROW(table.dropReplica(*zk, "r1", restart, fresh), Exception);
+    EXPECT_THROW(table.dropReplica(*zk, "r1", owner, fresh, DropAuthor::FreshEpoch), Exception);
     zk->set("/t/closed_epochs", serializeRecord(ClosedEpochs{{next.epoch}, {}}));
-    EXPECT_THROW(table.dropReplica(*zk, "r1", restart, closeEntry(next.epoch)), Exception);
-    EXPECT_TRUE(zk->exists(table.activePath(owner.epoch)));
+    EXPECT_THROW(table.dropReplica(*zk, "r1", owner, closeEntry(next.epoch), DropAuthor::FreshEpoch), Exception);
+    EXPECT_TRUE(zk->exists(table.epochPath(owner.epoch)));
     EXPECT_FALSE(zk->exists(table.logPath(1)));
 }
 
@@ -1610,8 +1620,7 @@ TEST_F(SharedMergeTreeKeeperTest, ZeroUUIDCannotProveOwnership)
     damaged.replace(start + key.size(), 32, ordinary.table_uuid);
     zk->set(table.replicaPath("r1"), damaged);
     auto restarting = ordinary;
-    restarting.epoch.clear();
-    EXPECT_THROW(table.dropReplica(*zk, "r1", restarting, closeEntry()), Exception);
+    EXPECT_THROW(table.dropReplica(*zk, "r1", restarting, closeEntry(table.newEpoch()), DropAuthor::FreshEpoch), Exception);
     restarting.epoch = table.newEpoch();
     auto close = closeEntry();
     EXPECT_THROW(table.join(*zk, restarting, record, JoinMode::Attach, &close), Exception);
