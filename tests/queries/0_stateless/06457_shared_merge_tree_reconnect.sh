@@ -126,3 +126,19 @@ sql "SYSTEM DISABLE FAILPOINT smt_join_lose_reply"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 
 [[ $(get_epoch) == "$epoch" ]] || echo "the epoch has changed"
+
+echo "-- a replica that has found lost writes does not close its epoch, because this would make the loss final"
+last=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
+record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' AND name = '$last'")
+changed=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' ORDER BY name DESC LIMIT 1 OFFSET 1")
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$path/log/$last' '$changed'"
+reconnect
+wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%has lost writes%'
+    FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
+sql "DETACH TABLE t"
+sql "SELECT name = '$epoch' FROM system.zookeeper WHERE path = '$path/epochs'"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'active'"
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$path/log/$last' '$record'"
+sql "ATTACH TABLE t"
+wait_until_writable
+sql "SELECT count() FROM t"

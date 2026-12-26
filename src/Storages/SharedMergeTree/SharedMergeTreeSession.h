@@ -295,6 +295,8 @@ private:
     /// The parts were loaded in this epoch. Otherwise the ones that the table still has are from an earlier epoch, and nobody
     /// keeps their objects any more.
     bool is_held_loaded = false;
+    /// In the session of `held`, Keeper still has everything that it has confirmed to this process, as far as the process knows.
+    bool is_held_checked = false;
     /// The time since `active` of this epoch was lost, or since Keeper has accepted the last sign of life. If nobody knows it, a
     /// sign is due.
     std::optional<Stopwatch> since_last_sign;

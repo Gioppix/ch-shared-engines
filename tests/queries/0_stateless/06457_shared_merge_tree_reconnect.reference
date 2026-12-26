@@ -18,3 +18,7 @@
 -- a replica never closes the epoch whose parts it shows. Otherwise it could show them for long after it has lost a reply
 4
 1
+-- a replica that has found lost writes does not close its epoch, because this would make the loss final
+1
+0
+4
