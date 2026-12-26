@@ -750,7 +750,7 @@ Text, in the style of the log entries of `ReplicatedMergeTree`: the first line i
 | `own blobs` | number of blobs of this uid, the manifest included |
 | `blob` | repeated: object key without the disk prefix, size, file name |
 | `manifest` | object key, size; instead of `blob`. Format below |
-| `dep` | repeated: uid, incarnation of another owner |
+| `dep` | repeated: uid, incarnation and `own blobs` of another owner |
 
 Required: all except `minmax` (absent without a partition key), `blob` and `manifest` (exactly one kind of them), and `dep`.
 
@@ -763,7 +763,7 @@ Required: all except `minmax` (absent without a partition key), `blob` and `mani
 | `cross` | fence id of a move between two tables, incarnation of the other table |
 | `metadata`, `columns`, `metadata version` | the full new schema |
 | `mutation` | id and the full content of the mutation entry |
-| `remove` | repeated: part name, uid, `own blobs`, then two fields for each `dep`: uid and incarnation |
+| `remove` | repeated: part name, uid, `own blobs`, then three fields for each `dep`: uid, incarnation and `own blobs` |
 | `detach` | repeated: like `add`, but the value is the uid and the record goes to `detached` |
 | `add` | repeated: the part name. The lines of the part record follow, without `format version`, up to an empty line. Its `name` has to be equal |
 
@@ -780,7 +780,7 @@ A removal needs no manifest: the keys of the uid are its prefix and the blob num
 
 Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) % shards` as two lower-case hex digits, `crc32(T)` has eight. Both use the CRC-32 of zlib over the UTF-8 text.
 
-**`retired/<uid>`** needs only what is left to do, and is built from the `remove` line alone: `uid`, `name`, `own blobs`, repeated `dep` (uid, incarnation).
+**`retired/<uid>`** needs only what is left to do, and is built from the `remove` line alone: `uid`, `name`, `own blobs`, repeated `dep` (uid, incarnation, `own blobs`).
 
 **Whose keys a record names**
 
@@ -791,7 +791,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 
 **Manifest object:** `format version`, `uid`, the `blob` lines, one `file` line (name, size) for each small file, one empty line, then the bytes of the small files in the same order without separators.
 
-`position`: `applied`, and `in use` for each entry. `resolved` as in log entries. `cleaning`: repeated `uid`. Uids without a record mean nothing and are dropped at the next write. `block_numbers/<partition>`: `base`, repeated `void` (first block, last block). `recovery`: `generation`, `state` (`off`, `starting`, `on`, `stopping`), `position`. `refs/<owner>/<referrer>`: `incarnation` and `T` of the referrer, both required. `tables/<incarnation>` and `dropped/<incarnation>`: `T`, `incarnation`, `root id`, `object storage` (type, such as `s3`), `endpoint` (without the bucket), `bucket`, `prefix`, `shards`, all required.
+`position`: `applied`, and `in use` for each entry. `resolved` as in log entries. `cleaning`: repeated `uid`. Uids without a record mean nothing and are dropped at the next write. `block_numbers/<partition>`: `base`, repeated `void` (first block, last block). `recovery`: `generation`, `state` (`off`, `starting`, `on`, `stopping`), `position`. `refs/<owner>/<referrer>`: `incarnation` and `T` of the referrer, and `own blobs` of the owner, all required. `tables/<incarnation>` and `dropped/<incarnation>`: `T`, `incarnation`, `root id`, `object storage` (type, such as `s3`), `endpoint` (without the bucket), `bucket`, `prefix`, `shards`, all required.
 
 **Identity records.** All use the general rules of this section, so each starts with `format version`. All keys are required, and none of these records ever changes.
 
@@ -810,5 +810,7 @@ There is one exception. After a recovery, the operator releases the old incarnat
 
 **What must exist**, for an audit with no traffic: each blob of a live, detached or retired record and of a removal in the log, except uids listed in `T/cleaning`, whose blobs may be missing; a reference for each `dep` of those records; a referrer for each reference. A node that disappears while the audit reads means that the audit has to start again.
 
+- **The blobs of a uid live and die together.** They are never deleted one by one. So as long as `<root>/refs/<uid>` has a child, all blobs of the uid from 0 to `own blobs` - 1 must exist. The number is in each reference, so this can be checked even when the owner's table was dropped and only removals refer to the uid. The numbers in all references to one uid have to be equal.
 - **The `table` object** exists for every incarnation in `<root>/tables`, also when recovery is off.
+- **The end of a dropped incarnation.** When no blob is left and the quiet period has passed, its recovery objects are deleted in this order: the entry in the index, bases, deltas and segments, `table`, claims, `dropped`. The node `<root>/dropped/<incarnation>` goes last. So a `table` object without `dropped` never belongs to a dropped table, and while the node exists, some of these objects may be missing in exactly this order. After that, any object with this incarnation is an orphan.
 - **Gaps in the log.** Entries are deleted one by one when they are drained, so an old entry can stay while newer ones are gone, for example while a long query uses its parts. Let `L` be the lowest `applied` of all open epochs, and of `T/recovery` if recovery is on. Every entry after `L` up to the newest exists, without a gap. If such an entry adds a part that is not live, a later entry in the log removes it. For entries up to `L` nothing can be concluded from a missing entry or part.
