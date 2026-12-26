@@ -690,7 +690,10 @@ TEST_F(SharedMergeTreeJobsTest, MutationWaitsForAnOpenUpdate)
     const auto second_version = mutate();
     /// The rows of an open insert are not in this part.
     EXPECT_EQ(choose(*readForMutations(), part), second_version);
+#ifndef DEBUG_OR_SANITIZER_BUILD
+    /// A logical error ends the process in the other builds.
     EXPECT_THROW(choose(*read(), part), Exception);
+#endif
 
     zk->set(open->fencePath(), serializeCommittingBlockOpToString(CommittingBlock::Op::Update));
     EXPECT_EQ(choose(*readForMutations(), part), first_version);
