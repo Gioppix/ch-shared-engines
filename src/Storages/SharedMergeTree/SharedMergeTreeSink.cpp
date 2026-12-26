@@ -61,6 +61,7 @@ namespace FailPoints
 {
     extern const char smt_insert_pause_before_commit[];
     extern const char smt_insert_pause_before_resolve[];
+    extern const char smt_insert_pause_before_send[];
     extern const char smt_insert_memory_limit_after_commit[];
     extern const char smt_keep_unknown_outcome[];
 }
@@ -663,6 +664,8 @@ std::optional<Int64> SharedMergeTreeSink::send(
             throwEpochClosed(joined, part->name);
         throw;
     }
+
+    FailPointInjection::pauseFailPoint(FailPoints::smt_insert_pause_before_send);
 
     /// Each request has a new block number, so the part gets a new name. No entry with the old one is or will be in the log.
     storage.updater->removeLocalPart(attempt.uid());

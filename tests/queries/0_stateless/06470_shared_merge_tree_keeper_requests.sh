@@ -22,7 +22,7 @@ function count_requests()
     sql "SYSTEM FLUSH LOGS zookeeper_log"
     # The items of a multi request have the same xid. A replica also writes its position and looks at its epoch from time to time.
     sql "SELECT uniqExact(session_id, xid) FROM system.zookeeper_log
-        WHERE type = 'Request' AND startsWith(path, '$path/') AND match(substring(path, length('$path') + 1), '^/(log|parts|block_numbers)')"
+        WHERE type = 'Request' AND startsWith(path, '$path/') AND match(substring(path, length('$path') + 1), '^/(log|parts|block_numbers|deduplication_hashes)')"
 }
 
 for replica in 1 2; do
@@ -45,4 +45,4 @@ after=$(count_requests)
 
 sql "SELECT count() FROM t2"
 requests=$((after - before))
-((requests >= 6 * (inserts - 1) && requests < 7 * inserts)) && echo "6 requests" || echo "$requests requests for $inserts inserts"
+((requests >= 7 * (inserts - 1) && requests < 8 * inserts)) && echo "7 requests" || echo "$requests requests for $inserts inserts"
