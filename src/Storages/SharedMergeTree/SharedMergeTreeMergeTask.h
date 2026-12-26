@@ -3,6 +3,7 @@
 #include <Interpreters/Context_fwd.h>
 #include <Storages/MergeTree/IExecutableTask.h>
 #include <Storages/MergeTree/MergeTask.h>
+#include <Storages/MergeTree/MutateTask.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeJobs.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
@@ -21,7 +22,8 @@ class QueryStatus;
 using QueryStatusPtr = std::shared_ptr<QueryStatus>;
 class StorageSharedMergeTree;
 
-/// Runs a merge that this replica has assigned to itself, and commits it with one transaction in Keeper.
+/// Runs a merge or the mutation of a part that this replica has assigned to itself, and commits it with one transaction in Keeper.
+/// In the comments, a merge is both, unless they say something else.
 ///
 /// The new part becomes a part of the table only when its log entry is applied, also on this server. If the commit is refused,
 /// for example because an input was dropped in the meantime, the new part is discarded. The sources are never touched.
@@ -48,6 +50,17 @@ public:
         /// this one is committed.
         MergeList::TTLMergeSlot ttl_merge_slot;
         scope_guard ttl_merge_time;
+
+        /// Only for the mutation of a part.
+        struct Mutation
+        {
+            Strings ids;
+            MutationCommandsConstPtr commands;
+            std::shared_ptr<const SharedMergeTree::PartRecord> source;
+            /// The metadata version of the last `ALTER` among them, or 0.
+            Int32 alter_version = 0;
+        };
+        std::optional<Mutation> mutation;
     };
 
     SharedMergeTreeMergeTask(
@@ -65,6 +78,7 @@ public:
     /// The merge can never be committed any more, so it stops at its next block. Can be called from any thread.
     void stop() noexcept;
     bool hasInput(const String & uid) const;
+    bool hasMutation(const String & id) const;
     bool isCommitted() const { return committed_entry.has_value(); }
     /// Whether it was wrong to select it. A merge that was stopped has not failed.
     bool hasFailed() const { return has_failed; }
@@ -84,6 +98,8 @@ private:
         Done,
     };
 
+    /// For messages.
+    String describe() const;
     void prepare();
     void keepSmallFiles();
     /// Takes the finished part from the merge. If it has no rows, there is no new part.
@@ -144,6 +160,7 @@ private:
 
     /// Without it, all rows of all sources are expired, so nothing has to be read.
     MergeTaskPtr merge_task;
+    MutateTaskPtr mutate_task;
     bool keeps_small_files = false;
     bool drops_all_rows = false;
     /// Without it, the merge has left no rows. Then its entry only removes the sources.

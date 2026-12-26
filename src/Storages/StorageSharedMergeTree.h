@@ -220,13 +220,22 @@ private:
     /// nothing changes in the log, because an open block can disappear without an entry.
     bool findDoneMutations(const SharedMergeTreeSession::JoinedPtr & joined);
     void runMutationsTask();
+    /// Chooses a part of the partition and assigns its mutation to this replica. Returns nothing if there is no part for it, and no
+    /// assignment if another job was assigned in the partition at the same moment.
+    std::optional<SharedMergeTreeMergeTask::Selected> selectMutation(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, UInt64 max_bytes, const CheckCancelled & check_cancelled);
+    /// The partitions with parts that this replica could mutate, according to what it knows without asking Keeper.
+    Strings getPartitionsWithMutations(UInt64 max_bytes);
+    /// For `system.mutations` and for the statements that wait. Called with an active exception.
+    void onPartMutationFailed(const Strings & ids, const String & part_name) noexcept;
+    void onPartMutated(const Strings & ids, const String & part_name) noexcept;
 
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
 
     /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`. `tryStartPart` returns nothing if this
     /// server still writes another part to the directory.
-    SharedMergeTreePartAttemptPtr tryStartPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
+    SharedMergeTreePartAttemptPtr tryStartPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const Strings & directories) const;
     SharedMergeTreePartAttemptPtr startPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
     /// The name of the directory of a part on this server, and its unique name for caches. The name of a part alone is not unique:
     /// block numbers start again if a table is created again with the same UUID, and also if Keeper has lost writes. And two
@@ -260,7 +269,8 @@ private:
         StorageMetadataPtr metadata_snapshot;
     };
     MergeCandidates readMergeCandidates(
-        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled) const;
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
+        bool for_mutations = false) const;
     /// Returns nothing if the partition has changed after the candidates were read.
     std::unique_ptr<SharedMergeTreeJobs::Assignment> tryAssign(
         const MergeCandidates & candidates, const String & partition_id, const SharedMergeTree::Job & job) const;

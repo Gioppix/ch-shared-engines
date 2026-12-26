@@ -5686,7 +5686,7 @@ bool MutateTask::prepare()
 
         {
             std::tie(part, lock) = ctx->data->cloneAndLoadDataPart(
-                ctx->source_part, "tmp_clone_", ctx->future_part->part_info, ctx->metadata_snapshot, clone_params, ctx->context->getReadSettings(), ctx->context->getWriteSettings(), true/*must_on_same_disk*/);
+                ctx->source_part, CLONE_DIRECTORY_PREFIX, ctx->future_part->part_info, ctx->metadata_snapshot, clone_params, ctx->context->getReadSettings(), ctx->context->getWriteSettings(), true/*must_on_same_disk*/);
             part->getDataPartStorage().beginTransaction();
             if (auto max_bytes_to_buffer = (*ctx->data->getSettings())[MergeTreeSetting::max_bytes_to_buffer_for_packed_part])
                 part->getDataPartStorage().setTemporaryDataForTransaction(ctx->context->getTempDataOnDisk(), max_bytes_to_buffer);
@@ -6135,6 +6135,11 @@ bool MutateTask::prepare()
     LOG_TRACE(ctx->log, "Mutate task prepared");
 
     return true;
+}
+
+MergeTreeData::MutableDataPartPtr MutateTask::getUnfinishedPart() const
+{
+    return ctx->new_data_part;
 }
 
 const HardlinkedFiles & MutateTask::getHardlinkedFiles() const

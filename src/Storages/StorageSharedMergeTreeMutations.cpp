@@ -10,7 +10,10 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Common/Exception.h>
+#include <Common/ErrorCodes.h>
 #include <Common/FailPoint.h>
+#include <Common/LockMemoryExceptionInThread.h>
+#include <Common/thread_local_rng.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
@@ -32,6 +35,12 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_mutation_pause_before_commit[];
+}
+
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
+    extern const MergeTreeSettingsUInt64 replicated_max_mutations_in_one_entry;
 }
 
 namespace Setting
@@ -322,6 +331,166 @@ bool StorageSharedMergeTree::findDoneMutations(const SharedMergeTreeSession::Joi
     }
     mutation_statuses_changed.notify_all();
     return waits_for_block;
+}
+
+Strings StorageSharedMergeTree::getPartitionsWithMutations(UInt64 max_bytes)
+{
+    /// Usually all that this function does.
+    if (updater->getMutations()->empty() || !max_bytes)
+        return {};
+
+    const auto now = SharedMergeTreeMergeHints::getTime();
+    const auto snapshot = updater->getSnapshot();
+    NameSet partitions;
+    for (const auto & part : snapshot.parts)
+    {
+        const auto partition_id = part.info.getPartitionId();
+        if (part.part && !partitions.contains(partition_id) && part.record->bytes <= max_bytes
+            && snapshot.mutations->getNextMutationVersion(partition_id, part.info.getDataVersion())
+            && !merge_hints.isPostponed(part.record->name, now) && !merge_hints.isPartitionPostponed(partition_id, now, /*for_mutations=*/ true))
+            partitions.insert(partition_id);
+    }
+    Strings result(partitions.begin(), partitions.end());
+    /// As for merges.
+    std::ranges::shuffle(result, thread_local_rng);
+    return result;
+}
+
+std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::selectMutation(
+    const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, UInt64 max_bytes, const CheckCancelled & check_cancelled)
+{
+    const auto settings = getSettings();
+    SharedMergeTreeMergeTask::Selected res;
+    res.table_lock = lockForShare(RWLockImpl::NO_QUERY, (*settings)[MergeTreeSetting::lock_acquire_timeout_for_background_operations]);
+
+    const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled, /*for_mutations=*/ true);
+    res.metadata_snapshot = candidates.metadata_snapshot;
+    const auto now = SharedMergeTreeMergeHints::getTime();
+    for (const auto & listed : candidates.predicate->getPartition(partition_id).jobs)
+        merge_hints.onListedJob(listed.job, now);
+
+    /// Not older than the candidates. A patch that is too new only makes the job smaller.
+    SetWithMemoryTracking<Int64> patches;
+    for (const auto & part : updater->getSnapshot().parts)
+        if (part.info.isPatch() && part.info.getOriginalPartitionId() == partition_id)
+            patches.insert(part.info.getDataVersion());
+
+    /// All replicas see the same parts, so each of them begins with another one.
+    VectorWithMemoryTracking<const SharedMergeTreePartsUpdater::PartState *> parts;
+    for (const auto & part : candidates.snapshot->parts)
+        if (part.part && part.record->bytes <= max_bytes && !merge_hints.isPostponed(part.record->name, now))
+            parts.push_back(&part);
+    std::ranges::shuffle(parts, thread_local_rng);
+
+    const SharedMergeTreePartsUpdater::PartState * source = nullptr;
+    std::optional<Int64> version;
+    for (const auto * part : parts)
+    {
+        version = candidates.predicate->chooseMutationVersion(
+            part->record->name, part->info, patches, (*settings)[MergeTreeSetting::replicated_max_mutations_in_one_entry]);
+        if (version)
+        {
+            source = part;
+            break;
+        }
+    }
+    if (!source)
+        return {};
+
+    auto commands = std::make_shared<MutationCommands>();
+    res.mutation.emplace();
+    for (const auto & entry : candidates.predicate->getMutations().getEntriesFor(source->info, *version))
+    {
+        res.mutation->ids.push_back(entry->znode_name);
+        commands->insert(commands->end(), entry->commands.begin(), entry->commands.end());
+        if (entry->isAlterMutation())
+            res.mutation->alter_version = entry->alter_version;
+    }
+    res.mutation->commands = std::move(commands);
+    res.mutation->source = source->record;
+
+    const auto & record = *source->record;
+    res.job.inputs.push_back(record.name);
+    res.removed.push_back({record.uid, record.name, record.own_blobs, record.own_bytes, record.deps});
+
+    res.future_part = std::make_shared<FutureMergedMutatedPart>();
+    res.future_part->part_info = source->info;
+    res.future_part->part_info.mutation = *version;
+    res.future_part->parts.push_back(source->part);
+    res.future_part->name = source->part->getNewName(res.future_part->part_info);
+    res.future_part->part_format = source->part->getFormat();
+    res.reserved_space = reserveSpace(record.bytes);
+    res.future_part->updatePath(*this, res.reserved_space.get());
+
+    res.attempt = tryStartPart(joined, 'm', {
+        MutateTask::TEMP_DIRECTORY_PREFIX + res.future_part->name,
+        /// If no row is left, and if nothing changes.
+        EMPTY_PART_TMP_PREFIX + res.future_part->name,
+        MutateTask::CLONE_DIRECTORY_PREFIX + res.future_part->name});
+    /// An earlier job that has lost its session needs a moment to stop.
+    if (!res.attempt)
+        return {};
+
+    res.job.type = "mutate";
+    res.job.uid = res.attempt->uid();
+    res.job.target = res.future_part->name;
+    res.job.created = time(nullptr);
+    try
+    {
+        res.assignment = tryAssign(candidates, partition_id, res.job);
+    }
+    catch (Exception & e)
+    {
+        merge_hints.onFailed(res.job, SharedMergeTreeMergeHints::getTime());
+        e.addMessage("while the mutation of {} into {} ({}) was assigned", record.name, res.job.target, res.job.uid);
+        throw;
+    }
+    if (res.assignment)
+        LOG_TRACE(log, "Selected the part {} for the mutations {}, the new version is {}", record.name, fmt::join(res.mutation->ids, ", "), *version);
+    return res;
+}
+
+void StorageSharedMergeTree::onPartMutationFailed(const Strings & ids, const String & part_name) noexcept
+{
+    try
+    {
+        LockMemoryExceptionInThread lock_memory_exception(VariableContext::Global);
+        const auto reason = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
+        const auto code = getCurrentExceptionCode();
+        const auto mutations = updater->getMutations();
+        std::lock_guard lock(mutation_statuses_mutex);
+        for (const auto & id : ids)
+        {
+            /// It was killed in the meantime.
+            if (!mutations->getEntries().contains(id))
+                continue;
+            auto & status = mutation_statuses[id];
+            status.latest_failed_part = part_name;
+            status.latest_fail_time = time(nullptr);
+            status.latest_fail_reason = reason;
+            status.latest_fail_error_code_name = ErrorCodes::getName(code);
+        }
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot remember why a mutation has failed");
+    }
+    mutation_statuses_changed.notify_all();
+}
+
+void StorageSharedMergeTree::onPartMutated(const Strings & ids, const String & part_name) noexcept
+{
+    std::lock_guard lock(mutation_statuses_mutex);
+    for (const auto & id : ids)
+    {
+        auto it = mutation_statuses.find(id);
+        if (it == mutation_statuses.end() || it->second.latest_failed_part != part_name)
+            continue;
+        it->second.latest_failed_part.clear();
+        it->second.latest_fail_time = 0;
+        it->second.latest_fail_reason.clear();
+        it->second.latest_fail_error_code_name.clear();
+    }
 }
 
 CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id)

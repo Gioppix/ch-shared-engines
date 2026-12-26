@@ -31,11 +31,14 @@ String SharedMergeTreeVirtualParts::getContainingPart(const MergeTreePartInfo & 
 SharedMergeTreeMergePredicate::SharedMergeTreeMergePredicate(
     zkutil::ZooKeeper & keeper,
     const SharedMergeTreeJobs & jobs,
-    ActiveDataPartSet before_,
+    State before_,
     const ApplyLog & apply_log,
-    const Strings & partitions)
+    const Strings & partitions,
+    bool for_mutations_)
     : DistributedMergePredicate(PartitionIdsHint{})
-    , before(std::move(before_))
+    , before(std::move(before_.parts))
+    , before_mutations(std::move(before_.mutations))
+    , for_mutations(for_mutations_)
 {
     /// Patch parts need two more things that are not read here: the open blocks of their original partition, and the data
     /// versions of its parts. Without them, the base class silently skips its checks for patch parts.
@@ -47,8 +50,11 @@ SharedMergeTreeMergePredicate::SharedMergeTreeMergePredicate(
     /// A block below a part of `before` got its number before that part was committed. So when the open blocks are read,
     /// it is either still open, or it has ended and its part is in `now`, unless that part was removed again.
     /// In the same way, a job that ended before its content was read has its result in `now`, or its inputs are free.
-    states = jobs.read(keeper, partitions);
-    now = SharedMergeTreeVirtualParts(apply_log(keeper, partitions));
+    /// The same holds for the block of a lightweight update that ended before its operation was read.
+    states = jobs.read(keeper, partitions, for_mutations);
+    auto [parts, mutations] = apply_log(keeper, partitions);
+    now = SharedMergeTreeVirtualParts(std::move(parts));
+    now_mutations = std::move(mutations);
 
     for (const auto & state : states)
     {
@@ -66,7 +72,26 @@ SharedMergeTreeMergePredicate::SharedMergeTreeMergePredicate(
     prev_virtual_parts_ptr = &before;
     virtual_parts_ptr = &now;
     committing_blocks_ptr = &committing_blocks;
-    mutations_state_ptr = &mutations;
+    /// Not the ones of `before`: a part that is mutated already must not be merged with one that is not, or the rows of the second one
+    /// would get the version of a mutation that they have never seen.
+    mutations_state_ptr = now_mutations.get();
+}
+
+std::optional<Int64> SharedMergeTreeMergePredicate::chooseMutationVersion(
+    const String & name, const MergeTreePartInfo & info, SetWithMemoryTracking<Int64> patches, size_t max_mutations) const
+{
+    if (!for_mutations)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The operations of open blocks were not read for the part {}", name);
+    if (!canUsePartInMerges(name, info))
+        return {};
+
+    SharedMergeTreeMutations::Limits limits{.before = *before_mutations, .first_open_update = {}, .patches = std::move(patches), .max_mutations = max_mutations};
+    if (const auto it = committing_blocks.find(info.getPartitionId()); it != committing_blocks.end())
+        for (const auto & block : it->second)
+            if ((block.op == CommittingBlock::Op::Update || block.op == CommittingBlock::Op::Unknown) && block.number > info.getDataVersion()
+                && (!limits.first_open_update || block.number < *limits.first_open_update))
+                limits.first_open_update = block.number;
+    return now_mutations->chooseVersion(info, limits);
 }
 
 const SharedMergeTreeJobs::PartitionState & SharedMergeTreeMergePredicate::getPartition(const String & partition) const

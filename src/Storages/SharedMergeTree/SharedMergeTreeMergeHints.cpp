@@ -29,7 +29,8 @@ UInt64 SharedMergeTreeMergeHints::getTime()
 void SharedMergeTreeMergeHints::removeExpired(UInt64 now)
 {
     std::lock_guard lock(mutex);
-    std::erase_if(postponed_partitions, [&](const auto & entry) { return entry.second <= now; });
+    for (auto & partitions : postponed_partitions)
+        std::erase_if(partitions, [&](const auto & entry) { return entry.second <= now; });
     std::erase_if(postponed_parts, [&](const auto & entry) { return entry.second <= now; });
     std::erase_if(failures, [&](const auto & entry) { return entry.second.time + 2 * max_failure_pause_ms <= now; });
 }
@@ -41,11 +42,12 @@ bool SharedMergeTreeMergeHints::isPostponed(const String & part_name, UInt64 now
     return it != postponed_parts.end() && now < it->second;
 }
 
-bool SharedMergeTreeMergeHints::isPartitionPostponed(const String & partition_id, UInt64 now) const
+bool SharedMergeTreeMergeHints::isPartitionPostponed(const String & partition_id, UInt64 now, bool for_mutations) const
 {
     std::lock_guard lock(mutex);
-    const auto it = postponed_partitions.find(partition_id);
-    return it != postponed_partitions.end() && now < it->second;
+    const auto & partitions = postponed_partitions[for_mutations];
+    const auto it = partitions.find(partition_id);
+    return it != partitions.end() && now < it->second;
 }
 
 void SharedMergeTreeMergeHints::postpone(const Job & job, UInt64 until)
@@ -95,10 +97,10 @@ void SharedMergeTreeMergeHints::onFailed(const Job & job, UInt64 now)
         postponed_parts[input] = now + pause;
 }
 
-void SharedMergeTreeMergeHints::onNothingSelected(const String & partition_id, UInt64 now)
+void SharedMergeTreeMergeHints::onNothingSelected(const String & partition_id, UInt64 now, bool for_mutations)
 {
     std::lock_guard lock(mutex);
-    postponed_partitions[partition_id] = now + nothing_selected_period_ms;
+    postponed_partitions[for_mutations][partition_id] = now + nothing_selected_period_ms;
 }
 
 }

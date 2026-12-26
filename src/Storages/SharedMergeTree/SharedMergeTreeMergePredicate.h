@@ -3,6 +3,7 @@
 #include <Storages/MergeTree/ActiveDataPartSet.h>
 #include <Storages/MergeTree/Compaction/MergePredicates/DistributedMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeJobs.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 
 #include <Common/MapWithMemoryTracking.h>
 
@@ -35,30 +36,32 @@ private:
     MapWithMemoryTracking<MergeTreePartInfo, String> targets;
 };
 
-/// The engine has no mutations yet, so all parts have the same version. This has to be replaced before the first mutation.
-struct SharedMergeTreeMutationsState
-{
-    Int64 getCurrentMutationVersion(const String & /*partition_id*/, Int64 /*data_version*/) const { return 0; }
-    Int64 getNextMutationVersion(const String & /*partition_id*/, Int64 /*data_version*/) const { return 0; }
-};
-
-/// Decides which parts can be merged. The proof is in `DistributedMergePredicate`.
-class SharedMergeTreeMergePredicate final : public DistributedMergePredicate<SharedMergeTreeVirtualParts, SharedMergeTreeMutationsState>
+/// Decides which parts can be merged, and to which version a part can be mutated. The proof for merges is in
+/// `DistributedMergePredicate`.
+class SharedMergeTreeMergePredicate final : public DistributedMergePredicate<SharedMergeTreeVirtualParts, SharedMergeTreeMutations>
 {
 public:
-    /// Applies the log up to its end, as this session sees it, and returns the live parts of the partitions at that
-    /// position. Parts that are not opened yet have to be included, because they fill gaps.
-    using ApplyLog = std::function<ActiveDataPartSet(zkutil::ZooKeeper & keeper, const Strings & partitions)>;
+    /// The table at one position of its log.
+    struct State
+    {
+        /// The live parts of the partitions. Parts that are not opened yet have to be included, because they fill gaps.
+        ActiveDataPartSet parts;
+        SharedMergeTreeMutationsPtr mutations;
+    };
 
-    /// `before_` are the live parts at any position that this session is known to have reached. It is not enough that the
+    /// Applies the log up to its end, as this session sees it, and returns the state at that position.
+    using ApplyLog = std::function<State(zkutil::ZooKeeper & keeper, const Strings & partitions)>;
+
+    /// `before_` is the state at any position that this session is known to have reached. It is not enough that the
     /// replica has them: after a reconnect, the Keeper node can lag behind, and the open blocks would be older than
     /// `before_`. So `keeper` has to be the session of a joined replica, which has written in it, and never a new one.
     SharedMergeTreeMergePredicate(
         zkutil::ZooKeeper & keeper,
         const SharedMergeTreeJobs & jobs,
-        ActiveDataPartSet before_,
+        State before_,
         const ApplyLog & apply_log,
-        const Strings & partitions);
+        const Strings & partitions,
+        bool for_mutations = false);
 
     /// The base class has pointers to the members below.
     SharedMergeTreeMergePredicate(const SharedMergeTreeMergePredicate &) = delete;
@@ -67,6 +70,14 @@ public:
     /// For the assignment of a job. Throws if the partition was not read.
     const SharedMergeTreeJobs::PartitionState & getPartition(const String & partition) const;
 
+    /// The version that a part gets from its next mutation, see section 9 of the design. `patches` are the versions of the patch parts
+    /// for its partition. Returns nothing if there is no mutation for it, if the part has a job, or if an open lightweight update
+    /// comes first. Only if the predicate was made for mutations.
+    std::optional<Int64> chooseMutationVersion(
+        const String & name, const MergeTreePartInfo & info, SetWithMemoryTracking<Int64> patches, size_t max_mutations) const;
+
+    /// The mutations that belong to `getLiveParts`.
+    const SharedMergeTreeMutations & getMutations() const { return *now_mutations; }
     /// The parts that candidates have to be taken from.
     const ActiveDataPartSet & getLiveParts() const { return now.getLiveParts(); }
 
@@ -75,7 +86,9 @@ private:
     VectorWithMemoryTracking<SharedMergeTreeJobs::PartitionState> states;
     SharedMergeTreeVirtualParts now;
     CommittingBlocks committing_blocks;
-    SharedMergeTreeMutationsState mutations;
+    SharedMergeTreeMutationsPtr before_mutations;
+    SharedMergeTreeMutationsPtr now_mutations;
+    const bool for_mutations;
 };
 
 }

@@ -57,6 +57,11 @@ TEST(SharedMergeTreeMergeHints, PartitionWithNothingToSelectIsAskedLater)
     EXPECT_FALSE(hints.isPartitionPostponed("all", start + 1'000));
     /// Other partitions have no pause.
     EXPECT_FALSE(hints.isPartitionPostponed("other", start));
+    /// And its parts can still be mutated.
+    EXPECT_FALSE(hints.isPartitionPostponed("all", start, /*for_mutations=*/ true));
+    hints.onNothingSelected("other", start, /*for_mutations=*/ true);
+    EXPECT_TRUE(hints.isPartitionPostponed("other", start, /*for_mutations=*/ true));
+    EXPECT_FALSE(hints.isPartitionPostponed("other", start));
 }
 
 TEST(SharedMergeTreeMergeHints, FailedMergesPauseLongerEachTime)

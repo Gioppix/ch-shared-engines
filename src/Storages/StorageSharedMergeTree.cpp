@@ -622,21 +622,21 @@ SinkToStoragePtr StorageSharedMergeTree::write(
 SharedMergeTreePartAttemptPtr StorageSharedMergeTree::startPart(
     const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const
 {
-    auto attempt = tryStartPart(joined, kind, directory);
+    auto attempt = tryStartPart(joined, kind, {directory});
     if (!attempt)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Two new parts are written to the directory {}", directory);
     return attempt;
 }
 
 SharedMergeTreePartAttemptPtr StorageSharedMergeTree::tryStartPart(
-    const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const
+    const SharedMergeTreeSession::JoinedPtr & joined, char kind, const Strings & directories) const
 {
     auto attempt = SharedMergeTreePartAttempt::tryStart(
-        part_directories, overlay_disk, joined, kind, directory, [this] { updater->schedulePositionWrite(); }, log.load());
+        part_directories, overlay_disk, joined, kind, directories, [this] { updater->schedulePositionWrite(); }, log.load());
     if (!attempt)
         return nullptr;
 
-    [[maybe_unused]] const auto archive_path = std::filesystem::path(relative_data_path) / directory / "data.packed";
+    [[maybe_unused]] const auto archive_path = std::filesystem::path(relative_data_path) / directories.front() / "data.packed";
     fiu_do_on(FailPoints::smt_write_part_object_twice,
     {
         /// The writer removes this directory and writes the file again.

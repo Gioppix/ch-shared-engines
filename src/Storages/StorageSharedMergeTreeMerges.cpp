@@ -1,5 +1,6 @@
 #include <Storages/StorageSharedMergeTree.h>
 
+#include <Core/BackgroundSchedulePool.h>
 #include <Core/Settings.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
@@ -135,13 +136,14 @@ std::expected<void, PreformattedMessage> checkNotPostponed(const SharedMergeTree
 }
 
 StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::readMergeCandidates(
-    const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled) const
+    const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
+    bool for_mutations) const
 {
-    auto to_set = [](const SharedMergeTreePartsUpdater::Snapshot & snapshot)
+    auto to_state = [](const SharedMergeTreePartsUpdater::Snapshot & snapshot)
     {
-        ActiveDataPartSet res;
+        SharedMergeTreeMergePredicate::State res{{}, snapshot.mutations};
         for (const auto & part : snapshot.parts)
-            res.add(part.info, part.record->name);
+            res.parts.add(part.info, part.record->name);
         return res;
     };
 
@@ -152,15 +154,15 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::readMergeCandida
     /// parts in the new session. If a new session goes on with the epoch, `SharedMergeTreePartsUpdater::resume` has checked that its
     /// log reaches as far as the parts. If the session changes now, `applyToHead` throws.
     const NameSet partition_ids{partition_id};
-    auto before = to_set(updater->getSnapshot(partition_ids));
+    auto before = to_state(updater->getSnapshot(partition_ids));
     auto apply_log = [&](zkutil::ZooKeeper &, const Strings &)
     {
         auto now = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>(updater->applyToHead(joined, partition_ids, check_cancelled));
         res.snapshot = now;
-        return to_set(*now);
+        return to_state(*now);
     };
     res.predicate = std::make_shared<SharedMergeTreeMergePredicate>(
-        *joined->keeper, SharedMergeTreeJobs(joined->table), std::move(before), apply_log, Strings{partition_id});
+        *joined->keeper, SharedMergeTreeJobs(joined->table), std::move(before), apply_log, Strings{partition_id}, for_mutations);
     /// After the log was applied, so that no source is newer than the structure of the merge.
     auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
     res.metadata_snapshot = metadata_snapshot;
@@ -223,7 +225,7 @@ std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSha
 
     /// Another query can select the same parts before either of them has a job. And a merge that has lost its job, for example
     /// because the session has ended, needs a moment to stop.
-    res.attempt = tryStartPart(joined, 'm', "tmp_merge_" + res.future_part->name);
+    res.attempt = tryStartPart(joined, 'm', {"tmp_merge_" + res.future_part->name});
     if (!res.attempt)
         return std::unexpected(SelectMergeFailure{
             .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
@@ -324,6 +326,13 @@ scope_guard StorageSharedMergeTree::registerMerge(SharedMergeTreeMergeTask & mer
 
 void StorageSharedMergeTree::onApplied(const LogEntry & entry) noexcept
 {
+    if (!entry.forget_mutations.empty())
+        stopMerges([&](const auto & merge)
+        {
+            return std::ranges::any_of(entry.forget_mutations, [&](const auto & id) { return merge.hasMutation(id); });
+        });
+    if (entry.mutation || !entry.forget_mutations.empty() || (!entry.removed.empty() && !updater->getMutations()->empty()))
+        mutations_task->schedule();
     if (!entry.removed.empty())
         stopMerges([&](const auto & merge)
         {
@@ -332,7 +341,7 @@ void StorageSharedMergeTree::onApplied(const LogEntry & entry) noexcept
                 && std::ranges::any_of(entry.removed, [&](const auto & part) { return merge.hasInput(part.uid); });
         });
 
-    if (entry.added.empty())
+    if (entry.added.empty() && !entry.mutation)
         return;
     /// Before `startup` and after `shutdown` this does nothing.
     background_operations_assignee.trigger();
@@ -341,6 +350,7 @@ void StorageSharedMergeTree::onApplied(const LogEntry & entry) noexcept
 void StorageSharedMergeTree::onJoined(const SharedMergeTreeSession::JoinedPtr & joined) noexcept
 {
     stopMerges([&](const auto & merge) { return !merge.isOf(*joined); });
+    mutations_task->schedule();
 }
 
 ActionLock StorageSharedMergeTree::getActionLock(StorageActionBlockType action_type)
@@ -747,10 +757,11 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
 
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::scheduleDataProcessingJob");
     const auto selector = tryMakeMergeSelector(*this, /*aggressive=*/ false);
-    if (!selector)
-        return false;
-    const auto partitions = getPartitionsToMerge(*selector);
-    if (partitions.empty())
+    const auto partitions = selector ? getPartitionsToMerge(*selector) : Strings{};
+    /// A merge comes first: it makes fewer parts to mutate.
+    const auto max_bytes_to_mutate = CompactionStatistics::getMaxSourcePartBytesForMutation(*this);
+    const auto partitions_with_mutations = getPartitionsWithMutations(max_bytes_to_mutate);
+    if (partitions.empty() && partitions_with_mutations.empty())
         return false;
 
     /// If Keeper is short of memory, inserts and signs of life are more important than jobs.
@@ -798,6 +809,24 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
             ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentFailedWithNothingToDo);
             merge_hints.onNothingSelected(partition_id, SharedMergeTreeMergeHints::getTime());
             LOG_TRACE(log, "Nothing to merge in the partition {}: {}", partition_id, selected.error().explanation.text);
+        }
+
+        for (const auto & partition_id : partitions_with_mutations | std::views::take(max_partitions_in_round))
+        {
+            ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentAttempt);
+            auto mutation = selectMutation(joined, partition_id, max_bytes_to_mutate, check_cancelled);
+            if (mutation && mutation->assignment)
+            {
+                selected = std::move(*mutation);
+                return true;
+            }
+            if (mutation)
+            {
+                ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentFailedWithConflict);
+                continue;
+            }
+            ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentFailedWithNothingToDo);
+            merge_hints.onNothingSelected(partition_id, SharedMergeTreeMergeHints::getTime(), /*for_mutations=*/ true);
         }
         return false;
     });

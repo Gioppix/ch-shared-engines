@@ -92,6 +92,7 @@ SharedMergeTreeMergeTask::~SharedMergeTreeMergeTask()
 {
     /// The part goes before the attempt that owns its objects.
     merge_task.reset();
+    mutate_task.reset();
     /// After it was handed over, it can be a part of the table, and forgetting it would hide its rows on this server.
     if (new_part && !is_handed_over)
         StorageSharedMergeTree::forgetPart(std::exchange(new_part, nullptr));
@@ -127,6 +128,16 @@ bool SharedMergeTreeMergeTask::hasInput(const String & uid) const
     return std::ranges::any_of(selected.removed, [&](const auto & part) { return part.uid == uid; });
 }
 
+bool SharedMergeTreeMergeTask::hasMutation(const String & id) const
+{
+    return selected.mutation && std::ranges::contains(selected.mutation->ids, id);
+}
+
+String SharedMergeTreeMergeTask::describe() const
+{
+    return (selected.mutation ? "mutation into " : "merge into ") + selected.job.target;
+}
+
 void SharedMergeTreeMergeTask::stop() noexcept
 {
     (*merge_list_entry)->is_cancelled = true;
@@ -153,7 +164,7 @@ bool SharedMergeTreeMergeTask::executeStep()
                 state = drops_all_rows ? State::Commit : State::Execute;
                 return true;
             case State::Execute:
-                if (!merge_task->execute())
+                if (!(mutate_task ? mutate_task->execute() : merge_task->execute()))
                     state = State::Commit;
                 keepSmallFiles();
                 return true;
@@ -162,7 +173,7 @@ bool SharedMergeTreeMergeTask::executeStep()
                 state = State::Done;
                 return false;
             case State::Done:
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge into {} has ended already", selected.job.target);
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "The {} has ended already", describe());
         }
     }
     catch (...)
@@ -172,6 +183,8 @@ bool SharedMergeTreeMergeTask::executeStep()
         if (!isStopped() && getCurrentExceptionCode() != ErrorCodes::ABORTED)
         {
             storage.merge_hints.onFailed(selected.job, SharedMergeTreeMergeHints::getTime());
+            if (selected.mutation)
+                storage.onPartMutationFailed(selected.mutation->ids, selected.job.inputs.front());
             has_failed = true;
         }
         throw;
@@ -183,10 +196,18 @@ void SharedMergeTreeMergeTask::prepare()
     watch.restart();
     (*merge_list_entry)->onExecutionStart();
     storage.writePartLog(
-        PartLogElement::MERGE_PARTS_START, {}, 0, selected.future_part->name, new_part, selected.future_part->parts,
-        merge_list_entry.get(), {}, {}, {});
+        selected.mutation ? PartLogElement::MUTATE_PART_START : PartLogElement::MERGE_PARTS_START, {}, 0, selected.future_part->name,
+        new_part, selected.future_part->parts, merge_list_entry.get(), {}, selected.mutation ? selected.mutation->ids : Strings{}, {});
 
     const auto time_of_merge = time(nullptr);
+    if (selected.mutation)
+    {
+        mutate_task = storage.merger_mutator.mutatePartToTemporaryPart(
+            selected.future_part, selected.metadata_snapshot, selected.mutation->commands, merge_list_entry.get(), time_of_merge, context,
+            /*txn=*/ nullptr, selected.reserved_space, selected.table_lock);
+        return;
+    }
+
     drops_all_rows = !storage.merger_mutator.ttl_merges_blocker.isCancelled()
         && MergeTask::dropsAllRowsByTTL(*selected.future_part, *selected.metadata_snapshot, time_of_merge);
     if (drops_all_rows)
@@ -212,7 +233,7 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
 {
     const auto & joined = selected.attempt->getJoined();
     LogEntry entry;
-    entry.type = "merge";
+    entry.type = selected.job.type;
     entry.epoch = joined.epoch.epoch;
     entry.id = selected.attempt->uid();
     entry.replica = storage.session->getIdentity().replica;
@@ -221,7 +242,9 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
     if (new_part)
     {
         auto & added = entry.added.emplace_back();
-        added.part = selected.attempt->makeRecord(*new_part);
+        added.part = selected.mutation
+            ? selected.attempt->makeRecord(*new_part, selected.mutation->source.get(), selected.mutation->alter_version)
+            : selected.attempt->makeRecord(*new_part);
         added.small_files = selected.attempt->takeSmallFiles();
     }
     entry.resolved = joined.attempts->getResolved();
@@ -236,8 +259,8 @@ void SharedMergeTreeMergeTask::checkEntry(const LogEntry & entry) const
         && std::ranges::equal(entry.removed, job.inputs, {}, &RemovedPart::name);
     if (!is_same)
         throw Exception(ErrorCodes::LOGICAL_ERROR,
-            "The merge into {} ({}) with {} inputs does not match its job, which has the target {} ({}) and the inputs {}",
-            entry.added.empty() ? "" : entry.added.front().part.name, entry.id, entry.removed.size(), job.target, job.uid, fmt::join(job.inputs, ", "));
+            "The {} into {} ({}) with {} inputs does not match its job, which has the target {} ({}) and the inputs {}",
+            entry.type, entry.added.empty() ? "" : entry.added.front().part.name, entry.id, entry.removed.size(), job.target, job.uid, fmt::join(job.inputs, ", "));
 }
 
 void SharedMergeTreeMergeTask::keepSmallFiles()
@@ -245,7 +268,7 @@ void SharedMergeTreeMergeTask::keepSmallFiles()
     /// The new part exists after the first step. The merge finishes the archive of a packed part itself, so later is too late.
     if (std::exchange(keeps_small_files, true))
         return;
-    if (const auto part = merge_task->getUnfinishedPart())
+    if (const auto part = mutate_task ? mutate_task->getUnfinishedPart() : merge_task->getUnfinishedPart())
         selected.attempt->keepSmallFiles(*part, *storage.getSettings());
 }
 
@@ -269,22 +292,32 @@ void SharedMergeTreeMergeTask::checkRows() const
     fiu_do_on(FailPoints::smt_merge_lose_rows, { rows = 0; });
     if (merge_task->keepsAllRows() ? rows != source_rows : (!rows && source_rows && !may_remove_all_rows))
         throw Exception(ErrorCodes::CORRUPTED_DATA,
-            "The merge into {} has made {} rows of {} rows, and there is no reason for that", selected.job.target, rows, source_rows);
+            "The {} has made {} rows of {} rows, and there is no reason for that", describe(), rows, source_rows);
 }
 
 void SharedMergeTreeMergeTask::finishPart()
 {
-    new_part = merge_task->takeResultPart();
-    checkRows();
+    if (mutate_task)
+    {
+        new_part = mutate_task->takeResultPart();
+    }
+    else
+    {
+        new_part = merge_task->takeResultPart();
+        checkRows();
+    }
     new_part->getDataPartStorage().commitTransaction();
+    if (mutate_task)
+        selected.attempt->copySharedObjects(*new_part);
     StorageSharedMergeTree::moveToFinalDirectory(*new_part, selected.attempt->uid());
-    if (!new_part->rows_count)
+    /// The entry of a mutation always adds a part. A merge removes an empty one later.
+    if (!mutate_task && !new_part->rows_count)
         StorageSharedMergeTree::forgetPart(std::exchange(new_part, nullptr));
 }
 
 void SharedMergeTreeMergeTask::commit()
 {
-    if (merge_task)
+    if (merge_task || mutate_task)
         finishPart();
     if (!new_part)
         selected.attempt->setAddsNothing();
@@ -318,7 +351,7 @@ void SharedMergeTreeMergeTask::commit()
                 committed_entry = send(entry);
             if (!committed_entry)
                 throw Exception(ErrorCodes::ABORTED,
-                    "The merge into {} was not committed: its job or its request was lost, and its inputs are not free any more", selected.job.target);
+                    "The {} was not committed: its job or its request was lost, and its inputs are not free any more", describe());
         }
         catch (...)
         {
@@ -333,7 +366,9 @@ void SharedMergeTreeMergeTask::commit()
         storage.updater->acknowledge(*committed_entry, entry.id);
         selected.attempt->setCommitted();
         selected.ttl_merge_time.release();
-        LOG_DEBUG(storage.log, "Merged {} parts into {} ({}) with the log entry {}{}",
+        if (selected.mutation)
+            storage.onPartMutated(selected.mutation->ids, selected.job.inputs.front());
+        LOG_DEBUG(storage.log, "{} {} parts into {} ({}) with the log entry {}{}", selected.mutation ? "Mutated" : "Merged",
             entry.removed.size(), selected.job.target, entry.id, *committed_entry, new_part ? "" : ", and no rows are left");
     }
 
@@ -345,6 +380,7 @@ void SharedMergeTreeMergeTask::commit()
     }
     writePartLog({});
     merge_task.reset();
+    mutate_task.reset();
     /// The updater has it, or it is a part of the table already.
     new_part.reset();
 }
@@ -362,7 +398,9 @@ std::optional<Int64> SharedMergeTreeMergeTask::send(const LogEntry & entry)
 
     /// The merge has removed or combined rows by a TTL that somebody can have changed in the meantime.
     std::optional<Int32> metadata_version;
-    if (drops_all_rows || (*merge_list_entry)->is_removing_expired_values.load())
+    const bool materializes_ttl = selected.mutation
+        && std::ranges::contains(*selected.mutation->commands, MutationCommand::MATERIALIZE_TTL, &MutationCommand::type);
+    if (drops_all_rows || materializes_ttl || (*merge_list_entry)->is_removing_expired_values.load())
         metadata_version = selected.metadata_snapshot->getMetadataVersion();
     const auto result = commit->send(entry, storage.updater->pinFloor(), /*extra=*/ {}, /*tokens=*/ nullptr, metadata_version);
     if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
@@ -372,8 +410,8 @@ std::optional<Int64> SharedMergeTreeMergeTask::send(const LogEntry & entry)
         /// The job has gone with its session, and nothing was sent.
         if (refused->code == Coordination::Error::ZSESSIONEXPIRED)
             return {};
-        throw Exception(ErrorCodes::ABORTED, "The merge into {} was not committed, because Keeper has refused it at the path {}: {}",
-            selected.job.target, refused->path, Coordination::errorMessage(refused->code));
+        throw Exception(ErrorCodes::ABORTED, "The {} was not committed, because Keeper has refused it at the path {}: {}",
+            describe(), refused->path, Coordination::errorMessage(refused->code));
     }
 
     return resolve(std::move(commit), std::get<SharedMergeTreeKeeper::Unknown>(result).error);
@@ -389,8 +427,8 @@ SharedMergeTreeSession::JoinedPtr SharedMergeTreeMergeTask::waitForSession()
         if (auto joined = storage.session->tryGetJoinedForInsert())
             return isOf(*joined) ? joined : nullptr;
         if (isWaitOver())
-            throw Exception(ErrorCodes::ABORTED, "The merge into {} has waited for {} ms and does not wait any longer for a session in Keeper",
-                selected.job.target, commit_watch.elapsedMilliseconds());
+            throw Exception(ErrorCodes::ABORTED, "The {} has waited for {} ms and does not wait any longer for a session in Keeper",
+                describe(), commit_watch.elapsedMilliseconds());
 
         std::unique_lock lock(stop_mutex);
         stop_event.wait_for(lock, period, [this] { return stopped; });
@@ -428,8 +466,8 @@ std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMer
 {
     /// First of all: whatever is thrown below, the objects of a part that can be committed are not deleted.
     auto attempt = std::move(selected.attempt);
-    LOG_INFO(storage.log, "The reply to the commit of the merge into {} ({}) was lost: {}",
-        selected.job.target, selected.job.uid, getExceptionMessage(error, /*with_stacktrace=*/ false));
+    LOG_INFO(storage.log, "The reply to the commit of the {} ({}) was lost: {}",
+        describe(), selected.job.uid, getExceptionMessage(error, /*with_stacktrace=*/ false));
 
     auto period = min_retry_period;
     while (true)
@@ -469,8 +507,8 @@ std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMer
             /// If the entry appears in the log, the part is used.
             storage.updater->addUnresolved({std::move(commit), std::move(attempt)});
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
-                "Unknown whether the merge into {} ({}) was committed, because the reply of Keeper was lost. "
-                "The table has either its sources or its result", selected.job.target, selected.job.uid);
+                "Unknown whether the {} ({}) was committed, because the reply of Keeper was lost. "
+                "The table has either its sources or its result", describe(), selected.job.uid);
         }
         period = std::min(2 * period, max_retry_period);
     }
@@ -480,6 +518,7 @@ void SharedMergeTreeMergeTask::discard()
 {
     storage.updater->removeLocalPart(selected.attempt->uid());
     merge_task.reset();
+    mutate_task.reset();
     /// The part has to be gone from memory, before the same range can be merged again.
     if (new_part)
         StorageSharedMergeTree::forgetPart(std::exchange(new_part, nullptr));
@@ -504,8 +543,8 @@ bool SharedMergeTreeMergeTask::isWaitOver()
     scope_guard decrement = [&waiting_merges] { waiting_merges.fetch_sub(1); };
     if (!is_allowed)
     {
-        LOG_INFO(storage.log, "The merge into {} does not wait for Keeper, because {} merges of this server wait already",
-            selected.job.target, max_waiting_merges);
+        LOG_INFO(storage.log, "The {} does not wait for Keeper, because {} merges of this server wait already",
+            describe(), max_waiting_merges);
         return true;
     }
     waits = std::move(decrement);
@@ -526,13 +565,16 @@ void SharedMergeTreeMergeTask::throwIfStopped()
     if (query_status)
         query_status->checkTimeLimit(OverflowMode::THROW);
     if (isStopped())
-        throw Exception(ErrorCodes::ABORTED, "The merge into {} was stopped", selected.job.target);
+        throw Exception(ErrorCodes::ABORTED, "The {} was stopped", describe());
 }
 
 void SharedMergeTreeMergeTask::prewarmCaches() noexcept
 {
     try
     {
+        /// A mutation has written only some of the marks.
+        if (!merge_task)
+            return;
         const auto caches = storage.getCachesToPrewarm(new_part->getBytesUncompressedOnDisk());
         if (caches.mark_cache)
             addMarksToCache(*new_part, merge_task->releaseCachedMarks(), caches.mark_cache.get());
@@ -556,8 +598,8 @@ void SharedMergeTreeMergeTask::writePartLog(const ExecutionStatus & status) noex
         injectMemoryLimit();
         auto counters = std::make_shared<ProfileEvents::Counters::Snapshot>(thread_group->performance_counters.getPartiallyAtomicSnapshot());
         storage.writePartLog(
-            PartLogElement::MERGE_PARTS, status, watch.elapsed(), selected.future_part->name, new_part, selected.future_part->parts,
-            merge_list_entry.get(), std::move(counters), {}, merge_task ? merge_task->grabProjectionsMergeTime() : std::map<String, UInt64>{});
+            selected.mutation ? PartLogElement::MUTATE_PART : PartLogElement::MERGE_PARTS, status, watch.elapsed(), selected.future_part->name, new_part, selected.future_part->parts,
+            merge_list_entry.get(), std::move(counters), selected.mutation ? selected.mutation->ids : Strings{}, merge_task ? merge_task->grabProjectionsMergeTime() : std::map<String, UInt64>{});
     }
     catch (...)
     {
@@ -576,6 +618,9 @@ void SharedMergeTreeMergeTask::cancel() noexcept
     if (merge_task)
         merge_task->cancel();
     merge_task.reset();
+    if (mutate_task)
+        mutate_task->cancel();
+    mutate_task.reset();
     selected.assignment.reset();
 }
 

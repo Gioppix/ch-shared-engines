@@ -3388,7 +3388,9 @@ void MutationsInterpreter::validateNonDeterministicMutationsForStorage(
 {
     /// For Replicated* storages mutations cannot employ non-deterministic functions
     /// because that produces inconsistencies between replicas.
-    if (!startsWith(storage->getName(), "Replicated") || context->getSettingsRef()[Setting::allow_nondeterministic_mutations])
+    /// A Shared* storage rewrites each part only once, but nobody knows on which replica and when.
+    const auto name = storage->getName();
+    if ((!startsWith(name, "Replicated") && !startsWith(name, "Shared")) || context->getSettingsRef()[Setting::allow_nondeterministic_mutations])
         return;
 
     for (const auto & command : commands)

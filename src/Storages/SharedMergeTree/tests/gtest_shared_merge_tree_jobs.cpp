@@ -7,7 +7,9 @@
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <IO/WriteBufferFromString.h>
 #include <Storages/MergeTree/Compaction/PartProperties.h>
+#include <Storages/MergeTree/ReplicatedMergeTreeMutationEntry.h>
 
 #include <gtest/gtest.h>
 
@@ -209,7 +211,7 @@ protected:
     /// Stands in for the commit of a merge, which is not part of this class.
     void commitMerge(const Member & member, SharedMergeTreeJobs::Assignment & assignment, const Job & job)
     {
-        auto entry = makeEntry(member, "merge", 'm', AttemptID::parse(job.uid).counter);
+        auto entry = makeEntry(member, job.type, 'm', AttemptID::parse(job.uid).counter);
         addPart(entry, job.target);
         Coordination::Requests ops{table->checkEpoch(member.joined), zkutil::makeRemoveRequest(assignment.handOver(), -1)};
         for (const auto & input : job.inputs)
@@ -226,9 +228,10 @@ protected:
     }
 
     /// The live set is what the log says, never a list of `parts`.
-    ActiveDataPartSet foldLog(zkutil::ZooKeeper & keeper) const
+    SharedMergeTreeMergePredicate::State foldLog(zkutil::ZooKeeper & keeper) const
     {
         ActiveDataPartSet result;
+        SharedMergeTreeMutations mutations;
         String data;
         for (Int64 sequence = 0; keeper.tryGet(table->logPath(sequence), data); ++sequence)
         {
@@ -237,15 +240,17 @@ protected:
                 EXPECT_TRUE(result.remove(removed.name)) << removed.name;
             for (const auto & added : entry.added)
                 EXPECT_TRUE(result.add(added.part.name)) << added.part.name;
+            if (entry.mutation)
+                mutations.add(SharedMergeTreeMutations::parse(*entry.mutation));
         }
-        return result;
+        return {std::move(result), std::make_shared<const SharedMergeTreeMutations>(std::move(mutations))};
     }
 
     using Hook = std::function<void()>;
 
     /// The hooks run between the steps, where other replicas can act.
     std::unique_ptr<SharedMergeTreeMergePredicate> read(
-        const Hook & after_before = {}, const Hook & before_now = {}, const Strings & partitions = {"all"})
+        const Hook & after_before = {}, const Hook & before_now = {}, const Strings & partitions = {"all"}, bool for_mutations = false)
     {
         auto before = foldLog(*zk);
         if (after_before)
@@ -256,7 +261,7 @@ protected:
                 before_now();
             return foldLog(keeper);
         };
-        return std::make_unique<SharedMergeTreeMergePredicate>(*zk, jobs, std::move(before), apply_log, partitions);
+        return std::make_unique<SharedMergeTreeMergePredicate>(*zk, jobs, std::move(before), apply_log, partitions, for_mutations);
     }
 
     static MergeTreePartInfo info(const String & name)
@@ -272,6 +277,43 @@ protected:
     static bool canMerge(const SharedMergeTreeMergePredicate & predicate, const String & left, const String & right)
     {
         return predicate.canMergeParts({.name = left, .info = info(left)}, {.name = right, .info = info(right)}).has_value();
+    }
+
+    auto allocateMutation()
+    {
+        const auto view = table->readMutations(*zk);
+        return table->allocateMutation(client, first.joined, view, view.partitions, {first.owner.epoch, 'f', first.fences++});
+    }
+
+    /// Returns its number in the partition.
+    Int64 commit(SharedMergeTreeKeeper::Mutation & mutation)
+    {
+        ReplicatedMergeTreeMutationEntry mutation_entry;
+        mutation_entry.create_time = 1;
+        mutation_entry.source_replica = "r1";
+        mutation_entry.block_numbers = mutation.blockNumbers();
+        WriteBufferFromOwnString text;
+        mutation_entry.writeText(text);
+
+        auto entry = makeEntry(first, "mutation", 'f', 0);
+        const String fence = mutation.fencePath();
+        entry.id = fence.substr(fence.rfind('/') + 1);
+        entry.mutation = SharedMergeTree::Mutation{mutation.mutationID(), text.str()};
+        const auto result = mutation.send(entry, {0, std::make_shared<Int64>(0)}, 0);
+        EXPECT_TRUE(std::holds_alternative<SharedMergeTreeKeeper::Committed>(result));
+        return mutation.blockNumbers().at("all");
+    }
+
+    Int64 mutate() { return commit(*allocateMutation()); }
+
+    std::unique_ptr<SharedMergeTreeMergePredicate> readForMutations(const Hook & after_before = {}, const Hook & before_now = {})
+    {
+        return read(after_before, before_now, {"all"}, /*for_mutations=*/ true);
+    }
+
+    static std::optional<Int64> choose(const SharedMergeTreeMergePredicate & predicate, const String & name)
+    {
+        return predicate.chooseMutationVersion(name, info(name), {}, 0);
     }
 
     Strings listJobs() const { return zk->getChildren(table->jobsPath("all")); }
@@ -588,6 +630,70 @@ TEST_F(SharedMergeTreeJobsTest, UnreadableJobIsNotFree)
     }
     zk->create(table->jobsPath("all") + "/unknown", "", zkutil::CreateMode::Ephemeral);
     EXPECT_THROW(read(), Exception);
+}
+
+TEST_F(SharedMergeTreeJobsTest, MutationOfAPart)
+{
+    const auto old = insert();
+    const auto version = mutate();
+    const auto fresh = insert();
+
+    auto predicate = readForMutations();
+    EXPECT_EQ(choose(*predicate, old), version);
+    EXPECT_FALSE(choose(*predicate, fresh));
+    /// Only one of them has the mutation behind it.
+    EXPECT_FALSE(canMerge(*predicate, old, fresh));
+
+    Job job = makeJob(second, {old}, fmt::format("{}_{}", old, version));
+    job.type = "mutate";
+    auto assignment = assign(second, *predicate, job);
+    ASSERT_TRUE(assignment);
+    EXPECT_FALSE(choose(*readForMutations(), old));
+
+    commitMerge(second, *assignment, job);
+    predicate = readForMutations();
+    EXPECT_FALSE(choose(*predicate, job.target));
+    EXPECT_TRUE(canMerge(*predicate, job.target, fresh));
+
+    /// Two at once.
+    mutate();
+    const auto last = mutate();
+    predicate = readForMutations();
+    EXPECT_EQ(choose(*predicate, job.target), last);
+    EXPECT_EQ(choose(*predicate, fresh), last);
+}
+
+TEST_F(SharedMergeTreeJobsTest, MutationCommittedBeforeTheFencesAreRead)
+{
+    const auto old = insert();
+    auto mutation = allocateMutation();
+    const auto fresh = insert();
+    EXPECT_FALSE(canMerge(*read(), old, fresh));
+
+    /// Its number is in no list of open blocks, and the first set of mutations does not have it.
+    auto predicate = readForMutations([&] { commit(*mutation); });
+    EXPECT_TRUE(predicate->getPartition("all").committing_blocks.empty());
+    EXPECT_FALSE(canMerge(*predicate, old, fresh));
+    /// An update could have ended before that list was read, so this mutation has to wait for the next look.
+    EXPECT_FALSE(choose(*predicate, old));
+    EXPECT_TRUE(choose(*readForMutations(), old));
+}
+
+TEST_F(SharedMergeTreeJobsTest, MutationWaitsForAnOpenUpdate)
+{
+    const auto part = insert();
+    const auto first_version = mutate();
+    auto open = allocate();
+    const auto second_version = mutate();
+    /// The rows of an open insert are not in this part.
+    EXPECT_EQ(choose(*readForMutations(), part), second_version);
+    EXPECT_THROW(choose(*read(), part), Exception);
+
+    zk->set(open->fencePath(), serializeCommittingBlockOpToString(CommittingBlock::Op::Update));
+    EXPECT_EQ(choose(*readForMutations(), part), first_version);
+
+    open.reset();
+    EXPECT_EQ(choose(*readForMutations(), part), second_version);
 }
 
 TEST_F(SharedMergeTreeJobsTest, PatchPartsAreRefused)
