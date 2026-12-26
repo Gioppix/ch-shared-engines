@@ -22,11 +22,9 @@ trap disable_failpoints EXIT
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
 
-# The test puts an entry back that is older than the last one. The audit compares the order in which the entries were created with the
-# deduplication tokens, so there are none.
 function sql()
 {
-    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --deduplicate_insert disable -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
 }
 
 function expect()
