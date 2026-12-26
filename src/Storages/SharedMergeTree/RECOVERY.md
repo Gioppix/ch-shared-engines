@@ -201,7 +201,7 @@ Otherwise start at the beginning:
 
 **Uncertain inserts.** A uid of kind `i` with blobs that is newer than the state becomes a detached part with the reason `unconfirmed` if its epoch was not closed in the state, its counter is at or above the **resolved mark** of that epoch, and the state does not list it as committed. An epoch that the state does not know began after its position. A blob may also belong to an insert that failed. Blobs of other kinds are never offered. They do not have to be: every statement that writes them waits for the recovery position before it returns. A `RESTORE` waits once at its end, not for each part.
 
-- *Tokens.* While recovery is on, an insert also writes its tokens into the part, as the small file `insert_tokens.txt`. So recovery knows the tokens of each offered part. It recognizes a retried insert exactly, marks it, and restores the token when the operator attaches the part, so that a client can still retry safely.
+- *Tokens.* While recovery is on, an insert also writes its tokens into the part, as the small file `insert_tokens.txt`. So recovery knows the tokens of each offered part. It recognizes a retried insert exactly, marks it, and restores the token when the operator attaches the part, so that a client can still retry safely. See "Tokens after a recovery" below.
 - *Copy.* The old side may have sent a delete for such a part that is still on its way, and no fence can call that back. So its blobs are copied to fresh keys, and only the copy gets into the base.
 - *Schema.* An `ALTER` waits for its delta, but inserts with the new schema are acknowledged as soon as they are committed. If Keeper is lost in between, the recovered table has the old schema. Such a part is offered with its `metadata version`, which the table has not reached. `ATTACH` refuses it and names the reason, until the operator has repeated the `ALTER` and the columns match. It is never attached with columns that the table does not have.
 - *Completeness.* While recovery is on, an insert that writes **more than one object** also writes a manifest as its last object, in packed storage too, for example with projections. The keys are only numbers, so without it nobody could tell which file an object is, or whether one is missing. A part with one object must have a readable index that covers its whole size. A part with several must have its manifest, and every blob the manifest names with the size it names. This is checked on the copy. An incomplete part is reported, never offered.
@@ -317,6 +317,7 @@ A joining replica may read `segment` objects instead of single parts: list the n
 |---|---|
 | 1 | recovery requires the feature flag `LIST_WITH_STAT_AND_DATA` of Keeper, and an object storage that refuses a second conditional write |
 | 4, 20 | while recovery is on, an insert writes `insert_tokens.txt` into the part, and a manifest if the part has several objects |
+| 20 | an `attach` entry may have `token` lines, and a token may name a part of the kind `c` or an epoch of an earlier incarnation, see "Tokens after a recovery" |
 | 5, 8 | `T/format` is also created by the reservation of a recovery. A free path, empty node included, is searched in the index of object storage before `CREATE` |
 | 6 | while recovery is on, every commit except `DROP TABLE` checks that `T/replaced` does not exist |
 | 17 | M15 is marked **Model**: the models of the write-once objects, of several losses and of who may delete have to pass before it is merged |
@@ -353,6 +354,11 @@ The general rules of section 20 apply.
 | node `T/replaced` | `generation` |
 | `recovery_index/<crc32(T)>/<incarnation>` | `T`. Readers compare the content, since hashes can collide |
 | node `T/recovering-<incarnation>`, and `T/abandoning-<incarnation>` with the same content | `source`, `incarnation`, `root`, `root id`, `shards` |
+
+**Tokens after a recovery.** The core allows a token only for an inserted part. In a table with the recovery feature there are two more cases, and the feature in `T/format` keeps servers away that do not know them:
+
+- *Tokens of the recovered state* are taken over unchanged, with the name, the uid and the block of the original insert. Names and blocks of parts do not change in a recovery, so a later drop voids them correctly. The uid has the kind `i`, but an epoch of an earlier incarnation, which the new one does not know. An audit accepts that only if the incarnation has `predecessors`.
+- *An unconfirmed part that is attached* gets a new block. Its `attach` entry therefore has the `token` lines, and the token names the **attached** part: its uid of the kind `c`, its new name and its new block. With the old block, a later `DROP PARTITION` would not void the token, and a retried insert would be taken for a duplicate although its rows are gone.
 
 **Identity after a release.** An incarnation of an older root is listed under `dropped_tables` of the current root. That node has the key `foreign: 1` in addition to the keys of section 20, and keeps the old `root id`. For it, an audit requires that the `root id` equals the one in its `table` object, as long as that exists, and that the rule "Who may delete" gives the right to the current root. Without `foreign`, the strict equality of section 20 applies.
 
