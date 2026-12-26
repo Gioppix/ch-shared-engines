@@ -72,7 +72,7 @@ $CLICKHOUSE_CLIENT --query_id "$query_id" -q "SYSTEM DROP REPLICA '2' FROM DATAB
 sql "SYSTEM WAIT FAILPOINT smt_drop_replica_pause_before_removal PAUSE"
 replicas
 sql "SYSTEM FLUSH LOGS text_log"
-sql "SELECT count() FROM system.text_log WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 1 HOUR
+sql "SELECT count() FROM system.text_log WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 10 MINUTE
     AND query_id = '$query_id' AND message LIKE 'Will see for % ms whether anybody uses the epoch%'"
 
 echo "-- each table is still checked on its own: b gives a sign of life"
