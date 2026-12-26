@@ -68,13 +68,17 @@ sql "ATTACH TABLE r1"
 way_back "currentDatabase()" r1
 db="${CLICKHOUSE_DATABASE}_replicated"
 sql "CREATE DATABASE $db ENGINE = Replicated('/test/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/db', 's1', 'r1')"
-sql "SET distributed_ddl_output_mode = 'none', database_replicated_allow_replicated_engine_arguments = 1;
-    CREATE TABLE $db.r4 (k UInt64) ENGINE = SharedMergeTree('$path', '4') ORDER BY k SETTINGS storage_policy = 's3_cache';
-    DETACH TABLE $db.r4 PERMANENTLY"
-sql "SYSTEM DROP REPLICA '4' FROM ZKPATH '$path'"
+sql "SET distributed_ddl_output_mode = 'none';
+    CREATE TABLE $db.r4 (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3_cache'"
+path4=$(sql "SELECT zookeeper_path FROM system.replicas WHERE database = '$db'")
+replica4=$(sql "SELECT replica_name FROM system.replicas WHERE database = '$db'")
+sql "SET distributed_ddl_output_mode = 'none'; DETACH TABLE $db.r4 PERMANENTLY"
+sql "SYSTEM DROP REPLICA '$replica4' FROM ZKPATH '$path4'"
 sql "SET distributed_ddl_output_mode = 'none'; ATTACH TABLE $db.r4"
 way_back "'$db'" r4
 sql "DROP DATABASE $db SYNC"
+sql "CREATE TABLE r4 (k UInt64) ENGINE = SharedMergeTree('$path4', 'new') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "DROP TABLE r4 SYNC"
 
 sql "ATTACH TABLE r2"
 sql "DROP TABLE r1 SYNC"

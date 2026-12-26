@@ -39,10 +39,11 @@ function expect()
 sql "CREATE DATABASE $db ENGINE = Replicated('$path/1', 's1', 'r1')"
 sql "CREATE DATABASE $db2 ENGINE = Replicated('zookeeper2:$path/2', 's1', 'r1')"
 
-echo "-- the path and the name of the replica come from the database"
+echo "-- the default path and name"
 create "$db.t"
 uuid=$(sql "SELECT uuid FROM system.tables WHERE database = '$db' AND name = 't'")
-sql "SELECT zookeeper_path = '/clickhouse/tables/$uuid/s1', replica_name FROM system.replicas WHERE database = '$db' AND table = 't'"
+# The macros in the config of the server are preferred to the names in the database.
+sql "SELECT zookeeper_path = '/clickhouse/tables/$uuid/' || getMacro('shard'), replica_name = getMacro('replica') FROM system.replicas WHERE database = '$db' AND table = 't'"
 
 echo "-- the table has to be in the same Keeper cluster as its database"
 expect BAD_ARGUMENTS create "$db.other" "('zookeeper2:$path/{shard}/other', '{replica}')"

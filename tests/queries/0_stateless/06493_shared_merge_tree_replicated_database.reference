@@ -1,5 +1,5 @@
--- the path and the name of the replica come from the database
-1	r1
+-- the default path and name
+1	1
 -- the table has to be in the same Keeper cluster as its database
 (BAD_ARGUMENTS)
 (BAD_ARGUMENTS)
