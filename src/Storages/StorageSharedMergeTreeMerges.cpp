@@ -370,42 +370,45 @@ bool StorageSharedMergeTree::optimize(
         return false;
     };
 
+    /// As in `MergeTree`: whoever names a partition wants all of its parts to be merged. Otherwise the limits of merges in the
+    /// background apply, because many small parts can need more memory than the server has.
+    const std::optional<MergeSelectorApplier> selector = partition ? std::nullopt : tryMakeMergeSelector(*this, /*aggressive=*/ true);
     String partition_id;
+    /// A part that is not open yet cannot be merged, so this waits for all that matter.
     if (partition)
     {
         partition_id = getPartitionIDFromQuery(partition, query_context);
+        updater->getOpenedParts(check_cancelled, partition_id);
     }
     else
     {
-        /// The usual selector chooses in the partition with the most parts.
+        if (!selector)
+            return cannot_optimize("No merge is allowed now, because the limit for its size is 0 bytes");
+        updater->getOpenedParts(check_cancelled);
+
+        /// The one with the most parts, but only if there is something to merge.
+        const auto snapshot = std::make_shared<const SharedMergeTreePartsUpdater::Snapshot>(updater->getSnapshot());
+        const auto may_be_merged = merger_mutator.getPartitionsThatMayBeMerged(
+            std::make_shared<SharedMergeTreePartsCollector>(
+                snapshot, [](const auto &, const auto &) { return std::expected<void, PreformattedMessage>{}; }),
+            std::make_shared<LocalMergePredicate>(),
+            *selector);
         std::map<String, size_t> counts;
-        for (const auto & part : updater->getSnapshot().parts)
-            ++counts[part.info.getPartitionId()];
+        for (const auto & part : snapshot->parts)
+            if (may_be_merged.contains(part.info.getPartitionId()))
+                ++counts[part.info.getPartitionId()];
         if (counts.empty())
-            return cannot_optimize("There are no parts");
+            return cannot_optimize("There is nothing to merge");
         partition_id = std::ranges::max_element(counts, {}, [](const auto & count) { return count.second; })->first;
     }
 
-    /// A part that is not open yet cannot be merged.
-    updater->getOpenedParts(check_cancelled, partition_id);
-
-    auto choose_parts = [&](const MergeCandidates & candidates) -> std::expected<MergeSelectorChoices, SelectMergeFailure>
+    auto choose_parts = [&](const MergeCandidates & candidates)
     {
         const auto collector = std::make_shared<SharedMergeTreePartsCollector>(
             candidates.snapshot,
             [&](const auto & name, const auto & info) { return candidates.predicate->canUsePartInMerges(name, info); });
-        /// As in `MergeTree`: whoever names a partition wants all of its parts to be merged. Otherwise the limits of merges in the
-        /// background apply, because many small parts can need more memory than the server has.
-        if (!partition)
-        {
-            const auto selector = tryMakeMergeSelector(*this, /*aggressive=*/ true);
-            if (!selector)
-                return std::unexpected(SelectMergeFailure{
-                    .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
-                    .explanation = PreformattedMessage::create("Current value of max_source_parts_bytes is zero"),
-                });
+        if (selector)
             return merger_mutator.selectPartsToMerge(collector, candidates.predicate, *selector, PartitionIdsHint{partition_id});
-        }
         return merger_mutator.selectAllPartsToMergeWithinPartition(
             candidates.metadata_snapshot,
             collector,

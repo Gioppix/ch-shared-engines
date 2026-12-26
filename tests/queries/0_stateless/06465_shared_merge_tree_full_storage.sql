@@ -82,7 +82,7 @@ INSERT INTO growing SELECT number FROM numbers(5000);
 INSERT INTO growing SELECT number FROM numbers(5000);
 INSERT INTO growing SELECT number FROM numbers(5000);
 SELECT name, part_storage_type, rows FROM system.parts WHERE database = currentDatabase() AND table = 'growing' AND active ORDER BY name;
-OPTIMIZE TABLE growing SETTINGS optimize_throw_if_noop = 1;
+OPTIMIZE TABLE growing PARTITION tuple() SETTINGS optimize_throw_if_noop = 1;
 SELECT name, part_storage_type, rows FROM system.parts WHERE database = currentDatabase() AND table = 'growing' AND active ORDER BY name;
 SELECT count(), sum(k) FROM growing;
 -- The data and the marks of the column, the primary index and the manifest.

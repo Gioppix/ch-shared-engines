@@ -139,5 +139,5 @@ for i in 1 2; do sql "INSERT INTO small_limit VALUES ($i)"; done
 sql "OPTIMIZE TABLE small_limit SETTINGS optimize_throw_if_noop = 1"
 sql "INSERT INTO small_limit VALUES (3)"
 sql "INSERT INTO small_limit SELECT number FROM numbers(100000)"
-sql "OPTIMIZE TABLE small_limit SETTINGS optimize_throw_if_noop = 1"
+sql "OPTIMIZE TABLE small_limit PARTITION tuple() SETTINGS optimize_throw_if_noop = 1"
 sql "SELECT count(), uniqExact(_part) FROM small_limit"

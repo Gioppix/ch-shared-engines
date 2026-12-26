@@ -21,19 +21,31 @@ SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutat
 INSERT INTO simple SELECT number FROM numbers(6);
 INSERT INTO stochastic SELECT number FROM numbers(6);
 INSERT INTO no_merges SELECT number FROM numbers(6);
+-- The partition 1 has the most parts, but each one is too large for a merge.
+CREATE TABLE too_large (p UInt8, s String CODEC(NONE)) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/too_large', '1') PARTITION BY p ORDER BY tuple()
+SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
+    max_bytes_to_merge_at_max_space_in_pool = 100000;
+INSERT INTO too_large SELECT 1, randomString(200000) FROM numbers(3);
+INSERT INTO too_large SELECT 2, 'a' FROM numbers(2);
 
 SELECT 'the memory allows two parts';
 OPTIMIZE TABLE simple;
 OPTIMIZE TABLE stochastic;
-SELECT table, count() FROM system.parts WHERE database = currentDatabase() AND active GROUP BY table ORDER BY table;
+SELECT table, count() FROM system.parts WHERE database = currentDatabase() AND table != 'too_large' AND active GROUP BY table ORDER BY table;
 
 SELECT 'a limit of 0 bytes allows no merge';
 OPTIMIZE TABLE no_merges; -- { serverError CANNOT_ASSIGN_OPTIMIZE }
+
+SELECT 'the partition with the most parts that can be merged';
+OPTIMIZE TABLE too_large;
+SELECT partition, count() FROM system.parts WHERE database = currentDatabase() AND table = 'too_large' AND active GROUP BY partition ORDER BY partition;
+OPTIMIZE TABLE too_large; -- { serverError CANNOT_ASSIGN_OPTIMIZE }
 
 SELECT 'with a partition there is no limit';
 OPTIMIZE TABLE simple PARTITION tuple();
 OPTIMIZE TABLE stochastic PARTITION tuple();
 OPTIMIZE TABLE no_merges PARTITION tuple();
+OPTIMIZE TABLE too_large PARTITION 1;
 SELECT table, count() FROM system.parts WHERE database = currentDatabase() AND active GROUP BY table ORDER BY table;
 SELECT count(), sum(k) FROM simple;
 SELECT count(), sum(k) FROM stochastic;
