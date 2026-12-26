@@ -82,6 +82,6 @@ I1 == trimmed \cap (held \cup {serving}) = {}
 I12 == applied = 2 => serving = 0
 PinRetained == trimmed \cap position.inUse = {}
 I13 == \A n \in trimmed : n <= position.low
-I20 == unresolved => 1 \notin trimmed
+I20 == unresolved => trimmed = {}
 MarkSafe == unresolved => position.mark = 0
 =============================================================================

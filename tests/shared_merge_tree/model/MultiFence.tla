@@ -47,11 +47,13 @@ Timeout ==
 \* Only a successful removal of the attempt is proof of absence.
 \* A missing block alone distinguishes neither a commit nor a drop.
 Resolve ==
+    LET skip == Fault = "AssumeExpired" /\ Session(writer) # request.session IN
     /\ client = "resolve" /\ Active
-    /\ client' = IF Fault = "MissingBlock" /\ locks # Blocks THEN "ack"
+    /\ client' = IF skip THEN "scan"
+                 ELSE IF Fault = "MissingBlock" /\ locks # Blocks THEN "ack"
                  ELSE IF attempt THEN "absent"
                  ELSE IF Fault = "NoScan" THEN "absent" ELSE "scan"
-    /\ attempt' = FALSE
+    /\ attempt' = (attempt /\ skip)
     /\ UNCHANGED <<env, locks, revoked, committed, exposed>>
 
 Scan ==
@@ -64,12 +66,15 @@ Discard ==
     /\ UNCHANGED <<env, client, attempt, locks, revoked, committed>>
 
 LoseSession ==
-    /\ Active /\ Expire(Session(writer))
-    /\ locks' = {} /\ attempt' = FALSE
-    /\ UNCHANGED <<client, revoked, committed, exposed>>
+    \E s \in live :
+        /\ Expire(s)
+        /\ IF s = request.session
+           THEN /\ locks' = {} /\ attempt' = FALSE
+           ELSE UNCHANGED <<locks, attempt>>
+        /\ UNCHANGED <<client, revoked, committed, exposed>>
 
 Reconnect ==
-    /\ ~Active /\ writer \in online /\ Connect(writer)
+    /\ writer \in online /\ Connect(writer)
     /\ UNCHANGED local
 
 Stop ==
