@@ -141,6 +141,8 @@ public:
     /// As long as the pin exists, no entry after the position is trimmed from the log. Taken before a commit is sent.
     Floor pinFloor();
     Int64 getPosition() const { return position; }
+    /// Whether a new entry has to do without small files.
+    bool isLogTooLongForSmallFiles() const;
 
     /// A part that this server has written. It is used as it is when an entry adds its uid.
     void addLocalPart(const String & uid, MergeTreeData::MutableDataPartPtr part);
@@ -207,10 +209,18 @@ private:
 
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
     static void checkSupported(Int64 number, const SharedMergeTree::LogEntry & entry);
-    using LogEntries = VectorWithMemoryTracking<std::pair<Int64, SharedMergeTree::LogEntry>>;
+    struct ReadEntry
+    {
+        Int64 number;
+        SharedMergeTree::LogEntry entry;
+        /// The multi of the entry has also created its deduplication tokens, so they have the same values.
+        Int64 czxid;
+        Int64 ctime;
+    };
+    using LogEntries = VectorWithMemoryTracking<ReadEntry>;
     /// Reads the entries after `last` together with the own epoch. An incomplete batch means that this is the head.
     /// Returns nothing if the epoch was closed.
-    static std::optional<LogEntries> readLog(const Joined & current, Int64 last, size_t max_entries);
+    std::optional<LogEntries> readLog(const Joined & current, Int64 last, size_t max_entries);
 
     std::optional<String> findLostWrites(const Joined & current) const;
     /// Compares the log with the last entries that this process has applied and acknowledged. `last_trimmable` is the last one
@@ -300,6 +310,8 @@ private:
     UnorderedMapWithMemoryTracking<String, MergeTreeData::MutableDataPartPtr> local_parts;
     VectorWithMemoryTracking<Unresolved> unresolved;
 
+    /// The number of entries in the log when it was read for the last time.
+    std::atomic<UInt64> log_length = 0;
     std::atomic<Int64> acknowledged = -1;
     /// The same with the `id`. Guarded by `state_mutex`.
     EntryID last_acknowledged;

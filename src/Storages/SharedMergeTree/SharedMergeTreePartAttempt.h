@@ -21,7 +21,6 @@ namespace DB
 class DiskObjectStorage;
 using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
 class IMergeTreeDataPart;
-struct MergeTreeSettings;
 
 /// The directories in which parts of a table are written now. The overlay disk asks here for the key of each new object.
 class SharedMergeTreePartDirectories
@@ -81,7 +80,7 @@ public:
 
     /// Has to be called before the archives of the part and of its projections are written. Their beginnings are kept in memory,
     /// because the record has a hash of them.
-    void keepSmallFiles(IMergeTreeDataPart & part, const MergeTreeSettings & settings);
+    void keepSmallFiles(IMergeTreeDataPart & part, UInt64 max_bytes);
 
     /// The record of the finished part under its final name. For a part with full storage, this writes the manifest.
     ///
@@ -96,7 +95,7 @@ public:
     void copySharedObjects(IMergeTreeDataPart & part);
 
     /// After `makeRecord`, for the log entry: the bytes that the metadata hash covers. With them, a replica opens a packed part
-    /// without a request to object storage. Returns nothing if they are longer than the settings allow.
+    /// without a request to object storage. Returns nothing if they are longer than `max_bytes` or the limit of an entry.
     std::optional<String> takeSmallFiles();
 
     /// Directly before a request is sent. From here on nothing is deleted, unless `discard` is called. Another request can be sent

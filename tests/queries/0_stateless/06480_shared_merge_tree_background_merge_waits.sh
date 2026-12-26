@@ -20,8 +20,8 @@ function sql()
 
 function disable_failpoints()
 {
-    for name in smt_merge_pause_before_commit smt_merge_resolve_fail smt_commit_merge_mutate_zk_fail_before_op smt_join_out_of_memory \
-        merge_mutate_task_pause_after_part_handoff; do
+    for name in smt_merge_pause_before_commit smt_merge_resolve_fail smt_commit_merge_mutate_zk_fail_before_op \
+        smt_commit_merge_mutate_zk_fail_after_op smt_join_out_of_memory merge_mutate_task_pause_after_part_handoff; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
     sql "SYSTEM START MERGES"
@@ -47,9 +47,10 @@ function insert()
     sql "$inserts"
 }
 
-function wait_for_lost_request()
+# With `before`, the request for the commit is lost, with `after` the reply.
+function wait_for_lost_commit()
 {
-    wait_for "SELECT NOT enabled FROM system.fail_points WHERE name = 'smt_commit_merge_mutate_zk_fail_before_op'"
+    wait_for "SELECT NOT enabled FROM system.fail_points WHERE name = 'smt_commit_merge_mutate_zk_fail_$1_op'"
 }
 
 function show()
@@ -75,30 +76,42 @@ uid=$(sql "SELECT extract(value, 'uid: (\\\\S+)') FROM system.zookeeper WHERE pa
 sql "SYSTEM ENABLE FAILPOINT smt_merge_resolve_fail"
 sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_before_op"
 sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
-wait_for_lost_request
+wait_for_lost_commit before
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path/log' AND position(value, '$uid') > 0"
 sql "SYSTEM RECONNECT ZOOKEEPER"
 sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
 wait_for "SELECT count() = 1 FROM system.zookeeper WHERE path = '$path/log' AND position(value, '$uid') > 0"
 show 1
 
-echo "-- there is no session for a long time, so the merge ends without a result. Later the table finds out what has happened"
-insert 2
-sql "SYSTEM ENABLE FAILPOINT smt_merge_resolve_fail"
-sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_before_op"
-sql "SYSTEM ENABLE FAILPOINT smt_join_out_of_memory"
-sql "SYSTEM START MERGES r1"
-wait_for_lost_request
-sql "SYSTEM RECONNECT ZOOKEEPER"
-wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'"
-sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
-wait_for "SELECT count() = 0 FROM system.merges WHERE database = currentDatabase()"
-sql "SELECT 'readonly', is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'"
-sql "SYSTEM DISABLE FAILPOINT smt_join_out_of_memory"
-wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase()"
-wait_for "SELECT count() < 10 FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND active AND partition = '2'"
-show 2
+# If only the reply was lost, the log has the new part, and the merge must not delete its objects.
+function merge_without_session()
+{
+    local partition=$1 lost=$2
+    insert "$partition"
+    sql "SYSTEM ENABLE FAILPOINT smt_merge_resolve_fail"
+    sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_${lost}_op"
+    sql "SYSTEM ENABLE FAILPOINT smt_join_out_of_memory"
+    sql "SYSTEM START MERGES r1"
+    wait_for_lost_commit "$lost"
+    sql "SYSTEM RECONNECT ZOOKEEPER"
+    wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'"
+    sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
+    wait_for "SELECT count() = 0 FROM system.merges WHERE database = currentDatabase()"
+    sql "SELECT 'readonly', is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'"
+    sql "SELECT 'in the log', count() FROM system.zookeeper WHERE path = '$path/log' AND position(value, 'type: merge') > 0
+        AND position(value, 'add: ${partition}_') > 0"
+    sql "SYSTEM DISABLE FAILPOINT smt_join_out_of_memory"
+    wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase()"
+    wait_for "SELECT count() < 10 FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND active AND partition = '$partition'"
+    show "$partition"
+}
 
+echo "-- there is no session for a long time, so the merge ends without a result. Its request was lost"
+merge_without_session 2 before
+echo "-- the same, but only the reply was lost, and the table finds the new part later"
+merge_without_session 3 after
+
+start=$(sql "SELECT now()")
 echo "-- many merges end while there is no session. Half of the threads may wait, and the other merges give up at once"
 threads=$(sql "SELECT value FROM system.server_settings WHERE name = 'background_pool_size'")
 merges=$((threads / 2 + 1))
@@ -114,7 +127,7 @@ wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDataba
 sql "SYSTEM DISABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
 wait_for "SELECT count() = 0 FROM system.merges WHERE database = currentDatabase()"
 sql "SYSTEM FLUSH LOGS part_log, text_log"
-sql "SELECT 'gave up at once', countDistinct(message) FROM system.text_log WHERE event_date >= yesterday()
+sql "SELECT 'gave up at once', countDistinct(message) FROM system.text_log WHERE event_date >= yesterday() AND event_time >= '$start'
     AND position(logger_name, '$CLICKHOUSE_DATABASE.r1') > 0 AND message LIKE '%does not wait for Keeper, because $((threads / 2)) merges%'"
 sql "SELECT 'not committed', count() = $merges FROM system.part_log WHERE database = currentDatabase() AND table = 'r1'
     AND event_type = 'MergeParts' AND error != 0 AND toUInt32OrZero(partition_id) >= 100"
