@@ -130,33 +130,32 @@ wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE databas
 sql "OPTIMIZE TABLE r2 PARTITION 4 SETTINGS optimize_throw_if_noop = 1"
 show 4
 
-echo "-- the reply is lost, and then the entry disappears from Keeper. Nobody can say what has happened, so the query does not go on asking"
+echo "-- the request is lost, and the query has no time left to find that out"
 insert 5
+sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_before_op"
+start_merge 5 10
+wait
+grep -o -m1 'UNKNOWN_STATUS_OF_TRANSACTION' "$result" || cat "$result"
+wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/jobs/5'"
+sql "OPTIMIZE TABLE r2 PARTITION 5 SETTINGS optimize_throw_if_noop = 1"
+show 5
+
+echo "-- the reply is lost, and then the entry disappears from Keeper. Nobody can say what has happened, so the query does not go on asking"
+insert 6
 sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_after_op"
-start_merge 5
+start_merge 6
 wait_for "SELECT NOT enabled FROM system.fail_points WHERE name = 'smt_commit_merge_mutate_zk_fail_after_op'"
-wait_for "SELECT countIf(countSubstrings(value, 'merge') > 0 AND position(value, '5_0_') > 0) = 1 FROM system.zookeeper WHERE path = '$path/log'"
+wait_for "SELECT countIf(countSubstrings(value, 'merge') > 0 AND position(value, '6_0_') > 0) = 1 FROM system.zookeeper WHERE path = '$path/log'"
 entry=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
 record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' AND name = '$entry'")
 # There has to be a later entry, or it would only look as if the merge was not committed.
-sql "INSERT INTO r2 SELECT 6, 1; SYSTEM SYNC REPLICA r1"
+sql "INSERT INTO r2 SELECT 7, 1; SYSTEM SYNC REPLICA r1"
 $CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/log/$entry'"
 sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
 wait
 grep -o -m1 'UNKNOWN_STATUS_OF_TRANSACTION' "$result" || cat "$result"
+# This has to be the last case: Keeper counts the new node too, so the log would have a gap before the next entry.
 $CLICKHOUSE_KEEPER_CLIENT -q "create '$path/log/$entry' '$record'"
-show 5
-
-echo "-- the request is lost, and the query has no time left to find that out"
-insert 7
-sql "SYSTEM ENABLE FAILPOINT smt_merge_resolve_fail"
-sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_before_op"
-start_merge 7 10
-wait
-grep -o -m1 'UNKNOWN_STATUS_OF_TRANSACTION' "$result" || cat "$result"
-sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
-wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/jobs/7'"
-sql "OPTIMIZE TABLE r2 PARTITION 7 SETTINGS optimize_throw_if_noop = 1"
-show 7
+show 6
 
 rm "$result"
