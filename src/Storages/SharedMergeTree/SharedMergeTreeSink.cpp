@@ -573,9 +573,18 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
                     return;
             }
 
-            sequence = send(new_part, *joined, record, small_files, tokens, view, insert);
-            if (sequence)
+            const auto result = send(new_part, *joined, record, small_files, tokens, view, insert);
+            if (const auto * committed = std::get_if<Int64>(&result))
+            {
+                sequence = *committed;
                 return;
+            }
+            /// Not an error of Keeper, so it does not count. Each time, another statement has made progress.
+            if (std::get<Refusal>(result) == Refusal::BlockNumber)
+            {
+                retries.unconditional_retry = true;
+                return;
+            }
             /// The first time, look at once. If it happens again, others create and remove these tokens all the time.
             if (!std::exchange(has_token_conflict, true))
                 retries.unconditional_retry = true;
@@ -632,7 +641,7 @@ std::optional<Int64> SharedMergeTreeSink::resolve(SharedMergeTreeKeeper::Insert 
     return insert.resolve(keeper);
 }
 
-std::optional<Int64> SharedMergeTreeSink::send(
+std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
     NewPart & new_part, const SharedMergeTreeSession::Joined & joined, PartRecord & record, const std::optional<String> & small_files,
     const TokenHashes & tokens, const TokenView & view, std::unique_ptr<SharedMergeTreeKeeper::Insert> & insert)
 {
@@ -656,7 +665,7 @@ std::optional<Int64> SharedMergeTreeSink::send(
         fault_injection->setKeeper(joined.keeper);
         auto allocated = joined.table->allocateInsert(fault_injection, joined.epoch, part->info.getPartitionId(), absent_tokens);
         if (std::holds_alternative<SharedMergeTreeKeeper::ExistingToken>(allocated))
-            return {};
+            return Refusal::Token;
         insert = std::get<std::unique_ptr<SharedMergeTreeKeeper::Insert>>(std::move(allocated));
     }
     catch (const zkutil::KeeperMultiException & e)
@@ -715,9 +724,15 @@ std::optional<Int64> SharedMergeTreeSink::send(
     {
         /// Merges do not have to wait for this block number while the tokens are read.
         insert.reset();
-        return {};
+        return Refusal::Token;
     }
-    /// The fence is gone together with the session that has created it, so the next one gets a new fence.
+    if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Fence && !joined.keeper->expired())
+    {
+        LOG_DEBUG(storage.log, "The block number of the part {} was taken away by a drop of its partition, so it gets a new one", part->name);
+        insert.reset();
+        return Refusal::BlockNumber;
+    }
+    /// The fence is gone together with the session that has created it, so the next session gets a new one.
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Fence)
         throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED, "The block number at {} is not reserved any more", refused.path);
     throw Coordination::Exception(refused.code, "Keeper has refused it at the path {}", refused.path);
