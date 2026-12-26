@@ -1,0 +1,125 @@
+#include <Storages/SharedMergeTree/RecordIO.h>
+#include <IO/ReadBufferFromString.h>
+#include <IO/ReadHelpers.h>
+
+
+namespace DB::SharedMergeTree::RecordIO
+{
+
+void checkUUID(std::string_view value)
+{
+    require(value.size() == 32 && value.find_first_not_of("0123456789abcdef") == std::string_view::npos, "UUID");
+}
+
+void checkName(std::string_view value)
+{
+    require(!value.empty() && value != "." && value != ".." && value.find_first_of("/\0", 0, 2) == std::string_view::npos, "node name");
+}
+
+String unescape(std::string_view value)
+{
+    if (value.find_first_of("\b\f\r\0\\'", 0, 6) == std::string_view::npos)
+        return String(value);
+
+    /// The general TSV reader also accepts e.g. a null marker as an empty string.
+    /// Require exactly the encoding that `writeEscapedString` produced.
+    String result;
+    ReadBufferFromString in(value);
+    readEscapedString(result, in);
+    assertEOF(in);
+    WriteBufferFromOwnString out;
+    writeEscapedString(result, out);
+    require(out.stringView() == value, "escaped string");
+    return result;
+}
+
+std::string_view Columns::next()
+{
+    require(value.has_value(), "missing column");
+    auto token = *value;
+    if (auto tab = token.find('\t'); tab != std::string_view::npos)
+    {
+        value = token.substr(tab + 1);
+        return token.substr(0, tab);
+    }
+    value.reset();
+    return token;
+}
+
+Reader::Reader(std::string_view text, Kind kind)
+{
+    if (kind != Kind::Nested)
+    {
+        constexpr std::string_view header = "format version: 1\n";
+        if (!text.starts_with(header))
+            throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Expected SharedMergeTree format version 1");
+        text.remove_prefix(header.size());
+    }
+
+    while (!text.empty())
+    {
+        auto end = text.find('\n');
+        require(end != std::string_view::npos, "line terminator");
+        auto line = text.substr(0, end);
+        text.remove_prefix(end + 1);
+        if (kind == Kind::Manifest && line.empty())
+        {
+            payload = text;
+            return;
+        }
+
+        auto separator = line.find(": ");
+        require(separator != 0 && separator != std::string_view::npos, "key");
+        auto key = line.substr(0, separator);
+        require(key.find_first_of("\t\r\0", 0, 3) == std::string_view::npos, "key");
+        auto & item = lines.emplace_back(key, line.substr(separator + 2), std::string_view{});
+        if (kind == Kind::Log && (key == "add" || key == "detach"))
+        {
+            auto stop = text.find("\n\n");
+            require(stop != std::string_view::npos, "nested record terminator");
+            item.nested = text.substr(0, stop + 1);
+            text.remove_prefix(stop + 2);
+        }
+    }
+    require(kind != Kind::Manifest, "manifest terminator");
+}
+
+void Reader::applied(Int64 & value)
+{
+    one("applied", [&](Columns & columns)
+    {
+        auto token = columns.next();
+        value = token == "-1" ? -1 : number<Int64>(token);
+    });
+}
+
+void Writer::applied(Int64 value)
+{
+    require(value >= -1, "applied");
+    out << "applied: " << value << '\n';
+}
+
+void Reader::finish(Extensions & extensions)
+{
+    for (const auto & line : lines)
+    {
+        if (line.key.empty())
+            continue;
+        if (!line.key.starts_with("x-"))
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unknown SharedMergeTree key '{}'", line.key);
+        extensions.emplace_back(fmt::format("{}: {}", line.key, line.value));
+    }
+}
+
+void Writer::finish(const Extensions & extensions)
+{
+    for (std::string_view line : extensions)
+    {
+        auto separator = line.find(": ");
+        require(line.starts_with("x-") && separator != std::string_view::npos && line.find('\n') == std::string_view::npos
+                && line.substr(0, separator).find_first_of("\t\r\0", 0, 3) == std::string_view::npos, "extension");
+        out << line << '\n';
+    }
+}
+
+}
