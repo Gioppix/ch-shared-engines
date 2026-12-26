@@ -731,6 +731,15 @@ TEST(SharedMergeTreeRecords, EmptyFileInPackedPart)
     EXPECT_THROW(parseRecord<PartRecord>(serializeRecord(part)).checkManifest(manifest), Exception);
     part.projections.clear();
     EXPECT_NO_THROW(parseRecord<PartRecord>(serializeRecord(part)).checkManifest(manifest));
+
+    /// Its metadata is still in the archive, and not in the manifest.
+    const String head(part.metadata_end, 'a');
+    part.metadata_hash = sipHash128String(head);
+    EXPECT_TRUE(part.isMetadata(head));
+    EXPECT_FALSE(part.isMetadata(head + "a"));
+    const std::string_view contents(reinterpret_cast<const char *>(empty_file_record), sizeof(empty_file_record));
+    part.metadata_hash = sipHash128String(contents.data(), contents.size());
+    EXPECT_FALSE(part.isMetadata(contents));
 }
 
 TEST(SharedMergeTreeRecords, WidePart)

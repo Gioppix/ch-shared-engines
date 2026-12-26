@@ -317,7 +317,8 @@ void AddedPart::checkSmallFiles() const
 
 bool PartRecord::isMetadata(std::string_view data) const
 {
-    return data.size() == (manifest ? manifest->size : metadata_end) && sipHash128String(data.data(), data.size()) == metadata_hash;
+    /// A packed part can have a manifest too, but its metadata is always in the archive.
+    return data.size() == (storage == "packed" ? metadata_end : manifest->size) && sipHash128String(data.data(), data.size()) == metadata_hash;
 }
 
 void PartRecord::checkManifest(const Manifest & contents) const

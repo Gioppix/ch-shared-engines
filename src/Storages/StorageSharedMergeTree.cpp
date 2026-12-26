@@ -703,6 +703,10 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
     ProfileEvents::Counters counters;
     ProfileEventsScope counters_scope(&counters);
 
+    /// Nothing writes such a part yet, and its record has no hash of the manifest.
+    if (record.manifest && record.storage == "packed")
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The part {} has packed storage and a manifest, which is not supported", record.name);
+
     Manifest manifest;
     if (record.manifest)
         manifest = small_files ? parseRecord<Manifest>(*small_files) : readManifest(record);
