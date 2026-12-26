@@ -18,6 +18,7 @@ import boto3
 from botocore import UNSIGNED
 from botocore.config import Config
 from kazoo.client import KazooClient
+from kazoo.exceptions import NoNodeError
 
 from records import (
     FENCE,
@@ -37,7 +38,35 @@ from records import (
     read_retired,
     record,
     require,
+    siphash128,
 )
+
+
+# Merges of an ordinary, aggregating, replacing, graphite or coalescing table keep at least one row.
+# Those of a collapsing or summing one, or with one of the `REMOVING_KEYS`, can remove them all.
+KEEPING_MODES = {"0", "3", "5", "6", "8"}
+REMOVING_MODES = {"1", "2", "7"}
+REMOVING_KEYS = {"ttl", "is_deleted column"}
+KEEPING_KEYS = {
+    "metadata format version",
+    "date column",
+    "sampling expression",
+    "index granularity",
+    "mode",
+    "sign column",
+    "primary key",
+    "data format version",
+    "partition key",
+    "sorting key",
+    "indices",
+    "projections",
+    "granularity bytes",
+    "constraints",
+    "merge parameters format version",
+    "version column",
+    "columns to sum",
+    "graphite hash",
+}
 
 
 def covered_blocks(blocks, ranges):
@@ -69,6 +98,8 @@ class KeeperSnapshot:
         self.versions = {}
         self.created = {}
         self.absent = set()
+        self.cleaned = {}
+        self.removable = set()
 
     def missing(self, path):
         if self.client.exists(path) is not None:
@@ -79,13 +110,41 @@ class KeeperSnapshot:
     def remember(self, path, stat):
         require(stat is not None, f"node disappeared {path}")
         version = stat.czxid, stat.mzxid, stat.pzxid, stat.cversion
-        require(self.versions.setdefault(path, version) == version, f"changed node {path}")
+        known = self.versions.setdefault(path, version)
+        # The children of these nodes are compared one by one at the end.
+        same = known[:2] == version[:2] if path in self.cleaned else known == version
+        require(same, f"changed node {path}")
 
     def children(self, path, *, allow_ephemeral=False):
         names, stat = self.client.get_children(path, include_data=True)
         self.remember(path, stat)
         require(allow_ephemeral or stat.ephemeralOwner == 0, f"wrong Keeper lifetime for {path}")
         return sorted(names)
+
+    def cleaned_children(self, path, allowed):
+        """List children that a cleaner can change meanwhile. `allowed` compares them with those at the end."""
+        self.cleaned[path] = None
+        names = self.children(path)
+        self.cleaned[path] = set(names), allowed
+        return names
+
+    def removable_fields(self, path, *args):
+        """Read a record that a cleaner can remove at any time. If it is gone, return nothing."""
+        try:
+            fields = self.fields(path, *args)
+        except NoNodeError:
+            return None
+        self.removable.add(path)
+        return fields
+
+    def lease(self, path):
+        """Read the epoch of the present cleaner. It can go, and another one can come, at any time."""
+        try:
+            data, stat = self.client.get(path)
+        except NoNodeError:
+            return None
+        require(stat.ephemeralOwner != 0, f"wrong Keeper lifetime for {path}")
+        return record(lines(data), {"epoch": 1})["epoch"]
 
     def created_after_update(self, path, other):
         created, _, _, _ = self.versions[path]
@@ -120,7 +179,11 @@ class KeeperSnapshot:
     def verify(self):
         self.client.sync(self.root)
         for path in self.versions:
-            self.remember(path, self.client.exists(path))
+            stat = self.client.exists(path)
+            if stat is not None or path not in self.removable:
+                self.remember(path, stat)
+        for path, (names, allowed) in self.cleaned.items():
+            require(allowed(names, set(self.client.get_children(path))), f"changed children of {path}")
         for path in self.absent:
             require(self.client.exists(path) is None, f"node appeared {path}")
 
@@ -229,7 +292,12 @@ class Audit:
 
     def check_reserved_children(self, path, inc=None):
         # These names let `ReplicatedMergeTree` mistake the directory for its own table.
-        for name in self.k.children(path):
+        names = (
+            self.k.cleaned_children(path, lambda old, new: old ^ new <= {"cleaner"})
+            if inc
+            else self.k.children(path)
+        )
+        for name in names:
             if name in {"replicas", "dropped"}:
                 self.errors.append(f"reserved node {path}/{name}")
             if inc and name.startswith(MARKER_PREFIXES) and name != f"table-{inc}":
@@ -448,7 +516,9 @@ class Audit:
         return entries, closed_in_log
 
     def read_token(self, path, inc, partitions):
-        fields = self.k.fields(path, {"name": 1, "uid": 1, "block": 1})
+        fields = self.k.removable_fields(path, {"name": 1, "uid": 1, "block": 1})
+        if fields is None:
+            return None
         require(not self.k.was_rewritten(path), f"rewritten token {path}")
         # Recovery is off. Only an insert in this incarnation can own a token.
         uid = fields["uid"]
@@ -462,9 +532,29 @@ class Audit:
         require(info.level <= 1 and not info.mutation, f"invalid token part in {path}")
         return uid, name, info, self.k.creation_id(path)
 
-    def tokens(self, inc, table, partitions, entries, closed_in_log, voids):
+    def keeps_rows(self, table, partitions):
+        """Whether no merge can ever have left a part of this table without rows."""
+        paths = f"{table}/metadata", f"{table}/mutations"
+        data, _ = (self.k.get(path) for path in paths)
+        text = data.decode(errors="surrogateescape")
+        schema = dict(line.partition(": ")[::2] for line in text.removesuffix("\n").split("\n"))
+        # Anything unknown would switch the check of the tokens off, and nobody would see it.
+        unknown = schema.keys() - KEEPING_KEYS - REMOVING_KEYS
+        known = (
+            schema.get("metadata format version") == "1" and schema.get("mode") in KEEPING_MODES | REMOVING_MODES
+        )
+        require(known and not unknown, f"unknown schema of {table} {sorted(unknown)}")
+        # A former TTL or a mutation may have deleted rows as well.
+        return (
+            schema["mode"] in KEEPING_MODES
+            and not schema.keys() & REMOVING_KEYS
+            and not any(self.k.was_rewritten(path) for path in paths)
+            and not any(partition.startswith("patch-") for partition in partitions)
+        )
+
+    def tokens(self, inc, table, partitions, entries, closed_in_log, voids, live):
         folder = f"{table}/deduplication_hashes"
-        hashes = self.k.children(folder)
+        hashes = self.k.cleaned_children(folder, set.issuperset)
         if not hashes:
             return
 
@@ -503,7 +593,9 @@ class Audit:
         births = {}
         for token in hashes:
             path = f"{folder}/{token}"
-            uid, name, info, birth = self.read_token(path, inc, partitions)
+            if (fields := self.read_token(path, inc, partitions)) is None:
+                continue
+            uid, name, info, birth = fields
             births[uid] = birth
             owners = blocks[info.partition]
             require(owners.setdefault(info.first, uid) == uid, f"conflicting token block in {path}")
@@ -570,6 +662,11 @@ class Audit:
                 )
             missing = dropped.keys() - covered_blocks(dropped, voids[partition]).keys()
             require(not missing, f"missing void for token blocks {sorted(missing)} in {table}/{partition}")
+        if self.keeps_rows(table, partitions):
+            for partition, owners in blocks.items():
+                kept = [(start, end, 0) for start, end, _ in live[partition]] + voids[partition]
+                if lost := owners.keys() - covered_blocks(owners, kept).keys():
+                    self.errors.append(f"no part or void for token blocks {sorted(lost)} in {table}/{partition}")
 
     def read_table(self, inc, table):
         self.check_reserved_children(table, inc)
@@ -698,7 +795,7 @@ class Audit:
             for uid, (owner, _, _) in self.parts.items():
                 if owner == inc and uid not in added:
                     self.errors.append(f"no addition for {uid} in complete log of {table}")
-        self.tokens(inc, table, set(partitions), entries, closed_in_log, voids)
+        self.tokens(inc, table, set(partitions), entries, closed_in_log, voids, ranges)
 
     def references(self):
         expected = {}
@@ -742,21 +839,29 @@ class Audit:
             blobs = part.blobs
 
         if part.metadata["storage"] == "packed":
-            main = [(key, number(size)) for key, size, path in blobs if path == "data.packed"]
-            require(len(main) == 1, f"expected one data.packed for {part.uid}")
-            packed, length = main[0]
-            if int(part.metadata["head"][1]) > length:
-                self.errors.append(f"packed head outside data.packed for {part.uid}")
-            if part.small_files is not None:
-                size = len(part.small_files)
-                if self.prefix + packed in self.objects:
-                    content = self.bucket.read(self.prefix + packed, size)
-                else:
-                    content = None
-                if content != part.small_files:
-                    self.errors.append(f"packed small files mismatch for {part.uid}")
-        elif part.small_files is not None and manifest != part.small_files:
-            self.errors.append(f"manifest small files mismatch for {part.uid}")
+            archives = [(path, key, number(size)) for key, size, path in blobs if path.endswith("data.packed")]
+            heads = [("data.packed", part.metadata["head"][0], part.metadata["metadata hash"])]
+            for name, end, digest in part.metadata["projection"]:
+                heads.append((f"{name}.proj/data.packed", end, digest))
+            require(
+                sorted(path for path, _, _ in archives) == sorted(path for path, _, _ in heads),
+                f"archives of {part.uid} disagree with its record",
+            )
+            for (path, key, length), (_, end, digest) in zip(sorted(archives), sorted(heads)):
+                last = part.metadata["head"][1] if path == "data.packed" else end
+                if int(last) > length:
+                    self.errors.append(f"packed head outside {path} for {part.uid}")
+                elif self.prefix + key in self.objects:
+                    content = self.bucket.read(self.prefix + key, int(end))
+                    if siphash128(content) != digest:
+                        self.errors.append(f"wrong metadata hash of {path} for {part.uid}")
+                    if path == "data.packed" and part.small_files not in (None, content):
+                        self.errors.append(f"packed small files mismatch for {part.uid}")
+        else:
+            if siphash128(manifest) != part.metadata["metadata hash"]:
+                self.errors.append(f"wrong metadata hash of the manifest for {part.uid}")
+            if part.small_files not in (None, manifest):
+                self.errors.append(f"manifest small files mismatch for {part.uid}")
 
         owners = {}
         seen = set()
@@ -966,6 +1071,10 @@ class Audit:
         self.check_keys(uploads)
         require((self.objects, uploads) == self.bucket.inventory(), "object inventory changed during audit")
         self.k.verify()
+        # The comparison above allows that a lease has come meanwhile.
+        for inc, table in self.tables.items():
+            if inc not in self.dropped and (holder := self.k.lease(f"{table}/cleaner")) is not None:
+                require(holder in self.epochs[inc], f"unknown cleaner {holder} of {table}")
         if self.expect_retained_drops:
             count = total = 0
             for inc, paths in sorted(self.retained.items()):

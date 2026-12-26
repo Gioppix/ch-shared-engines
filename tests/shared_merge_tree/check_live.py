@@ -12,6 +12,7 @@ from pathlib import Path
 from kazoo.client import KazooClient
 
 from reconcile import Audit, Bucket, KeeperSnapshot
+from records import siphash128
 
 
 def run(k, bucket, endpoint, proxy):
@@ -73,11 +74,19 @@ def run(k, bucket, endpoint, proxy):
             f"type: create\nepoch: {creator}\nid: {creator}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\nmetadata: x\ncolumns: y\nmetadata version: 0\n",
         )
         create(table + "/recovery", "generation: 0\nstate: off\nposition: 0\n")
+        create(table + "/mutations", "next: 0\n")
+        k.create(table + "/metadata", b"metadata format version: 1\nmode: 0\n")
 
     def part(name, ident, count, extras):
         return (
-            f"uid: {ident}\nname: {name}\nrows: 1\nbytes: 10\nuncompressed bytes: 11\nmetadata version: 1\npartition: 00\nchecksum: 0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A\ncreated: 1\nstorage: full\nhead: 0\t0\nown blobs: {count}\nown bytes: {3 + len(manifest) if count else 0}\n"
+            f"uid: {ident}\nname: {name}\nrows: 1\nbytes: 10\nuncompressed bytes: 11\nmetadata version: 1\npartition: 00\nchecksum: 0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A\ncreated: 1\nstorage: full\nhead: 0\t0\nmetadata hash: {siphash128(manifest)}\nown blobs: {count}\nown bytes: {3 + len(manifest) if count else 0}\n"
             + extras
+        )
+
+    def pack(record):
+        # The object is `abc`, and one byte of it is read to open the part.
+        return record.replace("storage: full\nhead: 0\t0", "storage: packed\nhead: 1\t2").replace(
+            siphash128(manifest), siphash128(b"a")
         )
 
     def check(label, code=0, contains="", gc=0, allow_waiting=False):
@@ -176,10 +185,8 @@ def run(k, bucket, endpoint, proxy):
     # A second table has a complete log. Its packed head must match the prefix of the object.
     packed_uid = epoch + "-i4"
     packed_key = key(b, packed_uid)
-    packed = (
-        part("p_3_3_0", packed_uid, 1, f"blob: {packed_key}\t3\tdata.packed\n")
-        .replace("storage: full\nhead: 0\t0", "storage: packed\nhead: 1\t2")
-        .replace(f"own bytes: {3 + len(manifest)}", "own bytes: 3")
+    packed = pack(part("p_3_3_0", packed_uid, 1, f"blob: {packed_key}\t3\tdata.packed\n")).replace(
+        f"own bytes: {3 + len(manifest)}", "own bytes: 3"
     )
     packed_log = u + "/log/log-0000000001"
     check("missing creator", 1, "unknown log author")
@@ -206,6 +213,13 @@ def run(k, bucket, endpoint, proxy):
     )
     create(packed_log, insert)
     check("packed prefix")
+    k.delete(packed_log)
+    write(u + "/parts/p_3_3_0", packed.replace(siphash128(b"a"), siphash128(b"b")))
+    create(packed_log, insert.replace(siphash128(b"a"), siphash128(b"b")))
+    check("metadata hash", 1, "wrong metadata hash of data.packed")
+    k.delete(packed_log)
+    write(u + "/parts/p_3_3_0", packed)
+    create(packed_log, insert)
     flip(packed_log, insert.replace("small files: a", "small files: z"), 1, "packed small files mismatch")
     invalid_update = (
         insert.replace("type: insert", "type: update")
@@ -365,7 +379,7 @@ def run(k, bucket, endpoint, proxy):
         log1,
         log(1).replace("1" * 32, "6" * 32).replace("-i0", "-i77")
         + "add: p_7_7_0\n"
-        + part("p_7_7_0", "6" * 32 + "-i77", 1, f"blob: {data}\t3\ta\n")
+        + pack(part("p_7_7_0", "6" * 32 + "-i77", 1, f"blob: {data}\t3\tdata.packed\n"))
         + "\n",
         1,
         "unexplained",

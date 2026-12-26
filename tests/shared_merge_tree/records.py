@@ -1,6 +1,7 @@
 """Independent reader for the version 1 `SharedMergeTree` audit records."""
 
 import re
+import struct
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import NamedTuple
@@ -31,6 +32,34 @@ def number(value, bits=64):
     n = int(value)
     require(n < 1 << bits, f"out of range {value}")
     return n
+
+
+def siphash128(data):
+    """`sipHash128String` of ClickHouse. Its end for 128 bits is not that of the reference."""
+    mask = (1 << 64) - 1
+
+    def rounds(count):
+        nonlocal v0, v1, v2, v3
+        for _ in range(count):
+            v0 = v0 + v1 & mask
+            v2 = v2 + v3 & mask
+            v1 = (v1 << 13 & mask | v1 >> 51) ^ v0
+            v3 = (v3 << 16 & mask | v3 >> 48) ^ v2
+            v0 = (v0 << 32 & mask | v0 >> 32) + v3 & mask
+            v2 = v2 + v1 & mask
+            v3 = (v3 << 21 & mask | v3 >> 43) ^ v0
+            v1 = (v1 << 17 & mask | v1 >> 47) ^ v2
+            v2 = v2 << 32 & mask | v2 >> 32
+
+    v0, v1, v2, v3 = struct.unpack(">4Q", b"somepseudorandomlygeneratedbytes")
+    padded = data + bytes(7 - len(data) % 8) + bytes([len(data) % 256])
+    for (word,) in struct.iter_unpack("<Q", padded):
+        v3 ^= word
+        rounds(2)
+        v0 ^= word
+    v2 ^= 0xFF
+    rounds(4)
+    return f"{v2 ^ v3:016x}{v0 ^ v1:016x}"
 
 
 class PartName(NamedTuple):
@@ -199,6 +228,7 @@ def read_part(source, nested=False):
                 "checksum",
                 "created",
                 "storage",
+                "metadata hash",
                 "own blobs",
                 "own bytes",
             ),
@@ -206,13 +236,15 @@ def read_part(source, nested=False):
         )
         | {"head": 2},
         {"partition": 1, "manifest": 2} | ({"small files": 1} if nested == "add" else {}),
-        {"minmax": 2, "blob": 3, "dep": 4},
+        {"minmax": 2, "projection": 3, "blob": 3, "dep": 4},
         nested=nested,
     )
     for key in ("rows", "bytes", "uncompressed bytes", "metadata version", "created"):
         number(fields[key])
     number(fields["created"], 63)
     match(r"[0-9A-F]{32}", fields["checksum"])
+    for _, size, _ in fields["projection"]:
+        require(number(size) > 0, "empty head of a projection")
     if "partition" in fields:
         match(r"(?:[a-f0-9]{2})*", fields["partition"])
     require("partition" in fields or not fields["minmax"], "minmax without partition")
@@ -225,6 +257,9 @@ def read_part(source, nested=False):
     require(fields["storage"] in ("packed", "full"), "unknown storage")
     if fields["storage"] == "full":
         require(start == end == "0", "full part with nonzero packed offsets")
+        require(
+            "manifest" in fields and not fields["projection"], "full part without a manifest or with projections"
+        )
     require(bool(fields["blob"]) != ("manifest" in fields), "expected either blobs or a manifest")
     for key, size, _ in fields["blob"]:
         match(KEY, key)
@@ -373,8 +408,10 @@ def read_log(data, sequence):
         require(fields["id"] == fields["epoch"] + "-f0", "invalid creation fence")
     if kind in {"create", "alter"}:
         require(LOG_KEYS["create"] <= fields.keys(), f"missing schema in {kind}")
-    if kind in {"insert", "update", "attach", "merge", "mutate"}:
+    if kind in {"insert", "attach", "merge", "mutate"}:
         require(len(fields["add"]) == 1, f"expected one addition in {kind}")
+    if kind == "update":
+        require(1 <= len(fields["add"]) <= 1000, "wrong number of patch parts in an update")
     if kind == "drop":
         require(fields["remove"] or fields["void"], "empty drop")
     if kind in {"move in", "move out"}:
@@ -422,6 +459,7 @@ def read_log(data, sequence):
         removals.append(Part(name, uid, number(count), number(size), pairs))
     additions, detached = fields["add"], fields["detach"]
     require(len({part.name for part in additions}) == len(additions), "duplicate addition name")
+    require(len({part.uid for part in additions}) == len(additions), "duplicate addition uid")
     if kind == "detach":
         require(detached and removals and fields["void"], "incomplete detach")
         require(len({part.name for part in removals}) == len(removals), "duplicate detach source")
