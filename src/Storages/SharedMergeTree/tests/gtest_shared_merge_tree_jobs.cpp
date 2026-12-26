@@ -179,7 +179,7 @@ protected:
             member->joined = table->join(*zk, member->owner, member->record, SharedMergeTreeKeeper::JoinMode::Create);
     }
 
-    auto allocate(const String & partition = "all") { return table->allocateInsert(client, first.joined, partition); }
+    auto allocate(const String & partition = "all") { return std::get<std::unique_ptr<SharedMergeTreeKeeper::Insert>>(table->allocateInsert(client, first.joined, partition, {})); }
 
     String commit(SharedMergeTreeKeeper::Insert & insert)
     {
