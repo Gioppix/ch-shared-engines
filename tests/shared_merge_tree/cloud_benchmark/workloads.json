@@ -332,6 +332,7 @@
     }
   },
   "reported_only": [
+    "If the step drop is used: one pass of the items of clickbench_cold and lookup_cold after the step restart, on both sides, next to the cold classes. No user empties the distributed cache of Cloud, and it is what Cloud has after a restart.",
     "bytes on disk and codec of each table",
     "S3 requests, Keeper requests and bytes for each class on our side",
     "time until a new replica with an empty disk answers, on both sides",
