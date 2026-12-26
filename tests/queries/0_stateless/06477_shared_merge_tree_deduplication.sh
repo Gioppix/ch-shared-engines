@@ -18,7 +18,7 @@ function sql()
 function create()
 {
     sql "CREATE TABLE $1 (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path/$2', '$1') PARTITION BY p ORDER BY k
-        SETTINGS storage_policy = 's3_cache' ${3:-}"
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1 ${3:-}"
 }
 
 echo "-- a repeated insert is not uploaded again, on any replica, and the next query on this replica sees the rows"
