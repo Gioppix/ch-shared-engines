@@ -72,7 +72,8 @@ sql "INSERT INTO r1 VALUES (7)"
 # As long as an outcome is unknown, the replica holds back its position. After that the object of the part that was not inserted is
 # gone, and nobody could delete it after a new join.
 epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/members' AND name = '1'")
-for _ in {1..600}; do
+end=$((SECONDS + 120))
+while ((SECONDS < end)); do
     [[ $(sql "SELECT extract(value, 'applied: ([0-9-]*)') = (SELECT toString(toUInt64(max(substring(name, 5)))) FROM system.zookeeper WHERE path = '$path/log')
         FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'position'") == 1 ]] && break
     sleep 0.1
