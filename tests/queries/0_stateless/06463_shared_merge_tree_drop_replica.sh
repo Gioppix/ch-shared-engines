@@ -111,7 +111,8 @@ echo "-- the process gives a sign of life just before the name is removed"
 sql "SYSTEM ENABLE FAILPOINT smt_drop_replica_pause_before_removal"
 drop_replica sign 2 TABLE_WAS_NOT_DROPPED &
 sql "SYSTEM WAIT FAILPOINT smt_drop_replica_pause_before_removal PAUSE"
-keeper "set '$path/epochs/$epoch/alive' ''"
+# A real sign writes empty data, which the client cannot parse. Only the version of the node counts.
+keeper "set '$path/epochs/$epoch/alive' 'sign'"
 sql "SYSTEM NOTIFY FAILPOINT smt_drop_replica_pause_before_removal"
 wait
 sql "SYSTEM DISABLE FAILPOINT smt_drop_replica_pause_before_removal"
