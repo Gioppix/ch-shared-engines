@@ -388,6 +388,7 @@ TEST(SharedMergeTreeRecords, PartNames)
         EXPECT_THROW(parseRecord<Job>(job + name + "\ninput: all_1_1_0\ncreated: 1\n"), Exception);
         EXPECT_THROW(parseRecord<Job>(job + "all_1_1_0_1\ninput: " + name + "\ncreated: 1\n"), Exception);
     }
+    part = checkFixture<LogEntry>(merge_record).added.front().part;
     for (const auto * name : {"A-1_3_5_1_4", "all_0_2147483647_999999998_2147483647"})
     {
         part.name = name;
@@ -423,6 +424,12 @@ TEST(SharedMergeTreeRecords, PartKindAfterRetirement)
     const String regular = "all_7_7_0";
     const String patch = "patch-x-all_2_2_0_5";
     EXPECT_NO_THROW(read(regular, "i0"));
+    EXPECT_NO_THROW(read("all_7_7_1", "i1"));
+    EXPECT_NO_THROW(read("all_7_8_2_3", "c0"));
+    for (const auto * name : {"all_7_8_1", "all_7_7_2", "all_7_7_1_9"})
+        EXPECT_THROW(read(name, "i0"), Exception);
+    for (const auto * name : {"patch-x-all_2_3_0_5", "patch-x-all_2_2_1_5", "patch-x-all_2_2_0"})
+        EXPECT_THROW(read(name, "u0"), Exception);
     EXPECT_NO_THROW(read(regular, "m0"));
     EXPECT_NO_THROW(read(patch, "u0"));
     EXPECT_NO_THROW(read(patch, "m0"));
@@ -771,6 +778,48 @@ TEST(SharedMergeTreeRecords, NamesInDetachAndReplace)
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
 }
 
+TEST(SharedMergeTreeRecords, LocationOfRemovedParts)
+{
+    auto entry = checkFixture<LogEntry>(detach_record);
+    auto clone = entry.detached.front();
+    entry.detached.clear();
+    entry.type = "drop";
+    entry.removed = {clone};
+    EXPECT_FALSE(entry.isDetachedRemoval(clone));
+    auto text = serializeRecord(entry);
+    EXPECT_NO_THROW(parseRecord<LogEntry>(text));
+    text.replace(text.find(clone.name), clone.name.size(), "all_2_2_0");
+    EXPECT_THROW(parseRecord<LogEntry>(text), Exception);
+    entry.void_ranges.front().first = 2;
+    entry.void_ranges.front().last = 2;
+    expectInvalidRecord(entry);
+    entry.void_ranges.clear();
+    EXPECT_TRUE(entry.isDetachedRemoval(clone));
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+
+    auto patch = checkFixture<PartRecord>(packed_record);
+    patch.name = "patch-x-all_2_2_0_5";
+    patch.uid = String(epoch) + "-u0";
+    EXPECT_FALSE(entry.isDetachedRemoval(patch));
+    entry.removed.push_back(patch);
+    expectInvalidRecord(entry);
+    entry.removed = {patch};
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+
+    entry.type = "attach";
+    entry.added.push_back({clone, {}});
+    entry.id = entry.added.front().part.uid = String(epoch) + "-c1";
+    expectInvalidRecord(entry);
+    entry.removed = {checkFixture<PartRecord>(full_record)};
+    expectInvalidRecord(entry);
+    entry.removed = {clone};
+    EXPECT_TRUE(entry.isDetachedRemoval(clone));
+    text = serializeRecord(entry);
+    EXPECT_NO_THROW(parseRecord<LogEntry>(text));
+    text.replace(text.find("-c0"), 3, "-m0");
+    EXPECT_THROW(parseRecord<LogEntry>(text), Exception);
+}
+
 TEST(SharedMergeTreeRecords, JobInputsAndTarget)
 {
     const auto id = String(epoch);
@@ -803,13 +852,44 @@ TEST(SharedMergeTreeRecords, JobInputsAndTarget)
     expectInvalidRecord(job);
 }
 
+TEST(SharedMergeTreeRecords, ClonesBelongToTheCommittingEpoch)
+{
+    auto entry = checkFixture<LogEntry>(detach_record);
+    auto check = [&]
+    {
+        auto bytes = serializeRecord(entry);
+        const String other(32, 'f');
+        /// Change the author, leaving the clone and its source alone.
+        bytes.replace(bytes.find("epoch: ") + 7, 32, other);
+        bytes.replace(bytes.find("id: ") + 4, 32, other);
+        EXPECT_THROW(parseRecord<LogEntry>(bytes), Exception);
+        auto wrong = entry;
+        wrong.epoch = other;
+        wrong.id = other + "-f1";
+        expectInvalidRecord(wrong);
+    };
+    check();
+    entry.type = "replace";
+    entry.added.push_back({entry.detached.front(), {}});
+    entry.detached.clear();
+    check();
+    entry.type = "move in";
+    entry.removed.clear();
+    entry.void_ranges.clear();
+    entry.cross = CrossTableMove{String(epoch) + "-f2", incarnation};
+    check();
+}
+
 TEST(SharedMergeTreeRecords, ReplaceMergedAndMutatedSource)
 {
     auto entry = checkFixture<LogEntry>(detach_record);
     auto clone = entry.detached.front();
     entry.detached.clear();
     entry.type = "replace";
+    entry.removed.front().uid = String(epoch) + "-m1";
     entry.removed.front().name = "all_1_2_2_3";
+    clone.deps.front().uid = entry.removed.front().uid;
+    clone.manifest->key = AttemptID::parse(clone.deps.front().uid).blobKey(incarnation, 16, 1);
     entry.void_ranges.front().last = 2;
     clone.name = "all_4_4_0";
     entry.added.push_back({clone, {}});
@@ -864,7 +944,11 @@ TEST(SharedMergeTreeRecords, LogBlockRanges)
     expectInvalidRecord(insert);
 
     auto detach = checkFixture<LogEntry>(detach_record);
+    detach.removed.front().uid = String(epoch) + "-m1";
     detach.removed.front().name = "all_2_4_1";
+    auto & clone = detach.detached.front();
+    clone.deps.front().uid = detach.removed.front().uid;
+    clone.manifest->key = AttemptID::parse(clone.deps.front().uid).blobKey(incarnation, 16, 1);
     detach.detached.front().name = detach.removed.front().name;
     detach.void_ranges = {{{1, 4}, "all"}, {{2, 2}, "all"}, {{1, 5}, "other"}};
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(detach)));
@@ -877,6 +961,7 @@ TEST(SharedMergeTreeRecords, LogBlockRanges)
     expectInvalidRecord(detach);
     const auto patch = String("patch-") + epoch + "-all";
     detach.removed.front().name = patch + "_2_4_1";
+    detach.removed.front().uid = String(epoch) + "-i1";
     expectInvalidRecord(detach);
     detach.removed.front().uid = AttemptID{epoch, 'm', 0}.toString();
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(detach)));
