@@ -19,6 +19,5 @@ block-0000000003
 8_0_2_1
 (FAULT_INJECTED)
 ['8_0_2_1']	3
--- the parts are too large to be merged into one packed part
-are not supported yet
-100003	3
+-- small parts, and a merge that is too large for a packed part
+100003	1

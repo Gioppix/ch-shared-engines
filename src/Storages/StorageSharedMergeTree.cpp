@@ -45,6 +45,7 @@
 #include <Common/formatReadable.h>
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
+#include <Common/scope_guard_safe.h>
 #include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
 
@@ -74,7 +75,6 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool allow_remote_fs_zero_copy_replication;
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
     extern const MergeTreeSettingsBool leader_election;
-    extern const MergeTreeSettingsUInt64 min_bytes_for_full_part_storage_on_object_storage;
     extern const MergeTreeSettingsUInt64 packed_part_head_size;
     extern const MergeTreeSettingsBool table_disk;
     extern const MergeTreeSettingsBool table_readonly;
@@ -276,7 +276,9 @@ void StorageSharedMergeTree::initializeOverlay(const String & relative_data_path
 
     part_directories = std::make_shared<SharedMergeTreePartDirectories>(
         relative_data_path_, (std::filesystem::path(disk->getObjectStorage()->getCommonKeyPrefix()) / "").string());
-    overlay_disk = disk->wrapWithMemoryMetadata([directories = part_directories](const std::string & path) { return directories->createKey(path); });
+    overlay_disk = disk->wrapWithMemoryMetadata(
+        [directories = part_directories](const std::string & path) { return directories->createKey(path); },
+        SharedMergeTreePartDirectories::getMaxInlineBytes);
 
     overlay_policy = std::make_shared<StoragePolicy>(
         policy->getName(), Volumes{std::make_shared<SingleDiskVolume>(policy->getVolume(0)->getName(), overlay_disk)}, /*move_factor=*/ 0.0);
@@ -647,6 +649,34 @@ String StorageSharedMergeTree::getPartDirectory(const String & part_name, const 
     return part_name + "_" + uid;
 }
 
+static void mountDirectory(
+    DiskObjectStorage & disk, const std::string & directory, VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> files)
+{
+    assert_cast<MetadataStorageFromMemory &>(*disk.getMetadataStorage()).mountDirectory(directory, std::move(files));
+}
+
+Manifest StorageSharedMergeTree::readManifest(const PartRecord & record) const
+{
+    /// As a file of the disk, so that the manifest is read through the same caches as the files of a part.
+    const auto directory = std::filesystem::path(relative_data_path) / ("manifest_" + getPartDirectory(record.name, record.uid));
+    const auto path = directory / "manifest";
+    VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> files;
+    files.push_back({"manifest", {StoredObject(getObjectPath(record.manifest->key), path, record.manifest->size)}, {}});
+    mountDirectory(*overlay_disk, directory, std::move(files));
+    SCOPE_EXIT_MEMORY_SAFE({ overlay_disk->removeRecursive(directory); });
+
+    String contents;
+    readStringUntilEOF(contents, *overlay_disk->readFile(path, getReadSettings(), record.manifest->size));
+    if (contents.size() != record.manifest->size)
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The manifest {} of the part {} has {} bytes, but its record in Keeper says {}",
+            record.manifest->key, record.name, contents.size(), record.manifest->size);
+
+    auto manifest = parseRecord<Manifest>(contents);
+    record.checkManifest(manifest);
+    return manifest;
+}
+
 void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid)
 {
     const auto directory_name = getPartDirectory(part.name, uid);
@@ -661,15 +691,19 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
     ProfileEvents::Counters counters;
     ProfileEventsScope counters_scope(&counters);
 
-    if (record.storage != "packed" || record.manifest)
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "This version cannot read the part {}, because it has the storage '{}'", record.name, record.storage);
+    Manifest manifest;
+    if (record.manifest)
+        manifest = small_files ? parseRecord<Manifest>(*small_files) : readManifest(record);
+    const auto & blobs = record.manifest ? manifest.blobs : record.blobs;
 
     const auto directory_name = getPartDirectory(record.name, record.uid);
     const auto directory = std::filesystem::path(relative_data_path) / directory_name;
     VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> files;
-    for (const auto & blob : record.blobs)
+    for (const auto & blob : blobs)
         files.push_back({blob.path, {StoredObject(getObjectPath(blob.key), directory / blob.path, blob.size)}, {}});
-    assert_cast<MetadataStorageFromMemory &>(*overlay_disk->getMetadataStorage()).mountDirectory(directory, std::move(files));
+    for (auto & small_file : manifest.files)
+        files.push_back({small_file.path, {}, std::move(small_file.data)});
+    mountDirectory(*overlay_disk, directory, std::move(files));
 
     MutableDataPartPtr part;
     try
@@ -680,15 +714,22 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         });
 
         const auto volume = std::make_shared<SingleDiskVolume>("volume_" + record.name, overlay_disk, 0);
-        PackedPartHead head;
-        head.size_to_try = (*getSettings())[MergeTreeSetting::packed_part_head_size];
-        if (small_files)
-            head.data = PackedFilesHead::create(*small_files);
-        else
-            head.exact_size = record.metadata_end;
-        const auto part_storage = std::make_shared<DataPartStorageOnDiskPacked>(
-            volume, relative_data_path, directory_name, getReadSettings(), /*initialize_=*/ true, head);
-        part = MergeTreeDataPartBuilder(*this, record.name, part_storage, getReadSettings(), PartDirIntent::OpenExisting)
+        auto builder = [&]
+        {
+            if (record.manifest)
+                return getDataPartBuilder(record.name, volume, directory_name, getReadSettings(), PartDirIntent::OpenExisting);
+
+            PackedPartHead head;
+            head.size_to_try = (*getSettings())[MergeTreeSetting::packed_part_head_size];
+            if (small_files)
+                head.data = PackedFilesHead::create(*small_files);
+            else
+                head.exact_size = record.metadata_end;
+            const auto part_storage = std::make_shared<DataPartStorageOnDiskPacked>(
+                volume, relative_data_path, directory_name, getReadSettings(), /*initialize_=*/ true, head);
+            return MergeTreeDataPartBuilder(*this, record.name, part_storage, getReadSettings(), PartDirIntent::OpenExisting);
+        }();
+        part = builder
             .withPartInfo(MergeTreePartInfo::fromPartName(record.name, format_version))
             .withPartFormatFromDisk()
             .build();
@@ -794,14 +835,6 @@ std::unique_ptr<SharedMergeTreeJobs::Assignment> StorageSharedMergeTree::tryAssi
         joined.keeper, joined.epoch, candidates.predicate->getPartition(partition_id), session->makeFence(joined), job);
 }
 
-UInt64 StorageSharedMergeTree::getMaxSourceBytesForMerge() const
-{
-    /// 0 asks for full storage in all cases. Inserts write packed parts then too, as long as there is nothing else.
-    constexpr UInt64 limit_if_unset = 1ULL << 30;
-    const UInt64 limit = (*getSettings())[MergeTreeSetting::min_bytes_for_full_part_storage_on_object_storage];
-    return limit ? limit : limit_if_unset;
-}
-
 std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSharedMergeTree::selectPartitionMerge(
     const String & partition_id, const CheckCancelled & check_cancelled)
 {
@@ -830,27 +863,17 @@ std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSha
     /// Exactly the parts that the predicate has seen, and not those with the same names at a later moment.
     DataPartsVector parts;
     size_t bytes = 0;
-    size_t uncompressed_bytes = 0;
     for (const auto & state : candidates.snapshot->parts)
     {
         if (parts.size() == range.size() || state.info != range[parts.size()].info)
             continue;
         parts.push_back(state.part);
         bytes += state.record->bytes;
-        uncompressed_bytes += state.record->uncompressed_bytes;
         res.job.inputs.push_back(state.record->name);
         res.removed.push_back({state.record->uid, state.record->name, state.record->own_blobs, state.record->own_bytes, state.record->deps});
     }
     if (parts.size() != range.size())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Selected {} parts to merge, but only {} of them are candidates", range.size(), parts.size());
-
-    if (const auto limit = getMaxSourceBytesForMerge(); uncompressed_bytes >= limit)
-        return std::unexpected(SelectMergeFailure{
-            .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
-            .explanation = PreformattedMessage::create(
-                "The {} parts of the partition {} have {} of uncompressed data, and merges of {} and more are not supported yet, see the setting "
-                "`min_bytes_for_full_part_storage_on_object_storage`",
-                parts.size(), partition_id, ReadableSize(uncompressed_bytes), ReadableSize(limit))});
 
     res.future_part = std::make_shared<FutureMergedMutatedPart>();
     res.future_part->merge_type = choices->front().merge_type;

@@ -4,8 +4,8 @@
 SET insert_keeper_fault_injection_probability = 0;
 
 SELECT '-- one replica reads what the other one has inserted';
-CREATE TABLE r1 (p UInt8, k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '1') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache';
-CREATE TABLE r2 (p UInt8, k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '2') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache';
+CREATE TABLE r1 (p UInt8, k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '1') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T';
+CREATE TABLE r2 (p UInt8, k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '2') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T';
 INSERT INTO r1 SELECT number % 3, number, toString(number) FROM numbers(1000);
 SYSTEM SYNC REPLICA r2;
 SELECT p, count(), sum(k), sum(cityHash64(v)) = (SELECT sum(cityHash64(toString(number))) FROM numbers(1000) WHERE number % 3 = p) FROM r2 GROUP BY p ORDER BY p;
@@ -84,7 +84,7 @@ CREATE TABLE rich1
 )
 ENGINE = SharedMergeTree('/clickhouse/tables/{database}/rich', '1') PARTITION BY (toYYYYMM(d), k % 2) ORDER BY k
 TTL d + INTERVAL 100 YEAR
-SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = 1, min_rows_for_wide_part = 1, min_bytes_for_full_part_storage = 0;
+SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = 1, min_rows_for_wide_part = 1, min_bytes_for_full_part_storage = '1T';
 CREATE TABLE rich2 AS rich1 ENGINE = SharedMergeTree('/clickhouse/tables/{database}/rich', '2') PARTITION BY (toYYYYMM(d), k % 2) ORDER BY k
 TTL d + INTERVAL 100 YEAR
 SETTINGS storage_policy = 's3_cache';
