@@ -134,11 +134,13 @@ sql "SELECT table, is_readonly, zookeeper_exception LIKE '%belongs to another ta
 sql "DROP TABLE r1 SYNC"
 sql "DROP TABLE r2 SYNC"
 
-echo "-- the session ends, and the replica joins again"
+echo "-- the session ends, and the replica goes on with its epoch in the next one"
 create r1 1
 epoch=$(get_epoch)
+session=$(sql "SELECT ephemeralOwner FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'active'")
 sql "SYSTEM RECONNECT ZOOKEEPER"
-wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1' AND position(value, '$epoch') = 0"
+wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'active' AND ephemeralOwner != $session"
+[[ $(get_epoch) == "$epoch" ]] || echo "the epoch has changed"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase()"
 replicas
 

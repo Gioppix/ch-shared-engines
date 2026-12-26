@@ -95,6 +95,8 @@ namespace
 
 /// The number of key prefixes over which the objects of a new table are spread.
 constexpr UInt64 shards_of_new_table = 16;
+/// The shutdown of a server must not take long because of commits whose outcome is unknown.
+constexpr UInt64 max_resolve_on_shutdown_ms = 3000;
 
 constexpr size_t max_table_object_size = 1 << 20;
 
@@ -190,6 +192,8 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             .check_table = [this](const auto & table) { checkTable(table); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
+            .resume = [this](const auto & joined) { return updater->resume(joined); },
+            .find_lost_entries = [this](auto & keeper, const auto & table) { return updater->findLostEntries(keeper, table); },
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
         });
 
@@ -377,6 +381,9 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
     std::lock_guard lock(shutdown_mutex);
     shutdown_called = true;
 
+    /// Afterwards nobody can ask any more, and the objects would stay.
+    if (updater)
+        updater->resolveCommits(max_resolve_on_shutdown_ms);
     /// Everything here can be repeated, because a late `startup` can overtake the first call.
     if (session)
         session->stop();
