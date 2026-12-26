@@ -914,7 +914,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `members/<name>` | `epoch` (the last one, open or closed), `server`, `table uuid` (never zeros, such a record is invalid) |
 | `deduplication_hashes/<hash>` | `name` (part), `uid`, `block` |
 | `jobs/<partition>`, `epochs`, `parts`, `log`, `members`, `detached`, `retired`, `attempts`, `block_numbers` | empty |
-| `jobs/<partition>/<fence id>` | `type` (`merge` or `mutate`), `uid`, `target` (part name), repeated `input` (part name), `created` |
+| `jobs/<partition>/<fence id>` | `type` (`merge` or `mutate`), `uid`, `target` (part name), repeated `input` (part name), `created`. The uid has the same epoch as the fence id: a part of an earlier epoch is never committed under a later one. `input` lists exactly the parts that the commit removes. They are in the partition of the node, like `target`. Patch parts that the job only reads are not listed. `merge`: the inputs do not overlap, their first and last blocks are those of `target`, and its level is above theirs. `mutate`: one input with the same blocks and level, and a lower mutation |
 | `attempts/<fence id>` | `type` (as in the log), `created` |
 | `block_numbers/<partition>` | `base`, repeated `void` (first block, last block) |
 | `block_numbers/<partition>/block-<n>` | the existing text `operation: N` of `CommittingBlock`, without `format version`. `NewPart` for everything that adds a part, `Update`, `Mutation`, and `Unknown` for drops, which add none. Read it with the strict `deserializeCommittingBlockOpFromBuffer` and refuse trailing bytes: the string helper turns malformed text into `Unknown` |
