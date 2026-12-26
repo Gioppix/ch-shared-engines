@@ -5188,8 +5188,10 @@ If the data in ClickHouse Keeper was lost or damaged, you can save data by movin
             .description = fmt::format(
                 "Version of the `{}` engine whose replicas share one copy of the data in object storage. ClickHouse Keeper holds the list of data parts, "
                 "so a replica can be added or removed without copying data. The table needs a disk that is backed by object storage.\n\n"
-                "The engine is not finished: tables can be created, attached and dropped, but not written yet. "
-                "`DROP TABLE` does not delete objects from object storage.", base),
+                "The engine is not finished, so do not keep data in it that matters. Parts are not merged yet, and there are no mutations, no `ALTER` "
+                "and no deduplication of inserts. `DROP TABLE` does not delete objects from object storage.\n\n"
+                "Do not start a copy of a server together with its data directory: until this engine is finished, the copy takes over the tables of the "
+                "original server at once, and `DROP TABLE` on the copy can drop the table of the original server with all its rows.", base),
             .syntax = fmt::format("ENGINE = Shared{}('zoo_path', 'replica_name'{}) ORDER BY expr", base, arguments),
             .related = {base, "Replicated" + base}});
     }

@@ -7,6 +7,15 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_session_pause;
+        SYSTEM DISABLE FAILPOINT smt_updater_pause;
+    "
+}
+trap disable_failpoints EXIT
+
 # Nobody has to keep the data of a replica whose epoch was closed. So it must not answer any query as soon as it can know that,
 # even if the watch on its epoch arrives late. Here the watch is held back.
 
@@ -21,7 +30,7 @@ function expect()
 {
     local error=$1 output
     output=$(sql "$2")
-    grep -o -m1 "($error)" <<< "$output" || echo "expected $error, got: $output"
+    grep -o "($error)" <<< "$output" | head -n 1 | grep . || echo "expected $error, got: $output"
 }
 
 function close_epoch()
@@ -29,7 +38,16 @@ function close_epoch()
     local epoch record
     epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/members' AND name = '$1'")
     record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/closed_epochs' LIMIT 1")
-    $CLICKHOUSE_KEEPER_CLIENT -q "create '$path/closed_epochs/$epoch' '$record'; rm '$path/epochs/$epoch/active'; rm '$path/epochs/$epoch/position'; rm '$path/epochs/$epoch'"
+    $CLICKHOUSE_KEEPER_CLIENT -q "create '$path/closed_epochs/$epoch' '$record'; rmr '$path/epochs/$epoch'"
+}
+
+function wait_for_join()
+{
+    for _ in {1..300}; do
+        [[ $(sql "SELECT count() FROM r1") == 1 ]] && break
+        sleep 0.1
+    done
+    sql "SELECT count() FROM r1"
 }
 
 for replica in 1 2; do
@@ -49,19 +67,15 @@ expect TABLE_IS_READ_ONLY "SELECT count() FROM r1"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 
 echo "-- the replica joins again by itself"
-for _ in {1..300}; do
-    [[ $(sql "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'") == 0 ]] && break
-    sleep 0.1
-done
-sql "SELECT count() FROM r1"
+wait_for_join
 
-echo "-- the same after an insert that was refused for this reason"
+echo "-- the same after an insert that was refused for this reason, also if nobody reads the log"
 sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
 close_epoch 1
 expect TABLE_IS_READ_ONLY "INSERT INTO r1 VALUES (2)"
 expect TABLE_IS_READ_ONLY "SELECT count() FROM r1"
+sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+wait_for_join
 sql "SELECT count() FROM r2"
-
-sql "DROP TABLE r1 SYNC"
-sql "DROP TABLE r2 SYNC"

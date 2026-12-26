@@ -39,6 +39,7 @@ namespace FailPoints
 {
     extern const char smt_apply_log_pause_before_entry[];
     extern const char smt_position_write_lose_reply[];
+    extern const char smt_updater_pause[];
 }
 
 using namespace SharedMergeTree;
@@ -351,6 +352,7 @@ void SharedMergeTreePartsUpdater::handleClosedEpoch(const Joined & joined_)
 
 void SharedMergeTreePartsUpdater::run()
 {
+    FailPointInjection::pauseFailPoint(FailPoints::smt_updater_pause);
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreePartsUpdater::run");
     std::lock_guard apply_lock(apply_mutex);
 

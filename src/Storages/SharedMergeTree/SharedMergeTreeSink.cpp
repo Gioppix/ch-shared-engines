@@ -12,6 +12,7 @@
 #include <Common/ProfileEventsScope.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/IKeeper.h>
+#include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/logger_useful.h>
@@ -188,6 +189,13 @@ void SharedMergeTreeSink::finishDelayedParts()
     }
 }
 
+void SharedMergeTreeSink::throwEpochClosed(const SharedMergeTreeSession::Joined & joined, const String & part_name) const
+{
+    storage.updater->handleClosedEpoch(joined);
+    throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+        "The part {} was not inserted, because the replica has lost its epoch {}", part_name, joined.epoch.epoch);
+}
+
 Int64 SharedMergeTreeSink::commit(NewPart & new_part)
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSink::commit");
@@ -195,8 +203,19 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     auto & attempt = *new_part.attempt;
     const auto & joined = attempt.getJoined();
 
-    auto insert = joined.table->allocateInsert(
-        std::make_shared<ZooKeeperWithFaultInjection>(joined.keeper), joined.epoch, part->info.getPartitionId());
+    std::unique_ptr<SharedMergeTreeKeeper::Insert> insert;
+    try
+    {
+        insert = joined.table->allocateInsert(
+            std::make_shared<ZooKeeperWithFaultInjection>(joined.keeper), joined.epoch, part->info.getPartitionId());
+    }
+    catch (const zkutil::KeeperMultiException & e)
+    {
+        /// Each request checks the own epoch, so this is often the first one that finds it closed.
+        if (e.getPathForFirstFailedOp() == joined.table->epochPath(joined.epoch.epoch))
+            throwEpochClosed(joined, part->name);
+        throw;
+    }
 
     /// The level stays: with `optimize_on_insert` the engines that merge rows create parts of the level 1.
     part->info.min_block = insert->blockNumber();
@@ -279,11 +298,7 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
 
     const auto & refused = std::get<SharedMergeTreeKeeper::Refused>(result);
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Epoch)
-    {
-        storage.updater->handleClosedEpoch(joined);
-        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-            "The part {} was not inserted, because the replica has lost its epoch {}", part->name, joined.epoch.epoch);
-    }
+        throwEpochClosed(joined, part->name);
     throw Coordination::Exception(refused.code, "The part {} was not inserted, because Keeper has refused it at the path {}", part->name, refused.path);
 }
 
