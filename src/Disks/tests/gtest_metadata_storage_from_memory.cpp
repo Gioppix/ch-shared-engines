@@ -756,6 +756,40 @@ TEST_F(DiskObjectStorageOverMemoryMetadataTest, KeysAreChosenByPath)
     EXPECT_EQ(keys, 2u);
 }
 
+TEST_F(DiskObjectStorageOverMemoryMetadataTest, InlineLimitDependsOnPath)
+{
+    const String prefix = object_storage->getCommonKeyPrefix() + "/chosen/";
+    size_t keys = 0;
+    auto wrapped = disk->wrapWithMemoryMetadata(
+        [&](const std::string &) { return ObjectStorageKey::createAsAbsolute(prefix + std::to_string(keys++)); },
+        [](const std::string & path) -> size_t { return path.ends_with(".txt") ? std::numeric_limits<size_t>::max() : 1; });
+    auto memory = wrapped->getMetadataStorage();
+    wrapped->createDirectory("part");
+
+    const String long_content(100000, 'x');
+    auto write = [&](const String & path, const String & content, size_t inline_file_max_bytes)
+    {
+        WriteSettings settings;
+        settings.inline_file_max_bytes = inline_file_max_bytes;
+        auto buf = wrapped->writeFile(path, 4096, WriteMode::Rewrite, settings);
+        writeString(content, *buf);
+        buf->finalize();
+    };
+
+    write("part/columns.txt", long_content, 0);
+    write("part/empty.bin", "", 0);
+    EXPECT_EQ(keys, 0u);
+    EXPECT_EQ(memory->readInlineDataToString("part/columns.txt"), long_content);
+    EXPECT_EQ(memory->getFileSize("part/empty.bin"), 0u);
+
+    write("part/data.bin", "hello", 0);
+    EXPECT_EQ(keys, 1u);
+    /// The settings can still ask for more.
+    write("part/small.bin", "hello", 5);
+    EXPECT_EQ(keys, 1u);
+    EXPECT_EQ(countBlobs(), 1u);
+}
+
 TEST_F(DiskObjectStorageOverMemoryMetadataTest, OwnerOfKeysDeletesBlobs)
 {
     const String prefix = object_storage->getCommonKeyPrefix() + "/chosen/";

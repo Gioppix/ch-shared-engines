@@ -51,8 +51,11 @@ public:
     /// A shallow copy of this disk with a fresh writable in-memory metadata storage;
     /// everything else is shared, no background threads are started. The keys of new blobs come from
     /// `object_key_for_path`, or from the key generator of this disk if the function is empty.
+    /// Both functions are explained in `MetadataStorageFromMemory`.
     using ObjectKeyForPathFunction = std::function<ObjectStorageKey(const std::string & path)>;
-    DiskObjectStoragePtr wrapWithMemoryMetadata(ObjectKeyForPathFunction object_key_for_path = {});
+    using MaxInlineBytesForPathFunction = std::function<size_t(const std::string & path)>;
+    DiskObjectStoragePtr wrapWithMemoryMetadata(
+        ObjectKeyForPathFunction object_key_for_path = {}, MaxInlineBytesForPathFunction max_inline_bytes_for_path = {});
 
     DataSourceDescription getDataSourceDescription() const override;
 
