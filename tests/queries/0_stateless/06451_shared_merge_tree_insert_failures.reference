@@ -1,0 +1,34 @@
+-- the commit is lost before Keeper gets it
+(UNKNOWN_STATUS_OF_INSERT)
+1
+-- the reply is lost, but the rows are there on both replicas
+(UNKNOWN_STATUS_OF_INSERT)
+1
+5
+1
+5
+-- the next insert works, also after a new join
+1
+5
+7
+9
+-- an insert that fails before the commit leaves nothing behind
+(FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)
+(TOO_MANY_PARTS)
+4
+-- a file that is written twice: both objects belong to the part
+1
+-- an object that was not written: the part is refused and leaves nothing behind
+(CORRUPTED_DATA)
+0
+-- a part that cannot be opened: queries fail and name it, inserts and the position go on
+(FAULT_INJECTED)
+Cannot open the part 1_5_5_0
+r1	0	1
+r2	1	1
+11
+7
+7
+-- it works as soon as the part can be read
+7	13
+7
