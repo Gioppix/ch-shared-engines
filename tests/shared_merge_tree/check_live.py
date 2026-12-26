@@ -145,7 +145,7 @@ def run(k, bucket, endpoint, proxy):
     log1 = t + "/log/log-0000000001"
     create(log1, log(1) + "add: p_1_1_0\n" + source + "\n")
     log2 = t + "/log/log-0000000002"
-    create(log2, log(2) + f"remove: p_3_3_0\t{rem}\t1\t3\n")
+    create(log2, log(2) + f"remove: p_3_3_0\t{rem}\t1\t3\nvoid: p\t3\t3\n")
     for table in (t, u):
         transaction = k.transaction()
         transaction.create(table + "/block_numbers/p", (header + "base: 10\n").encode())
@@ -187,9 +187,16 @@ def run(k, bucket, endpoint, proxy):
     create(packed_log, insert)
     check("packed prefix")
     flip(packed_log, insert.replace("small files: a", "small files: z"), 1, "packed small files mismatch")
+    invalid_update = (
+        insert.replace("type: insert", "type: update")
+        .replace("-i4", "-u4")
+        .replace("/i4/", "/u4/")
+        .replace("p_3_3_0", "patch-a-p_3_3_0")
+    )
+    flip(packed_log, invalid_update, 2, "invalid patch part")
     flip(packed_log, log(2).replace("type: drop", "type: empty"), 1, "no addition")
     packed_drop = u + "/log/log-0000000002"
-    create(packed_drop, log(2) + f"remove: p_3_3_0\t{packed_uid}\t1\t3\n")
+    create(packed_drop, log(2) + f"remove: p_3_3_0\t{packed_uid}\t1\t3\nvoid: p\t3\t3\n")
     k.delete(u + "/parts/p_3_3_0")
     write(u + "/cleaning", f"uid: {packed_uid}\n")
     delete(packed_key)
@@ -205,6 +212,7 @@ def run(k, bucket, endpoint, proxy):
     k.delete(packed_drop)
     write(u + "/cleaning", "")
     check("healthy")
+    flip(t + "/detached/" + clone, copy.replace("p_2_2_0", "patch-a-p_2_2_0_2"), 2, "patch")
     extra = t + "/jobs/q"
     numbers = t + "/block_numbers/q"
     create(extra)
@@ -228,6 +236,13 @@ def run(k, bucket, endpoint, proxy):
     flip(job, mutation + "input: p_1_1_0\n", 2, "duplicate input")
     flip(job, mutation.replace("input: p_", "input: p.q_"), 2, "invalid 'p.q_1_1_0'")
     flip(job, mutation.replace("target: p_1_1_0_6", "target: p_1_1_0_0"), 2, "invalid mutation")
+    flip(job, mutation.replace("input: p_", "input: q_"), 2, "wrong mutate partition")
+    flip(job, mutation.replace("p_1_1_0_6", "p_1_1_1_6"), 2, "mutation changes level")
+    merge = mutation.replace("mutate", "merge").replace("p_1_1_0_6", "p_1_3_1") + "input: p_3_3_0\n"
+    write(job, merge)
+    check("merge across gap")
+    flip(job, merge.replace("input: p_3_3_0", "input: p_1_3_0"), 2, "unordered merge inputs")
+    flip(job, merge.replace("p_1_3_1", "p_1_2_1"), 2, "wrong merge range")
     k.delete(job)
     flip(t + "/cleaning", f"uid: {uid}\n" * 2, 2, "duplicate uid")
     flip(t + "/format", "layout version: 1\nx-bad-: text\n", 2, "invalid 'x-bad-'")
@@ -360,7 +375,7 @@ def run(k, bucket, endpoint, proxy):
         raise RuntimeError("missed concurrent change")
     check("restored again")
     old = "7" * 32 + "-i7"
-    write(log2, log(2) + f"remove: p_3_3_0\t{rem}\t1\t3\t{old}\t{a}\t2\t8\n")
+    write(log2, log(2) + f"remove: p_3_3_0\t{rem}\t1\t3\t{old}\t{a}\t2\t8\nvoid: p\t3\t3\n")
     ref2 = root + "/refs/" + old + "/" + rem
     create(t + "/retired/" + old, f"uid: {old}\nname: p_4_4_0\nown blobs: 2\nown bytes: 8\n")
     create(ref2, f"incarnation: {a}\nT: {t}\nown blobs: 2\nown bytes: 8\n")
