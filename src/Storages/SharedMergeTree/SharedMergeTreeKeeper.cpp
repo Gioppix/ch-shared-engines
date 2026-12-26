@@ -600,6 +600,9 @@ Requests SharedMergeTreeKeeper::prepareJoin(
         throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "This table no longer owns replica {}", record.replica);
     if (mode == JoinMode::Create && previous && !own_name)
         throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "Replica {} belongs to another table or server", record.replica);
+    if (mode == JoinMode::TakeOverInactive && inactive_cversion && previous
+        && (!close_previous || close_previous->closed != previous->epoch))
+        throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "Replica {} changed while waiting for it to reconnect", record.replica);
 
     auto state = readEpoch(keeper, tablePath(), record.replica, previous ? &*previous : nullptr);
     if ((previous && previous->epoch == owner.epoch) || std::ranges::contains(state.compacted.epochs, owner.epoch))

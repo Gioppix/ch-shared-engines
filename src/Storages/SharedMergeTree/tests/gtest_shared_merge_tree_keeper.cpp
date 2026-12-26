@@ -288,6 +288,21 @@ TEST_F(SharedMergeTreeKeeperTest, DowngradeCanTakeOverNewerServer)
     EXPECT_EQ(parseRecord<Epoch>(zk->get(table.epochPath(next.epoch))).supported_layout, 1);
 }
 
+TEST_F(SharedMergeTreeKeeperTest, InactivityIsSpecificToAnEpoch)
+{
+    const auto before = epochChildVersion();
+    closeForCleanup();
+    auto next = owner;
+    next.epoch = table.newEpoch();
+    auto close = closeEntry(next.epoch);
+    close.closed = table.newEpoch();
+    EXPECT_THROW(table.join(*zk, next, record, JoinMode::TakeOverInactive, &close, before), Exception);
+    EXPECT_EQ(zk->get(table.replicaPath("r1")), serializeRecord(owner));
+    close.closed = owner.epoch;
+    table.join(*zk, next, record, JoinMode::TakeOverInactive, &close, before);
+    EXPECT_TRUE(zk->exists(table.activePath(next.epoch)));
+}
+
 TEST_F(SharedMergeTreeKeeperTest, GuardAncestorsInCreate)
 {
     for (const auto * path : {"/smt", "/smt/nested", "/x/format", "/x/table-old/a", "/dropping-a", "/recovering-b", "/abandoning-c"})
