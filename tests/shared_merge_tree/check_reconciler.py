@@ -13,6 +13,11 @@ from records import lines, part_range, read_log, read_manifest, read_part, read_
 ROOT = "/root"
 INC = "a" * 32
 EPOCH = "b" * 32
+CREATOR = "c" * 32
+CREATE = (
+    f"type: create\nepoch: {CREATOR}\nid: {CREATOR}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\n"
+    "metadata: schema\ncolumns: a UInt64\nmetadata version: 0\n"
+)
 UID = f"{EPOCH}-i0"
 BLOB = f"00/{INC}/{EPOCH}/i0/0"
 TABLE = f"recovery/{INC}/table"
@@ -54,6 +59,22 @@ class RecordTest(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 record(lines(data), {"rows": 1})
         self.assertEqual(record(lines(encode("x-extra: test\nrows: 1\n")), {"rows": 1})["rows"], "1")
+
+    def test_escaped_fields(self):
+        raw = b"\b\f\n\r\t\0\\'\x01\x7f\xff"
+        escaped = rb"\b\f\n\r\t\0\\\'" + raw[-3:]
+        data = b"format version: 1\nx-extra: a\t" + escaped + b"\nfile: " + escaped + b"\n"
+        fields = record(lines(data), {"file": 1})
+        self.assertEqual(fields["file"].encode(errors="surrogateescape"), raw)
+        for key in ("file", "x-extra"):
+            for value in ("\b", "\f", "'", "\\x01", "\\v", "\\\\'"):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    record(lines(encode(f"{key}: {value}\n")), {}, {"file": 1})
+
+    def test_creation_fence_id(self):
+        read_log(encode(CREATE), 0)
+        with self.assertRaisesRegex(ValueError, "creation fence"):
+            read_log(encode(CREATE.replace("-f0", "-f1")), 0)
 
     def test_invalid_part(self):
         dep = f"dep: {EPOCH}-i5\t{INC}\t1\t4\n"
@@ -130,7 +151,7 @@ class RecordTest(unittest.TestCase):
             entry("empty", identity=INC + "-f1"),
             entry("empty").replace(EPOCH.encode(), b"invalid"),
             entry("alter"),
-            entry("create", "metadata: x\ncolumns: y\nmetadata version: 0\n"),
+            encode(CREATE),
             entry("insert", "", UID),
             entry("insert", add, EPOCH + "-i1"),
             entry("insert", add[:-1], UID),
@@ -295,15 +316,18 @@ class AuditTest(unittest.TestCase):
         def exists(path):
             if ("/dropping-" in path or "/table-" in path) and path not in self.nodes:
                 return None
-            if path.endswith("/active") != (path == inverted):
+            if (path.endswith("/active") or path.startswith("/root/creating/")) != (path == inverted):
                 return ephemeral
             return later if path == late_join else stat
 
         client = Mock()
-        client.get.side_effect = lambda path: (encode(self.nodes[path]), exists(path))
+        client.get.side_effect = lambda path: (
+            self.nodes[path] if path.startswith("/root/creating/") else encode(self.nodes[path]),
+            exists(path),
+        )
         client.get_children.side_effect = lambda path, include_data: (
             [key.rsplit("/", 1)[1] for key in self.nodes if key.rsplit("/", 1)[0] == path],
-            stat,
+            exists(path),
         )
         client.exists.side_effect = exists
         bucket = Mock(bucket="b")
@@ -319,6 +343,23 @@ class AuditTest(unittest.TestCase):
 
     def test_match(self):
         self.assertEqual(self.audit(), (0, ""))
+
+    def test_creation_fence(self):
+        parent = "/root/creating"
+        path = f"{parent}/create-0000000000"
+        with self.assertRaisesRegex(ValueError, "wrong Keeper lifetime"):
+            self.audit(inverted=parent)
+        self.nodes[path] = b""
+        self.assertEqual(self.audit(), (0, ""))
+        with self.assertRaisesRegex(ValueError, "wrong Keeper lifetime"):
+            self.audit(inverted=path)
+        self.nodes[path] = b"extra"
+        with self.assertRaisesRegex(ValueError, "nonempty creation fence"):
+            self.audit()
+        self.nodes.pop(path)
+        for bad in ("log-0000000000", "create-0", "create-00000000000"):
+            with patch.dict(self.nodes, {f"{parent}/{bad}": b""}), self.assertRaises(ValueError):
+                self.audit()
         with self.assertRaisesRegex(ValueError, "inventory changed"):
             self.audit(changed=True)
 
@@ -571,10 +612,8 @@ class AuditTest(unittest.TestCase):
     def test_initial_position(self):
         self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 0\napplied: -1\nresolved: 0\t0\t0\t0\n"
         self.assertEqual(self.audit(), (0, ""))
-        self.nodes["/t/log/log-0000000000"] = (
-            f"type: create\nepoch: {EPOCH}\nid: {EPOCH}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\n"
-            "metadata: schema\ncolumns: a UInt64\nmetadata version: 0\n"
-        )
+        self.nodes["/t/log/log-0000000000"] = CREATE
+        self.nodes[f"/t/closed_epochs/{CREATOR}"] = "created: 1\n"
         self.assertEqual(self.audit(), (0, ""))
 
     def test_registry(self):
@@ -763,10 +802,8 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(), (0, ""))
 
     def test_complete_log(self):
-        self.nodes["/t/log/log-0000000000"] = (
-            f"type: create\nepoch: {EPOCH}\nid: {EPOCH}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\n"
-            "metadata: schema\ncolumns: a UInt64\nmetadata version: 0\n"
-        )
+        self.nodes["/t/log/log-0000000000"] = CREATE
+        self.nodes[f"/t/closed_epochs/{CREATOR}"] = "created: 1\n"
         self.assertEqual(self.audit(), (0, ""))
         self.nodes["/t/log/log-0000000001"] = (
             f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
@@ -780,14 +817,12 @@ class AuditTest(unittest.TestCase):
         self.assertIn("no addition", self.audit()[1])
 
     def test_log_author(self):
-        author = "c" * 32
         create = "/t/log/log-0000000000"
-        self.nodes[create] = (
-            f"type: create\nepoch: {author}\nid: {author}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\n"
-            "metadata: schema\ncolumns: a UInt64\nmetadata version: 0\n"
-        )
+        self.nodes[create] = CREATE.replace(CREATOR, EPOCH)
+        self.assertIn("open creation epoch", self.audit()[1])
+        self.nodes[create] = CREATE
         self.assertIn("unknown log author", self.audit()[1])
-        self.nodes["/t/closed_epochs"] = f"epoch: {author}\n"
+        self.nodes["/t/closed_epochs"] = f"epoch: {CREATOR}\n"
         self.assertEqual(self.audit(), (0, ""))
         closer = "d" * 32
         self.nodes["/t/log/log-0000000002"] = (

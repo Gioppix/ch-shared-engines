@@ -104,6 +104,7 @@ def run(k, bucket, endpoint, proxy):
         k.set(path, original)
 
     create(root + "/id", f"root id: {rid}\n")
+    create(root + "/creating")
     create(root + "/dropped_tables")
     create(root + "/refs")
     marker(a, t)
@@ -156,6 +157,14 @@ def run(k, bucket, endpoint, proxy):
     packed_log = u + "/log/log-0000000001"
     check("missing creator", 1, "unknown log author")
     create(u + "/closed_epochs/" + creator, "created: 1\n")
+    fence = k.create(root + "/creating/create-", ephemeral=True, sequence=True)
+    check("creation fence")
+    k.set(fence, b"extra")
+    check("fence with data", 2, "nonempty creation fence")
+    k.delete(fence)
+    k.create(fence)
+    check("persistent fence", 2, "wrong Keeper lifetime")
+    k.delete(fence)
     put(packed_key, b"abc")
     create(u + "/closed_epochs/" + epoch, "created: 1\n")
     create(u + "/parts/p_3_3_0", packed)

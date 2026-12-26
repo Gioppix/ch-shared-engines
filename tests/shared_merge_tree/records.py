@@ -48,7 +48,9 @@ def unescape(value):
         require(code in ESCAPES, f"invalid escape {m[0]!r}")
         return ESCAPES[code]
 
-    return re.sub(r"\\(.?)", decode, value)
+    # Match the raw bytes that `writeEscapedString` would have escaped
+    # as well. They have no escape code and fail the check above.
+    return re.sub(r"\\(.?)|[\b\f\r\0']", decode, value)
 
 
 def lines(data):
@@ -57,12 +59,11 @@ def lines(data):
     header, *body = data[:-1].decode(errors="surrogateescape").split("\n")
     require(header == "format version: 1", f"invalid header {header!r}")
     for line in body:
-        require("\r" not in line and "\0" not in line, f"invalid line {line!r}")
         if not line:
             yield None
             continue
         key, sep, raw = line.partition(": ")
-        require(sep and key, f"invalid line {line!r}")
+        require(sep and key and not re.search(r"[\b\f\r\t\0]", key), f"invalid line {line!r}")
         yield key, tuple(unescape(field) for field in raw.split("\t"))
 
 
@@ -283,6 +284,8 @@ def read_log(data, sequence):
     kind = fields["type"]
     require(kind in LOG_KEYS and fields.keys() - common.keys() <= LOG_KEYS[kind], f"invalid log entry {kind}")
     require((sequence == 0) == (kind == "create"), f"unexpected {kind} at {sequence}")
+    if kind == "create":
+        require(fields["id"] == fields["epoch"] + "-f0", "invalid creation fence")
     if kind in {"create", "alter"}:
         require(LOG_KEYS["create"] <= fields.keys(), f"missing schema in {kind}")
     if kind in {"insert", "update", "attach", "merge", "mutate"}:

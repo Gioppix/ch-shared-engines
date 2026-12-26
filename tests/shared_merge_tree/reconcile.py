@@ -55,6 +55,7 @@ class KeeperSnapshot:
     def children(self, path):
         names, stat = self.client.get_children(path, include_data=True)
         self.remember(path, stat)
+        require(stat.ephemeralOwner == 0, f"wrong Keeper lifetime for {path}")
         return sorted(names)
 
     def created_after_update(self, path, other):
@@ -126,10 +127,10 @@ def owner_of(key):
     return incarnation, f"{epoch}-{suffix}", number(index), int(shard, 16)
 
 
-def log_sequence(name):
-    (suffix,) = match(r"log-([0-9]{10,19})", name)
+def sequence(name, kind):
+    (suffix,) = match(rf"{kind}-([0-9]{{10,19}})", name)
     seq = int(suffix)
-    require(seq < 1 << 63 and suffix == f"{seq:010d}", f"invalid log sequence {name}")
+    require(seq < 1 << 63 and suffix == f"{seq:010d}", f"invalid {kind} sequence {name}")
     return seq
 
 
@@ -162,6 +163,11 @@ class Audit:
     def registry(self):
         self.root_id = self.k.fields(f"{self.k.root}/id", {"root id": 1})["root id"]
         match(HEX, self.root_id)
+        creating = f"{self.k.root}/creating"
+        for name in self.k.children(creating):
+            sequence(name, "create")
+            path = f"{creating}/{name}"
+            require(self.k.get(path, ephemeral=True) == b"", f"nonempty creation fence {path}")
         for kind in ("tables", "dropped_tables"):
             path = f"{self.k.root}/{kind}"
             for inc in self.k.children(path):
@@ -344,11 +350,13 @@ class Audit:
         positions, in_use, closed = self.positions(inc, table)
         entries = {}
         for name in self.k.children(f"{table}/log"):
-            seq = log_sequence(name)
+            seq = sequence(name, "log")
             path = f"{table}/log/{name}"
             entry = read_log(self.k.get(path), seq)
             if entry.epoch not in self.epochs[inc]:
                 self.errors.append(f"unknown log author {entry.epoch} in {path}")
+            elif seq == 0 and entry.epoch not in closed:
+                self.errors.append(f"open creation epoch {entry.epoch} in {path}")
             if entry.closed is not None and entry.closed not in closed:
                 self.errors.append(f"missing closure for {entry.closed} in {path}")
             entries[seq] = entry
