@@ -319,6 +319,8 @@ class LogEntry(NamedTuple):
     epoch: str
     closed: str | None
     from_detached: set[str]
+    tokens: set[str]
+    voids: list[tuple[str, int, int]]
 
 
 def check_ranges(kind, additions, removals, voids):
@@ -330,6 +332,12 @@ def check_ranges(kind, additions, removals, voids):
         return {part.uid for part in removals}
     if kind not in {"detach", "replace", "move out", "drop"}:
         return set()
+    if kind == "drop" and not voids:
+        if any(part.info.patch for part in removals):
+            require(all(part.info.patch for part in removals), "mixed drop of live and detached parts")
+            return set()
+        require(all(part.uid[33] == "c" for part in removals), "invalid detached uid")
+        return {part.uid for part in removals}
 
     # A single range must cover the whole removal. Among ranges that
     # start early enough only the largest end matters.
@@ -339,7 +347,6 @@ def check_ranges(kind, additions, removals, voids):
     for ranges in by_partition.values():
         ranges.sort(reverse=True)
     ends = defaultdict(lambda: -1)
-    detached = set()
     for part in sorted(removals, key=lambda x: x.info):
         p = part.info
         if p.patch:
@@ -347,10 +354,8 @@ def check_ranges(kind, additions, removals, voids):
         ranges = by_partition[p.partition]
         while ranges and ranges[-1][0] <= p.first:
             ends[p.partition] = max(ends[p.partition], ranges.pop()[1])
-        if ends[p.partition] < p.last:
-            require(kind == "drop" and part.uid[33] == "c", f"missing void for {part.name}")
-            detached.add(part.uid)
-    return detached
+        require(ends[p.partition] >= p.last, f"missing void for {part.name}")
+    return set()
 
 
 def read_log(data, sequence):
@@ -430,4 +435,7 @@ def read_log(data, sequence):
     for part in removals:
         if part.uid not in from_detached:
             part.check_live()
-    return LogEntry(additions, detached, removals, fields["epoch"], fields.get("closed"), from_detached)
+    tokens = {token for (token,) in fields["token"]}
+    return LogEntry(
+        additions, detached, removals, fields["epoch"], fields.get("closed"), from_detached, tokens, voids
+    )

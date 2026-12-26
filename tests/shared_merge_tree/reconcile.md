@@ -71,6 +71,16 @@ The prefix `patch-` identifies a patch part. In every part record, including rem
 
 Each list of closed epochs, cleaned identifiers, features, job inputs, pinned entries, tokens or forgotten mutations must have distinct members in its own record. Void ranges can repeat or overlap. Extension keys must match `x-[a-z0-9]([a-z0-9 -]*[a-z0-9])?` and their fields follow the same escaping rules as known fields.
 
+## Deduplication tokens
+
+The checker reads every remaining node under `deduplication_hashes`. A token identifies an insert in the same incarnation, with a regular part at level 0 or 1, no mutation and one block equal to the recorded block number. Replacing a void token requires removing and creating the node. A later write to it changes `mzxid` and fails the audit.
+
+If the insert is still in the log, the checker compares the part name, uid, token and creation transaction id. A later retained insert using the same hash rules out the older owner. A surviving original part must have been created in the same Keeper transaction as the token. A token can expire while its insert is still in the log. It can also outlive both the part and the log entry.
+
+For a trimmed insert the token's creation transaction must fit in a gap in the retained log after any earlier use of the hash and before any retained removal or closure of its author. Entry zero can only be a table creation. Each insert takes one log slot. Several tokens of one asynchronous insert must agree on the part and transaction. Two insert uids cannot claim the same transaction, name or block.
+
+An open epoch gives a lower bound on token creation. An individual closure gives an upper bound even after trimming. The compacted list does not give a per-epoch creation id. If one or more retained log entries voided a block with a surviving token, the token must predate the first such entry and the current void ranges must still cover the block. This holds even when a merge changed the uid before the drop. The ranges can merge or overlap. A gap cannot prove what the missing insert contained. Establishing which retries succeeded, and whether a token should have expired, requires the operation history.
+
 ## Scope
 
 [records.py](records.py) implements the version 1 records needed for the audit independently of the engine. Recovery must be `off` and there are no optional table features. A reference across tables fails the audit. Every assigned blob number counts, even when a file was rewritten and the earlier object no longer occurs in the manifest. Only the exact retired or removed uids listed in `cleaning` may be partly deleted. References and undrained log entries still protect their objects.
@@ -81,6 +91,6 @@ When the log is complete from entry zero, every recorded part and removal must h
 
 Live parts of the same partition must have disjoint ranges. A merge can span a void block. Neither endpoint of a live part may be void, even for zero rows. Patch partitions have no void ranges. Checking row membership inside a wider range needs the row history.
 
-For `detach`, `replace`, `move out` and `drop`, each removed regular part must fit in one void range of its partition. The exception is `DROP DETACHED`. Its source must be a clone, with a uid of kind `c`. When the log still contains the original addition, the audit checks whether the removed part came from `parts` or `detached`. Without that entry a clone's uid alone cannot establish its origin.
+For `detach`, `replace`, `move out` and a `drop` with void lines, each removed regular part must fit in one void range of its partition, including live clones. A `drop` without void lines removes either live patch parts or detached clones. A single `drop` cannot mix the two sources. If the original addition is retained, it must agree with the source of the removal.
 
-The checker compares two S3 inventories and rechecks the creation, data and child transaction ids and child versions of the Keeper nodes it read. This detects changes during an audit but cannot create an atomic cross-service snapshot. The audit excludes deduplication tokens, mutation state and empty `refs/<owner>` directories. Bulk data checksums, row history and recovery after loss of Keeper require separate tests. A successful audit cannot rule out a transient missing blob that was restored before inspection.
+The checker compares two S3 inventories and rechecks the creation, data and child transaction ids and child versions of the Keeper nodes it read. This detects changes during an audit but cannot create an atomic cross-service snapshot. The audit excludes mutation state and empty `refs/<owner>` directories. Bulk data checksums, row history and recovery after loss of Keeper require separate tests. A successful audit cannot rule out a transient missing blob that was restored before inspection.
