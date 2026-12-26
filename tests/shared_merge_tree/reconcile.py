@@ -161,6 +161,7 @@ class Bucket:
 
 def owner_of(key):
     shard, incarnation, epoch, suffix, index = match(KEY, key)
+    number(suffix[1:])
     return incarnation, f"{epoch}-{suffix}", number(index), int(shard, 16)
 
 
@@ -182,13 +183,21 @@ def validate_path(path):
 
 
 class Audit:
-    def __init__(self, keeper, bucket, endpoints, prefix, gc_seconds, allow_waiting=False):
+    def __init__(
+        self, keeper, bucket, endpoints, prefix, gc_seconds, allow_waiting=False, expect_retained_drops=False
+    ):
+        require(
+            not expect_retained_drops or (gc_seconds == 0 and not allow_waiting),
+            "expected retention requires zero GC interval and no waiting incarnations",
+        )
         self.k = keeper
         self.bucket = bucket
         self.endpoints = endpoints
         self.prefix = prefix
         self.gc_seconds = gc_seconds
         self.allow_waiting = allow_waiting
+        self.expect_retained_drops = expect_retained_drops
+        self.retained = {}
         self.tables = {}
         self.dropped = {}
         self.reclaimable = {}
@@ -811,6 +820,7 @@ class Audit:
         data = set()
         other_objects = set()
         refs = {owner for owner, _ in self.refs}
+        live_epochs = set().union(*self.epochs.values()) if self.retained else set()
         for path, (size, modified, _) in self.objects.items():
             key = path.removeprefix(self.prefix)
             timestamp = modified.timestamp()
@@ -829,6 +839,9 @@ class Audit:
                         self.errors.append(f"unknown epoch {inc}/{uid[:32]} for {path}")
                         continue
                     if inc in self.shards and shard == self.shard(inc, uid):
+                        if inc in self.retained and uid[:32] not in live_epochs:
+                            self.retained[inc].append(path)
+                            continue
                         if inc in self.dropped:
                             timestamp = max(timestamp, self.dropped[inc])
                         if inc in self.unregistered:
@@ -882,6 +895,11 @@ class Audit:
                 require(self.k.missing(dropping), f"unfinished table drop {dropping}")
                 if not self.k.missing(f"{table}/table-{inc}"):
                     self.errors.append(f"live marker for dropped incarnation {inc} in {table}")
+                elif self.expect_retained_drops:
+                    if key in self.objects:
+                        self.retained[inc] = [key]
+                    else:
+                        self.errors.append(f"missing table marker {key}")
             else:
                 self.read_table(inc, table)
                 if key not in self.objects:
@@ -890,6 +908,15 @@ class Audit:
         self.check_keys(uploads)
         require((self.objects, uploads) == self.bucket.inventory(), "object inventory changed during audit")
         self.k.verify()
+        if self.expect_retained_drops:
+            count = total = 0
+            for inc, paths in sorted(self.retained.items()):
+                for path in sorted(paths):
+                    size = self.objects[path][0]
+                    print(f"not deleted {inc} {path} bytes={size}")
+                    count += 1
+                    total += size
+            print(f"retained incarnations={len(self.retained)} objects={count} bytes={total}")
         print(
             f"tables={len(self.tables)} parts={len(self.parts)} refs={len(self.refs)} "
             f"objects={len(self.objects)} uploads={len(uploads)} errors={len(self.errors)}"
@@ -907,6 +934,11 @@ def main():
     parser.add_argument(
         "--allow-waiting", action="store_true", help="allow unregistered markers without a Keeper table"
     )
+    parser.add_argument(
+        "--expect-retained-drops",
+        action="store_true",
+        help="expect dropped tables to retain their markers and data",
+    )
     args = parser.parse_args()
     require(args.gc_seconds >= 0, "negative GC interval")
     validate_path(args.root)
@@ -919,7 +951,9 @@ def main():
         client.start(timeout=10)
         keeper = KeeperSnapshot(client, args.root)
         bucket = Bucket(endpoint, os.environ["SMT_BUCKET"])
-        return Audit(keeper, bucket, endpoints, prefix, args.gc_seconds, args.allow_waiting).run()
+        return Audit(
+            keeper, bucket, endpoints, prefix, args.gc_seconds, args.allow_waiting, args.expect_retained_drops
+        ).run()
     finally:
         client.stop()
         client.close()

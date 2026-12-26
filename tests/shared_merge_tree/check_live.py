@@ -92,12 +92,13 @@ def run(k, bucket, endpoint, proxy):
         assert status == code and contains in text, (label, code, status, text)
         print(label, status, flush=True)
 
-    def cli(code):
+    def cli(code, *args):
         result = subprocess.run(
-            [sys.executable, Path(__file__).with_name("reconcile.py")], capture_output=True, text=True
+            [sys.executable, Path(__file__).with_name("reconcile.py"), *args], capture_output=True, text=True
         )
         assert result.returncode == code, (code, result.stdout, result.stderr)
         print("cli", code)
+        return result.stdout
 
     def flip(path, contents, code, message):
         original = k.get(path)[0]
@@ -411,7 +412,16 @@ def run(k, bucket, endpoint, proxy):
     )
     put(wrong, b"123")
     check("unreferenced dropped uid", 1, "orphan")
+    assert f"orphan {prefix}{wrong}" in cli(1, "--expect-retained-drops")
     delete(wrong)
+    retained = key(c, "6" * 32 + "-i9")
+    put(retained, b"123")
+    check("retained blob without opt-in", 1, "orphan")
+    report = cli(0, "--expect-retained-drops")
+    assert f"not deleted {c} {prefix}{retained} bytes=3\n" in report
+    assert f"not deleted {c} {prefix}recovery/{c}/table bytes=" in report
+    assert "retained incarnations=1 objects=2 bytes=" in report
+    delete(retained)
     stale = KeeperSnapshot(k, root)
     stale.get(t + "/table-" + a)
     k.set(t + "/table-" + a, original)
