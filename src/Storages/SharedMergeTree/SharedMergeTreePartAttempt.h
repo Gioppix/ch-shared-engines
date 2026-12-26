@@ -29,6 +29,8 @@ public:
 
     /// Every object belongs to an attempt, so this throws outside of the directories of open attempts.
     ObjectStorageKey createKey(const std::string & path);
+    /// The files that are needed to open a part get no objects of their own. They go into its manifest.
+    static size_t getMaxInlineBytes(const std::string & path);
 
 private:
     friend class SharedMergeTreePartAttempt;
@@ -46,6 +48,8 @@ private:
     /// Returns false if another new part uses the directory.
     bool tryAdd(const String & directory, const WriterPtr & writer);
     void remove(const String & directory);
+    String createKey(Writer & writer);
+    String createKeyUnlocked(Writer & writer);
     VectorWithMemoryTracking<String> getKeys(const Writer & writer) const;
 
     const String table_directory;
@@ -73,7 +77,7 @@ public:
     /// The part belongs to this epoch and cannot be committed under another one.
     const SharedMergeTreeSession::Joined & getJoined() const { return *joined; }
 
-    /// The record of the finished part under its final name.
+    /// The record of the finished part under its final name. For a part with full storage, this writes the manifest.
     SharedMergeTree::PartRecord makeRecord(const IMergeTreeDataPart & part) const;
 
     /// Directly before the request is sent. From here on nothing is deleted, unless `discard` is called.
@@ -88,6 +92,8 @@ private:
         std::shared_ptr<SharedMergeTreePartDirectories> directories_, DiskObjectStoragePtr disk_,
         SharedMergeTreeSession::JoinedPtr joined_, char kind, const String & directory, std::function<void()> on_discard_, LoggerPtr log_,
         SharedMergeTreePartDirectories::WriterPtr writer_);
+
+    void writeManifest(const SharedMergeTree::Manifest & manifest, SharedMergeTree::PartRecord & record) const;
 
     enum class State
     {

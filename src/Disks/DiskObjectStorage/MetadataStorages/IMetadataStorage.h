@@ -201,6 +201,12 @@ public:
     /// (see `WriteSettings::inline_file_max_bytes`).
     [[nodiscard]] virtual bool supportsInlineData() const { return false; }
 
+    /// The largest size at which a new file at `path` is stored inline.
+    [[nodiscard]] virtual size_t getMaxInlineBytes(const std::string & /* path */, const WriteSettings & settings) const
+    {
+        return supportsInlineData() ? settings.inline_file_max_bytes : 0;
+    }
+
     /// Returns true if underlying blob ids generator uses random.
     [[nodiscard]] virtual bool areBlobPathsRandom() const = 0;
 

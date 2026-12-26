@@ -9325,9 +9325,7 @@ MergeTreeDataPartFormat MergeTreeData::choosePartFormat(
 
     /// TODO(unique-key): support Packed storage; SSTIndexWriter needs Full parts.
     auto storage_type = PartStorageType::Full;
-    if (!canUseFullPartStorage())
-        storage_type = PartStorageType::Packed;
-    else if (!hasUniqueKey()
+    if (!hasUniqueKey()
         && satisfies(getMinBytesForFullPartStorage(*this, *settings), (*settings)[MergeTreeSetting::min_rows_for_full_part_storage], (*settings)[MergeTreeSetting::min_level_for_full_part_storage]))
         storage_type = PartStorageType::Packed;
 
