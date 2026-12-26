@@ -16,7 +16,6 @@ from botocore.config import Config
 from kazoo.client import KazooClient
 
 from records import (
-    FENCE,
     HEX,
     KEY,
     UID,
@@ -86,13 +85,18 @@ class Bucket:
             truncated = True
             for page in self.client.get_paginator(op).paginate(Bucket=self.bucket):
                 truncated = page["IsTruncated"]
-                for item in page.get(group, []):
+                entries = page.get(group, [])
+                if group == "Contents":
+                    require(page["KeyCount"] == len(entries), f"partial {op} page")
+                for item in entries:
                     key = item["Key"]
                     if group == "Contents":
                         require(key not in objects, f"duplicate object {key}")
                         objects[key] = (item["Size"], item["LastModified"], item["ETag"])
                     else:
-                        uploads[(key, item["UploadId"])] = item["Initiated"]
+                        upload = (key, item["UploadId"])
+                        require(upload not in uploads, f"duplicate upload {key}")
+                        uploads[upload] = item["Initiated"]
             require(not truncated, f"incomplete {op}")
         return objects, uploads
 
@@ -100,18 +104,6 @@ class Bucket:
 def owner_of(key):
     shard, incarnation, epoch, suffix, index = match(KEY, key)
     return incarnation, f"{epoch}-{suffix}", number(index), int(shard, 16)
-
-
-def metadata_key(key):
-    recovery = (
-        r"table|dropped|disabled-[0-9]{10}|claim-[0-9]+(?:-aborted)?|segment-[^/]+"
-        r"|base-[0-9]{10}-[0-9]{20}-[^/]+|delta-[0-9]{10}-[0-9]{20}-[0-9]{20}-[^/]+"
-    )
-    return re.fullmatch(
-        rf"recovery/{HEX}/({recovery})|recovery_cross/{HEX}/(closed|cut|op-{FENCE})"
-        rf"|recovery_index/[0-9a-f]{{8}}/{HEX}",
-        key,
-    )
 
 
 class Audit:
@@ -129,7 +121,6 @@ class Audit:
         self.refs = {}
         self.dropped_owners = {}
         self.root_ids = {}
-        self.successors = {}
         self.errors = []
 
     def identity(self, inc, fields):
@@ -162,7 +153,6 @@ class Audit:
                         ),
                         1,
                     ),
-                    {"successor": 1} if kind == "dropped" else {},
                 )
                 require(fields["T"].startswith("/") and not fields["T"].endswith("/"), "invalid Keeper path")
                 require(
@@ -175,11 +165,7 @@ class Audit:
                 require(fields["incarnation"] == inc, f"wrong registry incarnation {inc}")
                 match(HEX, fields["root id"])
                 self.root_ids[inc] = fields["root id"]
-                if "successor" in fields:
-                    match(HEX, fields["successor"])
-                    self.successors[inc] = fields["successor"]
-                else:
-                    require(self.root_ids[inc] == self.root_id, f"registry identity mismatch {inc}")
+                require(self.root_ids[inc] == self.root_id, f"registry identity mismatch {inc}")
                 self.tables[inc] = fields["T"]
                 self.shards[inc] = number(fields["shards"])
                 require(1 <= self.shards[inc] <= 256, "invalid shard count")
@@ -206,17 +192,15 @@ class Audit:
             fields = self.k.fields(
                 f"{table}/epochs/{epoch}/position", {"applied": 1, "resolved": 4}, repeated={"in use": 1}
             )
-            positions.append(number(fields["applied"]))
+            positions.append(-1 if fields["applied"] == "-1" else number(fields["applied"], 63))
             for value in fields["resolved"]:
                 number(value)
             for (seq,) in fields["in use"]:
-                in_use.add(number(seq))
+                in_use.add(number(seq, 63))
         recovery = self.k.fields(f"{table}/recovery", {"generation": 1, "state": 1, "position": 1})
-        require(recovery["state"] in {"off", "starting", "on", "stopping"}, "invalid recovery state")
-        number(recovery["generation"])
-        position = number(recovery["position"])
-        if recovery["state"] == "on":
-            positions.append(position)
+        require(
+            recovery == {"generation": "0", "state": "off", "position": "0"}, f"unsupported recovery mode {table}"
+        )
         return positions, in_use
 
     def read_table(self, inc, table):
@@ -224,6 +208,8 @@ class Audit:
             f"{table}/table-{inc}", dict.fromkeys(("incarnation", "root", "root id", "shards"), 1)
         )
         self.identity(inc, marker)
+        layout = self.k.fields(f"{table}/format", {"layout version": 1}, repeated={"feature": 1})
+        require(layout["layout version"] == "1" and not layout["feature"], f"unsupported table format {table}")
         cleaning = self.k.fields(f"{table}/cleaning", {}, repeated={"uid": 1})
         for (uid,) in cleaning["uid"]:
             match(UID, uid)
@@ -241,9 +227,9 @@ class Audit:
                     ranges[partition].append((start, end, name))
         for partition in self.k.children(f"{table}/block_numbers"):
             fields = self.k.fields(f"{table}/block_numbers/{partition}", {"base": 1}, repeated={"void": 2})
-            number(fields["base"])
+            number(fields["base"], 63)
             for start, end in fields["void"]:
-                require(number(start) <= number(end), "invalid void range")
+                require(number(start, 63) <= number(end, 63), "invalid void range")
                 ranges[partition].append((int(start), int(end), "void"))
         for intervals in ranges.values():
             intervals.sort()
@@ -255,8 +241,9 @@ class Audit:
         entries = {}
         for name in self.k.children(f"{table}/log"):
             (suffix,) = match(r"log-([0-9]{10})", name)
-            entries[int(suffix)] = read_log(self.k.get(f"{table}/log/{name}"))
-        head = max(entries, default=0)
+            entries[int(suffix)] = read_log(self.k.get(f"{table}/log/{name}"), int(suffix))
+        require(entries, f"missing log head for {table}")
+        head = max(entries)
         require(max(positions, default=0) <= head, f"position above head in {table}")
         low = min(positions, default=head)
         if sum(seq > low for seq in entries) != head - low:
@@ -296,7 +283,7 @@ class Audit:
                 if owner in self.parts:
                     if source != self.parts[owner][0] or count != self.parts[owner][2].count:
                         self.errors.append(f"wrong owner incarnation or count {source} for {owner}")
-                elif source in self.dropped:
+                elif source in self.dropped or source in self.waiting:
                     require(
                         self.dropped_owners.setdefault((source, owner), count) == count,
                         f"conflicting counts for {owner}",
@@ -357,69 +344,60 @@ class Audit:
     def orphan(self, key, timestamp):
         age = time.time() - timestamp.timestamp()
         message = f"orphan {key} age={age:.1f}s"
-        if self.gc_seconds == 0 or age > self.gc_seconds:
+        if self.gc_seconds == 0 or age > self.gc_seconds or age < 0:
             self.errors.append(message)
         else:
             print("pending", message)
 
-    def check_metadata(self, path, key, recovery):
-        namespace, group, name = key.split("/")
-        if namespace == "recovery_cross":
-            return group in self.root_ids.values() or group == self.root_id
-        if namespace == "recovery_index":
-            if name not in self.tables:
-                return False
-            table = self.tables[name].encode()
-            require(
-                group == f"{zlib.crc32(table):08x}" and self.bucket.read(path) == table,
-                f"invalid recovery index {path}",
+    def read_markers(self):
+        self.waiting = set()
+        for path in self.objects:
+            key = path.removeprefix(self.prefix)
+            marker = re.fullmatch(rf"recovery/({HEX})/table", key)
+            if not path.startswith(self.prefix) or not marker:
+                continue
+            inc = marker[1]
+            fields = record(
+                lines(self.bucket.read(path)),
+                dict.fromkeys(("incarnation", "T", "root", "root id", "shards", "created"), 1),
             )
-            recovery[name].add("index")
-            return True
-        if group not in self.tables:
-            return False
-        recovery[group].add(name)
-        return True
-
-    def check_dropped(self, inc, names, data):
-        if data or names - {"dropped"}:
-            require("dropped" in names, f"missing drop marker for {inc}")
-        if data or any(not name.startswith("claim-") and name != "dropped" for name in names):
-            require("table" in names, f"early table marker removal for {inc}")
-        if inc in self.successors and "table" in names:
-            successor = self.successors[inc]
-            require(successor != inc and successor in self.tables, f"unknown successor of {inc}")
-            claims = []
-            for name in names:
-                if re.fullmatch(r"claim-[0-9]+", name) and name + "-aborted" not in names:
-                    key = f"{self.prefix}recovery/{inc}/{name}"
-                    fields = record(lines(self.bucket.read(key)), {"successor": 1, "root id": 1})
-                    claims.append((fields["successor"], fields["root id"]))
-            require((successor, self.root_id) in claims, f"missing claim for {inc}")
+            number(fields["created"], 63)
+            if inc not in self.tables:
+                match(HEX, fields["root id"])
+                self.root_ids[inc] = fields["root id"]
+                self.shards[inc] = number(fields["shards"])
+                require(1 <= self.shards[inc] <= 256, "invalid shard count")
+                self.waiting.add(inc)
+                print(f"waiting {inc} for recovery or release")
+            else:
+                require(fields["T"] == self.tables[inc], f"wrong table path for {key}")
+            self.identity(inc, fields)
 
     def check_keys(self, uploads):
         present = defaultdict(set)
-        recovery = defaultdict(set)
         data = set()
         refs = {owner for owner, _ in self.refs}
         for path, (_, modified, _) in self.objects.items():
             key = path.removeprefix(self.prefix)
             if path.startswith(self.prefix):
-                if metadata_key(key) and self.check_metadata(path, key, recovery):
+                if re.fullmatch(rf"recovery/{HEX}/table", key):
                     continue
                 if re.fullmatch(KEY, key):
                     inc, uid, index, shard = owner_of(key)
                     data.add(inc)
-                    if inc in self.tables and shard == self.shard(inc, uid):
+                    if inc in self.shards and shard == self.shard(inc, uid):
                         if index < self.dropped_owners.get((inc, uid), 0):
                             present[inc, uid].add(index)
+                            continue
+                        if inc in self.waiting:
                             continue
                         if uid in self.parts and self.parts[uid][0] == inc and index < self.parts[uid][2].count:
                             present[inc, uid].add(index)
                             continue
             self.orphan(path, modified)
         for inc in self.dropped:
-            self.check_dropped(inc, recovery[inc], inc in data)
+            if inc in data and f"{self.prefix}recovery/{inc}/table" not in self.objects:
+                self.errors.append(f"early table marker removal for {inc}")
         for (inc, uid), count in self.dropped_owners.items():
             if len(present[inc, uid]) != count:
                 self.errors.append(f"missing dropped owner {inc}/{uid}")
@@ -442,6 +420,7 @@ class Audit:
     def run(self):
         self.registry()
         self.objects, uploads = self.bucket.inventory()
+        self.read_markers()
         for inc, table in self.tables.items():
             key = f"{self.prefix}recovery/{inc}/table"
             if inc in self.dropped:
@@ -451,14 +430,6 @@ class Audit:
                 self.read_table(inc, table)
                 if key not in self.objects:
                     self.errors.append(f"missing table marker {key}")
-            if key in self.objects:
-                fields = record(
-                    lines(self.bucket.read(key)),
-                    dict.fromkeys(("incarnation", "T", "root", "root id", "shards", "created"), 1),
-                )
-                self.identity(inc, fields)
-                require(fields["T"] == table, f"wrong table path for {key}")
-                number(fields["created"])
         self.references()
         self.check_keys(uploads)
         require((self.objects, uploads) == self.bucket.inventory(), "object inventory changed during audit")
