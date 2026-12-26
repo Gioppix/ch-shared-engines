@@ -779,7 +779,7 @@ Recovery needs some things in the layout from the first format version on, becau
 
 ## 20. Formats
 
-Text, in the style of the log entries of `ReplicatedMergeTree`: the first line is `format version: 1`, then one `key: value` for each line. Strings are escaped as in `TSV`. Binary values are lower-case hex. An unknown key is an error unless it starts with `x-`; those are kept as they are. They follow the same rules as all others: fields separated by one tab, each a string escaped as below. So the escaping has one form for every line and every reader, see below. This section is version 1. Changes after M2 is merged need a new version.
+Text, in the style of the log entries of `ReplicatedMergeTree`: the first line is `format version: 1`, then one `key: value` for each line. Strings are escaped as in `TSV`. Binary values are lower-case hex. An unknown key is an error unless it starts with `x-`; those are kept as they are. Such a key matches `^x-[a-z0-9]([a-z0-9 -]*[a-z0-9])?$`, that is, lower-case letters, digits, hyphens and spaces, ending with a letter or digit. Any other key is an error. The values follow the same rules as all others: fields separated by one tab, each a string escaped as below. So the escaping has one form for every line and every reader, see below. This section is version 1. Changes after M2 is merged need a new version.
 
 **Rules for a parser**
 
