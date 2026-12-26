@@ -364,6 +364,73 @@ TEST_F(SharedMergeTreeCleaningTest, LostLeaseIsNoticed)
     EXPECT_FALSE(table.isLeaseHeld(*zk, *lease));
 }
 
+TEST_F(SharedMergeTreeCleaningTest, RenewedLeaseIsAnotherNode)
+{
+    auto lease = table.takeLease(*zk, first.joined);
+    ASSERT_TRUE(lease && lease->is_own);
+    const auto renewed = table.renewLease(*zk, first.joined, *lease);
+    ASSERT_TRUE(renewed);
+    EXPECT_NE(renewed->czxid, lease->czxid);
+    EXPECT_TRUE(table.isLeaseHeld(*zk, *renewed));
+    EXPECT_FALSE(table.isLeaseHeld(*zk, *lease));
+
+    /// Nobody can replace the lease of the next holder.
+    EXPECT_FALSE(table.renewLease(*zk, first.joined, *lease));
+    table.removeLease(*zk, second.joined, *renewed);
+    EXPECT_FALSE(table.renewLease(*zk, first.joined, *renewed));
+    lease = table.takeLease(*zk, second.joined);
+    ASSERT_TRUE(lease);
+    EXPECT_FALSE(table.renewLease(*zk, first.joined, *renewed));
+    EXPECT_TRUE(table.isLeaseHeld(*zk, *lease));
+}
+
+TEST_F(SharedMergeTreeCleaningTest, DroppedPartsStayLonger)
+{
+    const auto merged = merge({insert(1), insert(2)}, "all_1_2_1");
+    auto drop = makeEntry("drop", 'f');
+    drop.removed.push_back(insert(3));
+    /// Without a void range it is the second step of a deletion.
+    const auto dropped_again = append(drop);
+    drop = makeEntry("drop", 'f');
+    drop.removed.push_back(insert(4));
+    auto & range = drop.void_ranges.emplace_back();
+    range.partition = "all";
+    range.first = 1;
+    range.last = 4;
+    const auto dropped = append(drop);
+    setPositions(1000);
+
+    auto read = [&] { return table.findGarbage(*zk, first.joined, 1000, holding); };
+    holding.max_ctime_of_dropped = 0;
+    auto found = read();
+    EXPECT_EQ(sequencesOf(found.garbage), (Numbers{merged, dropped_again}));
+    EXPECT_FALSE(found.is_finished);
+    table.removeEntries(*zk, first.joined, found.empty_entries);
+    for (const auto & garbage : found.garbage)
+    {
+        const auto plan = begin(garbage);
+        ASSERT_TRUE(plan);
+        ASSERT_TRUE(table.finishCleaning(*zk, first.joined, *plan));
+    }
+
+    /// Only the time is missing. Until then, no empty entry has to take the place of the newest one.
+    found = read();
+    EXPECT_TRUE(found.is_finished);
+    EXPECT_FALSE(found.is_newest_garbage);
+    ASSERT_EQ(holding.entries.size(), 1);
+    EXPECT_GT(holding.getMissingAge(holding.entries.at(dropped)), 0);
+
+    /// Somebody has to switch the deletion on again.
+    holding.holds_all = true;
+    EXPECT_FALSE(read().is_finished);
+    holding.holds_all = false;
+
+    holding.max_ctime_of_dropped = holding.entries.at(dropped).ctime;
+    found = read();
+    EXPECT_FALSE(found.is_finished);
+    EXPECT_TRUE(found.is_newest_garbage);
+}
+
 TEST_F(SharedMergeTreeCleaningTest, HeldEntriesDoNotHoldBackOthers)
 {
     Numbers merges;

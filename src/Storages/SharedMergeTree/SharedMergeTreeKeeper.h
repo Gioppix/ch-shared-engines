@@ -10,6 +10,7 @@
 
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <variant>
@@ -428,10 +429,11 @@ public:
         /// another entry has to follow before they can go.
         bool is_newest_garbage = false;
         Int64 newest_entry = -1;
-        /// Nothing is left, not even something that has to wait: the log has only one entry, which
-        /// each open epoch has passed and which has removed no part, and there is no `retired` record.
+        /// Nothing is left, not even something that has to wait for a replica or a reference: there is no `retired` record, each
+        /// open epoch has passed all entries of the log, and these are only the newest one, if it has removed no part, and the
+        /// ones that are too young. While `Holding::holds_all` is set, there must not be any of the latter.
         bool is_finished = false;
-        /// Garbage that has to wait because of `Holding`, without the newest entry.
+        /// Garbage that has to wait because of `Holding`.
         size_t held = 0;
         /// The ones of them that were read just now. If there are any, another call can find more.
         size_t newly_held = 0;
@@ -441,14 +443,26 @@ public:
     /// at all never depends on it.
     struct Holding
     {
+        struct Entry
+        {
+            Int64 ctime = 0;
+            /// A statement has dropped or replaced the parts, and nothing has taken over their rows.
+            bool is_dropped = false;
+        };
+
         bool holds_all = false;
         /// In milliseconds by the clock of Keeper. An entry that is younger stays.
         Int64 max_ctime = std::numeric_limits<Int64>::max();
-        /// The entries that were held before, with their `ctime`, so that they are not read in each round and do not take the
-        /// place of others.
-        MapWithMemoryTracking<Int64, Int64> entries;
+        Int64 max_ctime_of_dropped = std::numeric_limits<Int64>::max();
+        /// The entries that were held before, so that they are not read in each round and do not take the place of others.
+        MapWithMemoryTracking<Int64, Entry> entries;
 
-        bool holds(Int64 ctime) const { return holds_all || ctime > max_ctime; }
+        /// How many milliseconds are missing until the entry is old enough. Not positive if it is.
+        Int64 getMissingAge(const Entry & entry) const
+        {
+            return entry.ctime - (entry.is_dropped ? max_ctime_of_dropped : max_ctime);
+        }
+        bool holds(const Entry & entry) const { return holds_all || getMissingAge(entry) > 0; }
     };
 
     /// Reads at most `max_entries` entries, the oldest first, and as many that are still in use. What it

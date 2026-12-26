@@ -2173,6 +2173,18 @@ For testing. Do not change it.
 Stop merges assignment for shared merge tree. Only available in ClickHouse
 Cloud
 )", 0) \
+    DECLARE(Seconds, shared_merge_tree_dropped_parts_lifetime, 24 * 60 * 60, R"(
+For `SharedMergeTree` only. The time in seconds between `DROP PARTITION`,
+`DROP PART`, `TRUNCATE` or `REPLACE PARTITION` and the deletion of the objects
+of the removed parts from the object storage. Until then, a partition that was
+dropped by mistake can be restored. If `old_parts_lifetime` is longer, it is
+used instead.
+
+Each replica uses its own value of the setting, and any of them can delete the
+objects, so the smallest value counts. Set it to `0` if the space has to be free
+soon.
+)", 0, \
+        {"27.1", 24 * 60 * 60, 24 * 60 * 60, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_deleted_objects_per_hour, 1000000, R"(
 The number of objects of merged and dropped parts that a replica of a
 `SharedMergeTree` table deletes from the object storage in one hour. When it is

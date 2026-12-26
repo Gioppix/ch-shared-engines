@@ -40,6 +40,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 cleanup_delay_period;
     extern const MergeTreeSettingsUInt64 cleanup_delay_period_random_add;
     extern const MergeTreeSettingsSeconds old_parts_lifetime;
+    extern const MergeTreeSettingsSeconds shared_merge_tree_dropped_parts_lifetime;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_deleted_objects_per_hour;
     extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
     extern const MergeTreeSettingsUInt64 replicated_deduplication_window_seconds;
@@ -70,7 +71,13 @@ struct Pace
 Pace getPace()
 {
     Pace pace;
-    fiu_do_on(FailPoints::smt_slow_deletion_of_objects, { pace = {1, 500, 1500, 300}; });
+    fiu_do_on(FailPoints::smt_slow_deletion_of_objects,
+    {
+        pace.objects_in_one_step = 1;
+        pace.renew_lease_ms = 500;
+        pace.max_lease_ms = 1500;
+        pace.pause_ms = 300;
+    });
     return pace;
 }
 
@@ -191,12 +198,30 @@ void SharedMergeTreeCleaner::scheduleNextRun()
     const UInt64 max_random_ms = 1000 * (*settings)[MergeTreeSetting::cleanup_delay_period_random_add];
     const UInt64 delay_ms = 1000 * std::max<UInt64>(1, (*settings)[MergeTreeSetting::cleanup_delay_period])
         + std::uniform_int_distribution<UInt64>(0, max_random_ms)(thread_local_rng);
-    task->scheduleAfter(delay_ms, /*overwrite=*/ false);
+    std::lock_guard lock(schedule_mutex);
+    task->scheduleAfter(delay_ms, /*overwrite=*/ std::exchange(is_waiting_for_age, false));
+}
+
+void SharedMergeTreeCleaner::scheduleRunForHeldEntries()
+{
+    std::optional<Int64> missing_age_ms;
+    for (const auto & [_, entry] : holding.entries)
+        missing_age_ms = std::min(missing_age_ms.value_or(std::numeric_limits<Int64>::max()), holding.getMissingAge(entry));
+    if (!missing_age_ms)
+        return;
+    std::lock_guard lock(schedule_mutex);
+    /// Not if a new entry has scheduled a round already.
+    if (task->scheduleAfter(std::max<Int64>(1000, *missing_age_ms), /*overwrite=*/ false))
+        is_waiting_for_age = true;
 }
 
 void SharedMergeTreeCleaner::run()
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeCleaner::run");
+    {
+        std::lock_guard lock(schedule_mutex);
+        is_waiting_for_age = false;
+    }
     /// `wakeup` starts it again.
     if (isStopped())
         return;
@@ -253,8 +278,12 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
     SCOPE_EXIT({ giveUpLease(current, held.lease); });
 
     /// By the clock of Keeper alone, so the one of this server does not matter.
-    const Int64 lifetime_seconds = (*storage.getSettings())[MergeTreeSetting::old_parts_lifetime].totalSeconds();
-    holding.max_ctime = lease->ctime - 1000 * std::min(lifetime_seconds, max_lifetime_seconds);
+    const auto settings = storage.getSettings();
+    const Int64 lifetime = std::min<Int64>((*settings)[MergeTreeSetting::old_parts_lifetime].totalSeconds(), max_lifetime_seconds);
+    const Int64 dropped_lifetime
+        = std::min<Int64>((*settings)[MergeTreeSetting::shared_merge_tree_dropped_parts_lifetime].totalSeconds(), max_lifetime_seconds);
+    holding.max_ctime = lease->ctime - 1000 * lifetime;
+    holding.max_ctime_of_dropped = lease->ctime - 1000 * std::max(lifetime, dropped_lifetime);
 
     const Stopwatch watch;
     size_t removed_entries = 0;
@@ -280,6 +309,8 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
             }
             if (found.is_newest_garbage)
                 appendEmptyEntry(current, found.newest_entry);
+            if (found.is_finished)
+                scheduleRunForHeldEntries();
             return found.is_finished;
         }
 
@@ -323,7 +354,7 @@ std::string_view SharedMergeTreeCleaner::findObstacle() const
 
 void SharedMergeTreeCleaner::countDeletedObjects(UInt64 count)
 {
-    const UInt64 minute = deletion_watch.elapsedSeconds() / 60;
+    const UInt64 minute = deletion_watch.elapsedMilliseconds() / 60000;
     std::lock_guard lock(mutex);
     while (!deleted_objects.empty() && deleted_objects.front().minute + minutes_in_window <= minute)
         deleted_objects.pop_front();
@@ -334,7 +365,7 @@ void SharedMergeTreeCleaner::countDeletedObjects(UInt64 count)
 
 UInt64 SharedMergeTreeCleaner::getObjectsDeletedInLastHour() const
 {
-    const UInt64 minute = deletion_watch.elapsedSeconds() / 60;
+    const UInt64 minute = deletion_watch.elapsedMilliseconds() / 60000;
     std::lock_guard lock(mutex);
     UInt64 result = 0;
     for (const auto & deleted : deleted_objects)
