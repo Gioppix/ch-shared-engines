@@ -2165,8 +2165,8 @@ For testing. Do not change it.
 For testing. Do not change it.
 )", 0) \
     DECLARE(Bool, shared_merge_tree_disable_merges_and_mutations_assignment, false, R"(
-Stop merges assignment for shared merge tree. Only available in ClickHouse
-Cloud
+Stop merges assignment for shared merge tree. A replica without this setting
+can still assign merges of the same table.
 )", 0) \
     DECLARE(Bool, shared_merge_tree_use_zookeeper_connection_pool, false, R"(
 If enabled, SharedMergeTree uses one of server-level pooled ZooKeeper sessions.
