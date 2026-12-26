@@ -97,6 +97,7 @@ namespace DB
     ONCE(smt_write_part_object_twice) \
     ONCE(smt_lose_part_object) \
     REGULAR(smt_keep_unknown_outcome) \
+    REGULAR(smt_log_limit_for_small_files_is_three) \
     REGULAR(smt_insert_memory_limit_after_commit) \
     PAUSEABLE(smt_session_pause) \
     PAUSEABLE(smt_updater_pause) \
@@ -582,6 +583,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_merge_pause_before_commit) \
     REGULAR(smt_merge_resolve_fail) \
     REGULAR(smt_merge_memory_limit) \
+    ONCE(smt_write_manifest_fail) \
     ONCE(smt_assign_job_conflict) \
     PAUSEABLE_ONCE(smt_metadata_update_pause_before_apply) \
     PAUSEABLE(mt_pause_before_register_mutation) \

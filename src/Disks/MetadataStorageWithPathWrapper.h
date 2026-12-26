@@ -196,6 +196,11 @@ public:
 
     [[nodiscard]] bool supportsInlineData() const override { return delegate->supportsInlineData(); }
 
+    [[nodiscard]] size_t getMaxInlineBytes(const std::string & path, const WriteSettings & settings) const override
+    {
+        return delegate->getMaxInlineBytes(wrappedPath(path), settings);
+    }
+
     [[nodiscard]] bool writesMetadataSnapshot() const override { return delegate->writesMetadataSnapshot(); }
 
     [[nodiscard]] bool appliesOperationsEagerly() const override { return delegate->appliesOperationsEagerly(); }
