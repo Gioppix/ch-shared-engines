@@ -10,27 +10,28 @@ jar=$(realpath -e "$1")
 mkdir -p "$2"
 run=$(mktemp -d "$2/tlc.XXXXXXXX")
 src=$(dirname "${BASH_SOURCE[0]}")
-cp "$src"/{Environment.tla,FailureWindows.tla,FailureWindows.cfg} "$run/"
+cp "$src"/*.tla "$src"/*.cfg "$run/"
 cd "$run"
 echo "Logs in $PWD"
 
 check()
 {
-    local fault=$1 expected_status=$2 expected_message=$3
-    local status=0 log="test_$1.log"
-    sed "s/${4:-Fault} = \"None\"/${4:-Fault} = \"$fault\"/" FailureWindows.cfg > "$fault.cfg"
+    local fault=$1 expected_status=$2 expected_message=$3 config=${5:-$model}
+    local status=0 log="test_${config}_$fault.log"
+    sed "s/${4:-Fault} = \"None\"/${4:-Fault} = \"$fault\"/" "${config}.cfg" > "${config}_$fault.cfg"
     java -Xmx768m -XX:ActiveProcessorCount=2 -XX:+UseParallelGC -Djava.io.tmpdir="$PWD" \
-        -jar "$jar" -workers 1 -noGenerateSpecTE -config "$fault.cfg" FailureWindows.tla > "$log" 2>&1 || status=$?
+        -jar "$jar" -workers 1 -noGenerateSpecTE -config "${config}_$fault.cfg" "$model.tla" > "$log" 2>&1 || status=$?
 
     if [[ $status != "$expected_status" ]] || ! grep -Fq "$expected_message" "$log"; then
         echo "Unexpected TLC result for $fault (exit $status), see $PWD/$log" >&2
         exit 1
     fi
 
-    echo "$fault  $expected_message"
+    echo "$config $fault  $expected_message"
     grep '^[0-9]* states generated,' "$log"
 }
 
+model=FailureWindows
 check None 0 'Model checking completed. No error has been found.'
 check ReconnectProbe 12 'Invariant NoCallbackWitness is violated' Probe
 check RestartProbe 12 'Invariant NoCallbackWitness is violated' Probe
@@ -43,3 +44,158 @@ check Unfenced 12 'Invariant ActiveHasBlob is violated'
 check FastClock 12 'Invariant PinHasBlob is violated'
 check StaleReader 12 'Invariant NoMissingRead is violated'
 check OneSweep 13 'Temporal property EventuallyCollected was violated'
+
+model=Partition
+check None 0 'Model checking completed. No error has been found.'
+check Endpoints 12 'Invariant I6 is violated'
+check ReuseUid 12 'Invariant I4 is violated'
+check NoCancel 12 'Invariant I19 is violated'
+check NoSync 12 'Invariant I19 is violated'
+check VersionOnly 12 'Invariant I14 is violated'
+check Regress 12 'Invariant I19 is violated'
+
+model=Ownership
+check None 0 'Model checking completed. No error has been found.'
+check LateRegister 12 'Invariant I9 is violated'
+check IgnoreUse 12 'Invariant I9 is violated'
+check UncheckedSource 12 'Invariant I9 is violated'
+check EarlyUnref 12 'Invariant I9 is violated'
+check ReverseScan 12 'Invariant I1 is violated'
+check EarlyRefs 12 'Invariant I9 is violated'
+
+model=DropTable
+check None 0 'Model checking completed. No error has been found.'
+check NoSourceMarker 12 'Invariant I16 is violated'
+check EarlyDropUnref 12 'Invariant I10 is violated'
+check NoFinalMarker 12 'Invariant I1 is violated'
+
+model=Recovery
+check None 0 'Model checking completed. No error has been found.'
+check NoConsume 12 'Invariant I5 is violated'
+check NoScanSync 12 'Invariant I5 is violated'
+check AssumeAbsent 12 'Invariant I5 is violated'
+check SweepOpen 12 'Invariant I1 is violated'
+check TrimHead 12 'Invariant I13 is violated'
+check StaleClose 12 'Invariant FreshClosure is violated'
+check RecursiveClose 12 'Invariant CleanerRespectsActive is violated'
+check ReplaceProbe 12 'Invariant NoReplacementWitness is violated'
+check IgnoreEpoch 12 'Invariant I1 is violated'
+check NoFloor 12 'Invariant I20 is violated'
+check ReuseFence 12 'Invariant I5 is violated'
+
+model=ReplicaLog
+check None 0 'Model checking completed. No error has been found.'
+check MissingEntry 12 'Invariant I11 is violated'
+check DoubleRead 12 'Invariant I12 is violated'
+check SkipSwitch 12 'Invariant I12 is violated'
+check SkipMissing 12 'Invariant I12 is violated'
+check IgnoreLock 12 'Invariant I15 is violated'
+
+model=Takeover
+check None 0 'Model checking completed. No error has been found.'
+check SkipClaim 12 'Invariant I24 is violated'
+check ForgetClaim 12 'Invariant I24 is violated'
+check UncheckedDrop 12 'Invariant I24 is violated'
+check EarlyCheck 12 'Invariant I24 is violated'
+check StaleCandidate 12 'Invariant I24 is violated'
+check ListFirst 12 'Invariant I24 is violated'
+check SkipDurability 12 'Invariant I21 is violated'
+
+model=ResolvedMark
+check None 0 'Model checking completed. No error has been found.'
+check SplitAllocation 12 'Invariant I27 is violated'
+check ForgetUnknown 12 'Invariant I27 is violated'
+check ForgetHistory 12 'Invariant I25 is violated'
+
+model=EnableRecovery
+check None 0 'Model checking completed. No error has been found.'
+check OldBase 12 'Invariant I21 is violated'
+
+model=Move
+check None 0 'Model checking completed. No error has been found.'
+check ListBeforeClose 12 'Invariant I28 is violated'
+check EarlyDelta 12 'Invariant I28 is violated'
+check LocalList 12 'Invariant I28 is violated'
+
+model=VoidRange
+check None 0 'Model checking completed. No error has been found.'
+check LastBlock 12 'Invariant I14 is violated'
+check EarlyClean 12 'Invariant I19 is violated'
+
+model=OpenSweep
+check None 0 'Model checking completed. No error has been found.'
+check ApplyFirst 12 'Invariant I9 is violated'
+check ClosedOnly 13 'Temporal property I18 was violated'
+
+model=Join
+check None 0 'Model checking completed. No error has been found.'
+check SkipChildren 12 'Invariant I16 is violated'
+check SkipMarker 12 'Invariant I16 is violated'
+check NoFormatCheck 12 'Invariant I16 is violated'
+check NoEpochBump 12 'Invariant I16 is violated'
+check NoEpochCheck 12 'Invariant I16 is violated'
+
+model=MergeGap
+check None 0 'Model checking completed. No error has been found.'
+check FencesFirst 12 'Invariant I3 is violated'
+check RawSuffix 12 'Invariant I3 is violated'
+check MergeProbe 12 'Invariant NoMergeWitness is violated'
+
+model=Discard
+check None 0 'Model checking completed. No error has been found.'
+check Both 12 'Invariant I5 is violated'
+check Both 12 'Invariant NoLateDelete is violated' Fault DiscardLate
+
+model=MoveOrder
+check None 0 'Model checking completed. No error has been found.'
+check NoPrior 12 'Invariant I28 is violated'
+check ReverseOrder 13 'Temporal property Progress was violated'
+
+model=SweepJoin
+check None 0 'Model checking completed. No error has been found.'
+check OwnersFirst 12 'Invariant I1 is violated'
+check StaleEpoch 12 'Invariant I1 is violated'
+check CachedDetached 12 'Invariant I1 is violated'
+
+model=IdleMark
+check None 0 'Model checking completed. No error has been found.'
+check OnlyOnTraffic 13 'Temporal property I18 was violated'
+check OneWrite 13 'Temporal property I18 was violated'
+check NoRestart 13 'Temporal property I18 was violated'
+
+model=Drain
+check None 0 'Model checking completed. No error has been found.'
+check PartialEntry 12 'Invariant I11 is violated'
+check SkipFollower 12 'Invariant I1 is violated'
+check SkipPin 12 'Invariant I1 is violated'
+check SkipDelta 12 'Invariant I21 is violated'
+
+model=MoveMode
+check None 0 'Model checking completed. No error has been found.'
+check ResetFirst 12 'Invariant I28 is violated'
+check LateMove 12 'Invariant I28 is violated'
+check DropFirst 12 'Invariant I28 is violated'
+
+model=ReadFence
+check None 0 'Model checking completed. No error has been found.'
+check NoSync 12 'Invariant I29 is violated'
+check SplitCheck 12 'Invariant I29 is violated'
+check ServeClosed 12 'Invariant I29 is violated'
+
+model=CleanSession
+check None 0 'Model checking completed. No error has been found.'
+check SkipHead 12 'Invariant I30 is violated'
+check SkipWrites 12 'Invariant I30 is violated'
+check MissingEpoch 12 'Invariant I30 is violated'
+check ReuseProof 12 'Invariant I1 is violated'
+
+model=TokenRead
+check None 0 'Model checking completed. No error has been found.'
+check NoTokenSync 12 'Invariant I14 is violated'
+check ForgetHead 12 'Invariant ReadYourWrites is violated'
+
+model=LogIdentity
+check None 0 'Model checking completed. No error has been found.'
+check NumbersOnly 12 'Invariant I30 is violated'
+check IgnoreApplied 12 'Invariant I30 is violated'
+check IgnoreAck 12 'Invariant I30 is violated'
