@@ -32,11 +32,12 @@ def started_cluster():
 
 def test_server_dies_before_the_commit_of_its_merge():
     """The new part is in object storage, but no replica has it in its log. So the sources stay, and the other replica can
-    merge them as soon as the session of the dead server has ended. The tables stay for the audit of the object storage."""
+    merge them as soon as the session of the dead server has ended. The tables stay for the audit of the object storage. It
+    reads the whole log, so the cleaner must not remove any entry."""
     for node in (node1, node2):
         node.query(
             "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/merge/t', '{replica}') "
-            "ORDER BY k SETTINGS storage_policy = 's3'"
+            "ORDER BY k SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000"
         )
     for k in range(3):
         node1.query(f"INSERT INTO t VALUES ({k})")
