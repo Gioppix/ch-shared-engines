@@ -585,9 +585,9 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
     catch (...)
     {
         const auto reason = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
-        may_be_committed = insert && insert->mayBeCommitted();
-        if (may_be_committed)
+        if (insert && insert->mayBeCommitted())
         {
+            may_be_committed = true;
             /// Nobody knows whether the part exists, so nothing is deleted. If its entry appears in the log, the part is used. The
             /// client gets this answer for each reason to give up, also if the query was cancelled.
             const auto name = part->name;
@@ -711,7 +711,11 @@ std::optional<Int64> SharedMergeTreeSink::send(
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Epoch)
         throwEpochClosed(joined, part->name);
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Token)
+    {
+        /// Merges do not have to wait for this block number while the tokens are read.
+        insert.reset();
         return {};
+    }
     /// The fence is gone together with the session that has created it, so the next one gets a new fence.
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Fence)
         throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED, "The block number at {} is not reserved any more", refused.path);

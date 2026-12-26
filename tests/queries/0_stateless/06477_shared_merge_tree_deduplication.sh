@@ -28,10 +28,12 @@ sql "INSERT INTO t1 VALUES (1, 1), (2, 2)"
 sql "INSERT INTO t1 VALUES (1, 1), (2, 2)"
 sql "INSERT INTO t2 VALUES (1, 1), (2, 2)"
 sql "SELECT * FROM t2 ORDER BY ALL"
-sql "SYSTEM FLUSH LOGS part_log"
-sql "SELECT table, errorCodeToName(error), partition_id, rows, length(deduplication_block_ids), sum(ProfileEvents['S3PutObject']),
-        sum(ProfileEvents['DuplicatedInsertedBlocks'])
-    FROM system.part_log WHERE database = currentDatabase() AND event_type = 'NewPart' GROUP BY ALL ORDER BY ALL"
+sql "SYSTEM FLUSH LOGS part_log, query_log"
+sql "SELECT table, errorCodeToName(error) AS name, partition_id, rows, length(deduplication_block_ids)
+    FROM system.part_log WHERE database = currentDatabase() AND event_type = 'NewPart' ORDER BY table, name = 'OK' DESC, partition_id"
+sql "SELECT ProfileEvents['S3PutObject'], ProfileEvents['DuplicatedInsertedBlocks']
+    FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND query_kind = 'Insert'
+    ORDER BY event_time_microseconds"
 
 echo "-- a token from the client counts instead of the rows"
 sql "INSERT INTO t1 VALUES (3, 1)" --insert_deduplication_token a
@@ -75,7 +77,7 @@ function get_token()
     sql "SELECT ${1:-czxid} FROM system.zookeeper WHERE path = '$path/v/deduplication_hashes'"
 }
 token=$(get_token)
-# No statement does this yet. The part itself stays in this test.
+# No statement does this yet. Here the part itself stays, so the range has to go again before the audit.
 numbers=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/v/block_numbers' AND name = '1'" --format TSVRaw)
 $CLICKHOUSE_KEEPER_CLIENT -q "set '$path/v/block_numbers/1' '$numbers
 void: 0	0
@@ -84,3 +86,4 @@ sql "INSERT INTO v VALUES (1, 1)"
 sql "INSERT INTO v VALUES (1, 1)"
 sql "SELECT count() FROM v"
 [[ $(get_token) != "$token" ]] && get_token "extract(value, 'block: ([0-9]+)')"
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$path/v/block_numbers/1' '$numbers'"
