@@ -148,6 +148,15 @@ SharedMergeTreeSession::OpenResult SharedMergeTreeSession::open(zkutil::ZooKeepe
     return SharedMergeTreeKeeper::tryOpen(keeper, identity.table_path, identity.root, identity.replica);
 }
 
+AttemptID SharedMergeTreeSession::makeFence(const Joined & current)
+{
+    AttemptID id;
+    id.epoch = current.epoch.epoch;
+    id.kind = 'f';
+    id.counter = next_fence.fetch_add(1);
+    return id;
+}
+
 SharedMergeTreeSession::JoinedPtr SharedMergeTreeSession::tryGetJoined() const
 {
     std::lock_guard lock(mutex);

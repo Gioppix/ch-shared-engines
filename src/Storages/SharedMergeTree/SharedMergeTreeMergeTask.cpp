@@ -1,0 +1,380 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
+
+#include <Interpreters/Context.h>
+#include <Interpreters/PartLog.h>
+#include <Interpreters/ProcessList.h>
+#include <Storages/MergeTree/FutureMergedMutatedPart.h>
+#include <Storages/MergeTree/MergeList.h>
+#include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
+#include <Storages/StorageSharedMergeTree.h>
+#include <Common/CurrentMemoryTracker.h>
+#include <Common/Exception.h>
+#include <Common/FailPoint.h>
+#include <Common/LockMemoryExceptionInThread.h>
+#include <Common/ThreadGroupSwitcher.h>
+#include <Common/ThreadStatus.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Common/logger_useful.h>
+#include <Common/setThreadName.h>
+
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int ABORTED;
+    extern const int LOGICAL_ERROR;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
+}
+
+namespace FailPoints
+{
+    extern const char smt_merge_pause_before_commit[];
+    extern const char smt_merge_memory_limit[];
+    extern const char smt_merge_resolve_fail[];
+}
+
+using namespace SharedMergeTree;
+
+namespace
+{
+
+constexpr auto min_resolve_period = std::chrono::milliseconds(100);
+constexpr auto max_resolve_period = std::chrono::milliseconds(1000);
+
+}
+
+SharedMergeTreeMergeTask::SharedMergeTreeMergeTask(
+    StorageSharedMergeTree & storage_, Selected selected_, TaskResultCallback callback_, ThreadGroupPtr query_thread_group, QueryStatusPtr query_status_)
+    : storage(storage_)
+    , selected(std::move(selected_))
+    , callback(std::move(callback_))
+    , query_status(std::move(query_status_))
+    , epoch_owner(&selected.attempt->getJoined())
+{
+    for (const auto & part : selected.future_part->parts)
+        priority.value += part->getBytesOnDisk();
+
+    context = Context::createCopy(storage.getContext()->getBackgroundContext());
+    context->makeQueryContextForMerge(*storage.getSettings());
+    /// Called from the constructor, hence the qualified name.
+    context->setCurrentQueryId(SharedMergeTreeMergeTask::getQueryId());
+    thread_group = ThreadGroup::createForMergeMutate(context, std::move(query_thread_group));
+
+    merge_list_entry = storage.getContext()->getMergeList().insert(storage.getStorageID(), selected.future_part, context, thread_group);
+    (*merge_list_entry)->setAssigned();
+}
+
+SharedMergeTreeMergeTask::~SharedMergeTreeMergeTask()
+{
+    /// The part goes before the attempt that owns its objects.
+    merge_task.reset();
+    /// After it was handed over, it can be a part of the table, and forgetting it would hide its rows on this server.
+    if (new_part && !is_handed_over)
+        StorageSharedMergeTree::forgetPart(std::exchange(new_part, nullptr));
+}
+
+StorageID SharedMergeTreeMergeTask::getStorageID() const
+{
+    return storage.getStorageID();
+}
+
+String SharedMergeTreeMergeTask::getQueryId() const
+{
+    return getStorageID().getShortName() + "::" + selected.future_part->name;
+}
+
+void SharedMergeTreeMergeTask::setWaitingForPoolSlot(bool waiting) noexcept
+{
+    (*merge_list_entry)->setWaitingForPoolSlot(waiting);
+}
+
+void SharedMergeTreeMergeTask::onCompleted()
+{
+    callback(state == State::Done);
+}
+
+bool SharedMergeTreeMergeTask::hasInput(const String & uid) const
+{
+    return std::ranges::any_of(selected.removed, [&](const auto & part) { return part.uid == uid; });
+}
+
+void SharedMergeTreeMergeTask::stop() noexcept
+{
+    (*merge_list_entry)->is_cancelled = true;
+    {
+        std::lock_guard lock(stop_mutex);
+        stopped = true;
+    }
+    stop_event.notify_all();
+}
+
+bool SharedMergeTreeMergeTask::executeStep()
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeMergeTask::executeStep");
+    ThreadGroupSwitcher switcher(thread_group, ThreadName::MERGE_MUTATE, /*allow_existing_group*/ true);
+
+    try
+    {
+        if (state != State::Done)
+            throwIfStopped();
+        switch (state)
+        {
+            case State::Prepare:
+                prepare();
+                state = State::Execute;
+                return true;
+            case State::Execute:
+                if (!merge_task->execute())
+                    state = State::Commit;
+                return true;
+            case State::Commit:
+                commit();
+                state = State::Done;
+                return false;
+            case State::Done:
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "The merge into {} has ended already", selected.job.target);
+        }
+    }
+    catch (...)
+    {
+        writePartLog(ExecutionStatus::fromCurrentException("", /*with_stacktrace=*/ true));
+        throw;
+    }
+}
+
+void SharedMergeTreeMergeTask::prepare()
+{
+    watch.restart();
+    (*merge_list_entry)->onExecutionStart();
+    storage.writePartLog(
+        PartLogElement::MERGE_PARTS_START, {}, 0, selected.future_part->name, new_part, selected.future_part->parts,
+        merge_list_entry.get(), {}, {}, {});
+
+    merge_task = storage.merger_mutator.mergePartsToTemporaryPart(
+        selected.future_part,
+        selected.metadata_snapshot,
+        merge_list_entry.get(),
+        /*projection_merge_list_element=*/ {},
+        selected.table_lock,
+        time(nullptr),
+        context,
+        selected.reserved_space,
+        /*deduplicate=*/ false,
+        /*deduplicate_by_columns=*/ {},
+        /*cleanup=*/ false,
+        storage.merging_params,
+        /*txn=*/ nullptr);
+}
+
+LogEntry SharedMergeTreeMergeTask::makeEntry() const
+{
+    const auto & joined = selected.attempt->getJoined();
+    LogEntry entry;
+    entry.type = "merge";
+    entry.epoch = joined.epoch.epoch;
+    entry.id = selected.attempt->uid();
+    entry.replica = storage.session->getIdentity().replica;
+    entry.created = time(nullptr);
+    entry.removed = selected.removed;
+    entry.added.push_back({selected.attempt->makeRecord(*new_part), {}});
+    entry.resolved = joined.attempts.getResolved();
+    return entry;
+}
+
+void SharedMergeTreeMergeTask::checkEntry(const LogEntry & entry) const
+{
+    const auto & job = selected.job;
+    const bool is_same = entry.id == job.uid && entry.added.size() == 1 && entry.added.front().part.uid == job.uid
+        && entry.added.front().part.name == job.target
+        && std::ranges::equal(entry.removed, job.inputs, {}, &RemovedPart::name);
+    if (!is_same)
+        throw Exception(ErrorCodes::LOGICAL_ERROR,
+            "The merge into {} ({}) with {} inputs does not match its job, which has the target {} ({}) and the inputs {}",
+            entry.added.empty() ? "" : entry.added.front().part.name, entry.id, entry.removed.size(), job.target, job.uid, fmt::join(job.inputs, ", "));
+}
+
+void SharedMergeTreeMergeTask::commit()
+{
+    new_part = merge_task->takeResultPart();
+    new_part->getDataPartStorage().commitTransaction();
+    new_part->is_temp = false;
+    new_part->renameTo(StorageSharedMergeTree::getPartDirectory(new_part->name, selected.attempt->uid()), /*remove_new_dir_if_exists=*/ false);
+
+    const auto entry = makeEntry();
+    checkEntry(entry);
+    FailPointInjection::pauseFailPoint(FailPoints::smt_merge_pause_before_commit);
+
+    {
+        /// Until the outcome is recorded. A memory limit must not turn a committed merge into an error, and it must not get between
+        /// an unknown outcome and the updater that takes care of it.
+        LockMemoryExceptionInThread lock_memory_exception(VariableContext::Global);
+
+        try
+        {
+            throwIfStopped();
+
+            /// The entry can be applied before the reply arrives, so both come before the first request.
+            is_handed_over = true;
+            storage.updater->addLocalPart(entry.id, new_part);
+            selected.attempt->setSent();
+
+            committed_entry = send(entry);
+            /// Proven absent, so the same part can be sent again. That needs a new job, because the old fence is used up.
+            while (!committed_entry && storage.tryAssignAgain(selected, [this] { throwIfStopped(); }))
+                committed_entry = send(entry);
+            if (!committed_entry)
+                throw Exception(ErrorCodes::ABORTED,
+                    "The merge into {} was not committed: its request was lost, and its inputs are not free any more", new_part->name);
+        }
+        catch (...)
+        {
+            /// Without the attempt the outcome is unknown, and then nothing is deleted. In all other cases there is no such entry.
+            if (selected.attempt)
+                discard();
+            throw;
+        }
+
+        /// The commit is proven. This is not in the block above, because after an exception nothing may be deleted any more.
+        injectMemoryLimit();
+        storage.updater->acknowledge(*committed_entry);
+        selected.attempt->setCommitted();
+        LOG_DEBUG(storage.log, "Merged {} parts into {} ({}) with the log entry {}", entry.removed.size(), new_part->name, entry.id, *committed_entry);
+    }
+
+    /// The merge does not depend on it, so it is skipped if memory is short.
+    writePartLog({});
+    merge_task.reset();
+    /// The updater has it, or it is a part of the table already.
+    new_part.reset();
+}
+
+std::optional<Int64> SharedMergeTreeMergeTask::send(const LogEntry & entry)
+{
+    const auto & joined = selected.attempt->getJoined();
+    const auto session = selected.assignment->getSession();
+
+    /// The assignment gives up the job if this throws. After that the commit does.
+    auto commit = joined.table->adoptFence(
+        std::make_shared<ZooKeeperWithFaultInjection>(session), session, joined.epoch, selected.assignment->fencePath());
+    selected.assignment->handOver();
+    selected.assignment.reset();
+
+    const auto result = commit->send(entry, storage.updater->pinFloor());
+    if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
+        return committed->sequence;
+    if (const auto * refused = std::get_if<SharedMergeTreeKeeper::Refused>(&result))
+        throw Exception(ErrorCodes::ABORTED, "The merge into {} was not committed, because Keeper has refused it at the path {}: {}",
+            new_part->name, refused->path, Coordination::errorMessage(refused->code));
+
+    return resolve(std::move(commit), std::get<SharedMergeTreeKeeper::Unknown>(result).error);
+}
+
+std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMergeTreeKeeper::Commit> commit, const std::exception_ptr & error)
+{
+    /// First of all: whatever is thrown below, the objects of a part that can be committed are not deleted.
+    auto attempt = std::move(selected.attempt);
+    LOG_INFO(storage.log, "The reply to the commit of the merge into {} ({}) was lost: {}",
+        selected.job.target, selected.job.uid, getExceptionMessage(error, /*with_stacktrace=*/ false));
+
+    auto period = min_resolve_period;
+    while (true)
+    {
+        const auto joined = storage.session->tryGetJoined();
+        /// After another join the old epoch is closed, and nobody can prove anything about it any more.
+        const bool is_over = joined && joined.get() != &attempt->getJoined();
+        if (joined && !is_over)
+        {
+            try
+            {
+                fiu_do_on(FailPoints::smt_merge_resolve_fail,
+                {
+                    throw Coordination::Exception(Coordination::Error::ZOPERATIONTIMEOUT);
+                });
+                const auto sequence = commit->resolve(*joined->keeper);
+                selected.attempt = std::move(attempt);
+                return sequence;
+            }
+            catch (...)
+            {
+                tryLogCurrentException(storage.log, "Still unknown whether a merge was committed", LogsLevel::information);
+            }
+        }
+
+        bool give_up = is_over || isStopped();
+        if (!give_up)
+        {
+            std::unique_lock lock(stop_mutex);
+            give_up = stop_event.wait_for(lock, period, [this] { return stopped; });
+        }
+        if (give_up)
+        {
+            injectMemoryLimit();
+            /// If the entry appears in the log, the part is used.
+            storage.updater->addUnresolved({std::move(commit), std::move(attempt)});
+            throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+                "Unknown whether the merge into {} ({}) was committed, because the reply of Keeper was lost. "
+                "The table has either its sources or its result", selected.job.target, selected.job.uid);
+        }
+        period = std::min(2 * period, max_resolve_period);
+    }
+}
+
+void SharedMergeTreeMergeTask::discard()
+{
+    storage.updater->removeLocalPart(selected.attempt->uid());
+    merge_task.reset();
+    /// The part has to be gone from memory, before the same range can be merged again.
+    if (new_part)
+        StorageSharedMergeTree::forgetPart(std::exchange(new_part, nullptr));
+    selected.attempt->discard();
+}
+
+bool SharedMergeTreeMergeTask::isStopped()
+{
+    if (query_status && query_status->isKilled())
+        return true;
+    std::lock_guard lock(stop_mutex);
+    return stopped;
+}
+
+void SharedMergeTreeMergeTask::throwIfStopped()
+{
+    if (isStopped())
+        throw Exception(ErrorCodes::ABORTED, "The merge into {} was stopped", selected.job.target);
+}
+
+void SharedMergeTreeMergeTask::writePartLog(const ExecutionStatus & status) noexcept
+{
+    try
+    {
+        injectMemoryLimit();
+        auto counters = std::make_shared<ProfileEvents::Counters::Snapshot>(thread_group->performance_counters.getPartiallyAtomicSnapshot());
+        storage.writePartLog(
+            PartLogElement::MERGE_PARTS, status, watch.elapsed(), selected.future_part->name, new_part, selected.future_part->parts,
+            merge_list_entry.get(), std::move(counters), {}, merge_task ? merge_task->grabProjectionsMergeTime() : std::map<String, UInt64>{});
+    }
+    catch (...)
+    {
+        tryLogCurrentException(storage.log, "Cannot write to the part log");
+    }
+}
+
+void SharedMergeTreeMergeTask::injectMemoryLimit()
+{
+    fiu_do_on(FailPoints::smt_merge_memory_limit, { CurrentMemoryTracker::injectFault(); });
+}
+
+void SharedMergeTreeMergeTask::cancel() noexcept
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeMergeTask::cancel");
+    if (merge_task)
+        merge_task->cancel();
+    merge_task.reset();
+    selected.assignment.reset();
+}
+
+}

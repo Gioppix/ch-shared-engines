@@ -37,6 +37,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_apply_log_pause_before_entry[];
     extern const char smt_position_write_lose_reply[];
     extern const char smt_updater_pause[];
 }
@@ -318,6 +319,7 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
     }
     state_changed.notify_all();
     task->schedule();
+    storage.onJoined(joined_);
 
     for (auto & part : unused_parts)
         storage.forgetPart(std::move(part));
@@ -381,7 +383,10 @@ void SharedMergeTreePartsUpdater::run()
                 return;
             }
             for (const auto & [number, entry] : *entries)
+            {
+                FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
+            }
 
             /// Sets the watch and looks in one step, so no entry is missed in between.
             if (entries->size() < max_entries
@@ -452,9 +457,15 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, const LogEntry & entr
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} adds the part {} again", number, part->record->name);
     }
 
+    AppliedEntry applied{number, entry.id, {}};
+    for (const auto & record : entry.removed)
+        applied.removed.push_back(record.uid);
+
     LOG_TRACE(log, "Applying the log entry {} of the type '{}' from the replica {}: {} parts are added, {} are removed",
         number, entry.type, entry.replica, added.size(), removed.size());
     change(std::move(added), removed, number);
+    /// Nothing can fail between these two, so no running merge misses that its sources are gone.
+    storage.onApplied(applied);
 }
 
 void SharedMergeTreePartsUpdater::change(
@@ -740,7 +751,8 @@ bool SharedMergeTreePartsUpdater::isReadable() const
     return readable;
 }
 
-MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(const CheckCancelled & check_cancelled)
+MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(
+    const CheckCancelled & check_cancelled, const std::optional<String> & partition_id)
 {
     while (true)
     {
@@ -749,8 +761,10 @@ MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(const
         {
             auto lock = storage.readLockParts();
             std::lock_guard opening_lock(opening_mutex);
-            for (const auto & [_, part] : parts)
+            for (const auto & [info, part] : parts)
             {
+                if (partition_id && info.getPartitionId() != *partition_id)
+                    continue;
                 snapshot.push_back(part);
                 failures_before.push_back(part->failures);
                 /// Does not wait for the next retry.

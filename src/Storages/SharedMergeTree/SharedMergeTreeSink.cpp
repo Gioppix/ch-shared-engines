@@ -224,7 +224,7 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
 
     bool may_be_committed = false;
     part->is_temp = false;
-    part->renameTo(part->name, /*remove_new_dir_if_exists=*/ false);
+    part->renameTo(StorageSharedMergeTree::getPartDirectory(part->name, attempt.uid()), /*remove_new_dir_if_exists=*/ false);
     SCOPE_EXIT_SAFE({
         /// The entry was not sent, or Keeper has refused it. So it will never be in the log.
         if (!may_be_committed)

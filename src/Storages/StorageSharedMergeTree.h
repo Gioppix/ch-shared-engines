@@ -2,16 +2,21 @@
 
 #include <Storages/MergeTree/IReplicatedMergeTree.h>
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/TableZnodeInfo.h>
+#include <base/scope_guard.h>
 
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
 
 
 namespace DB
@@ -97,6 +102,9 @@ public:
         bool cleanup,
         ContextPtr query_context) override;
 
+    /// For `SYSTEM STOP MERGES`.
+    ActionLock getActionLock(StorageActionBlockType action_type) override;
+
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;
     void checkAlterPartitionIsPossible(
@@ -139,6 +147,7 @@ public:
     bool dropReplica(const String & replica, const QueryStatusPtr & query_status);
 
 private:
+    friend class SharedMergeTreeMergeTask;
     friend class SharedMergeTreePartsUpdater;
     friend class SharedMergeTreeSink;
 
@@ -151,12 +160,52 @@ private:
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
 
-    /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`.
+    /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`. `tryStartPart` returns nothing if this
+    /// server still writes another part to the directory.
+    SharedMergeTreePartAttemptPtr tryStartPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
     SharedMergeTreePartAttemptPtr startPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
+    /// The name of the directory of a part on this server. Names alone are not unique: two replicas can merge the same parts, for
+    /// example if the first one has lost its job, and then this server can have both results for a moment.
+    static String getPartDirectory(const String & part_name, const String & uid);
     /// Makes a part of the table usable on this server. Reads from object storage.
     MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record);
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
     static void forgetPart(MutableDataPartPtr part);
+
+    using CheckCancelled = SharedMergeTreePartsUpdater::CheckCancelled;
+
+    /// What a merge in one partition can be selected from. All of it was read in the session of `joined`, see section 9 of
+    /// `ARCHITECTURE.md` for the order.
+    struct MergeCandidates
+    {
+        SharedMergeTreeSession::JoinedPtr joined;
+        std::shared_ptr<const SharedMergeTreePartsUpdater::Snapshot> snapshot;
+        std::shared_ptr<const SharedMergeTreeMergePredicate> predicate;
+        StorageMetadataPtr metadata_snapshot;
+    };
+    MergeCandidates readMergeCandidates(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled) const;
+    /// Returns nothing if the partition has changed after the candidates were read.
+    std::unique_ptr<SharedMergeTreeJobs::Assignment> tryAssign(
+        const MergeCandidates & candidates, const String & partition_id, const SharedMergeTree::Job & job) const;
+
+    /// Larger merges need parts with full storage, which this version cannot write. A packed part is written to a temporary file
+    /// first, so without the limit one statement could fill the local disk.
+    UInt64 getMaxSourceBytesForMerge() const;
+    /// Assigns a merge of all parts of the partition to this replica. The result has no assignment if another job was assigned in
+    /// the partition at the same moment. Then the parts have to be selected again.
+    std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectPartitionMerge(
+        const String & partition_id, const CheckCancelled & check_cancelled);
+    /// A new job for a merge that is finished, but whose commit is proven absent. Returns false if its inputs are not free.
+    bool tryAssignAgain(SharedMergeTreeMergeTask::Selected & selected, const CheckCancelled & check_cancelled) const;
+
+    /// Both are called while the log is applied, so they only take notes. Merges that cannot be committed any more are stopped.
+    void onApplied(const SharedMergeTreePartsUpdater::AppliedEntry & entry) noexcept;
+    void onJoined(const SharedMergeTreeSession::JoinedPtr & joined) noexcept;
+    void stopMerges(const std::function<bool(const SharedMergeTreeMergeTask &)> & predicate) noexcept;
+    /// As long as the result exists, the merge can be stopped. The list owns nothing: the last owner of a merge deletes the
+    /// objects of its part, and that must not be the thread that applies the log.
+    [[nodiscard]] scope_guard registerMerge(SharedMergeTreeMergeTask & merge);
 
     [[noreturn]] void throwNotImplemented(std::string_view what) const;
 
@@ -175,6 +224,10 @@ private:
 
     const TableZnodeInfo zookeeper_info;
     MergeTreeDataWriter writer;
+    MergeTreeDataMergerMutator merger_mutator;
+
+    std::mutex merges_mutex;
+    std::unordered_set<SharedMergeTreeMergeTask *> running_merges;
 
     /// Set once in the constructor. Before that `getStoragePolicy` returns the configured policy.
     StoragePolicyPtr overlay_policy;
