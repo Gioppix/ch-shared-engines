@@ -139,7 +139,7 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/log/log-<seq>` | persistent sequential | one entry for each commit |
 | `T/block_numbers/<partition>` | persistent, never deleted | `base` (0, except after a recovery) and `void`, a list of block ranges whose rows were removed by a statement |
 | `T/block_numbers/<partition>/block-<n>` | ephemeral sequential | fence of an insert, a mutation or a partition operation |
-| `T/jobs/<partition>` | persistent, never deleted | its version serializes assignment. Created together with `block_numbers/<partition>`, by the first multi that needs the partition |
+| `T/jobs/<partition>` | persistent, never deleted | its version serializes assignment. Created together with `block_numbers/<partition>`, by the first multi that needs the partition. A partition `patch-<...>` has both nodes too: a patch part takes its own block number there, and patch parts are merged there. The `UPDATE` holds a second number, in the original partition, which becomes the mutation in the name of the patch part |
 | `T/jobs/<partition>/<fence id>` | ephemeral | fence of a merge or part mutation: `{type, uid, target, inputs, created}`. The replica follows from the epoch in the fence id |
 | `T/attempts/<fence id>` | ephemeral | fence of any other commit |
 | `T/mutations` | persistent, never deleted | `next`: the id of the next mutation |
