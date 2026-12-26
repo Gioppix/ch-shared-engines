@@ -12,6 +12,7 @@ namespace ErrorCodes
 {
     extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
+    extern const int NOT_IMPLEMENTED;
 }
 
 void SharedMergeTreeVirtualParts::addJob(const SharedMergeTree::Job & job)
@@ -36,6 +37,12 @@ SharedMergeTreeMergePredicate::SharedMergeTreeMergePredicate(
     : DistributedMergePredicate(PartitionIdsHint{})
     , before(std::move(before_))
 {
+    /// Patch parts need two more things that are not read here: the open blocks of their original partition, and the data
+    /// versions of its parts. Without them, the base class silently skips its checks for patch parts.
+    for (const auto & partition : partitions)
+        if (MergeTreePartInfo::getKind(partition) == MergeTreePartInfo::Kind::Patch)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Merges of patch parts in partition {} are not supported yet", partition);
+
     /// Order of actions is important, DO NOT CHANGE.
     /// A block below a part of `before` got its number before that part was committed. So when the open blocks are read,
     /// it is either still open, or it has ended and its part is in `now`, unless that part was removed again.

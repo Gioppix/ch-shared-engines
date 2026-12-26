@@ -9,6 +9,11 @@
 #include <gtest/gtest.h>
 
 
+namespace DB::ErrorCodes
+{
+    extern const int NOT_IMPLEMENTED;
+}
+
 namespace DB::SharedMergeTree
 {
 namespace
@@ -419,12 +424,18 @@ TEST_F(SharedMergeTreeJobsTest, CleanupDoesNotTouchAnotherOwnerOfThePath)
 TEST_F(SharedMergeTreeJobsTest, FailedCleanupEndsTheSession)
 {
     const Strings parts{insert(), insert()};
-    auto assignment = assign(first, *read(), makeJob(first, parts, "all_0_1_1"));
-    ASSERT_TRUE(assignment);
+    auto left = assign(first, *read(), makeJob(first, {parts[0]}, "all_0_0_1"));
+    auto right = assign(first, *read(), makeJob(first, {parts[1]}, "all_1_1_1"));
+    ASSERT_TRUE(left && right);
     hooked->fail_next_multi = true;
-    assignment.reset();
+    left.reset();
     EXPECT_FALSE(hooked->fail_next_multi);
     EXPECT_TRUE(zk->expired());
+
+    /// Nothing is sent after the end of the session, which has removed the node.
+    hooked->fail_next_multi = true;
+    right.reset();
+    EXPECT_TRUE(hooked->fail_next_multi);
 }
 
 TEST_F(SharedMergeTreeJobsTest, JobsThatMustNotBeWritten)
@@ -504,6 +515,20 @@ TEST_F(SharedMergeTreeJobsTest, UnreadableJobIsNotFree)
     EXPECT_NO_THROW(read());
     zk->create(table->jobsPath("all") + "/unknown", "", zkutil::CreateMode::Ephemeral);
     EXPECT_THROW(read(), Exception);
+}
+
+TEST_F(SharedMergeTreeJobsTest, PatchPartsAreRefused)
+{
+    insert();
+    try
+    {
+        read({}, {}, {"all", "patch-" + String(32, 'a') + "-all"});
+        FAIL();
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::NOT_IMPLEMENTED);
+    }
 }
 
 TEST_F(SharedMergeTreeJobsTest, PartitionWithoutNodes)

@@ -106,7 +106,7 @@ VectorWithMemoryTracking<SharedMergeTreeJobs::PartitionState> SharedMergeTreeJob
             if (error == Error::ZNONODE)
                 ++missing;
             else if (error != Error::ZOK)
-                throw Coordination::Exception::fromPath(error, table->jobsPath(partition));
+                throw Coordination::Exception::fromPath(error, requests[i * reads_for_partition + j]->getPath());
         }
 
         if (missing == reads_for_partition)

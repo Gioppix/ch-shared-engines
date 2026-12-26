@@ -35,7 +35,7 @@ private:
     MapWithMemoryTracking<MergeTreePartInfo, String> targets;
 };
 
-/// The engine has no mutations yet, so all parts have the same version.
+/// The engine has no mutations yet, so all parts have the same version. This has to be replaced before the first mutation.
 struct SharedMergeTreeMutationsState
 {
     Int64 getCurrentMutationVersion(const String & /*partition_id*/, Int64 /*data_version*/) const { return 0; }
