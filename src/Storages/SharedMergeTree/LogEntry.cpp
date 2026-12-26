@@ -1,9 +1,12 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/PartRecordIO.h>
+#include <Storages/MergeTree/MergeTreePartInfo.h>
+#include <Common/MapWithMemoryTracking.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
 
 #include <algorithm>
+#include <functional>
 
 
 namespace DB::SharedMergeTree
@@ -74,6 +77,78 @@ void checkInventory(const LogEntry & entry)
         visit(added.part, ownIncarnation(added.part));
 }
 
+/// Both the assignment and the log describe exactly the inputs removed by
+/// the commit. Gaps are allowed, for example after dropping an earlier part.
+void checkMerge(std::string_view type, const String & target_name, const auto & inputs, auto get_name)
+{
+    require(!inputs.empty(), "missing inputs");
+    const auto target = parsePartName(target_name);
+    Int64 previous = -1;
+    for (const auto & source : inputs)
+    {
+        const auto input = parsePartName(get_name(source));
+        require(input.getPartitionId() == target.getPartitionId(), "input partition");
+        require(input.min_block > previous, "input order");
+        if (previous == -1)
+            require(input.min_block == target.min_block, "first block of target");
+        if (type == "merge")
+            require(input.level < target.level && input.mutation <= target.mutation, "merge target");
+        else
+            require(inputs.size() == 1 && input.level == target.level && input.mutation < target.mutation, "mutation target");
+        previous = input.max_block;
+    }
+    require(previous == target.max_block, "last block of target");
+}
+
+void checkVoidRanges(const LogEntry & entry)
+{
+    if (entry.type == "drop" && entry.void_ranges.empty())
+    {
+        const bool detached = entry.isDetachedRemoval(entry.removed.front());
+        for (const auto & part : entry.removed)
+        {
+            require(entry.isDetachedRemoval(part) == detached, "mixed live and detached removals");
+            if (detached)
+                require(AttemptID::parse(part.uid).kind == 'c', "detached uid");
+        }
+        return;
+    }
+
+    /// Ranges may overlap. For each start keep the farthest end of any
+    /// range starting at or before it, within the same partition.
+    MapWithMemoryTracking<std::pair<std::string_view, Int64>, Int64> ends;
+    for (const auto & range : entry.void_ranges)
+    {
+        auto & end = ends[{range.partition, range.first}];
+        end = std::max(end, range.last);
+    }
+    std::string_view partition;
+    Int64 farthest = 0;
+    for (auto & [key, end] : ends)
+    {
+        if (key.first != partition)
+        {
+            partition = key.first;
+            farthest = 0;
+        }
+        farthest = std::max(farthest, end);
+        end = farthest;
+    }
+    for (const auto & part : entry.removed)
+    {
+        auto input = parsePartName(part.name);
+        if (input.isPatch())
+        {
+            require(entry.type != "detach", "detached patch part");
+            continue;
+        }
+        auto it = ends.upper_bound({input.getPartitionId(), input.min_block});
+        require(it != ends.begin(), "missing void range");
+        --it;
+        require(it->first.first == input.getPartitionId() && it->second >= input.max_block, "uncovered removal");
+    }
+}
+
 void checkEntry(const LogEntry & entry)
 {
     const auto & type = entry.type;
@@ -106,7 +181,7 @@ void checkEntry(const LogEntry & entry)
     require(entry.void_ranges.empty() || type == "drop" || type == "detach" || type == "replace" || type == "move out", "void");
     for (const auto & range : entry.void_ranges)
     {
-        require(isValidPartitionID(range.partition), "void partition");
+        require(isValidPartitionID(range.partition) && !range.partition.starts_with(MergeTreePartInfo::PATCH_PART_PREFIX), "void partition");
         require(range.first <= range.last, "void");
     }
 
@@ -117,8 +192,6 @@ void checkEntry(const LogEntry & entry)
             require(id.kind == 'i', "insert uid");
         if (type == "update")
             require(id.kind == 'u', "update uid");
-        if (type == "attach")
-            require(id.kind == 'c', "attach uid");
         if (type == "merge" || type == "mutate")
             require(id.kind == 'm', "merge or mutation uid");
     }
@@ -128,12 +201,17 @@ void checkEntry(const LogEntry & entry)
         require(entry.added.empty() || type == "replace" || type == "move in", "add");
     }
 
-    if (type == "merge")
-        require(!entry.removed.empty(), "merge sources");
-    else if (type == "mutate")
-        require(entry.removed.size() == 1, "mutation source");
+    if (type == "merge" || type == "mutate")
+        checkMerge(type, entry.added.front().part.name, entry.removed, [](const auto & part) -> const String & { return part.name; });
     else if (type == "attach")
+    {
         require(entry.removed.size() <= 1, "attach source");
+        if (!entry.removed.empty())
+        {
+            const auto & source = entry.removed.front();
+            require(entry.isDetachedRemoval(source) && AttemptID::parse(source.uid).kind == 'c', "detached uid");
+        }
+    }
     else if (type == "drop")
         require(!entry.removed.empty() || !entry.void_ranges.empty(), "drop");
     else if (type != "detach" && type != "replace" && type != "move out")
@@ -144,22 +222,36 @@ void checkEntry(const LogEntry & entry)
     else
         require(entry.detached.empty(), "detach");
 
+    if (type == "drop" || type == "detach" || type == "replace" || type == "move out")
+        checkVoidRanges(entry);
+
+    /// The commit only proves that the author's epoch is still open.
+    auto check_clone = [&](const PartRecord & part)
+    {
+        const auto clone = AttemptID::parse(part.uid);
+        require(clone.kind == 'c' && clone.epoch == entry.epoch, "clone uid");
+    };
     if (type == "detach")
     {
         UnorderedSetWithMemoryTracking<std::string_view> originals;
         for (const auto & part : entry.removed)
             require(originals.emplace(part.name).second, "duplicate detach source");
-        for (const auto & part : entry.detached)
+        for (size_t i = 0; i < entry.detached.size(); ++i)
         {
-            require(AttemptID::parse(part.uid).kind == 'c', "detach uid");
-            require(originals.erase(part.name) == 1, "detach source name");
+            const auto & part = entry.detached[i];
+            check_clone(part);
+            require(part.name == entry.removed[i].name, "detach source name");
         }
     }
     UnorderedSetWithMemoryTracking<std::string_view> names;
     for (const auto & added : entry.added)
     {
-        if (type == "replace" || type == "move in")
-            require(AttemptID::parse(added.part.uid).kind == 'c', "clone uid");
+        if (type == "attach" || type == "replace" || type == "move in")
+        {
+            check_clone(added.part);
+            const auto info = parsePartName(added.part.name);
+            require(!info.isPatch() && info.min_block == info.max_block && !info.mutation, "single block");
+        }
         if (entry.added.size() > 1)
             require(names.emplace(added.part.name).second, "duplicate added name");
     }
@@ -230,6 +322,20 @@ template <> struct Codec<Attempt>
     }
 };
 
+bool LogEntry::isDetachedRemoval(const RemovedPart & part) const
+{
+    if (part.name.starts_with(MergeTreePartInfo::PATCH_PART_PREFIX))
+        return false;
+    return type == "attach" || (type == "drop" && void_ranges.empty());
+}
+
+void Job::checkNode(std::string_view partition, std::string_view fence_id) const
+{
+    const auto fence = AttemptID::parse(fence_id);
+    require(fence.isFence() && fence.epoch == AttemptID::parse(uid).epoch, "job fence");
+    require(parsePartName(target).getPartitionId() == partition, "job partition");
+}
+
 template <> struct Codec<Job>
 {
     void operator()(auto & io, auto & r) const
@@ -241,11 +347,7 @@ template <> struct Codec<Job>
         io.field("created", r.created);
         require(r.type == "merge" || r.type == "mutate", "job type");
         require(AttemptID::parse(r.uid).kind == 'm', "job uid");
-        checkPartName(r.target);
-        checkUnique(r.inputs, "duplicate job input");
-        require(!r.inputs.empty() && (r.type == "merge" || r.inputs.size() == 1), "job inputs");
-        for (const auto & input : r.inputs)
-            checkPartName(input);
+        checkMerge(r.type, r.target, r.inputs, std::identity{});
     }
 };
 
