@@ -214,6 +214,17 @@ def dependencies(entries):
     return deps
 
 
+INVALIDATED = "invalidated_system_columns.txt"
+
+
+def check_blobs(blobs):
+    for key, size, path in blobs:
+        match(KEY, key)
+        number(size)
+        # A replica needs this file to open a part, so it is in the record or in the manifest.
+        require(path != INVALIDATED, f"object for {path}")
+
+
 def read_part(source, nested=False):
     fields = record(
         source,
@@ -235,7 +246,8 @@ def read_part(source, nested=False):
             1,
         )
         | {"head": 2},
-        {"partition": 1, "manifest": 2} | ({"small files": 1} if nested == "add" else {}),
+        {"partition": 1, "manifest": 2, "invalidated columns": 1}
+        | ({"small files": 1} if nested == "add" else {}),
         {"minmax": 2, "projection": 3, "blob": 3, "dep": 4},
         nested=nested,
     )
@@ -260,10 +272,12 @@ def read_part(source, nested=False):
         require(
             "manifest" in fields and not fields["projection"], "full part without a manifest or with projections"
         )
+    if "invalidated columns" in fields:
+        patch = part_name(fields["name"]).patch
+        require(fields["storage"] == "packed" and not patch, "invalidated columns of a full or a patch part")
+        require(fields["invalidated columns"], "empty invalidated columns")
     require(bool(fields["blob"]) != ("manifest" in fields), "expected either blobs or a manifest")
-    for key, size, _ in fields["blob"]:
-        match(KEY, key)
-        number(size)
+    check_blobs(fields["blob"])
     if "manifest" in fields:
         key, size = fields["manifest"]
         match(KEY, key)
@@ -285,7 +299,7 @@ def read_part(source, nested=False):
     )
 
 
-def read_manifest(data, owner):
+def read_manifest(data, owner, patch=False):
     header, sep, payload = data.partition(b"\n\n")
     require(sep, "missing manifest delimiter")
     fields = record(lines(header + b"\n"), {"uid": 1}, repeated={"blob": 3, "file": 2})
@@ -294,6 +308,8 @@ def read_manifest(data, owner):
     require(len(dict(fields["file"])) == len(fields["file"]), "duplicate file")
     for path, _ in fields["file"]:
         require(path.rsplit("/", 1)[-1] != "data.packed", "inline data.packed")
+        require(not patch or path != INVALIDATED, "invalidated columns of a patch part")
+    check_blobs(fields["blob"])
     return fields["blob"]
 
 
@@ -433,7 +449,7 @@ def read_log(data, sequence):
         match(r"[0-9]{10}", mutation)
     match(HEX, fields["epoch"])
     require(fields["id"].startswith(fields["epoch"] + "-"), "wrong epoch in log id")
-    if kind in {"insert", "update", "attach", "merge", "mutate"}:
+    if kind in {"insert", "attach", "merge", "mutate"}:
         require(fields["id"] == fields["add"][0].uid, "log id differs from added uid")
     else:
         match(FENCE, fields["id"])

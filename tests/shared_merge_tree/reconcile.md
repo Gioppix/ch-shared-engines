@@ -73,7 +73,7 @@ The checker reads ephemeral merge and mutation jobs in `jobs/<partition>`. It ch
 
 Every new uid under `add` or `detach` must belong to the author of the log entry. The checker verifies each one, even when the entry id identifies a fence. Removals and dependencies can refer to older epochs.
 
-An insert adds one block at level 0 or 1. A lightweight update adds one patch block at level 0. Its mutation suffix is the nonzero block number of the update in the original partition. The patch part gets its own block number in the patch partition, which needs its own pair of parents in `jobs` and `block_numbers`. These names stay with their uids through removal and retirement, even after the original addition leaves the log.
+An insert adds one block at level 0 or 1. A lightweight update adds one patch block at level 0. Its mutation suffix is the nonzero block number of the update in the original partition. One update adds 1 to 1,000 patch parts, and its entry has a fence id. The patch part gets its own block number in the patch partition, which needs its own pair of parents in `jobs` and `block_numbers`. These names stay with their uids through removal and retirement, even after the original addition leaves the log.
 
 An attach, replacement or move into a table gives each added regular part a single block with no mutation suffix. The audit checks this shape for live clones and removals from the live set. A detach pairs distinct source names with clones in order. A detached part keeps its original name even in retirement, so it may span several blocks or have a mutation suffix.
 

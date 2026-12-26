@@ -210,6 +210,32 @@ class RecordTest(unittest.TestCase):
         ):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 read_manifest(data, UID)
+        columns = encode(f"uid: {UID}\nfile: invalidated_system_columns.txt\t1\n\n") + b"x"
+        self.assertEqual(read_manifest(columns, UID), [])
+        with self.assertRaisesRegex(ValueError, "patch part"):
+            read_manifest(columns, UID, True)
+        with self.assertRaisesRegex(ValueError, "object for"):
+            read_manifest(encode(f"uid: {UID}\nblob: {BLOB}\t1\tinvalidated_system_columns.txt\n\n"), UID)
+
+    def test_invalidated_columns(self):
+        def check(part):
+            read_part(lines(encode(part)))
+
+        columns = "invalidated columns: _block_number\\n_block_offset\\n\n"
+        check(PART + columns)
+        full = PART.replace("storage: packed\nhead: 1\t2", "storage: full\nhead: 0\t0").split("blob: ")[0]
+        full += f"manifest: {BLOB}\t4\n"
+        check(full)
+        patch_part = PART.replace("p_1_1_1", "patch-a-p_1_1_0_2").replace(UID, EPOCH + "-u0")
+        check(patch_part)
+        for part, message in (
+            (full + columns, "full or a patch"),
+            (patch_part + columns, "full or a patch"),
+            (PART + "invalidated columns: \n", "empty"),
+            (PART + f"blob: {BLOB[:-1]}1\t4\tinvalidated_system_columns.txt\n", "object for"),
+        ):
+            with self.subTest(part=part), self.assertRaisesRegex(ValueError, message):
+                check(part)
 
     def test_log_shape(self):
         def entry(kind, extra="", identity=None):
@@ -246,7 +272,7 @@ class RecordTest(unittest.TestCase):
             entry("alter"),
             encode(CREATE),
             entry("insert", "", UID),
-            entry("update", "", EPOCH + "-u0"),
+            entry("update"),
             entry("insert", add, EPOCH + "-i1"),
             entry("insert", add[:-1], UID),
             entry("insert", add[:-1] + "small files: ab\n\n", UID),
@@ -277,7 +303,7 @@ class RecordTest(unittest.TestCase):
         def log(kind, name, extra=""):
             suffix = {"merge": "m", "mutate": "m", "insert": "i", "update": "u"}.get(kind, "c") + "7"
             uid = f"{EPOCH}-{suffix}"
-            identity = f"{EPOCH}-f8" if kind in {"move in", "replace"} else uid
+            identity = f"{EPOCH}-f8" if kind in {"move in", "replace", "update"} else uid
             part = PART.replace("p_1_1_1", name).replace(UID, uid).replace("/i0/", f"/{suffix}/")
             if kind == "move in":
                 extra += f"cross: {EPOCH}-f9\t{INC}\n"
@@ -325,6 +351,13 @@ class RecordTest(unittest.TestCase):
         read_log(log("mutate", "p_1_1_0_2", remove), 1)
         with self.assertRaisesRegex(ValueError, "unexpected uid kind"):
             read_log(log("insert", "p_1_1_1").replace(b"-i7", b"-m7").replace(b"/i7/", b"/m7/"), 1)
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            read_log(
+                log("update", "patch-a-p_1_1_0_2").replace(
+                    b"id: " + EPOCH.encode() + b"-f8", b"id: " + EPOCH.encode() + b"-u7"
+                ),
+                1,
+            )
         for data in (
             log("insert", "p_1_1_2"),
             log("insert", "patch-a-p_1_1_0"),
@@ -1160,7 +1193,7 @@ class AuditTest(unittest.TestCase):
         part = PART.replace("p_1_1_1", name).replace(UID, uid).replace(BLOB, key)
         self.nodes[f"/t/parts/{name}"] = part
         self.nodes["/t/log/log-0000000002"] = (
-            f"type: update\nepoch: {EPOCH}\nid: {uid}\nresolved: 1\t1\t0\t0\nreplica: r\ncreated: 1\n"
+            f"type: update\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t1\t0\t0\nreplica: r\ncreated: 1\n"
             f"add: {name}\n{part}\n"
         )
         self.objects[key] = b"data"
