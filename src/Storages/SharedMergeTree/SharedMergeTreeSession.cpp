@@ -617,6 +617,7 @@ std::optional<UInt64> SharedMergeTreeSession::join(
 
     /// From now on this process has to show that it is alive, also if loading the parts fails.
     held = result;
+    is_held_checked = true;
     is_held_loaded = false;
     sign_period_ms = SharedMergeTreeKeeper::signPeriodMs(record.session_timeout_ms);
     since_last_sign.emplace();
@@ -754,12 +755,14 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::reconnec
     /// `active` belongs to this session now, so `disconnect` has to use it too.
     const auto current = std::make_shared<const Joined>(keeper, held->table, held->epoch, held->attempts);
     held = current;
+    is_held_checked = false;
     const auto epoch_path = current->table->epochPath(current->epoch.epoch);
     if (!keeper->existsWatch(epoch_path, nullptr, task->getWatchCallback()))
         throw Coordination::Exception::fromPath(Error::ZNONODE, epoch_path);
 
     if (const auto problem = callbacks.resume(current))
         return Obstacle{.reason = describeLostWrites(*problem), .can_read = true};
+    is_held_checked = true;
     setJoined(current);
     LOG_INFO(log, "Replica {} goes on with the epoch {} in a new session", identity.replica, current->epoch.epoch);
     return {};
@@ -856,6 +859,7 @@ void SharedMergeTreeSession::holdFoundEpoch(const zkutil::ZooKeeperPtr & keeper,
     found->epoch = {.epoch = epoch, .marker_czxid = 0, .epoch_czxid = opened.member_epoch_czxid};
     held = std::move(found);
     is_held_loaded = false;
+    is_held_checked = true;
     sign_period_ms = SharedMergeTreeKeeper::signPeriodMs(opened.member_session_timeout_ms);
     since_last_sign.reset();
     if (!signLife(*keeper))
@@ -1030,7 +1034,8 @@ void SharedMergeTreeSession::disconnect(bool close_epoch)
     {
         return;
     });
-    if (!close_epoch || !closeEpoch(*current))
+    /// If Keeper has lost writes, a closed epoch would make this final: nobody would keep the objects of the lost inserts any more.
+    if (!close_epoch || !is_held_checked || !closeEpoch(*current))
         removeLivenessNode(*current->keeper, *current->table, current->epoch);
 }
 
