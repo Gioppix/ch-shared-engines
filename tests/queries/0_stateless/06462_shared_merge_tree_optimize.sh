@@ -14,7 +14,7 @@ path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
 
 function sql()
 {
-    $CLICKHOUSE_CLIENT -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
 }
 
 function keeper()

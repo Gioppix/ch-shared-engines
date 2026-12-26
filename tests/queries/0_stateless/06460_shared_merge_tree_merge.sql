@@ -7,6 +7,8 @@
 
 -- With this setting, an insert would create parts of the level 1.
 SET optimize_on_insert = 0;
+-- With these, a part could get another name.
+SET insert_keeper_fault_injection_probability = 0, async_insert = 0;
 
 CREATE TABLE r1 (p UInt8, k UInt64, v String) ENGINE = SharedReplacingMergeTree('/clickhouse/tables/{database}/t', '1')
 PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache';

@@ -3,6 +3,9 @@
 # no-fasttest: needs S3
 # no-parallel: uses failpoints
 
+# The server warns about each injected fault that is blocked.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
@@ -14,7 +17,7 @@ path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
 
 function sql()
 {
-    $CLICKHOUSE_CLIENT -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
 }
 
 function disable_failpoints()
