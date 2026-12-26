@@ -68,10 +68,11 @@ size_t SharedMergeTreeMergeHints::getRank(const String & partition_id, Int64 max
 }
 
 Strings SharedMergeTreeMergeHints::choosePartitions(
-    const MapWithMemoryTracking<String, Int64> & partitions, UInt64 max_replicas, UInt64 now)
+    const MapWithMemoryTracking<String, Int64> & partitions, bool only_small_merges, UInt64 max_replicas, UInt64 now)
 {
     std::lock_guard lock(mutex);
-    std::erase_if(waiting_since, [&](const auto & entry) { return !partitions.contains(entry.first); });
+    if (!only_small_merges)
+        std::erase_if(waits, [&](const auto & entry) { return !partitions.contains(entry.first); });
     std::erase_if(postponed_partitions, [&](const auto & entry) { return entry.second <= now; });
     std::erase_if(postponed_parts, [&](const auto & entry) { return entry.second <= now; });
     std::erase_if(failures, [&](const auto & entry) { return entry.second.time + 2 * max_failure_pause_ms <= now; });
@@ -82,8 +83,12 @@ Strings SharedMergeTreeMergeHints::choosePartitions(
         /// The wait begins after the pause, or all replicas would come at once.
         if (postponed_partitions.contains(partition_id))
             continue;
-        const auto waited = now - waiting_since.emplace(partition_id, now).first->second;
         const auto rank = getRank(partition_id, max_block);
+        auto & wait = waits.emplace(partition_id, Wait{now, rank}).first->second;
+        if (rank > wait.rank)
+            wait.since = now;
+        wait.rank = rank;
+        const auto waited = now - wait.since;
         const auto delay = rank < max_replicas ? std::min(rank * delay_for_rank_ms, delay_for_others_ms) : delay_for_others_ms;
         if (!max_replicas || waited >= delay)
             chosen.emplace_back(rank, partition_id);
@@ -154,13 +159,13 @@ void SharedMergeTreeMergeHints::onNothingSelected(const String & partition_id, U
 {
     std::lock_guard lock(mutex);
     postponed_partitions[partition_id] = now + nothing_selected_period_ms;
-    waiting_since.erase(partition_id);
+    waits.erase(partition_id);
 }
 
 void SharedMergeTreeMergeHints::onConflict(const String & partition_id)
 {
     std::lock_guard lock(mutex);
-    waiting_since.erase(partition_id);
+    waits.erase(partition_id);
 }
 
 }

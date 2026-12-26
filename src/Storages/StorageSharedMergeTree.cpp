@@ -1231,7 +1231,8 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
     }
 }
 
-Strings StorageSharedMergeTree::getPartitionsToMerge(const SharedMergeTreeSession::JoinedPtr & joined, const MergeSelectorApplier & selector)
+Strings StorageSharedMergeTree::getPartitionsToMerge(
+    const SharedMergeTreeSession::JoinedPtr & joined, const MergeSelectorApplier & selector, bool only_small_merges)
 {
     const auto now = SharedMergeTreeMergeHints::getTime();
     const auto snapshot = std::make_shared<const SharedMergeTreePartsUpdater::Snapshot>(updater->getSnapshot());
@@ -1241,7 +1242,7 @@ Strings StorageSharedMergeTree::getPartitionsToMerge(const SharedMergeTreeSessio
         std::make_shared<LocalMergePredicate>(),
         selector);
     if (may_be_merged.empty())
-        return merge_hints.choosePartitions({}, /*max_replicas=*/ 0, now);
+        return merge_hints.choosePartitions({}, only_small_merges, /*max_replicas=*/ 0, now);
 
     MapWithMemoryTracking<String, Int64> partitions;
     for (const auto & part : snapshot->parts)
@@ -1256,7 +1257,8 @@ Strings StorageSharedMergeTree::getPartitionsToMerge(const SharedMergeTreeSessio
     if (merge_hints.needsReplicas(now))
         merge_hints.setReplicas(joined->table->getMarker().incarnation, joined->table->readReplicasWithOpenEpoch(*joined->keeper), now);
     return merge_hints.choosePartitions(
-        partitions, (*getSettings())[MergeTreeSetting::shared_merge_tree_max_replicas_to_merge_parts_for_each_parts_range], now);
+        partitions, only_small_merges,
+        (*getSettings())[MergeTreeSetting::shared_merge_tree_max_replicas_to_merge_parts_for_each_parts_range], now);
 }
 
 bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & assignee)
@@ -1282,7 +1284,9 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
         /*aggressive_=*/ false,
         /*range_filter_=*/ nullptr,
         getStorageID());
-    const auto partitions = getPartitionsToMerge(joined, selector);
+    const auto max_bytes_if_idle = CompactionStatistics::getMaxSourcePartsBytesForMerge(
+        *this, getContext()->getMergeMutateExecutor()->getMaxTasksCount(), /*scheduled_tasks_count=*/ 0);
+    const auto partitions = getPartitionsToMerge(joined, selector, /*only_small_merges=*/ max_bytes < max_bytes_if_idle);
     if (partitions.empty())
         return false;
 

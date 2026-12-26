@@ -204,7 +204,8 @@ private:
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
         const CheckCancelled & check_cancelled);
     /// The partitions in which this replica should look for a merge now, according to what it knows without asking Keeper.
-    Strings getPartitionsToMerge(const SharedMergeTreeSession::JoinedPtr & joined, const MergeSelectorApplier & selector);
+    Strings getPartitionsToMerge(
+        const SharedMergeTreeSession::JoinedPtr & joined, const MergeSelectorApplier & selector, bool only_small_merges);
     /// A new job for a merge that is finished, but whose commit is proven absent. `joined` can be a later session of its epoch.
     /// Returns false if its inputs are not free.
     bool tryAssignAgain(

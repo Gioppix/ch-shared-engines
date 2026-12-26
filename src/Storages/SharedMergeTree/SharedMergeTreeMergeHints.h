@@ -36,8 +36,11 @@ public:
     ///
     /// The wait begins when the first merge is possible, and neither inserts nor merges of others start it again. Otherwise a
     /// replica could never help one that is busy all the time. If this replica has assigned a merge, nobody before it wanted the
-    /// parts, so it does not wait for the next one either.
-    Strings choosePartitions(const MapWithMemoryTracking<String, Int64> & partitions, UInt64 max_replicas, UInt64 now);
+    /// parts, so it does not wait for the next one either. But it does if others are before it in a new order.
+    ///
+    /// `only_small_merges` says that this replica is busy, so that a merge can be possible in more partitions than in the given ones.
+    Strings choosePartitions(
+        const MapWithMemoryTracking<String, Int64> & partitions, bool only_small_merges, UInt64 max_replicas, UInt64 now);
 
     /// Whether a merge of this part would probably be refused or fail again.
     bool isPostponed(const String & part_name, UInt64 now) const;
@@ -57,6 +60,12 @@ public:
     void onConflict(const String & partition_id);
 
 private:
+    struct Wait
+    {
+        UInt64 since = 0;
+        size_t rank = 0;
+    };
+
     struct Failure
     {
         size_t count = 0;
@@ -72,8 +81,8 @@ private:
     String incarnation;
     Strings replicas;
     UInt64 replicas_time = 0;
-    /// Since when this replica waits for the ones before it.
-    MapWithMemoryTracking<String, UInt64> waiting_since;
+    /// By partition. How long this replica has waited for the ones before it.
+    MapWithMemoryTracking<String, Wait> waits;
     MapWithMemoryTracking<String, UInt64> postponed_partitions;
     MapWithMemoryTracking<String, UInt64> postponed_parts;
     /// By the name of the part that the merge would have made.
