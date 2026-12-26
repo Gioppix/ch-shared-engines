@@ -403,22 +403,14 @@ class SharedEngineReplacer:
     # genuine tests.
     TEMP_FILE_MARKER = "shared_engine_replacer_tmp"
 
-    SPECIALIZED_ENGINES = "Collapsing|VersionedCollapsing|Summing|Replacing|Aggregating|Coalescing"
-    ENGINES_NON_REPLICATED_REGEXP = (
-        rf"(?i)ENGINE[ =]{{0,5}}(({SPECIALIZED_ENGINES}|)MergeTree\(?\)?)"
+    SPECIALIZED_ENGINES = "Collapsing|VersionedCollapsing|Summing|Replacing|Aggregating|Coalescing|Graphite"
+    # The last group is the opening parenthesis of the arguments, or both parentheses if there are
+    # no arguments.
+    ENGINES_NON_REPLICATED_REGEXP = rf"(?i)(ENGINE[ =]{{0,5}})((?:{SPECIALIZED_ENGINES}|)MergeTree)\b(\s*\(\s*\)|\s*\(|)"
+    # The lookahead skips names in string literals, such as `WHERE engine = 'ReplicatedMergeTree'`.
+    ENGINES_REPLICATED_REGEXP = (
+        rf"\bReplicated((?:{SPECIALIZED_ENGINES}|)MergeTree)(?=[\s;(])"
     )
-    ENGINES_MAPPING_REPLICATED = [
-        ("ReplicatedMergeTree", "SharedMergeTree"),
-        ("ReplicatedCollapsingMergeTree", "SharedCollapsingMergeTree"),
-        (
-            "ReplicatedVersionedCollapsingMergeTree",
-            "SharedVersionedCollapsingMergeTree",
-        ),
-        ("ReplicatedSummingMergeTree", "SharedSummingMergeTree"),
-        ("ReplicatedReplacingMergeTree", "SharedReplacingMergeTree"),
-        ("ReplicatedAggregatingMergeTree", "SharedAggregatingMergeTree"),
-        ("ReplicatedCoalescingMergeTree", "SharedCoalescingMergeTree"),
-    ]
     NEW_SYNTAX_REPLICATED_MERGE_TREE_RE = (
         r"Replicated[a-zA-Z]*MergeTree\((\\?'.*\\?')?,?(\\?'.*\\?')?[a-zA-Z, _}{]*\)"
     )
@@ -426,10 +418,8 @@ class SharedEngineReplacer:
         r"Shared[a-zA-Z]*MergeTree\((\\?'.*\\?')?,?(\\?'.*\\?')?[a-zA-Z, _}{]*\)"
     )
 
-    OLD_SYNTAX_OR_ARGUMENTS_RE = r"Tree\(.*[0-9]+.*\)"
-
     # `default_table_engine` names an engine family in a setting value rather than in an `ENGINE =`
-    # clause, so the mapping above never sees it. Tables generated from the setting (such as the inner
+    # clause, so the regexps above never see it. Tables generated from the setting (such as the inner
     # tables of a `TimeSeries` table) need it rewritten too, or they stay replicated.
     DEFAULT_TABLE_ENGINE_RE = (
         r"(default_table_engine\s*=\s*'?)Replicated([a-zA-Z]*MergeTree'?)"
@@ -465,11 +455,46 @@ class SharedEngineReplacer:
         r"cluster\(parallel_replicas": r"cluster(default",
     }
 
-    def _check_replicated_new_syntax(self, line):
-        return re.search(self.NEW_SYNTAX_REPLICATED_MERGE_TREE_RE, line) is not None
+    @staticmethod
+    def _get_engine_arguments(line, pos):
+        """
+        Returns the arguments of the engine whose name ends at `pos`, or `None` if the list of
+        arguments does not end on this line.
+        """
+        opening = re.compile(r"\s*\(").match(line, pos)
+        if opening is None:
+            return []
 
-    def _check_old_syntax_or_arguments(self, line):
-        return re.search(self.OLD_SYNTAX_OR_ARGUMENTS_RE, line) is not None
+        arguments = []
+        start = opening.end()
+        depth = 1
+        quoted = False
+        for i in range(start, len(line)):
+            char = line[i]
+            if char == "'":
+                quoted = not quoted
+            elif quoted:
+                continue
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+
+            if depth == 0 or (depth == 1 and char == ","):
+                arguments.append(line[start:i].strip())
+                start = i + 1
+            if depth == 0:
+                return [argument for argument in arguments if argument]
+
+        return None
+
+    @staticmethod
+    def _can_replace_engine(arguments):
+        # The old syntax is `MergeTree(date, [sampling,] key, index_granularity, ...)`. Only there an
+        # argument can be a number. Tables in the old syntax are left as they are.
+        return arguments is not None and not any(
+            argument.isdecimal() for argument in arguments
+        )
 
     @classmethod
     def has_non_replicated(cls, filename):
@@ -505,35 +530,48 @@ class SharedEngineReplacer:
     def _replace_non_replicated(
         self, line, escape_quotes, use_random_path, add_path=True, replace_with="Shared"
     ):
-        groups = re.search(self.ENGINES_NON_REPLICATED_REGEXP, line)
-        if groups is not None and not self._check_old_syntax_or_arguments(line):
-            non_replicated_engine = groups.groups()[0]
-            basename_no_ext = os.path.splitext(os.path.basename(self.file_name))[0]
-            if use_random_path:
-                shared_path = "/" + os.path.join(
-                    basename_no_ext.replace("_", "/"),
-                    str(os.getpid()),
-                    str(random.randint(1, 1000)),
-                )
-            else:
-                shared_path = "/" + os.path.join(
-                    basename_no_ext.replace("_", "/"), str(os.getpid())
-                )
+        def replace(match):
+            engine_clause, engine, parentheses = match.groups()
+            arguments = self._get_engine_arguments(line, match.end(2))
+            if not self._can_replace_engine(arguments):
+                return match.group()
 
-            shared_engine = replace_with + non_replicated_engine.replace("()", "")
-
-            if escape_quotes:
+            if not add_path:
                 # in cloud run we remove SMT parameters to use default ZK path and replica
-                engine_path = f"(\\'{shared_path}\\', \\'1\\')"
-            else:
-                engine_path = f"('{shared_path}', '1')"
+                return (
+                    engine_clause
+                    + replace_with
+                    + engine
+                    + (parentheses if arguments else "")
+                )
 
-            if add_path:
-                shared_engine += engine_path
+            basename_no_ext = os.path.splitext(os.path.basename(self.file_name))[0]
+            shared_path = "/" + os.path.join(
+                basename_no_ext.replace("_", "/"), str(os.getpid())
+            )
+            if use_random_path:
+                shared_path = os.path.join(shared_path, str(random.randint(1, 1000)))
 
-            return line.replace(non_replicated_engine, shared_engine)
+            quote = "\\'" if escape_quotes else "'"
+            engine_path = f"({quote}{shared_path}{quote}, {quote}1{quote}"
+            return (
+                engine_clause
+                + replace_with
+                + engine
+                + engine_path
+                + (", " if arguments else ")")
+            )
 
-        return line
+        return re.sub(self.ENGINES_NON_REPLICATED_REGEXP, replace, line)
+
+    def _replace_replicated(self, line):
+        def replace(match):
+            arguments = self._get_engine_arguments(line, match.end())
+            if not self._can_replace_engine(arguments):
+                return match.group()
+            return "Shared" + match.group(1)
+
+        return re.sub(self.ENGINES_REPLICATED_REGEXP, replace, line)
 
     def _need_to_replace_something(self):
         return (
@@ -668,18 +706,7 @@ class SharedEngineReplacer:
                     continue
 
                 if self.replace_replicated:
-                    for (
-                        engine_from,
-                        engine_to,
-                    ) in self.ENGINES_MAPPING_REPLICATED:
-                        if engine_from in line and (
-                            self._check_replicated_new_syntax(line)
-                            or engine_from + " " in line
-                            or engine_from + ";" in line
-                        ):
-                            line = line.replace(engine_from, engine_to)
-                            break
-
+                    line = self._replace_replicated(line)
                     line = self._replace_default_table_engine(line)
 
                 if args.shared_catalog_stress:
