@@ -74,7 +74,7 @@ SELECT count(), sum(k), uniqExact(s) FROM compact2;
 SELECT 'packed parts are merged into one with full storage';
 CREATE TABLE growing (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/growing', '1') ORDER BY k
 SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = 100000, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0,
-    auto_statistics_types = '', add_minmax_index_for_numeric_columns = 0;
+    auto_statistics_types = '', add_minmax_index_for_numeric_columns = 0, enable_block_number_column = 0, enable_block_offset_column = 0;
 INSERT INTO growing SELECT number FROM numbers(5000);
 INSERT INTO growing SELECT number FROM numbers(5000);
 INSERT INTO growing SELECT number FROM numbers(5000);
