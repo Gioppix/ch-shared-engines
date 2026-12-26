@@ -29,7 +29,7 @@ function close_epoch()
     local epoch record
     epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/members' AND name = '$1'")
     record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/closed_epochs' LIMIT 1")
-    $CLICKHOUSE_KEEPER_CLIENT -q "create '$path/closed_epochs/$epoch' '$record'; rm '$path/epochs/$epoch/active'; rm '$path/epochs/$epoch/position'; rm '$path/epochs/$epoch'"
+    $CLICKHOUSE_KEEPER_CLIENT -q "create '$path/closed_epochs/$epoch' '$record'; rmr '$path/epochs/$epoch'"
 }
 
 for replica in 1 2; do
@@ -50,7 +50,7 @@ sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 
 echo "-- the replica joins again by itself"
 for _ in {1..300}; do
-    [[ $(sql "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'") == 0 ]] && break
+    [[ $(sql "SELECT count() FROM r1") == 1 ]] && break
     sleep 0.1
 done
 sql "SELECT count() FROM r1"
