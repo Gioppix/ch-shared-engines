@@ -4,12 +4,14 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Common/ListWithMemoryTracking.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 
 #include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <variant>
@@ -178,6 +180,17 @@ private:
         String id;
     };
 
+    /// An applied entry whose removed parts are still used on this server: by a query, by a merge whose inputs another replica has
+    /// taken, or by a thread that opens one of them. Nothing can begin to use them any more.
+    struct RemovedParts
+    {
+        Int64 entry = -1;
+        VectorWithMemoryTracking<std::weak_ptr<const TrackedPart>> tracked_parts;
+        VectorWithMemoryTracking<std::weak_ptr<const IMergeTreeDataPart>> parts;
+
+        bool isInUse() const;
+    };
+
     /// One state of the table that is not visible yet.
     struct LoadedState
     {
@@ -210,6 +223,8 @@ private:
     /// Everything that belongs to one position changes under one lock.
     void change(TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, Int64 new_position);
     void writePosition(const Joined & current);
+    /// Without this, removed parts would stay in memory although nobody reads them, and all of them would count as used.
+    void forgetRemovedParts() noexcept;
 
     void scheduleOpening(const TrackedPartPtr & part);
     void scheduleAllOpenings();
@@ -243,6 +258,10 @@ private:
     LoadedState loaded;
     /// The `id` of the entry `position`.
     String last_applied_id;
+    /// In the order of the entries.
+    ListWithMemoryTracking<RemovedParts> removed_parts_in_use;
+    /// The storage has outdated parts.
+    bool has_removed_parts = false;
     /// The last watch that was set in this session.
     EntryWatch next_entry_watch;
     /// The last content of the position node, and when it can be written again.

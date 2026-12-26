@@ -760,6 +760,15 @@ void StorageSharedMergeTree::forgetPart(MutableDataPartPtr part)
     part->setState(DataPartState::DeleteOnDestroy);
 }
 
+bool StorageSharedMergeTree::removeUnusedParts()
+{
+    if (const auto unused_parts = grabOldParts(/*force=*/ true); !unused_parts.empty())
+        clearPartsFromFilesystemAndRollbackIfError(unused_parts, "unused");
+
+    auto lock = readLockParts();
+    return !getDataPartsStateRange(DataPartState::Outdated).empty();
+}
+
 std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr> StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) const
 {
     auto check_cancelled = [query_status = local_context->getProcessListElementSafe()]
