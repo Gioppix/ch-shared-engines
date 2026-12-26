@@ -231,7 +231,7 @@ TEST(SharedMergeTreeRecords, StrictVersionAndKeys)
 TEST(SharedMergeTreeRecords, EpochCapabilitiesAreNotRequiredFeatures)
 {
     const String prefix = String("format version: 1\nreplica: r\nserver: ") + epoch + "\nhost: host\nsupported layout: ";
-    const String suffix = "\nsupported feature: future\ncreated: 1\n";
+    const String suffix = "\nsupported feature: future\ncreated: 1\nsession timeout: 30000\n";
     EXPECT_THROW(parseRecord<Epoch>(prefix + "0" + suffix), Exception);
     for (const auto * version : {"1", "2"})
     {
@@ -241,6 +241,33 @@ TEST(SharedMergeTreeRecords, EpochCapabilitiesAreNotRequiredFeatures)
         EXPECT_EQ(serializeRecord(value), text);
     }
     EXPECT_EQ(Epoch{}.supported_layout, 1);
+}
+
+TEST(SharedMergeTreeRecords, EpochLiveness)
+{
+    const String header = String("format version: 1\nreplica: r\nserver: ") + epoch + "\nhost: host\nsupported layout: 1\ncreated: 1\n";
+    const auto prefix = header + "session timeout: ";
+    EXPECT_THROW(parseRecord<Epoch>(header), Exception);
+    for (const auto * timeout : {"0", "-1", "2147483648", "1\nsession timeout: 1"})
+        EXPECT_THROW(parseRecord<Epoch>(prefix + timeout + "\n"), Exception);
+    auto value = parseRecord<Epoch>(prefix + "1\n");
+    EXPECT_FALSE(value.data_directory);
+    EXPECT_EQ(value.session_timeout_ms, 1);
+    value.session_timeout_ms = 0;
+    expectInvalidRecord(value);
+    value.session_timeout_ms = 2147483648;
+    expectInvalidRecord(value);
+    const auto text = prefix + "2147483647\ndata directory: ";
+    value = parseRecord<Epoch>(text + epoch + "\n");
+    EXPECT_EQ(value.session_timeout_ms, 2147483647);
+    EXPECT_EQ(value.data_directory, epoch);
+    EXPECT_EQ(serializeRecord(value), text + epoch + "\n");
+    for (const auto & directory : {String{}, String(32, '0'), String(31, 'a'), String(32, 'F')})
+    {
+        EXPECT_THROW(parseRecord<Epoch>(text + directory + "\n"), Exception);
+        value.data_directory = directory;
+        expectInvalidRecord(value);
+    }
 }
 
 TEST(SharedMergeTreeRecords, UnsupportedRecovery)
@@ -454,6 +481,7 @@ TEST(SharedMergeTreeRecords, RepeatedSetMembers)
     const auto job = header + "type: merge\nuid: " + id + "-m0\ntarget: all_1_2_1\ncreated: 1\n";
     EXPECT_THROW(parseRecord<Job>(job + "input: all_1_1_0\ninput: all_1_1_0\n"), Exception);
     Epoch capabilities;
+    capabilities.session_timeout_ms = 30000;
     capabilities.replica = "r1";
     capabilities.server = epoch;
     EXPECT_THROW(parseRecord<Epoch>(serializeRecord(capabilities) + "supported feature: f\nsupported feature: f\n"), Exception);
@@ -470,6 +498,7 @@ TEST(SharedMergeTreeRecords, RepeatedSetMembers)
 TEST(SharedMergeTreeRecords, Escapes)
 {
     Epoch value;
+    value.session_timeout_ms = 30000;
     value.server = epoch;
     value.replica = "r1";
     value.host = "host: 9000\n\t'\\\r\b\f";
@@ -480,7 +509,7 @@ TEST(SharedMergeTreeRecords, Escapes)
     EXPECT_EQ(value.supported_features, parsed.supported_features);
     for (const auto * invalid : {"\\N", "\\xzz", "x\\", "x\ty", "x\ry"})
         EXPECT_THROW(parseRecord<Epoch>(String("format version: 1\nreplica: r\nserver: ") + epoch + "\nhost: " + invalid
-            + "\nsupported layout: 1\ncreated: 1\n"), Exception);
+            + "\nsupported layout: 1\ncreated: 1\nsession timeout: 30000\n"), Exception);
 }
 
 TEST(SharedMergeTreeRecords, PackedPart)

@@ -134,6 +134,30 @@ class RecordTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_retired(encode(f"uid: {EPOCH}-c5\nname: all_1_1_0\nown blobs: 0\nown bytes: 4\n"))
 
+    def test_record_numbers(self):
+        for value in ("x", "-1", "01", str(1 << 64)):
+            for part in (
+                PART.replace("-i0", "-i" + value),
+                PART + f"dep: {EPOCH}-m{value}\t{INC}\t1\t4\n",
+                PART.replace("\t4\tdata.packed", f"\t{value}\tdata.packed"),
+                PART.split("blob: ")[0] + f"manifest: {BLOB}\t{value}\n",
+            ):
+                with self.subTest(part=part), self.assertRaises(ValueError):
+                    read_part(lines(encode(part)))
+            for entry in (
+                CREATE.replace("metadata version: 0", "metadata version: " + value),
+                CREATE.replace("resolved: 0", "resolved: " + value),
+            ):
+                with self.subTest(entry=entry), self.assertRaises(ValueError):
+                    read_log(encode(entry), 0)
+        with self.assertRaises(ValueError):
+            read_log(encode(CREATE.replace("type: create", "type: alter").replace("-f0", f"-f{1 << 64}")), 1)
+        for value in ("x", "-1", "01", str(1 << 63)):
+            with self.subTest(created=value), self.assertRaises(ValueError):
+                read_part(lines(encode(PART.replace("created: 1", "created: " + value))))
+            with self.subTest(created=value), self.assertRaises(ValueError):
+                read_log(encode(CREATE.replace("created: 1", "created: " + value)), 0)
+
     def test_patch_kind(self):
         for name, valid in (("p_1_1_0", "imc"), ("patch-a-p_1_1_0_2", "um")):
             for kind in "iumc":
@@ -254,6 +278,12 @@ class RecordTest(unittest.TestCase):
         for kind in ("attach", "replace", "move in"):
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "patch"):
                 read_log(log(kind, "patch-a-p_1_1_0"), 1)
+        for kind in ("replace", "move in"):
+            first = log(kind, "p_1_1_1")
+            second = b"add: " + log(kind, "p_2_2_1").split(b"add: ")[1].replace(b"c7", b"c8")
+            read_log(first + second, 1)
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "wrong epoch"):
+                read_log(first + second.replace(EPOCH.encode(), CREATOR.encode()), 1)
         read_log(log("insert", "p_0_0_0"), 1)
         read_log(log("attach", "p_1_1_9"), 1)
         detached = remove.replace(UID, EPOCH + "-c1")
@@ -342,6 +372,10 @@ class RecordTest(unittest.TestCase):
         other = entry.split("void: ")[1].split("\n", 1)[1]
         other = other.replace("p_1_1_1", "p_2_2_1").replace(clone, EPOCH + "-c2").replace("-i0", "-i2")
         read_log(encode(entry + other), 1)
+        prior = "d" * 32
+        with self.assertRaisesRegex(ValueError, "wrong epoch"):
+            read_log(encode(entry + other.replace(EPOCH + "-c2", prior + "-c2")), 1)
+        read_log(encode(entry.replace(EPOCH + "-i0", prior + "-i0").replace(f"/{EPOCH}/", f"/{prior}/")), 1)
         with self.assertRaisesRegex(ValueError, "duplicate detach source"):
             read_log(encode(entry + other.replace("p_2_2_1", "p_1_1_1")), 1)
         first = "detach: " + entry.split("detach: ")[1]
@@ -446,7 +480,10 @@ class AuditTest(unittest.TestCase):
             "/t/format": "layout version: 1\n",
             "/t/recovery": "generation: 0\nstate: off\nposition: 0\n",
             "/t/members/r": f"epoch: {EPOCH}\nserver: {INC}\ntable uuid: {'d' * 32}\n",
-            f"/t/epochs/{EPOCH}": (f"replica: r\nserver: {INC}\nhost: host\nsupported layout: 1\ncreated: 1\n"),
+            f"/t/epochs/{EPOCH}": (
+                f"replica: r\nserver: {INC}\nhost: host\nsupported layout: 1\ncreated: 1\nsession timeout: 30000\n"
+            ),
+            f"/t/epochs/{EPOCH}/alive": b"",
             f"/t/epochs/{EPOCH}/position": "writes: 0\napplied: 0\nresolved: 1\t0\t0\t0\n",
             "/t/log/log-0000000001": (
                 f"type: insert\nepoch: {EPOCH}\nid: {UID}\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
@@ -478,7 +515,9 @@ class AuditTest(unittest.TestCase):
         later = SimpleNamespace(**(vars(stat) | {"czxid": 2, "mzxid": 2}))
 
         def exists(path):
-            if ("/dropping-" in path or "/table-" in path) and path not in self.nodes:
+            if path == "/t" and path not in self.nodes and not any(k.startswith("/t/") for k in self.nodes):
+                return None
+            if (path.endswith("/format") or "/dropping-" in path or "/table-" in path) and path not in self.nodes:
                 return None
             job = path.startswith("/t/jobs/") and path.count("/") == 4
             if (path.endswith("/active") or path.startswith("/root/creating/") or job) != (path == inverted):
@@ -488,7 +527,9 @@ class AuditTest(unittest.TestCase):
             if creation_ids and path in creation_ids:
                 zxid = creation_ids[path]
                 return SimpleNamespace(**(vars(stat) | {"czxid": zxid, "mzxid": zxid}))
-            if path == f"/t/epochs/{EPOCH}":
+            if path.startswith("/root/dropped_tables/"):
+                return SimpleNamespace(**(vars(stat) | {"czxid": 0, "mzxid": 0}))
+            if path in (f"/t/epochs/{EPOCH}", f"/t/epochs/{EPOCH}/alive", f"/t/epochs/{EPOCH}/position"):
                 return SimpleNamespace(**(vars(stat) | {"czxid": 0, "mzxid": 0}))
             return later if path == late_join else stat
 
@@ -787,7 +828,7 @@ class AuditTest(unittest.TestCase):
         )
         # A later overlapping range must not obscure the first drop.
         self.nodes[head] = self.nodes[head].replace("type: empty", "type: drop") + "void: p\t0\t2\n"
-        ids = {epoch: 5, epoch + "/position": 5, closed: 28, token: 10, drop: 30, head: 50}
+        ids = {epoch: 5, epoch + "/position": 5, epoch + "/alive": 5, closed: 28, token: 10, drop: 30, head: 50}
         for author, birth in ((EPOCH, 3), (EPOCH, 5), (EPOCH, 40), (old, 28), (old, 29)):
             self.nodes[token] = f"name: p_1_1_0\nuid: {author}-i0\nblock: 1\n"
             self.assertEqual(self.audit(creation_ids=ids), (0, ""))
@@ -910,6 +951,24 @@ class AuditTest(unittest.TestCase):
         ):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 run(*args)
+
+    def test_patch_parents(self):
+        partition = f"patch-{'e' * 32}-p"
+        name = f"{partition}_0_0_0_2"
+        uid = EPOCH + "-u0"
+        key = BLOB.replace("/i0/", "/u0/")
+        part = PART.replace("p_1_1_1", name).replace(UID, uid).replace(BLOB, key)
+        self.nodes[f"/t/parts/{name}"] = part
+        self.nodes["/t/log/log-0000000002"] = (
+            f"type: update\nepoch: {EPOCH}\nid: {uid}\nresolved: 1\t1\t0\t0\nreplica: r\ncreated: 1\n"
+            f"add: {name}\n{part}\n"
+        )
+        self.objects[key] = b"data"
+        with self.assertRaisesRegex(ValueError, "missing partition parents"):
+            self.audit()
+        self.nodes[f"/t/jobs/{partition}"] = b""
+        self.nodes[f"/t/block_numbers/{partition}"] = "base: 0\n"
+        self.assertEqual(self.audit(), (0, ""))
 
     def test_partition_parents(self):
         with patch.dict(
@@ -1148,6 +1207,41 @@ class AuditTest(unittest.TestCase):
         self.nodes[path] = f"server: {EPOCH}\n"
         self.assertIn("wrong active server", self.audit()[1])
 
+    def test_session_timeout(self):
+        path = f"/t/epochs/{EPOCH}"
+        prefix = self.nodes[path].removesuffix("session timeout: 30000\n")
+        for timeout in (1, 2147483647):
+            self.nodes[path] = prefix + f"session timeout: {timeout}\n"
+            self.assertEqual(self.audit(), (0, ""))
+        for value in ("", "0", "01", "-1", "2147483648", "1\nsession timeout: 1"):
+            self.nodes[path] = prefix + (f"session timeout: {value}\n" if value else "")
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.audit()
+
+    def test_data_directory(self):
+        path = f"/t/epochs/{EPOCH}"
+        original = self.nodes[path]
+        self.nodes[path] += f"data directory: {EPOCH}\n"
+        self.assertEqual(self.audit(), (0, ""))
+        for value in ("", "0" * 32, EPOCH.upper(), EPOCH[1:], EPOCH + "0", f"{EPOCH}\ndata directory: {INC}"):
+            self.nodes[path] = original + f"data directory: {value}\n"
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.audit()
+
+    def test_sign_of_life(self):
+        epoch = f"/t/epochs/{EPOCH}"
+        alive = epoch + "/alive"
+        self.assertEqual(self.audit(rewritten=alive, creation_ids={epoch: 1, epoch + "/position": 1}), (0, ""))
+        for child in ("alive", "position"):
+            with self.subTest(child=child), self.assertRaisesRegex(ValueError, "separate creation"):
+                self.audit(creation_ids={epoch + "/" + child: 2})
+            with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, "invalid epoch children"):
+                self.nodes.pop(epoch + "/" + child)
+                self.audit()
+        for extra in ({alive: b"x"}, {alive + "/extra": b""}, {epoch + "/other": b""}):
+            with patch.dict(self.nodes, extra), self.assertRaisesRegex(ValueError, "invalid"):
+                self.audit()
+
     def test_replica_invalid(self):
         for path, before, after in (
             ("/t/members/r", "d" * 32, "0" * 32),
@@ -1165,7 +1259,7 @@ class AuditTest(unittest.TestCase):
     def test_replica_lifetimes(self):
         epoch = f"/t/epochs/{EPOCH}"
         self.nodes[f"{epoch}/active"] = f"server: {INC}\n"
-        for path in ("/t/members/r", epoch, f"{epoch}/position", f"{epoch}/active"):
+        for path in ("/t/members/r", epoch, f"{epoch}/position", f"{epoch}/alive", f"{epoch}/active"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "lifetime"):
                 self.audit(inverted=path)
 
@@ -1194,6 +1288,7 @@ class AuditTest(unittest.TestCase):
     def test_replica_last_epoch(self):
         self.nodes.pop(f"/t/epochs/{EPOCH}")
         self.nodes.pop(f"/t/epochs/{EPOCH}/position")
+        self.nodes.pop(f"/t/epochs/{EPOCH}/alive")
         self.nodes[f"/t/closed_epochs/{EPOCH}"] = "created: 2\n"
         self.assertEqual(self.audit(), (0, ""))
         self.nodes["/t/members/r"] = self.nodes["/t/members/r"].replace(EPOCH, "c" * 32)
@@ -1274,7 +1369,7 @@ class AuditTest(unittest.TestCase):
     def test_shard_limit(self):
         registry = f"/root/tables/{INC}"
         self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(registry).replace("shards: 1", "shards: 256")
-        self.nodes.pop(f"/t/table-{INC}")
+        self.remove_table()
         self.objects.pop(BLOB)
         self.objects[TABLE] = self.objects[TABLE].replace(b"shards: 1", b"shards: 256")
         self.assertEqual(self.audit(), (0, ""))
@@ -1286,6 +1381,8 @@ class AuditTest(unittest.TestCase):
         self.objects.pop(BLOB)
         self.assertIn("missing registry entry", self.audit()[1])
         self.nodes.pop(f"/t/table-{INC}")
+        self.assertIn("format without", self.audit()[1])
+        self.remove_table()
         self.assertEqual(self.audit(), (0, ""))
         with patch.dict(self.objects, {TABLE: self.objects[TABLE].replace(EPOCH.encode(), b"c" * 32)}):
             self.assertIn("unexpected waiting", self.audit()[1])
@@ -1306,9 +1403,59 @@ class AuditTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.audit()
 
+    def remove_table(self):
+        self.nodes = {path: value for path, value in self.nodes.items() if not path.startswith("/t/")}
+
+    def test_drop_path_reuse(self):
+        dropped = f"/root/dropped_tables/{INC}"
+        self.nodes[dropped] = self.nodes.pop(f"/root/tables/{INC}")
+        self.nodes.pop(f"/t/table-{INC}")
+        self.objects.pop(BLOB)
+        for retain in (True, False):
+            for created in (2, 3):
+                with self.subTest(retain=retain, created=created):
+                    ids = {"/t": created, dropped: 3}
+                    self.assertIn("survived drop", self.audit(creation_ids=ids, expect_retained_drops=retain)[1])
+        self.remove_table()
+        self.assertEqual(self.audit(), (0, ""))
+        self.nodes["/t"] = b""
+        ids = {"/t": 4, dropped: 3}
+        self.assertEqual(self.audit(creation_ids=ids), (0, ""))
+        self.nodes["/t/jobs"] = b""
+        self.assertEqual(self.audit(creation_ids=ids), (0, ""))
+        self.assertIn("survived drop", self.audit(creation_ids={"/t": 2, dropped: 3})[1])
+        self.nodes["/t/format"] = b""
+        self.assertIn("format without", self.audit(creation_ids=ids)[1])
+        self.nodes[f"/t/table-{EPOCH}"] = b""
+        self.assertEqual(self.audit(creation_ids=ids), (0, ""))
+        self.assertIn("another registration", self.output.getvalue())
+        with patch.dict(self.nodes, {f"/t/dropping-{CREATOR}": b""}):
+            self.assertIn("unexpected markers", self.audit(creation_ids=ids)[1])
+        self.nodes.pop(f"/t/table-{EPOCH}")
+        self.nodes["/t/table-bad"] = b""
+        self.assertIn("unexpected marker", self.audit(creation_ids=ids)[1])
+
+    def test_drop_path_markers(self):
+        other = "e" * 32
+        dropped = f"/root/dropped_tables/{other}"
+        self.nodes[dropped] = self.nodes[f"/root/tables/{INC}"].replace(INC, other)
+        self.assertIn("survived drop", self.audit(creation_ids={dropped: 2})[1])
+        with patch.dict(self.nodes, {dropped: self.nodes[dropped] + "foreign: 1\n"}):
+            with self.assertRaisesRegex(ValueError, "unknown key 'foreign'"):
+                self.audit()
+        for name in ("recovering", "abandoning", "dropping", "table"):
+            with self.subTest(name=name), patch.dict(self.nodes, {f"/t/{name}-{EPOCH}": b""}):
+                self.assertIn("unexpected marker", self.audit()[1])
+        self.nodes.pop(f"/root/tables/{INC}")
+        self.remove_table()
+        self.objects.clear()
+        for name in ("recovering", "abandoning"):
+            with self.subTest(name=name), patch.dict(self.nodes, {f"/t/{name}-{EPOCH}": b""}):
+                self.assertIn("unexpected marker", self.audit()[1])
+
     def test_dropped_age(self):
         self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(f"/root/tables/{INC}")
-        self.nodes.pop(f"/t/table-{INC}")
+        self.remove_table()
         self.assertEqual(self.audit(object_age=3600, gc_seconds=60), (0, ""))
         self.assertIn("orphan", self.audit(age=120, object_age=3600, gc_seconds=60)[1])
         self.assertEqual(self.audit(age=120, gc_seconds=60), (0, ""))
@@ -1374,6 +1521,7 @@ class AuditTest(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "unfinished"),
         ):
             self.audit(expect_retained_drops=True)
+        self.remove_table()
         with patch.dict(self.objects, {TABLE: self.objects[TABLE].replace(EPOCH.encode(), CREATOR.encode())}):
             with self.assertRaisesRegex(ValueError, "identity mismatch"):
                 self.audit(expect_retained_drops=True)
@@ -1395,17 +1543,19 @@ class AuditTest(unittest.TestCase):
         self.nodes["/t/cleaning"] = f"uid: {UID}\n"
         self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 3\nresolved: 2\t0\t0\t0\n"
         self.nodes[f"/t/epochs/{INC}"] = (
-            f"replica: s\nserver: {EPOCH}\nhost: host\nsupported layout: 1\ncreated: 1\n"
+            f"replica: s\nserver: {EPOCH}\nhost: host\nsupported layout: 1\ncreated: 1\nsession timeout: 30000\n"
         )
+        self.nodes[f"/t/epochs/{INC}/alive"] = b""
         self.nodes["/t/members/s"] = f"epoch: {INC}\nserver: {EPOCH}\ntable uuid: {'e' * 32}\n"
         position = f"/t/epochs/{INC}/position"
         self.nodes[position] = "writes: 0\napplied: -1\nresolved: 0\t0\t0\t0\n"
         self.assertIn("cleaning undrained", self.audit()[1])
-        self.assertEqual(self.audit(late_join=position), (0, ""))
+        joined = {f"/t/epochs/{INC}{child}": 2 for child in ("", "/alive", "/position")}
+        self.assertEqual(self.audit(creation_ids=joined), (0, ""))
         with patch.dict(self.nodes, {position: self.nodes[position].replace("applied: -1", "applied: 0")}):
-            self.assertIn("cleaning undrained", self.audit(late_join=position)[1])
+            self.assertIn("cleaning undrained", self.audit(creation_ids=joined)[1])
         self.nodes[position] += "in use: 2\n"
-        self.assertIn("cleaning undrained", self.audit(late_join=position)[1])
+        self.assertIn("cleaning undrained", self.audit(creation_ids=joined)[1])
 
     def test_gc_age(self):
         self.nodes.pop("/t/parts/p_1_1_1")
@@ -1431,6 +1581,39 @@ class AuditTest(unittest.TestCase):
             errors = self.audit(age=age, object_age=age, gc_seconds=60)[1]
             self.assertIn("reclaimable retired", errors)
             self.assertIn("orphan stray", errors)
+
+    def test_keeper_numbers(self):
+        epoch = f"/t/epochs/{EPOCH}"
+        position = epoch + "/position"
+        for value in ("x", "-1", "01", str(1 << 64)):
+            for field, initial in (("writes", "0"), ("resolved", "1")):
+                data = self.nodes[position].replace(f"{field}: {initial}", f"{field}: {value}")
+                with (
+                    self.subTest(field=field, value=value),
+                    patch.dict(self.nodes, {position: data}),
+                    self.assertRaises(ValueError),
+                ):
+                    self.audit()
+        for value in ("x", "-1", "01", str(1 << 63)):
+            for path, data in (
+                (epoch, self.nodes[epoch].replace("created: 1", "created: " + value)),
+                (f"/t/closed_epochs/{CREATOR}", f"created: {value}\n"),
+                ("/t/block_numbers/p", f"base: {value}\n"),
+                (position, self.nodes[position] + f"in use: {value}\n"),
+            ):
+                with (
+                    self.subTest(path=path, value=value),
+                    patch.dict(self.nodes, {path: data}),
+                    self.assertRaises(ValueError),
+                ):
+                    self.audit()
+            marker = self.objects[TABLE].replace(b"created: 1", b"created: " + value.encode())
+            with (
+                self.subTest(marker=marker),
+                patch.dict(self.objects, {TABLE: marker}),
+                self.assertRaises(ValueError),
+            ):
+                self.audit()
 
     def test_invalid_keeper_state(self):
         for path, data in (
@@ -1490,8 +1673,9 @@ class AuditTest(unittest.TestCase):
         self.assertIn("log gap", self.audit()[1])
         self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 7\nresolved: 1\t0\t0\t0\n"
         self.nodes[f"/t/epochs/{INC}"] = (
-            f"replica: s\nserver: {EPOCH}\nhost: host\nsupported layout: 1\ncreated: 1\n"
+            f"replica: s\nserver: {EPOCH}\nhost: host\nsupported layout: 1\ncreated: 1\nsession timeout: 30000\n"
         )
+        self.nodes[f"/t/epochs/{INC}/alive"] = b""
         self.nodes["/t/members/s"] = f"epoch: {INC}\nserver: {EPOCH}\ntable uuid: {'e' * 32}\n"
         self.nodes[f"/t/epochs/{INC}/position"] = "writes: 0\napplied: -1\nresolved: 0\t0\t0\t0\n"
         self.assertEqual(self.audit(), (0, ""))

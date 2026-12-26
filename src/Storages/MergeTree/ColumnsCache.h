@@ -84,11 +84,6 @@ inline bool canUseColumnsCacheForPart(const UUID & table_uuid)
     return table_uuid != UUIDHelpers::Nil;
 }
 
-/// The name a part is known by in the columns cache: the name of the part, or for a projection part,
-/// whose own name (the name of the projection) is not unique across its parent parts, the name of
-/// the parent part and the projection, as `parent:projection`. Unique within a table.
-String getColumnsCachePartName(const String & part_name, const String & parent_part_name);
-
 /// The table that owns the columns cache entries of an external file (such as a `Parquet` file
 /// in an object storage) read by the storage `storage_id`. `system.columns_cache` shows the entries
 /// of a table only to a user who may see the table, and the entries of a table function (the nil

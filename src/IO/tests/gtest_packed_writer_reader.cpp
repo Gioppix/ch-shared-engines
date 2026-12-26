@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include <Disks/tests/gtest_disk.h>
 #include <base/scope_guard.h>
+#include <Common/CurrentMetrics.h>
+#include <IO/PackedFilesHead.h>
 #include <IO/PackedFilesWriter.h>
 #include <IO/PackedFilesReader.h>
 #include <IO/ReadBufferFromString.h>
@@ -9,6 +11,18 @@
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <Disks/DiskLocal.h>
+#include <Disks/SingleDiskVolume.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
+
+namespace CurrentMetrics
+{
+    extern const Metric PackedPartHeadBytes;
+}
+
+namespace DB::ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+}
 
 using namespace DB;
 
@@ -224,4 +238,260 @@ TEST(PackedFilesWriter, IndexFileNames)
 
     for (const auto & file_name : {String(""), String("/data.bin"), String("./data.bin"), String("proj/../data.bin"), String("da\0ta.bin", 9)})
         ASSERT_THROW(round_trip(file_name), Exception) << file_name;
+}
+
+/// Keeps the ranges in memory.
+class TestTemporaryFile final : public IPackedFilesTemporaryFile
+{
+public:
+    size_t startRange() override
+    {
+        ranges.emplace_back();
+        return ranges.size() - 1;
+    }
+
+    void write(const char * data, size_t size) override { ranges.back().append(data, size); }
+    void finishWriting() override {}
+    std::unique_ptr<ReadBuffer> readRange(size_t position) override { return std::make_unique<ReadBufferFromOwnString>(ranges.at(position)); }
+
+private:
+    Strings ranges;
+};
+
+/// The caller gets the bytes that are at the beginning of the archive, and never a part of a file.
+TEST(PackedFilesWriter, Head)
+{
+    static constexpr auto version = PackedFilesIO::VERSION_WITHOUT_UNCOMPRESSED_SIZE;
+    /// The large file comes first, so that only this one is moved to the temporary file.
+    const std::vector<std::pair<String, String>> files{{"c.bin", String(5000, 'c')}, {"a.txt", "first"}, {"b.txt", ""}, {"d.txt", "last"}};
+
+    for (const bool spill : {false, true})
+    {
+        PackedFilesWriter writer;
+        if (spill)
+            writer.setSpillSettings({.create_temporary_file = [] { return std::make_unique<TestTemporaryFile>(); }, .max_bytes_in_memory = 1000});
+
+        for (const auto & [name, content] : files)
+        {
+            auto out = writer.writeFile(name);
+            writeString(content, *out);
+            out->finalize();
+        }
+
+        /// Not in the order of the names.
+        const auto plan = writer.prepareFinalize({"b.txt", "a.txt"}, version);
+        WriteBufferFromOwnString out;
+        writer.finalize(out, plan);
+        const std::string_view archive = out.str();
+
+        size_t last_size = 0;
+        for (size_t max_size = 0; max_size <= archive.size() + 1; ++max_size)
+        {
+            size_t expected_size = PackedFilesWriter::getSerializedIndexSize(plan.ordered_file_names, version);
+            if (expected_size > max_size)
+                expected_size = 0;
+            else
+                for (const auto & name : plan.ordered_file_names)
+                {
+                    const auto & location = plan.index.at(name);
+                    if (location.offset + location.size > max_size || (spill && name == "c.bin"))
+                        break;
+                    expected_size = location.offset + location.size;
+                }
+
+            ASSERT_EQ(writer.getHead(plan, max_size), archive.substr(0, expected_size)) << max_size;
+            last_size = expected_size;
+        }
+        EXPECT_EQ(last_size, spill ? plan.index.at("c.bin").offset : archive.size());
+    }
+}
+
+/// Opening an archive with its first bytes in memory must give the same files, wherever the bytes end.
+template <typename Action>
+static void expectCorrupted(Action && action, size_t size)
+{
+    try
+    {
+        action();
+        ADD_FAILURE() << "No exception for " << size;
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::CORRUPTED_DATA) << size << ": " << e.message();
+    }
+}
+
+TEST(PackedFilesHead, AnyLength)
+{
+    static constexpr auto data_filename = "data.packed";
+
+    DiskPtr disk = createDisk("packed_files_head");
+    SCOPE_EXIT({ destroyDisk(disk); });
+
+    const std::map<String, String> files{{"a.txt", "first"}, {"b.txt", ""}, {"c.bin", String(100, 'c')}, {"d.txt", "last"}};
+    {
+        PackedFilesWriter writer;
+        for (const auto & [name, content] : files)
+        {
+            auto out = writer.writeFile(name);
+            writeString(content, *out);
+            out->finalize();
+        }
+        writeArchive(disk, data_filename, writer);
+    }
+
+    const PackedFilesReader expected(disk, data_filename, getReadSettings());
+    const size_t archive_size = disk->getFileSize(data_filename);
+
+    size_t index_size = archive_size;
+    for (const auto & [name, content] : files)
+        index_size = std::min(index_size, expected.getFileOffsetAndSize(name).offset);
+
+    auto open = [&](size_t size, bool is_exact)
+    {
+        auto head = PackedFilesHead::read(disk, data_filename, getReadSettings(), size);
+        PackedFilesReader reader(disk, data_filename, archive_size, getReadSettings(), head, is_exact);
+        EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartHeadBytes), size);
+
+        EXPECT_EQ(reader.getFileNames(), expected.getFileNames());
+        for (const auto & [name, content] : files)
+        {
+            const auto location = reader.getFileOffsetAndSize(name);
+            EXPECT_EQ(location.offset, expected.getFileOffsetAndSize(name).offset);
+            EXPECT_EQ(location.size, content.size());
+
+            const bool is_inside = location.offset + location.size <= size;
+            EXPECT_EQ(head->contains(location), is_inside);
+            if (is_inside)
+            {
+                String in_memory;
+                readStringUntilEOF(in_memory, *head->readFile(name, location));
+                EXPECT_EQ(in_memory, content);
+            }
+        }
+
+        auto check_files = [&]
+        {
+            for (const auto & [name, content] : files)
+            {
+                String result;
+                readStringUntilEOF(result, *reader.readFile(disk, data_filename, name, getReadSettings(), {}));
+                EXPECT_EQ(result, content) << name << ", " << size;
+            }
+        };
+        check_files();
+
+        /// The reader is the last owner of the bytes, and it gives them up.
+        std::weak_ptr<const PackedFilesHead> weak_head = head;
+        head.reset();
+        EXPECT_FALSE(weak_head.expired());
+        reader.releaseHead();
+        EXPECT_TRUE(weak_head.expired());
+        EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartHeadBytes), 0);
+        check_files();
+    };
+
+    for (size_t size = 1; size <= archive_size; ++size)
+        open(size, /*is_exact=*/ false);
+
+    /// The caller promised the whole index and whole files.
+    size_t accepted = 0;
+    for (size_t size = 1; size <= archive_size; ++size)
+    {
+        bool is_valid = size >= index_size;
+        for (const auto & [name, content] : files)
+        {
+            const auto location = expected.getFileOffsetAndSize(name);
+            is_valid &= location.offset >= size || location.offset + location.size <= size;
+        }
+
+        if (is_valid)
+            open(size, /*is_exact=*/ true);
+        else
+            expectCorrupted([&] { open(size, /*is_exact=*/ true); }, size);
+        accepted += is_valid;
+    }
+    EXPECT_EQ(accepted, 4);
+
+    /// The archive is shorter than the caller says.
+    EXPECT_THROW(PackedFilesHead::read(disk, data_filename, getReadSettings(), archive_size + 1), Exception);
+
+    /// A file of the index is outside of the archive.
+    {
+        auto head = PackedFilesHead::read(disk, data_filename, getReadSettings(), archive_size);
+        auto out = disk->writeFile("truncated.packed");
+        writeString(head->getData().substr(0, archive_size - 1), *out);
+        out->finalize();
+        for (const size_t length : {archive_size, index_size})
+            expectCorrupted([&]
+            {
+                PackedFilesReader(disk, "truncated.packed", archive_size - 1, getReadSettings(),
+                    PackedFilesHead::create(head->getData().substr(0, length)), /*is_exact=*/ true);
+            }, length);
+    }
+}
+
+/// The caller of the storage of a data part knows where the small files end, or already has their bytes.
+TEST(PackedFilesHead, ExactLengthInDataPartStorage)
+{
+    DiskPtr disk = createDisk("packed_part_head");
+    SCOPE_EXIT({ destroyDisk(disk); });
+    disk->createDirectories("part");
+    const String archive_path = String("part/") + DataPartStorageOnDiskPacked::DATA_FILE_NAME;
+
+    const std::map<String, String> files{{"a.txt", "first"}, {"b.txt", "second"}};
+    PackedFilesIO::Index index;
+    {
+        PackedFilesWriter writer;
+        for (const auto & [name, content] : files)
+        {
+            auto out = writer.writeFile(name);
+            writeString(content, *out);
+            out->finalize();
+        }
+        index = writeArchive(disk, archive_path, writer);
+    }
+
+    const size_t archive_size = disk->getFileSize(archive_path);
+    const size_t head_size = index.at("a.txt").offset + index.at("a.txt").size;
+    ASSERT_LT(head_size, archive_size);
+
+    const VolumePtr volume = std::make_shared<SingleDiskVolume>("volume", disk);
+    auto open_and_check = [&](const PackedPartHead & head)
+    {
+        DataPartStorageOnDiskPacked storage(volume, "", "part", getReadSettings(), /*initialize_=*/ true, head);
+        EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartHeadBytes), head_size);
+
+        for (const bool release : {false, true})
+        {
+            if (release)
+                storage.releaseHead();
+
+            for (const auto & [name, content] : files)
+            {
+                String result;
+                readStringUntilEOF(result, *storage.readFile(name, getReadSettings(), {}));
+                EXPECT_EQ(result, content);
+            }
+        }
+    };
+
+    PackedPartHead known_size;
+    known_size.exact_size = head_size;
+    open_and_check(known_size);
+    EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartHeadBytes), 0);
+
+    {
+        PackedPartHead known_bytes;
+        known_bytes.data = PackedFilesHead::read(disk, archive_path, getReadSettings(), head_size);
+        open_and_check(known_bytes);
+    }
+    EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartHeadBytes), 0);
+
+    for (const size_t size : {head_size - 1, head_size + 1, archive_size + 1})
+    {
+        PackedPartHead wrong_size;
+        wrong_size.exact_size = size;
+        expectCorrupted([&] { open_and_check(wrong_size); }, size);
+    }
 }

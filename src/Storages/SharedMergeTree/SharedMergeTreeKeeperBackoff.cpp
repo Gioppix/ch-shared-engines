@@ -42,9 +42,16 @@ SharedMergeTreeKeeperBackoff::Ptr SharedMergeTreeKeeperBackoff::get(const zkutil
 
 void SharedMergeTreeKeeperBackoff::reportIfRefused(Coordination::Error code, Time now)
 {
+    reportIfRefused(Write::Growing, code, now);
+}
+
+void SharedMergeTreeKeeperBackoff::reportIfRefused(Write write, Coordination::Error code, Time now)
+{
     if (code != Coordination::Error::ZOUTOFMEMORY)
         return;
     std::lock_guard lock(mutex);
+    if (write == Write::SignOfLife)
+        signs_refused = true;
     /// Many tables may report the same loss of the shared session.
     if (now < until)
         return;
@@ -54,21 +61,33 @@ void SharedMergeTreeKeeperBackoff::reportIfRefused(Coordination::Error code, Tim
 
 SharedMergeTreeKeeperBackoff::Request SharedMergeTreeKeeperBackoff::tryStart(Time now) noexcept
 {
-    std::unique_lock lock(mutex, std::try_to_lock);
-    if (!lock)
-        return Request(shared_from_this(), 1);
-    if (now < until)
-        return Request(shared_from_this(), std::chrono::ceil<std::chrono::milliseconds>(until - now).count());
-    if (pause == 0s)
-        return Request(shared_from_this(), 0);
-    if (probing)
-        return Request(shared_from_this(), 1000);
-    probing = true;
-    return Request(shared_from_this(), 0, until);
+    return tryStart(Write::Growing, now);
 }
 
-SharedMergeTreeKeeperBackoff::Request::Request(Ptr owner_, UInt64 delay_ms_, Time probe_)
-    : owner(std::move(owner_)), delay_ms(delay_ms_), probe(probe_)
+SharedMergeTreeKeeperBackoff::Request SharedMergeTreeKeeperBackoff::tryStartSign(Time now) noexcept
+{
+    return tryStart(Write::SignOfLife, now);
+}
+
+SharedMergeTreeKeeperBackoff::Request SharedMergeTreeKeeperBackoff::tryStart(Write write, Time now) noexcept
+{
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock)
+        return Request(shared_from_this(), write, 1);
+    if (write == Write::SignOfLife && !signs_refused)
+        return Request(shared_from_this(), write, 0);
+    if (now < until)
+        return Request(shared_from_this(), write, std::chrono::ceil<std::chrono::milliseconds>(until - now).count());
+    if (write == Write::Growing && pause == 0s)
+        return Request(shared_from_this(), write, 0);
+    if (probing)
+        return Request(shared_from_this(), write, 1000);
+    probing = true;
+    return Request(shared_from_this(), write, 0, until);
+}
+
+SharedMergeTreeKeeperBackoff::Request::Request(Ptr owner_, Write write_, UInt64 delay_ms_, std::optional<Time> probe_)
+    : owner(std::move(owner_)), write(write_), delay_ms(delay_ms_), probe(probe_)
 {
 }
 
@@ -79,21 +98,26 @@ SharedMergeTreeKeeperBackoff::Request::~Request()
 
 void SharedMergeTreeKeeperBackoff::Request::finish(bool accepted)
 {
-    if (owner && probe != Time{})
+    if (owner && probe)
     {
         std::lock_guard lock(owner->mutex);
         owner->probing = false;
         /// A delayed success must not shorten a newer pause.
-        if (accepted && owner->until == probe)
+        if (accepted && owner->until == *probe)
         {
-            owner->pause = 0s;
-            owner->until = {};
+            if (write == Write::SignOfLife)
+                owner->signs_refused = false;
+            else
+            {
+                owner->pause = 0s;
+                owner->until = {};
+            }
         }
     }
     owner.reset();
 }
 
-bool SharedMergeTreeKeeperBackoff::Request::run(const std::function<bool()> & write)
+bool SharedMergeTreeKeeperBackoff::Request::run(const std::function<bool()> & send)
 {
     if (!owner || delay_ms)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "No permission for a SharedMergeTree Keeper write");
@@ -101,12 +125,12 @@ bool SharedMergeTreeKeeperBackoff::Request::run(const std::function<bool()> & wr
     SCOPE_EXIT({ finish(accepted); });
     try
     {
-        accepted = write();
+        accepted = send();
         return accepted;
     }
     catch (const Coordination::Exception & e)
     {
-        owner->reportIfRefused(e.code);
+        owner->reportIfRefused(write, e.code, Clock::now());
         throw;
     }
 }

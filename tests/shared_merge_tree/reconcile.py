@@ -74,10 +74,10 @@ class KeeperSnapshot:
         version = stat.czxid, stat.mzxid, stat.pzxid, stat.cversion
         require(self.versions.setdefault(path, version) == version, f"changed node {path}")
 
-    def children(self, path):
+    def children(self, path, *, allow_ephemeral=False):
         names, stat = self.client.get_children(path, include_data=True)
         self.remember(path, stat)
-        require(stat.ephemeralOwner == 0, f"wrong Keeper lifetime for {path}")
+        require(allow_ephemeral or stat.ephemeralOwner == 0, f"wrong Keeper lifetime for {path}")
         return sorted(names)
 
     def created_after_update(self, path, other):
@@ -172,12 +172,16 @@ def sequence(name, kind):
     return seq
 
 
+MARKER_PREFIXES = ("table-", "dropping-", "recovering-", "abandoning-")
+TABLE_MARKER = rf"(?:table|dropping)-({HEX})"
+
+
 def validate_path(path):
     require(path.startswith("/"), f"invalid Keeper path {path!r}")
     for component in path.split("/")[1:]:
         require(
             component not in {"", ".", "..", "replicas", "dropped", "format"}
-            and not component.startswith(("table-", "dropping-", "recovering-", "abandoning-")),
+            and not component.startswith(MARKER_PREFIXES),
             f"invalid Keeper path {path!r}",
         )
 
@@ -216,11 +220,13 @@ class Audit:
             f"identity mismatch for {inc}",
         )
 
-    def check_reserved_children(self, path):
+    def check_reserved_children(self, path, inc=None):
         # These names let `ReplicatedMergeTree` mistake the directory for its own table.
         for name in self.k.children(path):
             if name in {"replicas", "dropped"}:
                 self.errors.append(f"reserved node {path}/{name}")
+            if inc and name.startswith(MARKER_PREFIXES) and name != f"table-{inc}":
+                self.errors.append(f"unexpected marker {path}/{name}")
 
     def registry(self):
         self.check_reserved_children(self.k.root)
@@ -340,15 +346,25 @@ class Audit:
             path = f"{table}/epochs/{epoch}"
             fields = self.k.fields(
                 path,
-                dict.fromkeys(("replica", "server", "host", "supported layout", "created"), 1),
+                dict.fromkeys(("replica", "server", "host", "supported layout", "created", "session timeout"), 1),
+                optional={"data directory": 1},
                 repeated={"supported feature": 1},
             )
             match(HEX, fields["server"])
             number(fields["created"], 63)
             require(number(fields["supported layout"]) >= 1, f"unsupported layout in {path}")
+            require(number(fields["session timeout"], 31) > 0, f"zero session timeout in {path}")
+            if "data directory" in fields:
+                match(HEX, fields["data directory"])
+                require(fields["data directory"] != "0" * 32, f"zero data directory in {path}")
             if owners.get(epoch) != (fields["replica"], fields["server"]):
                 self.errors.append(f"wrong replica for {path}")
-            if "active" in self.k.children(path):
+            children = set(self.k.children(path))
+            require(children - {"active"} == {"position", "alive"}, f"invalid epoch children in {path}")
+            alive = f"{path}/alive"
+            require(self.k.get(alive) == b"" and not self.k.children(alive), f"invalid sign of life in {path}")
+            require(self.k.created_together(path, alive), f"separate creation of {alive}")
+            if "active" in children:
                 active = self.k.fields(f"{path}/active", {"server": 1}, ephemeral=True)
                 if active["server"] != fields["server"]:
                     self.errors.append(f"wrong active server for {path}")
@@ -381,6 +397,7 @@ class Audit:
                 {"writes": 1, "applied": 1, "resolved": 4},
                 repeated={"in use": 1},
             )
+            require(self.k.created_together(f"{table}/epochs/{epoch}", path), f"separate creation of {path}")
             number(fields["writes"])
             positions[path] = -1 if fields["applied"] == "-1" else number(fields["applied"], 63)
             for value in fields["resolved"]:
@@ -548,7 +565,7 @@ class Audit:
             require(not missing, f"missing void for token blocks {sorted(missing)} in {table}/{partition}")
 
     def read_table(self, inc, table):
-        self.check_reserved_children(table)
+        self.check_reserved_children(table, inc)
         marker = self.k.fields(
             f"{table}/table-{inc}", dict.fromkeys(("incarnation", "root", "root id", "shards"), 1)
         )
@@ -777,6 +794,7 @@ class Audit:
 
     def read_markers(self):
         self.unregistered = set()
+        unregistered_paths = set()
         for path in self.objects:
             key = path.removeprefix(self.prefix)
             marker = re.fullmatch(rf"recovery/({HEX})/table", key)
@@ -799,9 +817,17 @@ class Audit:
                 self.shards[inc] = number(fields["shards"])
                 require(1 <= self.shards[inc] <= 256, "invalid shard count")
                 self.unregistered.add(inc)
+                unregistered_paths.add(table)
             else:
                 require(fields["T"] == self.tables[inc], f"wrong table path for {key}")
             self.identity(inc, fields)
+
+        # A path known only from an S3 marker gives no proof of ownership.
+        # Even there, `format` cannot exist by itself after an interrupted `CREATE`.
+        for table in sorted(unregistered_paths.difference(self.tables.values())):
+            if not self.k.missing(f"{table}/format"):
+                if not any(re.fullmatch(TABLE_MARKER, name) for name in self.k.children(table)):
+                    self.errors.append(f"format without table marker in {table}")
 
     def check_keys(self, uploads):
         present = defaultdict(set)
@@ -872,25 +898,61 @@ class Audit:
             if part.metadata is not None and not cleaning:
                 self.check_part(inc, part)
 
+    def check_reused_path(self, table, children):
+        # A table registered under a different root can now own this path.
+        # Inspect only the direct children. Recovery markers are unsupported.
+        markers = sorted(name for name in children if name.startswith(MARKER_PREFIXES))
+        if not markers:
+            if "format" in children:
+                self.errors.append(f"format without table marker in {table}")
+        elif len(markers) > 1:
+            self.errors.append(f"unexpected markers in {table} {markers}")
+        else:
+            name = markers[0]
+            marker = re.fullmatch(TABLE_MARKER, name)
+            if not marker or (marker[1] in self.tables and self.tables[marker[1]] != table):
+                self.errors.append(f"unexpected marker {table}/{name}")
+            elif marker[1] not in self.tables:
+                print(f"another registration at {table}/{name}")
+
+    def check_dropped_paths(self):
+        paths = defaultdict(list)
+        for inc in self.dropped:
+            paths[self.tables[inc]].append(inc)
+        live = {table for inc, table in self.tables.items() if inc not in self.dropped}
+        for table, dropped in paths.items():
+            exists = not self.k.missing(table)
+            children = set(self.k.children(table, allow_ephemeral=True)) if exists else set()
+            if table not in live:
+                self.check_reused_path(table, children)
+            for inc in dropped:
+                require(f"dropping-{inc}" not in children, f"unfinished table drop {table}/dropping-{inc}")
+                if f"table-{inc}" in children:
+                    self.errors.append(f"live marker for dropped incarnation {inc} in {table}")
+                    continue
+                # The last replica registers the drop before the final multi removes `T`.
+                # A new namespace or another table can use the path only after that.
+                registry = f"{self.k.root}/dropped_tables/{inc}"
+                if exists and self.k.creation_id(table) <= self.k.creation_id(registry):
+                    self.errors.append(f"Keeper path {table} survived drop of {inc}")
+                    continue
+                if self.expect_retained_drops:
+                    key = f"{self.prefix}recovery/{inc}/table"
+                    if key in self.objects:
+                        self.retained[inc] = [key]
+                    else:
+                        self.errors.append(f"missing table marker {key}")
+
     def run(self):
         self.objects, uploads = self.bucket.inventory()
         self.k.client.sync(self.k.root)
         self.registry()
         self.read_markers()
+        self.check_dropped_paths()
         for inc, table in self.tables.items():
-            key = f"{self.prefix}recovery/{inc}/table"
-            if inc in self.dropped:
-                dropping = f"{table}/dropping-{inc}"
-                require(self.k.missing(dropping), f"unfinished table drop {dropping}")
-                if not self.k.missing(f"{table}/table-{inc}"):
-                    self.errors.append(f"live marker for dropped incarnation {inc} in {table}")
-                elif self.expect_retained_drops:
-                    if key in self.objects:
-                        self.retained[inc] = [key]
-                    else:
-                        self.errors.append(f"missing table marker {key}")
-            else:
+            if inc not in self.dropped:
                 self.read_table(inc, table)
+                key = f"{self.prefix}recovery/{inc}/table"
                 if key not in self.objects:
                     self.errors.append(f"missing table marker {key}")
         self.references()

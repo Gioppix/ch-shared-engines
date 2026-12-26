@@ -43,7 +43,7 @@ Pick(i) ==
 Read(i) ==
     LET w == work[i]
         retry == w.phase \in {"publish", "delete"} /\ w.seen # version
-        mine == IF referenced THEN w.job \ {2} ELSE w.job
+        mine == IF referenced /\ Fault # "IgnoreReference" THEN w.job \ {2} ELSE w.job
     IN /\ ~reused /\ mine # {}
        /\ w.phase = "read" \/ (retry /\ ~w.retried)
        /\ work' = [work EXCEPT ![i].phase = "publish", ![i].mine = mine,
@@ -64,7 +64,7 @@ Publish(i) ==
 \* Each uid has two objects. The manifest goes last. A retry of
 \* a successful delete can confirm absence without changing state.
 Delete(i) ==
-    /\ work[i].phase = "delete"
+    /\ work[i].phase = "delete" \/ (Fault = "EarlyDelete" /\ work[i].phase = "publish")
     /\ \E uid \in work[i].mine \ gone :
         /\ started' = started \cup {uid}
         /\ gone' = IF uid \in started THEN gone \cup {uid} ELSE gone
@@ -72,12 +72,13 @@ Delete(i) ==
 
 Finish(i) ==
     LET w == work[i]
-    IN /\ w.phase = "delete" /\ w.mine \subseteq gone
+    IN /\ w.phase = "delete"
+       /\ w.mine \subseteq (IF Fault = "EarlyFinish" THEN started ELSE gone)
        /\ ~reused \/ Fault = "NoFinishMarker"
        /\ Exists(w.job)
        /\ version = w.seen \/ (Fault = "NoFinishVersion" /\ w.mine = {1} /\ 2 \in cleaning)
        /\ entry' = (entry /\ w.job # Inputs)
-       /\ retired' = (retired \ w.job) \cup (w.job \ w.mine)
+       /\ retired' = (retired \ w.job) \cup (IF Fault = "NoRetire" THEN {} ELSE w.job \ w.mine)
        /\ cleaning' = w.saved \ w.mine
        /\ version' = version + 1
        /\ work' = [work EXCEPT ![i].phase = "done"]
@@ -88,6 +89,8 @@ Next == Release \/ Reuse \/ \E i \in Workers : Pick(i) \/ Read(i) \/ Publish(i) 
 Records == IF reused THEN {} ELSE retired \cup (IF entry THEN Inputs ELSE {})
 Listed == (started \intersect Records) \subseteq cleaning
 Backed == cleaning \subseteq Records
+Kept == referenced => 2 \notin (cleaning \cup started)
+Tracked == reused \/ (Inputs \cup {3}) \subseteq (Records \cup gone)
 NewTable == reused => entry
 NoRetireWitness == Fault # "RetireProbe" \/ ~(~reused /\ ~entry /\ 2 \in gone /\ 2 \notin retired /\ cleaning = {}
                                              /\ \E i \in Workers : work[i].job = {2})

@@ -309,6 +309,21 @@ temporary files.
     The limit applies separately to the part and to each of its projections. 0 means unlimited.
     )", 0, \
         {"26.11", 0, 0, "New setting. Bounds the memory taken by the buffered data of a packed part being written by moving it to temporary data. 0 keeps all the data in memory, as before."}) \
+    DECLARE(UInt64, packed_part_head_size, 64 * 1024, R"(
+How many bytes from the beginning of a data part in packed storage to read with one request when the part is opened,
+for example at the start of the server, after `ATTACH` or after a fetch. Applies only to parts on remote disks, such as
+S3.
+
+The archive of the part begins with the list of its files and the small files with the metadata of the part. If they are
+inside of these bytes, no other request is needed to open the part. Files outside are read separately. The bytes are
+kept in memory until the part is loaded.
+
+If the disk has a filesystem cache, a part of up to 1 MiB is read as a whole, so that the first query finds it in the
+cache.
+
+`0` reads the list and every small file separately.
+)", 0, \
+        {"27.1", 0, 65536, "New setting. Opening a part in packed storage on a remote disk takes one request instead of one for each small file, and it no longer downloads 4 MiB into the filesystem cache. The previous value (0) reads each file separately."}) \
     DECLARE(UInt64, compact_parts_max_bytes_to_buffer, 128 * 1024 * 1024, R"(
 Only available in ClickHouse Cloud. Maximal number of bytes to write in a
 single stripe in compact parts
@@ -3117,6 +3132,15 @@ Enabled cleanup of Keeper entries of empty partition.
 How many seconds partition will be stored in keeper if it has no parts.
 )", 0, \
         {"25.9", 86400, 86400, "New setting"}) \
+    DECLARE(UInt64, shared_merge_tree_max_bytes_of_small_files_in_log, 16 * 1024, R"(
+An insert into a `SharedMergeTree` table writes an entry to a log in ClickHouse Keeper. If the files that are read to open the new
+part, such as its checksums, columns and marks, have at most this many bytes together, the entry contains them. Then the other
+replicas open the part without a request to object storage. Every replica reads the entry from Keeper, so an entry never contains
+more than 256 KiB of these files.
+
+`0` never writes these files to Keeper.
+)", 0, \
+        {"27.1", 16384, 16384, "New setting"}) \
     \
     /** Compress marks and primary key. */ \
     DECLARE(Bool, compress_marks, true, R"(
