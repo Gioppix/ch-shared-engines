@@ -765,8 +765,15 @@ A removal needs no manifest: the keys of the uid are its prefix and the blob num
 
 Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) % shards` as two lower-case hex digits, `crc32(T)` has eight. Both use the CRC-32 of zlib over the UTF-8 text.
 
+**Whose keys a record names**
+
+- The `blob` lines, in the record or in its manifest, name **every** object that holds data of the part, whoever owns it. A clone or a mutation therefore lists the keys of other uids too.
+- A manifest is itself an object of the uid that wrote it. It is written last and has the highest number, `own blobs` - 1. It is counted in `own blobs`, but no `blob` line names it.
+- A clone needs no manifest of its own. Its record may point to the manifest of another uid and then has `own blobs: 0`. The `uid` line inside a manifest is the uid that wrote it, which can differ from the uid of the record.
+- For each key, the manifest's included, the owning uid is either the uid of the record or one of its `dep` lines. Each `dep` owns at least one of these keys. Anything else is an error in an audit.
+
 **Manifest object:** `format version`, `uid`, the `blob` lines, one `file` line (name, size) for each small file, one empty line, then the bytes of the small files in the same order without separators.
 
-`position`: `applied`, and `in use` for each entry. `resolved` as in log entries. `cleaning`: repeated `uid`. Uids without a record mean nothing and are dropped at the next write. `block_numbers/<partition>`: `base`, repeated `void` (first block, last block). `recovery`: `generation`, `state` (`off`, `starting`, `on`), `position`. `refs/<owner>/<referrer>`: incarnation and `T` of the referrer. `tables/<incarnation>` and `dropped/<incarnation>`: `T`, `object storage` (type, such as `s3`), `endpoint` (without the bucket), `bucket`, `prefix`, `shards`, all required.
+`position`: `applied`, and `in use` for each entry. `resolved` as in log entries. `cleaning`: repeated `uid`. Uids without a record mean nothing and are dropped at the next write. `block_numbers/<partition>`: `base`, repeated `void` (first block, last block). `recovery`: `generation`, `state` (`off`, `starting`, `on`), `position`. `refs/<owner>/<referrer>`: `incarnation` and `T` of the referrer, both required. `tables/<incarnation>` and `dropped/<incarnation>`: `T`, `object storage` (type, such as `s3`), `endpoint` (without the bucket), `bucket`, `prefix`, `shards`, all required.
 
 **What must exist**, for an audit with no traffic: each blob of a live, detached or retired record and of a removal in the log, except uids listed in `T/cleaning`, whose blobs may be missing; a reference for each `dep` of those records; a referrer for each reference. A node that disappears while the audit reads means that the audit has to start again.
