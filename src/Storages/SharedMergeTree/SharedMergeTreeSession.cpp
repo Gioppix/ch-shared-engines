@@ -906,7 +906,6 @@ void SharedMergeTreeSession::schedule()
 
 void SharedMergeTreeSession::run()
 {
-    FailPointInjection::pauseFailPoint(FailPoints::smt_session_pause);
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::run");
     SCOPE_EXIT({
         std::lock_guard lock(mutex);
@@ -925,6 +924,9 @@ void SharedMergeTreeSession::run()
             return;
         }
 
+        /// It stops the tables of all tests on the server, and only a few of these tasks run at the same time. So not a table that
+        /// has nothing to do.
+        FailPointInjection::pauseFailPoint(FailPoints::smt_session_pause);
         if (current && current->keeper->expired())
         {
             /// As long as the epoch is open, the parts that it can see are not deleted. An expired session does not close it.
