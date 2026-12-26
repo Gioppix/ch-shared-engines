@@ -3,6 +3,7 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 
+#include <Common/MapWithMemoryTracking.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/UUID.h>
@@ -294,6 +295,11 @@ public:
     String markerPath() const;
     String epochPath(const String & epoch) const;
     String tokenPath(const String & hash) const;
+    String cleanerPath() const;
+    String cleaningPath() const;
+    String retiredPath(const String & uid) const;
+    /// Its children are the parts that use objects of this one.
+    String referencesPath(const String & uid) const;
     String logPath() const;
     String logPath(Int64 sequence) const;
     static Int64 parseLogName(std::string_view name);
@@ -344,6 +350,107 @@ public:
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & partition,
         const TokenHashes & hashes, const String & uid) const;
 
+    /// The ephemeral node `cleaner`. It only saves double work, so nothing
+    /// that is removed under it may rely on being the only one.
+    struct Lease
+    {
+        Int64 czxid;
+        /// False if another epoch or an earlier session of this one holds it.
+        bool is_own;
+    };
+
+    /// A write that grows. Returns the lease as it is after the attempt, or nothing
+    /// if it has just disappeared.
+    std::optional<Lease> takeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+    /// Removes only this node, never the one of a later holder.
+    void removeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const;
+
+    struct TokenNode
+    {
+        String hash;
+        Int64 czxid;
+        /// By the clock of the leader of Keeper, in milliseconds.
+        Int64 ctime;
+    };
+    using TokenNodes = VectorWithMemoryTracking<TokenNode>;
+
+    /// Each token of the table that is not known yet.
+    TokenNodes listTokens(zkutil::ZooKeeper & keeper, const std::function<bool(const String &)> & is_known) const;
+    /// The nodes that these tokens have now. The ones that do not exist are left out.
+    TokenNodes readTokenNodes(zkutil::ZooKeeper & keeper, const TokenHashes & hashes) const;
+    /// Removes exactly these nodes, and skips the ones that are gone or were replaced:
+    /// a new node under the same hash protects other rows. Returns false if the lease was
+    /// lost. Then some of the nodes can still be there. Throws if the table is gone.
+    bool removeTokens(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease, const TokenNodes & nodes,
+        const std::function<void()> & check_cancelled = {}) const;
+
+    /// What a statement needs to know that takes rows out of a partition.
+    struct PartitionView
+    {
+        /// With the blocks whose rows were removed by a statement, so their tokens suppress no insert any more.
+        SharedMergeTree::BlockNumbers numbers;
+        /// Each commit that adds a void range raises it.
+        Int32 version = 0;
+    };
+    using PartitionViews = MapWithMemoryTracking<String, PartitionView>;
+
+    /// A fresh view. The partitions that never had a block number are left out, so there is nothing to remove in them.
+    /// Throws if the table or the epoch is gone, because then nobody can say that.
+    PartitionViews readPartitions(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Strings & partitions) const;
+    /// The same for all partitions of the table.
+    PartitionViews readAllPartitions(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
+    /// A record of parts that were removed from the table and whose objects can still exist:
+    /// a drained entry of the log, or `retired/<uid>`. Each open epoch has passed the
+    /// entry and holds none of its parts, so nobody uses them any more.
+    struct Garbage
+    {
+        /// Of the entry. Nothing for a `retired` record.
+        std::optional<Int64> sequence;
+        VectorWithMemoryTracking<SharedMergeTree::RemovedPart> parts;
+        /// The one that has found it. The references have to be read in the same one.
+        Int64 session_id = 0;
+    };
+
+    struct GarbageList
+    {
+        /// The ones whose deletion has begun already come first.
+        VectorWithMemoryTracking<Garbage> garbage;
+        /// Drained entries that removed no part. Only the entry itself has to go.
+        VectorWithMemoryTracking<Int64> empty_entries;
+        /// The newest entry always stays, because a join needs it. If it has removed parts too,
+        /// another entry has to follow before they can go.
+        bool is_newest_garbage = false;
+    };
+
+    /// Reads at most `max_entries` entries, the oldest first, and as many that are still in use. What it
+    /// finds stays garbage forever, but only the same session can begin to clean it.
+    GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries) const;
+
+    /// The division of the parts of one `Garbage`.
+    struct CleaningPlan
+    {
+        Garbage garbage;
+        /// All of their objects can be deleted, the one with the highest number last.
+        VectorWithMemoryTracking<SharedMergeTree::RemovedPart> unreferenced;
+        VectorWithMemoryTracking<SharedMergeTree::RemovedPart> referenced;
+        /// The content and the version of the node `cleaning` that has the unreferenced parts.
+        SharedMergeTree::Cleaning list;
+        Int32 list_version = 0;
+    };
+
+    /// Announces the deletion of the unreferenced parts, so that an audit does not miss their objects.
+    /// Returns nothing if somebody else has finished this record. Throws `ZSESSIONEXPIRED` if another
+    /// session has found it. A write that grows.
+    std::optional<CleaningPlan> beginCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Garbage & garbage) const;
+    /// Only after each object of the unreferenced parts is gone. Returns false if another cleaner
+    /// has changed the list. Then call `beginCleaning` again: the division can be another one by now.
+    /// A write that grows.
+    bool finishCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const CleaningPlan & plan) const;
+    /// Only for `GarbageList::empty_entries`. Needs no lease, and Keeper accepts it also when it is short of memory.
+    void removeEntries(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const VectorWithMemoryTracking<Int64> & entries) const;
+
     struct Floor
     {
         Int64 position;
@@ -370,6 +477,8 @@ public:
             /// A token exists, a void one was replaced or removed meanwhile, or the void ranges of the partition have changed.
             /// This proves no duplicate. Call `readTokens` again.
             Token,
+            /// Another statement has taken rows out of the partition. Call `readPartitions` again.
+            Partition,
             Other,
         };
         Reason reason;
@@ -393,15 +502,17 @@ public:
         Commit & operator=(const Commit &) = delete;
         ~Commit() noexcept;
 
-        /// One send per fence. Use the exact input and output records in the
+        /// One send per fence, except that a drop can be sent again after a refusal, with another `id`. Its block number still holds
+        /// back everything that could add a part below it. Use the exact input and output records in the
         /// entry. Extra operations follow the epoch check and precede the
         /// removals and creates. On refusal their index is relative to extra.
         /// Raise the acknowledged minimum to the committed sequence before
         /// returning success. An unknown outcome keeps the floor pinned.
         /// Creates each token of the entry. One that is `Void` in `tokens` is replaced.
+        /// Adds the void ranges of the entry to `partitions`, which needs each partition that has one.
         CommitResult send(
             const SharedMergeTree::LogEntry & entry, Floor floor_, const Coordination::Requests & extra = {},
-            const TokenView * tokens = nullptr);
+            const TokenView * tokens = nullptr, const PartitionViews * partitions = nullptr);
 
         /// Only after an unknown send. Hand off this object, even on query
         /// cancellation. Returns the sequence if committed, nullopt if absent,
@@ -418,12 +529,19 @@ public:
             return fence;
         }
 
+        /// Only of an insert or of `allocateDrop`.
+        Int64 blockNumber() const
+        {
+            return block;
+        }
+
     private:
         friend class SharedMergeTreeKeeper;
         friend class Insert;
         enum class Kind
         {
             Block,
+            Drop,
             Job,
             Attempt,
         };
@@ -470,11 +588,7 @@ public:
         using Commit::resolve;
         using Commit::mayBeCommitted;
         using Commit::fencePath;
-
-        Int64 blockNumber() const
-        {
-            return block;
-        }
+        using Commit::blockNumber;
 
     private:
         friend class SharedMergeTreeKeeper;
@@ -494,6 +608,21 @@ public:
     std::variant<std::unique_ptr<Insert>, ExistingToken> allocateInsert(
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition,
         const TokenHashes & absent) const;
+
+    /// The fence of `DROP PARTITION`, a block number of its own. The commit removes parts below it, and its void range begins at 0
+    /// and ends below it. `view` has to be older than this fence. Returns nullptr if no block can be below it.
+    std::unique_ptr<Commit> allocateDrop(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition,
+        const PartitionView & view) const;
+
+    /// Removes each fence below the one of the drop whose operation can add a part. After that, only merges can change the parts
+    /// below it. The operations notice it and take a new block number.
+    void removeEarlierFences(const Commit & drop, const PartitionView & view, const std::function<void()> & check_cancelled = {}) const;
+
+    /// The fence of a commit without a block number.
+    std::unique_ptr<Commit> createAttempt(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,
+        const String & type) const;
 
 private:
     struct TableState

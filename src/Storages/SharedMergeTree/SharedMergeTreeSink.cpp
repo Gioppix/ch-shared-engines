@@ -270,13 +270,15 @@ void SharedMergeTreeSink::finishDelayedParts()
         Stopwatch watch;
         {
             ProfileEventsScope counters_scope(&new_part.counters);
+            const UInt64 max_bytes = storage.getMaxBytesOfSmallFiles();
+
             /// Each time the rows of at least one token are removed.
             while (true)
             {
                 if (query_status)
                     query_status->checkTimeLimit();
 
-                new_part.attempt->keepSmallFiles(*new_part.temp_part->part, *storage.getSettings());
+                new_part.attempt->keepSmallFiles(*new_part.temp_part->part, max_bytes);
                 new_part.temp_part->finalize();
                 new_part.temp_part->part->getDataPartStorage().commitTransaction();
 
@@ -368,6 +370,7 @@ void SharedMergeTreeSink::removeKnownDuplicates(std::vector<NewPart> & new_parts
         if (existing_set.empty())
             return;
 
+        bool has_duplicates = false;
         for (size_t i = 0; i < new_parts.size(); ++i)
         {
             if (std::ranges::none_of(tokens[i], [&](const auto & token) { return existing_set.contains(token); }))
@@ -376,7 +379,11 @@ void SharedMergeTreeSink::removeKnownDuplicates(std::vector<NewPart> & new_parts
             if (!view)
                 return;
             duplicates[i] = getDuplicates(*view);
+            has_duplicates |= !duplicates[i].empty();
         }
+        /// Once for all partitions, because the log is read after the last look at the tokens.
+        if (has_duplicates)
+            waitForDuplicates(joined, retries);
     });
 
     for (size_t i = 0; i < new_parts.size(); ++i)
@@ -398,10 +405,11 @@ std::optional<SharedMergeTreeSink::TokenView> SharedMergeTreeSink::readTokens(
         retries.setUserError(Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The replica has lost its epoch {}", joined->epoch.epoch));
         return {};
     }
+    return view;
+}
 
-    if (getDuplicates(view).empty())
-        return view;
-
+bool SharedMergeTreeSink::waitForDuplicates(const SharedMergeTreeSession::JoinedPtr & joined, ZooKeeperRetriesControl & retries) const
+{
     try
     {
         const auto query_status = context->getProcessListElement();
@@ -417,9 +425,9 @@ std::optional<SharedMergeTreeSink::TokenView> SharedMergeTreeSink::readTokens(
         if (e.code() != ErrorCodes::TABLE_IS_READ_ONLY)
             throw;
         retries.setUserError(e);
-        return {};
+        return false;
     }
-    return view;
+    return true;
 }
 
 bool SharedMergeTreeSink::removeDuplicates(NewPart & new_part, const Strings & duplicates) const
@@ -563,14 +571,26 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
                     throw Exception(ErrorCodes::LOGICAL_ERROR,
                         "The part {} ({}) has a deduplication token, although each request to insert it had no effect", part->name, uid);
                 }
-                duplicates = getDuplicates(view);
-                if (!duplicates.empty())
+                if (auto new_duplicates = getDuplicates(view); !new_duplicates.empty())
+                {
+                    if (waitForDuplicates(joined, retries))
+                        duplicates = std::move(new_duplicates);
                     return;
+                }
             }
 
-            sequence = send(new_part, *joined, record, small_files, tokens, view, insert);
-            if (sequence)
+            const auto result = send(new_part, *joined, record, small_files, tokens, view, insert);
+            if (const auto * committed = std::get_if<Int64>(&result))
+            {
+                sequence = *committed;
                 return;
+            }
+            /// Not an error of Keeper, so it does not count. Each time, another statement has made progress.
+            if (std::get<Refusal>(result) == Refusal::BlockNumber)
+            {
+                retries.unconditional_retry = true;
+                return;
+            }
             /// The first time, look at once. If it happens again, others create and remove these tokens all the time.
             if (!std::exchange(has_token_conflict, true))
                 retries.unconditional_retry = true;
@@ -627,7 +647,7 @@ std::optional<Int64> SharedMergeTreeSink::resolve(SharedMergeTreeKeeper::Insert 
     return insert.resolve(keeper);
 }
 
-std::optional<Int64> SharedMergeTreeSink::send(
+std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
     NewPart & new_part, const SharedMergeTreeSession::Joined & joined, PartRecord & record, const std::optional<String> & small_files,
     const TokenHashes & tokens, const TokenView & view, std::unique_ptr<SharedMergeTreeKeeper::Insert> & insert)
 {
@@ -651,7 +671,7 @@ std::optional<Int64> SharedMergeTreeSink::send(
         fault_injection->setKeeper(joined.keeper);
         auto allocated = joined.table->allocateInsert(fault_injection, joined.epoch, part->info.getPartitionId(), absent_tokens);
         if (std::holds_alternative<SharedMergeTreeKeeper::ExistingToken>(allocated))
-            return {};
+            return Refusal::Token;
         insert = std::get<std::unique_ptr<SharedMergeTreeKeeper::Insert>>(std::move(allocated));
     }
     catch (const zkutil::KeeperMultiException & e)
@@ -710,9 +730,15 @@ std::optional<Int64> SharedMergeTreeSink::send(
     {
         /// Merges do not have to wait for this block number while the tokens are read.
         insert.reset();
-        return {};
+        return Refusal::Token;
     }
-    /// The fence is gone together with the session that has created it, so the next one gets a new fence.
+    if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Fence && !joined.keeper->expired())
+    {
+        LOG_DEBUG(storage.log, "The block number of the part {} was taken away by a drop of its partition, so it gets a new one", part->name);
+        insert.reset();
+        return Refusal::BlockNumber;
+    }
+    /// The fence is gone together with the session that has created it, so the next session gets a new one.
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Fence)
         throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED, "The block number at {} is not reserved any more", refused.path);
     throw Coordination::Exception(refused.code, "Keeper has refused it at the path {}", refused.path);

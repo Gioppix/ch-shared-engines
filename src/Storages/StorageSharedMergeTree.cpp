@@ -22,6 +22,7 @@
 #include <Processors/Sinks/SinkToStorage.h>
 #include <QueryPipeline/QueryPipeline.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/DropBlockedException.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
 #include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
@@ -34,6 +35,7 @@
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/ProfileEvents.h>
 #include <Common/ProfileEventsScope.h>
 #include <Common/SipHash.h>
 #include <Common/Stopwatch.h>
@@ -50,6 +52,11 @@
 #include <boost/algorithm/string/case_conv.hpp>
 
 
+namespace ProfileEvents
+{
+    extern const Event SharedMergeTreeSmallFilesLeftOutOfLongLog;
+}
+
 namespace DB
 {
 
@@ -62,15 +69,19 @@ namespace ErrorCodes
     extern const int FILE_DOESNT_EXIST;
     extern const int INCOMPATIBLE_COLUMNS;
     extern const int LOGICAL_ERROR;
+    extern const int METADATA_MISMATCH;
     extern const int NOT_IMPLEMENTED;
     extern const int NO_SUCH_DATA_PART;
+    extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_WAS_NOT_DROPPED;
+    extern const int UNKNOWN_FORMAT_VERSION;
 }
 
 namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsBool allow_remote_fs_zero_copy_replication;
     extern const MergeTreeSettingsBool leader_election;
+    extern const MergeTreeSettingsUInt64 shared_merge_tree_max_bytes_of_small_files_in_log;
     extern const MergeTreeSettingsBool table_disk;
     extern const MergeTreeSettingsBool table_readonly;
 }
@@ -190,6 +201,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     initializeDirectoriesAndFormatVersion(relative_data_path_, /*attach=*/ true, /*date_column_name=*/ "");
     loadDataParts(/*skip_sanity_checks=*/ false, /*expected_parts=*/ {});
 
+    cleaner = std::make_unique<SharedMergeTreeCleaner>(*this, table_id_, getContext());
     updater = std::make_unique<SharedMergeTreePartsUpdater>(*this, table_id_, getContext());
     session = std::make_unique<SharedMergeTreeSession>(
         getContext(), table_id_, getIdentity(zookeeper_info, table_id_, getContext()),
@@ -380,6 +392,7 @@ void StorageSharedMergeTree::startup()
         return;
     }
 
+    cleaner->start();
     updater->start();
     session->start();
     background_operations_assignee.start();
@@ -390,6 +403,8 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
     std::lock_guard lock(shutdown_mutex);
     shutdown_called = true;
 
+    if (cleaner)
+        cleaner->stop();
     merger_mutator.merges_blocker.cancelForever();
     stopMerges([](const auto &) { return true; });
     /// Waits for the merges in the background. A commit whose reply was lost is handed over to the updater.
@@ -422,16 +437,27 @@ void StorageSharedMergeTree::drop()
 {
     shutdown(/*is_drop=*/ true);
 
-    /// Without `SYNC` this runs on a background thread.
+    /// `DatabaseCatalog` calls this on one of its threads, also for `SYNC`, and calls it again if the drop is postponed.
     const auto query_context = CurrentThread::tryGetQueryContext();
     const auto query_status = query_context ? query_context->getProcessListElementSafe() : nullptr;
-    session->leave([&]
+    try
     {
-        if (query_status)
-            query_status->checkTimeLimit();
-        if (DatabaseCatalog::instance().isShuttingDown())
-            throw Exception(ErrorCodes::ABORTED, "The server is shutting down. The table is dropped after the next start");
-    });
+        session->leave([&]
+        {
+            if (query_status)
+                query_status->checkTimeLimit();
+            if (DatabaseCatalog::instance().isShuttingDown())
+                throw Exception(ErrorCodes::ABORTED, "The server is shutting down. The table is dropped after the next start");
+        }, /*wait_for_owner=*/ query_status != nullptr);
+    }
+    catch (const Exception & e)
+    {
+        /// Everything else can pass by itself, for example an error of Keeper.
+        if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION
+            && e.code() != ErrorCodes::SUPPORT_IS_DISABLED && e.code() != ErrorCodes::METADATA_MISMATCH)
+            throw;
+        throw DropBlockedException(e);
+    }
 
     /// Only the files in memory. The records of all blobs are marked as shared, so nothing is deleted in object storage.
     dropAllData();
@@ -610,6 +636,15 @@ SharedMergeTreePartAttemptPtr StorageSharedMergeTree::startPart(
     if (!attempt)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Two new parts are written to the directory {}", directory);
     return attempt;
+}
+
+UInt64 StorageSharedMergeTree::getMaxBytesOfSmallFiles() const
+{
+    const UInt64 max_bytes = (*getSettings())[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log];
+    if (max_bytes == 0 || !updater->isLogTooLongForSmallFiles())
+        return max_bytes;
+    ProfileEvents::increment(ProfileEvents::SharedMergeTreeSmallFilesLeftOutOfLongLog);
+    return 0;
 }
 
 SharedMergeTreePartAttemptPtr StorageSharedMergeTree::tryStartPart(
@@ -834,9 +869,17 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands &, Context
     throwNotImplemented("ALTER");
 }
 
-void StorageSharedMergeTree::checkAlterPartitionIsPossible(const PartitionCommands &, const StorageMetadataPtr &, const Settings &, ContextPtr) const
+void StorageSharedMergeTree::checkAlterPartitionIsPossible(
+    const PartitionCommands & commands, const StorageMetadataPtr & metadata_snapshot, const Settings & settings, ContextPtr query_context) const
 {
-    throwNotImplemented("ALTER of partitions");
+    for (const auto & command : commands)
+    {
+        if (command.type != PartitionCommand::DROP_PARTITION)
+            throwNotImplemented(command.typeToString());
+        if (command.detach)
+            throwNotImplemented("DETACH PARTITION");
+    }
+    MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, query_context);
 }
 
 void StorageSharedMergeTree::checkMutationIsPossible(const MutationCommands &, const Settings &) const
@@ -857,11 +900,6 @@ std::expected<void, PreformattedMessage> StorageSharedMergeTree::supportsLightwe
 QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &, ContextPtr)
 {
     throwNotImplemented("lightweight updates");
-}
-
-void StorageSharedMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &, ContextPtr, TableExclusiveLockHolder &)
-{
-    throwNotImplemented("TRUNCATE");
 }
 
 void StorageSharedMergeTree::backupData(BackupEntriesCollector &, const String &, const std::optional<ASTs> &)
@@ -936,12 +974,24 @@ PartitionIdToMaxBlock StorageSharedMergeTree::getMaxAddedBlocks() const
     return res;
 }
 
-bool StorageSharedMergeTree::dropReplica(const String & replica, const QueryStatusPtr & query_status)
+std::optional<SharedMergeTreeSession::MemberObservation> StorageSharedMergeTree::observeReplica(
+    const String & replica, const QueryStatusPtr & query_status) const
 {
     if (replica == zookeeper_info.replica_name)
         throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED, "Cannot drop the local replica {}. Use DROP TABLE instead", replica);
+    if (query_status)
+        query_status->checkTimeLimit();
 
-    return session->removeMember(replica, [&]
+    SharedMergeTreeSession::MemberObservation observed;
+    if (!session->observeMember(replica, observed))
+        return {};
+    return observed;
+}
+
+bool StorageSharedMergeTree::dropReplica(
+    const String & replica, SharedMergeTreeSession::MemberObservation & observed, const QueryStatusPtr & query_status)
+{
+    return session->removeMember(replica, observed, [&]
     {
         if (query_status)
             query_status->checkTimeLimit();
@@ -956,16 +1006,6 @@ CursorPromotersMap StorageSharedMergeTree::buildPromoters()
 void StorageSharedMergeTree::dropPartsNoWaitNoThrow(const Strings &)
 {
     LOG_ERROR(log, "{} does not support the removal of parts yet, so nothing is removed", getName());
-}
-
-void StorageSharedMergeTree::dropPart(const String &, bool, ContextPtr)
-{
-    throwNotImplemented("DROP PART");
-}
-
-void StorageSharedMergeTree::dropPartition(const ASTPtr &, bool, ContextPtr)
-{
-    throwNotImplemented("DROP PARTITION");
 }
 
 PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(const PartitionCommand &, const StorageMetadataPtr &, ContextPtr)
