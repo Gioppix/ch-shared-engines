@@ -121,8 +121,11 @@ wait_until_writable t
 sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_commit"
 sql "INSERT INTO t VALUES (3)" > "${CLICKHOUSE_TMP}/insert_${CLICKHOUSE_DATABASE}.txt" &
 sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_commit PAUSE"
-close_epoch t "$(get_epoch t)"
+epoch=$(get_epoch t)
+close_epoch t "$epoch"
 sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit"
 get_error
+# The replica looks writable until it has noticed that its epoch is closed.
+wait_for "SELECT extract(value, 'epoch: ([0-9a-f]*)') != '$epoch' FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1'"
 wait_until_writable t
 sql "SELECT k FROM t ORDER BY k"

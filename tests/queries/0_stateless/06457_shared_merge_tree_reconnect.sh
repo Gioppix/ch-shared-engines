@@ -59,6 +59,17 @@ function reconnect()
     wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'active' AND ephemeralOwner != $owner"
 }
 
+# A replica looks writable until it has noticed that its session is gone. Only an answer of Keeper proves that it has a new one.
+function sync()
+{
+    local output
+    for _ in {1..600}; do
+        output=$(sql "SYSTEM SYNC REPLICA t") && return
+        sleep 0.1
+    done
+    echo "timeout: $output"
+}
+
 function wait_until_writable()
 {
     wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
@@ -124,7 +135,7 @@ sql "SELECT count() FROM t"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path/epochs' AND name = '$epoch'"
 sql "SYSTEM DISABLE FAILPOINT smt_join_lose_reply"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
-
+sync
 [[ $(get_epoch) == "$epoch" ]] || echo "the epoch has changed"
 
 echo "-- if an entry is missing in the log, nobody can ever tell the outcome. The position does not wait for it"
