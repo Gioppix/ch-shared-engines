@@ -144,13 +144,14 @@ replicas
 # Writes what the process of a copied server, with the same UUIDs, would write if it took the name of r1.
 function copy_takes_name()
 {
-    local epoch record position member
+    local epoch record position active member
     epoch=$(get_epoch)
     other=$(sql "SELECT lower(hex(generateUUIDv4()))")
     record=$(sql "SELECT replaceRegexpOne(value, 'host: [^\\n]*', 'host: another-host') FROM system.zookeeper WHERE path = '$path/t/epochs' AND name = '$epoch'")
     position=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'position'")
+    active=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'active'")
     member=$(sql "SELECT replaceOne(value, '$epoch', '$other') FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1'")
-    keeper "create '$path/t/epochs/$other' '$record'; create '$path/t/epochs/$other/position' '$position'; create '$path/t/epochs/$other/active' 'copy'; set '$path/t/members/1' '$member'"
+    keeper "create '$path/t/epochs/$other' '$record'; create '$path/t/epochs/$other/position' '$position'; create '$path/t/epochs/$other/active' '$active'; set '$path/t/members/1' '$member'"
     close_epoch "$epoch"
     wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%taken by another process%on the host another-host%' FROM system.replicas WHERE database = currentDatabase()"
 }

@@ -748,7 +748,6 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
 
     auto keeper = getKeeper();
     Stopwatch watch;
-    std::optional<String> first_epoch;
     while (true)
     {
         check_cancelled();
@@ -783,11 +782,8 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
         {
             /// After a restart, this process does not know its epoch, and the identity shows whose name it is. But a copy of
             /// this server has the same identity, and dropping the table here must not drop it there. The copy has the name
-            /// if this process had an epoch of its own, if the epoch changes, or if the epoch stays connected.
-            if (!first_epoch)
-                first_epoch = epoch;
-            if (!own_epochs.empty() || *first_epoch != epoch
-                || !waitForDisconnect(*keeper, *opened.table, epoch, watch, check_cancelled))
+            /// if this process had an epoch of its own, if the epoch is not the one of the first look, or if it stays connected.
+            if (!own_epochs.empty() || !mayTakeBack(epoch) || !waitForDisconnect(*keeper, *opened.table, epoch, watch, check_cancelled))
             {
                 LOG_INFO(log, "Another process with the same UUIDs has the name {} at {}, with the epoch {}, so nothing in Keeper is changed",
                     identity.replica, identity.table_path, epoch);
