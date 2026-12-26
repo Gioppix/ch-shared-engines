@@ -3132,6 +3132,15 @@ Enabled cleanup of Keeper entries of empty partition.
 How many seconds partition will be stored in keeper if it has no parts.
 )", 0, \
         {"25.9", 86400, 86400, "New setting"}) \
+    DECLARE(UInt64, shared_merge_tree_max_bytes_of_small_files_in_log, 16 * 1024, R"(
+An insert into a `SharedMergeTree` table writes an entry to a log in ClickHouse Keeper. If the files that are read to open the new
+part, such as its checksums, columns and marks, have at most this many bytes together, the entry contains them. Then the other
+replicas open the part without a request to object storage. Every replica reads the entry from Keeper, so an entry never contains
+more than 256 KiB of these files.
+
+`0` never writes these files to Keeper.
+)", 0, \
+        {"27.1", 16384, 16384, "New setting"}) \
     \
     /** Compress marks and primary key. */ \
     DECLARE(Bool, compress_marks, true, R"(

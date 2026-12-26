@@ -143,6 +143,9 @@ public:
     /// has passed since the first look. So a statement about many tables looks at all of them first, and waits only once.
     bool removeMember(const String & replica, MemberObservation & member, const std::function<void()> & check_cancelled);
 
+    /// The id of a new fence of this epoch. All fences take their numbers from here, so no two of them are the same.
+    SharedMergeTree::AttemptID makeFence(const Joined & current);
+
     JoinedPtr tryGetJoined() const;
     /// Throws an exception with the reason if the replica is readonly.
     JoinedPtr getJoined() const;

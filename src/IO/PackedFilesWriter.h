@@ -130,6 +130,10 @@ public:
     /// according to @plan.
     void finalize(WriteBuffer & out, const FinalizePlan & plan) const;
 
+    /// The first bytes that @finalize writes with this plan: the index and as many whole files as fit into `max_size` bytes.
+    /// Empty if the index does not fit. Ends before a file whose data was moved out of memory.
+    [[nodiscard]] String getHead(const FinalizePlan & plan, size_t max_size) const;
+
     /// Convenience overload of the two calls above for callers that write into a buffer which is
     /// already open - for example, into a region of a larger file - where a throwing preparation
     /// cannot damage a destination file. Use @prepareFinalize when the destination file is opened
@@ -175,6 +179,7 @@ public:
 
 private:
     static size_t getSizeOfHeader();
+    static void writeIndex(WriteBuffer & out, const FinalizePlan & plan);
 
     /// Sizes of the memory chunks of a file: they grow exponentially, so that small files take little memory.
     /// The last chunk of a file that is still being written cannot be moved out of memory, so the chunks

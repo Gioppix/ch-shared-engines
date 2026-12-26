@@ -43,7 +43,8 @@ private:
     };
     using WriterPtr = std::shared_ptr<Writer>;
 
-    void add(const String & directory, const WriterPtr & writer);
+    /// Returns false if another new part uses the directory.
+    bool tryAdd(const String & directory, const WriterPtr & writer);
     void remove(const String & directory);
     VectorWithMemoryTracking<String> getKeys(const Writer & writer) const;
 
@@ -62,9 +63,10 @@ class SharedMergeTreePartAttempt : private boost::noncopyable
 public:
     /// `kind` is the letter in the uid. `directory` is the name of the temporary directory of the part. `on_discard` is
     /// called after the marks of the epoch can have changed because of a discarded part.
-    SharedMergeTreePartAttempt(
-        std::shared_ptr<SharedMergeTreePartDirectories> directories_, DiskObjectStoragePtr disk_,
-        SharedMergeTreeSession::JoinedPtr joined_, char kind, const String & directory, std::function<void()> on_discard_, LoggerPtr log_);
+    /// Returns nothing if another attempt of this server still uses the directory.
+    static std::unique_ptr<SharedMergeTreePartAttempt> tryStart(
+        const std::shared_ptr<SharedMergeTreePartDirectories> & directories, DiskObjectStoragePtr disk,
+        SharedMergeTreeSession::JoinedPtr joined, char kind, const String & directory, std::function<void()> on_discard, LoggerPtr log);
     ~SharedMergeTreePartAttempt();
 
     const String & uid() const { return id_string; }
@@ -74,6 +76,12 @@ public:
     /// The record of the finished part under its final name.
     SharedMergeTree::PartRecord makeRecord(const IMergeTreeDataPart & part) const;
 
+    /// For the log entry: the beginning of the archive up to `metadata_end`. With it, a replica opens the part without a request
+    /// to object storage. `keepSmallFiles` has to be called before the archive is written. Returns nothing if it is longer than
+    /// `max_bytes`.
+    static void keepSmallFiles(IMergeTreeDataPart & part, size_t max_bytes);
+    static std::optional<String> takeSmallFiles(IMergeTreeDataPart & part, const SharedMergeTree::PartRecord & record);
+
     /// Directly before the request is sent. From here on nothing is deleted, unless `discard` is called.
     void setSent();
     void setCommitted();
@@ -81,6 +89,12 @@ public:
     void discard() noexcept;
 
 private:
+    /// The writer is in the list of directories already.
+    SharedMergeTreePartAttempt(
+        std::shared_ptr<SharedMergeTreePartDirectories> directories_, DiskObjectStoragePtr disk_,
+        SharedMergeTreeSession::JoinedPtr joined_, char kind, const String & directory, std::function<void()> on_discard_, LoggerPtr log_,
+        SharedMergeTreePartDirectories::WriterPtr writer_);
+
     enum class State
     {
         Writing,

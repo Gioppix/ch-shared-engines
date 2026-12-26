@@ -61,8 +61,8 @@ void collectBlobs(
     }
 }
 
-/// The archive begins with its index and the small files that are needed to open the part. They are followed by marks and
-/// the primary index, and then by the data. Returns the ends of the first two groups.
+/// The archive begins with its index and the files that are read to open the part. They are followed by the other marks and the
+/// primary index, and then by the data. Returns the ends of the first two groups.
 std::pair<UInt64, UInt64> getHead(const IMergeTreeDataPart & part)
 {
     const auto & storage = assert_cast<const DataPartStorageOnDiskPacked &>(part.getDataPartStorage());
@@ -101,6 +101,14 @@ std::pair<UInt64, UInt64> getHead(const IMergeTreeDataPart & part)
         metadata_end = it->offset + it->size;
     if (!metadata_end)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "The archive of the part {} does not begin with its metadata files", part.name);
+
+    /// `loadIndexGranularity` reads this one when a part is opened. The other marks are read by queries.
+    if (const auto first_column = part.getFirstFileNameForColumn(part.getColumns().front());
+        first_column && it != files.end() && it->name == *first_column + part.getMarksFileExtension())
+    {
+        metadata_end = it->offset + it->size;
+        ++it;
+    }
 
     UInt64 index_end = metadata_end;
     for (; it != files.end() && is_index(it->name); ++it)
@@ -189,11 +197,10 @@ ObjectStorageKey SharedMergeTreePartDirectories::createKey(const std::string & p
     throw Exception(ErrorCodes::LOGICAL_ERROR, "SharedMergeTree cannot write the file {}, because it does not belong to a new part", path);
 }
 
-void SharedMergeTreePartDirectories::add(const String & directory, const WriterPtr & writer)
+bool SharedMergeTreePartDirectories::tryAdd(const String & directory, const WriterPtr & writer)
 {
     std::lock_guard lock(mutex);
-    if (!writers.emplace(directory, writer).second)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Two new parts are written to the directory {}", directory);
+    return writers.emplace(directory, writer).second;
 }
 
 void SharedMergeTreePartDirectories::remove(const String & directory)
@@ -208,16 +215,32 @@ VectorWithMemoryTracking<String> SharedMergeTreePartDirectories::getKeys(const W
     return writer.keys;
 }
 
+std::unique_ptr<SharedMergeTreePartAttempt> SharedMergeTreePartAttempt::tryStart(
+    const std::shared_ptr<SharedMergeTreePartDirectories> & directories, DiskObjectStoragePtr disk,
+    SharedMergeTreeSession::JoinedPtr joined, char kind, const String & directory, std::function<void()> on_discard, LoggerPtr log)
+{
+    auto writer = std::make_shared<SharedMergeTreePartDirectories::Writer>();
+    if (!directories->tryAdd(directory, writer))
+        return nullptr;
+
+    scope_guard remove_directory([&] { directories->remove(directory); });
+    std::unique_ptr<SharedMergeTreePartAttempt> res(new SharedMergeTreePartAttempt(
+        directories, std::move(disk), std::move(joined), kind, directory, std::move(on_discard), std::move(log), std::move(writer)));
+    remove_directory.release();
+    return res;
+}
+
 SharedMergeTreePartAttempt::SharedMergeTreePartAttempt(
     std::shared_ptr<SharedMergeTreePartDirectories> directories_, DiskObjectStoragePtr disk_,
-    SharedMergeTreeSession::JoinedPtr joined_, char kind, const String & directory, std::function<void()> on_discard_, LoggerPtr log_)
+    SharedMergeTreeSession::JoinedPtr joined_, char kind, const String & directory, std::function<void()> on_discard_, LoggerPtr log_,
+    SharedMergeTreePartDirectories::WriterPtr writer_)
     : directories(std::move(directories_))
     , disk(std::move(disk_))
     , joined(std::move(joined_))
     , writing_directory(directory)
     , on_discard(std::move(on_discard_))
     , log(std::move(log_))
-    , writer(std::make_shared<SharedMergeTreePartDirectories::Writer>())
+    , writer(std::move(writer_))
 {
     const auto & marker = joined->table->getMarker();
     writer->id.epoch = joined->epoch.epoch;
@@ -228,7 +251,6 @@ SharedMergeTreePartAttempt::SharedMergeTreePartAttempt(
     try
     {
         id_string = writer->id.toString();
-        directories->add(writing_directory, writer);
     }
     catch (...)
     {
@@ -287,6 +309,21 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(const IMergeTreeDataPart & par
 
     record.checkOwnKeys(writer->incarnation, writer->shards);
     return record;
+}
+
+void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, size_t max_bytes)
+{
+    if (auto * storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&part.getDataPartStorage()))
+        storage->keepWrittenHead(max_bytes);
+}
+
+std::optional<String> SharedMergeTreePartAttempt::takeSmallFiles(IMergeTreeDataPart & part, const PartRecord & record)
+{
+    auto head = assert_cast<DataPartStorageOnDiskPacked &>(part.getDataPartStorage()).takeWrittenHead();
+    if (head.size() < record.metadata_end)
+        return {};
+    head.resize(record.metadata_end);
+    return head;
 }
 
 void SharedMergeTreePartAttempt::setSent()
