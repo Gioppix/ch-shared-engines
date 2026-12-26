@@ -82,6 +82,4 @@ insert 2 8
 insert 2 7
 sql "SELECT count() FROM r2"
 
-for i in 1 2; do
-    sql "DROP TABLE r$i SYNC"
-done
+# The tables stay, so that the audit sees what the cleaning has left. Without a new token there is no further round.
