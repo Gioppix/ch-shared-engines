@@ -421,6 +421,17 @@ class InventoryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed node"):
             snapshot.verify()
 
+        # A cleaner changes the children of a node, but never the node itself.
+        cleaned = KeeperSnapshot(client, ROOT)
+        client.get_children.return_value = (
+            [],
+            SimpleNamespace(czxid=1, mzxid=1, pzxid=1, cversion=0, ephemeralOwner=0),
+        )
+        cleaned.cleaned_children("/t", set.issuperset)
+        client.exists.return_value = SimpleNamespace(czxid=2, mzxid=2, pzxid=2, cversion=0)
+        with self.assertRaisesRegex(ValueError, "changed node"):
+            cleaned.verify()
+
         client.exists.return_value = None
         missing = KeeperSnapshot(client, ROOT)
         self.assertTrue(missing.missing("/t"))
@@ -690,6 +701,25 @@ class AuditTest(unittest.TestCase):
         self.nodes["/t/block_numbers/p"] += "void: 0\t0\n"
         self.assertEqual(self.audit(late_join=newer), (0, ""))
 
+    def test_token_inside_a_merged_part(self):
+        token = "/t/deduplication_hashes/t"
+        head = "/t/log/log-0000000005"
+        self.nodes.pop("/t/log/log-0000000001")
+        self.nodes.pop("/t/parts/p_1_1_1")
+        self.nodes[head] = (
+            f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f5\nresolved: 2\t0\t1\t0\nreplica: r\ncreated: 1\n"
+        )
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 4\nresolved: 2\t0\t1\t0\n"
+        uid = EPOCH + "-m0"
+        key = BLOB.replace("i0", "m0")
+        self.objects[key] = self.objects.pop(BLOB)
+        path = "/t/parts/p_0_2_1"
+        self.nodes[path] = PART.replace(UID, uid).replace(BLOB, key).replace("name: p_1_1_1", "name: p_0_2_1")
+        ids = {token: 1, path: 2, head: 5}
+        for block, expected in ((1, (0, "")), (3, (1, "no part or void for token blocks [3] in /t/p"))):
+            self.nodes[token] = f"name: p_{block}_{block}_0\nuid: {UID}\nblock: {block}\n"
+            self.assertEqual(self.audit(creation_ids=ids), expected)
+
     def test_lease(self):
         lease = "/t/cleaner"
         self.nodes[f"/t/closed_epochs/{CREATOR}"] = "created: 1\n"
@@ -712,9 +742,12 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(self.audit(meanwhile=lambda: self.nodes.update({lease: ""})), (0, ""))
         for change in (
             lambda: self.nodes.update({"/t/other": ""}),
-            lambda: self.nodes.pop("/t/recovery"),
+            lambda: self.nodes.pop("/t/unread"),
         ):
-            with patch.dict(self.nodes), self.assertRaises(ValueError):
+            with (
+                patch.dict(self.nodes, {"/t/unread": ""}),
+                self.assertRaisesRegex(ValueError, "changed children"),
+            ):
                 self.audit(meanwhile=change)
 
     def test_removed_tokens(self):
