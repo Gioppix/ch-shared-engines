@@ -86,4 +86,5 @@ sql "INSERT INTO v VALUES (1, 1)"
 sql "INSERT INTO v VALUES (1, 1)"
 sql "SELECT count() FROM v"
 [[ $(get_token) != "$token" ]] && get_token "extract(value, 'block: ([0-9]+)')"
-$CLICKHOUSE_KEEPER_CLIENT -q "set '$path/v/block_numbers/1' '$numbers'"
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$path/v/block_numbers/1' '$numbers
+'"
