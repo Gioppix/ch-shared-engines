@@ -70,10 +70,30 @@ TEST_F(SharedMergeTreeMergeHintsTest, ReplicasTryOneAfterTheOther)
     EXPECT_EQ(choose("all", 5, 5, start + 200).size(), 3);
     EXPECT_EQ(choose("all", 5, 5, start + 300).size(), 4);
 
-    /// Somebody has merged, so for the next merge the order begins again.
+    /// Whoever comes too late waits again.
     for (auto * hint : hints)
-        hint->onMerged("all");
+        hint->onConflict("all");
     EXPECT_EQ(choose("all", 5, 5, start + 400), first);
+}
+
+TEST_F(SharedMergeTreeMergeHintsTest, InsertsDoNotStartTheWaitAgain)
+{
+    /// The first replica in the order does nothing, and each 10 ms there is a new part.
+    const auto first = choose("all", 1, 5, start);
+    ASSERT_EQ(first.size(), 1);
+    for (Int64 i = 1; i < 10; ++i)
+        EXPECT_EQ(choose("all", 1 + i, 5, start + 10 * i), first);
+    const auto second = choose("all", 11, 5, start + 100);
+    ASSERT_EQ(second.size(), 2);
+
+    /// Whoever helps goes on without a pause, as long as nobody else takes the parts.
+    const auto job = makeJob("all_0_1_1", {"all_0_0_0", "all_1_1_0"});
+    for (auto i : second)
+    {
+        hints[i]->onStarted(job);
+        hints[i]->onCommitted(job, start + 100);
+    }
+    EXPECT_EQ(choose("all", 12, 5, start + 101), second);
 }
 
 TEST_F(SharedMergeTreeMergeHintsTest, OthersWaitUntilTheFirstOnesHadTheirChance)
@@ -143,9 +163,14 @@ TEST_F(SharedMergeTreeMergeHintsTest, PartitionWithNothingToSelectIsAskedLater)
     ASSERT_EQ(first.size(), 1);
     for (auto * hint : hints)
         hint->onNothingSelected("all", start);
+    /// Commits wake the replicas also during the pause, and that must not count as waiting.
+    EXPECT_EQ(choose("all", 5, 5, start + 1).size(), 0);
     EXPECT_EQ(choose("all", 5, 5, start + 999).size(), 0);
-    EXPECT_EQ(choose("other", 5, 5, start + 999).size(), 1);
     EXPECT_EQ(choose("all", 5, 5, start + 1'000), first);
+    EXPECT_EQ(choose("all", 5, 5, start + 1'100).size(), 2);
+    /// Other partitions have no pause.
+    hints[0]->onNothingSelected("all", start + 2'000);
+    EXPECT_EQ(choose("other", 5, 0, start + 2'001).size(), hints.size());
 }
 
 TEST_F(SharedMergeTreeMergeHintsTest, FailedMergesPauseLongerEachTime)
@@ -169,15 +194,16 @@ TEST_F(SharedMergeTreeMergeHintsTest, FailedMergesPauseLongerEachTime)
     EXPECT_FALSE(hint.isPostponed("all_1_1_0", now + 1'000));
 }
 
-TEST_F(SharedMergeTreeMergeHintsTest, ReplicasAreReadAgainOnlyAfterConflicts)
+TEST_F(SharedMergeTreeMergeHintsTest, ReplicasAreReadAgain)
 {
     SharedMergeTreeMergeHints hint("r1");
     EXPECT_TRUE(hint.needsReplicas(start));
     hint.setReplicas("0123456789abcdef0123456789abcdef", replicas, start);
-    EXPECT_FALSE(hint.needsReplicas(start + 1'000'000));
-    hint.onConflict();
     EXPECT_FALSE(hint.needsReplicas(start + 59'999));
     EXPECT_TRUE(hint.needsReplicas(start + 60'000));
-    hint.setReplicas("0123456789abcdef0123456789abcdef", replicas, start + 60'000);
-    EXPECT_FALSE(hint.needsReplicas(start + 1'000'000));
+
+    /// Without the names of the others nobody is before this one.
+    hint.setReplicas("0123456789abcdef0123456789abcdef", {"r1"}, start + 60'000);
+    for (Int64 i = 0; i < 100; ++i)
+        EXPECT_EQ(hint.choosePartitions({{std::to_string(i), 5}}, 5, start + 60'000).size(), 1);
 }

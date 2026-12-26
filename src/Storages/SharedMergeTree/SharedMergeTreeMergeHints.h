@@ -25,15 +25,18 @@ public:
 
     static UInt64 getTime();
 
-    /// The names of all replicas, with this one. They only change the order in which the replicas try, so they can be old.
+    /// The names of all replicas with an open epoch, with this one. They only change the order in which the replicas try, so they
+    /// can be old. But not too old, because the names of replicas that are gone would take the first places.
     bool needsReplicas(UInt64 now) const;
     void setReplicas(const String & incarnation_, Strings replicas_, UInt64 now);
-    /// The order was wrong, or others do not follow it. Reads the replicas again, but not each time.
-    void onConflict();
 
     /// Of the partitions in which something can be merged, given with their highest block, those in which this replica may try it
     /// now. The first `max_replicas` replicas in the order for a partition try it one after the other. All others wait longer.
     /// With 0 nobody waits.
+    ///
+    /// The wait begins when the first merge is possible, and neither inserts nor merges of others start it again. Otherwise a
+    /// replica could never help one that is busy all the time. If this replica has assigned a merge, nobody before it wanted the
+    /// parts, so it does not wait for the next one either.
     Strings choosePartitions(const MapWithMemoryTracking<String, Int64> & partitions, UInt64 max_replicas, UInt64 now);
 
     /// Whether a merge of this part would probably be refused or fail again.
@@ -50,8 +53,8 @@ public:
     void onFailed(const SharedMergeTree::Job & job, UInt64 now);
     /// According to Keeper nothing can be merged there, for example because an insert has not ended yet. Asks again a bit later.
     void onNothingSelected(const String & partition_id, UInt64 now);
-    /// A merge was committed, by any replica. For the next one the replicas try again in their order.
-    void onMerged(const String & partition_id);
+    /// Another replica was faster, so the ones before this one do their work. It waits again.
+    void onConflict(const String & partition_id);
 
 private:
     struct Failure
@@ -69,9 +72,8 @@ private:
     String incarnation;
     Strings replicas;
     UInt64 replicas_time = 0;
-    bool had_conflict = false;
-    /// Since when a merge is possible in a partition, as far as this replica knows.
-    MapWithMemoryTracking<String, UInt64> possible_since;
+    /// Since when this replica waits for the ones before it.
+    MapWithMemoryTracking<String, UInt64> waiting_since;
     MapWithMemoryTracking<String, UInt64> postponed_partitions;
     MapWithMemoryTracking<String, UInt64> postponed_parts;
     /// By the name of the part that the merge would have made.

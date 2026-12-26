@@ -1010,9 +1010,6 @@ void StorageSharedMergeTree::onApplied(const LogEntry & entry) noexcept
 
     if (entry.added.empty())
         return;
-    if (!entry.removed.empty())
-        for (const auto & added : entry.added)
-            merge_hints.onMerged(MergeTreePartInfo::fromPartName(added.part.name, format_version).getPartitionId());
     /// Before `startup` and after `shutdown` this does nothing.
     background_operations_assignee.trigger();
 }
@@ -1257,7 +1254,7 @@ Strings StorageSharedMergeTree::getPartitionsToMerge(const SharedMergeTreeSessio
     }
 
     if (merge_hints.needsReplicas(now))
-        merge_hints.setReplicas(joined->table->getMarker().incarnation, joined->keeper->getChildren(joined->table->membersPath()), now);
+        merge_hints.setReplicas(joined->table->getMarker().incarnation, joined->table->readReplicasWithOpenEpoch(*joined->keeper), now);
     return merge_hints.choosePartitions(
         partitions, (*getSettings())[MergeTreeSetting::shared_merge_tree_max_replicas_to_merge_parts_for_each_parts_range], now);
 }
@@ -1328,7 +1325,7 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
             if (selected)
             {
                 ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentFailedWithConflict);
-                merge_hints.onConflict();
+                merge_hints.onConflict(partition_id);
                 return false;
             }
             ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentFailedWithNothingToDo);

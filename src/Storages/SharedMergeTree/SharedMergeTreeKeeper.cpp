@@ -488,6 +488,34 @@ String SharedMergeTreeKeeper::logPath(Int64 sequence) const
     return fmt::format("{}/log-{:010}", logPath(), sequence);
 }
 
+Strings SharedMergeTreeKeeper::readReplicasWithOpenEpoch(zkutil::ZooKeeper & keeper) const
+{
+    const auto names = keeper.getChildren(membersPath());
+    Strings paths;
+    for (const auto & name : names)
+        paths.push_back(replicaPath(name));
+    auto members = keeper.tryGet(paths);
+
+    Strings found;
+    Strings epoch_paths;
+    for (size_t i = 0; i < names.size(); ++i)
+    {
+        /// Removed in the meantime.
+        if (members[i].error == Coordination::Error::ZNONODE)
+            continue;
+        found.push_back(names[i]);
+        epoch_paths.push_back(epochPath(parseRecord<Replica>(members[i].data).epoch));
+    }
+
+    /// Closing an epoch removes its node.
+    auto epochs = keeper.exists(epoch_paths);
+    Strings res;
+    for (size_t i = 0; i < found.size(); ++i)
+        if (epochs[i].error != Coordination::Error::ZNONODE)
+            res.push_back(found[i]);
+    return res;
+}
+
 Int64 SharedMergeTreeKeeper::parseLogName(std::string_view name)
 {
     return suffix(name, "log-");

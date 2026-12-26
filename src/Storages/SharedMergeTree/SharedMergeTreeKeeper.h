@@ -296,6 +296,9 @@ public:
     String logPath(Int64 sequence) const;
     static Int64 parseLogName(std::string_view name);
 
+    /// Without the names of replicas that are gone, but were not removed. Not from one moment.
+    Strings readReplicasWithOpenEpoch(zkutil::ZooKeeper & keeper) const;
+
     struct Floor
     {
         Int64 position;
