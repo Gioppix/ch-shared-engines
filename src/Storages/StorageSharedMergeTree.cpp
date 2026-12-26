@@ -132,6 +132,17 @@ struct PartValidationTasks final : public IStorage::DataValidationTasksBase
     std::atomic<size_t> next = 0;
 };
 
+/// For a function that does not get the context of the query.
+std::function<void()> getCheckCancelled()
+{
+    const auto query_context = CurrentThread::tryGetQueryContext();
+    return [query_status = query_context ? query_context->getProcessListElementSafe() : nullptr]
+    {
+        if (query_status)
+            query_status->checkTimeLimit(OverflowMode::THROW);
+    };
+}
+
 SharedMergeTreeSession::Identity getIdentity(const TableZnodeInfo & info, const StorageID & table_id, const ContextPtr & context)
 {
     return {
@@ -617,6 +628,14 @@ String StorageSharedMergeTree::getPartDirectory(const String & part_name, const 
     return part_name + "_" + uid;
 }
 
+void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid)
+{
+    const auto directory_name = getPartDirectory(part.name, uid);
+    part.is_temp = false;
+    part.setUniqueName(directory_name);
+    part.renameTo(directory_name, /*remove_new_dir_if_exists=*/ false);
+}
+
 MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRecord & record)
 {
     Stopwatch watch;
@@ -646,6 +665,7 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
             .withPartInfo(MergeTreePartInfo::fromPartName(record.name, format_version))
             .withPartFormatFromDisk()
             .build();
+        part->setUniqueName(directory_name);
         part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
         part->modification_time = record.created;
         part->version->loadAndUpdateMetadata();
@@ -1107,18 +1127,12 @@ bool StorageSharedMergeTree::waitForProcessingQueue(UInt64 max_wait_milliseconds
 {
     /// All modes are the same here: there is no queue between the log and the parts, and which replica has written an entry
     /// makes no difference.
-    const auto query_context = CurrentThread::tryGetQueryContext();
-    const auto query_status = query_context ? query_context->getProcessListElementSafe() : nullptr;
-    return updater->waitForHead(session->getJoined(), [&]
-    {
-        if (query_status)
-            query_status->checkTimeLimit(OverflowMode::THROW);
-    }, max_wait_milliseconds);
+    return updater->waitForHead(session->getJoined(), getCheckCancelled(), max_wait_milliseconds);
 }
 
 PartitionIdToMaxBlock StorageSharedMergeTree::getMaxAddedBlocks() const
 {
-    updater->waitForHead(session->getJoined(), [] {});
+    updater->waitForHead(session->getJoined(), getCheckCancelled());
     PartitionIdToMaxBlock res;
     for (const auto & part : updater->getSnapshot().parts)
     {

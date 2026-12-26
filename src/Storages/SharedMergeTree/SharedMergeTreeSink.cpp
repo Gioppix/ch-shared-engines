@@ -7,8 +7,10 @@
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/StorageSharedMergeTree.h>
+#include <Common/CurrentMemoryTracker.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/ProfileEventsScope.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/IKeeper.h>
@@ -31,6 +33,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_insert_memory_limit_after_commit[];
     extern const char smt_keep_unknown_outcome[];
 }
 
@@ -47,6 +50,23 @@ namespace
 /// An insert is successful as soon as its entry is in the log. It waits a moment, so that statements that do not wait for the
 /// log, such as reads from `system.parts`, see its part.
 constexpr UInt64 max_wait_for_own_entry_ms = 1000;
+
+/// For work that comes after the commit and that the insert does not depend on. With an exception, the client would insert the
+/// rows again.
+template <typename Function>
+void tryAfterCommit(const AtomicLogger & log, const char * what, Function && function) noexcept
+{
+    LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
+    try
+    {
+        fiu_do_on(FailPoints::smt_insert_memory_limit_after_commit, { CurrentMemoryTracker::injectFault(); });
+        function();
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, what);
+    }
+}
 
 }
 
@@ -170,13 +190,16 @@ void SharedMergeTreeSink::finishDelayedParts()
         }
         new_part.elapsed_ns += watch.elapsed();
 
-        const auto & part = new_part.temp_part->part;
-        PartLog::addNewPart(
-            storage.getContext(),
-            PartLog::PartLogEntry(
-                part, new_part.elapsed_ns, std::make_shared<ProfileEvents::Counters::Snapshot>(new_part.counters.getPartiallyAtomicSnapshot())),
-            /*deduplication_block_ids=*/ {});
-        StorageSharedMergeTree::incrementInsertedPartsProfileEvent(part->getType());
+        tryAfterCommit(storage.log, "Cannot write an inserted part to system.part_log", [&]
+        {
+            const auto & part = new_part.temp_part->part;
+            StorageSharedMergeTree::incrementInsertedPartsProfileEvent(part->getType());
+            PartLog::addNewPart(
+                storage.getContext(),
+                PartLog::PartLogEntry(
+                    part, new_part.elapsed_ns, std::make_shared<ProfileEvents::Counters::Snapshot>(new_part.counters.getPartiallyAtomicSnapshot())),
+                /*deduplication_block_ids=*/ {});
+        });
     }
 
     if (last_entry)
@@ -184,7 +207,7 @@ void SharedMergeTreeSink::finishDelayedParts()
 
     for (auto & new_part : new_parts)
     {
-        new_part.temp_part->prewarmCaches();
+        tryAfterCommit(storage.log, "Cannot fill the caches with an inserted part", [&] { new_part.temp_part->prewarmCaches(); });
         new_part.temp_part.reset();
     }
 }
@@ -223,8 +246,7 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     part->setName(part->getNewName(part->info));
 
     bool may_be_committed = false;
-    part->is_temp = false;
-    part->renameTo(StorageSharedMergeTree::getPartDirectory(part->name, attempt.uid()), /*remove_new_dir_if_exists=*/ false);
+    StorageSharedMergeTree::moveToFinalDirectory(*part, attempt.uid());
     SCOPE_EXIT_SAFE({
         /// The entry was not sent, or Keeper has refused it. So it will never be in the log.
         if (!may_be_committed)
@@ -244,12 +266,16 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     entry.added.push_back({attempt.makeRecord(*part), {}});
     entry.resolved = joined.attempts.getResolved();
 
+    /// As soon as the request is sent, only its outcome decides what the client is told.
+    LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
+
     /// The entry can be applied before the reply arrives, so all of this comes before the request.
     storage.updater->addLocalPart(attempt.uid(), part);
     attempt.setSent();
     /// Throws only if nothing was sent.
     auto result = insert->send(entry, storage.updater->pinFloor());
     may_be_committed = insert->mayBeCommitted();
+    fiu_do_on(FailPoints::smt_insert_memory_limit_after_commit, { CurrentMemoryTracker::injectFault(); });
 
     std::exception_ptr send_error;
     if (const auto * unknown = std::get_if<SharedMergeTreeKeeper::Unknown>(&result))

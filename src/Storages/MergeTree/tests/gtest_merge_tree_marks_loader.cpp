@@ -39,6 +39,8 @@ public:
     [[nodiscard]] bool isSystemColumnInvalidated(const String &) const override { unexpectedCall(); }
     [[nodiscard]] String getColumnNameWithMinimumCompressedSize(const NamesAndTypesList &) const override { unexpectedCall(); }
     [[nodiscard]] String getParentPartName() const override { unexpectedCall(); }
+    [[nodiscard]] String getNameForCacheKey() const override { unexpectedCall(); }
+    [[nodiscard]] String getPathForCacheKey() const override { unexpectedCall(); }
     [[nodiscard]] ColumnSize getColumnSize(const String &) const override { unexpectedCall(); }
     [[nodiscard]] std::shared_ptr<const std::unordered_map<String, ColumnSize>> getColumnSizes() const override { unexpectedCall(); }
     [[nodiscard]] CompressionCodecPtr getDefaultCompressionCodec() const override { unexpectedCall(); }

@@ -168,7 +168,12 @@ std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdat
     for (size_t i = 1; i < paths.size(); ++i)
     {
         if (responses[i].error == Error::ZNONODE)
+        {
+            for (size_t j = i + 1; j < paths.size(); ++j)
+                if (responses[j].error == Error::ZOK)
+                    throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} is missing, although {} exists", paths[i], paths[j]);
             break;
+        }
         if (responses[i].error != Error::ZOK)
             throw Coordination::Exception::fromPath(responses[i].error, paths[i]);
         const Int64 number = last + static_cast<Int64>(i);
@@ -823,6 +828,9 @@ SharedMergeTreePartsUpdater::Floor SharedMergeTreePartsUpdater::pinFloor()
 
 void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
 {
+    /// Nothing deletes objects yet. Before anything does, the node also has to list the applied entries that have removed parts
+    /// which a query of this server still reads (`in_use`).
+    ///
     /// The marks come first: with older marks than the position, only less is final.
     Position record;
     record.resolved = current.attempts.getResolved();
@@ -888,7 +896,8 @@ void SharedMergeTreePartsUpdater::addUnresolved(Unresolved commit)
     MergeTreeData::MutableDataPartPtr unused_part;
     {
         std::lock_guard lock(state_mutex);
-        if (joined.get() == &commit.attempt->getJoined())
+        /// Without a session, the next `activate` finds out what has become of it.
+        if (!joined || joined.get() == &commit.attempt->getJoined())
         {
             unresolved.push_back(std::move(commit));
             return;
