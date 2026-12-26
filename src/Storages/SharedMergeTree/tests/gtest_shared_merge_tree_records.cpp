@@ -778,6 +778,48 @@ TEST(SharedMergeTreeRecords, NamesInDetachAndReplace)
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
 }
 
+TEST(SharedMergeTreeRecords, LocationOfRemovedParts)
+{
+    auto entry = checkFixture<LogEntry>(detach_record);
+    auto clone = entry.detached.front();
+    entry.detached.clear();
+    entry.type = "drop";
+    entry.removed = {clone};
+    EXPECT_FALSE(entry.isDetachedRemoval(clone));
+    auto text = serializeRecord(entry);
+    EXPECT_NO_THROW(parseRecord<LogEntry>(text));
+    text.replace(text.find(clone.name), clone.name.size(), "all_2_2_0");
+    EXPECT_THROW(parseRecord<LogEntry>(text), Exception);
+    entry.void_ranges.front().first = 2;
+    entry.void_ranges.front().last = 2;
+    expectInvalidRecord(entry);
+    entry.void_ranges.clear();
+    EXPECT_TRUE(entry.isDetachedRemoval(clone));
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+
+    auto patch = checkFixture<PartRecord>(packed_record);
+    patch.name = "patch-x-all_2_2_0_5";
+    patch.uid = String(epoch) + "-u0";
+    EXPECT_FALSE(entry.isDetachedRemoval(patch));
+    entry.removed.push_back(patch);
+    expectInvalidRecord(entry);
+    entry.removed = {patch};
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+
+    entry.type = "attach";
+    entry.added.push_back({clone, {}});
+    entry.id = entry.added.front().part.uid = String(epoch) + "-c1";
+    expectInvalidRecord(entry);
+    entry.removed = {checkFixture<PartRecord>(full_record)};
+    expectInvalidRecord(entry);
+    entry.removed = {clone};
+    EXPECT_TRUE(entry.isDetachedRemoval(clone));
+    text = serializeRecord(entry);
+    EXPECT_NO_THROW(parseRecord<LogEntry>(text));
+    text.replace(text.find("-c0"), 3, "-m0");
+    EXPECT_THROW(parseRecord<LogEntry>(text), Exception);
+}
+
 TEST(SharedMergeTreeRecords, JobInputsAndTarget)
 {
     const auto id = String(epoch);

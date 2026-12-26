@@ -65,6 +65,10 @@ struct LogEntry
     VectorWithMemoryTracking<PartRecord> detached;
     VectorWithMemoryTracking<AddedPart> added;
     Extensions extensions;
+
+    /// A detached record is addressed by uid. A live part with the same
+    /// name may exist at the same time.
+    bool isDetachedRemoval(const RemovedPart & part) const;
 };
 
 template <> LogEntry parseRecord<LogEntry>(std::string_view text);
