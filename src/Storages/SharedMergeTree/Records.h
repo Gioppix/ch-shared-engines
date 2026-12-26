@@ -98,7 +98,9 @@ struct Epoch
 
 struct Replica
 {
-    std::optional<String> epoch;
+    String epoch;
+    String server;
+    String table_uuid;
     Extensions extensions;
 };
 

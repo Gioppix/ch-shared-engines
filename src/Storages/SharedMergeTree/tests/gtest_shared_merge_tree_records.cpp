@@ -128,6 +128,19 @@ TEST(SharedMergeTreeRecords, AttemptIDs)
     EXPECT_THROW(AttemptID::parse("0123456789abcdef0123456789abcdeF-i0"), Exception);
 }
 
+TEST(SharedMergeTreeRecords, LastOwnerOfReplicaName)
+{
+    Replica owner{epoch, incarnation, String(32, '0'), {}};
+    auto text = serializeRecord(owner);
+    auto parsed = parseRecord<Replica>(text);
+    EXPECT_EQ(parsed.epoch, owner.epoch);
+    EXPECT_EQ(parsed.server, owner.server);
+    EXPECT_EQ(parsed.table_uuid, owner.table_uuid);
+    EXPECT_THROW(parseRecord<Replica>(text.substr(0, text.find("table uuid:"))), Exception);
+    EXPECT_THROW(parseRecord<Replica>(text.substr(0, text.find("server:"))), Exception);
+    EXPECT_THROW(parseRecord<Replica>("format version: 1\n"), Exception);
+}
+
 TEST(SharedMergeTreeRecords, Position)
 {
     EXPECT_EQ(checkFixture<Position>(position).applied, -1);

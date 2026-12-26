@@ -166,9 +166,12 @@ template <> struct Codec<Replica>
 {
     void operator()(auto & io, auto & r) const
     {
-        io.optional("epoch", r.epoch);
-        if (r.epoch)
-            checkUUID(*r.epoch);
+        io.field("epoch", r.epoch);
+        io.field("server", r.server);
+        io.field("table uuid", r.table_uuid);
+        checkUUID(r.epoch);
+        checkUUID(r.server);
+        checkUUID(r.table_uuid);
     }
 };
 
