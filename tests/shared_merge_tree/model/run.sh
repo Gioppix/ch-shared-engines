@@ -18,7 +18,7 @@ check()
 {
     local fault=$1 expected_status=$2 expected_message=$3
     local status=0 log="test_${model}_$fault.log"
-    sed "s/Fault = \"None\"/Fault = \"$fault\"/" "$model.cfg" > "${model}_$fault.cfg"
+    sed "s/${4:-Fault} = \"None\"/${4:-Fault} = \"$fault\"/" "$model.cfg" > "${model}_$fault.cfg"
     java -Xmx768m -XX:ActiveProcessorCount=2 -XX:+UseParallelGC -Djava.io.tmpdir="$PWD" \
         -jar "$jar" -workers 1 -noGenerateSpecTE -config "${model}_$fault.cfg" "$model.tla" > "$log" 2>&1 || status=$?
 
@@ -33,8 +33,12 @@ check()
 
 model=FailureWindows
 check None 0 'Model checking completed. No error has been found.'
-check ReconnectProbe 12 'Invariant NoCallbackWitness is violated'
-check RestartProbe 12 'Invariant NoCallbackWitness is violated'
+check ReconnectProbe 12 'Invariant NoCallbackWitness is violated' Probe
+check RestartProbe 12 'Invariant NoCallbackWitness is violated' Probe
+check CrashProbe 12 'Invariant NoCallbackWitness is violated' Probe
+check RevokeAck 12 'Invariant AckWasPublished is violated'
+check LostWorker 12 'Invariant CallbackRouting is violated'
+check ExpiredCommit 12 'Invariant SessionWasLive is violated'
 check Rollback 12 'Invariant ActiveHasBlob is violated'
 check Unfenced 12 'Invariant ActiveHasBlob is violated'
 check FastClock 12 'Invariant PinHasBlob is violated'

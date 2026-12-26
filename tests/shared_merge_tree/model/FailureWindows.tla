@@ -3,18 +3,26 @@ EXTENDS Environment
 
 \* A single-use test fixture for the environment. The writer has a revocable
 \* reservation for one key. A second node may pin one published snapshot.
-CONSTANT Fault
+CONSTANTS Fault, Probe
+ASSUME /\ Nodes = {"writer", "reader"}
+       /\ Fault \in {"None", "Rollback", "Unfenced", "FastClock", "StaleReader",
+                     "OneSweep", "RevokeAck", "LostWorker", "ExpiredCommit"}
+       /\ Probe \in {"None", "ReconnectProbe", "RestartProbe", "CrashProbe"}
 VARIABLES client, part, blob, swept, pinTime, readResult
+VARIABLES acked, landedWhileDown, expiredCommit
 
 writer == "writer"
 reader == "reader"
 Put == [session |-> <<writer, 1>>, op |-> "put"]
-Publish == [session |-> <<writer, 1>>, op |-> "publish"]
+Publish(i) == [session |-> <<writer, i>>, op |-> "publish"]
+Messages == {Put} \cup {Publish(i) : i \in 1..MaxSession}
 application == <<client, part, blob, swept, pinTime, readResult>>
-vars == <<env, application>>
+history == <<acked, landedWhileDown, expiredCommit>>
+vars == <<env, application, history>>
 
 Init ==
     /\ EnvInit
+    /\ acked = FALSE /\ landedWhileDown = FALSE /\ expiredCommit = FALSE
     /\ client = "new"
     /\ part = "reserved"
     /\ blob = FALSE
@@ -33,30 +41,35 @@ Store ==
     /\ blob' = TRUE
     /\ UNCHANGED <<client, part, swept, pinTime, readResult>>
 
+ReceivePut ==
+    /\ Receive(Put, "ok")
+    /\ Fault # "LostWorker" \/ Put.session = Session(writer)
+
 Uploaded ==
     /\ client = "uploading"
-    /\ Receive(Put, "ok")
+    /\ ReceivePut
     /\ client' = "ready"
     /\ UNCHANGED <<part, blob, swept, pinTime, readResult>>
 
 IssuePublish ==
     /\ client = "ready"
-    /\ Send(Publish)
+    /\ Send(Publish(epoch[writer]))
     /\ client' = "publishing"
     /\ UNCHANGED <<part, blob, swept, pinTime, readResult>>
 
 \* The publication and the ownership check are one Keeper write.
-Commit ==
-    LET allowed == /\ Publish.session \in live
-                   /\ (part = "reserved" \/ Fault = "Unfenced")
-    IN  /\ Respond(Publish, IF allowed THEN "ok" ELSE "rejected")
+Commit(r) ==
+    LET allowed == /\ r.session \in live \/ Fault = "ExpiredCommit"
+                   /\ part = "reserved" \/ Fault = "Unfenced"
+    IN  /\ Respond(r, IF allowed THEN "ok" ELSE "rejected")
         /\ part' = IF allowed THEN "active" ELSE part
         /\ UNCHANGED <<client, blob, swept, pinTime, readResult>>
 
-Acknowledged ==
+HandleReply ==
     /\ client = "publishing"
-    /\ Receive(Publish, "ok")
-    /\ client' = "ack"
+    /\ \E result \in {"ok", "rejected"} :
+        /\ Receive(Publish(epoch[writer]), result)
+        /\ client' = IF result = "ok" THEN "ack" ELSE "rejected"
     /\ UNCHANGED <<part, blob, swept, pinTime, readResult>>
 
 \* Timeout leaves the channel intact. A replacement writer can recover
@@ -88,7 +101,7 @@ Recover ==
 \* revoke a publication that already won the race.
 Revoke ==
     /\ client \in {"restarted", "recovering"}
-    /\ part = "reserved"
+    /\ part = "reserved" \/ (Fault = "RevokeAck" /\ part = "active")
     /\ part' = "aborted"
     /\ UNCHANGED <<env, client, blob, swept, pinTime, readResult>>
 
@@ -121,9 +134,7 @@ Protected == pinTime >= 0 /\ Session(reader) \in live
 Resume ==
     /\ reader \in online
     /\ readResult = "paused"
-    /\ readResult' = IF Protected \/ Fault = "StaleReader"
-                     THEN IF blob THEN "ok" ELSE "missing"
-                     ELSE "cancelled"
+    /\ readResult' = IF blob THEN "ok" ELSE IF Fault = "StaleReader" THEN "missing" ELSE "cancelled"
     /\ pinTime' = -1
     /\ UNCHANGED <<env, client, part, blob, swept>>
 
@@ -141,22 +152,34 @@ Sweep ==
     /\ ~swept \/ (blob /\ Fault # "OneSweep")
     /\ swept' = TRUE
     /\ blob' = FALSE
-    /\ UNCHANGED <<env, client, part, pinTime, readResult>>
+    /\ UNCHANGED <<env, client, part, pinTime, readResult, history>>
 
 Next ==
-    \/ IssuePut \/ Store \/ Uploaded \/ IssuePublish \/ Commit \/ Acknowledged
-    \/ Timeout \/ StopWriter \/ Reconnect \/ Recover \/ Revoke \/ RollbackUnknown
-    \/ Pin \/ Resume \/ StopReader \/ Drop \/ Sweep
+    \/ /\ Store
+       /\ landedWhileDown' = (landedWhileDown \/ writer \notin online)
+       /\ UNCHANGED <<acked, expiredCommit>>
+    \/ /\ HandleReply
+       /\ acked' = (acked \/ client' = "ack")
+       /\ UNCHANGED <<landedWhileDown, expiredCommit>>
+    \/ \E r \in requests :
+        /\ r.op = "publish" /\ Commit(r)
+        /\ expiredCommit' = (expiredCommit \/ (part' = "active" /\ r.session \notin live))
+        /\ UNCHANGED <<acked, landedWhileDown>>
+    \/ /\ \/ IssuePut \/ Uploaded \/ IssuePublish \/ Timeout \/ StopWriter
+          \/ Reconnect \/ Recover \/ Revoke \/ RollbackUnknown
+          \/ Pin \/ Resume \/ StopReader \/ Drop
+       /\ UNCHANGED history
+    \/ Sweep
     \/ /\ LoseRequest \/ LoseReply \/ Tick \/ (\E s \in live : Expire(s))
-       /\ UNCHANGED application
+       /\ UNCHANGED <<application, history>>
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Sweep)
 
 TypeOK ==
     /\ EnvTypeOK
-    /\ requests \subseteq {Put, Publish}
-    /\ replies \subseteq ({Put, Publish} \X {"ok", "rejected"})
-    /\ client \in {"new", "uploading", "ready", "publishing", "ack", "unknown", "down", "recovering", "restarted"}
+    /\ requests \subseteq Messages
+    /\ replies \subseteq (Messages \X {"ok", "rejected"})
+    /\ client \in {"new", "uploading", "ready", "publishing", "ack", "rejected", "unknown", "down", "recovering", "restarted"}
     /\ part \in {"reserved", "active", "retired", "aborted"}
     /\ blob \in BOOLEAN
     /\ swept \in BOOLEAN
@@ -166,13 +189,15 @@ TypeOK ==
 ActiveHasBlob == part = "active" => blob
 PinHasBlob == Protected => blob
 NoMissingRead == readResult # "missing"
-AckWasPublished == client = "ack" => part \in {"active", "retired"}
+SessionWasLive == ~expiredCommit
+AckWasPublished == acked => part \in {"active", "retired"}
 CallbackRouting ==
-    /\ (client = "uploading" /\ <<Put, "ok">> \in replies) => ENABLED Receive(Put, "ok")
-    /\ client = "restarted" => ~ENABLED Receive(Put, "ok")
+    /\ (client = "uploading" /\ <<Put, "ok">> \in replies) => ENABLED ReceivePut
+    /\ client = "restarted" => ~ENABLED ReceivePut
 \* Negate each witness to get a counterexample proving reachability.
 NoCallbackWitness ==
-    /\ Fault = "ReconnectProbe" => ~(client = "ready" /\ epoch[writer] = 2)
-    /\ Fault = "RestartProbe" => ~(client = "restarted" /\ <<Put, "ok">> \in replies)
+    /\ Probe = "ReconnectProbe" => ~(client = "ack" /\ epoch[writer] = 2)
+    /\ Probe = "RestartProbe" => ~(client = "restarted" /\ <<Put, "ok">> \in replies)
+    /\ Probe = "CrashProbe" => ~landedWhileDown
 EventuallyCollected == Released ~> ~blob
 =============================================================================
