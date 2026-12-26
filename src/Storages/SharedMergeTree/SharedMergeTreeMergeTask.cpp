@@ -6,6 +6,8 @@
 #include <Storages/MergeTree/FutureMergedMutatedPart.h>
 #include <Storages/MergeTree/MergeList.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
+#include <Storages/MergeTree/MergeTreeMarksLoader.h>
+#include <Storages/MergeTree/StatisticsCache.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMemoryTracker.h>
@@ -67,6 +69,8 @@ SharedMergeTreeMergeTask::SharedMergeTreeMergeTask(
 
     merge_list_entry = storage.getContext()->getMergeList().insert(storage.getStorageID(), selected.future_part, context, thread_group);
     (*merge_list_entry)->setAssigned();
+
+    registration = storage.registerMerge(*this);
 }
 
 SharedMergeTreeMergeTask::~SharedMergeTreeMergeTask()
@@ -96,6 +100,11 @@ void SharedMergeTreeMergeTask::setWaitingForPoolSlot(bool waiting) noexcept
 void SharedMergeTreeMergeTask::onCompleted()
 {
     callback(state == State::Done);
+}
+
+String SharedMergeTreeMergeTask::getPartitionId() const
+{
+    return selected.future_part->part_info.getPartitionId();
 }
 
 bool SharedMergeTreeMergeTask::hasInput(const String & uid) const
@@ -143,6 +152,12 @@ bool SharedMergeTreeMergeTask::executeStep()
     catch (...)
     {
         writePartLog(ExecutionStatus::fromCurrentException("", /*with_stacktrace=*/ true));
+        /// Otherwise there is nothing wrong with the parts.
+        if (!isStopped() && getCurrentExceptionCode() != ErrorCodes::ABORTED)
+        {
+            storage.merge_hints.onFailed(selected.job, SharedMergeTreeMergeHints::getTime());
+            has_failed = true;
+        }
         throw;
     }
 }
@@ -245,8 +260,10 @@ void SharedMergeTreeMergeTask::commit()
         LOG_DEBUG(storage.log, "Merged {} parts into {} ({}) with the log entry {}", entry.removed.size(), new_part->name, entry.id, *committed_entry);
     }
 
-    /// The merge does not depend on it, so it is skipped if memory is short.
+    /// The merge does not depend on these, so they are skipped if memory is short.
+    prewarmCaches();
     writePartLog({});
+    StorageSharedMergeTree::incrementMergedPartsProfileEvent(new_part->getType());
     merge_task.reset();
     /// The updater has it, or it is a part of the table already.
     new_part.reset();
@@ -371,6 +388,26 @@ void SharedMergeTreeMergeTask::throwIfStopped()
 {
     if (isStopped())
         throw Exception(ErrorCodes::ABORTED, "The merge into {} was stopped", selected.job.target);
+}
+
+void SharedMergeTreeMergeTask::prewarmCaches() noexcept
+{
+    try
+    {
+        const auto caches = storage.getCachesToPrewarm(new_part->getBytesUncompressedOnDisk());
+        if (caches.mark_cache)
+            addMarksToCache(*new_part, merge_task->releaseCachedMarks(), caches.mark_cache.get());
+        if (caches.index_mark_cache)
+            addMarksToCache(*new_part, merge_task->releaseCachedIndexMarks(), caches.index_mark_cache.get());
+        if (caches.primary_index_cache)
+            new_part->moveIndexToCache(*caches.primary_index_cache);
+        if (caches.statistics_cache)
+            new_part->loadStatisticsToCache(*caches.statistics_cache);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(storage.log, "Cannot fill the caches with a merged part");
+    }
 }
 
 void SharedMergeTreeMergeTask::writePartLog(const ExecutionStatus & status) noexcept

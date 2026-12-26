@@ -444,6 +444,11 @@ String SharedMergeTreeKeeper::jobsPath(const String & partition) const
     return joinZooKeeperPath(tablePath(), "jobs", partition);
 }
 
+String SharedMergeTreeKeeper::membersPath() const
+{
+    return tablePath() + "/members";
+}
+
 String SharedMergeTreeKeeper::replicaPath(const String & name) const
 {
     checkComponent(name);
@@ -1100,7 +1105,7 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
 {
     const bool is_own_epoch = owner && drop_author == DropAuthor::OwnEpoch;
     const auto name = replicaPath(replica);
-    const auto members = tablePath() + "/members";
+    const auto members = membersPath();
     keeper.sync(tablePath());
     if (!keeper.exists(markerPath()))
         return {RemoveResult::NotFound};

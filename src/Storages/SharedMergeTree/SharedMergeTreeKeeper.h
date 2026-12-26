@@ -285,6 +285,7 @@ public:
     String mutationsPath() const;
     String blockNumbersPath(const String & partition) const;
     String jobsPath(const String & partition) const;
+    String membersPath() const;
     String replicaPath(const String & name) const;
     String activePath(const String & epoch) const;
     String alivePath(const String & epoch) const;

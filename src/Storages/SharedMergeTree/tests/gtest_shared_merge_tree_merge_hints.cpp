@@ -1,0 +1,183 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeMergeHints.h>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <list>
+#include <ranges>
+#include <set>
+
+
+using namespace DB;
+using SharedMergeTree::Job;
+
+namespace
+{
+
+constexpr UInt64 start = 1'000'000;
+
+const Strings replicas{"r1", "r2", "r3", "r4"};
+
+std::vector<SharedMergeTreeMergeHints *> toPointers(std::list<SharedMergeTreeMergeHints> & hints)
+{
+    std::vector<SharedMergeTreeMergeHints *> res;
+    for (auto & hint : hints)
+        res.push_back(&hint);
+    return res;
+}
+
+struct SharedMergeTreeMergeHintsTest : public ::testing::Test
+{
+    std::list<SharedMergeTreeMergeHints> storage;
+    std::vector<SharedMergeTreeMergeHints *> hints;
+
+    void SetUp() override
+    {
+        for (const auto & name : replicas)
+            storage.emplace_back(name).setReplicas("0123456789abcdef0123456789abcdef", replicas, start);
+        hints = toPointers(storage);
+    }
+
+    /// Which replicas may merge in the partition.
+    std::set<size_t> choose(const String & partition, Int64 max_block, UInt64 max_replicas, UInt64 now)
+    {
+        std::set<size_t> res;
+        for (size_t i = 0; i < hints.size(); ++i)
+            if (hints[i]->choosePartitions({{partition, max_block}}, max_replicas, now) == Strings{partition})
+                res.insert(i);
+        return res;
+    }
+};
+
+Job makeJob(const String & target, std::initializer_list<const char *> inputs)
+{
+    Job job;
+    job.type = "merge";
+    job.target = target;
+    for (const auto * input : inputs)
+        job.inputs.push_back(input);
+    return job;
+}
+
+}
+
+TEST_F(SharedMergeTreeMergeHintsTest, ReplicasTryOneAfterTheOther)
+{
+    const auto first = choose("all", 5, 5, start);
+    ASSERT_EQ(first.size(), 1);
+    EXPECT_EQ(choose("all", 5, 5, start + 99), first);
+    EXPECT_EQ(choose("all", 5, 5, start + 100).size(), 2);
+    EXPECT_EQ(choose("all", 5, 5, start + 200).size(), 3);
+    EXPECT_EQ(choose("all", 5, 5, start + 300).size(), 4);
+
+    /// Somebody has merged, so for the next merge the order begins again.
+    for (auto * hint : hints)
+        hint->onMerged("all");
+    EXPECT_EQ(choose("all", 5, 5, start + 400), first);
+}
+
+TEST_F(SharedMergeTreeMergeHintsTest, OthersWaitUntilTheFirstOnesHadTheirChance)
+{
+    EXPECT_EQ(choose("all", 5, 2, start).size(), 1);
+    EXPECT_EQ(choose("all", 5, 2, start + 9'999).size(), 2);
+    EXPECT_EQ(choose("all", 5, 2, start + 10'000).size(), 4);
+    /// Without a limit there is no order either.
+    EXPECT_EQ(choose("0", 5, 0, start).size(), 4);
+}
+
+TEST_F(SharedMergeTreeMergeHintsTest, MergesAreSpreadOverReplicas)
+{
+    std::set<size_t> by_block;
+    std::set<size_t> by_partition;
+    for (Int64 i = 0; i < 100; ++i)
+    {
+        by_block.merge(choose("all", i * 1'000, 5, start));
+        by_partition.merge(choose(std::to_string(i), 5, 5, start));
+    }
+    EXPECT_EQ(by_block.size(), replicas.size());
+    EXPECT_EQ(by_partition.size(), replicas.size());
+    /// Replicas that have not applied the same entries yet still agree on the order.
+    EXPECT_EQ(choose("p", 1'001, 5, start), choose("p", 1'999, 5, start));
+}
+
+TEST_F(SharedMergeTreeMergeHintsTest, OwnRankComesFirst)
+{
+    /// Partitions in which this replica is the first come before those in which it only helps.
+    auto & hint = *hints[0];
+    MapWithMemoryTracking<String, Int64> partitions;
+    for (size_t i = 0; i < 20; ++i)
+        partitions[std::to_string(i)] = 5;
+    const auto first = hint.choosePartitions(partitions, 5, start);
+    const auto all = hint.choosePartitions(partitions, 5, start + 1'000);
+    ASSERT_FALSE(first.empty());
+    ASSERT_EQ(all.size(), partitions.size());
+    EXPECT_TRUE(std::ranges::equal(first, std::views::take(all, first.size())));
+}
+
+TEST_F(SharedMergeTreeMergeHintsTest, PartsOfJobsArePostponed)
+{
+    auto & hint = *hints[0];
+    const auto foreign = makeJob("all_0_1_1", {"all_0_0_0", "all_1_1_0"});
+    hint.onListedJob(foreign, start);
+    EXPECT_TRUE(hint.isPostponed("all_0_0_0", start + 9'999));
+    EXPECT_FALSE(hint.isPostponed("all_0_0_0", start + 10'000));
+    EXPECT_FALSE(hint.isPostponed("all_2_2_0", start));
+
+    /// Its own merges also after hours, and a list of jobs that contains them does not shorten that.
+    const auto own = makeJob("all_2_3_1", {"all_2_2_0", "all_3_3_0"});
+    hint.onStarted(own);
+    hint.onListedJob(own, start);
+    EXPECT_TRUE(hint.isPostponed("all_3_3_0", start + 10'000'000));
+    hint.onStopped(own);
+    EXPECT_FALSE(hint.isPostponed("all_3_3_0", start));
+
+    hint.onStarted(own);
+    hint.onCommitted(own, start);
+    EXPECT_TRUE(hint.isPostponed("all_3_3_0", start + 9'999));
+    EXPECT_FALSE(hint.isPostponed("all_3_3_0", start + 10'000));
+}
+
+TEST_F(SharedMergeTreeMergeHintsTest, PartitionWithNothingToSelectIsAskedLater)
+{
+    const auto first = choose("all", 5, 5, start);
+    ASSERT_EQ(first.size(), 1);
+    for (auto * hint : hints)
+        hint->onNothingSelected("all", start);
+    EXPECT_EQ(choose("all", 5, 5, start + 999).size(), 0);
+    EXPECT_EQ(choose("other", 5, 5, start + 999).size(), 1);
+    EXPECT_EQ(choose("all", 5, 5, start + 1'000), first);
+}
+
+TEST_F(SharedMergeTreeMergeHintsTest, FailedMergesPauseLongerEachTime)
+{
+    auto & hint = *hints[0];
+    const auto job = makeJob("all_0_1_1", {"all_0_0_0", "all_1_1_0"});
+    UInt64 now = start;
+    for (UInt64 pause : {1'000, 2'000, 4'000, 8'000, 16'000, 32'000, 64'000, 128'000, 256'000, 300'000, 300'000})
+    {
+        hint.onStarted(job);
+        hint.onFailed(job, now);
+        EXPECT_TRUE(hint.isPostponed("all_1_1_0", now + pause - 1)) << pause;
+        EXPECT_FALSE(hint.isPostponed("all_1_1_0", now + pause)) << pause;
+        now += pause;
+        hint.choosePartitions({{"all", 1}}, 5, now);
+    }
+    /// It is forgotten some time after the last one.
+    now += 1'000'000;
+    hint.choosePartitions({{"all", 1}}, 5, now);
+    hint.onFailed(job, now);
+    EXPECT_FALSE(hint.isPostponed("all_1_1_0", now + 1'000));
+}
+
+TEST_F(SharedMergeTreeMergeHintsTest, ReplicasAreReadAgainOnlyAfterConflicts)
+{
+    SharedMergeTreeMergeHints hint("r1");
+    EXPECT_TRUE(hint.needsReplicas(start));
+    hint.setReplicas("0123456789abcdef0123456789abcdef", replicas, start);
+    EXPECT_FALSE(hint.needsReplicas(start + 1'000'000));
+    hint.onConflict();
+    EXPECT_FALSE(hint.needsReplicas(start + 59'999));
+    EXPECT_TRUE(hint.needsReplicas(start + 60'000));
+    hint.setReplicas("0123456789abcdef0123456789abcdef", replicas, start + 60'000);
+    EXPECT_FALSE(hint.needsReplicas(start + 1'000'000));
+}

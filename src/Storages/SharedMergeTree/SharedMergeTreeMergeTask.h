@@ -8,6 +8,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/TableLockHolder.h>
 #include <Common/Stopwatch.h>
+#include <Common/scope_guard_safe.h>
 
 #include <condition_variable>
 #include <mutex>
@@ -56,6 +57,10 @@ public:
     /// The merge can never be committed any more, so it stops at its next block. Can be called from any thread.
     void stop() noexcept;
     bool hasInput(const String & uid) const;
+    bool isCommitted() const { return committed_entry.has_value(); }
+    /// Whether it was wrong to select it. A merge that was stopped has not failed.
+    bool hasFailed() const { return has_failed; }
+    String getPartitionId() const;
     const SharedMergeTree::Job & getJob() const { return selected.job; }
     /// A merge of an epoch that is closed cannot be committed. A new session of the same epoch does not end it.
     bool isOf(const SharedMergeTreeSession::Joined & joined) const { return joined.epoch.epoch == epoch; }
@@ -87,8 +92,9 @@ private:
     void throwIfStopped();
     /// After a lost reply: waits until it is known whether the entry exists. Returns nothing if it is proven that it does not.
     std::optional<Int64> resolve(std::unique_ptr<SharedMergeTreeKeeper::Commit> commit, const std::exception_ptr & error);
-    /// The merge has the same result without it, so an exception is only logged.
+    /// The merge has the same result without them, so an exception is only logged.
     void writePartLog(const ExecutionStatus & status) noexcept;
+    void prewarmCaches() noexcept;
     /// For tests: an allocation that the memory limit refuses, unless the memory limit is locked out.
     void injectMemoryLimit();
     /// Throws unless the entry says exactly what the job has reserved.
@@ -102,6 +108,7 @@ private:
     Priority priority;
     State state = State::Prepare;
     std::optional<Int64> committed_entry;
+    bool has_failed = false;
     const String epoch;
 
     ContextMutablePtr context;
@@ -117,6 +124,9 @@ private:
     MergeTreeData::MutableDataPartPtr new_part;
     /// The updater knows the part, so from here on only `discard` may forget it.
     bool is_handed_over = false;
+
+    /// Declared last: nobody can stop the merge any more when its members are destroyed.
+    scope_guard registration;
 };
 
 using SharedMergeTreeMergeTaskPtr = std::shared_ptr<SharedMergeTreeMergeTask>;

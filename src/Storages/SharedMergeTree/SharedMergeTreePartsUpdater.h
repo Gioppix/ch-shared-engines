@@ -55,15 +55,6 @@ public:
 
     using Floor = SharedMergeTreeKeeper::Floor;
 
-    /// What an applied entry has changed.
-    struct AppliedEntry
-    {
-        Int64 number = -1;
-        String id;
-        /// The uids of the parts that are not active any more.
-        VectorWithMemoryTracking<String> removed;
-    };
-
     /// A commit whose reply was lost. Nothing of it can be deleted until `resolveCommits` has found out what has become of it.
     /// `commit` keeps the floor, so its evidence stays in the log until then.
     struct Unresolved

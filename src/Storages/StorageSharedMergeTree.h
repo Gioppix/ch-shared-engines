@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMergeHints.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
@@ -102,6 +103,7 @@ public:
 
     /// For `SYSTEM STOP MERGES`.
     ActionLock getActionLock(StorageActionBlockType action_type) override;
+    void onActionLockRemove(StorageActionBlockType action_type) override;
 
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;
@@ -195,21 +197,26 @@ private:
     std::unique_ptr<SharedMergeTreeJobs::Assignment> tryAssign(
         const MergeCandidates & candidates, const String & partition_id, const SharedMergeTree::Job & job) const;
 
-    /// Assigns a merge of all parts of the partition to this replica. The result has no assignment if another job was assigned in
-    /// the partition at the same moment. Then the parts have to be selected again.
-    std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectPartitionMerge(
-        const String & partition_id, const CheckCancelled & check_cancelled);
+    using ChooseParts = std::function<std::expected<MergeSelectorChoices, SelectMergeFailure>(const MergeCandidates & candidates)>;
+    /// Assigns a merge of the chosen parts to this replica. The result has no assignment if another job was assigned in the
+    /// partition at the same moment. Then the parts have to be selected again.
+    std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectMerge(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
+        const CheckCancelled & check_cancelled);
+    /// The partitions in which this replica should look for a merge now, according to what it knows without asking Keeper.
+    Strings getPartitionsToMerge(const SharedMergeTreeSession::JoinedPtr & joined, const MergeSelectorApplier & selector);
     /// A new job for a merge that is finished, but whose commit is proven absent. `joined` can be a later session of its epoch.
     /// Returns false if its inputs are not free.
     bool tryAssignAgain(
         SharedMergeTreeMergeTask::Selected & selected, const SharedMergeTreeSession::JoinedPtr & joined, const CheckCancelled & check_cancelled) const;
 
     /// Both are called while the log is applied, so they only take notes. Merges that cannot be committed any more are stopped.
-    void onApplied(const SharedMergeTreePartsUpdater::AppliedEntry & entry) noexcept;
+    void onApplied(const SharedMergeTree::LogEntry & entry) noexcept;
     void onJoined(const SharedMergeTreeSession::JoinedPtr & joined) noexcept;
     void stopMerges(const std::function<bool(const SharedMergeTreeMergeTask &)> & predicate) noexcept;
-    /// As long as the result exists, the merge can be stopped. The list owns nothing: the last owner of a merge deletes the
-    /// objects of its part, and that must not be the thread that applies the log.
+    /// As long as the result exists, the merge can be stopped. This happens at once if one of its inputs is gone already.
+    /// The list owns nothing: the last owner of a merge deletes the objects of its part, and that must not be the thread that
+    /// applies the log.
     [[nodiscard]] scope_guard registerMerge(SharedMergeTreeMergeTask & merge);
 
     [[noreturn]] void throwNotImplemented(std::string_view what) const;
@@ -233,6 +240,7 @@ private:
 
     std::mutex merges_mutex;
     std::unordered_set<SharedMergeTreeMergeTask *> running_merges;
+    SharedMergeTreeMergeHints merge_hints;
 
     /// Set once in the constructor. Before that `getStoragePolicy` returns the configured policy.
     StoragePolicyPtr overlay_policy;
