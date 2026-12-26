@@ -59,7 +59,7 @@ function wait_until_writable()
 
 function create()
 {
-    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$2', '$3') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$2', '$3') ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 }
 
 function get_epoch()

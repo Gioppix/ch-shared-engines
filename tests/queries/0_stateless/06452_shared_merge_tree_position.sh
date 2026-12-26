@@ -39,7 +39,7 @@ function wait_for_position()
     echo "timeout: the position is not $1"
 }
 
-sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 wait_for_position 0
 
 sql "SYSTEM ENABLE FAILPOINT smt_position_write_lose_reply"

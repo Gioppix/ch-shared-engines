@@ -11,9 +11,9 @@ SET optimize_on_insert = 0;
 SET insert_keeper_fault_injection_probability = 0, async_insert = 0;
 
 CREATE TABLE r1 (p UInt8, k UInt64, v String) ENGINE = SharedReplacingMergeTree('/clickhouse/tables/{database}/t', '1')
-PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache';
+PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1;
 CREATE TABLE r2 (p UInt8, k UInt64, v String) ENGINE = SharedReplacingMergeTree('/clickhouse/tables/{database}/t', '2')
-PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache';
+PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1;
 
 SELECT 'nothing to merge';
 OPTIMIZE TABLE r1;

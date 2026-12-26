@@ -4,8 +4,8 @@
 SET insert_keeper_fault_injection_probability = 0;
 
 SELECT '-- one replica reads what the other one has inserted';
-CREATE TABLE r1 (p UInt8, k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '1') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache';
-CREATE TABLE r2 (p UInt8, k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '2') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache';
+CREATE TABLE r1 (p UInt8, k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '1') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1;
+CREATE TABLE r2 (p UInt8, k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '2') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1;
 INSERT INTO r1 SELECT number % 3, number, toString(number) FROM numbers(1000);
 SYSTEM SYNC REPLICA r2;
 SELECT p, count(), sum(k), sum(cityHash64(v)) = (SELECT sum(cityHash64(toString(number))) FROM numbers(1000) WHERE number % 3 = p) FROM r2 GROUP BY p ORDER BY p;
@@ -31,7 +31,7 @@ SELECT table, total_rows, total_bytes > 0 FROM system.tables WHERE database = cu
 SELECT table, is_readonly, queue_size, log_pointer FROM system.replicas WHERE database = currentDatabase() ORDER BY table;
 
 SELECT '-- a replica that joins later, and one that starts again';
-CREATE TABLE r3 ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '3') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache';
+CREATE TABLE r3 ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '3') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1;
 SELECT count(), sum(k) FROM r3;
 DETACH TABLE r1;
 ATTACH TABLE r1;
@@ -46,7 +46,7 @@ DROP TABLE r2 SYNC;
 SELECT count(), sum(k) FROM r3;
 
 SELECT '-- many parts, and several of one insert';
-CREATE TABLE many (k UInt64, s String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/many', '1') ORDER BY k SETTINGS storage_policy = 's3_cache';
+CREATE TABLE many (k UInt64, s String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/many', '1') ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1;
 INSERT INTO many SELECT number, toString(number) FROM numbers(3000) SETTINGS max_block_size = 100, max_insert_block_size = 100, min_insert_block_size_rows = 100, min_insert_block_size_bytes = 0, max_insert_threads = 4;
 SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = 'many' AND active;
 DETACH TABLE many;
@@ -55,16 +55,16 @@ SELECT count(), sum(k), uniqExact(s) FROM many;
 SELECT count(), max(min_block_number), max(min_block_number = max_block_number) FROM system.parts WHERE database = currentDatabase() AND table = 'many' AND active;
 
 SELECT '-- engines that combine rows';
-CREATE TABLE replacing1 (k UInt64, ver UInt64, v String) ENGINE = SharedReplacingMergeTree('/clickhouse/tables/{database}/replacing', '1', ver) ORDER BY k SETTINGS storage_policy = 's3_cache';
-CREATE TABLE replacing2 (k UInt64, ver UInt64, v String) ENGINE = SharedReplacingMergeTree('/clickhouse/tables/{database}/replacing', '2', ver) ORDER BY k SETTINGS storage_policy = 's3_cache';
+CREATE TABLE replacing1 (k UInt64, ver UInt64, v String) ENGINE = SharedReplacingMergeTree('/clickhouse/tables/{database}/replacing', '1', ver) ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1;
+CREATE TABLE replacing2 (k UInt64, ver UInt64, v String) ENGINE = SharedReplacingMergeTree('/clickhouse/tables/{database}/replacing', '2', ver) ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1;
 INSERT INTO replacing1 SETTINGS optimize_on_insert = 1 VALUES (1, 1, 'old') (1, 2, 'new') (2, 1, 'only');
 INSERT INTO replacing2 VALUES (2, 2, 'newer');
 SELECT * FROM replacing1 FINAL ORDER BY k SETTINGS select_sequential_consistency = 1;
 SELECT count() FROM replacing2 SETTINGS select_sequential_consistency = 1;
 SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'replacing1' AND active ORDER BY name;
 
-CREATE TABLE summing1 (k UInt64, a UInt64) ENGINE = SharedSummingMergeTree('/clickhouse/tables/{database}/summing', '1') ORDER BY k SETTINGS storage_policy = 's3_cache';
-CREATE TABLE summing2 (k UInt64, a UInt64) ENGINE = SharedSummingMergeTree('/clickhouse/tables/{database}/summing', '2') ORDER BY k SETTINGS storage_policy = 's3_cache';
+CREATE TABLE summing1 (k UInt64, a UInt64) ENGINE = SharedSummingMergeTree('/clickhouse/tables/{database}/summing', '1') ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1;
+CREATE TABLE summing2 (k UInt64, a UInt64) ENGINE = SharedSummingMergeTree('/clickhouse/tables/{database}/summing', '2') ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1;
 INSERT INTO summing1 VALUES (1, 10) (2, 20);
 INSERT INTO summing2 VALUES (1, 5);
 SELECT * FROM summing2 FINAL ORDER BY k SETTINGS select_sequential_consistency = 1;
@@ -84,10 +84,10 @@ CREATE TABLE rich1
 )
 ENGINE = SharedMergeTree('/clickhouse/tables/{database}/rich', '1') PARTITION BY (toYYYYMM(d), k % 2) ORDER BY k
 TTL d + INTERVAL 100 YEAR
-SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = 1, min_rows_for_wide_part = 1, min_bytes_for_full_part_storage = 0;
+SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_wide_part = 1, min_rows_for_wide_part = 1, min_bytes_for_full_part_storage = 0;
 CREATE TABLE rich2 AS rich1 ENGINE = SharedMergeTree('/clickhouse/tables/{database}/rich', '2') PARTITION BY (toYYYYMM(d), k % 2) ORDER BY k
 TTL d + INTERVAL 100 YEAR
-SETTINGS storage_policy = 's3_cache';
+SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1;
 INSERT INTO rich1 SELECT '2026-01-01 00:00:00'::DateTime('UTC') + number * 86400, number, if(number % 3 = 0, NULL, toString(number)), toString(number % 5),
     [(number % 7, toString(number))], format('{{"a": {}, "b{}": "x"}}', number, number % 2), number = 77 FROM numbers(100);
 SYSTEM SYNC REPLICA rich2;

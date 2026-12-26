@@ -44,7 +44,7 @@ function show_parts()
 }
 
 for i in 1 2; do
-    sql "CREATE TABLE r$i (k UInt64) ENGINE = SharedMergeTree('$path', '$i') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    sql "CREATE TABLE r$i (k UInt64) ENGINE = SharedMergeTree('$path', '$i') ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
 sql "INSERT INTO r1 SELECT number FROM numbers(100)"
 sql "INSERT INTO r1 SELECT number + 100 FROM numbers(100)"

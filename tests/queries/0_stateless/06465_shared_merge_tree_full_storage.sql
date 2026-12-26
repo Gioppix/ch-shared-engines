@@ -16,10 +16,10 @@ CREATE TABLE wide1
     PROJECTION q (SELECT s, k ORDER BY s)
 )
 ENGINE = SharedMergeTree('/clickhouse/tables/{database}/wide', '1') PARTITION BY p ORDER BY k
-SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage_on_object_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage_on_object_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
 CREATE TABLE wide2 AS wide1
 ENGINE = SharedMergeTree('/clickhouse/tables/{database}/wide', '2') PARTITION BY p ORDER BY k
-SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage_on_object_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage_on_object_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
 
 CREATE VIEW source AS
 SELECT 1 AS p, number AS k, 's' || number AS s, if(number % 3 = 0, NULL, s) AS n, toString(number % 10) AS l, range(number % 5) AS a,
@@ -56,9 +56,9 @@ CHECK TABLE wide2 SETTINGS check_query_single_value_result = 1;
 
 SELECT 'compact parts';
 CREATE TABLE compact1 (k UInt64, s String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/compact', '1') ORDER BY k
-SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage_on_object_storage = 0, min_bytes_for_wide_part = 1000000000;
+SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage_on_object_storage = 0, min_bytes_for_wide_part = 1000000000;
 CREATE TABLE compact2 (k UInt64, s String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/compact', '2') ORDER BY k
-SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage_on_object_storage = 0, min_bytes_for_wide_part = 1000000000;
+SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage_on_object_storage = 0, min_bytes_for_wide_part = 1000000000;
 INSERT INTO compact1 SELECT number, 's' || number FROM numbers(1000);
 SYSTEM SYNC REPLICA compact2;
 SELECT table, part_type, part_storage_type, rows FROM system.parts
@@ -67,7 +67,7 @@ SELECT count(), sum(k), uniqExact(s) FROM compact2;
 
 SELECT 'packed parts are merged into one with full storage';
 CREATE TABLE growing (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/growing', '1') ORDER BY k
-SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage_on_object_storage = 100000, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0,
+SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage_on_object_storage = 100000, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0,
     auto_statistics_types = '', add_minmax_index_for_numeric_columns = 0;
 INSERT INTO growing SELECT number FROM numbers(5000);
 INSERT INTO growing SELECT number FROM numbers(5000);
