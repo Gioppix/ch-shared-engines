@@ -24,10 +24,11 @@ trap disable_failpoints EXIT
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
 retries="--insert_keeper_max_retries 1000 --insert_keeper_retry_initial_backoff_ms 1 --insert_keeper_retry_max_backoff_ms 100"
 
+# Without deduplication, which would hide a part that is inserted twice.
 function sql()
 {
     # shellcheck disable=SC2086
-    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 $retries "${@:2}" -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --deduplicate_insert disable $retries "${@:2}" -q "$1" 2>&1
 }
 
 function keeper()
