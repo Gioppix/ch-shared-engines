@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
@@ -23,16 +24,47 @@ using RemoveResult = SharedMergeTreeKeeper::RemoveResult;
 using DropResult = SharedMergeTreeKeeper::DropResult;
 using OpenState = SharedMergeTreeKeeper::OpenState;
 
+/// Run a competing operation just before a particular multi-read.
+class InterleavedKeeper final : public Coordination::TestKeeper
+{
+public:
+    using TestKeeper::TestKeeper;
+
+    String first_path;
+    std::function<void()> before_read;
+
+    void multi(const Coordination::Requests & requests, Coordination::MultiCallback callback) override
+    {
+        interleave(requests);
+        TestKeeper::multi(requests, std::move(callback));
+    }
+
+    void multi(std::span<const Coordination::RequestPtr> requests, Coordination::MultiCallback callback) override
+    {
+        interleave(requests);
+        TestKeeper::multi(requests, std::move(callback));
+    }
+
+private:
+    void interleave(std::span<const Coordination::RequestPtr> requests)
+    {
+        if (before_read && !requests.empty() && requests.front()->getPath() == first_path
+            && dynamic_cast<const Coordination::GetRequest *>(requests.front().get()))
+            std::exchange(before_read, {})();
+    }
+};
+
 class SharedMergeTreeKeeperTest : public ::testing::Test
 {
 protected:
-    static zkutil::ZooKeeper::Ptr makeKeeper()
+    zkutil::ZooKeeper::Ptr makeKeeper()
     {
-        zkutil::ZooKeeperArgs args;
-        args.implementation = "testkeeper";
-        return zkutil::ZooKeeper::createWithoutKillingPreviousSessions(args);
+        auto impl = std::make_unique<InterleavedKeeper>(zkutil::ZooKeeperArgs{});
+        keeper = impl.get();
+        return zkutil::ZooKeeper::createWithoutKillingPreviousSessions(std::unique_ptr<Coordination::IKeeper>(std::move(impl)));
     }
 
+    InterleavedKeeper * keeper = nullptr;
     zkutil::ZooKeeper::Ptr zk = makeKeeper();
     RootID root = SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", String(32, 'b'));
     SharedMergeTreeKeeper::Creation creation = SharedMergeTreeKeeper::reserveIncarnation(*zk, "/smt", root.root_id);
@@ -957,6 +989,50 @@ TEST_F(SharedMergeTreeKeeperTest, DiscoverWithoutChangingKeeper)
     EXPECT_FALSE(result.table);
     ASSERT_TRUE(result.error);
     EXPECT_THROW(std::rethrow_exception(result.error), Exception);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropAfterListingMarkers)
+{
+    keeper->first_path = table.markerPath();
+    keeper->before_read = [&]
+    {
+        ASSERT_EQ(table.dropReplica(*zk, record.replica, owner, closeEntry()), DropResult::Dropping);
+    };
+    auto result = SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root, record.replica);
+    ASSERT_EQ(result.state, OpenState::Dropping);
+    ASSERT_TRUE(result.table);
+    EXPECT_FALSE(result.member);
+    EXPECT_THROW(table.prepareJoin(*zk, owner, record, JoinMode::Create), Coordination::Exception);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropBetweenMemberAndEpoch)
+{
+    keeper->first_path = "/t/closed_epochs";
+    keeper->before_read = [&]
+    {
+        ASSERT_EQ(table.dropReplica(*zk, record.replica, owner, closeEntry()), DropResult::Dropping);
+        table.finishDrop(*zk);
+        createAnother("/t");
+    };
+    auto result = SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root, record.replica);
+    ASSERT_EQ(result.state, OpenState::Table);
+    ASSERT_TRUE(result.table);
+    EXPECT_NE(result.table->getMarker().incarnation, marker.incarnation);
+    EXPECT_FALSE(result.member);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropBeforeReadingDroppingMarker)
+{
+    ASSERT_EQ(table.dropReplica(*zk, record.replica, owner, closeEntry()), DropResult::Dropping);
+    keeper->first_path = "/t/dropping-" + marker.incarnation;
+    keeper->before_read = [&]
+    {
+        table.finishDrop(*zk);
+        createAnother("/t");
+    };
+    table.finishDrop(*zk);
+    EXPECT_FALSE(keeper->before_read);
+    EXPECT_EQ(SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root).state, OpenState::Table);
 }
 
 TEST_F(SharedMergeTreeKeeperTest, DiscoverMemberState)
