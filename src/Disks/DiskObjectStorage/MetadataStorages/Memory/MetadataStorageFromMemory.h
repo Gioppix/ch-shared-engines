@@ -35,8 +35,8 @@ class MetadataStorageFromMemory final : public IMetadataStorage
 public:
     /// Chooses the key of a new blob for the file at `path`. Called once for each blob, right before its
     /// upload starts, possibly from several threads. It must never return the same key twice.
-    /// Who chooses the keys also deletes the blobs: every new record is marked as shared, so unlinking or
-    /// overwriting a file never releases its blobs. `IDiskTransaction::undo` still deletes the blobs that
+    /// Who chooses the keys also deletes the blobs: the records of new blobs are marked as shared, so unlinking
+    /// or overwriting a file never releases them. `IDiskTransaction::undo` still deletes the blobs that
     /// the transaction has uploaded.
     using ObjectKeyForPathFunction = std::function<ObjectStorageKey(const std::string & path)>;
 

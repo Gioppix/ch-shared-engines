@@ -672,13 +672,14 @@ TEST_F(DiskObjectStorageOverMemoryMetadataTest, KeysAreChosenByPath)
     EXPECT_EQ(keys, 2u);
     EXPECT_EQ(countBlobs(), 2u);
 
-    /// The other disk still uses its generator.
+    /// Without the function the keys come from the generator of the disk below.
+    auto other = disk->wrapWithMemoryMetadata();
     {
-        auto buf = disk->writeFile("data.bin", 4096, WriteMode::Rewrite, {});
+        auto buf = other->writeFile("data.bin", 4096, WriteMode::Rewrite, {});
         writeString("hello", *buf);
         buf->finalize();
     }
-    EXPECT_FALSE(disk->getMetadataStorage()->getStorageObjects("data.bin").at(0).remote_path.starts_with(prefix));
+    EXPECT_FALSE(other->getMetadataStorage()->getStorageObjects("data.bin").at(0).remote_path.starts_with(prefix));
     EXPECT_EQ(keys, 2u);
 }
 

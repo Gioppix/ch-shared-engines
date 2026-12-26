@@ -296,7 +296,6 @@ void MetadataStorageFromMemoryTransaction::writeInlineDataToFile(const std::stri
 
     DiskObjectStorageMetadata record(storage.compatible_key_prefix, path);
     record.inline_data = data;
-    record.ref_count = storage.object_key_for_path ? 1 : 0;
 
     putRecordUnlocked(path, std::move(record));
 }
