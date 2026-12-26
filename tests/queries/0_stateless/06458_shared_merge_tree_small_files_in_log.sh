@@ -30,10 +30,11 @@ function create()
 
 function insert()
 {
-    create "$1" 1 "$2" "$3"
-    create "$1" 2 "$2" "$3"
-    sql "INSERT INTO ${1}1 SELECT number, toString(number) FROM numbers(1000)"
-    sql "SYSTEM SYNC REPLICA ${1}2"
+    local table=$1 settings=$2 projection=$3 rows=${4:-1000}
+    create "$table" 1 "$settings" "$projection"
+    create "$table" 2 "$settings" "$projection"
+    sql "INSERT INTO ${table}1 SELECT number, toString(number) FROM numbers($rows) SETTINGS max_block_size = 65536, max_insert_block_size = 65536"
+    sql "SYSTEM SYNC REPLICA ${table}2"
 }
 
 function check_rows()
@@ -56,13 +57,19 @@ insert too_long "$compact, shared_merge_tree_max_bytes_of_small_files_in_log = 1
 check_rows too_long2
 insert disabled "$compact, shared_merge_tree_max_bytes_of_small_files_in_log = 0"
 check_rows disabled2
+# One mark for each row makes at least 40 bytes of them, which belong to the small files. An entry has at most 256 KiB, whatever is set.
+one_mark_per_row="$compact, index_granularity = 1, compress_marks = 0, shared_merge_tree_max_bytes_of_small_files_in_log = '1T'"
+insert raised "$one_mark_per_row"
+check_rows raised2
+insert limited "$one_mark_per_row" "" 10000
+check_rows limited2
 # The small files are in a temporary file when the archive is written.
 insert spilled "min_bytes_for_wide_part = '1T', max_bytes_to_buffer_for_packed_part = 1"
 check_rows spilled2
 
 echo "-- type of the part, entries with small files, requests to open the part"
 sql "SYSTEM FLUSH LOGS part_log"
-for replica in compact2 compact3 wide2 projection2 too_long2 disabled2 spilled2; do
+for replica in compact2 compact3 wide2 projection2 too_long2 disabled2 raised2 limited2 spilled2; do
     sql "
         SELECT '$replica', any(part_type),
             (SELECT countIf(value LIKE '%\nsmall files: %') FROM system.zookeeper WHERE path = '$path/${replica%?}/log'),

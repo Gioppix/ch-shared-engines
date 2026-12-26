@@ -5,6 +5,8 @@
 1000	499500	2890
 1000	499500	2890
 1000	499500	2890
+10000	49995000	38890
+1000	499500	2890
 -- type of the part, entries with small files, requests to open the part
 compact2	Compact	1	[0]
 compact3	Compact	1	[1]
@@ -12,4 +14,6 @@ wide2	Wide	1	[0]
 projection2	Compact	1	[1]
 too_long2	Compact	0	[1]
 disabled2	Compact	0	[1]
+raised2	Compact	1	[0]
+limited2	Compact	0	[1]
 spilled2	Compact	0	[1]
