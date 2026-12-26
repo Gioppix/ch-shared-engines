@@ -85,7 +85,8 @@ create 2
 create 3
 epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/members' AND name = '2'")
 timeout_ms=$(sql "SELECT extract(value, 'session timeout: ([0-9]+)') FROM system.zookeeper WHERE path = '$path/epochs' AND name = '$epoch'")
-[[ $epoch =~ ^[0-9a-f]{32}$ && $timeout_ms -gt 0 ]] || exit 1
+server=$(sql "SELECT extract(value, 'server: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/members' AND name = '2'")
+[[ $epoch =~ ^[0-9a-f]{32}$ && $timeout_ms -gt 0 && $server =~ ^[0-9a-f]{32}$ ]] || exit 1
 
 echo "-- after a clean DETACH the epoch is closed, so there is nothing to wait for"
 sql "DETACH TABLE r3"
@@ -110,7 +111,10 @@ members
 echo "-- the process was connected for a moment. Nothing but the version of the parent node shows it"
 drop_replica reconnected 2 TABLE_WAS_NOT_DROPPED &
 wait_until_observed reconnected
-keeper "create '$path/epochs/$epoch/active' 'returned'; rm '$path/epochs/$epoch/active'"
+# The content is real, because the statement can read the node before it is removed again.
+keeper "create '$path/epochs/$epoch/active' 'format version: 1
+server: $server
+'; rm '$path/epochs/$epoch/active'"
 wait
 members
 

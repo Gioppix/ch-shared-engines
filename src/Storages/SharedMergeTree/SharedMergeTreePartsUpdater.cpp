@@ -42,6 +42,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_apply_log_pause_before_entry[];
     extern const char smt_keep_unknown_outcome[];
     extern const char smt_position_write_lose_reply[];
     extern const char smt_updater_pause[];
@@ -343,6 +344,7 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
     }
     state_changed.notify_all();
     task->schedule();
+    storage.onJoined(joined_);
 
     for (auto & part : unused_parts)
         storage.forgetPart(std::move(part));
@@ -511,6 +513,7 @@ void SharedMergeTreePartsUpdater::run()
             }
             for (auto & [number, entry, czxid, ctime] : *entries)
             {
+                FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
                 storage.cleaner->addTokens(entry.tokens, czxid, ctime);
             }
@@ -582,9 +585,15 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} adds the part {} again", number, part->record->name);
     }
 
+    AppliedEntry applied{number, entry.id, {}};
+    for (const auto & record : entry.removed)
+        applied.removed.push_back(record.uid);
+
     LOG_TRACE(log, "Applying the log entry {} of the type '{}' from the replica {}: {} parts are added, {} are removed",
         number, entry.type, entry.replica, added.size(), removed.size());
     change(std::move(added), removed, {number, entry.id});
+    /// Nothing can fail between these two, so no running merge misses that its sources are gone.
+    storage.onApplied(applied);
 }
 
 void SharedMergeTreePartsUpdater::change(
@@ -598,6 +607,8 @@ void SharedMergeTreePartsUpdater::change(
     {
         if (auto local_part = findLocalPart(part->record->uid))
         {
+            /// Otherwise the caches would confuse it with another part of the same name.
+            chassert(local_part->getNameForCacheKey() == StorageSharedMergeTree::getPartDirectory(part->record->name, part->record->uid));
             added_parts.push_back(std::move(local_part));
             part->small_files.reset();
             local.push_back(part);
@@ -705,6 +716,7 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
     try
     {
         opened = storage.openPart(*part->record, part->small_files);
+        chassert(opened->getNameForCacheKey() == StorageSharedMergeTree::getPartDirectory(part->record->name, part->record->uid));
         part->small_files.reset();
 
         auto lock = storage.lockParts();
@@ -898,7 +910,8 @@ bool SharedMergeTreePartsUpdater::isAnyPartInUse() const
     });
 }
 
-MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(const CheckCancelled & check_cancelled)
+MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(
+    const CheckCancelled & check_cancelled, const std::optional<String> & partition_id)
 {
     while (true)
     {
@@ -907,8 +920,10 @@ MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(const
         {
             auto lock = storage.readLockParts();
             std::lock_guard opening_lock(opening_mutex);
-            for (const auto & [_, part] : parts)
+            for (const auto & [info, part] : parts)
             {
+                if (partition_id && info.getPartitionId() != *partition_id)
+                    continue;
                 snapshot.push_back(part);
                 failures_before.push_back(part->failures);
                 /// Does not wait for the next retry.
@@ -1036,7 +1051,13 @@ void SharedMergeTreePartsUpdater::removeLocalPart(const String & uid)
 void SharedMergeTreePartsUpdater::addUnresolved(Unresolved commit)
 {
     if (keepUnresolved(commit))
+    {
         resolving_task->schedule();
+        return;
+    }
+    /// Its epoch is over. Without its floor, the position of the next one can go on.
+    commit = {};
+    task->schedule();
 }
 
 bool SharedMergeTreePartsUpdater::keepUnresolved(Unresolved & commit)
@@ -1108,14 +1129,14 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
                 {
                     throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure to ask Keeper about a commit");
                 });
-                if (const auto sequence = commit.insert->resolve(*current->keeper))
+                if (const auto sequence = std::visit([&](auto & sent) { return sent->resolve(*current->keeper); }, commit.commit))
                 {
-                    LOG_INFO(log, "The insert of the part {} had succeeded with the log entry {}, although its reply was lost", uid, *sequence);
+                    LOG_INFO(log, "The commit of the part {} had succeeded with the log entry {}, although its reply was lost", uid, *sequence);
                     commit.attempt->setCommitted();
                 }
                 else
                 {
-                    LOG_INFO(log, "The part {} was not inserted, and this is final. Deleting its objects", uid);
+                    LOG_INFO(log, "The part {} was not committed, and this is final. Deleting its objects", uid);
                     auto part = takeLocalPart(uid);
                     commit.attempt->discard();
                     if (part)
@@ -1130,12 +1151,12 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
                 {
                     /// The evidence is gone, for example an entry of the log. So the position does not wait for it any more. If the log
                     /// has the entry after all, the part is read from its objects.
-                    tryLogCurrentException(log, fmt::format("Nobody can tell any more whether the part {} was inserted, so its objects stay", uid));
+                    tryLogCurrentException(log, fmt::format("Nobody can tell any more whether the part {} was committed, so its objects stay", uid));
                     if (auto part = takeLocalPart(uid))
                         storage.forgetPart(std::move(part));
                     continue;
                 }
-                tryLogCurrentException(log, fmt::format("Cannot find out yet whether the part {} was inserted", uid));
+                tryLogCurrentException(log, fmt::format("Cannot find out yet whether the part {} was committed", uid));
                 has_failed = true;
             }
         }
