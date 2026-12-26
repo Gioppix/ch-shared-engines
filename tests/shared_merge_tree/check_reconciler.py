@@ -480,7 +480,10 @@ class AuditTest(unittest.TestCase):
             "/t/format": "layout version: 1\n",
             "/t/recovery": "generation: 0\nstate: off\nposition: 0\n",
             "/t/members/r": f"epoch: {EPOCH}\nserver: {INC}\ntable uuid: {'d' * 32}\n",
-            f"/t/epochs/{EPOCH}": (f"replica: r\nserver: {INC}\nhost: host\nsupported layout: 1\ncreated: 1\n"),
+            f"/t/epochs/{EPOCH}": (
+                f"replica: r\nserver: {INC}\nhost: host\nsupported layout: 1\ncreated: 1\nsession timeout: 30000\n"
+            ),
+            f"/t/epochs/{EPOCH}/alive": b"",
             f"/t/epochs/{EPOCH}/position": "writes: 0\napplied: 0\nresolved: 1\t0\t0\t0\n",
             "/t/log/log-0000000001": (
                 f"type: insert\nepoch: {EPOCH}\nid: {UID}\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
@@ -526,7 +529,7 @@ class AuditTest(unittest.TestCase):
                 return SimpleNamespace(**(vars(stat) | {"czxid": zxid, "mzxid": zxid}))
             if path.startswith("/root/dropped_tables/"):
                 return SimpleNamespace(**(vars(stat) | {"czxid": 0, "mzxid": 0}))
-            if path == f"/t/epochs/{EPOCH}":
+            if path in (f"/t/epochs/{EPOCH}", f"/t/epochs/{EPOCH}/alive", f"/t/epochs/{EPOCH}/position"):
                 return SimpleNamespace(**(vars(stat) | {"czxid": 0, "mzxid": 0}))
             return later if path == late_join else stat
 
@@ -825,7 +828,7 @@ class AuditTest(unittest.TestCase):
         )
         # A later overlapping range must not obscure the first drop.
         self.nodes[head] = self.nodes[head].replace("type: empty", "type: drop") + "void: p\t0\t2\n"
-        ids = {epoch: 5, epoch + "/position": 5, closed: 28, token: 10, drop: 30, head: 50}
+        ids = {epoch: 5, epoch + "/position": 5, epoch + "/alive": 5, closed: 28, token: 10, drop: 30, head: 50}
         for author, birth in ((EPOCH, 3), (EPOCH, 5), (EPOCH, 40), (old, 28), (old, 29)):
             self.nodes[token] = f"name: p_1_1_0\nuid: {author}-i0\nblock: 1\n"
             self.assertEqual(self.audit(creation_ids=ids), (0, ""))
@@ -1204,6 +1207,41 @@ class AuditTest(unittest.TestCase):
         self.nodes[path] = f"server: {EPOCH}\n"
         self.assertIn("wrong active server", self.audit()[1])
 
+    def test_session_timeout(self):
+        path = f"/t/epochs/{EPOCH}"
+        prefix = self.nodes[path].removesuffix("session timeout: 30000\n")
+        for timeout in (1, 2147483647):
+            self.nodes[path] = prefix + f"session timeout: {timeout}\n"
+            self.assertEqual(self.audit(), (0, ""))
+        for value in ("", "0", "01", "-1", "2147483648", "1\nsession timeout: 1"):
+            self.nodes[path] = prefix + (f"session timeout: {value}\n" if value else "")
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.audit()
+
+    def test_data_directory(self):
+        path = f"/t/epochs/{EPOCH}"
+        original = self.nodes[path]
+        self.nodes[path] += f"data directory: {EPOCH}\n"
+        self.assertEqual(self.audit(), (0, ""))
+        for value in ("", "0" * 32, EPOCH.upper(), EPOCH[1:], EPOCH + "0", f"{EPOCH}\ndata directory: {INC}"):
+            self.nodes[path] = original + f"data directory: {value}\n"
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.audit()
+
+    def test_sign_of_life(self):
+        epoch = f"/t/epochs/{EPOCH}"
+        alive = epoch + "/alive"
+        self.assertEqual(self.audit(rewritten=alive, creation_ids={epoch: 1, epoch + "/position": 1}), (0, ""))
+        for child in ("alive", "position"):
+            with self.subTest(child=child), self.assertRaisesRegex(ValueError, "separate creation"):
+                self.audit(creation_ids={epoch + "/" + child: 2})
+            with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, "invalid epoch children"):
+                self.nodes.pop(epoch + "/" + child)
+                self.audit()
+        for extra in ({alive: b"x"}, {alive + "/extra": b""}, {epoch + "/other": b""}):
+            with patch.dict(self.nodes, extra), self.assertRaisesRegex(ValueError, "invalid"):
+                self.audit()
+
     def test_replica_invalid(self):
         for path, before, after in (
             ("/t/members/r", "d" * 32, "0" * 32),
@@ -1221,7 +1259,7 @@ class AuditTest(unittest.TestCase):
     def test_replica_lifetimes(self):
         epoch = f"/t/epochs/{EPOCH}"
         self.nodes[f"{epoch}/active"] = f"server: {INC}\n"
-        for path in ("/t/members/r", epoch, f"{epoch}/position", f"{epoch}/active"):
+        for path in ("/t/members/r", epoch, f"{epoch}/position", f"{epoch}/alive", f"{epoch}/active"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "lifetime"):
                 self.audit(inverted=path)
 
@@ -1250,6 +1288,7 @@ class AuditTest(unittest.TestCase):
     def test_replica_last_epoch(self):
         self.nodes.pop(f"/t/epochs/{EPOCH}")
         self.nodes.pop(f"/t/epochs/{EPOCH}/position")
+        self.nodes.pop(f"/t/epochs/{EPOCH}/alive")
         self.nodes[f"/t/closed_epochs/{EPOCH}"] = "created: 2\n"
         self.assertEqual(self.audit(), (0, ""))
         self.nodes["/t/members/r"] = self.nodes["/t/members/r"].replace(EPOCH, "c" * 32)
@@ -1504,17 +1543,19 @@ class AuditTest(unittest.TestCase):
         self.nodes["/t/cleaning"] = f"uid: {UID}\n"
         self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 3\nresolved: 2\t0\t0\t0\n"
         self.nodes[f"/t/epochs/{INC}"] = (
-            f"replica: s\nserver: {EPOCH}\nhost: host\nsupported layout: 1\ncreated: 1\n"
+            f"replica: s\nserver: {EPOCH}\nhost: host\nsupported layout: 1\ncreated: 1\nsession timeout: 30000\n"
         )
+        self.nodes[f"/t/epochs/{INC}/alive"] = b""
         self.nodes["/t/members/s"] = f"epoch: {INC}\nserver: {EPOCH}\ntable uuid: {'e' * 32}\n"
         position = f"/t/epochs/{INC}/position"
         self.nodes[position] = "writes: 0\napplied: -1\nresolved: 0\t0\t0\t0\n"
         self.assertIn("cleaning undrained", self.audit()[1])
-        self.assertEqual(self.audit(late_join=position), (0, ""))
+        joined = {f"/t/epochs/{INC}{child}": 2 for child in ("", "/alive", "/position")}
+        self.assertEqual(self.audit(creation_ids=joined), (0, ""))
         with patch.dict(self.nodes, {position: self.nodes[position].replace("applied: -1", "applied: 0")}):
-            self.assertIn("cleaning undrained", self.audit(late_join=position)[1])
+            self.assertIn("cleaning undrained", self.audit(creation_ids=joined)[1])
         self.nodes[position] += "in use: 2\n"
-        self.assertIn("cleaning undrained", self.audit(late_join=position)[1])
+        self.assertIn("cleaning undrained", self.audit(creation_ids=joined)[1])
 
     def test_gc_age(self):
         self.nodes.pop("/t/parts/p_1_1_1")
@@ -1632,8 +1673,9 @@ class AuditTest(unittest.TestCase):
         self.assertIn("log gap", self.audit()[1])
         self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 7\nresolved: 1\t0\t0\t0\n"
         self.nodes[f"/t/epochs/{INC}"] = (
-            f"replica: s\nserver: {EPOCH}\nhost: host\nsupported layout: 1\ncreated: 1\n"
+            f"replica: s\nserver: {EPOCH}\nhost: host\nsupported layout: 1\ncreated: 1\nsession timeout: 30000\n"
         )
+        self.nodes[f"/t/epochs/{INC}/alive"] = b""
         self.nodes["/t/members/s"] = f"epoch: {INC}\nserver: {EPOCH}\ntable uuid: {'e' * 32}\n"
         self.nodes[f"/t/epochs/{INC}/position"] = "writes: 0\napplied: -1\nresolved: 0\t0\t0\t0\n"
         self.assertEqual(self.audit(), (0, ""))
