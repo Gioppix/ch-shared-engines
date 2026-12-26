@@ -407,6 +407,80 @@ TEST(SharedMergeTreeRecords, CloneKinds)
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
 }
 
+TEST(SharedMergeTreeRecords, OwnerInventoryAcrossLogEntry)
+{
+    auto detach = checkFixture<LogEntry>(detach_record);
+    auto text = serializeRecord(detach);
+    const auto offset = text.find("\t2\t295\n");
+    ASSERT_NE(offset, String::npos);
+    for (const auto * changed : {"\t1\t295\n", "\t2\t294\n"})
+    {
+        auto malformed = text;
+        malformed.replace(offset, 7, changed);
+        EXPECT_THROW(parseRecord<LogEntry>(malformed), Exception);
+    }
+
+    auto & source = detach.removed.front();
+    source.own_blobs = 1;
+    EXPECT_THROW(serializeRecord(detach), Exception);
+    source.own_blobs = 2;
+    source.own_bytes = 294;
+    EXPECT_THROW(serializeRecord(detach), Exception);
+
+    auto merge = checkFixture<LogEntry>(merge_record);
+    Dependency shared{String(epoch) + "-i9", incarnation, 5, 400};
+    for (auto & part : merge.removed)
+        part.deps.push_back(shared);
+    text = serializeRecord(merge);
+    EXPECT_NO_THROW(parseRecord<LogEntry>(text));
+    auto & other = merge.removed.back().deps.front();
+    other.incarnation = String(32, 'f');
+    EXPECT_THROW(serializeRecord(merge), Exception);
+    text.replace(text.find(incarnation), 32, other.incarnation);
+    EXPECT_THROW(parseRecord<LogEntry>(text), Exception);
+    other = shared;
+    ++other.own_bytes;
+    EXPECT_THROW(serializeRecord(merge), Exception);
+}
+
+TEST(SharedMergeTreeRecords, NamesInDetachAndReplace)
+{
+    auto entry = checkFixture<LogEntry>(detach_record);
+    auto text = serializeRecord(entry);
+    text.replace(text.find("all_1_1_0"), 9, "all_2_2_0");
+    EXPECT_THROW(parseRecord<LogEntry>(text), Exception);
+    entry.removed.front().name = "all_2_2_0";
+    EXPECT_THROW(serializeRecord(entry), Exception);
+
+    auto first = entry.detached.front();
+    auto second = first;
+    second.uid = String(epoch) + "-c1";
+    second.name = "all_2_2_0";
+    entry.detached.push_back(second);
+    entry.removed.push_back({String(epoch) + "-m2", first.name, 0, 0, first.deps});
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+
+    entry.type = "replace";
+    entry.detached.clear();
+    entry.removed.clear();
+    entry.added = {{first, {}}, {second, {}}};
+    text = serializeRecord(entry);
+    EXPECT_NO_THROW(parseRecord<LogEntry>(text));
+    for (size_t pos = text.find(second.name); pos != String::npos; pos = text.find(second.name, pos + first.name.size()))
+        text.replace(pos, second.name.size(), first.name);
+    EXPECT_THROW(parseRecord<LogEntry>(text), Exception);
+    entry.added.back().part.name = first.name;
+    EXPECT_THROW(serializeRecord(entry), Exception);
+
+    /// Two different detached records may have the same original name.
+    entry.type = "drop";
+    entry.added.clear();
+    entry.void_ranges.clear();
+    second.name = first.name;
+    entry.removed = {first, second};
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+}
+
 TEST(SharedMergeTreeRecords, MergeWithOneHundredSources)
 {
     auto merge = checkFixture<LogEntry>(merge_record);
