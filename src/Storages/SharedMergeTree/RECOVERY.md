@@ -25,7 +25,7 @@ Keeper with three nodes survives the loss of one. This document is about losing 
 | A statement of the third row | 1 `PUT` and 1 `GET` before it returns |
 | A move between two tables | up to 2 deltas, 1 `op` object and 1 `GET` |
 | In the background | 1 `PUT` and 1 `GET` for each period with commits, a base now and then, and 1 `PUT` for each period and `<root>` (`alive`) |
-| Joining | 1 `LIST` and 1 `GET` |
+| Joining, and each new session of a process that writes deltas | 1 `LIST`, 1 `GET` for the newest delta or the head of the newest base |
 
 **The 30 s are a schedule, not a limit.** While object storage throttles or fails, the recovery position falls behind. The delay is shown in `system.replicas` and raises an alert. The log then grows, and beyond the limit of section 10 inserts are delayed and then rejected. The table setting `shared_merge_tree_insert_waits_for_recovery` (off by default) lets inserts wait for the position too, like the statements of the third row. Then every acknowledged insert comes back automatically, for the price of that row. A period of 0 turns recovery off for a table: then only the objects `table` and `end` are written, and neither statements nor cleaning wait.
 
@@ -37,7 +37,7 @@ Objects under `<disk prefix>/recovery/<incarnation>/`. None is ever rewritten, e
 |---|---|---|
 | `table` | `T`, `<root>`, `root id`, shards, creation time. This is the marker of section 4 | at `CREATE`, or by a recovery |
 | `delta-<generation>-<from>` | the log entries after `from`, as they are in Keeper, up to the head at that time. **Written once** | every period if there are new entries (`shared_merge_tree_recovery_period_seconds`, 30 by default), and by each statement of the third row above before it returns |
-| `base-<generation>-<position>-<id>` | state at `position`: schema, names of live parts, detached parts, removals not yet cleaned, unfinished mutations, tokens, epochs with their marks | when the deltas exceed a tenth of the live parts, or 1,000 objects |
+| `base-<generation>-<position>-<id>` | state at `position`: the `id` of the entry there, schema, names of live parts, detached parts, removals not yet cleaned, unfinished mutations, tokens, epochs with their marks | when the deltas exceed a tenth of the live parts, or 1,000 objects |
 | `segment-<id>` | records of up to 1,000 parts and the small metadata files of each | with a base. Reused while at least half of its parts live |
 | `predecessors` | all incarnations before this one. **Permanent** | by a recovery, before it copies anything |
 | `generation-<generation>` | how this generation ended: `closed` or `disabled`. **Written once, permanent** | by a recovery, or when recovery is turned off |
@@ -55,11 +55,21 @@ An insert that was discarded at or above the mark is not recorded, so recovery m
 
 Any replica may write a delta. Normally the holder of the cleaning lease does:
 
-1. Read `T/recovery` with its version. Write `delta-<generation>-<position>`, by a request that fails if the object exists. If it exists, another writer was faster: read it, compare the ids of its entries with the log in Keeper, and use its last position. One delta serves all statements whose entries it contains.
+1. Read `T/recovery` with its version. Write `delta-<generation>-<position>`, by a request that fails if the object exists. If it exists, another writer was faster: read it, compare it with the log as described below, and use its last position. One delta serves all statements whose entries it contains.
 2. **Look** for `generation-<generation>`. If it says `closed`, somebody is recovering this incarnation: create `T/replaced`, see below, and stop.
 3. One multi: check `table-<incarnation>`, and set `T/recovery` to the last position of the delta at the version from step 1.
 
-**There is only one chain.** What follows a position is decided by one object, like every other question here. If Keeper loses entries and gives their numbers to new ones, the old and the new history cannot stand next to each other: the writer finds the old delta, sees ids that Keeper does not have, and knows that **Keeper went back in time**. Every join and every new holder of the lease checks this too. It lists the deltas, reads the newest one, and compares the id of its last entry with the log. This works even if no process remembers anything, as far as the lost entries had reached a delta. The table then stays readonly and has to be recovered. A delta may be deleted when a newer base exists, because nobody reads the chain before the newest base any more.
+**There is only one chain.** What follows a position is decided by one object, like every other question here. But deltas are deleted one day, so the chain needs a floor that is never missing: **the newest base**. A base contains its position and the `id` of the entry there, and an older base or delta is deleted only after a newer base is durable. So a chain always starts at the newest base that counts, and goes from delta to delta. **Deltas that start below that base are ignored by everybody**, also if a delayed request writes one again after it was deleted.
+
+**The end of the chain is compared with Keeper**, by every process in every new session before it writes a delta, and by every join. `T/recovery` therefore also contains the `id` of the entry at its position, set by the same multi. With the end of the chain at position `P` and the one in `T/recovery` at `K`:
+
+| | Meaning | Action |
+|---|---|---|
+| `K = P`, same `id` | normal | go on |
+| `K < P` | a writer stopped after its delta, or Keeper went back in time | the entries after `K` up to `P` cannot have been trimmed. If all are in the log with the ids of the deltas, set `T/recovery` to `P`. If one is missing or different, or if they are in no delta because the base is newer than `K`, Keeper went back |
+| anything else | the two do not belong together | as if Keeper went back |
+
+If Keeper went back in time, the table stays readonly and has to be recovered. So the old and the new history can never stand next to each other, and the difference is noticed even if no process remembers anything, as far as the lost entries had reached a delta. Entries that were trimmed are never needed for this.
 
 **`T/replaced`: the whole table stops, not only one replica.** The replica that finds `closed` creates this node, which is never removed. While recovery is on, **every commit checks that it does not exist**, except `DROP TABLE`. That is one more check in the multi and no request. All replicas watch it and become readonly. If no look has succeeded for ten periods, because object storage does not answer, commits are refused as well until one does. So an insert that the old side still acknowledges after `closed` was written is at most ten periods late, normally one. The table can still be read there, so the operator can copy these rows.
 
@@ -237,7 +247,7 @@ Whatever a stalled old writer puts under `recovery/<incarnation>/` later, the si
 - **`CREATE TABLE` over lost data.** When `T` does not exist, `CREATE` lists the index by path in object storage. For each incarnation with this path it **follows `end` to the last successor**, also if that one was not in the list. If the last one says `dropped`, it is no obstacle. If it has no `end`, the table can be recovered or lives under another Keeper: `CREATE` throws and names the statement above. If an object that has to exist is missing or cannot be read, it throws as well.
 
   Following the successor is needed because a recovery hands the path over in two steps: first the index entry of the new incarnation, then the decision. Whoever has listed the index before the first step and reads the decision after the second would otherwise see neither. The search in step 1 of a recovery and `system.shared_merge_tree_recoverable` use the same function. With `{uuid}` in the path a new table has another path, so this cannot help. `system.shared_merge_tree_recoverable` lists everything that can be recovered on a disk, and lost attempts separately.
-- **Keeper restored from an old snapshot.** The core notices this while a process remembers (section 8). In addition, every join compares the chain of deltas with the log, which works also if all processes were restarted (see "What is written"). Only a loss of entries that had not reached a delta stays unnoticed then, normally those of the last period. So the runbook says: after restoring a snapshot, always recover from object storage.
+- **Keeper restored from an old snapshot.** The core notices this while a process remembers (section 8). In addition, every join and every new session compares the end of the chain with Keeper, which works also if all processes were restarted (see "What is written"). Only a loss of entries that had not reached a delta stays unnoticed then, normally those of the last period. So the runbook says: after restoring a snapshot, always recover from object storage.
 - **A recovery by mistake.** See "Is the old side alive?" in step 1.
 
 ## Joining with many parts
@@ -267,7 +277,7 @@ A joining replica may read `segment` objects instead of single parts: list the n
 | I27 | Completeness: each acknowledged insert that is not in the state, and whose rows no acknowledged statement removed, is offered. |
 | I28 | After recovery, a move between two tables with recovery has happened in both or in neither. An acknowledged move has happened in both. |
 | I31 | A worker deletes a blob or releases a reference only if the chain of `end` leads to its own root. The only exception are references that an unpublished attempt has prepared, removed together with their record while the attempt is given up. At any time at most one root has this right for a blob, and it can always be proven from permanent objects. |
-| I33 | A chain of deltas has at most one continuation at each position, and all its entries were in the log of this Keeper when they were written. |
+| I33 | The chain that starts at the newest base that counts has at most one continuation at each position. If Keeper does not have the history that this chain describes, no process writes a delta or a base, or deletes anything. |
 | I34 | After `T/replaced` exists, nothing but `DROP TABLE` commits in this incarnation. |
 | I32 | The tree of a recovery equals the base in `start` when it is published. |
 
@@ -281,7 +291,7 @@ A joining replica may read `segment` objects instead of single parts: list the n
 | 4, 20 | while recovery is on, an insert writes `insert_tokens.txt` into the part, and a manifest if the part has several objects |
 | 6 | while recovery is on, every commit except `DROP TABLE` checks that `T/replaced` does not exist |
 | 17 | M15 is marked **Model**: the models of the write-once objects, of several losses and of who may delete have to pass before it is merged |
-| 5 | `T/recovery` gets the states `starting`, `on` and `stopping` |
+| 5 | `T/recovery` gets the states `starting`, `on` and `stopping`, and the key `id` of the entry at its position. Both belong to the feature in `T/format` |
 | 7, `MOVE PARTITION TO TABLE` | allowed if both tables are `off` or `on`, with an `op` object if both are `on` |
 | 7, `DROP TABLE` | two steps directly after the first multi, see below |
 | 10 | an entry is drained only at or below the recovery position. The one function that deletes blobs and releases references follows `end` |
