@@ -52,6 +52,7 @@ echo "-- the dropped replica stays readonly, and can be created again"
 sql "ATTACH TABLE r2"
 replicas
 expect TABLE_IS_READ_ONLY sql "SELECT count() FROM r2"
+sql "SELECT name, total_rows FROM system.tables WHERE database = currentDatabase() ORDER BY name"
 sql "DROP TABLE r2 SYNC"
 create r2 2
 replicas

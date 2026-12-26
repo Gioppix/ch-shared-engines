@@ -13,10 +13,11 @@
 0	1	1
 -- the default path contains the UUID of the table
 0	1
--- CREATE fails after it has joined, and is repeated
+-- CREATE fails after the epoch was created, and is repeated
 (FAULT_INJECTED)
 0
 1
+0
 0	1	1
 -- CREATE finishes an interrupted drop
 0	1	1

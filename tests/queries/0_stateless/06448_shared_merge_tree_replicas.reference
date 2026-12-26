@@ -8,6 +8,8 @@ r1	0	1	1
 r1	0	1	1	
 r2	1	0	0	The name 2 was removed from the table at /clickhouse/tables/default/t. To join again, drop this table and create it again. No data is copied
 (TABLE_IS_READ_ONLY)
+r1	0
+r2	0
 r1	0	2	2	
 r2	0	2	2	
 -- the table was dropped while a replica was detached

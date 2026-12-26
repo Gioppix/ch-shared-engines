@@ -72,12 +72,15 @@ sql "CREATE TABLE t UUID '$uuid' (k UInt64) ENGINE = SharedMergeTree ORDER BY k 
 sql "SELECT is_readonly, position(zookeeper_path, '$uuid') > 0 FROM system.replicas WHERE database = currentDatabase()"
 sql "DROP TABLE t SYNC"
 
-echo "-- CREATE fails after it has joined, and is repeated"
+echo "-- CREATE fails after the epoch was created, and is repeated"
 uuid=$(sql "SELECT generateUUIDv4()")
 sql "SYSTEM ENABLE FAILPOINT smt_create_table_throw_after_join"
 expect FAULT_INJECTED create t "$path/repeated" 1 "$uuid"
 sql "SELECT count() FROM system.tables WHERE database = currentDatabase()"
 sql "SELECT name FROM system.zookeeper WHERE path = '$path/repeated/members'"
+# The name must not look connected, or another table could never take it while this server runs.
+sql "SELECT count() FROM system.zookeeper WHERE name = 'active' AND path IN (
+    SELECT concat('$path/repeated/epochs/', name) FROM system.zookeeper WHERE path = '$path/repeated/epochs')"
 create t "$path/repeated" 1 "$uuid"
 sql "SELECT is_readonly, total_replicas, active_replicas FROM system.replicas WHERE database = currentDatabase()"
 sql "DROP TABLE t SYNC"

@@ -211,11 +211,6 @@ void SharedMergeTreeSession::create(const Definition & definition, const ZooKeep
         }
         throw;
     }
-
-    fiu_do_on(FailPoints::smt_create_table_throw_after_join,
-    {
-        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure after the replica has joined");
-    });
 }
 
 void SharedMergeTreeSession::resolve(
@@ -434,6 +429,11 @@ void SharedMergeTreeSession::join(
     keeper->multi({
         table->checkEpoch(result->epoch),
         zkutil::makeSetRequest(table->positionPath(epoch), serializeRecord(position), 0)});
+
+    fiu_do_on(FailPoints::smt_create_table_throw_after_join,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure after the epoch of the replica was created");
+    });
 
     success = true;
     setJoined(std::move(result));
