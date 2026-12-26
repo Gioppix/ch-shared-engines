@@ -66,7 +66,10 @@ protected:
         table.createTable(*zk, create, creation);
         for (size_t i = 1; i <= 3; ++i)
         {
-            const Replica owner{epochOf(i), epochOf(i), epochOf(i), {}};
+            Replica owner;
+            owner.epoch = epochOf(i);
+            owner.server = epochOf(i);
+            owner.table_uuid = epochOf(i);
             const auto epoch = table.join(
                 *zk, owner, {fmt::format("r{}", i), owner.server, "localhost", 1, {}, 1, 30000, {}, {}}, SharedMergeTreeKeeper::JoinMode::Create);
             if (i == 1)
