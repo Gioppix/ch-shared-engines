@@ -174,7 +174,8 @@ void checkCreateResult(Error code, const Requests & ops, const Responses & respo
 /// `tryMulti` throws on `ZOUTOFMEMORY`. Keep the actual session even if
 /// an injected fault disconnects the client before the caller sees it.
 Error tryWrite(
-    zkutil::ZooKeeper & keeper, const Requests & ops, Responses & responses, ZooKeeperWithFaultInjection * client = nullptr)
+    zkutil::ZooKeeper & keeper, const Requests & ops, Responses & responses, ZooKeeperWithFaultInjection * client = nullptr,
+    SharedMergeTreeKeeperBackoff::Write write = SharedMergeTreeKeeperBackoff::Write::Growing)
 {
     try
     {
@@ -185,7 +186,7 @@ Error tryWrite(
         if (e.code == Error::ZOUTOFMEMORY)
         {
             LockMemoryExceptionInThread lock(VariableContext::Global);
-            SharedMergeTreeKeeperBackoff::get(keeper)->reportIfRefused(e.code);
+            SharedMergeTreeKeeperBackoff::get(keeper)->reportIfRefused(write, e.code);
         }
         throw;
     }
@@ -244,14 +245,14 @@ void closeEpoch(
 {
     if (close.type != "close epoch" || close.closed != epoch)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected a log entry closing epoch {}", epoch);
-    if (observation && (remove_active || observation->member_cversion == -1 || observation->alive_version == -1))
+    if (observation && (remove_active || observation->epoch_cversion == -1 || observation->alive_version == -1))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid observation of epoch {}", epoch);
 
     const auto path = joinZooKeeperPath(table, "epochs", epoch);
     /// A reconnect changes the child version even if the session has already
     /// expired again. Check the version of `alive` directly as well, without
     /// relying on a set to change the child version of its parent.
-    ops.emplace_back(checkIdentity(path, czxid, -1, observation ? observation->member_cversion : -1));
+    ops.emplace_back(checkIdentity(path, czxid, -1, observation ? observation->epoch_cversion : -1));
     /// Leave another process's liveness node alone. If it reconnects, removing its
     /// epoch will fail with `ZNOTEMPTY` and abort this entire multi.
     if (remove_active)
@@ -879,7 +880,7 @@ bool SharedMergeTreeKeeper::signalLife(zkutil::ZooKeeper & keeper, const JoinedE
     /// its soft limit. Report a refusal from an older Keeper as usual.
     Requests ops{checkEpoch(joined), makeSetRequest(alivePath(joined.epoch), "", -1)};
     Responses responses;
-    auto code = tryWrite(keeper, ops, responses);
+    auto code = tryWrite(keeper, ops, responses, nullptr, SharedMergeTreeKeeperBackoff::Write::SignOfLife);
     if ((code == Error::ZNONODE || code == Error::ZBADVERSION) && zkutil::getFailedOpIndex(code, responses) == 0)
         return false;
     zkutil::KeeperMultiException::check(code, ops, responses);
@@ -1059,11 +1060,12 @@ SharedMergeTreeKeeper::DropResult SharedMergeTreeKeeper::dropReplica(
 }
 
 SharedMergeTreeKeeper::RemoveResult SharedMergeTreeKeeper::removeMember(
-    zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch, const LogEntry & close, const JoinedEpoch * author) const
+    zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch, const LogEntry & close, const JoinedEpoch * author,
+    std::optional<Observation> observation) const
 {
     if (expected_epoch.empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Missing expected epoch of replica {}", replica);
-    return leave(keeper, replica, expected_epoch, close, nullptr, author).status;
+    return leave(keeper, replica, expected_epoch, close, nullptr, author, DropAuthor::FreshEpoch, observation).status;
 }
 
 SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
@@ -1152,7 +1154,7 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
             ops.emplace_back(makeCheckRequest(epochPath(close.epoch), -1, true));
             closeFreshAuthor(ops, tablePath(), close);
         }
-        if (owner && !may_remove_active && !observation)
+        if (!may_remove_active && !observation)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "No confirmed inactivity for replica {}", replica);
         closeEpoch(ops, tablePath(), current.epoch, state.czxid, close, may_remove_active && state.active,
                    may_remove_active ? std::nullopt : observation);

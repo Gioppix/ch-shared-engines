@@ -119,7 +119,8 @@ public:
     void leave(const std::function<void()> & check_cancelled);
 
     /// For `SYSTEM DROP REPLICA`: removes the name of another replica that is gone for good. It never drops the table.
-    /// Returns false if there is no such name, and throws if that replica is connected.
+    /// Returns false if there is no such name, and throws if that replica is alive. If its epoch was not closed, this takes
+    /// longer than the timeout of its session.
     bool removeMember(const String & replica, const std::function<void()> & check_cancelled);
 
     JoinedPtr tryGetJoined() const;

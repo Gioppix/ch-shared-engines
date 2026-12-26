@@ -138,7 +138,7 @@ public:
         Int64 epoch_czxid;
     };
 
-    /// The owner and observer use the timeout stored in the epoch record,
+    /// Both timeouts are the ones that Keeper has granted. The one of the owner is stored in the epoch record,
     /// even if the owner reconnects with a different session timeout.
     static UInt64 signPeriodMs(UInt64 owner_timeout_ms);
     static UInt64 observationTimeoutMs(UInt64 observer_timeout_ms, UInt64 owner_timeout_ms);
@@ -146,7 +146,7 @@ public:
     /// Read together before waiting for a replica without an `active` node.
     struct Observation
     {
-        Int32 member_cversion;
+        Int32 epoch_cversion;
         Int32 alive_version;
         bool operator==(const Observation &) const = default;
     };
@@ -246,9 +246,11 @@ public:
 
     /// `SYSTEM DROP REPLICA` never drops the table. Without a joined author,
     /// the entry uses a fresh epoch which is proven closed by the same multi.
+    /// An open epoch without `active` needs the observation from the start of the wait.
     RemoveResult removeMember(
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
-        const SharedMergeTree::LogEntry & close, const JoinedEpoch * author = nullptr) const;
+        const SharedMergeTree::LogEntry & close, const JoinedEpoch * author = nullptr,
+        std::optional<Observation> observation = {}) const;
 
     const String & tablePath() const
     {
