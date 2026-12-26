@@ -18,7 +18,7 @@ void checkName(std::string_view value)
 
 String unescape(std::string_view value)
 {
-    if (value.find_first_of("\b\f\r\0\\'", 0, 6) == std::string_view::npos)
+    if (value.find_first_of("\b\f\r\t\n\0\\'", 0, 8) == std::string_view::npos)
         return String(value);
 
     /// The general TSV reader also accepts e.g. a null marker as an empty string.

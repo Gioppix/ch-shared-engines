@@ -21,7 +21,9 @@ void checkShards(UInt64 shards)
     require(shards >= 1 && shards <= 256, "shards");
 }
 
-void checkPath(std::string_view path)
+}
+
+void checkKeeperPath(std::string_view path)
 {
     require(path.starts_with('/') && !path.ends_with('/'), "Keeper path");
     while (!path.empty())
@@ -33,8 +35,6 @@ void checkPath(std::string_view path)
             break;
         path.remove_prefix(end);
     }
-}
-
 }
 
 AttemptID AttemptID::parse(std::string_view text)
@@ -78,7 +78,7 @@ template <> struct Codec<TableMarker>
         io.field("root id", r.root_id);
         io.field("shards", r.shards);
         checkUUID(r.incarnation);
-        checkPath(r.root);
+        checkKeeperPath(r.root);
         checkUUID(r.root_id);
         checkShards(r.shards);
     }
@@ -96,7 +96,7 @@ template <> struct Codec<RegistryEntry>
         io.field("bucket", r.bucket);
         io.field("prefix", r.prefix);
         io.field("shards", r.shards);
-        checkPath(r.table_path);
+        checkKeeperPath(r.table_path);
         checkUUID(r.incarnation);
         checkUUID(r.root_id);
         checkShards(r.shards);
@@ -115,8 +115,8 @@ template <> struct Codec<TableObject>
         io.field("shards", r.shards);
         io.field("created", r.created);
         checkUUID(r.incarnation);
-        checkPath(r.table_path);
-        checkPath(r.root);
+        checkKeeperPath(r.table_path);
+        checkKeeperPath(r.root);
         checkUUID(r.root_id);
         checkShards(r.shards);
     }
@@ -256,7 +256,7 @@ template <> struct Codec<Reference>
         io.field("own blobs", r.own_blobs);
         io.field("own bytes", r.own_bytes);
         checkUUID(r.incarnation);
-        checkPath(r.table_path);
+        checkKeeperPath(r.table_path);
         require(r.own_blobs != 0, "own blobs");
     }
 };

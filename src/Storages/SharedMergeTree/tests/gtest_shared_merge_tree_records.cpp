@@ -210,6 +210,7 @@ TEST(SharedMergeTreeRecords, PackedPart)
         EXPECT_THROW(parseRecord<PartRecord>(malformed), Exception) << to;
     };
     reject("01fe", "01FE");
+    reject("minmax_y.idx", "minmax_x.idx");
     reject("0100ab00", "0100ab0");
     reject("ABCDEF", "abcdef");
     reject("packed\nhead", "new\nhead");
@@ -228,6 +229,23 @@ TEST(SharedMergeTreeRecords, PackedPart)
     part.blobs[1].key.back() = '2';
     EXPECT_EQ(parseRecord<PartRecord>(serializeRecord(part)).own_blobs, 3);
     EXPECT_THROW(parseRecord<PartRecord>(text + "small files: data\n"), Exception);
+}
+
+TEST(SharedMergeTreeRecords, BlobLocation)
+{
+    auto part = checkFixture<PartRecord>(packed_record);
+    EXPECT_NO_THROW(part.checkOwnKeys(incarnation, 16));
+    EXPECT_THROW(part.checkOwnKeys(String(32, 'f'), 16), Exception);
+    EXPECT_THROW(part.checkOwnKeys(incarnation, 1), Exception);
+    auto full = checkFixture<PartRecord>(full_record);
+    auto manifest = checkFixture<Manifest>(manifest_record);
+    auto clone = checkFixture<PartRecord>(clone_record);
+    EXPECT_NO_THROW(full.checkOwnKeys(incarnation, 16, &manifest));
+    EXPECT_NO_THROW(clone.checkOwnKeys(String(32, 'f'), 1, &manifest));
+    manifest.blobs.front().key[0] = 'a';
+    EXPECT_THROW(full.checkOwnKeys(incarnation, 16, &manifest), Exception);
+    full.manifest->key[0] = 'a';
+    EXPECT_THROW(full.checkOwnKeys(incarnation, 16), Exception);
 }
 
 TEST(SharedMergeTreeRecords, ManifestAndClone)
@@ -337,6 +355,7 @@ TEST(SharedMergeTreeRecords, RejectInvalidChanges)
     };
     reject("type: insert", "type: unknown");
     reject("type: insert", "type: empty");
+    reject("type: insert", "type: attach");
     reject("add: 2", "add: 3");
     reject("uid: ", "format version: 1\nuid: ");
     reject("epoch: 0", "epoch: 1");
@@ -348,12 +367,44 @@ TEST(SharedMergeTreeRecords, RejectInvalidChanges)
     EXPECT_THROW(parseRecord<LogEntry>(text + "remove: a\tbad\t0\t0\n"), Exception);
     EXPECT_THROW(parseRecord<LogEntry>(text + "columns: data\n"), Exception);
 
+    auto label = text;
+    label.insert(label.find("add: ") + 5, "a\t");
+    label.insert(label.find("name: ") + 6, "a\\t");
+    EXPECT_THROW(parseRecord<LogEntry>(label), Exception);
+
     auto detach = serializeRecord(checkFixture<LogEntry>(detach_record));
     detach.insert(detach.find("own bytes: "), "small files: data\n");
     EXPECT_THROW(parseRecord<LogEntry>(detach), Exception);
     auto merge = checkFixture<LogEntry>(merge_record);
     merge.removed.push_back(merge.removed.front());
     EXPECT_THROW(serializeRecord(merge), Exception);
+}
+
+TEST(SharedMergeTreeRecords, CloneKinds)
+{
+    auto entry = checkFixture<LogEntry>(detach_record);
+    auto clone = entry.detached.front();
+    entry.detached.front().uid = String(epoch) + "-m0";
+    EXPECT_THROW(serializeRecord(entry), Exception);
+    entry.detached.clear();
+    entry.void_ranges.clear();
+    entry.removed.clear();
+    entry.type = "drop";
+    EXPECT_THROW(serializeRecord(entry), Exception);
+    entry.type = "replace";
+    entry.added.push_back({clone, {}});
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+    entry.added.front().part.uid = String(epoch) + "-m0";
+    EXPECT_THROW(serializeRecord(entry), Exception);
+    entry.type = "move in";
+    entry.cross = CrossTableMove{entry.id, incarnation};
+    EXPECT_THROW(serializeRecord(entry), Exception);
+    entry.added.front().part = clone;
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+    entry.type = "attach";
+    entry.cross.reset();
+    entry.id = clone.uid;
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
 }
 
 TEST(SharedMergeTreeRecords, MergeWithOneHundredSources)

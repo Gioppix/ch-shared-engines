@@ -142,8 +142,8 @@ void checkOwners(const PartRecord & part, const VectorWithMemoryTracking<Blob> *
         }
     }
     require(part.storage != "packed" || has_packed, "data.packed");
-    const auto & own = owners.at(part.uid);
-    require(own.numbers.size() < own.count || own.bytes == 0, "own bytes");
+    for (const auto & [_, owner] : owners)
+        require(owner.numbers.size() < owner.count || owner.bytes == 0, "own bytes");
     for (const auto & dep : part.deps)
         require(!owners.at(dep.uid).numbers.empty(), "unused dependency");
 }
@@ -238,6 +238,9 @@ template <> struct Codec<PartRecord>
 
         checkRemovedPart(r);
         require(r.partition || r.minmax.empty(), "partition");
+        UnorderedSetWithMemoryTracking<std::string_view> minmax_paths;
+        for (const auto & file : r.minmax)
+            require(minmax_paths.emplace(file.path).second, "duplicate minmax");
         require(r.checksum.size() == 32 && r.checksum.find_first_not_of("0123456789ABCDEF") == String::npos, "checksum");
         require(r.storage == "full" || r.storage == "packed", "storage");
         require(r.metadata_end <= r.index_end && (r.storage == "packed" || r.index_end == 0), "head");
@@ -251,6 +254,21 @@ void PartRecord::checkManifest(const Manifest & contents) const
 {
     require(manifest && contents.uid == parseKey(manifest->key).uid, "manifest owner");
     checkOwners(*this, &contents.blobs);
+}
+
+void PartRecord::checkOwnKeys(std::string_view incarnation, UInt64 shards, const Manifest * contents) const
+{
+    auto id = AttemptID::parse(uid);
+    auto check = [&](std::string_view key)
+    {
+        auto parsed = parseKey(key);
+        if (parsed.uid == uid)
+            require(key == id.blobKey(incarnation, shards, parsed.number), "blob location");
+    };
+    if (manifest)
+        check(manifest->key);
+    for (const auto & blob : contents ? contents->blobs : blobs)
+        check(blob.key);
 }
 
 void RecordIO::readNested(std::string_view text, PartRecord & part, std::optional<String> * small_files)
