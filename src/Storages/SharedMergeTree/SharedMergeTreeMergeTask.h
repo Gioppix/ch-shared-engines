@@ -81,6 +81,7 @@ private:
     };
 
     void prepare();
+    void keepSmallFiles();
     /// Takes the finished part from the merge. If it has no rows, there is no new part.
     void finishPart();
     /// A merge that has lost rows because of a mistake must not look like one that was allowed to remove them.
@@ -137,6 +138,7 @@ private:
 
     /// Without it, all rows of all sources are expired, so nothing has to be read.
     MergeTaskPtr merge_task;
+    bool keeps_small_files = false;
     bool drops_all_rows = false;
     /// Without it, the merge has left no rows. Then its entry only removes the sources.
     MergeTreeData::MutableDataPartPtr new_part;

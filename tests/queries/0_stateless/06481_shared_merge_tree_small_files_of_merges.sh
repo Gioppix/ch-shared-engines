@@ -7,7 +7,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/../shell_config.sh
 
 # A merge writes the files that are read to open its part into the log entry, like an insert. So the other replicas open the part
-# without a request to object storage. A part with full storage has a manifest instead, which lists its files.
+# without a request to object storage. A part with full storage has a manifest instead, which lists its files. The marks of the first
+# column are not in it, and a wide part reads them for its index granularity. So it needs one request, and two without the manifest.
 # The tables are not dropped at the end: the merge gate checks the objects after the test.
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
@@ -45,7 +46,7 @@ merge full "$full, min_bytes_for_wide_part = 0"
 merge disabled "$packed, min_bytes_for_wide_part = '1T', shared_merge_tree_max_bytes_of_small_files_in_log = 0"
 merge disabled_full "$full, min_bytes_for_wide_part = 0, shared_merge_tree_max_bytes_of_small_files_in_log = 0"
 
-echo "-- type and storage of the part, small files in the entry of the merge, whether the other replica needed requests to open the part"
+echo "-- type and storage of the part, small files in the entry of the merge, requests of the other replica to open the part"
 sql "SYSTEM FLUSH LOGS part_log"
 for table in compact wide full disabled disabled_full; do
     sql "
@@ -53,7 +54,7 @@ for table in compact wide full disabled disabled_full; do
         SELECT '$table', any(part_type),
             (SELECT part_storage_type FROM system.parts WHERE database = currentDatabase() AND table = '${table}2' AND active),
             (SELECT countIf(value LIKE '%type: merge%' AND value LIKE '%\nsmall files: %') FROM system.zookeeper WHERE path = '$path/$table/log'),
-            count(), sum(ProfileEvents['S3GetObject']) > 0
+            count(), sum(ProfileEvents['S3GetObject'])
         FROM system.part_log
         WHERE database = currentDatabase() AND table = '${table}2' AND event_type = 'DownloadPart' AND part_name = merged"
 done
