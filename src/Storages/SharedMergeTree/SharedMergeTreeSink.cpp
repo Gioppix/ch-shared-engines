@@ -42,7 +42,6 @@ namespace MergeTreeSetting
 namespace FailPoints
 {
     extern const char smt_insert_pause_before_commit[];
-    extern const char smt_insert_pause_after_commit[];
     extern const char smt_insert_memory_limit_after_commit[];
     extern const char smt_keep_unknown_outcome[];
 }
@@ -297,7 +296,6 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     /// Throws only if nothing was sent.
     auto result = insert->send(entry, storage.updater->pinFloor());
     may_be_committed = insert->mayBeCommitted();
-    FailPointInjection::pauseFailPoint(FailPoints::smt_insert_pause_after_commit);
     fiu_do_on(FailPoints::smt_insert_memory_limit_after_commit, { CurrentMemoryTracker::injectFault(); });
 
     std::exception_ptr send_error;

@@ -71,6 +71,8 @@ sql "OPTIMIZE TABLE r2 SETTINGS optimize_throw_if_noop = 1"
 last=$(sql "SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$path/log'")
 sql "SYSTEM SYNC REPLICA r1"
 wait_for_position 1 "$last" "['$merge']"
+# Removed parts leave the memory when the position is written.
+wait_for_position 2 "$last" "[]"
 show_parts
 
 echo "-- the query has ended"
