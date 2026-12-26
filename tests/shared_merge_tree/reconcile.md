@@ -39,7 +39,15 @@ The fixture writes synthetic records, deletes objects and injects inconsistent m
 - **Exit 1.** At least one violation was found. Examples include a missing object, a size mismatch, a stale reference, a log gap above the lowest required position, conflicting part records or an unknown epoch. Missing data never gets a grace period.
 - **Exit 2.** The inventory could not be established. Examples include an unsupported layout, malformed record, unfinished drop, missing node or a changed inventory. Preserve the failure and rerun after resolving its cause. Both nonzero statuses must fail the test.
 
-An incarnation outside both registries that still has an S3 `table` object fails the audit. Only cases that deliberately leave an interrupted creation may use `--allow-waiting`. This prints `waiting` and excludes that incarnation's data from reconciliation. Both waiting and dropped incarnations fail if either `table-<incarnation>` or `dropping-<incarnation>` exists in Keeper. A new incarnation can use the same path. A missing epoch of a registered table fails even if the object is new. The checker recognizes individual and compacted closure records.
+An interrupted `CREATE` can leave a single S3 `table` object outside both registries. If its root id matches and there are no other objects under this incarnation, the checker prints `unfinished CREATE`. This is informational. A different root id or additional objects make the incarnation `waiting`, which fails the audit. Only cases that deliberately leave such data may use `--allow-waiting`. This excludes the waiting incarnation's data from reconciliation. Unregistered and dropped incarnations fail if either `table-<incarnation>` or `dropping-<incarnation>` exists in Keeper. A new incarnation can use the same path.
+
+The checker lists `<root>/creating`. Each fence must be an empty ephemeral node named `create-<number>` with the padding used for sequential nodes. An inventory alone cannot tell whether Keeper assigned that name or the client chose it.
+
+An `unfinished CREATE` notice may persist across audits. Time alone never makes it safe to remove a marker left after a lost reply. The same final inventory can result from removing the registry entry too soon at the end of a drop. To distinguish these cases, observe the order of deletions during the test.
+
+An object of a registered table must come from a known epoch, even if the object is new. Each retained log entry also needs an open or proven closed author. Entry zero has a fresh, closed author and its first fence id. A `close epoch` entry additionally requires proof that its target is closed. The checker recognizes both individual and compacted closure records.
+
+An epoch can close itself. A retained closure rules out later entries by that author and a second closure of the same epoch, even across a gap in the retained log. A closure proof by itself cannot establish this order. The author of entry zero never joins and cannot appear in `members`.
 
 With a positive `--gc-seconds`, the checker also reports objects of unreferenced retired parts and drained removals whose Keeper record is older than the window. An open epoch at `applied: -1` prevents draining. A removal must be applied by every open epoch and absent from every `in use` list. A reference or pin may have gone away recently, so this check can flag a slow test that has just released its last reader. Give the cleaner a full interval after releasing readers before testing for delayed reclamation. Establishing eventual progress requires repeated observations.
 
@@ -47,7 +55,31 @@ A join can start after a cleaner has already recorded a removal in `cleaning`. T
 
 The checker reads `<root>/tables`, `<root>/dropped_tables` and `T/members`. Each open epoch must match exactly one registration by replica name and server UUID. The names `dropped` and `replicas` are reserved. A registered replica can retain its last closed epoch. A closed epoch need not have a registration, and a table can have no replicas. The checker requires a nonzero table UUID but cannot compare it with a local table that may no longer exist.
 
+The checker rejects overlapping live table and registry paths. It also checks for components reserved by the protocol and for children called `replicas` or `dropped` directly under a live table or the registry root. These names can cause an older server to treat the directory as a `ReplicatedMergeTree` table. The checker does not scan unrelated ancestors or other engines' directories.
+
 The registration, epoch and position must persist across session expiry. If `active` exists it must be ephemeral and name the same server. The checker verifies the session owner field on the same read as the record. A server may support a newer layout or extra features while the table still uses layout 1.
+
+Each live part needs its partition parents. The partition lists under `jobs` and `block_numbers` must match, even for empty partitions. Their corresponding nodes must have the same creation transaction id and the jobs parent must have empty data. These checks detect a missing parent or a separate recreation. They cannot detect simultaneous replacement of both nodes.
+
+The checker reads ephemeral merge and mutation jobs in `jobs/<partition>`. It checks the fence and output identifiers and compares the inputs with the target, both in a job and in a retained log entry. A merge consumes one or more disjoint parts in block order in one partition, keeps the two outer endpoints, raises the level and preserves or raises the mutation version. A mutation consumes one part, preserves its blocks and level and raises the mutation version. A job may lose its inputs before it commits. The checker cannot establish that the selector considered every competing operation.
+
+An insert adds one block at level 0 or 1. A lightweight update adds one patch block at level 0. Its mutation suffix is the nonzero block number of the update in the original partition. These names stay with their uids through removal and retirement, even after the original addition leaves the log.
+
+An attach, replacement or move into a table gives each added regular part a single block with no mutation suffix. The audit checks this shape for live clones and removals from the live set. A detach pairs distinct source names with clones in order. A detached part keeps its original name even in retirement, so it may span several blocks or have a mutation suffix.
+
+The prefix `patch-` identifies a patch part. In every part record, including removal and retirement summaries, a uid of kind `u` requires this prefix and kind `i` excludes it. A merge or mutation (`m`) may produce either kind of part. A detached part cannot be a patch. Only recovery can give a patch a new uid of kind `c`, and this audit requires recovery to be off.
+
+Each list of closed epochs, cleaned identifiers, features, job inputs, pinned entries, tokens or forgotten mutations must have distinct members in its own record. Void ranges can repeat or overlap. Extension keys must match `x-[a-z0-9]([a-z0-9 -]*[a-z0-9])?` and their fields follow the same escaping rules as known fields.
+
+## Deduplication tokens
+
+The checker reads every remaining node under `deduplication_hashes`. A token identifies an insert in the same incarnation, with a regular part at level 0 or 1, no mutation and one block equal to the recorded block number. Replacing a void token requires removing and creating the node. A later write to it changes `mzxid` and fails the audit.
+
+If the insert is still in the log, the checker compares the part name, uid, token and creation transaction id. A later retained insert using the same hash rules out the older owner. A surviving original part must have been created in the same Keeper transaction as the token. A token can expire while its insert is still in the log. It can also outlive both the part and the log entry.
+
+For a trimmed insert the token's creation transaction must fit in a gap in the retained log after any earlier use of the hash and before any retained removal or closure of its author. Entry zero can only be a table creation. Each insert takes one log slot. Several tokens of one asynchronous insert must agree on the part and transaction. Two insert uids cannot claim the same transaction, name or block.
+
+An open epoch gives a lower bound on token creation. An individual closure gives an upper bound even after trimming. The compacted list does not give a per-epoch creation id. If one or more retained log entries voided a block with a surviving token, the token must predate the first such entry and the current void ranges must still cover the block. This holds even when a merge changed the uid before the drop. The ranges can merge or overlap. A gap cannot prove what the missing insert contained. Establishing which retries succeeded, and whether a token should have expired, requires the operation history.
 
 ## Scope
 
@@ -57,6 +89,8 @@ A retained addition supplies the full immutable part record, including individua
 
 When the log is complete from entry zero, every recorded part and removal must have an addition. A trimmed log must contain the head, each pinned entry and all entries after the lowest nonnegative applied position. A joining epoch at `-1` provides no evidence about the start of the retained log.
 
-Live parts of the same partition must have disjoint ranges. A merge can span a void block. Neither endpoint of a live part may be void, even for zero rows. The endpoint check excludes patch partitions until lightweight updates define their void ranges. Checking row membership inside a wider range needs the row history.
+Live parts of the same partition must have disjoint ranges. A merge can span a void block. Neither endpoint of a live part may be void, even for zero rows. Patch partitions have no void ranges. Checking row membership inside a wider range needs the row history.
 
-The checker compares two S3 inventories and rechecks the creation, data and child transaction ids and child versions of the Keeper nodes it read. This detects changes during an audit but cannot create an atomic cross-service snapshot. The audit excludes deduplication tokens, mutation state and empty `refs/<owner>` directories. Bulk data checksums, row history and recovery after loss of Keeper require separate tests. A successful audit cannot rule out a transient missing blob that was restored before inspection.
+For `detach`, `replace`, `move out` and a `drop` with void lines, each removed regular part must fit in one void range of its partition, including live clones. A `drop` without void lines removes either live patch parts or detached clones. A single `drop` cannot mix the two sources. If the original addition is retained, it must agree with the source of the removal.
+
+The checker compares two S3 inventories and rechecks the creation, data and child transaction ids and child versions of the Keeper nodes it read. This detects changes during an audit but cannot create an atomic cross-service snapshot. The audit excludes mutation state and empty `refs/<owner>` directories. Bulk data checksums, row history and recovery after loss of Keeper require separate tests. A successful audit cannot rule out a transient missing blob that was restored before inspection.

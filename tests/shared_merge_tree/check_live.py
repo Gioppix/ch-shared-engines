@@ -27,6 +27,7 @@ def run(k, bucket, endpoint, proxy):
     ret = "3" * 32 + "-m0"
     rem = "4" * 32 + "-i2"
     epoch = "5" * 32
+    creator = "a1" * 16
     header = "format version: 1\n"
 
     def create(path, body=None):
@@ -58,16 +59,18 @@ def run(k, bucket, endpoint, proxy):
             "detached",
             "retired",
             "block_numbers",
+            "deduplication_hashes",
             "epochs",
             "closed_epochs",
             "members",
+            "jobs",
         ):
             create(table + "/" + folder, "" if folder == "closed_epochs" else None)
         create(table + "/cleaning", "")
         create(table + "/format", "layout version: 1\n")
         create(
             table + "/log/log-0000000000",
-            f"type: create\nepoch: {epoch}\nid: {epoch}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\nmetadata: x\ncolumns: y\nmetadata version: 0\n",
+            f"type: create\nepoch: {creator}\nid: {creator}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\nmetadata: x\ncolumns: y\nmetadata version: 0\n",
         )
         create(table + "/recovery", "generation: 0\nstate: off\nposition: 0\n")
 
@@ -103,6 +106,7 @@ def run(k, bucket, endpoint, proxy):
         k.set(path, original)
 
     create(root + "/id", f"root id: {rid}\n")
+    create(root + "/creating")
     create(root + "/dropped_tables")
     create(root + "/refs")
     marker(a, t)
@@ -115,7 +119,6 @@ def run(k, bucket, endpoint, proxy):
     put(man, manifest)
     extras = f"manifest: {man}\t{len(manifest)}\n"
     source = part("p_1_1_0", uid, 2, extras)
-    create(t + "/parts/p_1_1_0", source)
     copy = part("p_2_2_0", clone, 0, extras + f"dep: {uid}\t{a}\t2\t{3 + len(manifest)}\n")
     create(t + "/detached/" + clone, copy)
     ref = root + "/refs/" + uid + "/" + clone
@@ -123,8 +126,6 @@ def run(k, bucket, endpoint, proxy):
     create(t + "/retired/" + ret, f"uid: {ret}\nname: p_0_0_0\nown blobs: 1\nown bytes: 5\n")
     put(key(a, ret), b"12345")
     put(key(a, rem), b"xyz")
-    for i in "12347":
-        create(t + "/closed_epochs/" + i * 32, "created: 1\n")
     server = "a" * 32
     registration = f"epoch: {epoch}\nserver: {server}\ntable uuid: {'d' * 32}\n"
     owner = f"replica: r\nserver: {server}\nhost: test\nsupported layout: 1\ncreated: 1\n"
@@ -140,10 +141,28 @@ def run(k, bucket, endpoint, proxy):
         )
 
     log1 = t + "/log/log-0000000001"
-    create(log1, log(1) + "add: p_1_1_0\n" + source + "\n")
+    token = t + "/deduplication_hashes/p-1"
+    other_token = t + "/deduplication_hashes/p-2"
+    value = f"name: p_1_1_0\nuid: {uid}\nblock: 1\n"
+    transaction = k.transaction()
+    transaction.create(t + "/parts/p_1_1_0", (header + source).encode())
+    transaction.create(log1, (header + log(1) + "token: p-1\ntoken: p-2\nadd: p_1_1_0\n" + source + "\n").encode())
+    transaction.create(token, (header + value).encode())
+    transaction.create(other_token, (header + value).encode())
+    for result in transaction.commit():
+        if isinstance(result, Exception):
+            raise result
     log2 = t + "/log/log-0000000002"
-    create(log2, log(2) + f"remove: p_3_3_0\t{rem}\t1\t3\n")
-    create(t + "/block_numbers/p", "base: 10\n")
+    create(log2, log(2) + f"remove: p_3_3_0\t{rem}\t1\t3\nvoid: p\t3\t3\n")
+    for i in "12347":
+        create(t + "/closed_epochs/" + i * 32, "created: 1\n")
+    for table in (t, u):
+        transaction = k.transaction()
+        transaction.create(table + "/block_numbers/p", (header + "base: 10\n").encode())
+        transaction.create(table + "/jobs/p")
+        for result in transaction.commit():
+            if isinstance(result, Exception):
+                raise result
     # A second table has a complete log. Its packed head must match the prefix of the object.
     packed_uid = epoch + "-i4"
     packed_key = key(b, packed_uid)
@@ -153,6 +172,22 @@ def run(k, bucket, endpoint, proxy):
         .replace(f"own bytes: {3 + len(manifest)}", "own bytes: 3")
     )
     packed_log = u + "/log/log-0000000001"
+    check("missing creator", 1, "unknown log author")
+    create(u + "/closed_epochs/" + creator, "created: 1\n")
+    fence = k.create(root + "/creating/create-", ephemeral=True, sequence=True)
+    check("creation fence")
+    k.set(fence, b"extra")
+    check("fence with data", 2, "nonempty creation fence")
+    k.delete(fence)
+    k.create(fence)
+    check("persistent fence", 2, "wrong Keeper lifetime")
+    k.delete(fence)
+    for parent in (root, t):
+        for name in ("replicas", "dropped"):
+            path = f"{parent}/{name}"
+            create(path)
+            check(f"reserved node {path}", 1, f"reserved node {path}")
+            k.delete(path)
     put(packed_key, b"abc")
     create(u + "/closed_epochs/" + epoch, "created: 1\n")
     create(u + "/parts/p_3_3_0", packed)
@@ -162,9 +197,16 @@ def run(k, bucket, endpoint, proxy):
     create(packed_log, insert)
     check("packed prefix")
     flip(packed_log, insert.replace("small files: a", "small files: z"), 1, "packed small files mismatch")
+    invalid_update = (
+        insert.replace("type: insert", "type: update")
+        .replace("-i4", "-u4")
+        .replace("/i4/", "/u4/")
+        .replace("p_3_3_0", "patch-a-p_3_3_0")
+    )
+    flip(packed_log, invalid_update, 2, "invalid patch part")
     flip(packed_log, log(2).replace("type: drop", "type: empty"), 1, "no addition")
     packed_drop = u + "/log/log-0000000002"
-    create(packed_drop, log(2) + f"remove: p_3_3_0\t{packed_uid}\t1\t3\n")
+    create(packed_drop, log(2) + f"remove: p_3_3_0\t{packed_uid}\t1\t3\nvoid: p\t3\t3\n")
     k.delete(u + "/parts/p_3_3_0")
     write(u + "/cleaning", f"uid: {packed_uid}\n")
     delete(packed_key)
@@ -180,6 +222,55 @@ def run(k, bucket, endpoint, proxy):
     k.delete(packed_drop)
     write(u + "/cleaning", "")
     check("healthy")
+    k.delete(other_token)
+    check("one token expired")
+    k.delete(t + "/parts/p_1_1_0")
+    create(t + "/parts/p_1_1_0", source)
+    check("separate part", 2, "separate token and part")
+    write(token, value)
+    check("rewritten token", 2, "rewritten token")
+    k.delete(token)
+    create(token, value)
+    check("separate token", 2, "separate token creation")
+    k.delete(token)
+    create(token, value.replace("block: 1", "block: 2"))
+    check("bad block", 2, "wrong token block")
+    k.delete(token)
+    check("expired token")
+    flip(t + "/detached/" + clone, copy.replace("p_2_2_0", "patch-a-p_2_2_0_2"), 2, "patch")
+    extra = t + "/jobs/q"
+    numbers = t + "/block_numbers/q"
+    create(extra)
+    check("missing block parent", 2, "unpaired partition parents")
+    k.delete(extra)
+    create(numbers, "base: 0\n")
+    check("missing job parent", 2, "unpaired partition parents")
+    create(extra)
+    check("recreated parent", 2, "creation mismatch")
+    k.delete(extra)
+    k.delete(numbers)
+    flip(t + "/jobs/p", "unexpected", 2, "nonempty jobs parent")
+    job = t + "/jobs/p/" + epoch + "-f5"
+    mutation = f"type: mutate\nuid: {epoch}-m1\ntarget: p_1_1_0_6\ninput: p_1_1_0\ncreated: 1\n"
+    k.create(job, (header + mutation).encode(), ephemeral=True)
+    check("mutation job")
+    empty = mutation.replace("input: p_1_1_0\n", "")
+    flip(job, empty, 2, "invalid job inputs")
+    flip(job, empty.replace("mutate", "merge"), 2, "invalid job inputs")
+    flip(job, mutation + "input: p_3_3_0\n", 2, "invalid job inputs")
+    flip(job, mutation + "input: p_1_1_0\n", 2, "duplicate input")
+    flip(job, mutation.replace("input: p_", "input: p.q_"), 2, "invalid 'p.q_1_1_0'")
+    flip(job, mutation.replace("target: p_1_1_0_6", "target: p_1_1_0_0"), 2, "invalid mutation")
+    flip(job, mutation.replace("input: p_", "input: q_"), 2, "wrong mutate partition")
+    flip(job, mutation.replace("p_1_1_0_6", "p_1_1_1_6"), 2, "mutation changes level")
+    merge = mutation.replace("mutate", "merge").replace("p_1_1_0_6", "p_1_3_1") + "input: p_3_3_0\n"
+    write(job, merge)
+    check("merge across gap")
+    flip(job, merge.replace("input: p_3_3_0", "input: p_1_3_0"), 2, "unordered merge inputs")
+    flip(job, merge.replace("p_1_3_1", "p_1_2_1"), 2, "wrong merge range")
+    k.delete(job)
+    flip(t + "/cleaning", f"uid: {uid}\n" * 2, 2, "duplicate uid")
+    flip(t + "/format", "layout version: 1\nx-bad-: text\n", 2, "invalid 'x-bad-'")
     name = t + "/members/r"
     flip(name, registration.replace(server, rid), 1, "wrong replica")
     flip(name, registration.replace(epoch, "8" * 32), 1, "unknown epoch")
@@ -286,12 +377,12 @@ def run(k, bucket, endpoint, proxy):
     delete(wrong)
     create(
         root + "/dropped_tables/" + c,
-        f"T: /audit/dropped\nincarnation: {c}\nroot id: {rid}\nobject storage: s3\nendpoint: {proxy}\nbucket: {bucket.bucket}\nprefix: smt/\nshards: 16\n",
+        f"T: /audit/removed\nincarnation: {c}\nroot id: {rid}\nobject storage: s3\nendpoint: {proxy}\nbucket: {bucket.bucket}\nprefix: smt/\nshards: 16\n",
     )
     put(
         "recovery/" + c + "/table",
         (
-            header + f"incarnation: {c}\nT: /audit/dropped\nroot id: {rid}\nroot: {root}\nshards: 16\ncreated: 1\n"
+            header + f"incarnation: {c}\nT: /audit/removed\nroot id: {rid}\nroot: {root}\nshards: 16\ncreated: 1\n"
         ).encode(),
     )
     put(wrong, b"123")
@@ -309,7 +400,7 @@ def run(k, bucket, endpoint, proxy):
         raise RuntimeError("missed concurrent change")
     check("restored again")
     old = "7" * 32 + "-i7"
-    write(log2, log(2) + f"remove: p_3_3_0\t{rem}\t1\t3\t{old}\t{a}\t2\t8\n")
+    write(log2, log(2) + f"remove: p_3_3_0\t{rem}\t1\t3\t{old}\t{a}\t2\t8\nvoid: p\t3\t3\n")
     ref2 = root + "/refs/" + old + "/" + rem
     create(t + "/retired/" + old, f"uid: {old}\nname: p_4_4_0\nown blobs: 2\nown bytes: 8\n")
     create(ref2, f"incarnation: {a}\nT: {t}\nown blobs: 2\nown bytes: 8\n")
@@ -342,8 +433,12 @@ def run(k, bucket, endpoint, proxy):
             + "\nshards: 16\ncreated: 1\n"
         ).encode(),
     )
+    check("unfinished creation", 0, "unfinished CREATE")
+    waiting_key = key("f" * 32, "8" * 32 + "-i0")
+    put(waiting_key, b"abc")
     check("unexpected waiting", 1, "unexpected waiting")
     check("pending release", 0, "waiting", allow_waiting=True)
+    delete(waiting_key)
     delete(orphan + "table")
     flip(t + "/format", "layout version: 1\nfeature: future\n", 2, "unsupported table format")
     flip(t + "/recovery", "generation: 1\nstate: on\nposition: 0\n", 2, "unsupported recovery mode")
@@ -352,6 +447,35 @@ def run(k, bucket, endpoint, proxy):
     k.delete(t + "/closed_epochs/" + "7" * 32)
     write(t + "/closed_epochs", "epoch: " + "7" * 32 + "\n")
     check("compacted")
+
+    empty = log(4).replace("type: drop", "type: empty")
+    create(packed_log, empty.replace(epoch, creator))
+    check("creator writes again", 1, "write after closure")
+    k.delete(packed_log)
+    create(u + "/members/r", registration.replace(epoch, creator))
+    check("creator joins", 1, "registered creation epoch")
+    k.delete(u + "/members/r")
+
+    log3 = t + "/log/log-0000000003"
+    log4 = t + "/log/log-0000000004"
+    old = uid[:32]
+    close = log(3).replace("type: drop", "type: close epoch") + f"closed: {old}\n"
+    create(log3, close.replace(epoch, old))
+    check("self close")
+    create(log4, empty.replace(epoch, old))
+    check("write after self close", 1, "write after closure")
+    write(log4, close.replace("-f3", "-f4"))
+    check("duplicate close", 1, "repeated closure")
+    write(log3, close)
+    write(log4, empty)
+    check("another writer")
+    write(log4, empty.replace(epoch, old))
+    check("write after another closes", 1, "write after closure")
+    write(log3, close.replace(old, "7" * 32))
+    write(log4, empty.replace(epoch, "7" * 32))
+    check("write after compacted close", 1, "write after closure")
+    k.delete(log4)
+    k.delete(log3)
     check("final")
 
 

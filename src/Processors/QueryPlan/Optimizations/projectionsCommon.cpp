@@ -25,7 +25,8 @@
 #include <Functions/FunctionsLogical.h>
 #include <Interpreters/ClusterProxy/executeQuery.h>
 #include <Interpreters/Context.h>
-#include <Storages/StorageReplicatedMergeTree.h>
+#include <Storages/MergeTree/IReplicatedMergeTree.h>
+#include <Storages/MergeTree/MergeTreeDataSelectExecutor.h>
 
 #include <algorithm>
 #include <cmath>
@@ -138,7 +139,7 @@ PartitionIdToMaxBlockPtr getMaxAddedBlocks(ReadFromMergeTree * reading)
 
     if (context->getSettingsRef()[Setting::select_sequential_consistency])
     {
-        if (const auto * replicated = dynamic_cast<const StorageReplicatedMergeTree *>(&reading->getMergeTreeData()))
+        if (const auto * replicated = dynamic_cast<const IReplicatedMergeTree *>(&reading->getMergeTreeData()))
             return std::make_shared<PartitionIdToMaxBlock>(replicated->getMaxAddedBlocks());
     }
 
