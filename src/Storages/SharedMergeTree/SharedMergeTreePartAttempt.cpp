@@ -38,7 +38,6 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_write_manifest_fail[];
-    extern const char smt_wrong_metadata_hash[];
 }
 
 using namespace SharedMergeTree;
@@ -376,8 +375,6 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
     }
     else
         writeManifest(manifest, record);
-
-    fiu_do_on(FailPoints::smt_wrong_metadata_hash, { record.metadata_hash = sipHash128String(record.uid); });
     return record;
 }
 
