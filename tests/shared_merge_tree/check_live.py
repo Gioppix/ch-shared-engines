@@ -92,12 +92,13 @@ def run(k, bucket, endpoint, proxy):
         assert status == code and contains in text, (label, code, status, text)
         print(label, status, flush=True)
 
-    def cli(code):
+    def cli(code, *args):
         result = subprocess.run(
-            [sys.executable, Path(__file__).with_name("reconcile.py")], capture_output=True, text=True
+            [sys.executable, Path(__file__).with_name("reconcile.py"), *args], capture_output=True, text=True
         )
         assert result.returncode == code, (code, result.stdout, result.stderr)
         print("cli", code)
+        return result.stdout
 
     def flip(path, contents, code, message):
         original = k.get(path)[0]
@@ -128,10 +129,19 @@ def run(k, bucket, endpoint, proxy):
     put(key(a, rem), b"xyz")
     server = "a" * 32
     registration = f"epoch: {epoch}\nserver: {server}\ntable uuid: {'d' * 32}\n"
-    owner = f"replica: r\nserver: {server}\nhost: test\nsupported layout: 1\ncreated: 1\n"
+    owner = f"replica: r\nserver: {server}\nhost: test\nsupported layout: 1\ncreated: 1\nsession timeout: 30000\n"
+
+    def open_epoch(path, position):
+        tx = k.transaction()
+        tx.create(path, (header + owner).encode())
+        tx.create(path + "/position", (header + position).encode())
+        tx.create(path + "/alive")
+        for result in tx.commit():
+            if isinstance(result, Exception):
+                raise result
+
     create(t + "/members/r", registration)
-    create(t + "/epochs/" + epoch, owner)
-    create(t + "/epochs/" + epoch + "/position", "writes: 1\napplied: 0\nresolved: 1\t2\t3\t4\n")
+    open_epoch(t + "/epochs/" + epoch, "writes: 1\napplied: 0\nresolved: 1\t2\t3\t4\n")
 
     def log(i):
         kind = "insert" if i == 1 else "drop"
@@ -212,9 +222,20 @@ def run(k, bucket, endpoint, proxy):
     delete(packed_key)
     joining = u + "/epochs/" + "6" * 32
     create(u + "/members/r", registration.replace(epoch, "6" * 32).replace("d" * 32, "8" * 32))
-    create(joining, owner)
-    create(joining + "/position", "writes: 0\napplied: -1\nresolved: 0\t0\t0\t0\n")
+    open_epoch(joining, "writes: 0\napplied: -1\nresolved: 0\t0\t0\t0\n")
     check("join after cleaning")
+    k.set(joining + "/alive", b"")
+    check("sign of life")
+    k.set(joining + "/alive", b"x")
+    check("nonempty sign of life", 2, "invalid sign of life")
+    k.delete(joining + "/alive")
+    check("missing sign of life", 2, "invalid epoch children")
+    k.create(joining + "/alive", ephemeral=True)
+    check("ephemeral sign of life", 2, "wrong Keeper lifetime")
+    k.delete(joining + "/alive")
+    k.create(joining + "/alive")
+    check("recreated sign of life", 2, "separate creation")
+    k.delete(joining + "/alive")
     k.delete(joining + "/position")
     k.delete(joining)
     k.delete(u + "/members/r")
@@ -296,6 +317,10 @@ def run(k, bucket, endpoint, proxy):
     check("closed replica")
     k.delete(t + "/members/s")
     active = t + "/epochs/" + epoch + "/active"
+    write(t + "/epochs/" + epoch, owner + "data directory: " + server + "\n")
+    check("data directory")
+    flip(t + "/epochs/" + epoch, owner + "data directory: " + "0" * 32 + "\n", 2, "zero data directory")
+    flip(t + "/epochs/" + epoch, owner.replace("session timeout: 30000\n", ""), 2, "missing fields")
     create(active, f"server: {server}\n")
     check("persistent active", 2, "wrong Keeper lifetime")
     k.delete(active)
@@ -375,6 +400,8 @@ def run(k, bucket, endpoint, proxy):
     put(wrong, b"123")
     check("wrong incarnation", 1, "orphan")
     delete(wrong)
+    removed = "/audit/removed"
+    create(removed)
     create(
         root + "/dropped_tables/" + c,
         f"T: /audit/removed\nincarnation: {c}\nroot id: {rid}\nobject storage: s3\nendpoint: {proxy}\nbucket: {bucket.bucket}\nprefix: smt/\nshards: 16\n",
@@ -385,9 +412,40 @@ def run(k, bucket, endpoint, proxy):
             header + f"incarnation: {c}\nT: /audit/removed\nroot id: {rid}\nroot: {root}\nshards: 16\ncreated: 1\n"
         ).encode(),
     )
+    check("old empty path", 1, "survived drop")
+    k.create(removed + "/cleaner", ephemeral=True)
+    assert "survived drop" in cli(1, "--expect-retained-drops")
+    k.delete(removed + "/cleaner")
+    k.delete(removed)
+    check("completed drop")
+    k.create(removed, ephemeral=True)
+    check("new ephemeral path")
+    k.delete(removed)
+    create(removed)
+    check("new empty path")
+    create(removed + "/format")
+    check("stray format", 1, "format without table marker")
+    foreign = removed + "/table-" + "7" * 32
+    create(foreign)
+    check("another root", 0, "another registration")
+    k.delete(foreign)
+    k.delete(removed + "/format")
+    extra = t + "/table-" + "7" * 32
+    create(extra)
+    check("competing marker", 1, "unexpected marker")
+    k.delete(extra)
     put(wrong, b"123")
     check("unreferenced dropped uid", 1, "orphan")
+    assert f"orphan {prefix}{wrong}" in cli(1, "--expect-retained-drops")
     delete(wrong)
+    retained = key(c, "6" * 32 + "-i9")
+    put(retained, b"123")
+    check("retained blob without opt-in", 1, "orphan")
+    report = cli(0, "--expect-retained-drops")
+    assert f"not deleted {c} {prefix}{retained} bytes=3\n" in report
+    assert f"not deleted {c} {prefix}recovery/{c}/table bytes=" in report
+    assert "retained incarnations=1 objects=2 bytes=" in report
+    delete(retained)
     stale = KeeperSnapshot(k, root)
     stale.get(t + "/table-" + a)
     k.set(t + "/table-" + a, original)
@@ -434,6 +492,9 @@ def run(k, bucket, endpoint, proxy):
         ).encode(),
     )
     check("unfinished creation", 0, "unfinished CREATE")
+    create("/waiting/format")
+    check("unfinished creation with stray format", 1, "format without table marker")
+    k.delete("/waiting/format")
     waiting_key = key("f" * 32, "8" * 32 + "-i0")
     put(waiting_key, b"abc")
     check("unexpected waiting", 1, "unexpected waiting")
@@ -476,6 +537,10 @@ def run(k, bucket, endpoint, proxy):
     check("write after compacted close", 1, "write after closure")
     k.delete(log4)
     k.delete(log3)
+    nested = removed + "/parts/x"
+    marker("e" * 32, nested)
+    create(nested + "/closed_epochs/" + creator, "created: 1\n")
+    flip(nested + "/format", "layout version: 2\n", 2, "unsupported table format")
     check("final")
 
 

@@ -47,7 +47,7 @@ function replicas()
 
 function wait_for()
 {
-    for _ in {1..300}; do
+    for _ in {1..600}; do
         [[ $(sql "$1") == 1 ]] && return
         sleep 0.1
     done
@@ -61,7 +61,7 @@ function keeper()
 
 function get_epoch()
 {
-    sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1'"
+    sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/t/members' AND name = '${1:-1}'"
 }
 
 # What a cleaner does with the epoch of a replica that is gone for too long. The nodes are written by hand.
@@ -69,8 +69,8 @@ function close_epoch()
 {
     local value
     value=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/closed_epochs' LIMIT 1")
-    keeper "create '$path/t/closed_epochs/$1' '$value'"
-    keeper "rm '$path/t/epochs/$1/active'; rm '$path/t/epochs/$1/position'; rm '$path/t/epochs/$1'"
+    [[ $1 =~ ^[0-9a-f]{32}$ ]] || exit 1
+    keeper "create '$path/t/closed_epochs/$1' '$value'; rmr '$path/t/epochs/$1'"
 }
 
 echo "-- only a replica that is not connected can be dropped"
@@ -134,11 +134,13 @@ sql "SELECT table, is_readonly, zookeeper_exception LIKE '%belongs to another ta
 sql "DROP TABLE r1 SYNC"
 sql "DROP TABLE r2 SYNC"
 
-echo "-- the session ends, and the replica joins again"
+echo "-- the session ends, and the replica goes on with its epoch in the next one"
 create r1 1
 epoch=$(get_epoch)
+session=$(sql "SELECT ephemeralOwner FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'active'")
 sql "SYSTEM RECONNECT ZOOKEEPER"
-wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1' AND position(value, '$epoch') = 0"
+wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'active' AND ephemeralOwner != $session"
+[[ $(get_epoch) == "$epoch" ]] || echo "the epoch has changed"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase()"
 replicas
 
@@ -154,12 +156,20 @@ function copy_takes_name()
 {
     local epoch record position active member
     epoch=$(get_epoch)
-    other=$(sql "SELECT lower(hex(generateUUIDv4()))")
-    record=$(sql "SELECT replaceRegexpOne(value, 'host: [^\\n]*', 'host: another-host') FROM system.zookeeper WHERE path = '$path/t/epochs' AND name = '$epoch'")
+    # Use a real join so the epoch and its persistent children have the same creation zxid.
+    create r_shadow 3
+    other=$(get_epoch 3)
+    [[ $other =~ ^[0-9a-f]{32}$ ]] || exit 1
+    keeper "rm '$path/t/members/3'"
+    sql "DROP TABLE r_shadow SYNC"
+    [[ $(sql "SELECT count() = 2 AND countIf(name = 'alive' AND value = '' AND ephemeralOwner = 0) = 1
+        AND countIf(name = 'position') = 1 AND uniqExact(czxid) = 1
+        FROM system.zookeeper WHERE path = '$path/t/epochs/$other'") == 1 ]] || echo "unexpected epoch children"
+    record=$(sql "SELECT replaceRegexpOne(replaceRegexpOne(value, 'host: [^\\n]*', 'host: another-host'), 'data directory: [0-9a-f]+', 'data directory: $other') FROM system.zookeeper WHERE path = '$path/t/epochs' AND name = '$epoch'")
     position=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'position'")
     active=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'active'")
     member=$(sql "SELECT replaceOne(value, '$epoch', '$other') FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1'")
-    keeper "create '$path/t/epochs/$other' '$record'; create '$path/t/epochs/$other/position' '$position'; create '$path/t/epochs/$other/active' '$active'; set '$path/t/members/1' '$member'"
+    keeper "set '$path/t/epochs/$other' '$record'; set '$path/t/epochs/$other/position' '$position'; create '$path/t/epochs/$other/active' '$active'; set '$path/t/members/1' '$member'"
     close_epoch "$epoch"
     wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%taken by another process%on the host another-host%' FROM system.replicas WHERE database = currentDatabase()"
 }
@@ -167,9 +177,12 @@ function copy_takes_name()
 echo "-- a copy of the server has taken the name, so the replica does not take it back"
 copy_takes_name
 [[ $(get_epoch) == "$other" ]] || echo "the replica has taken the name back"
-echo "-- after a restart it does"
+echo "-- after a restart it does as soon as the copy has ended"
 sql "DETACH TABLE r1"
 sql "ATTACH TABLE r1"
+sql "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase()"
+keeper "rm '$path/t/epochs/$other/active'"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase()"
 replicas
 
 echo "-- if the table is dropped where the name was lost, it stays for the copy"
