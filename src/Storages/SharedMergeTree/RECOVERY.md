@@ -40,6 +40,7 @@ Objects under `<disk prefix>/recovery/<incarnation>/`. None is ever rewritten.
 | `segment-<id>` | records of up to 1,000 parts and the small metadata files of each | with a base. Reused while at least half of its parts live |
 | `predecessors` | all incarnations before this one. **Permanent** | by a recovery, before it copies anything |
 | `generation-<generation>` | how this generation ended: `closed` or `disabled`. **Written once, permanent** | by a recovery, or when recovery is turned off |
+| `attempt-<incarnation>` | empty: somebody tried to recover this incarnation as that one. **Permanent** | by a recovery, as its first object |
 | `end` | how this incarnation ended. **Written once, permanent** | by `DROP TABLE` or by a recovery |
 
 A log entry describes its change completely (C1). A new base is folded from the last base and the deltas, not read from Keeper, so comparing the two is a real test. Only the first base of a generation is read from Keeper. The fold **removes the tokens inside a void range** when it applies the entry, so a base contains only valid tokens and needs no void ranges. It evicts old tokens **by their number only, in the order of the log**. The time limit of tokens depends on the clocks of hosts and is not used here: restored tokens count as new, so a repeated insert may be suppressed a little longer than usual after a recovery, never shorter.
@@ -74,7 +75,7 @@ Every question that two sides could answer differently is decided by **one objec
 
 **Real incarnations.** An incarnation from `CREATE` is real. One with `predecessors` is real only if the `end` of its direct predecessor names it. Otherwise it is a **lost attempt**: it is never listed as recoverable, cannot be recovered by naming it, and is only cleaned up.
 
-The permanent objects stay also after everything else of the incarnation was cleaned: `predecessors`, `generation-<...>` and `end`. An old Keeper can come back after any time, with workers that go on where they stopped.
+The permanent objects stay also after everything else of the incarnation was cleaned: `predecessors`, `attempt-<...>`, `generation-<...>` and `end`. An old Keeper can come back after any time, with workers that go on where they stopped.
 
 ## Moves between two tables
 
@@ -131,7 +132,13 @@ Without this, turning recovery off and on again between the commit of a move and
 1. **Find** the source: an incarnation whose `table` object names this `T`, that is real, has no `end`, and whose newest generation has a base and does not say `disabled`. If there is not exactly one, throw and list the candidates. The statement can also name one, but only one that meets these conditions.
 2. **Reserve** the path: one multi creates `T` with `recovering-<new incarnation>`, which contains the source, the new incarnation and the `root id`. From now on `CREATE` at this path fails, and a repeated statement goes on with the same new incarnation. **Every later multi of the recovery checks this node**, whose path never recurs. It disappears when the table is published or the attempt is given up. So a worker that was paused can change neither a published table nor a later one at the same path.
 3. **Fence:** write `generation-<generation>` of the source with `closed`. If it says `disabled`, recovery was turned off since step 1: go back to 1. There may be a newer generation. If there is none, remove the reservation and throw. What was found in step 1 is only a hint, this answer counts.
-4. **Announce** the attempt in object storage, before any other byte: `table` and `predecessors` of the new incarnation. So the attempt can be found and cleaned up even if this Keeper is lost too.
+4. **Announce** the attempt in object storage, before any other byte, in this order:
+
+   1. `attempt-<new incarnation>` under the **source**. So everybody who can clean the source finds all its attempts with one `LIST`, also those of a Keeper that is lost,
+   2. `predecessors` of the new incarnation,
+   3. `table` of the new incarnation. A `table` object without `predecessors` therefore always belongs to a table from `CREATE`.
+
+   Then look for `end` of the source. If it exists and is not the own one, the attempt is lost before it has copied anything: remove the reservation and throw.
 5. **Read** the newest base of that generation and all following deltas without a gap. Find what is newer, and check and copy it, see "Uncertain inserts" below. Each worker writes under its own epoch.
 6. **Fix the state:** write `base-first` of the new incarnation. It names every part, old and copied. If it exists already, another worker was faster: **read it and use it**, and forget the own result. Then write the entry in the index by path.
 7. **Build** the tree under `T` from `base-first` and from nothing else. So tree and base cannot differ, whoever builds which part of it, and a node that exists already is right. No replica can join, because `table-<...>` does not exist. Set `metadata` until its version equals the recovered one, as `RESTORE REPLICA` of `ReplicatedMergeTree` does. Set `base` in `block_numbers/<partition>` above every known block number. Each part keeps its name and is a clone: a new uid, fixed in `base-first`, with a reference to the old one. No blob is copied. The source record that a new reference needs is here the state that was read: the old side deletes nothing any more, and the new side deletes nothing of an incarnation that is not in `<root>/dropped`. Unfinished mutations are created again with their old block numbers.
@@ -162,7 +169,6 @@ The other replicas then join as usual.
 The blobs of the old incarnation are not deleted at first, because the engine never deletes blobs of an incarnation that is neither in `<root>/tables` nor in `<root>/dropped`. When the operator has looked at the unconfirmed parts, a `SYSTEM` statement **releases** the old incarnation. It adds to `<root>/dropped`:
 
 - the source, and all incarnations in its `predecessors`. After several recoveries, the newest table can still use keys of the first one,
-- lost attempts, which are all incarnations whose direct predecessor is one of these and names somebody else in its `end`. They may have copied data, also under a Keeper that is lost by now,
 - if tables share blobs one day (section 7), owners that were dropped before the loss and are still used.
 
 It refuses while another table that is not yet recovered refers to their blobs.
@@ -184,6 +190,12 @@ If a look fails, or anything does not match, it does nothing. Examples: A was re
 | in the fourth Keeper, for its attempt X | A, B, C | no, neither blobs of A nor its own copies |
 | in the third Keeper, for the copies of X | A, B, C | yes |
 | in the first Keeper, for a table D that was dropped there | D | yes, if D has no references in that Keeper |
+
+**Lost attempts** need no statement. Whoever cleans an incarnation from `<root>/dropped`, after an ordinary `DROP TABLE` too, lists its `attempt-<...>` objects, and registers each incarnation there that its `end` does not name in `<root>/dropped`, with the key `foreign`. So it does not matter whether a recovery won or the drop, or whether the Keeper of the attempt still exists: the side that has the right finds the attempt. An attempt writes `attempt-<...>` and then looks for `end`, and the cleaner sees `end` and then lists the attempts. So either the attempt stops before it copies, or the cleaner finds it.
+
+The node of an incarnation stays in `<root>/dropped` until its lost attempts are cleaned too, each with its own quiet period. If a worker that was paused for even longer copies something after that, the audit finds it, because `attempt-<...>` is permanent. The release statement can be repeated for every incarnation that the own root has the right to clean.
+
+**When cleanup makes progress:** a Keeper of the side that has the right is available, one of its workers repeats conditional requests until they are answered, and no further Keeper is lost meanwhile. Without that, nothing is deleted, and nothing is lost.
 
 Whatever a stalled old writer puts under `recovery/<incarnation>/` later, the side with the right may delete it at any time, except the permanent objects.
 
@@ -253,6 +265,7 @@ The general rules of section 20 apply.
 | `recovery/<incarnation>/<name>` | names as above, generations with 10 and positions with 20 digits |
 | `recovery/<incarnation>/end` | `decision` (`dropped` or `successor`), `root id` of the side that decided. For `successor` also `successor` (incarnation) |
 | `recovery/<incarnation>/generation-<generation>` | `decision` (`closed` or `disabled`) |
+| `recovery/<incarnation>/attempt-<incarnation>` | `root id` of the attempt |
 | `recovery/<incarnation>/base-first` | as other bases. It counts as generation 1, position 0 of the new incarnation |
 | `recovery/<incarnation>/predecessors` | repeated `predecessor`: incarnation, `root id`, shards. The last one is the direct predecessor |
 | `recovery_cross/<root id>/<name>` | `op-<fence id>`, `closed`, `cut` |
