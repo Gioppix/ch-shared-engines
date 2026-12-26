@@ -55,6 +55,7 @@ class KeeperSnapshot:
     def children(self, path):
         names, stat = self.client.get_children(path, include_data=True)
         self.remember(path, stat)
+        require(stat.ephemeralOwner == 0, f"wrong Keeper lifetime for {path}")
         return sorted(names)
 
     def created_after_update(self, path, other):
@@ -126,11 +127,21 @@ def owner_of(key):
     return incarnation, f"{epoch}-{suffix}", number(index), int(shard, 16)
 
 
-def log_sequence(name):
-    (suffix,) = match(r"log-([0-9]{10,19})", name)
+def sequence(name, kind):
+    (suffix,) = match(rf"{kind}-([0-9]{{10,19}})", name)
     seq = int(suffix)
-    require(seq < 1 << 63 and suffix == f"{seq:010d}", f"invalid log sequence {name}")
+    require(seq < 1 << 63 and suffix == f"{seq:010d}", f"invalid {kind} sequence {name}")
     return seq
+
+
+def validate_path(path):
+    require(path.startswith("/"), f"invalid Keeper path {path!r}")
+    for component in path.split("/")[1:]:
+        require(
+            component not in {"", ".", "..", "replicas", "dropped", "format"}
+            and not component.startswith(("table-", "dropping-", "recovering-", "abandoning-")),
+            f"invalid Keeper path {path!r}",
+        )
 
 
 class Audit:
@@ -159,9 +170,21 @@ class Audit:
             f"identity mismatch for {inc}",
         )
 
+    def check_reserved_children(self, path):
+        # These names let `ReplicatedMergeTree` mistake the directory for its own table.
+        for name in self.k.children(path):
+            if name in {"replicas", "dropped"}:
+                self.errors.append(f"reserved node {path}/{name}")
+
     def registry(self):
+        self.check_reserved_children(self.k.root)
         self.root_id = self.k.fields(f"{self.k.root}/id", {"root id": 1})["root id"]
         match(HEX, self.root_id)
+        creating = f"{self.k.root}/creating"
+        for name in self.k.children(creating):
+            sequence(name, "create")
+            path = f"{creating}/{name}"
+            require(self.k.get(path, ephemeral=True) == b"", f"nonempty creation fence {path}")
         for kind in ("tables", "dropped_tables"):
             path = f"{self.k.root}/{kind}"
             for inc in self.k.children(path):
@@ -183,7 +206,7 @@ class Audit:
                         1,
                     ),
                 )
-                require(fields["T"].startswith("/") and not fields["T"].endswith("/"), "invalid Keeper path")
+                validate_path(fields["T"])
                 require(
                     fields["object storage"] == "s3"
                     and fields["endpoint"].rstrip("/") in self.endpoints
@@ -200,6 +223,13 @@ class Audit:
                 require(1 <= self.shards[inc] <= 256, "invalid shard count")
                 if kind == "dropped_tables":
                     self.dropped[inc] = self.k.created[f"{path}/{inc}"]
+
+        # Dropped incarnations release their path even while GC still has work.
+        paths = [self.k.root + "/"]
+        paths.extend(table + "/" for inc, table in self.tables.items() if inc not in self.dropped)
+        paths.sort()
+        for parent, path in zip(paths, paths[1:]):
+            require(not path.startswith(parent), f"overlapping Keeper paths {parent} and {path}")
 
         path = f"{self.k.root}/refs"
         for owner in self.k.children(path):
@@ -252,6 +282,7 @@ class Audit:
                 active = self.k.fields(f"{path}/active", {"server": 1}, ephemeral=True)
                 if active["server"] != fields["server"]:
                     self.errors.append(f"wrong active server for {path}")
+        return set(owners)
 
     def positions(self, inc, table):
         positions = {}
@@ -268,7 +299,7 @@ class Audit:
         closed = recent | compacted
         require(not opened & closed, f"epoch both open and closed in {table}")
         self.epochs[inc] = opened | closed
-        self.replicas(table, opened, closed)
+        registered = self.replicas(table, opened, closed)
         for epoch in recent:
             match(HEX, epoch)
             fields = self.k.fields(f"{table}/closed_epochs/{epoch}", {"created": 1})
@@ -290,9 +321,40 @@ class Audit:
         require(
             recovery == {"generation": "0", "state": "off", "position": "0"}, f"unsupported recovery mode {table}"
         )
-        return positions, in_use
+        return positions, in_use, closed, registered
+
+    def read_entries(self, inc, table, closed, registered):
+        names = self.k.children(f"{table}/log")
+        entries = {}
+        closed_in_log = set()
+        for seq, name in sorted((sequence(name, "log"), name) for name in names):
+            path = f"{table}/log/{name}"
+            entry = read_log(self.k.get(path), seq)
+            if entry.epoch not in self.epochs[inc]:
+                self.errors.append(f"unknown log author {entry.epoch} in {path}")
+            elif entry.epoch in closed_in_log:
+                self.errors.append(f"write after closure of {entry.epoch} in {path}")
+
+            # An epoch can close itself. Only a retained entry proves
+            # where the closure falls in the log, even across a gap.
+            if seq == 0:
+                if entry.epoch not in closed:
+                    self.errors.append(f"open creation epoch {entry.epoch} in {path}")
+                if entry.epoch in registered:
+                    self.errors.append(f"registered creation epoch {entry.epoch} in {table}")
+                closed_in_log.add(entry.epoch)
+            if entry.closed is not None:
+                if entry.closed not in closed:
+                    self.errors.append(f"missing closure for {entry.closed} in {path}")
+                if entry.closed in closed_in_log:
+                    self.errors.append(f"repeated closure of {entry.closed} in {path}")
+                closed_in_log.add(entry.closed)
+            entries[seq] = entry
+        require(entries, f"missing log head for {table}")
+        return entries
 
     def read_table(self, inc, table):
+        self.check_reserved_children(table)
         marker = self.k.fields(
             f"{table}/table-{inc}", dict.fromkeys(("incarnation", "root", "root id", "shards"), 1)
         )
@@ -341,12 +403,8 @@ class Audit:
                         self.errors.append(f"void ranges cover endpoint {block} of {table}/{name}")
                         break
 
-        positions, in_use = self.positions(inc, table)
-        entries = {}
-        for name in self.k.children(f"{table}/log"):
-            seq = log_sequence(name)
-            entries[seq] = read_log(self.k.get(f"{table}/log/{name}"), seq)
-        require(entries, f"missing log head for {table}")
+        positions, in_use, closed, registered = self.positions(inc, table)
+        entries = self.read_entries(inc, table, closed, registered)
         head = max(entries)
         require(max(positions.values(), default=0) <= head, f"position above head in {table}")
         # A joining replica with applied = -1 starts from its snapshot.
@@ -371,11 +429,11 @@ class Audit:
         names = set()
         complete = True
         previous = head + 1
-        for seq in sorted(entries, reverse=True):
+        for seq in reversed(entries):
             complete = complete and seq + 1 == previous
             previous = seq
-            additions, detached, removals = entries[seq]
-            for kind, group in (("parts", additions), ("detached", detached)):
+            entry = entries[seq]
+            for kind, group in (("parts", entry.additions), ("detached", entry.detached)):
                 for part in group:
                     require(part.uid not in added, f"uid reused in log {part.uid}")
                     added.add(part.uid)
@@ -399,7 +457,7 @@ class Audit:
                         self.errors.append(f"unexplained {kind} addition {part.uid} at {seq}")
                     else:
                         self.parts[part.uid] = inc, kind, part
-            for part in removals:
+            for part in entry.removals:
                 require(part.uid not in added, f"removal before addition {part.uid}")
                 self.register(inc, "remove", part)
                 cleaning = (inc, part.uid) in self.cleaning
@@ -512,7 +570,7 @@ class Audit:
             print("pending", message)
 
     def read_markers(self):
-        self.waiting = set()
+        self.unregistered = set()
         for path in self.objects:
             key = path.removeprefix(self.prefix)
             marker = re.fullmatch(rf"recovery/({HEX})/table", key)
@@ -526,18 +584,15 @@ class Audit:
             number(fields["created"], 63)
             if inc not in self.tables:
                 table = fields["T"]
-                require(table.startswith("/") and not table.endswith("/"), "invalid Keeper path")
+                validate_path(table)
                 if not self.k.missing(f"{table}/table-{inc}") or not self.k.missing(f"{table}/dropping-{inc}"):
                     self.errors.append(f"missing registry entry for {inc}")
                     continue
-                if not self.allow_waiting:
-                    self.errors.append(f"unexpected waiting incarnation {inc}")
                 match(HEX, fields["root id"])
                 self.root_ids[inc] = fields["root id"]
                 self.shards[inc] = number(fields["shards"])
                 require(1 <= self.shards[inc] <= 256, "invalid shard count")
-                self.waiting.add(inc)
-                print(f"waiting {inc} for recovery or release")
+                self.unregistered.add(inc)
             else:
                 require(fields["T"] == self.tables[inc], f"wrong table path for {key}")
             self.identity(inc, fields)
@@ -546,6 +601,7 @@ class Audit:
         present = defaultdict(set)
         sizes = defaultdict(int)
         data = set()
+        other_objects = set()
         refs = {owner for owner, _ in self.refs}
         for path, (size, modified, _) in self.objects.items():
             key = path.removeprefix(self.prefix)
@@ -553,6 +609,11 @@ class Audit:
             if path.startswith(self.prefix):
                 if re.fullmatch(rf"recovery/{HEX}/table", key):
                     continue
+                # Count even an unexpected object below an incarnation.
+                # A lone table marker can precede an interrupted `CREATE`.
+                path_parts = key.split("/", 2)
+                if len(path_parts) == 3:
+                    other_objects.add(path_parts[1])
                 if re.fullmatch(KEY, key):
                     inc, uid, index, shard = owner_of(key)
                     data.add(inc)
@@ -562,13 +623,20 @@ class Audit:
                     if inc in self.shards and shard == self.shard(inc, uid):
                         if inc in self.dropped:
                             timestamp = max(timestamp, self.dropped[inc])
-                        if inc in self.waiting:
+                        if inc in self.unregistered:
                             continue
                         if uid in self.parts and self.parts[uid][0] == inc and index < self.parts[uid][2].count:
                             present[inc, uid].add(index)
                             sizes[inc, uid] += size
                             continue
             self.orphan(path, timestamp)
+        for inc in sorted(self.unregistered):
+            if inc not in other_objects and self.root_ids[inc] == self.root_id:
+                print(f"unfinished CREATE {inc}")
+            else:
+                print(f"waiting {inc} for recovery or release")
+                if not self.allow_waiting:
+                    self.errors.append(f"unexpected waiting incarnation {inc}")
         for inc in self.dropped:
             if inc in data and f"{self.prefix}recovery/{inc}/table" not in self.objects:
                 self.errors.append(f"early table marker removal for {inc}")
@@ -633,7 +701,7 @@ def main():
     )
     args = parser.parse_args()
     require(args.gc_seconds >= 0, "negative GC interval")
-    require(args.root.startswith("/") and not args.root.endswith("/"), "invalid Keeper root")
+    validate_path(args.root)
     prefix = args.prefix.rstrip("/") + "/" if args.prefix else ""
     endpoint = os.environ["SMT_BACKEND_ENDPOINT"].rstrip("/")
     endpoints = {endpoint, os.environ["SMT_S3_ENDPOINT"].rstrip("/")}
