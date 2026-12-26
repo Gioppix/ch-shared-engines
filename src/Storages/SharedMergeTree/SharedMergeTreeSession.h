@@ -200,7 +200,8 @@ private:
 
     static Obstacle describePause(UInt64 pause_ms);
     static String describeLostWrites(const String & evidence);
-    /// If Keeper was restored from an older snapshot, it does not have everything that it has confirmed to this process.
+    /// If Keeper was restored from an older snapshot, it does not have everything that it has confirmed to this process. Only for
+    /// a process whose last epoch is gone, so before it joins with a new one.
     std::optional<String> findLostWrites(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table) const;
     /// Goes on with the epoch `held` in a new session. Returns nothing if the replica is connected again, or if the epoch was
     /// closed. Then `held` is empty.

@@ -111,7 +111,11 @@ sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 wait_for_reason t "does not know the last epoch $epoch"
 expect TABLE_IS_READ_ONLY "INSERT INTO t VALUES (100)"
 expect TABLE_IS_READ_ONLY "SELECT count() FROM t"
-echo "-- it knows it again, so the replica goes on"
+echo "-- the epoch is open again although it was gone"
+keeper "create '$path/t/epochs/$epoch' 'again'"
+wait_for_reason t "The last epoch $epoch of this replica was closed, and now it is open again"
+keeper "rm '$path/t/epochs/$epoch'"
+echo "-- Keeper knows again that it was closed, so the replica goes on"
 prove_that_epoch_was_closed t
 wait_until_writable t
 sql "SELECT count() FROM t"
@@ -169,3 +173,18 @@ sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 wait_until_writable trimmed
 [[ $(get_epoch trimmed 1) != "$epoch" ]] || echo "the epoch is the same"
 sql "DROP TABLE trimmed SYNC"
+
+echo "-- Keeper was restored from a snapshot from before the replica was created. Nobody has removed its name"
+create young young 1
+epoch=$(get_epoch young 1)
+sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+keeper "rm '$path/young/members/1'; rmr '$path/young/epochs/$epoch'"
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+wait_for_reason young "does not know the last epoch $epoch"
+echo "-- somebody has removed it"
+prove_that_epoch_was_closed young
+wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%The name 1 was removed from the table%' FROM system.replicas WHERE database = currentDatabase() AND table = 'young'"
+# The last replica also drops the table in Keeper, but this one has no name any more.
+create young2 young 1
+sql "DROP TABLE young SYNC"
+sql "DROP TABLE young2 SYNC"

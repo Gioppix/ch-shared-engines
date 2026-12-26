@@ -690,6 +690,9 @@ std::optional<String> SharedMergeTreeSession::findLostWrites(zkutil::ZooKeeper &
     const auto status = table.getEpochStatus(keeper, *last_joined_epoch);
     if (status == EpochStatus::OtherTable)
         return {};
+    /// Nobody looks for lost writes here before it is known that this epoch is gone, and an epoch is never created again.
+    if (status == EpochStatus::Open)
+        return describeLostWrites(fmt::format("The last epoch {} of this replica was closed, and now it is open again", last_joined_epoch->epoch));
     /// The epoch can have been closed after Keeper was restored, so the proof alone does not say that nothing is missing.
     if (const auto entries = callbacks.find_lost_entries(keeper, table))
         return describeLostWrites(*entries);
@@ -767,6 +770,11 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
             return Obstacle{getExceptionMessage(opened.error, /*with_stacktrace=*/ false)};
     }
 
+    /// First of all: if Keeper has gone back to a time before this replica was created, its name is missing too, but nobody has
+    /// removed it.
+    if (auto problem = findLostWrites(*keeper, *opened.table))
+        return Obstacle{.reason = std::move(*problem), .retry_ms = max_retry_ms};
+
     rememberFirstLook(opened);
     if (!opened.member)
         return Obstacle{fmt::format(
@@ -814,9 +822,6 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
     }
 
     callbacks.check_table(opened);
-    /// Before the join, because a join closes the epoch that Keeper has now.
-    if (auto problem = findLostWrites(*keeper, *opened.table))
-        return Obstacle{.reason = std::move(*problem), .retry_ms = max_retry_ms};
     if (const auto pause_ms = join(keeper, std::move(opened), mode, ownership.observation))
         return describePause(*pause_ms);
     return {};
