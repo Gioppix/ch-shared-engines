@@ -165,6 +165,10 @@ public:
     /// The parts at the position of this server. Needs no request.
     PartsSnapshot getPartsSnapshot() const { return updater->getSnapshot(); }
 
+    /// For `system.asynchronous_metrics`.
+    size_t getUnopenedPartsCount() const { return updater->getUnopenedCount(); }
+    size_t getUnresolvedAttemptsCount() const { return updater->getUnresolvedCount(); }
+
     struct RunningJobs
     {
         struct RunningJob

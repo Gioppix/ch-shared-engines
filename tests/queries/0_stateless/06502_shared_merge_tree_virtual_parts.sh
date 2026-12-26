@@ -52,6 +52,7 @@ while ((SECONDS < end)) && [[ $(sql "$query") != 3 ]]; do sleep 0.1; done
 sql "$query"
 show 2
 sql "SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = 'r2'"
+sql "SYSTEM RELOAD ASYNCHRONOUS METRICS; SELECT value >= 3 FROM system.asynchronous_metrics WHERE metric = 'SharedMergeTreeMaxUnopenedParts'"
 
 echo "-- the reason needs SELECT, the rows need SHOW TABLES"
 sql "CREATE USER $user; GRANT SELECT ON system.virtual_parts TO $user"

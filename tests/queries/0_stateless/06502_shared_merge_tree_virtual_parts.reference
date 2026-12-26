@@ -4,6 +4,7 @@
 1	1_1_1_0	20	1	0	1			\N		
 2	2_0_0_0	30	1	0	1			\N		
 0
+1
 -- the reason needs SELECT, the rows need SHOW TABLES
 0	0
 3	0
