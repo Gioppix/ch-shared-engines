@@ -27,6 +27,7 @@ def run(k, bucket, endpoint, proxy):
     ret = "3" * 32 + "-m0"
     rem = "4" * 32 + "-i2"
     epoch = "5" * 32
+    creator = "a1" * 16
     header = "format version: 1\n"
 
     def create(path, body=None):
@@ -52,13 +53,22 @@ def run(k, bucket, endpoint, proxy):
             root + "/tables/" + inc,
             f"T: {table}\nincarnation: {inc}\nroot id: {rid}\nobject storage: s3\nendpoint: {proxy}\nbucket: {bucket.bucket}\nprefix: smt/\nshards: 16\n",
         )
-        for folder in ("parts", "log", "detached", "retired", "block_numbers", "epochs", "closed_epochs"):
+        for folder in (
+            "parts",
+            "log",
+            "detached",
+            "retired",
+            "block_numbers",
+            "epochs",
+            "closed_epochs",
+            "members",
+        ):
             create(table + "/" + folder, "" if folder == "closed_epochs" else None)
         create(table + "/cleaning", "")
         create(table + "/format", "layout version: 1\n")
         create(
             table + "/log/log-0000000000",
-            f"type: create\nepoch: {epoch}\nid: {epoch}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\nmetadata: x\ncolumns: y\nmetadata version: 0\n",
+            f"type: create\nepoch: {creator}\nid: {creator}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\nmetadata: x\ncolumns: y\nmetadata version: 0\n",
         )
         create(table + "/recovery", "generation: 0\nstate: off\nposition: 0\n")
 
@@ -94,7 +104,8 @@ def run(k, bucket, endpoint, proxy):
         k.set(path, original)
 
     create(root + "/id", f"root id: {rid}\n")
-    create(root + "/dropped")
+    create(root + "/creating")
+    create(root + "/dropped_tables")
     create(root + "/refs")
     marker(a, t)
     marker(b, u)
@@ -116,6 +127,11 @@ def run(k, bucket, endpoint, proxy):
     put(key(a, rem), b"xyz")
     for i in "12347":
         create(t + "/closed_epochs/" + i * 32, "created: 1\n")
+    server = "a" * 32
+    registration = f"epoch: {epoch}\nserver: {server}\ntable uuid: {'d' * 32}\n"
+    owner = f"replica: r\nserver: {server}\nhost: test\nsupported layout: 1\ncreated: 1\n"
+    create(t + "/members/r", registration)
+    create(t + "/epochs/" + epoch, owner)
     create(t + "/epochs/" + epoch + "/position", "writes: 1\napplied: 0\nresolved: 1\t2\t3\t4\n")
 
     def log(i):
@@ -139,6 +155,22 @@ def run(k, bucket, endpoint, proxy):
         .replace(f"own bytes: {3 + len(manifest)}", "own bytes: 3")
     )
     packed_log = u + "/log/log-0000000001"
+    check("missing creator", 1, "unknown log author")
+    create(u + "/closed_epochs/" + creator, "created: 1\n")
+    fence = k.create(root + "/creating/create-", ephemeral=True, sequence=True)
+    check("creation fence")
+    k.set(fence, b"extra")
+    check("fence with data", 2, "nonempty creation fence")
+    k.delete(fence)
+    k.create(fence)
+    check("persistent fence", 2, "wrong Keeper lifetime")
+    k.delete(fence)
+    for parent in (root, t):
+        for name in ("replicas", "dropped"):
+            path = f"{parent}/{name}"
+            create(path)
+            check(f"reserved node {path}", 1, f"reserved node {path}")
+            k.delete(path)
     put(packed_key, b"abc")
     create(u + "/closed_epochs/" + epoch, "created: 1\n")
     create(u + "/parts/p_3_3_0", packed)
@@ -155,14 +187,49 @@ def run(k, bucket, endpoint, proxy):
     write(u + "/cleaning", f"uid: {packed_uid}\n")
     delete(packed_key)
     joining = u + "/epochs/" + "6" * 32
+    create(u + "/members/r", registration.replace(epoch, "6" * 32).replace("d" * 32, "8" * 32))
+    create(joining, owner)
     create(joining + "/position", "writes: 0\napplied: -1\nresolved: 0\t0\t0\t0\n")
     check("join after cleaning")
     k.delete(joining + "/position")
     k.delete(joining)
+    k.delete(u + "/members/r")
     k.delete(packed_log)
     k.delete(packed_drop)
     write(u + "/cleaning", "")
     check("healthy")
+    name = t + "/members/r"
+    flip(name, registration.replace(server, rid), 1, "wrong replica")
+    flip(name, registration.replace(epoch, "8" * 32), 1, "unknown epoch")
+    flip(name, registration.split("table uuid:")[0], 2, "missing fields")
+    flip(name, registration.replace("d" * 32, "0" * 32), 2, "zero table uuid")
+    create(t + "/members/s", registration)
+    check("duplicate replica", 1, "duplicate replica")
+    k.delete(t + "/members/s")
+    k.delete(name)
+    check("unregistered open", 1, "wrong replica")
+    k.create(name, (header + registration).encode(), ephemeral=True)
+    check("ephemeral registration", 2, "wrong Keeper lifetime")
+    k.delete(name)
+    for reserved in ("replicas", "dropped"):
+        path = t + "/members/" + reserved
+        create(path, registration)
+        write(t + "/epochs/" + epoch, owner.replace("replica: r", "replica: " + reserved))
+        check("reserved " + reserved, 2, "reserved replica name")
+        k.delete(path)
+    write(t + "/epochs/" + epoch, owner)
+    create(name, registration)
+    create(t + "/members/s", registration.replace(epoch, "1" * 32).replace("d" * 32, "8" * 32))
+    check("closed replica")
+    k.delete(t + "/members/s")
+    active = t + "/epochs/" + epoch + "/active"
+    create(active, f"server: {server}\n")
+    check("persistent active", 2, "wrong Keeper lifetime")
+    k.delete(active)
+    k.create(active, (header + f"server: {server}\n").encode(), ephemeral=True)
+    check("active owner")
+    flip(active, f"server: {rid}\n", 1, "wrong active server")
+    k.delete(active)
     cli(0)
     delete(data)
     check("missing", 1, "missing blob")
@@ -171,9 +238,9 @@ def run(k, bucket, endpoint, proxy):
     registered = k.get(registry)[0]
     k.delete(registry)
     check("unregistered live table", 1, "missing registry entry", allow_waiting=True)
-    k.create(root + "/dropped/" + a, registered)
+    k.create(root + "/dropped_tables/" + a, registered)
     check("misplaced registry entry", 1, "live marker")
-    k.delete(root + "/dropped/" + a)
+    k.delete(root + "/dropped_tables/" + a)
     k.create(registry, registered)
     put(data, b"abcd")
     check("size", 1, "size mismatch")
@@ -236,13 +303,13 @@ def run(k, bucket, endpoint, proxy):
     check("wrong incarnation", 1, "orphan")
     delete(wrong)
     create(
-        root + "/dropped/" + c,
-        f"T: /audit/dropped\nincarnation: {c}\nroot id: {rid}\nobject storage: s3\nendpoint: {proxy}\nbucket: {bucket.bucket}\nprefix: smt/\nshards: 16\n",
+        root + "/dropped_tables/" + c,
+        f"T: /audit/removed\nincarnation: {c}\nroot id: {rid}\nobject storage: s3\nendpoint: {proxy}\nbucket: {bucket.bucket}\nprefix: smt/\nshards: 16\n",
     )
     put(
         "recovery/" + c + "/table",
         (
-            header + f"incarnation: {c}\nT: /audit/dropped\nroot id: {rid}\nroot: {root}\nshards: 16\ncreated: 1\n"
+            header + f"incarnation: {c}\nT: /audit/removed\nroot id: {rid}\nroot: {root}\nshards: 16\ncreated: 1\n"
         ).encode(),
     )
     put(wrong, b"123")
@@ -293,8 +360,12 @@ def run(k, bucket, endpoint, proxy):
             + "\nshards: 16\ncreated: 1\n"
         ).encode(),
     )
+    check("unfinished creation", 0, "unfinished CREATE")
+    waiting_key = key("f" * 32, "8" * 32 + "-i0")
+    put(waiting_key, b"abc")
     check("unexpected waiting", 1, "unexpected waiting")
     check("pending release", 0, "waiting", allow_waiting=True)
+    delete(waiting_key)
     delete(orphan + "table")
     flip(t + "/format", "layout version: 1\nfeature: future\n", 2, "unsupported table format")
     flip(t + "/recovery", "generation: 1\nstate: on\nposition: 0\n", 2, "unsupported recovery mode")
@@ -303,6 +374,35 @@ def run(k, bucket, endpoint, proxy):
     k.delete(t + "/closed_epochs/" + "7" * 32)
     write(t + "/closed_epochs", "epoch: " + "7" * 32 + "\n")
     check("compacted")
+
+    empty = log(4).replace("type: drop", "type: empty")
+    create(packed_log, empty.replace(epoch, creator))
+    check("creator writes again", 1, "write after closure")
+    k.delete(packed_log)
+    create(u + "/members/r", registration.replace(epoch, creator))
+    check("creator joins", 1, "registered creation epoch")
+    k.delete(u + "/members/r")
+
+    log3 = t + "/log/log-0000000003"
+    log4 = t + "/log/log-0000000004"
+    old = uid[:32]
+    close = log(3).replace("type: drop", "type: close epoch") + f"closed: {old}\n"
+    create(log3, close.replace(epoch, old))
+    check("self close")
+    create(log4, empty.replace(epoch, old))
+    check("write after self close", 1, "write after closure")
+    write(log4, close.replace("-f3", "-f4"))
+    check("duplicate close", 1, "repeated closure")
+    write(log3, close)
+    write(log4, empty)
+    check("another writer")
+    write(log4, empty.replace(epoch, old))
+    check("write after another closes", 1, "write after closure")
+    write(log3, close.replace(old, "7" * 32))
+    write(log4, empty.replace(epoch, "7" * 32))
+    check("write after compacted close", 1, "write after closure")
+    k.delete(log4)
+    k.delete(log3)
     check("final")
 
 

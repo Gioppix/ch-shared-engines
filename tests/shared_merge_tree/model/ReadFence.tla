@@ -33,7 +33,9 @@ Start ==
     /\ UNCHANGED <<head, open, known, trimmed, applied, invalid>>
 
 Sync ==
-    /\ query = "sync" /\ open
+    /\ query = "sync"
+    \* Only the broken variant tests the epoch separately at this step.
+    /\ Fault # "SplitCheck" \/ open
     /\ query' = "reading"
     /\ UNCHANGED <<head, open, known, trimmed, applied, required, invalid>>
 

@@ -17,7 +17,7 @@ Init ==
     /\ proof = FALSE
     /\ blob = TRUE
     /\ scan = "start"
-    /\ earlyEmpty = FALSE
+    /\ earlyEmpty = "none"
 
 \* The reader observes one of the tables. Before it applies a removal its
 \* low position protects the object. Afterwards the position includes the
@@ -92,14 +92,19 @@ MoveToRetired ==
 
 ReadRefsEarly ==
     /\ Fault = "EarlyRefs" /\ owner = "live" /\ ~ref
-    /\ earlyEmpty' = TRUE
+    /\ earlyEmpty' = "refs"
+    /\ UNCHANGED <<owner, clone, ref, table, reader, proof, blob, scan>>
+
+ReadPositionsEarly ==
+    /\ Fault = "EarlyPositions" /\ owner = "live" /\ reader = "absent"
+    /\ earlyEmpty' = "positions"
     /\ UNCHANGED <<owner, clone, ref, table, reader, proof, blob, scan>>
 
 \* Separate the decision to collect from the irreversible operation.
 ProveUnreachable ==
     /\ owner \in {"log", "retired"}
-    /\ Drained("source")
-    /\ ~ref \/ earlyEmpty
+    /\ Drained("source") \/ earlyEmpty = "positions"
+    /\ ~ref \/ earlyEmpty = "refs"
     /\ proof' = TRUE
     /\ UNCHANGED <<owner, clone, ref, table, reader, blob, scan, earlyEmpty>>
 
@@ -132,7 +137,7 @@ Sweep ==
 Next ==
     \/ Register \/ ReadSnapshot \/ InstallLate \/ ApplyRemoval \/ Release
     \/ Clone \/ DropSource \/ DropClone \/ CollectClone \/ MoveToRetired
-    \/ ReadRefsEarly \/ ProveUnreachable \/ CollectOwner \/ Scan \/ Sweep
+    \/ ReadRefsEarly \/ ReadPositionsEarly \/ ProveUnreachable \/ CollectOwner \/ Scan \/ Sweep
 
 NeedsBlob == owner = "live" \/ clone = "live" \/ reader \in {"reading", "holding"}
 I1 == (NeedsBlob \/ owner = "retired") => blob
