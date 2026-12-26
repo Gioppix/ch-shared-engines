@@ -40,7 +40,8 @@ class HistoryTest(unittest.TestCase):
                 check(**history(self.insert, final=rows))
 
     def test_local_and_sequential(self):
-        check(**history(self.insert, self.read))
+        # The stale read comes first, although the insert was invoked before it.
+        self.assertEqual(check(**history(self.insert, self.read)), ["r", "a", "f", "g"])
         sync = op("s", "right", "sync", 3, 4, [])
         check(**history(self.insert, dict(sync, outcome="error"), self.read))
         for ops in (
