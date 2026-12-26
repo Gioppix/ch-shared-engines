@@ -4,3 +4,5 @@ server: 0123456789abcdef0123456789abcdef
 host: localhost
 supported layout: 1
 created: 1
+session timeout: 30000
+data directory: 123456789abcdef0123456789abcdef0

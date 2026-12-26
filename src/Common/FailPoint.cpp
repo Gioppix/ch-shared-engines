@@ -89,7 +89,10 @@ namespace DB
     ONCE(smt_sleep_in_constructor) \
     ONCE(smt_create_table_throw_after_join) \
     REGULAR(smt_join_throw_before_request) \
+    REGULAR(smt_join_out_of_memory) \
+    REGULAR(smt_disconnect_like_crash) \
     ONCE(smt_join_throw_before_confirmation) \
+    ONCE(smt_join_lose_reply) \
     REGULAR(smt_open_part_fail) \
     ONCE(smt_write_part_object_twice) \
     ONCE(smt_lose_part_object) \
@@ -97,6 +100,7 @@ namespace DB
     REGULAR(smt_insert_memory_limit_after_commit) \
     PAUSEABLE(smt_session_pause) \
     PAUSEABLE(smt_updater_pause) \
+    PAUSEABLE(smt_insert_pause_before_commit) \
     ONCE(smt_position_write_lose_reply) \
     PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \

@@ -97,6 +97,8 @@ namespace
 
 /// The number of key prefixes over which the objects of a new table are spread.
 constexpr UInt64 shards_of_new_table = 16;
+/// The shutdown of a server must not take long because of commits whose outcome is unknown.
+constexpr UInt64 max_resolve_on_shutdown_ms = 3000;
 
 constexpr size_t max_table_object_size = 1 << 20;
 
@@ -140,6 +142,7 @@ SharedMergeTreeSession::Identity getIdentity(const TableZnodeInfo & info, const 
         .server = getHexUIntLowercase(ServerUUID::get().toUnderType()),
         .table_uuid = getHexUIntLowercase(table_id.uuid.toUnderType()),
         .host = getFQDNOrHostName(),
+        .data_directory = SharedMergeTreeSession::getDataDirectoryID(context->getPath()),
     };
 }
 
@@ -191,6 +194,8 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             .check_table = [this](const auto & table) { checkTable(table); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
+            .resume = [this](const auto & joined) { return updater->resume(joined); },
+            .find_lost_entries = [this](auto & keeper, const auto & table) { return updater->findLostEntries(keeper, table); },
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
         });
 
@@ -373,16 +378,22 @@ void StorageSharedMergeTree::startup()
     session->start();
 }
 
-void StorageSharedMergeTree::shutdown(bool)
+void StorageSharedMergeTree::shutdown(bool is_drop)
 {
     std::lock_guard lock(shutdown_mutex);
     shutdown_called = true;
 
+    /// Afterwards nobody can ask any more, and the objects would stay.
+    if (updater)
+        updater->resolveCommits(max_resolve_on_shutdown_ms);
     /// Everything here can be repeated, because a late `startup` can overtake the first call.
     if (session)
         session->stop();
     if (updater)
         updater->stop();
+    /// Leaving the table closes the epoch too, and while it is open, nobody can take the name in between.
+    if (session)
+        session->disconnect(/*close_epoch=*/ !is_drop && updater && !updater->isAnyPartInUse());
 
     stopOutdatedAndUnexpectedDataPartsLoadingTask();
     background_operations_assignee.finish();
@@ -678,10 +689,14 @@ std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr> StorageShare
     {
         auto res = getPossiblySharedVisibleDataPartsRanges(local_context);
         if (generation == updater->getUnopenedGeneration())
+        {
+            updater->checkReadable();
             return res;
+        }
     }
 
     auto parts = updater->getOpenedParts(check_cancelled);
+    updater->checkReadable();
     auto ranges = std::make_shared<const RangesInDataParts>(parts);
     return {std::move(ranges), std::make_shared<const DataPartsVector>(std::move(parts))};
 }
