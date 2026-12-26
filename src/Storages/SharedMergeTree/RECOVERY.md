@@ -40,7 +40,7 @@ Objects under `<disk prefix>/recovery/<incarnation>/`. None is ever rewritten.
 | `segment-<id>` | records of up to 1,000 parts and the small metadata files of each | with a base. Reused while at least half of its parts live |
 | `predecessors` | all incarnations before this one. **Permanent** | by a recovery, before it copies anything |
 | `generation-<generation>` | how this generation ended: `closed` or `disabled`. **Written once, permanent** | by a recovery, or when recovery is turned off |
-| `attempt-<incarnation>` | empty: somebody tried to recover this incarnation as that one. **Permanent** | by a recovery, as its first object |
+| `attempt-<incarnation>` | the `root id` of the attempt: somebody tried to recover this incarnation as that one. **Permanent** | by a recovery, as its first object |
 | `start` | the name of the base that a recovered incarnation starts with. **Written once, permanent** | by a recovery |
 | `end` | how this incarnation ended. **Written once, permanent** | by `DROP TABLE` or by a recovery |
 
@@ -148,8 +148,8 @@ Otherwise start at the beginning:
    3. `table` of the new incarnation. A `table` object without `predecessors` therefore always belongs to a table from `CREATE`.
 
    Then look for `end` of the source. If it exists and is not the own one, the attempt is lost before it has copied anything: remove the reservation and throw.
-5. **Read** the newest base of that generation and all following deltas without a gap. Find what is newer, and check and copy it, see "Uncertain inserts" below. Each worker writes under its own epoch.
-6. **Fix the state:** write a base of the new incarnation, under its own name as always. It names every part, old and copied. Then write `start` with the name of this base. If `start` exists already, another worker was faster: **use the base it names**, and forget the own one. Then write the entry in the index by path.
+5. **Read** the state of that generation: the newest base that **counts**, and all following deltas without a gap. If the source was itself recovered, several workers may have written a base at its first position (generation 1, position 0). Of these only the one that `start` names counts, all others are ignored for good. Later bases and deltas come only from the published table, whose tree was built from that base, so they count without further checks. Find what is newer, and check and copy it, see "Uncertain inserts" below. Each worker writes under its own epoch.
+6. **Fix the state:** write a base of the new incarnation, under its own name as always. It names every part, old and copied. Then write `start` with the name of this base. If `start` exists already, another worker was faster: **use the base it names**. The own one has lost. It stays until the incarnation is cleaned, or is deleted together with old bases, and nobody ever reads it. Then write the entry in the index by path.
 7. **Build** the tree under `T` from the base in `start` and from nothing else. So tree and base cannot differ, whoever builds which part of it, and a node that exists already is right. No replica can join, because `table-<...>` does not exist. Set `metadata` until its version equals the recovered one, as `RESTORE REPLICA` of `ReplicatedMergeTree` does. Set `base` in `block_numbers/<partition>` above every known block number. Each part keeps its name and is a clone: a new uid, fixed in that base, with a reference to the old one. No blob is copied. The source record that a new reference needs is here the state that was read: the old side deletes nothing any more, and the new side deletes nothing of an incarnation that is not in `<root>/dropped`. Unfinished mutations are created again with their old block numbers.
 8. **Decide:** write `end` of the source with the new incarnation as `successor` and the own `root id`. If the object exists, compare **all** of it:
    - It is equal: the write had succeeded, by this process or another one. Go on.
