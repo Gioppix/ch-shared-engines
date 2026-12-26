@@ -12,8 +12,8 @@ function disable_failpoints()
 {
     $CLICKHOUSE_CLIENT -q "
         SYSTEM DISABLE FAILPOINT smt_disconnect_like_crash;
+        SYSTEM DISABLE FAILPOINT smt_join_lose_reply;
         SYSTEM DISABLE FAILPOINT smt_join_out_of_memory;
-        SYSTEM DISABLE FAILPOINT smt_join_throw_before_confirmation;
         SYSTEM DISABLE FAILPOINT smt_session_pause;
     "
 }
@@ -141,20 +141,19 @@ wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDa
 sql "INSERT INTO t VALUES (1)"
 
 echo "-- also for a new epoch if it did not get the reply that creates it"
-epoch=$(get_epoch t)
+sql "DETACH TABLE t"
 sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
-sql "SYSTEM RECONNECT ZOOKEEPER"
+sql "SYSTEM ENABLE FAILPOINT smt_join_lose_reply"
+sql "ATTACH TABLE t" &
 sql "SYSTEM WAIT FAILPOINT smt_session_pause PAUSE"
-sql "SYSTEM ENABLE FAILPOINT smt_join_throw_before_confirmation"
 sql "SYSTEM NOTIFY FAILPOINT smt_session_pause"
-wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1' AND value NOT LIKE '%$epoch%'"
+wait
 sql "SYSTEM WAIT FAILPOINT smt_session_pause PAUSE"
 epoch=$(get_epoch t)
 sql "SYSTEM ENABLE FAILPOINT smt_join_out_of_memory"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'alive' AND version > 0"
 [[ $(get_epoch t) == "$epoch" ]] || echo "the epoch has changed"
-# The parts were loaded in an epoch that is closed.
 expect TABLE_IS_READ_ONLY "SELECT count() FROM t"
 sql "SYSTEM DISABLE FAILPOINT smt_join_out_of_memory"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
