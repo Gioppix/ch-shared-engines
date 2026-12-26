@@ -1,0 +1,29 @@
+wide parts
+wide1	1_0_0_0	Wide	Full	1000
+wide1	1_1_1_0	Wide	Full	1000
+wide2	1_0_0_0	Wide	Full	1000
+wide2	1_1_1_0	Wide	Full	1000
+2000	1200	1999000	667	667
+0
+their projections
+1234
+a merge on the other replica
+wide1	1_0_2_1	Wide	Full	3000
+wide2	1_0_2_1	Wide	Full	3000
+3000	1400	4498500	1000	1000
+1234
+a new process opens the part from its manifest
+3000	1400	4498500	1000	1000
+1
+1
+compact parts
+compact1	Compact	Full	1000
+compact2	Compact	Full	1000
+1000	499500	1000
+packed parts are merged into one with full storage
+all_0_0_0	Packed	5000
+all_1_1_0	Packed	5000
+all_2_2_0	Packed	5000
+all_0_2_1	Full	15000
+15000	37492500
+full	4
