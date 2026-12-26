@@ -8,6 +8,14 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_position_write_lose_reply;
+    "
+}
+trap disable_failpoints EXIT
+
 # A replica writes to Keeper how far it has applied the log. A write whose reply is lost must not stop the ones after it.
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"

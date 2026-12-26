@@ -7,6 +7,15 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_session_pause;
+        SYSTEM DISABLE FAILPOINT smt_updater_pause;
+    "
+}
+trap disable_failpoints EXIT
+
 # Nobody has to keep the data of a replica whose epoch was closed. So it must not answer any query as soon as it can know that,
 # even if the watch on its epoch arrives late. Here the watch is held back.
 

@@ -7,6 +7,19 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_after_op;
+        SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_before_op;
+        SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome;
+        SYSTEM DISABLE FAILPOINT smt_lose_part_object;
+        SYSTEM DISABLE FAILPOINT smt_open_part_fail;
+        SYSTEM DISABLE FAILPOINT smt_write_part_object_twice;
+    "
+}
+trap disable_failpoints EXIT
+
 # What happens to an insert if Keeper or the object storage fails. The audit after the test finds each object that is left
 # over and each one that is missing.
 
