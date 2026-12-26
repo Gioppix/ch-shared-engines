@@ -22,6 +22,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/PartitionCommands.h>
+#include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -62,7 +63,7 @@ namespace ServerSetting
 
 namespace Setting
 {
-    extern const SettingsBool select_sequential_consistency;
+    extern const SettingsUInt64 select_sequential_consistency;
 }
 
 using namespace SharedMergeTree;
@@ -244,7 +245,7 @@ SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
         const auto path = getObjectPath(fmt::format("recovery/{}/table", object.incarnation));
         try
         {
-            storage->removeObjectIfExists(StoredObject(path));
+            SharedMergeTree::removeObjects(storage, {StoredObject(path)});
         }
         catch (...)
         {
@@ -388,18 +389,21 @@ void StorageSharedMergeTree::read(
         query_plan = std::move(*plan);
 }
 
+bool StorageSharedMergeTree::supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const
+{
+    /// In these cases `read` throws, and a count must not hide that.
+    if (isTableReadOnly() || query_context->getSettingsRef()[Setting::select_sequential_consistency])
+        return false;
+    return MergeTreeData::supportsTrivialCountOptimization(storage_snapshot, query_context);
+}
+
 std::optional<UInt64> StorageSharedMergeTree::totalRows(ContextPtr) const
 {
-    /// Not a trivial count, so that `read` throws if the replica is readonly.
-    if (isTableReadOnly())
-        return {};
     return getTotalActiveSizeInRows();
 }
 
 std::optional<UInt64> StorageSharedMergeTree::totalRowsByPartitionPredicate(const ActionsDAG & filter_actions_dag, ContextPtr query_context) const
 {
-    if (isTableReadOnly())
-        return {};
     return totalRowsByPartitionPredicateImpl(filter_actions_dag, query_context, RangesInDataParts(getDataPartsVectorForInternalUsage()));
 }
 

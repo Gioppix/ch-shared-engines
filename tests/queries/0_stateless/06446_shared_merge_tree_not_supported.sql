@@ -19,7 +19,7 @@ SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name 
 
 SELECT '-- not implemented';
 CREATE TABLE t (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/06446', '1') ORDER BY k SETTINGS storage_policy = 's3_cache';
-CREATE TABLE m (k UInt64, v String) ENGINE = MergeTree ORDER BY k SETTINGS storage_policy = 's3_cache';
+CREATE TABLE m (k UInt64, v String) ENGINE = MergeTree ORDER BY k;
 INSERT INTO t VALUES (1, 'a'); -- { serverError NOT_IMPLEMENTED }
 OPTIMIZE TABLE t FINAL; -- { serverError NOT_IMPLEMENTED }
 TRUNCATE TABLE t; -- { serverError NOT_IMPLEMENTED }

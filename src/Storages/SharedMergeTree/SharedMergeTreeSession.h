@@ -113,17 +113,28 @@ private:
     zkutil::ZooKeeperPtr getKeeper() const;
     OpenResult open(zkutil::ZooKeeper & keeper) const;
 
-    void createOrJoin(const Definition & definition, const std::function<void()> & check_cancelled);
-    /// Does nothing if another replica was faster.
-    void createTable(zkutil::ZooKeeper & keeper, const Definition & definition) const;
-    /// Throws if the owner of the name comes back.
+    /// An attempt to create the table that was neither confirmed nor refused by Keeper.
+    struct UnfinishedCreation
+    {
+        std::unique_ptr<SharedMergeTreeKeeper> table;
+        SharedMergeTreeKeeper::Creation creation;
+    };
+
+    void createOrJoin(
+        const Definition & definition, std::optional<UnfinishedCreation> & unfinished, const std::function<void()> & check_cancelled);
+    /// Returns also if another replica was faster.
+    void createTable(
+        zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const;
+    /// After this the attempt cannot take effect any more, or it already has.
+    void resolve(zkutil::ZooKeeper & keeper, std::optional<UnfinishedCreation> & unfinished) const;
+    /// Throws if the owner of the name connects within one session timeout.
     void waitForInactiveOwner(
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch,
         const std::function<void()> & check_cancelled) const;
 
     /// Returns why the replica must stay readonly, or nothing if it has joined.
     std::optional<String> attach();
-    void join(const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode);
+    void join(const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode, std::optional<Int32> inactive_cversion = {});
 
     void run();
     void setJoined(JoinedPtr joined_);
