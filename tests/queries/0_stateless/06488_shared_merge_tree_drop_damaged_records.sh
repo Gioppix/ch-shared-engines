@@ -29,7 +29,8 @@ sql "DROP TABLE damaged SYNC"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'damaged'"
 sql "SYSTEM FLUSH LOGS text_log"
 sql "SELECT level, extract(message, 'It has .*') FROM system.text_log
-    WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 10 MINUTE AND message LIKE '%$path/damaged/parts/all_1_1_0 %'"
+    WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 10 MINUTE AND message LIKE '%$path/damaged/parts/all_1_1_0 %'
+    FORMAT TSVRaw"
 
 echo "-- a newer server may have written the record, so somebody has to decide, and the statement does not wait for that"
 create newer
