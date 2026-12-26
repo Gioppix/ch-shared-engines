@@ -410,7 +410,7 @@ public:
     GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries) const;
 
     /// The division of the parts of one `Garbage`.
-    struct Cleaning
+    struct CleaningPlan
     {
         Garbage garbage;
         /// All of their objects can be deleted, the one with the highest number last.
@@ -423,11 +423,11 @@ public:
 
     /// Announces the deletion of the unreferenced parts, so that an audit does not miss their objects.
     /// Returns nothing if somebody else has finished this record. A write that grows.
-    std::optional<Cleaning> beginCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Garbage & garbage) const;
+    std::optional<CleaningPlan> beginCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Garbage & garbage) const;
     /// Only after each object of the unreferenced parts is gone. Returns false if another cleaner
     /// has changed the list. Then call `beginCleaning` again: the division can be another one by now.
     /// A write that grows.
-    bool finishCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Cleaning & cleaning) const;
+    bool finishCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const CleaningPlan & plan) const;
     /// Only for `GarbageList::empty_entries`. Needs no lease, and Keeper accepts it also when it is short of memory.
     void removeEntries(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const VectorWithMemoryTracking<Int64> & entries) const;
 

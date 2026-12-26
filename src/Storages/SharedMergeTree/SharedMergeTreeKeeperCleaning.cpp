@@ -126,7 +126,7 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
     if (!is_own_open)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The epoch {} of the table {} was closed", joined.epoch, tablePath());
 
-    const auto being_deleted = toSet(parseRecord<SharedMergeTree::Cleaning>(reads[2].data).uids);
+    const auto being_deleted = toSet(parseRecord<Cleaning>(reads[2].data).uids);
     auto is_begun = [&](const Garbage & garbage)
     {
         return std::ranges::any_of(garbage.parts, [&](const auto & part) { return being_deleted.contains(part.uid); });
@@ -208,15 +208,15 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
     return result;
 }
 
-std::optional<SharedMergeTreeKeeper::Cleaning> SharedMergeTreeKeeper::beginCleaning(
+std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginCleaning(
     zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Garbage & garbage) const
 {
     const auto record_path = garbage.sequence ? logPath(*garbage.sequence) : retiredPath(garbage.parts.at(0).uid);
     while (true)
     {
-        Cleaning result{.garbage = garbage, .unreferenced = {}, .referenced = {}, .list = {}, .list_version = 0};
+        CleaningPlan result{.garbage = garbage, .unreferenced = {}, .referenced = {}, .list = {}, .list_version = 0};
         Coordination::Stat stat;
-        result.list = parseRecord<SharedMergeTree::Cleaning>(keeper.get(cleaningPath(), &stat));
+        result.list = parseRecord<Cleaning>(keeper.get(cleaningPath(), &stat));
         result.list_version = stat.version;
         const auto being_deleted = toSet(result.list.uids);
 
@@ -277,23 +277,23 @@ std::optional<SharedMergeTreeKeeper::Cleaning> SharedMergeTreeKeeper::beginClean
     }
 }
 
-bool SharedMergeTreeKeeper::finishCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Cleaning & cleaning) const
+bool SharedMergeTreeKeeper::finishCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const CleaningPlan & plan) const
 {
-    const auto & garbage = cleaning.garbage;
+    const auto & garbage = plan.garbage;
     Requests ops{
         checkMarker(joined),
         zkutil::makeRemoveRequest(garbage.sequence ? logPath(*garbage.sequence) : retiredPath(garbage.parts.at(0).uid), -1)};
-    for (const auto & part : cleaning.referenced)
+    for (const auto & part : plan.referenced)
         ops.emplace_back(zkutil::makeCreateRequest(retiredPath(part.uid), serializeRecord(Retired{part, {}}), zkutil::CreateMode::Persistent));
     const size_t list_index = ops.size();
-    if (!cleaning.unreferenced.empty())
+    if (!plan.unreferenced.empty())
     {
         UnorderedSetWithMemoryTracking<String> deleted;
-        for (const auto & part : cleaning.unreferenced)
+        for (const auto & part : plan.unreferenced)
             deleted.insert(part.uid);
-        auto list = cleaning.list;
+        auto list = plan.list;
         std::erase_if(list.uids, [&](const auto & uid) { return deleted.contains(uid); });
-        ops.emplace_back(zkutil::makeSetRequest(cleaningPath(), serializeRecord(list), cleaning.list_version));
+        ops.emplace_back(zkutil::makeSetRequest(cleaningPath(), serializeRecord(list), plan.list_version));
     }
 
     Responses responses;

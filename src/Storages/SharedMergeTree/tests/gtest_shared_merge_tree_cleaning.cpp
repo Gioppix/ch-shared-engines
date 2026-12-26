@@ -23,7 +23,7 @@ namespace
 {
 
 using Garbage = SharedMergeTreeKeeper::Garbage;
-using Cleaning = SharedMergeTreeKeeper::Cleaning;
+using CleaningPlan = SharedMergeTreeKeeper::CleaningPlan;
 
 /// Lets another cleaner act just before a write.
 class HookedKeeper final : public Coordination::TestKeeper
@@ -180,19 +180,19 @@ protected:
 
     void setList(const VectorWithMemoryTracking<String> & uids) const
     {
-        zk->set(table.cleaningPath(), serializeRecord(SharedMergeTree::Cleaning{uids, {}}));
+        zk->set(table.cleaningPath(), serializeRecord(Cleaning{uids, {}}));
     }
 
     VectorWithMemoryTracking<String> getList() const
     {
-        return parseRecord<SharedMergeTree::Cleaning>(zk->get(table.cleaningPath())).uids;
+        return parseRecord<Cleaning>(zk->get(table.cleaningPath())).uids;
     }
 
     auto find(size_t max_entries = 1000) const { return table.findGarbage(*zk, first.joined, max_entries); }
 
-    std::optional<Cleaning> begin(const Garbage & garbage) const { return table.beginCleaning(*zk, first.joined, garbage); }
+    std::optional<CleaningPlan> begin(const Garbage & garbage) const { return table.beginCleaning(*zk, first.joined, garbage); }
 
-    bool finish(const Cleaning & cleaning) const { return table.finishCleaning(*zk, first.joined, cleaning); }
+    bool finish(const CleaningPlan & plan) const { return table.finishCleaning(*zk, first.joined, plan); }
 
     static VectorWithMemoryTracking<Int64> sequencesOf(const VectorWithMemoryTracking<Garbage> & garbage)
     {
@@ -379,7 +379,7 @@ TEST_F(SharedMergeTreeCleaningTest, TwoCleanersDivideAgain)
     ASSERT_EQ(sequencesOf(found.garbage), (Numbers{3, 6}));
 
     /// The other one takes both entries after the first has seen the reference, and before it writes.
-    std::optional<Cleaning> other;
+    std::optional<CleaningPlan> other;
     hooked->before_write = [&]
     {
         zk->remove(table.referencesPath(b.uid) + "/" + referrer);
