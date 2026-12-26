@@ -59,6 +59,13 @@ void checkComponent(std::string_view name)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid SharedMergeTree node name");
 }
 
+void checkPartition(std::string_view partition)
+{
+    checkComponent(partition);
+    if (!isValidPartitionID(partition))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid SharedMergeTree partition id");
+}
+
 Int64 suffix(std::string_view name, std::string_view prefix)
 {
     if (name.starts_with(prefix))
@@ -323,6 +330,18 @@ String SharedMergeTreeKeeper::mutationsPath() const
     return joinZooKeeperPath(tablePath(), "mutations");
 }
 
+String SharedMergeTreeKeeper::blockNumbersPath(const String & partition) const
+{
+    checkPartition(partition);
+    return joinZooKeeperPath(tablePath(), "block_numbers", partition);
+}
+
+String SharedMergeTreeKeeper::jobsPath(const String & partition) const
+{
+    checkPartition(partition);
+    return joinZooKeeperPath(tablePath(), "jobs", partition);
+}
+
 String SharedMergeTreeKeeper::replicaPath(const String & name) const
 {
     checkComponent(name);
@@ -415,7 +434,7 @@ void SharedMergeTreeKeeper::Creation::cancel(zkutil::ZooKeeper & keeper)
     auto code = keeper.tryRemove(fence);
     if (code != Error::ZOK && code != Error::ZNONODE)
         throw Coordination::Exception::fromPath(code, fence);
-    state = State::Absent;
+    state = State::Refused;
 }
 
 void SharedMergeTreeKeeper::checkCreation(const Creation & creation) const
@@ -890,8 +909,13 @@ Int64 SharedMergeTreeKeeper::partitionBase(ZooKeeperWithFaultInjection & client,
 
     /// The base is immutable for this incarnation. Read it in a session that has
     /// already seen the epoch, so a stale read cannot seed the cache after a drop.
-    auto path = joinZooKeeperPath(tablePath(), "block_numbers", partition);
-    client.multi({checkEpoch(joined), makeCreateRequest(path, serializeRecord(BlockNumbers{}), zkutil::CreateMode::Persistent, true)});
+    /// A partition with parts must already have the version that serializes
+    /// merge assignments. Neither parent is ever reset by a later insert.
+    auto path = blockNumbersPath(partition);
+    client.multi({
+        checkEpoch(joined),
+        makeCreateRequest(path, serializeRecord(BlockNumbers{}), zkutil::CreateMode::Persistent, true),
+        makeCreateRequest(jobsPath(partition), "", zkutil::CreateMode::Persistent, true)});
     auto base = parseRecord<BlockNumbers>(client.get(path)).base;
     std::lock_guard lock(bases_mutex);
     return bases.emplace(partition, base).first->second;
@@ -912,12 +936,11 @@ SharedMergeTreeKeeper::Insert::Insert(
 std::unique_ptr<SharedMergeTreeKeeper::Insert> SharedMergeTreeKeeper::allocateInsert(
     std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const
 {
-    checkComponent(partition);
     SharedMergeTreeBlockNumbers numbers(partition, partitionBase(*client, joined, partition));
     std::unique_ptr<Insert> insert(new Insert(client, *this, joined, partition));
     Requests ops{
         checkEpoch(joined),
-        makeCreateRequest(joinZooKeeperPath(tablePath(), "block_numbers", partition, "block-"),
+        makeCreateRequest(blockNumbersPath(partition) + "/block-",
                           serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart), zkutil::CreateMode::EphemeralSequential)};
     Responses responses;
     responses.reserve(ops.size());

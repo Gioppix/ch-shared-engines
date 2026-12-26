@@ -1,9 +1,11 @@
 #include <Storages/SharedMergeTree/RecordIO.h>
+#include <Common/quoteString.h>
 #include <IO/Deflate/Checksums.h>
 
 
 namespace DB::ErrorCodes
 {
+    extern const int BAD_ARGUMENTS;
     extern const int UNKNOWN_FORMAT_VERSION;
 }
 
@@ -26,20 +28,26 @@ void checkShards(UInt64 shards)
     require(shards >= 1 && shards <= 256, "shards");
 }
 
-}
-
-void checkKeeperPath(std::string_view path)
+void checkPath(std::string_view path, int error_code)
 {
-    require(path.starts_with('/') && !path.ends_with('/'), "Keeper path");
+    if (!path.starts_with('/') || path.ends_with('/'))
+        throw Exception(error_code, "Invalid SharedMergeTree Keeper path");
     while (!path.empty())
     {
         path.remove_prefix(1);
         auto end = path.find('/');
-        checkName(path.substr(0, end));
+        checkName(path.substr(0, end), error_code);
         if (end == std::string_view::npos)
             break;
         path.remove_prefix(end);
     }
+}
+
+}
+
+void checkKeeperPath(std::string_view path)
+{
+    checkPath(path, ErrorCodes::BAD_ARGUMENTS);
 }
 
 AttemptID AttemptID::parse(std::string_view text)
@@ -83,7 +91,7 @@ template <> struct Codec<TableMarker>
         io.field("root id", r.root_id);
         io.field("shards", r.shards);
         checkUUID(r.incarnation);
-        checkKeeperPath(r.root);
+        checkPath(r.root, io.userInputError());
         checkUUID(r.root_id);
         checkShards(r.shards);
     }
@@ -101,7 +109,7 @@ template <> struct Codec<RegistryEntry>
         io.field("bucket", r.bucket);
         io.field("prefix", r.prefix);
         io.field("shards", r.shards);
-        checkKeeperPath(r.table_path);
+        checkPath(r.table_path, io.userInputError());
         checkUUID(r.incarnation);
         checkUUID(r.root_id);
         checkShards(r.shards);
@@ -120,8 +128,8 @@ template <> struct Codec<TableObject>
         io.field("shards", r.shards);
         io.field("created", r.created);
         checkUUID(r.incarnation);
-        checkKeeperPath(r.table_path);
-        checkKeeperPath(r.root);
+        checkPath(r.table_path, io.userInputError());
+        checkPath(r.root, io.userInputError());
         checkUUID(r.root_id);
         checkShards(r.shards);
     }
@@ -136,7 +144,8 @@ template <> struct Codec<Format>
         if (r.layout_version != 1)
             throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown SharedMergeTree layout version {}", r.layout_version);
         if (!r.features.empty())
-            throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown required SharedMergeTree feature '{}'", r.features.front());
+            throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown required SharedMergeTree feature {}",
+                quoteString(std::string_view(r.features.front()).substr(0, 64)));
     }
 };
 
@@ -149,7 +158,8 @@ template <> struct Codec<Recovery>
         io.field("position", r.position);
         if (r.state != "off" || r.generation != 0 || r.position != 0)
             throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION,
-                "Unsupported SharedMergeTree recovery state '{}' at generation {} and position {}", r.state, r.generation, r.position);
+                "Unsupported SharedMergeTree recovery state {} at generation {} and position {}",
+                quoteString(std::string_view(r.state).substr(0, 64)), r.generation, r.position);
     }
 };
 
@@ -162,8 +172,9 @@ template <> struct Codec<Epoch>
         io.field("host", r.host);
         io.field("supported layout", r.supported_layout);
         io.list("supported feature", r.supported_features);
+        checkUnique(r.supported_features, "duplicate supported feature");
         io.field("created", r.created);
-        checkName(r.replica);
+        checkName(r.replica, io.userInputError());
         checkUUID(r.server);
         require(r.supported_layout >= 1, "supported layout");
     }
@@ -179,6 +190,7 @@ template <> struct Codec<Replica>
         checkUUID(r.epoch);
         checkUUID(r.server);
         checkUUID(r.table_uuid);
+        require(r.table_uuid != "00000000000000000000000000000000", "table uuid");
     }
 };
 
@@ -196,6 +208,7 @@ template <> struct Codec<ClosedEpochs>
     void operator()(auto & io, auto & r) const
     {
         io.list("epoch", r.epochs);
+        checkUnique(r.epochs, "duplicate epoch");
         for (const auto & epoch : r.epochs)
             checkUUID(epoch);
     }
@@ -216,6 +229,7 @@ template <> struct Codec<Position>
         io.field("writes", r.writes);
         io.applied(r.applied);
         io.list("in use", r.in_use);
+        checkUnique(r.in_use, "duplicate in use");
         io.field("resolved", r.resolved[0], r.resolved[1], r.resolved[2], r.resolved[3]);
     }
 };
@@ -227,7 +241,7 @@ template <> struct Codec<Token>
         io.field("name", r.name);
         io.field("uid", r.uid);
         io.field("block", r.block);
-        checkName(r.name);
+        checkPartName(r.name);
         require(!AttemptID::parse(r.uid).isFence(), "uid");
     }
 };
@@ -263,7 +277,7 @@ template <> struct Codec<Reference>
         io.field("own blobs", r.own_blobs);
         io.field("own bytes", r.own_bytes);
         checkUUID(r.incarnation);
-        checkKeeperPath(r.table_path);
+        checkPath(r.table_path, io.userInputError());
         require(r.own_blobs != 0, "own blobs");
     }
 };
@@ -273,6 +287,7 @@ template <> struct Codec<Cleaning>
     void operator()(auto & io, auto & r) const
     {
         io.list("uid", r.uids);
+        checkUnique(r.uids, "duplicate uid");
         for (const auto & uid : r.uids)
             require(!AttemptID::parse(uid).isFence(), "uid");
     }
