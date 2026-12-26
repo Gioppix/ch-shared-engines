@@ -1157,6 +1157,8 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid SharedMergeTree commit state or floor");
     if (entry.epoch != joined.epoch || entry.type == "create" || entry.type == "close epoch")
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong SharedMergeTree entry for {}", epoch_path);
+    if (!entry.tokens.empty())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "SharedMergeTree commit with deduplication tokens is not supported");
     if (inputs == Inputs::Detached && entry.type != "attach" && entry.type != "drop")
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unexpected detached inputs for {}", entry.id);
 

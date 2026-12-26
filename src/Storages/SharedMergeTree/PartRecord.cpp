@@ -197,14 +197,17 @@ std::string_view RecordIO::ownIncarnation(const PartRecord & part)
 
 void RecordIO::checkRemovedPart(const RemovedPart & part)
 {
-    const bool patch = parsePartName(part.name).isPatch();
+    const auto info = parsePartName(part.name);
     auto id = AttemptID::parse(part.uid);
     require(!id.isFence(), "part uid");
-    if (id.kind == 'i' || id.kind == 'u')
-        require(patch == (id.kind == 'u'), "patch part uid");
+    if (id.kind == 'i')
+        require(!info.isPatch() && info.min_block == info.max_block && info.level <= 1 && !info.mutation, "insert part");
+    /// The version is the block of this update in the original partition.
+    if (id.kind == 'u')
+        require(info.isPatch() && info.min_block == info.max_block && info.level == 0 && info.mutation > 0, "patch part");
     /// Only recovery can make a clone of a patch part.
     if (id.kind == 'c')
-        require(!patch, "patch part clone");
+        require(!info.isPatch(), "patch part clone");
     if (part.own_blobs == 0)
         require((id.kind == 'm' || id.kind == 'c') && part.own_bytes == 0, "own blobs");
     UnorderedSetWithMemoryTracking<std::string_view> owners;
