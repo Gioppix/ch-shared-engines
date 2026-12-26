@@ -240,6 +240,72 @@ TEST(PackedFilesWriter, IndexFileNames)
         ASSERT_THROW(round_trip(file_name), Exception) << file_name;
 }
 
+/// Keeps the ranges in memory.
+class TestTemporaryFile final : public IPackedFilesTemporaryFile
+{
+public:
+    size_t startRange() override
+    {
+        ranges.emplace_back();
+        return ranges.size() - 1;
+    }
+
+    void write(const char * data, size_t size) override { ranges.back().append(data, size); }
+    void finishWriting() override {}
+    std::unique_ptr<ReadBuffer> readRange(size_t position) override { return std::make_unique<ReadBufferFromOwnString>(ranges.at(position)); }
+
+private:
+    Strings ranges;
+};
+
+/// The caller gets the bytes that are at the beginning of the archive, and never a part of a file.
+TEST(PackedFilesWriter, Head)
+{
+    static constexpr auto version = PackedFilesIO::VERSION_WITHOUT_UNCOMPRESSED_SIZE;
+    /// The large file comes first, so that only this one is moved to the temporary file.
+    const std::vector<std::pair<String, String>> files{{"c.bin", String(5000, 'c')}, {"a.txt", "first"}, {"b.txt", ""}, {"d.txt", "last"}};
+
+    for (const bool spill : {false, true})
+    {
+        PackedFilesWriter writer;
+        if (spill)
+            writer.setSpillSettings({.create_temporary_file = [] { return std::make_unique<TestTemporaryFile>(); }, .max_bytes_in_memory = 1000});
+
+        for (const auto & [name, content] : files)
+        {
+            auto out = writer.writeFile(name);
+            writeString(content, *out);
+            out->finalize();
+        }
+
+        /// Not in the order of the names.
+        const auto plan = writer.prepareFinalize({"b.txt", "a.txt"}, version);
+        WriteBufferFromOwnString out;
+        writer.finalize(out, plan);
+        const std::string_view archive = out.str();
+
+        size_t last_size = 0;
+        for (size_t max_size = 0; max_size <= archive.size() + 1; ++max_size)
+        {
+            size_t expected_size = PackedFilesWriter::getSerializedIndexSize(plan.ordered_file_names, version);
+            if (expected_size > max_size)
+                expected_size = 0;
+            else
+                for (const auto & name : plan.ordered_file_names)
+                {
+                    const auto & location = plan.index.at(name);
+                    if (location.offset + location.size > max_size || (spill && name == "c.bin"))
+                        break;
+                    expected_size = location.offset + location.size;
+                }
+
+            ASSERT_EQ(writer.getHead(plan, max_size), archive.substr(0, expected_size)) << max_size;
+            last_size = expected_size;
+        }
+        EXPECT_EQ(last_size, spill ? plan.index.at("c.bin").offset : archive.size());
+    }
+}
+
 /// Opening an archive with its first bytes in memory must give the same files, wherever the bytes end.
 template <typename Action>
 static void expectCorrupted(Action && action, size_t size)

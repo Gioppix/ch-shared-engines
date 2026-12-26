@@ -1,5 +1,6 @@
 """Small offline regression cases for the audit. No Keeper or S3 service is used."""
 
+import threading
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -466,6 +467,25 @@ class InventoryTest(unittest.TestCase):
             patch("reconcile.Bucket"),
             patch("reconcile.Audit.run", return_value=0),
         ):
+            self.assertEqual(main(), 0)
+
+    def test_session(self):
+        """A client that only reads loses its session, so something else has to reach the leader during the audit."""
+        renewed = threading.Event()
+        env = dict.fromkeys(
+            ("SMT_BACKEND_ENDPOINT", "SMT_S3_ENDPOINT", "SMT_KEEPER_ENDPOINTS", "SMT_KEEPER_ROOT", "SMT_BUCKET"),
+            "test",
+        )
+        with (
+            patch("sys.argv", ["reconcile.py"]),
+            patch.dict("os.environ", env, clear=True),
+            patch("reconcile.KazooClient") as factory,
+            patch("reconcile.Bucket"),
+            patch("reconcile.Audit.run", side_effect=lambda: 0 if renewed.wait(5) else 1),
+        ):
+            # An interruption of the connection must not end it.
+            factory.return_value.connected = False
+            factory.return_value.sync_async.side_effect = lambda path: renewed.set()
             self.assertEqual(main(), 0)
 
 
