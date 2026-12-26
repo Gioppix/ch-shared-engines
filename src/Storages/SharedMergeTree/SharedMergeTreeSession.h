@@ -76,8 +76,8 @@ public:
         zkutil::ZooKeeperPtr keeper;
         std::shared_ptr<const SharedMergeTreeKeeper> table;
         SharedMergeTreeKeeper::JoinedEpoch epoch;
-        /// The parts that this epoch writes.
-        mutable SharedMergeTreeAttempts attempts;
+        /// The parts that this epoch writes. The same object in each session of the epoch.
+        std::shared_ptr<SharedMergeTreeAttempts> attempts;
     };
     using JoinedPtr = std::shared_ptr<const Joined>;
 
@@ -90,6 +90,11 @@ public:
         std::function<Int64(const Joined &)> load;
         /// The parts that were loaded become the parts of the table. Called before anybody else gets the new epoch.
         std::function<void(const JoinedPtr &)> activate;
+        /// The epoch goes on in a new session, so the parts are still the right ones. Returns why this is not possible, if Keeper
+        /// does not have everything that it has confirmed before.
+        std::function<std::optional<String>(const JoinedPtr &)> resume;
+        /// Before a join with a new epoch. Returns which entries of the log are missing although this process knows them.
+        std::function<std::optional<String>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &)> find_lost_entries;
         /// `can_read` is false if other replicas do not have to keep the data of this one any more.
         std::function<void(bool can_read)> deactivate;
     };
@@ -194,7 +199,15 @@ private:
         bool can_read = false;
     };
 
-    /// Returns nothing if the replica has joined.
+    static Obstacle describePause(UInt64 pause_ms);
+    static String describeLostWrites(const String & evidence);
+    /// If Keeper was restored from an older snapshot, it does not have everything that it has confirmed to this process. Only for
+    /// a process whose last epoch is gone, so before it joins with a new one.
+    std::optional<String> findLostWrites(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table) const;
+    /// Goes on with the epoch `held` in a new session. Returns nothing if the replica is connected again, or if the epoch was
+    /// closed. Then `held` is empty.
+    std::optional<Obstacle> reconnect(const zkutil::ZooKeeperPtr & keeper);
+    /// Joins with a new epoch. Returns nothing if the replica has joined.
     std::optional<Obstacle> attach(const zkutil::ZooKeeperPtr & keeper);
     /// Returns nothing if the replica has joined, and otherwise the milliseconds to wait, because Keeper is out of memory.
     [[nodiscard]] std::optional<UInt64> join(
@@ -267,6 +280,8 @@ private:
     };
     std::optional<ObservedEpoch> observed;
 
+    /// The last epoch in which this process could write, also after it was closed.
+    std::optional<SharedMergeTreeKeeper::JoinedEpoch> last_joined_epoch;
     /// The last epoch of this process, until it is known to be closed. In contrast to `joined`, it stays without a session.
     JoinedPtr held;
     /// The parts were loaded in this epoch. Otherwise the ones that the table still has are from an earlier epoch, and nobody

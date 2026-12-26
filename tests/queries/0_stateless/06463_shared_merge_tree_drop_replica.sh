@@ -4,6 +4,9 @@
 # no-parallel: failpoints, and SYSTEM DROP REPLICA. The style check asks for it, also if only one table is concerned
 # long: waits for more than the timeout of a session
 
+# Otherwise the output of a statement has log lines of the server, which can name other errors than the one it ends with.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
@@ -30,6 +33,12 @@ function sql()
 function keeper()
 {
     $CLICKHOUSE_KEEPER_CLIENT -q "$1"
+}
+
+# The same as a real sign of life. The client of Keeper does not parse an empty value.
+function sign_of_life()
+{
+    sql "INSERT INTO system.zookeeper (path, name, value) VALUES ('$path/epochs/$epoch', 'alive', '')"
 }
 
 function create()
@@ -105,13 +114,19 @@ keeper "create '$path/epochs/$epoch/active' 'returned'; rm '$path/epochs/$epoch/
 wait
 members
 
+echo "-- damage is reported as such, and nothing is removed"
+keeper "set '$path/epochs/$epoch/alive' 'damaged'"
+drop_replica damaged 2 CORRUPTED_DATA
+sign_of_life
+members
+
 echo "-- the process gives a sign of life just before the name is removed"
 # Without the name, the statement would not get to the failpoint.
 [[ $(members) == *$'\n2\t1' ]] || exit 1
 sql "SYSTEM ENABLE FAILPOINT smt_drop_replica_pause_before_removal"
 drop_replica sign 2 TABLE_WAS_NOT_DROPPED &
 sql "SYSTEM WAIT FAILPOINT smt_drop_replica_pause_before_removal PAUSE"
-keeper "set '$path/epochs/$epoch/alive' ''"
+sign_of_life
 sql "SYSTEM NOTIFY FAILPOINT smt_drop_replica_pause_before_removal"
 wait
 sql "SYSTEM DISABLE FAILPOINT smt_drop_replica_pause_before_removal"
