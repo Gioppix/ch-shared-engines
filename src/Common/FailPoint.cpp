@@ -101,6 +101,8 @@ namespace DB
     PAUSEABLE(smt_session_pause) \
     PAUSEABLE(smt_updater_pause) \
     PAUSEABLE(smt_insert_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_insert_pause_before_send) \
+    PAUSEABLE(smt_insert_pause_before_resolve) \
     ONCE(smt_position_write_lose_reply) \
     PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \
@@ -580,6 +582,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_merge_pause_before_commit) \
     REGULAR(smt_merge_resolve_fail) \
     REGULAR(smt_merge_memory_limit) \
+    ONCE(smt_write_manifest_fail) \
     ONCE(smt_assign_job_conflict) \
     PAUSEABLE_ONCE(smt_metadata_update_pause_before_apply) \
     PAUSEABLE(mt_pause_before_register_mutation) \

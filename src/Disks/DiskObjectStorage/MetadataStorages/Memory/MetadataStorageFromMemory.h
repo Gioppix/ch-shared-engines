@@ -39,13 +39,16 @@ public:
     /// or overwriting a file never releases them. `IDiskTransaction::undo` still deletes the blobs that
     /// the transaction has uploaded.
     using ObjectKeyForPathFunction = std::function<ObjectStorageKey(const std::string & path)>;
+    /// The size up to which the file at `path` is stored inline, even if the settings of the write ask for less.
+    using MaxInlineBytesForPathFunction = std::function<size_t(const std::string & path)>;
 
     /// `key_generator_` may be null for a storage that only resolves existing blobs, and is not used
     /// if there is `object_key_for_path_`.
     MetadataStorageFromMemory(
         std::string compatible_key_prefix_,
         ObjectStorageKeyGeneratorPtr key_generator_,
-        ObjectKeyForPathFunction object_key_for_path_ = {});
+        ObjectKeyForPathFunction object_key_for_path_ = {},
+        MaxInlineBytesForPathFunction max_inline_bytes_for_path_ = {});
 
     ~MetadataStorageFromMemory() override = default;
 
@@ -96,6 +99,8 @@ public:
 
     bool supportsInlineData() const override { return true; }
 
+    size_t getMaxInlineBytes(const std::string & path, const WriteSettings & settings) const override;
+
     bool appliesOperationsEagerly() const override { return true; }
 
     ObjectStorageKeyGeneratorPtr getKeyGenerator() const override { return key_generator; }
@@ -126,6 +131,7 @@ private:
     std::string compatible_key_prefix;
     ObjectStorageKeyGeneratorPtr key_generator;
     ObjectKeyForPathFunction object_key_for_path;
+    MaxInlineBytesForPathFunction max_inline_bytes_for_path;
 
     InMemoryDirectoryTree tree;
 

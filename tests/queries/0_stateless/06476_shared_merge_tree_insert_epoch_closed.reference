@@ -1,0 +1,7 @@
+-- others have closed the epoch before the outcome is known. An entry in the log is still certain
+1
+-- without an entry nobody can tell any more
+(UNKNOWN_STATUS_OF_INSERT)
+-- an epoch that was closed before the request ends the insert
+(TABLE_IS_READ_ONLY)
+1

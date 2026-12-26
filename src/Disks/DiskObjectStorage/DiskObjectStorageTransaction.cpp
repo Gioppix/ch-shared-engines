@@ -399,8 +399,7 @@ std::unique_ptr<WriteBufferFromFileBase> DiskObjectStorageTransaction::writeFile
     };
 
     /// Defer the inline-vs-blob decision until the size is known (see `WriteBufferInlineOrBlob`).
-    const size_t max_inline_bytes
-        = (mode == WriteMode::Rewrite && metadata_storage->supportsInlineData()) ? settings.inline_file_max_bytes : 0;
+    const size_t max_inline_bytes = mode == WriteMode::Rewrite ? metadata_storage->getMaxInlineBytes(path, settings) : 0;
     return std::make_unique<WriteBufferInlineOrBlob>(
         path,
         max_inline_bytes,

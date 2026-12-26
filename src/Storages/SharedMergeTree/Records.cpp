@@ -214,6 +214,15 @@ template <> struct Codec<Active>
     }
 };
 
+template <> struct Codec<Cleaner>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.field("epoch", r.epoch);
+        checkUUID(r.epoch);
+    }
+};
+
 template <> struct Codec<ClosedEpochs>
 {
     void operator()(auto & io, auto & r) const
@@ -315,6 +324,7 @@ INSTANTIATE_SHARED_MERGE_TREE_RECORD(Recovery);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Epoch);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Replica);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Active);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(Cleaner);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(ClosedEpochs);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(ClosedEpoch);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Position);

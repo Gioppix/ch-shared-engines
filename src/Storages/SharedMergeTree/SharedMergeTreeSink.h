@@ -1,11 +1,15 @@
 #pragma once
 
 #include <Processors/Sinks/SinkToStorage.h>
+#include <Interpreters/InsertDeduplication.h>
 #include <Storages/MergeTree/InsertBlockInfo.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Common/ProfileEvents.h>
+#include <Common/ZooKeeper/ZooKeeperRetries.h>
+
+#include <variant>
 
 
 namespace DB
@@ -32,6 +36,8 @@ private:
         /// Declared first: it deletes the objects, so it must outlive the part and its uploads.
         SharedMergeTreePartAttemptPtr attempt;
         BlockWithPartition block;
+        /// Its tokens belong to the rows of `block`: one for a normal insert, and one for each query of an async insert.
+        DeduplicationInfo::Ptr deduplication_info;
         MergeTreeTemporaryPartPtr temp_part;
         UInt64 elapsed_ns = 0;
         ProfileEvents::Counters counters;
@@ -41,16 +47,53 @@ private:
     void consume(Chunk & chunk) override;
     void onFinish() override;
 
+    using TokenHashes = SharedMergeTreeKeeper::TokenHashes;
+    using TokenView = SharedMergeTreeKeeper::TokenView;
+
     /// Object storage writes in the background, so the parts of one block are finished while the next one is prepared.
     void finishDelayedParts();
-    /// Returns the number of the log entry.
-    Int64 commit(NewPart & new_part);
+    /// Returns false if no row is left, which can happen with `optimize_on_insert`.
+    bool upload(NewPart & new_part);
+    /// Returns the number of the log entry. If the rows of some tokens are already in the table, it inserts nothing and returns
+    /// these tokens. Then the part is gone, and the other rows need a new one.
+    std::variant<Int64, Strings> commit(NewPart & new_part);
+    /// Sends the part once, with a new block number, and returns the number of its log entry. Returns nothing if Keeper has refused
+    /// it because of a token. This proves no duplicate. Throws if it was not inserted for another reason, and also if nobody knows.
+    /// In that case `insert` has to be resolved before anything else is sent.
+    std::optional<Int64> send(
+        NewPart & new_part, const SharedMergeTreeSession::Joined & joined, SharedMergeTree::PartRecord & record,
+        const std::optional<String> & small_files, const TokenHashes & tokens, const TokenView & view,
+        std::unique_ptr<SharedMergeTreeKeeper::Insert> & insert);
+    /// Returns nothing if the request was not committed and never will be. Throws if this is still unknown.
+    static std::optional<Int64> resolve(SharedMergeTreeKeeper::Insert & insert, zkutil::ZooKeeper & keeper);
+
+    /// With the settings for `ReplicatedMergeTree` and the time limit of the query.
+    ZooKeeperRetriesControl createRetries(const char * name) const;
+    /// If the replica is readonly for a moment only, it returns nothing, and `retries` tries again. Throws if somebody has to act.
+    SharedMergeTreeSession::JoinedPtr tryGetJoined(ZooKeeperRetriesControl & retries) const;
+    SharedMergeTreeSession::JoinedPtr waitUntilJoined() const;
+
+    TokenHashes getTokens(const NewPart & new_part) const;
+    /// Saves the upload if the rows are already in the table, usually because a client repeats an insert.
+    void removeKnownDuplicates(std::vector<NewPart> & new_parts) const;
+    /// Only this decides what is a duplicate. If there is one, this replica has applied the entry with its rows, so that the next
+    /// query sees them. Returns nothing if the session or the epoch has changed, and then `retries` tries again.
+    std::optional<TokenView> readTokens(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const TokenHashes & tokens, const String & uid,
+        ZooKeeperRetriesControl & retries) const;
+    /// Removes the rows of these tokens from the block. Returns false if none is left.
+    bool removeDuplicates(NewPart & new_part, const Strings & duplicates) const;
+
     [[noreturn]] void throwEpochClosed(const SharedMergeTreeSession::Joined & joined, const String & part_name) const;
 
     StorageSharedMergeTree & storage;
     const StorageMetadataPtr metadata_snapshot;
     const size_t max_parts_per_block;
     const ContextPtr context;
+    /// Of the table. An insert can switch it off as well.
+    const bool deduplicate;
+    /// Gets the session before each request. One for all parts, so that a seed gives the same faults again.
+    const std::shared_ptr<ZooKeeperWithFaultInjection> fault_injection;
     /// Evaluated on the thread of the query, and thrown when the sink starts.
     std::exception_ptr too_many_parts_exception;
     bool has_consumed = false;

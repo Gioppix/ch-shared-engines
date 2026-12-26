@@ -2,6 +2,7 @@
 
 #include <Core/BackgroundSchedulePool.h>
 #include <Interpreters/Context.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
@@ -35,6 +36,8 @@ namespace ErrorCodes
     extern const int FAULT_INJECTED;
     extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int UNKNOWN_STATUS_OF_INSERT;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
 namespace FailPoints
@@ -187,8 +190,9 @@ std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdat
         if (responses[i].error != Error::ZOK)
             throw Coordination::Exception::fromPath(responses[i].error, paths[i]);
         const Int64 number = last + static_cast<Int64>(i);
-        entries.emplace_back(number, parseRecord<LogEntry>(responses[i].data));
-        checkSupported(number, entries.back().second);
+        const auto & stat = responses[i].stat;
+        entries.push_back({number, parseRecord<LogEntry>(responses[i].data), stat.czxid, stat.ctime});
+        checkSupported(number, entries.back().entry);
     }
     return entries;
 }
@@ -245,7 +249,7 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
         const auto entries = readLog(joined_, state.position, max_entries);
         if (!entries)
             throw Coordination::Exception::fromPath(Error::ZNONODE, table.epochPath(joined_.epoch.epoch));
-        for (const auto & [number, entry] : *entries)
+        for (const auto & [number, entry, czxid, ctime] : *entries)
         {
             for (const auto & removed : entry.removed)
             {
@@ -304,8 +308,9 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         LOG_DEBUG(log, "Read {} parts at the log entry {}: {} are new, {} are gone",
             loaded.parts.size(), loaded.position, added.size(), removed.size());
 
-        change(std::move(added), removed, loaded.position);
-        last_applied_id = loaded.last_entry_id;
+        change(std::move(added), removed, {loaded.position, loaded.last_entry_id});
+        /// The entries before this position were not applied here, and their tokens are not known.
+        storage.cleaner->forgetTokens();
         /// It belongs to the last session.
         next_entry_watch = {};
         /// The session has written this at the end of the join.
@@ -392,7 +397,24 @@ std::optional<String> SharedMergeTreePartsUpdater::compareEntries(
         std::lock_guard lock(state_mutex);
         entries[1] = last_acknowledged;
     }
+    /// After the entries are known, because an insert can be confirmed in the old session until now.
+    keeper.sync(table.logPath());
 
+    VectorWithMemoryTracking<EntryID> missing;
+    for (const auto & entry : entries)
+    {
+        if (entry.number < 0)
+            continue;
+        String data;
+        if (!keeper.tryGet(table.logPath(entry.number), data))
+            missing.push_back(entry);
+        else if (const auto record = parseRecord<LogEntry>(data); record.id != entry.id)
+            return fmt::format("The log entry {} was {} and is {} now", entry.number, entry.id, record.id);
+    }
+    if (missing.empty())
+        return {};
+
+    /// The log can be long, so it is listed only now. If an entry was trimmed before it was read above, then there is a later one.
     Int64 head = -1;
     for (const auto & name : keeper.getChildren(table.logPath()))
         head = std::max(head, SharedMergeTreeKeeper::parseLogName(name));
@@ -400,21 +422,10 @@ std::optional<String> SharedMergeTreePartsUpdater::compareEntries(
     if (const auto last = std::max(entries[0].number, entries[1].number); head < last)
         return fmt::format("The log ends with the entry {}, but the entries {} to {} were confirmed", head, head + 1, last);
 
-    for (const auto & entry : entries)
-    {
-        if (entry.number < 0)
-            continue;
-        String data;
-        if (!keeper.tryGet(table.logPath(entry.number), data))
-        {
-            /// Entries are trimmed when the positions of all open epochs have passed them, except for the last one.
-            if (entry.number < head && entry.number <= last_trimmable)
-                continue;
+    for (const auto & entry : missing)
+        /// Entries are trimmed when the positions of all open epochs have passed them, except for the last one.
+        if (entry.number >= head || entry.number > last_trimmable)
             return fmt::format("The log entry {} ({}) has disappeared from Keeper", entry.number, entry.id);
-        }
-        if (const auto record = parseRecord<LogEntry>(data); record.id != entry.id)
-            return fmt::format("The log entry {} was {} and is {} now", entry.number, entry.id, record.id);
-    }
     return {};
 }
 
@@ -500,11 +511,11 @@ void SharedMergeTreePartsUpdater::run()
                 handleClosedEpoch(*current);
                 return;
             }
-            for (auto & [number, entry] : *entries)
+            for (auto & [number, entry, czxid, ctime] : *entries)
             {
                 FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
-                last_applied_id = entry.id;
+                storage.cleaner->addTokens(entry.tokens, czxid, ctime);
             }
 
             if (entries->size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))
@@ -580,13 +591,13 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
 
     LOG_TRACE(log, "Applying the log entry {} of the type '{}' from the replica {}: {} parts are added, {} are removed",
         number, entry.type, entry.replica, added.size(), removed.size());
-    change(std::move(added), removed, number);
+    change(std::move(added), removed, {number, entry.id});
     /// Nothing can fail between these two, so no running merge misses that its sources are gone.
     storage.onApplied(applied);
 }
 
 void SharedMergeTreePartsUpdater::change(
-    TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, Int64 new_position)
+    TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, EntryID last_entry)
 {
     VectorWithMemoryTracking<TrackedPartPtr> unopened;
     /// The parts that this server has written, and the same ones for the storage.
@@ -634,7 +645,8 @@ void SharedMergeTreePartsUpdater::change(
             unopened_count += unopened.size();
             ++unopened_generation;
         }
-        position = new_position;
+        position = last_entry.number;
+        last_applied_id = std::move(last_entry.id);
     }
 
     {
@@ -1039,7 +1051,13 @@ void SharedMergeTreePartsUpdater::removeLocalPart(const String & uid)
 void SharedMergeTreePartsUpdater::addUnresolved(Unresolved commit)
 {
     if (keepUnresolved(commit))
+    {
         resolving_task->schedule();
+        return;
+    }
+    /// Its epoch is over. Without its floor, the position of the next one can go on.
+    commit = {};
+    task->schedule();
 }
 
 bool SharedMergeTreePartsUpdater::keepUnresolved(Unresolved & commit)
@@ -1063,6 +1081,17 @@ bool SharedMergeTreePartsUpdater::keepUnresolved(Unresolved & commit)
     if (unused_part)
         storage.forgetPart(std::move(unused_part));
     return false;
+}
+
+MergeTreeData::MutableDataPartPtr SharedMergeTreePartsUpdater::takeLocalPart(const String & uid)
+{
+    std::lock_guard lock(state_mutex);
+    const auto it = local_parts.find(uid);
+    if (it == local_parts.end())
+        return {};
+    auto part = std::move(it->second);
+    local_parts.erase(it);
+    return part;
 }
 
 void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
@@ -1108,15 +1137,7 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
                 else
                 {
                     LOG_INFO(log, "The part {} was not committed, and this is final. Deleting its objects", uid);
-                    MergeTreeData::MutableDataPartPtr part;
-                    {
-                        std::lock_guard lock(state_mutex);
-                        if (auto it = local_parts.find(uid); it != local_parts.end())
-                        {
-                            part = std::move(it->second);
-                            local_parts.erase(it);
-                        }
-                    }
+                    auto part = takeLocalPart(uid);
                     commit.attempt->discard();
                     if (part)
                         storage.forgetPart(std::move(part));
@@ -1125,6 +1146,16 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
             }
             catch (...)
             {
+                const auto code = getCurrentExceptionCode();
+                if (code == ErrorCodes::UNKNOWN_STATUS_OF_INSERT || code == ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION)
+                {
+                    /// The evidence is gone, for example an entry of the log. So the position does not wait for it any more. If the log
+                    /// has the entry after all, the part is read from its objects.
+                    tryLogCurrentException(log, fmt::format("Nobody can tell any more whether the part {} was committed, so its objects stay", uid));
+                    if (auto part = takeLocalPart(uid))
+                        storage.forgetPart(std::move(part));
+                    continue;
+                }
                 tryLogCurrentException(log, fmt::format("Cannot find out yet whether the part {} was committed", uid));
                 has_failed = true;
             }
@@ -1135,7 +1166,9 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
     resolving_failures = has_failed ? resolving_failures + 1 : 0;
     if (has_failed)
         resolving_task->scheduleAfter(getRetryDelay(resolving_failures));
-    /// Without its floor, the position can go on.
+    /// Without its floor, the position can go on. A commit whose outcome nobody can tell keeps its floor until it is destroyed. So
+    /// this comes first: the task would still see the floor, and nothing would wake it up again.
+    commits.clear();
     task->schedule();
 }
 
