@@ -48,6 +48,11 @@ namespace
 constexpr auto min_retry_period = std::chrono::milliseconds(100);
 constexpr auto max_retry_period = std::chrono::milliseconds(1000);
 
+/// A merge in the background waits as long for Keeper as it has run itself, so the waiting never costs more than the work that it
+/// saves. These are the limits for very short and very long merges.
+constexpr UInt64 min_wait_limit_ms = 10'000;
+constexpr UInt64 max_wait_limit_ms = 600'000;
+
 }
 
 SharedMergeTreeMergeTask::SharedMergeTreeMergeTask(
@@ -56,6 +61,7 @@ SharedMergeTreeMergeTask::SharedMergeTreeMergeTask(
     , selected(std::move(selected_))
     , callback(std::move(callback_))
     , query_status(std::move(query_status_))
+    , is_in_background(!query_thread_group)
     , epoch(selected.attempt->getJoined().epoch.epoch)
 {
     for (const auto & part : selected.future_part->parts)
@@ -222,6 +228,8 @@ void SharedMergeTreeMergeTask::commit()
     const auto entry = makeEntry();
     checkEntry(entry);
     FailPointInjection::pauseFailPoint(FailPoints::smt_merge_pause_before_commit);
+    max_wait_ms = std::clamp(watch.elapsedMilliseconds(), min_wait_limit_ms, max_wait_limit_ms);
+    commit_watch.restart();
 
     {
         /// Until the outcome is recorded. A memory limit must not turn a committed merge into an error, and it must not get between
@@ -303,6 +311,9 @@ SharedMergeTreeSession::JoinedPtr SharedMergeTreeMergeTask::waitForSession()
         throwIfStopped();
         if (auto joined = storage.session->tryGetJoined())
             return isOf(*joined) ? joined : nullptr;
+        if (isWaitOver())
+            throw Exception(ErrorCodes::ABORTED, "The merge into {} has waited for {} ms and does not wait any longer for a session in Keeper",
+                selected.job.target, commit_watch.elapsedMilliseconds());
 
         std::unique_lock lock(stop_mutex);
         stop_event.wait_for(lock, period, [this] { return stopped; });
@@ -349,7 +360,7 @@ std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMer
             }
         }
 
-        bool give_up = is_over || isStopped();
+        bool give_up = is_over || isStopped() || isWaitOver();
         if (!give_up)
         {
             std::unique_lock lock(stop_mutex);
@@ -376,6 +387,12 @@ void SharedMergeTreeMergeTask::discard()
     if (new_part)
         StorageSharedMergeTree::forgetPart(std::exchange(new_part, nullptr));
     selected.attempt->discard();
+}
+
+bool SharedMergeTreeMergeTask::isWaitOver() const
+{
+    return is_in_background
+        && (storage.merger_mutator.merges_blocker.isCancelled() || commit_watch.elapsedMilliseconds() >= max_wait_ms);
 }
 
 bool SharedMergeTreeMergeTask::isStopped()

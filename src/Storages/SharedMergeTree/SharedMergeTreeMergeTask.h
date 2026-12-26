@@ -86,6 +86,9 @@ private:
     bool assignAgain();
     /// Returns nothing if the epoch is over. Without a session it waits until there is one.
     SharedMergeTreeSession::JoinedPtr waitForSession();
+    /// Whether a merge in the background has to give up its wait for Keeper. It holds a thread that all tables of the server share,
+    /// also those that do not need Keeper.
+    bool isWaitOver() const;
     /// Only if the part was not committed for sure.
     void discard();
     bool isStopped();
@@ -105,6 +108,7 @@ private:
     const TaskResultCallback callback;
     /// Only for a merge that runs for a query.
     const QueryStatusPtr query_status;
+    const bool is_in_background;
     Priority priority;
     State state = State::Prepare;
     std::optional<Int64> committed_entry;
@@ -115,6 +119,9 @@ private:
     ThreadGroupPtr thread_group;
     std::unique_ptr<MergeListEntry> merge_list_entry;
     Stopwatch watch;
+    /// Since the first request of the commit.
+    Stopwatch commit_watch;
+    UInt64 max_wait_ms = 0;
 
     std::mutex stop_mutex;
     std::condition_variable stop_event;
