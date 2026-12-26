@@ -9771,6 +9771,8 @@ Load MergeTree marks asynchronously in a background thread pool (see the server 
         {"26.9", false, true, "Load marks of all streams in parallel by default. On remote disks, synchronous loading of marks of columns with many substreams (such as `JSON`) took one network round trip per stream."}) \
     DECLARE(Bool, load_primary_index_asynchronously, true, R"(
 Load the primary indexes of MergeTree parts on remote disks, such as S3, in a background thread pool (see the server setting `max_primary_index_loading_thread_pool_size`) ahead of the threads that analyze them. It matters for the first query that has to look into many parts whose primary indexes are not in memory. Otherwise, the threads that analyze the parts also load the indexes. Their number is limited by `max_threads` and the number of CPU cores, although they mostly wait for the remote disk.
+
+A query keeps up to 256 MiB of indexes that were loaded ahead in memory until it has analyzed their parts, in addition to the primary index cache.
 )", 0, \
         {"27.1", false, true, "New setting. Primary indexes of parts on remote disks are loaded with more parallelism than `max_threads`."}) \
     DECLARE(Bool, use_streaming_marks_compression, false, R"(

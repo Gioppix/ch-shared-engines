@@ -380,13 +380,15 @@ size_t MergeTreeDataSelectExecutor::getApproximateTotalRowsToRead(
 
 
 /// Loads the primary indexes of the parts on remote disks ahead of their analysis. Returns nullptr if it cannot help.
-/// The result refers to `parts`.
-static std::unique_ptr<PartsReadAhead> loadPrimaryIndexesAhead(const RangesInDataParts & parts, const Settings & settings)
+/// `is_index_needed` is only asked for the parts whose index is not in memory. The result refers to `parts`.
+template <typename IsIndexNeeded>
+static std::unique_ptr<PartsReadAhead> loadPrimaryIndexesAhead(
+    const RangesInDataParts & parts, const Settings & settings, const IsIndexNeeded & is_index_needed)
 {
     if (!settings[Setting::load_primary_index_asynchronously])
         return nullptr;
 
-    std::vector<PartsReadAhead::Part> to_load(parts.size());
+    VectorWithMemoryTracking<PartsReadAhead::Part> to_load(parts.size());
     size_t num_to_load = 0;
     for (size_t part_index = 0; part_index < parts.size(); ++part_index)
     {
@@ -396,7 +398,7 @@ static std::unique_ptr<PartsReadAhead> loadPrimaryIndexesAhead(const RangesInDat
 
         /// Zero for a table without a primary key.
         const size_t bytes = part.getIndexSizeFromFile().data_uncompressed;
-        if (!bytes)
+        if (!bytes || !is_index_needed(parts[part_index]))
             continue;
 
         to_load[part_index] = {.needs_loading = true, .bytes = bytes};
@@ -468,8 +470,21 @@ bool MergeTreeDataSelectExecutor::hasFewerMarksToReadThan(
     probe_settings[Setting::merge_tree_generic_exclusion_search_max_steps]
         = user_max_steps ? std::min(user_max_steps, max_steps_per_part) : max_steps_per_part;
 
+    auto find_in_probe_cache = [&](const RangesInDataPart & part, const String & cache_key) -> std::optional<size_t>
+    {
+        std::lock_guard lock(probe_cache->mutex);
+        auto it = probe_cache->marks.find(cache_key);
+        if (it != probe_cache->marks.end() && it->second.key_condition_transformations == key_condition_transformations
+            && std::ranges::equal(it->second.ranges, part.ranges))
+            return it->second.marks;
+        return {};
+    };
+
     /// If the analysis stops early, the read itself still needs the indexes that are already being loaded.
-    const auto read_ahead = loadPrimaryIndexesAhead(parts, settings);
+    const auto read_ahead = loadPrimaryIndexesAhead(parts, settings, [&](const RangesInDataPart & part)
+    {
+        return !probe_cache || !find_in_probe_cache(part, SkipIndexOrderCache::makeKey(*part.data_part));
+    });
 
     auto probe_part = [&](const RangesInDataPart & part) -> size_t
     {
@@ -478,11 +493,7 @@ bool MergeTreeDataSelectExecutor::hasFewerMarksToReadThan(
         if (probe_cache)
         {
             cache_key = SkipIndexOrderCache::makeKey(*part.data_part);
-            std::lock_guard lock(probe_cache->mutex);
-            auto it = probe_cache->marks.find(cache_key);
-            if (it != probe_cache->marks.end() && it->second.key_condition_transformations == key_condition_transformations
-                && std::ranges::equal(it->second.ranges, part.ranges))
-                part_marks = it->second.marks;
+            part_marks = find_in_probe_cache(part, cache_key);
         }
 
         if (!part_marks)
@@ -1981,7 +1992,9 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
         /// Without a condition for the primary key or the offset in the part the index is not used, see `markRangesFromPKRange`.
         const bool uses_primary_index = use_primary_key
             && !(is_useless(key_condition) && is_useless(part_offset_condition) && is_useless(total_offset_condition));
-        const auto read_ahead = uses_primary_index ? loadPrimaryIndexesAhead(parts_with_ranges, settings) : nullptr;
+        const auto read_ahead = uses_primary_index
+            ? loadPrimaryIndexesAhead(parts_with_ranges, settings, [](const RangesInDataPart &) { return true; })
+            : nullptr;
 
         auto process_part = [&](size_t part_index)
         {

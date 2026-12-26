@@ -5,8 +5,10 @@
 #include <Storages/MergeTree/PartsReadAhead.h>
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <latch>
-#include <numeric>
+#include <thread>
 
 namespace CurrentMetrics
 {
@@ -27,9 +29,9 @@ ThreadPool makePool(size_t threads)
         threads, /*max_free_threads=*/ 0, /*queue_size=*/ 0);
 }
 
-std::vector<PartsReadAhead::Part> makeParts(size_t count, size_t bytes)
+VectorWithMemoryTracking<PartsReadAhead::Part> makeParts(size_t count, size_t bytes)
 {
-    return std::vector<PartsReadAhead::Part>(count, PartsReadAhead::Part{.needs_loading = true, .bytes = bytes});
+    return VectorWithMemoryTracking<PartsReadAhead::Part>(count, PartsReadAhead::Part{.needs_loading = true, .bytes = bytes});
 }
 
 }
@@ -133,6 +135,32 @@ TEST(PartsReadAhead, WindowIsLimited)
     EXPECT_EQ(loaded_parts(1000, {.max_parts = 10, .max_bytes = 350}), 1);
 }
 
+/// After the analysis of a part the pool loads the next part behind the window, before the analysis gets there.
+/// Without that `start` would still load every part once, but one after another.
+TEST(PartsReadAhead, WindowMoves)
+{
+    static constexpr size_t num_parts = 6;
+    static constexpr size_t window = 2;
+    auto pool = makePool(window);
+    std::vector<std::promise<std::thread::id>> loaded_by(num_parts);
+
+    PartsReadAhead read_ahead(pool, makeParts(num_parts, 1), {.max_parts = window, .max_bytes = 100}, [&](size_t part_index)
+    {
+        loaded_by[part_index].set_value(std::this_thread::get_id());
+        return nullptr;
+    });
+
+    for (size_t part_index = 0; part_index + window < num_parts; ++part_index)
+    {
+        read_ahead.start(part_index);
+        read_ahead.finish(part_index);
+
+        auto next = loaded_by[part_index + window].get_future();
+        ASSERT_EQ(next.wait_for(std::chrono::seconds(60)), std::future_status::ready) << part_index + window;
+        EXPECT_NE(next.get(), std::this_thread::get_id());
+    }
+}
+
 TEST(PartsReadAhead, RethrowsTheExceptionOfThePart)
 {
     auto pool = makePool(2);
@@ -161,8 +189,9 @@ TEST(PartsReadAhead, DoesNotLoadAfterDestruction)
 
     auto read_ahead = std::make_unique<PartsReadAhead>(pool, makeParts(50, 1), PartsReadAhead::Window{.max_parts = 50, .max_bytes = 100}, [&](size_t)
     {
-        ++loads;
-        started.count_down();
+        /// The pool may take more jobs before the destruction.
+        if (loads.fetch_add(1) == 0)
+            started.count_down();
         may_finish.wait();
         return nullptr;
     });

@@ -6,13 +6,16 @@
 namespace DB
 {
 
-PartsReadAhead::PartsReadAhead(ThreadPool & pool, std::vector<Part> parts_, Window window_, Load load_)
+PartsReadAhead::PartsReadAhead(ThreadPool & pool, VectorWithMemoryTracking<Part> parts_, Window window_, Load load_)
     : parts(std::move(parts_))
     , window(window_)
     , load_part(std::move(load_))
     , states(parts.size())
     , runner(pool, ThreadName::MERGETREE_INDEX)
 {
+    /// With a limited queue, scheduling could wait under the lock for a job that waits for the lock.
+    chassert(pool.getQueueSize() == 0);
+
     std::lock_guard lock(mutex);
     moveWindow();
 }
@@ -31,10 +34,7 @@ void PartsReadAhead::moveWindow()
         if (parts_in_window && (parts_in_window >= window.max_parts || bytes_in_window + parts[next_part].bytes > window.max_bytes))
             return;
 
-        state.in_window = true;
-        ++parts_in_window;
-        bytes_in_window += parts[next_part].bytes;
-
+        /// Scheduled before it is counted, so an exception leaves the window as it is. The job waits for the lock.
         runner.enqueueAndKeepTrack([this, part_index = next_part]
         {
             {
@@ -45,6 +45,10 @@ void PartsReadAhead::moveWindow()
             }
             load(part_index);
         });
+
+        state.in_window = true;
+        ++parts_in_window;
+        bytes_in_window += parts[next_part].bytes;
     }
 }
 

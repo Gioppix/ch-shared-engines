@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Common/ThreadPool_fwd.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/threadPoolCallbackRunner.h>
 #include <base/defines.h>
 
@@ -8,7 +9,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <vector>
 
 namespace DB
 {
@@ -45,7 +45,7 @@ public:
     };
 
     /// The pool must have an unlimited queue, because jobs are scheduled under a lock that running jobs need.
-    PartsReadAhead(ThreadPool & pool, std::vector<Part> parts_, Window window_, Load load_);
+    PartsReadAhead(ThreadPool & pool, VectorWithMemoryTracking<Part> parts_, Window window_, Load load_);
 
     /// Jobs that have not started do nothing. Waits for the others.
     ~PartsReadAhead();
@@ -79,13 +79,13 @@ private:
     void load(size_t part_index);
     void moveWindow() TSA_REQUIRES(mutex);
 
-    const std::vector<Part> parts;
+    const VectorWithMemoryTracking<Part> parts;
     const Window window;
     const Load load_part;
 
     std::mutex mutex;
     std::condition_variable loaded_cv;
-    std::vector<PartState> states TSA_GUARDED_BY(mutex);
+    VectorWithMemoryTracking<PartState> states TSA_GUARDED_BY(mutex);
     size_t next_part TSA_GUARDED_BY(mutex) = 0;
     size_t parts_in_window TSA_GUARDED_BY(mutex) = 0;
     size_t bytes_in_window TSA_GUARDED_BY(mutex) = 0;
