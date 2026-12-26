@@ -329,11 +329,12 @@ EpochState readEpoch(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & s
         auto epoch = parseRecord<Epoch>(reads[1].data);
         if (epoch.replica != replica || epoch.server != previous->server)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Epoch {} does not belong to replica {} in {}", previous->epoch, replica, table);
-        if (reads[4].error != Error::ZOK)
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing position for epoch {} in {}", previous->epoch, table);
+        if (reads[4].error != Error::ZOK || reads[4].stat.ephemeralOwner || reads[4].stat.czxid != result.czxid)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing or invalid position for epoch {} in {}", previous->epoch, table);
         parseRecord<Position>(reads[4].data);
         const auto & alive = reads[5];
-        if (alive.error != Error::ZOK || alive.stat.ephemeralOwner || !alive.data.empty())
+        if (alive.error != Error::ZOK || alive.stat.ephemeralOwner || alive.stat.czxid != result.czxid
+            || alive.stat.numChildren || !alive.data.empty())
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing or invalid sign of life for epoch {} in {}", previous->epoch, table);
         result.observation = SharedMergeTreeKeeper::Observation{reads[1].stat.cversion, alive.stat.version};
         result.data_directory = std::move(epoch.data_directory);
@@ -862,11 +863,11 @@ SharedMergeTreeKeeper::JoinedEpoch SharedMergeTreeKeeper::join(
 
 bool SharedMergeTreeKeeper::signalLife(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
 {
-    /// An empty set raises the version and is accepted above Keeper's soft
-    /// limit. A different epoch must not disturb observation of this one.
+    /// An empty set raises the version. Keeper since 26.8 accepts it above
+    /// its soft limit. Report a refusal from an older Keeper as usual.
     Requests ops{checkEpoch(joined), makeSetRequest(alivePath(joined.epoch), "", -1)};
     Responses responses;
-    auto code = keeper.tryMulti(ops, responses);
+    auto code = tryWrite(keeper, ops, responses);
     if ((code == Error::ZNONODE || code == Error::ZBADVERSION) && zkutil::getFailedOpIndex(code, responses) == 0)
         return false;
     zkutil::KeeperMultiException::check(code, ops, responses);
