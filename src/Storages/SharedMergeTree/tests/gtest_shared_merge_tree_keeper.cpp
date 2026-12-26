@@ -1,4 +1,5 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+#include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/TestKeeper.h>
@@ -6,6 +7,7 @@
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
 #include <future>
+#include <base/scope_guard.h>
 #include <gtest/gtest.h>
 
 
@@ -41,6 +43,7 @@ public:
     std::function<void()> before_write;
 
     bool fail_after_multi = false;
+    Coordination::Error expected_result = Coordination::Error::ZOK;
     bool reject_multi = false;
     bool protected_allocation = false;
 
@@ -57,7 +60,7 @@ public:
         if (std::exchange(fail_after_multi, false))
         {
             protected_allocation = LockMemoryExceptionInThread::isBlocked(VariableContext::Global, true);
-            /// Wait for the write to succeed, then throw in the calling thread
+            /// Wait for Keeper to answer, then throw in the calling thread
             /// before it receives the path. The session itself is still alive.
             auto applied = std::make_shared<std::promise<Coordination::Error>>();
             auto future = applied->get_future();
@@ -65,7 +68,7 @@ public:
             {
                 applied->set_value(response.error);
             });
-            EXPECT_EQ(future.get(), Coordination::Error::ZOK);
+            EXPECT_EQ(future.get(), expected_result);
             throw std::bad_alloc();
         }
         if (before_write && !requests.empty() && dynamic_cast<const Coordination::CheckRequest *>(requests.front().get()))
@@ -908,6 +911,73 @@ TEST_F(SharedMergeTreeKeeperTest, JobFenceGoneBeforeSend)
     EXPECT_FALSE(zk->exists(table.logPath(3)));
 }
 
+#if USE_LIBFIU
+TEST_F(SharedMergeTreeKeeperTest, LostInsertInLiveSession)
+{
+    for (bool after : {false, true})
+    {
+        const String point = after ? "smt_commit_write_zk_fail_after_op" : "smt_commit_write_zk_fail_before_op";
+        FailPointInjection::enableFailPoint(point);
+        SCOPE_EXIT({ FailPointInjection::disableFailPoint(point); });
+        auto insert = allocate();
+        ASSERT_NO_FATAL_FAILURE(expectUnknown(*insert));
+        ASSERT_FALSE(zk->expired());
+        EXPECT_EQ(zk->exists(insert->fencePath()), !after);
+        EXPECT_EQ(insert->resolve(*zk), after ? std::optional<Int64>(1) : std::nullopt);
+        EXPECT_FALSE(zk->exists(insert->fencePath()));
+    }
+}
+
+TEST_F(SharedMergeTreeKeeperTest, LostJobInLiveSession)
+{
+    FailPointInjection::enableFailPoint("smt_commit_merge_mutate_zk_fail_before_op");
+    SCOPE_EXIT({ FailPointInjection::disableFailPoint("smt_commit_merge_mutate_zk_fail_before_op"); });
+    auto merge = prepareMerge();
+    auto job = acquireJob(merge);
+    ASSERT_TRUE(std::holds_alternative<Unknown>(job->send(merge, pin(2))));
+    ASSERT_TRUE(zk->exists(job->fencePath()));
+    EXPECT_EQ(job->resolve(*zk), std::nullopt);
+    FailPointInjection::enableFailPoint("smt_commit_merge_mutate_zk_fail_after_op");
+    SCOPE_EXIT({ FailPointInjection::disableFailPoint("smt_commit_merge_mutate_zk_fail_after_op"); });
+    auto retry = acquireJob(merge, 2);
+    ASSERT_TRUE(std::holds_alternative<Unknown>(retry->send(merge, pin(2))));
+    EXPECT_FALSE(zk->exists(retry->fencePath()));
+    EXPECT_EQ(retry->resolve(*zk), 3);
+    EXPECT_FALSE(zk->expired());
+}
+#endif
+
+TEST_F(SharedMergeTreeKeeperTest, LostRefusalReleasesFenceOnDestruction)
+{
+    auto insert = allocate();
+    const auto path = insert->fencePath();
+    zk->set(table.metadataPath(), "new schema");
+    keeper->fail_after_multi = true;
+    keeper->expected_result = Coordination::Error::ZBADVERSION;
+    expectUnknown(*insert);
+    ASSERT_TRUE(zk->exists(path));
+    insert.reset();
+    EXPECT_FALSE(zk->expired());
+    EXPECT_FALSE(zk->exists(path));
+    EXPECT_FALSE(zk->exists(table.logPath(1)));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, FailedFenceReleaseEndsOnlyItsOwnSession)
+{
+    auto insert = allocate();
+    std::unique_ptr<Coordination::IKeeper> impl = std::make_unique<Coordination::TestKeeper>(zkutil::ZooKeeperArgs{});
+    auto replacement = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(std::move(impl));
+    client->setKeeper(replacement);
+    keeper->before_write = []
+    {
+        EXPECT_TRUE(LockMemoryExceptionInThread::isBlocked(VariableContext::Global, true));
+        throw std::bad_alloc();
+    };
+    insert.reset();
+    EXPECT_TRUE(zk->expired());
+    EXPECT_FALSE(replacement->expired());
+}
+
 TEST_F(SharedMergeTreeKeeperTest, BlockNumberLostToLocalException)
 {
     allocate();
@@ -922,7 +992,15 @@ TEST_F(SharedMergeTreeKeeperTest, IncarnationLostToLocalException)
     keeper->fail_after_multi = true;
     EXPECT_THROW(reserve(), std::bad_alloc);
     EXPECT_TRUE(keeper->protected_allocation);
-    EXPECT_TRUE(zk->expired());
+    ASSERT_FALSE(zk->expired());
+    auto reservations = zk->getChildren("/smt/creating");
+    ASSERT_EQ(reservations.size(), 1);
+    auto next = reserve();
+    EXPECT_NE(next.fencePath(), "/smt/creating/" + reservations.front());
+    EXPECT_EQ(zk->getChildren("/smt/creating").size(), 2);
+    next.cancel(*zk);
+    EXPECT_EQ(zk->getChildren("/smt/creating"), reservations);
+    EXPECT_TRUE(zk->exists(table.activePath(owner.epoch)));
 }
 
 TEST_F(SharedMergeTreeKeeperTest, RejectedAllocationKeepsSession)

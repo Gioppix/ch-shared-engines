@@ -308,6 +308,7 @@ public:
             const JoinedEpoch & joined_, Kind kind_, String partition_);
 
         std::shared_ptr<ZooKeeperWithFaultInjection> client;
+        std::shared_ptr<zkutil::ZooKeeper> session;
         JoinedEpoch joined;
         String marker;
         String incarnation;

@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
 #include <Common/SipHash.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -33,6 +34,14 @@ namespace ErrorCodes
     extern const int UNKNOWN_FORMAT_VERSION;
     extern const int UNKNOWN_STATUS_OF_INSERT;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
+}
+
+namespace FailPoints
+{
+    extern const char smt_commit_write_zk_fail_before_op[];
+    extern const char smt_commit_write_zk_fail_after_op[];
+    extern const char smt_commit_merge_mutate_zk_fail_before_op[];
+    extern const char smt_commit_merge_mutate_zk_fail_after_op[];
 }
 
 using namespace SharedMergeTree;
@@ -161,7 +170,7 @@ void checkCreateResult(Error code, const Requests & ops, const Responses & respo
 
 /// Only Keeper knows the name of an ephemeral sequential node until we
 /// receive the response. Do not lose that name to a local memory limit.
-String createSequentialFence(auto & client, zkutil::ZooKeeper * session, const Requests & ops)
+String createSequentialFence(auto & client, zkutil::ZooKeeper * finalize_on_loss, const Requests & ops)
 {
     static const String reason = "Lost the name of a SharedMergeTree fence";
     Responses responses;
@@ -183,10 +192,10 @@ String createSequentialFence(auto & client, zkutil::ZooKeeper * session, const R
         }
         catch (...)
         {
-            if (session && !session->expired())
+            if (finalize_on_loss && !finalize_on_loss->expired())
             {
                 tryLogCurrentException("SharedMergeTreeKeeper", reason);
-                session->finalize(reason);
+                finalize_on_loss->finalize(reason);
             }
             throw;
         }
@@ -459,7 +468,9 @@ SharedMergeTreeKeeper::Creation SharedMergeTreeKeeper::reserveIncarnation(
         throw Exception(ErrorCodes::METADATA_MISMATCH, "Wrong SharedMergeTree root id for {}", root);
 
     Creation result({}, {}, root_id);
-    result.fence = createSequentialFence(keeper, &keeper, {
+    /// An unused reservation blocks no other operation. Losing its name
+    /// does not justify ending the session of all the other tables.
+    result.fence = createSequentialFence(keeper, nullptr, {
         checkIdentity(id_path, stat.czxid, stat.version),
         makeCreateRequest(root + "/creating/create-", "", zkutil::CreateMode::EphemeralSequential)});
     SCOPE_FAIL({
@@ -1041,6 +1052,7 @@ SharedMergeTreeKeeper::Commit::Commit(
     std::shared_ptr<ZooKeeperWithFaultInjection> client_, const SharedMergeTreeKeeper & table, const JoinedEpoch & joined_,
     Kind kind_, String partition_)
     : client(std::move(client_))
+    , session(client->getKeeper())
     , joined(joined_)
     , marker(table.markerPath())
     , incarnation(table.marker.incarnation)
@@ -1084,7 +1096,7 @@ std::unique_ptr<SharedMergeTreeKeeper::Insert> SharedMergeTreeKeeper::allocateIn
         checkEpoch(joined),
         makeCreateRequest(blockNumbersPath(partition) + "/block-",
                           serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart), zkutil::CreateMode::EphemeralSequential)};
-    insert->fence = createSequentialFence(*client, client->getKeeper().get(), ops);
+    insert->fence = createSequentialFence(*client, insert->session.get(), ops);
     insert->block = numbers.fromNodeName(zkutil::zooKeeperNodeName(insert->fence));
     if (insert->block >= (1LL << 30))
         LOG_WARNING(LogFrequencyLimiter(getLogger("SharedMergeTreeKeeper"), 60),
@@ -1094,6 +1106,9 @@ std::unique_ptr<SharedMergeTreeKeeper::Insert> SharedMergeTreeKeeper::allocateIn
 
 SharedMergeTreeKeeper::Commit::~Commit() noexcept
 {
+    if (state == State::Committed || state == State::Absent || fence.empty())
+        return;
+    LockMemoryExceptionInThread lock(VariableContext::Global);
     if (state == State::Unknown)
     {
         try
@@ -1104,22 +1119,34 @@ SharedMergeTreeKeeper::Commit::~Commit() noexcept
         {
             tryLogCurrentException("SharedMergeTreeKeeper");
         }
-        return;
     }
-    if ((state != State::Allocated && state != State::Rejected) || fence.empty() || client->expired())
+    if (!session || session->expired())
         return;
     try
     {
+        /// Removing even an unresolved fence prevents a late commit. It
+        /// proves nothing here about a previous send and releases no blobs.
         /// A block path can recur in the next incarnation.
         Requests ops{checkIdentity(marker, joined.marker_czxid), makeRemoveRequest(fence, -1)};
         Responses responses;
-        auto code = client->tryMulti(ops, responses);
+        auto code = session->tryMulti(ops, responses);
         if (code != Error::ZNONODE && code != Error::ZBADVERSION)
             zkutil::KeeperMultiException::check(code, ops, responses);
+        return;
     }
     catch (...)
     {
-        tryLogCurrentException("SharedMergeTreeKeeper", "Cannot release an unused commit fence");
+        tryLogCurrentException("SharedMergeTreeKeeper", "Cannot release a commit fence, ending its Keeper session");
+    }
+
+    try
+    {
+        if (!session->expired())
+            session->finalize("Cannot release a SharedMergeTree commit fence");
+    }
+    catch (...)
+    {
+        tryLogCurrentException("SharedMergeTreeKeeper", "Cannot end the session of a commit fence");
     }
 }
 
@@ -1192,7 +1219,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
     appendLog(ops, table, data);
 
     using Reason = Refused::Reason;
-    if (client->expired())
+    if (client->expired() || client->getKeeper() != session)
     {
         state = State::Rejected;
         return Refused{Reason::Fence, Error::ZSESSIONEXPIRED, fence, {}};
@@ -1203,7 +1230,18 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
     state = State::Unknown;
     try
     {
+        if (kind == Kind::Block)
+            fiu_do_on(FailPoints::smt_commit_write_zk_fail_before_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
+        else if (kind == Kind::Job)
+            fiu_do_on(FailPoints::smt_commit_merge_mutate_zk_fail_before_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
+
         auto code = client->tryMulti(ops, responses);
+
+        if (kind == Kind::Block)
+            fiu_do_on(FailPoints::smt_commit_write_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
+        else if (kind == Kind::Job)
+            fiu_do_on(FailPoints::smt_commit_merge_mutate_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
+
         if (code != Error::ZOK)
         {
             /// `tryMulti` returns only definite user errors. The multi rolled back.
