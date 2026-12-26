@@ -88,6 +88,7 @@ namespace DB
     ONCE(smt_add_part_sleep_after_add_before_commit) \
     ONCE(smt_sleep_in_constructor) \
     ONCE(smt_create_table_throw_after_join) \
+    REGULAR(smt_join_throw_before_request) \
     ONCE(smt_join_throw_before_confirmation) \
     REGULAR(smt_open_part_fail) \
     ONCE(smt_write_part_object_twice) \

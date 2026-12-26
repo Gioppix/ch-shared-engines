@@ -14,6 +14,7 @@
 #include <IO/WriteHelpers.h>
 #include <IO/WriteSettings.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Interpreters/PartLog.h>
 #include <Interpreters/ProcessList.h>
@@ -50,6 +51,7 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
     extern const int FAULT_INJECTED;
@@ -386,6 +388,8 @@ void StorageSharedMergeTree::drop()
     {
         if (query_status)
             query_status->checkTimeLimit();
+        if (DatabaseCatalog::instance().isShuttingDown())
+            throw Exception(ErrorCodes::ABORTED, "The server is shutting down. The table is dropped after the next start");
     });
 
     /// Only the files in memory. The records of all blobs are marked as shared, so nothing is deleted in object storage.
