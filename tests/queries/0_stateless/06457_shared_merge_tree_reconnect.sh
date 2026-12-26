@@ -27,9 +27,11 @@ trap disable_failpoints EXIT
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
 
+# Without deduplication. An entry of the log that is put back by hand is newer than the next one, and the audit compares the tokens
+# with the order of the entries.
 function sql()
 {
-    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --deduplicate_insert disable -q "$1" 2>&1
 }
 
 function expect()
@@ -41,7 +43,8 @@ function expect()
 
 function wait_for()
 {
-    for _ in {1..600}; do
+    local end=$((SECONDS + 120))
+    while ((SECONDS < end)); do
         [[ $(sql "$1") == 1 ]] && return
         sleep 0.1
     done
@@ -65,7 +68,8 @@ function reconnect()
 function sync()
 {
     local output
-    for _ in {1..600}; do
+    local end=$((SECONDS + 120))
+    while ((SECONDS < end)); do
         output=$(sql "SYSTEM SYNC REPLICA t") && return
         sleep 0.1
     done

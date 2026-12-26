@@ -54,6 +54,7 @@ keeper "set '$path/epochs/$epoch' '$record
 is_postponed="SELECT count() FROM system.dropped_tables WHERE database = currentDatabase() AND table = 'r1' AND table_dropped_time > now()"
 
 echo "-- meanwhile the table can come back"
+start=$(sql "SELECT now()")
 sql "ATTACH TABLE r1"
 sql "DROP TABLE r1 SYNC" &
 wait_for "$is_postponed"
@@ -78,5 +79,5 @@ sql "SELECT count() FROM system.zookeeper WHERE path = '${path%/t}'"
 echo "-- this was no error"
 sql "SYSTEM FLUSH LOGS text_log"
 sql "SELECT level, count() > 0 FROM system.text_log
-    WHERE event_date >= yesterday() AND logger_name = 'DatabaseCatalog' AND message LIKE '%' || currentDatabase() || '.r1 %'
+    WHERE event_date >= yesterday() AND event_time >= '$start' AND logger_name = 'DatabaseCatalog' AND message LIKE '%' || currentDatabase() || '.r1 %'
         AND (message LIKE 'Cannot drop table %' OR message LIKE '% cannot be dropped yet%') GROUP BY level"

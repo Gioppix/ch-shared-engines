@@ -298,7 +298,9 @@ public:
     String logPath(Int64 sequence) const;
     static Int64 parseLogName(std::string_view name);
 
-    /// Each hash is exactly the name of a node under `deduplication_hashes`.
+    /// Each hash is exactly the name of a node under `deduplication_hashes`. As in
+    /// `ReplicatedMergeTree`, it begins with the partition id and an underscore. Without
+    /// it, an insert into two partitions would find its own token of the other one.
     using TokenHashes = VectorWithMemoryTracking<String>;
 
     /// The tokens that exist, only to save an upload. This read can lag behind,
@@ -365,7 +367,7 @@ public:
             Metadata,
             MissingInput,
             ExistingOutput,
-            /// A token exists, or a void one was replaced or removed meanwhile.
+            /// A token exists, a void one was replaced or removed meanwhile, or the void ranges of the partition have changed.
             /// This proves no duplicate. Call `readTokens` again.
             Token,
             Other,

@@ -73,6 +73,8 @@ def run(k, bucket, endpoint, proxy):
             f"type: create\nepoch: {creator}\nid: {creator}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\nmetadata: x\ncolumns: y\nmetadata version: 0\n",
         )
         create(table + "/recovery", "generation: 0\nstate: off\nposition: 0\n")
+        create(table + "/mutations", "next: 0\n")
+        k.create(table + "/metadata", b"metadata format version: 1\nmode: 0\n")
 
     def part(name, ident, count, extras):
         return (
