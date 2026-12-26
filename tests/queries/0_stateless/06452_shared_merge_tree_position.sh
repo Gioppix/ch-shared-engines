@@ -42,5 +42,3 @@ sql "SELECT count() FROM t"
 sql "INSERT INTO t VALUES (2)"
 wait_for_position 2
 sql "SELECT count() FROM t SETTINGS select_sequential_consistency = 1"
-
-sql "DROP TABLE t SYNC"

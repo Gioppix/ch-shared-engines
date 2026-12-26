@@ -32,6 +32,15 @@ function close_epoch()
     $CLICKHOUSE_KEEPER_CLIENT -q "create '$path/closed_epochs/$epoch' '$record'; rmr '$path/epochs/$epoch'"
 }
 
+function wait_for_join()
+{
+    for _ in {1..300}; do
+        [[ $(sql "SELECT count() FROM r1") == 1 ]] && break
+        sleep 0.1
+    done
+    sql "SELECT count() FROM r1"
+}
+
 for replica in 1 2; do
     sql "CREATE TABLE r$replica (k UInt64) ENGINE = SharedMergeTree('$path', '$replica') ORDER BY k SETTINGS storage_policy = 's3_cache'"
 done
@@ -49,11 +58,7 @@ expect TABLE_IS_READ_ONLY "SELECT count() FROM r1"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 
 echo "-- the replica joins again by itself"
-for _ in {1..300}; do
-    [[ $(sql "SELECT count() FROM r1") == 1 ]] && break
-    sleep 0.1
-done
-sql "SELECT count() FROM r1"
+wait_for_join
 
 echo "-- the same after an insert that was refused for this reason"
 sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
@@ -61,7 +66,5 @@ close_epoch 1
 expect TABLE_IS_READ_ONLY "INSERT INTO r1 VALUES (2)"
 expect TABLE_IS_READ_ONLY "SELECT count() FROM r1"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+wait_for_join
 sql "SELECT count() FROM r2"
-
-sql "DROP TABLE r1 SYNC"
-sql "DROP TABLE r2 SYNC"

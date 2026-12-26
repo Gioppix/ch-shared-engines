@@ -32,6 +32,4 @@ $CLICKHOUSE_CLIENT -q "
     SYSTEM SYNC REPLICA r1;
     SYSTEM SYNC REPLICA r2;
     SELECT writer, count(), sum(n) FROM r1 GROUP BY writer ORDER BY writer;
-    SELECT writer, count(), sum(n) FROM r2 GROUP BY writer ORDER BY writer;
-    DROP TABLE r1 SYNC;
-    DROP TABLE r2 SYNC;"
+    SELECT writer, count(), sum(n) FROM r2 GROUP BY writer ORDER BY writer;"

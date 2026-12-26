@@ -95,6 +95,3 @@ metadata=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path' AND name
 $CLICKHOUSE_KEEPER_CLIENT -q "set '$path/metadata' '$metadata'"
 expect KEEPER_EXCEPTION "INSERT INTO r1 VALUES (14)"
 sql "SELECT count() FROM r1 SETTINGS select_sequential_consistency = 1"
-
-sql "DROP TABLE r1 SYNC"
-sql "DROP TABLE r2 SYNC"
