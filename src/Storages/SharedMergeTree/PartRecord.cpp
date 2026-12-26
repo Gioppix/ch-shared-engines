@@ -296,7 +296,8 @@ template <> struct Codec<PartRecord>
         require(r.metadata_end <= r.index_end && (r.storage == "packed" || r.index_end == 0), "head");
         require(r.blobs.empty() == r.manifest.has_value(), "blob or manifest");
         require(r.storage == "packed" || (r.manifest && r.projections.empty() && !r.invalidated_columns), "full part");
-        require(!r.invalidated_columns || !r.invalidated_columns->empty(), "invalidated columns");
+        /// The block numbers in a patch part are its content, so they always count.
+        require(!r.invalidated_columns || (!r.invalidated_columns->empty() && !parsePartName(r.name).isPatch()), "invalidated columns");
         checkMetadataHash(r.metadata_hash);
         UnorderedSetWithMemoryTracking<std::string_view> projection_names;
         for (const auto & projection : r.projections)
@@ -318,6 +319,9 @@ void AddedPart::checkSmallFiles() const
 void PartRecord::checkManifest(const Manifest & contents) const
 {
     require(manifest && contents.uid == parseKey(manifest->key).uid, "manifest owner");
+    if (parsePartName(name).isPatch())
+        for (const auto & file : contents.files)
+            require(file.path != invalidated_columns_file, "invalidated columns");
     checkOwners(*this, &contents.blobs);
 }
 

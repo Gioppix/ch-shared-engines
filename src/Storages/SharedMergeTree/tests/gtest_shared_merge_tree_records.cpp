@@ -653,6 +653,24 @@ TEST(SharedMergeTreeRecords, InvalidatedColumns)
     auto manifest = checkFixture<Manifest>(manifest_record);
     manifest.files.push_back({"invalidated_system_columns.txt", "_block_number\n"});
     EXPECT_EQ(parseRecord<Manifest>(serializeRecord(manifest)).files.back().data, "_block_number\n");
+    full.invalidated_columns.reset();
+    EXPECT_NO_THROW(full.checkManifest(manifest));
+
+    /// The block numbers of a patch part always count. A merge can write one with either storage.
+    const AttemptID id{epoch, 'm', 0};
+    const auto patch = String("patch-") + epoch + "-all_1_2_1_5";
+    part.uid = full.uid = manifest.uid = id.toString();
+    part.name = full.name = patch;
+    for (size_t i = 0; i < part.blobs.size(); ++i)
+        part.blobs[i].key = id.blobKey(incarnation, 16, i);
+    EXPECT_NO_THROW(serializeRecord(part));
+    part.invalidated_columns = "_block_number\n";
+    expectInvalidRecord(part);
+    manifest.blobs.front().key = id.blobKey(incarnation, 16, 0);
+    full.manifest->key = id.blobKey(incarnation, 16, 1);
+    EXPECT_THROW(full.checkManifest(manifest), Exception);
+    manifest.files.pop_back();
+    EXPECT_NO_THROW(full.checkManifest(manifest));
 }
 
 TEST(SharedMergeTreeRecords, MetadataHashOfSmallFiles)
