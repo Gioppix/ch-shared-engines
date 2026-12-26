@@ -65,6 +65,15 @@ public:
     void createTable(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create) const;
     String newEpoch(const UUID & random = UUIDHelpers::generateV4()) const;
 
+    enum class JoinMode
+    {
+        Create,
+        Attach,
+        /// Only for a `CREATE` after waiting one session timeout for this open
+        /// epoch to reconnect. No wait is needed for an epoch proven closed.
+        TakeOverInactive,
+    };
+
     struct JoinedEpoch
     {
         String epoch;
@@ -77,7 +86,7 @@ public:
     /// `owner.epoch` is closed. Read the name again before attempting another join.
     JoinedEpoch join(
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
-        const SharedMergeTree::LogEntry * close_previous = nullptr) const;
+        JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr) const;
 
     /// Include in every position write and reconnect multi.
     Coordination::RequestPtr checkEpoch(const JoinedEpoch & joined) const;
@@ -85,7 +94,7 @@ public:
     /// Send once, on the same session that read the name. A retry must build a new multi.
     Coordination::Requests prepareJoin(
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
-        const SharedMergeTree::LogEntry * close_previous = nullptr) const;
+        JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr) const;
 
     enum class DropResult
     {
@@ -104,6 +113,20 @@ public:
     /// Complete a drop already committed by the last replica. A cancellation
     /// can interrupt any batch. The next caller starts from the remaining nodes.
     void finishDrop(zkutil::ZooKeeper & keeper, const std::function<void()> & check_cancelled = {}) const;
+
+    enum class RemoveResult
+    {
+        NotFound,
+        Active,
+        Retry,
+        Removed,
+    };
+
+    /// `SYSTEM DROP REPLICA` never drops the table. Without a joined author,
+    /// the entry uses a fresh epoch which is proven closed by the same multi.
+    RemoveResult removeMember(
+        zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
+        const SharedMergeTree::LogEntry & close, const JoinedEpoch * author = nullptr) const;
 
     const String & tablePath() const
     {
@@ -126,6 +149,7 @@ public:
     String detachedPath() const;
     String mutationsPath() const;
     String replicaPath(const String & name) const;
+    String activePath(const String & epoch) const;
     String positionPath(const String & epoch) const;
     String markerPath() const;
     String epochPath(const String & epoch) const;
@@ -205,6 +229,16 @@ private:
         bool dropping, const String & replica, OpenResult * result);
     TableState readTable(zkutil::ZooKeeper & keeper, bool dropping = false) const;
 
+    struct LeaveResult
+    {
+        RemoveResult status;
+        bool dropping = false;
+    };
+
+    LeaveResult leave(
+        zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
+        const SharedMergeTree::LogEntry & close, const SharedMergeTree::Replica * owner, const JoinedEpoch * author) const;
+
     Int64 partitionBase(ZooKeeperWithFaultInjection & client, const JoinedEpoch & joined, const String & partition) const;
 
     mutable std::mutex bases_mutex;
@@ -220,6 +254,8 @@ struct SharedMergeTreeKeeper::OpenResult
     /// A damaged result always carries the cause. Surface it before attempting any write.
     std::exception_ptr error;
     std::optional<SharedMergeTree::Replica> member;
+    bool member_open = false;
+    bool member_active = false;
     String metadata;
     String columns;
     Int32 metadata_version = 0;
