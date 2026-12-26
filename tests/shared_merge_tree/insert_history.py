@@ -29,7 +29,9 @@ class Operation:
     def validate(self, replicas, drained):
         require(type(self.query_id) is str and self.query_id, "missing query id")
         require(self.replica in replicas, f"unknown replica for {self.query_id}")
-        require(type(self.start) is int and type(self.end) is int and 0 <= self.start < self.end, "invalid interval")
+        require(
+            type(self.start) is int and type(self.end) is int and 0 <= self.start < self.end, "invalid interval"
+        )
         require(self.kind in ("insert", "read", "sequential", "sync", "merge", "final"), "unknown operation")
         if self.kind == "final":
             require(self.start > drained and self.outcome == "ok", "missing successful read after drain")
@@ -84,7 +86,9 @@ def check(replicas, drained, operations):
             if block not in writes or writes[block].outcome == "rejected":
                 raise Violation(f"{op.query_id} returned unexpected block {block}")
             if values != submitted[block]:
-                raise Violation(f"{op.query_id} returned the wrong rows or multiplicities for {writes[block].query_id}")
+                raise Violation(
+                    f"{op.query_id} returned the wrong rows or multiplicities for {writes[block].query_id}"
+                )
         snapshots.append((set(seen), op))
 
     # All snapshots are prefixes of one order, so each contains the smaller

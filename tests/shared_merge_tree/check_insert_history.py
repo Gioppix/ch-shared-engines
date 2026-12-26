@@ -40,6 +40,9 @@ class HistoryTest(unittest.TestCase):
                 check(**history(self.insert, final=rows))
 
     def test_local_and_sequential(self):
+        # Equal snapshots have one position, in whatever order the driver lists them.
+        later = op("later", "right", "read", 8, 9, A)
+        check(**history(self.insert, later, dict(self.read, rows=A)))
         # The stale read comes first, although the insert was invoked before it.
         self.assertEqual(check(**history(self.insert, self.read)), ["r", "a", "f", "g"])
         sync = op("s", "right", "sync", 3, 4, [])
@@ -50,7 +53,11 @@ class HistoryTest(unittest.TestCase):
             [sync, self.read],
             [op("early", "right", "read", 3, 4, A), self.read],
             # The older of two overlapping snapshots can finish last.
-            [op("new", "right", "read", 4, 8, A), op("old", "right", "read", 3, 9, []), dict(self.read, start=10, end=11)],
+            [
+                op("new", "right", "read", 4, 8, A),
+                op("old", "right", "read", 3, 9, []),
+                dict(self.read, start=10, end=11),
+            ],
         ):
             with self.subTest(ops=ops), self.assertRaises(Violation):
                 check(**history(self.insert, *ops))
@@ -200,7 +207,9 @@ class HistoryTest(unittest.TestCase):
                         legal.add((views["r"], views["s"]))
                 rows = {"": [], "a": A, "b": B, "ab": A + B}
                 for left, right in product(rows, repeat=2):
-                    data = history(a, b, dict(reads[0], rows=rows[left]), dict(reads[1], rows=rows[right]), final=A + B)
+                    data = history(
+                        a, b, dict(reads[0], rows=rows[left]), dict(reads[1], rows=rows[right]), final=A + B
+                    )
                     with self.subTest(start=start, end=end, uncertain=uncertain, left=left, right=right):
                         if (left, right) in legal:
                             check(**data)
