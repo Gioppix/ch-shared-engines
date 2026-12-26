@@ -135,6 +135,7 @@ TEST_F(SharedMergeTreeStatusTest, DamageDoesNotHideOthers)
     zk->set(table.replicaPath("r1"), "damaged");
     zk->set(table.positionPath(epochOf(2)), "damaged");
     zk->remove(table.activePath(epochOf(2)));
+    zk->set(table.epochPath(epochOf(3)), "format version: 1\nreplica: \\\n");
 
     const auto replicas = read();
     ASSERT_EQ(replicas.size(), 4);
@@ -145,7 +146,8 @@ TEST_F(SharedMergeTreeStatusTest, DamageDoesNotHideOthers)
     EXPECT_EQ(replicas[1].state, State::Silent);
     EXPECT_TRUE(replicas[1].exception.contains(table.positionPath(epochOf(2)))) << replicas[1].exception;
     EXPECT_EQ(replicas[2].state, State::Active);
-    EXPECT_EQ(replicas[2].exception, "");
+    EXPECT_TRUE(replicas[2].position);
+    EXPECT_TRUE(replicas[2].exception.contains(table.epochPath(epochOf(3)))) << replicas[2].exception;
     EXPECT_EQ(replicas[3].replica, "r1");
     EXPECT_EQ(replicas[3].epoch, epochOf(1));
     EXPECT_EQ(replicas[3].state, State::Active);
