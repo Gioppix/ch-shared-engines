@@ -62,6 +62,7 @@ def run(k, bucket, endpoint, proxy):
             "epochs",
             "closed_epochs",
             "members",
+            "jobs",
         ):
             create(table + "/" + folder, "" if folder == "closed_epochs" else None)
         create(table + "/cleaning", "")
@@ -198,6 +199,17 @@ def run(k, bucket, endpoint, proxy):
     k.delete(packed_drop)
     write(u + "/cleaning", "")
     check("healthy")
+    create(t + "/jobs/p")
+    job = t + "/jobs/p/" + epoch + "-f5"
+    mutation = f"type: mutate\nuid: {epoch}-m1\ntarget: p_1_1_0_6\ninput: p_1_1_0\ncreated: 1\n"
+    k.create(job, (header + mutation).encode(), ephemeral=True)
+    check("mutation job")
+    flip(job, mutation + "input: p_1_1_0\n", 2, "duplicate input")
+    flip(job, mutation.replace("input: p_", "input: p.q_"), 2, "invalid 'p.q_1_1_0'")
+    flip(job, mutation.replace("target: p_1_1_0_6", "target: p_1_1_0_0"), 2, "invalid mutation")
+    k.delete(job)
+    flip(t + "/cleaning", f"uid: {uid}\n" * 2, 2, "duplicate uid")
+    flip(t + "/format", "layout version: 1\nx-bad-: text\n", 2, "invalid 'x-bad-'")
     name = t + "/members/r"
     flip(name, registration.replace(server, rid), 1, "wrong replica")
     flip(name, registration.replace(epoch, "8" * 32), 1, "unknown epoch")

@@ -34,10 +34,23 @@ def encode(text):
 
 class RecordTest(unittest.TestCase):
     def test_part_limits(self):
-        first, last = -(1 << 63), (1 << 63) - 1
-        self.assertEqual(part_range(f"p_{first}_{last}_0"), ("p", first, last))
-        with self.assertRaises(ValueError):
-            part_range(f"p_0_{last + 1}_0")
+        last = (1 << 31) - 1
+        self.assertEqual(part_range(f"p-A3_0_{last}_999999998_{last}"), ("p-A3", 0, last))
+        self.assertEqual(part_range("all_3_5_1_4"), ("all", 3, 5))
+        for name in (
+            "p.q_1_1_0",
+            "p_1_0_0",
+            "p_-1_1_0",
+            "p_-0_1_0",
+            "p_01_1_0",
+            "p_0_1_999999999",
+            "p_1_1_0_0",
+            f"p_0_{last + 1}_0",
+            f"p_0_{1 << 63}_0",
+            f"p_0_1_0_{last + 1}",
+        ):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                part_range(name)
         for data in (PART.replace("partition: 00\n", ""), PART + "minmax: minmax_p.idx\tab\n"):
             read_part(lines(encode(data)))
 
@@ -70,6 +83,13 @@ class RecordTest(unittest.TestCase):
             for value in ("\b", "\f", "'", "\\x01", "\\v", "\\\\'"):
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     record(lines(encode(f"{key}: {value}\n")), {}, {"file": 1})
+
+    def test_extension_names(self):
+        for key in ("x-a", "x-0", "x-1-2", "x-a -- b"):
+            record(lines(encode(f"{key}: value\n")), {})
+        for key in ("x-", "x-A", "x-_a", "x-a-", "x--a", "x- a", "x-a ", "x-a\bb", "x-a\fb", "x-é"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                record(lines(encode(f"{key}: value\n")), {})
 
     def test_creation_fence_id(self):
         read_log(encode(CREATE), 0)
@@ -136,6 +156,15 @@ class RecordTest(unittest.TestCase):
 
         add = f"add: p_1_2_1\n{PART}\n"
         read_log(entry("drop", "void: p\t1\t1\n"), 1)
+        read_log(entry("drop", "void: p\t1\t2\nvoid: p\t1\t2\nvoid: p\t2\t3\n"), 1)
+        read_log(entry("insert", add + "token: t\ntoken: u\n", UID), 1)
+        read_log(entry("forget mutation", "forget mutation: 0000000001\nforget mutation: 0000000002\n"), 1)
+        for data in (
+            entry("insert", add + "token: t\ntoken: t\n", UID),
+            entry("forget mutation", "forget mutation: 0000000001\n" * 2),
+        ):
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "duplicate"):
+                read_log(data, 1)
         for data in (
             entry("empty").replace(b"resolved: 1", b"resolved: 1\t2"),
             entry("mutation", "mutation: 0000000001\tx\ty\tz\n"),
@@ -172,6 +201,7 @@ class RecordTest(unittest.TestCase):
             entry("move out", f"cross: {UID}\t{INC}\n"),
             entry("move out", f"cross: {EPOCH}-f1\twrong\n"),
             entry("drop", "void: p\t2\t1\n"),
+            entry("drop", "void: p.q\t1\t2\n"),
         ):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 read_log(data, 1)
@@ -328,7 +358,8 @@ class AuditTest(unittest.TestCase):
         def exists(path):
             if ("/dropping-" in path or "/table-" in path) and path not in self.nodes:
                 return None
-            if (path.endswith("/active") or path.startswith("/root/creating/")) != (path == inverted):
+            job = path.startswith("/t/jobs/") and path.count("/") == 4
+            if (path.endswith("/active") or path.startswith("/root/creating/") or job) != (path == inverted):
                 return ephemeral
             return later if path == late_join else stat
 
@@ -355,6 +386,57 @@ class AuditTest(unittest.TestCase):
 
     def test_match(self):
         self.assertEqual(self.audit(), (0, ""))
+        with self.assertRaisesRegex(ValueError, "inventory changed"):
+            self.audit(changed=True)
+
+    def test_set_fields(self):
+        for path, line in (
+            ("/t/format", "feature: future"),
+            (f"/t/epochs/{EPOCH}", "supported feature: future"),
+            (f"/t/epochs/{EPOCH}/position", "in use: 1"),
+            ("/t/cleaning", f"uid: {EPOCH}-m1"),
+        ):
+            with self.subTest(path=path), patch.dict(self.nodes, {path: self.nodes[path] + (line + "\n") * 2}):
+                with self.assertRaisesRegex(ValueError, "duplicate"):
+                    self.audit()
+        self.nodes["/t/block_numbers/p"] += "void: 4\t5\nvoid: 4\t5\nvoid: 5\t7\n"
+        self.assertEqual(self.audit(), (0, ""))
+        self.nodes[f"/t/closed_epochs/{CREATOR}"] = "created: 1\n"
+        self.nodes["/t/closed_epochs"] = f"epoch: {CREATOR}\n"
+        with self.assertRaisesRegex(ValueError, "duplicate closure"):
+            self.audit()
+
+    def test_job(self):
+        self.nodes["/t/jobs/p"] = ""
+        path = f"/t/jobs/p/{EPOCH}-f1"
+        job = f"type: mutate\nuid: {EPOCH}-m1\ntarget: p_1_2_1_3\ninput: p_1_2_1\ncreated: 1\n"
+        self.nodes[path] = job
+        self.assertEqual(self.audit(), (0, ""))
+        with self.assertRaisesRegex(ValueError, "wrong Keeper lifetime"):
+            self.audit(inverted=path)
+        for before, after in (
+            ("mutate", "drop"),
+            (EPOCH, INC),
+            ("-m1", "-i1"),
+            ("-m1", "-m01"),
+            ("-m1", f"-m{1 << 64}"),
+            ("target: p", "target: q"),
+            ("input: p_1_2_1", "input: broken"),
+            ("input: p_1_2_1", "input: p_1_2_1\ninput: p_1_2_1"),
+            ("created: 1", "created: -1"),
+        ):
+            self.nodes[path] = job.replace(before, after)
+            with self.subTest(after=after), self.assertRaises(ValueError):
+                self.audit()
+        self.nodes.pop(path)
+        for fence in (UID, f"{EPOCH}-f{1 << 64}"):
+            with patch.dict(self.nodes, {f"/t/jobs/p/{fence}": job}), self.assertRaises(ValueError):
+                self.audit()
+
+    def test_partition_names(self):
+        for path in ("/t/jobs/p.q", "/t/block_numbers/p.q"):
+            with patch.dict(self.nodes, {path: "base: 0\n"}), self.assertRaises(ValueError):
+                self.audit()
 
     def test_reserved_children(self):
         for parent in (ROOT, "/t"):
@@ -395,8 +477,6 @@ class AuditTest(unittest.TestCase):
         for bad in ("log-0000000000", "create-0", "create-00000000000"):
             with patch.dict(self.nodes, {f"{parent}/{bad}": b""}), self.assertRaises(ValueError):
                 self.audit()
-        with self.assertRaisesRegex(ValueError, "inventory changed"):
-            self.audit(changed=True)
 
     def test_replaced_blob(self):
         self.objects["untracked"] = self.objects.pop(BLOB)

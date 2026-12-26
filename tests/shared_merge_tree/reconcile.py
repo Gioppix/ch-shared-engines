@@ -17,8 +17,11 @@ from botocore.config import Config
 from kazoo.client import KazooClient
 
 from records import (
+    FENCE,
     HEX,
     KEY,
+    NUMBER,
+    PARTITION,
     UID,
     lines,
     match,
@@ -250,6 +253,28 @@ class Audit:
         require(part.uid not in self.parts, f"duplicate uid {part.uid} in {kind}")
         self.parts[part.uid] = inc, kind, part
 
+    def jobs(self, table):
+        for partition in self.k.children(f"{table}/jobs"):
+            match(PARTITION, partition)
+            folder = f"{table}/jobs/{partition}"
+            for fence in self.k.children(folder):
+                match(FENCE, fence)
+                number(fence[34:])
+                path = f"{folder}/{fence}"
+                fields = self.k.fields(
+                    path,
+                    dict.fromkeys(("type", "uid", "target", "created"), 1),
+                    repeated={"input": 1},
+                    ephemeral=True,
+                )
+                require(fields["type"] in {"merge", "mutate"}, f"invalid job type in {path}")
+                (counter,) = match(rf"{fence[:32]}-m({NUMBER})", fields["uid"])
+                number(counter)
+                number(fields["created"], 63)
+                require(part_range(fields["target"])[0] == partition, f"wrong job partition in {path}")
+                for (name,) in fields["input"]:
+                    part_range(name)
+
     def replicas(self, table, opened, closed):
         owners = {}
         for name in self.k.children(f"{table}/members"):
@@ -293,7 +318,7 @@ class Audit:
         fields = self.k.fields(path, {}, repeated={"epoch": 1})
         compacted = {epoch for (epoch,) in fields["epoch"]}
         require(len(compacted) <= 10000, f"too many compacted epochs in {table}")
-        require(not recent & compacted and len(compacted) == len(fields["epoch"]), f"duplicate closure in {table}")
+        require(not recent & compacted, f"duplicate closure in {table}")
         for epoch in compacted:
             match(HEX, epoch)
         closed = recent | compacted
@@ -361,6 +386,7 @@ class Audit:
         self.identity(inc, marker)
         layout = self.k.fields(f"{table}/format", {"layout version": 1}, repeated={"feature": 1})
         require(layout["layout version"] == "1" and not layout["feature"], f"unsupported table format {table}")
+        self.jobs(table)
         cleaning = self.k.fields(f"{table}/cleaning", {}, repeated={"uid": 1})
         for (uid,) in cleaning["uid"]:
             match(UID, uid)
@@ -380,6 +406,7 @@ class Audit:
                     ranges[partition].append((start, end, name))
         voids = defaultdict(list)
         for partition in self.k.children(f"{table}/block_numbers"):
+            match(PARTITION, partition)
             fields = self.k.fields(f"{table}/block_numbers/{partition}", {"base": 1}, repeated={"void": 2})
             number(fields["base"], 63)
             for start, end in fields["void"]:
