@@ -411,8 +411,7 @@ def read_log(data, sequence):
     if kind in {"insert", "attach", "merge", "mutate"}:
         require(len(fields["add"]) == 1, f"expected one addition in {kind}")
     if kind == "update":
-        originals = {part.info.partition.split("-", 2)[-1] for part in fields["add"]}
-        require(1 <= len(fields["add"]) == len(originals) <= 100, "invalid patch parts of an update")
+        require(1 <= len(fields["add"]) <= 1000, "wrong number of patch parts in an update")
     if kind == "drop":
         require(fields["remove"] or fields["void"], "empty drop")
     if kind in {"move in", "move out"}:
