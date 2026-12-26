@@ -3,12 +3,12 @@
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
-from io import StringIO
+from io import BytesIO, StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from reconcile import Audit, Bucket, KeeperSnapshot, main
-from records import lines, read_log, read_manifest, read_part, read_retired, record
+from records import lines, part_range, read_log, read_manifest, read_part, read_retired, record
 
 ROOT = "/root"
 INC = "a" * 32
@@ -28,6 +28,14 @@ def encode(text):
 
 
 class RecordTest(unittest.TestCase):
+    def test_part_limits(self):
+        first, last = -(1 << 63), (1 << 63) - 1
+        self.assertEqual(part_range(f"p_{first}_{last}_0"), ("p", first, last))
+        with self.assertRaises(ValueError):
+            part_range(f"p_0_{last + 1}_0")
+        for data in (PART.replace("partition: 00\n", ""), PART + "minmax: minmax_p.idx\tab\n"):
+            read_part(lines(encode(data)))
+
     def test_invalid_framing(self):
         for data in (
             b"format version: 1",
@@ -106,7 +114,11 @@ class RecordTest(unittest.TestCase):
             )
 
         add = f"add: p_1_2_1\n{PART}\n"
+        read_log(entry("drop", "void: p\t1\t1\n"), 1)
         for data in (
+            entry("empty").replace(b"resolved: 1", b"resolved: 1\t2"),
+            entry("mutation", "mutation: 0000000001\tx\ty\tz\n"),
+            entry("move in", f"cross: {EPOCH}-f1\t{INC}\tx\ty\n"),
             entry("unknown"),
             entry("close epoch"),
             entry("forget mutation"),
@@ -176,6 +188,19 @@ class RecordTest(unittest.TestCase):
 
 
 class InventoryTest(unittest.TestCase):
+    def test_object_read(self):
+        bucket = Bucket.__new__(Bucket)
+        bucket.client = Mock()
+        bucket.bucket = "b"
+        self.assertEqual(bucket.read("key", 0), b"")
+        bucket.client.get_object.assert_not_called()
+        bucket.client.get_object.return_value = {"Body": BytesIO(b"data")}
+        self.assertEqual(bucket.read("key"), b"data")
+        bucket.client.get_object.assert_called_once_with(Bucket="b", Key="key")
+        bucket.client.get_object.return_value = {"Body": BytesIO(b"da")}
+        self.assertEqual(bucket.read("key", 2), b"da")
+        bucket.client.get_object.assert_called_with(Bucket="b", Key="key", Range="bytes=0-1")
+
     def test_keeper_snapshot(self):
         client = Mock()
         snapshot = KeeperSnapshot(client, ROOT)
@@ -554,6 +579,12 @@ class AuditTest(unittest.TestCase):
         self.objects.pop(BLOB)
         self.assertIn("missing registry entry", self.audit()[1])
         self.nodes.pop(f"/t/table-{INC}")
+        self.assertEqual(self.audit(), (0, ""))
+        with patch.dict(self.objects, {TABLE: self.objects[TABLE].replace(EPOCH.encode(), b"c" * 32)}):
+            self.assertIn("unexpected waiting", self.audit()[1])
+        with patch.dict(self.objects, {f"recovery/{INC}/start-0000000001": b"x"}):
+            self.assertIn("unexpected waiting", self.audit(gc_seconds=60)[1])
+        self.objects[BLOB] = b"data"
         self.assertIn("unexpected waiting", self.audit()[1])
         self.assertEqual(self.audit(allow_waiting=True), (0, ""))
         with patch.dict(self.nodes, {f"/t/dropping-{INC}": IDENTITY}):
@@ -703,6 +734,32 @@ class AuditTest(unittest.TestCase):
             f"remove: p_1_2_1\t{UID}\t1\t4\n"
         )
         self.assertIn("no addition", self.audit()[1])
+
+    def test_log_author(self):
+        author = "c" * 32
+        create = "/t/log/log-0000000000"
+        self.nodes[create] = (
+            f"type: create\nepoch: {author}\nid: {author}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\n"
+            "metadata: schema\ncolumns: a UInt64\nmetadata version: 0\n"
+        )
+        self.assertIn("unknown log author", self.audit()[1])
+        self.nodes["/t/closed_epochs"] = f"epoch: {author}\n"
+        self.assertEqual(self.audit(), (0, ""))
+        closer = "d" * 32
+        self.nodes["/t/log/log-0000000002"] = (
+            f"type: close epoch\nepoch: {closer}\nid: {closer}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 2\n"
+            f"closed: {INC}\n"
+        )
+        self.assertIn("unknown log author", self.audit()[1])
+        self.nodes[f"/t/closed_epochs/{closer}"] = "created: 2\n"
+        self.assertIn("missing closure", self.audit()[1])
+        self.nodes[f"/t/closed_epochs/{INC}"] = "created: 2\n"
+        self.assertEqual(self.audit(), (0, ""))
+
+    def test_surplus_keys(self):
+        for key in ("01" + BLOB[2:], BLOB[:-1] + "1"):
+            with self.subTest(key=key), patch.dict(self.objects, {key: b"extra"}):
+                self.assertIn(f"orphan {key}", self.audit()[1])
 
     def test_reused_name_or_uid(self):
         log = self.nodes["/t/log/log-0000000001"]

@@ -3,6 +3,7 @@
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 HEX = "[0-9a-f]{32}"
 NUMBER = "(?:0|[1-9][0-9]*)"
@@ -263,6 +264,14 @@ def check_owners(parts):
         require(len(values) == 1, f"inconsistent owner incarnation for {uid}")
 
 
+class LogEntry(NamedTuple):
+    additions: list[Part]
+    detached: list[Part]
+    removals: list[Part]
+    epoch: str
+    closed: str | None
+
+
 def read_log(data, sequence):
     common = {"type": 1, "epoch": 1, "id": 1, "resolved": 4, "replica": 1, "created": 1}
     fields = record(
@@ -330,4 +339,4 @@ def read_log(data, sequence):
             "detach name mismatch",
         )
     check_owners(additions + detached + removals)
-    return additions, detached, removals
+    return LogEntry(additions, detached, removals, fields["epoch"], fields.get("closed"))

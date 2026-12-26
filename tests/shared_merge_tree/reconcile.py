@@ -288,7 +288,7 @@ class Audit:
         require(
             recovery == {"generation": "0", "state": "off", "position": "0"}, f"unsupported recovery mode {table}"
         )
-        return positions, in_use
+        return positions, in_use, closed
 
     def read_table(self, inc, table):
         marker = self.k.fields(
@@ -339,11 +339,17 @@ class Audit:
                         self.errors.append(f"void ranges cover endpoint {block} of {table}/{name}")
                         break
 
-        positions, in_use = self.positions(inc, table)
+        positions, in_use, closed = self.positions(inc, table)
         entries = {}
         for name in self.k.children(f"{table}/log"):
             seq = log_sequence(name)
-            entries[seq] = read_log(self.k.get(f"{table}/log/{name}"), seq)
+            path = f"{table}/log/{name}"
+            entry = read_log(self.k.get(path), seq)
+            if entry.epoch not in self.epochs[inc]:
+                self.errors.append(f"unknown log author {entry.epoch} in {path}")
+            if entry.closed is not None and entry.closed not in closed:
+                self.errors.append(f"missing closure for {entry.closed} in {path}")
+            entries[seq] = entry
         require(entries, f"missing log head for {table}")
         head = max(entries)
         require(max(positions.values(), default=0) <= head, f"position above head in {table}")
@@ -372,8 +378,8 @@ class Audit:
         for seq in sorted(entries, reverse=True):
             complete = complete and seq + 1 == previous
             previous = seq
-            additions, detached, removals = entries[seq]
-            for kind, group in (("parts", additions), ("detached", detached)):
+            entry = entries[seq]
+            for kind, group in (("parts", entry.additions), ("detached", entry.detached)):
                 for part in group:
                     require(part.uid not in added, f"uid reused in log {part.uid}")
                     added.add(part.uid)
@@ -397,7 +403,7 @@ class Audit:
                         self.errors.append(f"unexplained {kind} addition {part.uid} at {seq}")
                     else:
                         self.parts[part.uid] = inc, kind, part
-            for part in removals:
+            for part in entry.removals:
                 require(part.uid not in added, f"removal before addition {part.uid}")
                 self.register(inc, "remove", part)
                 cleaning = (inc, part.uid) in self.cleaning
@@ -510,7 +516,7 @@ class Audit:
             print("pending", message)
 
     def read_markers(self):
-        self.waiting = set()
+        self.unregistered = set()
         for path in self.objects:
             key = path.removeprefix(self.prefix)
             marker = re.fullmatch(rf"recovery/({HEX})/table", key)
@@ -528,14 +534,11 @@ class Audit:
                 if not self.k.missing(f"{table}/table-{inc}") or not self.k.missing(f"{table}/dropping-{inc}"):
                     self.errors.append(f"missing registry entry for {inc}")
                     continue
-                if not self.allow_waiting:
-                    self.errors.append(f"unexpected waiting incarnation {inc}")
                 match(HEX, fields["root id"])
                 self.root_ids[inc] = fields["root id"]
                 self.shards[inc] = number(fields["shards"])
                 require(1 <= self.shards[inc] <= 256, "invalid shard count")
-                self.waiting.add(inc)
-                print(f"waiting {inc} for recovery or release")
+                self.unregistered.add(inc)
             else:
                 require(fields["T"] == self.tables[inc], f"wrong table path for {key}")
             self.identity(inc, fields)
@@ -544,6 +547,7 @@ class Audit:
         present = defaultdict(set)
         sizes = defaultdict(int)
         data = set()
+        other_objects = set()
         refs = {owner for owner, _ in self.refs}
         for path, (size, modified, _) in self.objects.items():
             key = path.removeprefix(self.prefix)
@@ -551,6 +555,11 @@ class Audit:
             if path.startswith(self.prefix):
                 if re.fullmatch(rf"recovery/{HEX}/table", key):
                     continue
+                # Count even an unexpected object below an incarnation.
+                # A lone table marker can precede an interrupted `CREATE`.
+                path_parts = key.split("/", 2)
+                if len(path_parts) == 3:
+                    other_objects.add(path_parts[1])
                 if re.fullmatch(KEY, key):
                     inc, uid, index, shard = owner_of(key)
                     data.add(inc)
@@ -560,13 +569,20 @@ class Audit:
                     if inc in self.shards and shard == self.shard(inc, uid):
                         if inc in self.dropped:
                             timestamp = max(timestamp, self.dropped[inc])
-                        if inc in self.waiting:
+                        if inc in self.unregistered:
                             continue
                         if uid in self.parts and self.parts[uid][0] == inc and index < self.parts[uid][2].count:
                             present[inc, uid].add(index)
                             sizes[inc, uid] += size
                             continue
             self.orphan(path, timestamp)
+        for inc in sorted(self.unregistered):
+            if inc not in other_objects and self.root_ids[inc] == self.root_id:
+                print(f"unfinished CREATE {inc}")
+            else:
+                print(f"waiting {inc} for recovery or release")
+                if not self.allow_waiting:
+                    self.errors.append(f"unexpected waiting incarnation {inc}")
         for inc in self.dropped:
             if inc in data and f"{self.prefix}recovery/{inc}/table" not in self.objects:
                 self.errors.append(f"early table marker removal for {inc}")

@@ -27,6 +27,7 @@ def run(k, bucket, endpoint, proxy):
     ret = "3" * 32 + "-m0"
     rem = "4" * 32 + "-i2"
     epoch = "5" * 32
+    creator = "a1" * 16
     header = "format version: 1\n"
 
     def create(path, body=None):
@@ -67,7 +68,7 @@ def run(k, bucket, endpoint, proxy):
         create(table + "/format", "layout version: 1\n")
         create(
             table + "/log/log-0000000000",
-            f"type: create\nepoch: {epoch}\nid: {epoch}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\nmetadata: x\ncolumns: y\nmetadata version: 0\n",
+            f"type: create\nepoch: {creator}\nid: {creator}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\nmetadata: x\ncolumns: y\nmetadata version: 0\n",
         )
         create(table + "/recovery", "generation: 0\nstate: off\nposition: 0\n")
 
@@ -153,6 +154,8 @@ def run(k, bucket, endpoint, proxy):
         .replace(f"own bytes: {3 + len(manifest)}", "own bytes: 3")
     )
     packed_log = u + "/log/log-0000000001"
+    check("missing creator", 1, "unknown log author")
+    create(u + "/closed_epochs/" + creator, "created: 1\n")
     put(packed_key, b"abc")
     create(u + "/closed_epochs/" + epoch, "created: 1\n")
     create(u + "/parts/p_3_3_0", packed)
@@ -329,8 +332,12 @@ def run(k, bucket, endpoint, proxy):
             + "\nshards: 16\ncreated: 1\n"
         ).encode(),
     )
+    check("unfinished creation", 0, "unfinished CREATE")
+    waiting_key = key("f" * 32, "8" * 32 + "-i0")
+    put(waiting_key, b"abc")
     check("unexpected waiting", 1, "unexpected waiting")
     check("pending release", 0, "waiting", allow_waiting=True)
+    delete(waiting_key)
     delete(orphan + "table")
     flip(t + "/format", "layout version: 1\nfeature: future\n", 2, "unsupported table format")
     flip(t + "/recovery", "generation: 1\nstate: on\nposition: 0\n", 2, "unsupported recovery mode")
