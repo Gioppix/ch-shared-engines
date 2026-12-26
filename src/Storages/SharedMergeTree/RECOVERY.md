@@ -37,12 +37,13 @@ Objects under `<disk prefix>/recovery/<incarnation>/`. None is ever rewritten, e
 |---|---|---|
 | `table` | `T`, `<root>`, `root id`, shards, creation time. This is the marker of section 4 | at `CREATE`, or by a recovery |
 | `delta-<generation>-<from>` | the log entries after `from`, as they are in Keeper, up to the head at that time. **Written once** | every period if there are new entries (`shared_merge_tree_recovery_period_seconds`, 30 by default), and by each statement of the third row above before it returns |
-| `base-<generation>-<position>-<id>` | state at `position`: the `id` of the entry there, schema, names of live parts, detached parts, removals not yet cleaned, unfinished mutations, tokens, epochs with their marks | when the deltas exceed a tenth of the live parts, or 1,000 objects |
+| `base-<generation>-<position>-<id>` | a later state, always at the last position of a delta: the `id` of the entry there, schema, names of live parts, detached parts, removals not yet cleaned, unfinished mutations, tokens, epochs with their marks | when the deltas exceed a tenth of the live parts, or 1,000 objects |
 | `segment-<id>` | records of up to 1,000 parts and the small metadata files of each | with a base. Reused while at least half of its parts live |
 | `predecessors` | all incarnations before this one. **Permanent** | by a recovery, before it copies anything |
 | `generation-<generation>` | how this generation ended: `closed` or `disabled`. **Written once, permanent** | by a recovery, or when recovery is turned off |
 | `attempt-<incarnation>` | the `root id` of the attempt: somebody tried to recover this incarnation as that one. **Permanent** | by a recovery, as its first object |
-| `start` | the name of the base that a recovered incarnation starts with. **Written once, permanent** | by a recovery |
+| `first-<generation>-<position>-<id>` | a **candidate** for the first state of a generation, with the content of a base. It never counts by itself | when recovery is turned on, or by a recovery |
+| `start-<generation>` | the name of the one candidate that this generation starts with. **Written once, permanent** | when recovery is turned on, or by a recovery |
 | `end` | how this incarnation ended. **Written once, permanent** | by `DROP TABLE` or by a recovery |
 
 A log entry describes its change completely (C1). A new base is folded from the last base and the deltas, not read from Keeper, so comparing the two is a real test. Only the first base of a generation is read from Keeper. The fold **removes the tokens inside a void range** when it applies the entry, so a base contains only valid tokens and needs no void ranges. It evicts old tokens **by their number only, in the order of the log**. The time limit of tokens depends on the clocks of hosts and is not used here: restored tokens count as new, so a repeated insert may be suppressed a little longer than usual after a recovery, never shorter.
@@ -56,22 +57,39 @@ An insert that was discarded at or above the mark is not recorded, so recovery m
 Any replica may write a delta. Normally the holder of the cleaning lease does:
 
 1. Read `T/recovery` with its version. Write `delta-<generation>-<position>`, by a request that fails if the object exists. If it exists, another writer was faster: read it, compare it with the log as described below, and use its last position. One delta serves all statements whose entries it contains.
-2. **Look** for `generation-<generation>`. If it says `closed`, somebody is recovering this incarnation: create `T/replaced`, see below, and stop.
+2. **Look** for `generation-<generation>`. If it says `closed`, somebody is recovering this incarnation: stop the whole table with `T/replaced`, see below.
 3. One multi: check `table-<incarnation>`, and set `T/recovery` to the last position of the delta at the version from step 1.
 
-**There is only one chain.** What follows a position is decided by one object, like every other question here. But deltas are deleted one day, so the chain needs a floor that is never missing: **the newest base**. A base contains its position and the `id` of the entry there, and an older base or delta is deleted only after a newer base is durable. So a chain always starts at the newest base that counts, and goes from delta to delta. **Deltas that start below that base are ignored by everybody**, also if a delayed request writes one again after it was deleted.
+**There is only one chain.** What follows a position is decided by one object, like every other question here. But deltas are deleted one day, so the chain needs a floor that is never missing:
 
-**The end of the chain is compared with Keeper**, by every process in every new session before it writes a delta, and by every join. `T/recovery` therefore also contains the `id` of the entry at its position, set by the same multi. With the end of the chain at position `P` and the one in `T/recovery` at `K`:
+- **Which bases count.** The first state of a generation is the candidate that `start-<generation>` names. All other candidates are ignored for good, wherever their position is. A later base counts only at the last position of a delta of this chain. These positions are the same for everybody, because deltas are written once. So no base can lie in the middle of a delta and hide the rest of it.
+- **Where the chain starts.** At the newest base that counts, or at the first state if there is none. Every state contains its position and the `id` of the entry there. An older state or delta is deleted only after a newer base is durable.
+- **How it goes on.** From delta to delta. Each delta contains the `id` of the entry at its beginning, which has to equal the one where the chain has arrived. Deltas that begin below the start of the chain are ignored by everybody, also if a delayed request writes one again after it was deleted.
+
+All readers use one function for this: recovery, folding, joining from segments, audits and the system table. None of them chooses a state by its position alone.
+
+**The end of the chain is compared with Keeper**, by every process in every new session before it writes a delta, and by every join. `T/recovery` therefore also contains the `id` of the entry at its position. Other writers may make progress during the comparison, so it is repeated until it has seen one moment:
+
+1. Read `table-<incarnation>` and `T/recovery` with its version, position `K`.
+2. Read the chain to its end, position `P`, and the entries of the log after `K` up to `P`.
+3. Judge by the table below.
+4. If the result is not normal, read `table-<incarnation>` and `T/recovery` again after `sync`. If the version or the generation has changed, or an object disappeared in step 2, nothing is proven: start again at 1.
 
 | | Meaning | Action |
 |---|---|---|
 | `K = P`, same `id` | normal | go on |
-| `K < P` | a writer stopped after its delta, or Keeper went back in time | the entries after `K` up to `P` cannot have been trimmed. If all are in the log with the ids of the deltas, set `T/recovery` to `P`. If one is missing or different, or if they are in no delta because the base is newer than `K`, Keeper went back |
-| anything else | the two do not belong together | as if Keeper went back |
+| `K < P`, and all entries after `K` up to `P` are in the log with the ids of the deltas | normal: a writer stopped after its delta | look for `closed`, then set `T/recovery` to `P` at the version from step 1, like every writer |
+| anything else, confirmed by step 4 | Keeper went back in time. The entries after `K` cannot have been trimmed, so a missing or different one was lost | the table stays readonly and has to be recovered |
 
-If Keeper went back in time, the table stays readonly and has to be recovered. So the old and the new history can never stand next to each other, and the difference is noticed even if no process remembers anything, as far as the lost entries had reached a delta. Entries that were trimmed are never needed for this.
+So the old and the new history can never stand next to each other, and the difference is noticed even if no process remembers anything, as far as the lost entries had reached a delta. Entries that were trimmed are never needed for this.
 
-**`T/replaced`: the whole table stops, not only one replica.** The replica that finds `closed` creates this node, which is never removed. While recovery is on, **every commit checks that it does not exist**, except `DROP TABLE`. That is one more check in the multi and no request. All replicas watch it and become readonly. If no look has succeeded for ten periods, because object storage does not answer, commits are refused as well until one does. So an insert that the old side still acknowledges after `closed` was written is at most ten periods late, normally one. The table can still be read there, so the operator can copy these rows.
+**`T/replaced`: the whole table stops, not only one replica.** The replica that finds `closed` creates this node, which is never removed. The multi checks `table-<incarnation>` and that `T/recovery` still has the generation that was closed. So a delayed one cannot stop a new table at the same path, or a later generation. While recovery is on, **every commit checks that `T/replaced` does not exist**, except `DROP TABLE`. That is one more check in the multi and no request. All replicas watch it and become readonly.
+
+**What is guaranteed, and what is not:**
+
+- *Guaranteed:* after `T/replaced` exists, nothing is committed any more (I34).
+- *Limited:* a replica sends a commit only if it has **started** a successful look less than ten periods ago, by its own monotonic clock. If its last look is older, for example because the table was idle, it looks once before its next commit. That is one `GET` in five minutes for a replica that writes. If object storage does not answer, the commit waits.
+- *Not limited:* a commit that was sent in time can be carried out later, and its answer can arrive later still, if a process or a network is paused for long. No clock can prevent that. Such an insert is acknowledged by the old side, and its rows are only there. The table can still be read there, so the operator can copy them. **Only stopping all servers before a recovery rules this out**, and that is the first step of the operator procedure.
 
 `T/recovery` is created with the table and never deleted. Turning recovery on or off changes its `state`, and turning it on raises its `generation`. So its version never starts again, and a delayed step 3 fails after any change of state, and after `DROP` and `CREATE`. The names of bases, deltas and `generation-<generation>` contain the generation.
 
@@ -84,14 +102,14 @@ Every question that two sides could answer differently is decided by **one objec
 | Question | Object | Answers |
 |---|---|---|
 | May this generation still be used for a recovery, or was recovery turned off? | `generation-<generation>` | `closed` (by a recovery) or `disabled` (by the table) |
-| Which state does the new incarnation start with? | `start` | the name of one of its bases |
+| Which state does a generation start with, after recovery was turned on or a table was recovered? | `start-<generation>` | the name of one candidate |
 | How does the incarnation go on? | `end` | `dropped`, or `successor` with the new incarnation. Both with the `root id` of the side that decided |
 
 **`generation-<generation>` is also the fence** against the old side. Several recoveries may find `closed`, that is the same answer for all. The old side writes its state first and then looks for this object. A recovery writes `closed` first and then lists the states. Object storage is strongly consistent, so either the recovery sees that state, or the old side sees `closed` and does not act on it. So nothing is deleted that a recovery could still need. Once a generation is closed, the table stays readonly in the old Keeper, even if no recovery is ever completed. It then has to be recovered, or dropped.
 
 **Real incarnations.** An incarnation from `CREATE` is real. One with `predecessors` is real only if the `end` of its direct predecessor names it. Otherwise it is a **lost attempt**: it is never listed as recoverable, cannot be recovered by naming it, and is only cleaned up.
 
-The permanent objects stay also after everything else of the incarnation was cleaned: `predecessors`, `attempt-<...>`, `generation-<...>`, `start` and `end`. They are small, because a decision only names what was decided. If such an object could be deleted, a request that is still on its way could write it a second time with another content. An old Keeper can come back after any time, with workers that go on where they stopped.
+The permanent objects stay also after everything else of the incarnation was cleaned: `predecessors`, `attempt-<...>`, `generation-<...>`, `start-<...>` and `end`. They are small, because a decision only names what was decided. If such an object could be deleted, a request that is still on its way could write it a second time with another content. An old Keeper can come back after any time, with workers that go on where they stopped.
 
 ## Moves between two tables
 
@@ -132,7 +150,7 @@ The rule in section 10 has one more condition: a part retired by entry `N` is de
   1. A commit sets `starting` with a new generation, raises the version of `epochs` and appends an entry `E`. From then on no entry after `E` is trimmed before `T/recovery` covers it, and new epochs are opened only by servers that support recovery.
   2. **Every replica replaces its epoch.** This can happen one after the other, so the table stays available. The documentation of the setting has to say that it joins every replica again and cancels long merges. It ends or discards its open attempts, closes the epoch and joins again. An insert that was uploaded before is uploaded again under the new epoch, now with its tokens. A long merge is cancelled after a time limit. The epoch of a dead replica is closed by a cleaner as usual.
   3. When all epochs from before `E` are closed, the first base is read from Keeper at one position after the last of them was closed, in **one** multi-read: the names in `parts`, `detached`, `log`, `mutations`, `epochs` and `closed_epochs` with its list, `metadata`, `columns`, and **with their content** all of `deduplication_hashes` and `block_numbers`. Keeper has a list request that returns names, content and stat together (`LIST_WITH_STAT_AND_DATA`), which recovery therefore requires. So tokens and void ranges come from the same moment, and a token inside a void range is left out of the base. Reading tokens by name later could return a newer token at the same path. Records of parts can be read later, because the record behind a name never changes (I7). If a part is gone by then, an entry after that position removed it, and this entry is still there. The base then moves forward: the entries up to that one are folded into it, as in a join (section 8). So the base always is the state at one position.
-  4. `T/recovery` is set to `on` with that position.
+  4. Write this state as a candidate `first-<generation>-<position>-<id>`, then `start-<generation>` with its name. If `start-<generation>` exists already, another replica was faster: use the candidate it names, and forget the own one. Set `T/recovery` to `on` with the position and `id` of the candidate that counts, at the version that was read, if it still says `starting`.
 
   So every epoch from before is known as closed, and nothing of it is ever offered. Every epoch that is still open began after `E`, and all its commits and marks are in entries that are still there. A cleaner that decided while recovery was off had only parts retired before `E`, and the base does not contain them as live.
   **Every upload in an epoch that was opened after `E`** has its tokens and, with several objects, its manifest, also while the state is still `starting`. So it does not matter if Keeper is lost before the first delta: such an insert can be offered with its tokens like any other.
@@ -154,7 +172,7 @@ Without this, turning recovery off and on again between the commit of a move and
 Otherwise start at the beginning:
 
 1. **Find** the source: an incarnation whose `table` object names this `T`, that is real, has no `end`, and whose newest generation has a base and does not say `disabled`. If there is not exactly one, throw and list the candidates. The statement can also name one, but only one that meets these conditions.
-   **Is the old side alive?** While a Keeper works, one server for each `<root>` rewrites the object `recovery_cross/<root id>/alive` in every period, right after a successful write to Keeper. If `alive` of the source's root, or the newest delta of the source, is younger than ten periods, the statement **refuses**: the table is probably in use under another Keeper, and this server has the wrong configuration or takes part in a drill. The age is the difference of two times from the same response of the object storage. After a real loss of Keeper the operator only has to wait some minutes. `SYSTEM RESTORE REPLICA ... FORCE` leaves out this check, and nothing else. It is only a protection against mistakes: no decision depends on it.
+   **Is the old side alive?** While a Keeper works, one server for each `<root>` rewrites the object `recovery_cross/<root id>/alive` in every period, right after a successful write to Keeper. If that server cannot reach object storage, another one takes over the task, so that a healthy root does not look dead. The bucket's lifecycle rule for old versions should cover `alive`, since it is rewritten about 2,900 times a day. If `alive` of the source's root, or the newest delta of the source, is younger than ten periods, the statement **refuses**: the table is probably in use under another Keeper, and this server has the wrong configuration or takes part in a drill. The age is the difference of two times from the same response of the object storage. After a real loss of Keeper the operator only has to wait some minutes. `SYSTEM RESTORE REPLICA ... FORCE` leaves out this check, and nothing else. It is only a protection against mistakes: no decision depends on it.
 2. **Reserve** the path: one multi creates `T` with `recovering-<new incarnation>`, which contains the source, the new incarnation and the `root id`. From now on `CREATE` at this path fails, and a repeated statement goes on with the same new incarnation. **Every later multi of the recovery checks this node**, whose path never recurs. It disappears when the table is published or the attempt is given up. So a worker that was paused can change neither a published table nor a later one at the same path.
 3. **Fence:** write `generation-<generation>` of the source with `closed`. If it says `disabled`, recovery was turned off since step 1: go back to 1. There may be a newer generation. If there is none, **give up** (see below) and throw. What was found in step 1 is only a hint, this answer counts.
 4. **Announce** the attempt in object storage, before any other byte, in this order:
@@ -164,9 +182,9 @@ Otherwise start at the beginning:
    3. `table` of the new incarnation. A `table` object without `predecessors` therefore always belongs to a table from `CREATE`.
 
    Then look for `end` of the source. If it exists and is not the own one, the attempt is lost before it has copied anything: **give up** (see below) and throw.
-5. **Read** the state of that generation: the newest base that **counts**, and all following deltas without a gap. If the source was itself recovered, several workers may have written a base at its first position (generation 1, position 0). Of these only the one that `start` names counts, all others are ignored for good. This holds for **every** reader of bases: recovery, folding a new base, joining from segments, audits and the system table. They use one function that knows this rule, and never choose a base by its position alone. Later bases and deltas come only from the published table, whose tree was built from that base, so they count without further checks. Find what is newer, and check and copy it, see "Uncertain inserts" below. Each worker writes under its own epoch.
-6. **Fix the state:** write a base of the new incarnation, under its own name as always. It names every part, old and copied. Then write `start` with the name of this base. If `start` exists already, another worker was faster: **use the base it names**. The own one has lost. It stays until the incarnation is cleaned, or is deleted together with old bases, and nobody ever reads it. Then write the entry in the index by path.
-7. **Build** the tree under `T` from the base in `start` and from nothing else. So tree and base cannot differ, whoever builds which part of it, and a node that exists already is right. No replica can join, because `table-<...>` does not exist. Set `metadata` until its version equals the recovered one, as `RESTORE REPLICA` of `ReplicatedMergeTree` does. Set `base` in `block_numbers/<partition>` above every known block number. Each part keeps its name and is a clone: a new uid, fixed in that base, with a reference to the old one. No blob is copied. The source record that a new reference needs is here the state that was read: the old side deletes nothing any more, and the new side deletes nothing of an incarnation that is not in `<root>/dropped`. Unfinished mutations are created again with their old block numbers.
+5. **Read** the state of that generation: the start of the chain, and all deltas to its end, as described in "There is only one chain". Find what is newer, and check and copy it, see "Uncertain inserts" below. Each worker writes under its own epoch.
+6. **Fix the state:** write a candidate for generation 1, position 0 of the new incarnation. It names every part, old and copied. Then write `start-1` with its name. If `start-1` exists already, another worker was faster: **use the candidate it names**. The own one has lost. It stays until the incarnation is cleaned, or is deleted together with old bases, and nobody ever reads it. Then write the entry in the index by path.
+7. **Build** the tree under `T` from that candidate and from nothing else. So tree and base cannot differ, whoever builds which part of it, and a node that exists already is right. No replica can join, because `table-<...>` does not exist. Set `metadata` until its version equals the recovered one, as `RESTORE REPLICA` of `ReplicatedMergeTree` does. Set `base` in `block_numbers/<partition>` above every known block number. Each part keeps its name and is a clone: a new uid, fixed in that base, with a reference to the old one. No blob is copied. The source record that a new reference needs is here the state that was read: the old side deletes nothing any more, and the new side deletes nothing of an incarnation that is not in `<root>/dropped`. Unfinished mutations are created again with their old block numbers.
 8. **Decide:** write `end` of the source with the new incarnation as `successor` and the own `root id`. If the object exists, compare **all** of it:
    - It is equal: the write had succeeded, by this process or another one. Go on.
    - It is different: this attempt is lost. **Give up** (see below) and throw with the content of `end`.
@@ -194,7 +212,7 @@ This is how `DROP TABLE` removes a tree (section 7). After a crash nobody else k
 **If the new Keeper is lost too:**
 
 - *Before step 8 succeeded*, the source has no `end`. It is recovered again like the first time, under another new incarnation. If the first process was only paused, its step 8 fails later, and its attempt is lost.
-- *After it*, the source is not recoverable any more, but the new incarnation is: it is real and has `start` and its base. It is recovered as an ordinary table, also if step 9 was never reached.
+- *After it*, the source is not recoverable any more, but the new incarnation is: it is real and has `start-1` with its candidate. It is recovered as an ordinary table, also if step 9 was never reached.
 
 The other replicas then join as usual.
 
@@ -271,17 +289,17 @@ A joining replica may read `segment` objects instead of single parts: list the n
 | I21 | Every blob named by the newest recoverable state of a real incarnation without `end` exists. The same holds for the state that a successor was made from, until the successor no longer needs the blob. |
 | I22 | The recoverable state equals the fold of the log up to its position, without tokens inside void ranges. The position never decreases within a generation. Nothing is trimmed or deleted because of a position of another generation or incarnation. |
 | I23 | An acknowledged statement other than an insert is contained in the recoverable state. |
-| I24 | `generation-<...>`, `start` and `end` are written at most once, never change and are never deleted. An incarnation has at most one successor, and never both a successor and `dropped`. A generation is never both closed and disabled. Only real incarnations are published, listed or recovered. |
+| I24 | `generation-<...>`, `start-<...>` and `end` are written at most once, never change and are never deleted. An incarnation has at most one successor, and never both a successor and `dropped`. A generation is never both closed and disabled. Only real incarnations are published, listed or recovered. |
 | I25 | Recovery attaches only what the state contains. Everything else is offered as detached, comes from an insert that the state shows neither as committed nor as below the mark, and was not removed by any acknowledged statement. It may be an insert that failed. |
 | I26 | `CREATE` with a path that can be recovered fails instead of creating an empty table. |
 | I27 | Completeness: each acknowledged insert that is not in the state, and whose rows no acknowledged statement removed, is offered. |
 | I28 | After recovery, a move between two tables with recovery has happened in both or in neither. An acknowledged move has happened in both. |
 | I31 | A worker deletes a blob or releases a reference only if the chain of `end` leads to its own root. The only exception are references that an unpublished attempt has prepared, removed together with their record while the attempt is given up. At any time at most one root has this right for a blob, and it can always be proven from permanent objects. |
-| I33 | The chain that starts at the newest base that counts has at most one continuation at each position. If Keeper does not have the history that this chain describes, no process writes a delta or a base, or deletes anything. |
+| I33 | At any time there is exactly one chain for a generation that is on. It has at most one continuation at each position, and every state in it equals the fold of everything before it. If Keeper does not have the history that this chain describes, no process writes a delta or a base, or deletes anything. |
 | I34 | After `T/replaced` exists, nothing but `DROP TABLE` commits in this incarnation. |
-| I32 | The tree of a recovery equals the base in `start` when it is published. |
+| I32 | The tree of a recovery equals the candidate in `start-1` when it is published. |
 
-**Not protected:** loss of the bucket. Inserts that servers with a returned old Keeper accept until they have found `closed`, normally within one period and at most ten: they stay in the old incarnation and can be read there.
+**Not protected:** loss of the bucket. Inserts that servers with a returned old Keeper still acknowledge, see "What is guaranteed, and what is not": they stay in the old incarnation and can be read there.
 
 ## Changes to the core
 
@@ -317,7 +335,7 @@ The general rules of section 20 apply.
 | `recovery/<incarnation>/end` | `decision` (`dropped` or `successor`), `root id` of the side that decided. For `successor` also `successor` (incarnation) |
 | `recovery/<incarnation>/generation-<generation>` | `decision` (`closed` or `disabled`) |
 | `recovery/<incarnation>/attempt-<incarnation>` | `root id` of the attempt |
-| `recovery/<incarnation>/start` | `base`: the name of a base with generation 1 and position 0 |
+| `recovery/<incarnation>/start-<generation>` | `first`: the name of the candidate |
 | `recovery/<incarnation>/predecessors` | repeated `predecessor`: incarnation, `root id`, shards. The last one is the direct predecessor |
 | `recovery_cross/<root id>/<name>` | `op-<fence id>`, `closed`, `cut`, and `alive` (empty, only its time matters) |
 | `recovery/<incarnation>/delta-<generation>-<from>` | `from id` (the id of the entry at `from`), `to`, then the entries, each with its number |
