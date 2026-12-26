@@ -935,6 +935,8 @@ void DataPartStorageOnDiskPacked::finalizeWriter()
     auto plan = writer->prepareFinalize(preferred_file_order, PackedFilesIO::VERSION_WITHOUT_UNCOMPRESSED_SIZE);
     /// Built before the archive is written, so that publishing it below cannot fail.
     MultiVersion<PackedFilesReader> new_reader(std::make_unique<const PackedFilesReader>(plan.index));
+    if (max_written_head_size)
+        written_head = writer->getHead(plan, max_written_head_size);
 
     /// The writer keeps the part in memory (or in a temporary file), so stream the archive directly into the
     /// destination file: serializing it into a string first would hold a second copy of the part.

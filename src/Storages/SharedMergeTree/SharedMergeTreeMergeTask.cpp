@@ -363,7 +363,7 @@ void SharedMergeTreeMergeTask::discard()
 
 bool SharedMergeTreeMergeTask::isStopped()
 {
-    if (query_status && query_status->isKilled())
+    if (query_status && !query_status->checkTimeLimitSoft())
         return true;
     std::lock_guard lock(stop_mutex);
     return stopped;
@@ -371,6 +371,9 @@ bool SharedMergeTreeMergeTask::isStopped()
 
 void SharedMergeTreeMergeTask::throwIfStopped()
 {
+    /// Says whether the query was killed or has run for too long.
+    if (query_status)
+        query_status->checkTimeLimit(OverflowMode::THROW);
     if (isStopped())
         throw Exception(ErrorCodes::ABORTED, "The merge into {} was stopped", selected.job.target);
 }

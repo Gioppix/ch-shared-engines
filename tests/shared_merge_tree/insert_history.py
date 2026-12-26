@@ -66,14 +66,22 @@ def check(replicas, drained, operations):
     finals = Counter(op.replica for op in ops if op.kind == "final")
     require(finals == Counter(replicas), "expected one final read per replica")
 
-    writes = {}
+    attempts = {}
     for op in ops:
         if op.kind == "insert":
-            block = op.rows[0][0]
-            require(block not in writes, f"reused block id {block}")
-            writes[block] = op
-    require(writes, "no inserts")
-    submitted = {block: Counter(value for _, value in op.rows) for block, op in writes.items()}
+            attempts.setdefault(op.rows[0][0], []).append(op)
+    require(attempts, "no inserts")
+    submitted = {block: Counter(value for _, value in same[0].rows) for block, same in attempts.items()}
+    writes = {}
+    for block, same in attempts.items():
+        for op in same:
+            require(
+                Counter(value for _, value in op.rows) == submitted[block], f"{op.query_id} repeats other rows"
+            )
+        # Whenever one of the attempts can have committed the block, the first
+        # of them that was not rejected can have done it.
+        if possible := [op for op in same if op.outcome != "rejected"]:
+            writes[block] = min(possible, key=lambda op: op.start)
 
     snapshots = []
     for op in ops:
@@ -83,7 +91,7 @@ def check(replicas, drained, operations):
         for block, value in op.rows:
             seen.setdefault(block, Counter())[value] += 1
         for block, values in seen.items():
-            if block not in writes or writes[block].outcome == "rejected":
+            if block not in writes:
                 raise Violation(f"{op.query_id} returned unexpected block {block}")
             if values != submitted[block]:
                 raise Violation(
@@ -110,12 +118,12 @@ def check(replicas, drained, operations):
         previous = op.query_id
     for block, op in writes.items():
         # An unknown insert that no read saw can be omitted from the witness.
-        if op.outcome == "ok" and block not in known:
+        if block not in known and any(attempt.outcome == "ok" for attempt in attempts[block]):
             position[op.query_id] = 2 * level + 2
 
     events = []
     for op in ops:
-        if op.query_id in position or (op.kind in ("sync", "merge") and op.outcome == "ok"):
+        if op.query_id in position or (op.kind in ("insert", "sync", "merge") and op.outcome == "ok"):
             # Unknown commits can land after the client has stopped waiting.
             events.append((op.start, True, op))
             events.append((drained if op.outcome == "unknown" else op.end, False, op))
@@ -129,6 +137,9 @@ def check(replicas, drained, operations):
             # A local read may take a stale prefix, but cannot go behind a local
             # acknowledgement, a sync, a merge or a prior local snapshot.
             bound, prior = local[op.replica] if op.kind == "read" else everywhere
+            if op.query_id not in position and op.kind == "insert":
+                # A repeated insert is a sync that has also seen the block.
+                bound = max(bound, position[writes[op.rows[0][0]].query_id])
             if position.setdefault(op.query_id, bound) < bound:
                 raise Violation(f"{op.query_id} is ordered before {prior}, which had finished")
             active.append(op)

@@ -135,6 +135,46 @@ TEST(TestKeeperTest, JustWorks)
     ASSERT_TRUE(exists(keeper, "/A"));
 }
 
+TEST(TestKeeperTest, ChildCreationUpdatesPzxid)
+{
+    TestKeeper keeper = makeKeeper();
+    const auto multi = [&](const Requests & requests)
+    {
+        std::promise<MultiResponse> result;
+        keeper.multi(requests, [&](const auto & response) { result.set_value(response); });
+        return result.get_future().get();
+    };
+
+    create(keeper, "/parent", "", false);
+    create(keeper, "/parent/child", "", false);
+    const auto before = list(keeper, "/parent", ListRequestType::ALL, /* with_stat */ true, /* with_data */ false);
+    ASSERT_EQ(before.error, Error::ZOK);
+    ASSERT_EQ(before.stats.size(), 1u);
+    EXPECT_EQ(before.stats.front().pzxid, before.stats.front().czxid);
+    EXPECT_EQ(before.stat.pzxid, before.stats.front().czxid);
+
+    /// Changing child data changes the parent's `cversion` in Keeper. Only
+    /// the creation of a new child should invalidate this check.
+    auto expected = before.stat;
+    expected.cversion = -1;
+    const auto check = zkutil::makeCheckRequest("/parent", -1, false, expected);
+    set(keeper, "/parent/child", "updated");
+    ASSERT_EQ(multi({check}).error, Error::ZOK);
+
+    const auto start = zkutil::makeCreateRequest("/parent/active", "", zkutil::CreateMode::Ephemeral);
+    const auto stop = zkutil::makeRemoveRequest("/parent/active", -1);
+    /// The check sees the creation inside this multi, then the undo restores the old `pzxid`.
+    EXPECT_EQ(multi({start, stop, check}).error, Error::ZBADVERSION);
+    EXPECT_EQ(multi({check}).error, Error::ZOK);
+
+    const auto committed = multi({start, stop});
+    ASSERT_EQ(committed.error, Error::ZOK);
+    const auto after = list(keeper, "/parent", ListRequestType::ALL, false, false);
+    ASSERT_EQ(after.error, Error::ZOK);
+    EXPECT_EQ(after.stat.pzxid, committed.zxid);
+    EXPECT_EQ(multi({check}).error, Error::ZBADVERSION);
+}
+
 TEST(TestKeeperTest, SetUpdatesDataLength)
 {
     TestKeeper keeper = makeKeeper();
