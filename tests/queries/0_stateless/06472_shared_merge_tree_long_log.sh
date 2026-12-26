@@ -30,7 +30,7 @@ function insert()
 for replica in 1 2; do
     # The cleaner must not remove entries of the log that the test looks at.
     sql "CREATE TABLE r$replica (k UInt64) ENGINE = SharedMergeTree('$path', '$replica') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
+        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
             min_bytes_for_wide_part = '1T', min_rows_for_wide_part = 0, max_bytes_to_buffer_for_packed_part = 0"
 done
 
