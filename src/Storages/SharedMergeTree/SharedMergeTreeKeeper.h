@@ -249,11 +249,6 @@ public:
     };
 
     using CommitResult = std::variant<Committed, Refused, Unknown>;
-    enum class Inputs
-    {
-        Live,
-        Detached,
-    };
     class Insert;
 
     class Commit
@@ -269,7 +264,7 @@ public:
         /// Raise the acknowledged minimum to the committed sequence before
         /// returning success. An unknown outcome keeps the floor pinned.
         CommitResult send(
-            const SharedMergeTree::LogEntry & entry, Floor floor_, const Coordination::Requests & extra = {}, Inputs inputs = Inputs::Live);
+            const SharedMergeTree::LogEntry & entry, Floor floor_, const Coordination::Requests & extra = {});
 
         /// Only after an unknown send. Hand off this object, even on query
         /// cancellation. Returns the sequence if committed, nullopt if absent,
@@ -304,8 +299,8 @@ public:
             Rejected,
         };
         Commit(
-            std::shared_ptr<ZooKeeperWithFaultInjection> client_, const SharedMergeTreeKeeper & table,
-            const JoinedEpoch & joined_, Kind kind_, String partition_);
+            std::shared_ptr<ZooKeeperWithFaultInjection> client_, std::shared_ptr<zkutil::ZooKeeper> session_,
+            const SharedMergeTreeKeeper & table, const JoinedEpoch & joined_, Kind kind_, String partition_);
 
         std::shared_ptr<ZooKeeperWithFaultInjection> client;
         std::shared_ptr<zkutil::ZooKeeper> session;
@@ -323,10 +318,13 @@ public:
         Floor floor{-1, {}};
     };
 
-    /// Adopt a confirmed job or attempt fence. The caller retains responsibility
-    /// for the fence until this returns. Resolution may outlive the table object.
+    /// Adopt a confirmed fence together with the session that created it.
+    /// The caller owns it until this returns. For a job the caller must compare
+    /// the entry's uid, target and ordered inputs with the assignment before
+    /// calling `send`. Resolution may outlive the table object.
     std::unique_ptr<Commit> adoptFence(
-        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, String fence_path) const;
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, std::shared_ptr<zkutil::ZooKeeper> session,
+        const JoinedEpoch & joined, String fence_path) const;
 
     class Insert : private Commit
     {
@@ -344,9 +342,9 @@ public:
     private:
         friend class SharedMergeTreeKeeper;
         Insert(
-            std::shared_ptr<ZooKeeperWithFaultInjection> client_, const SharedMergeTreeKeeper & table,
-            const JoinedEpoch & joined_, String partition_)
-            : Commit(std::move(client_), table, joined_, Kind::Block, std::move(partition_)) {}
+            std::shared_ptr<ZooKeeperWithFaultInjection> client_, std::shared_ptr<zkutil::ZooKeeper> session_,
+            const SharedMergeTreeKeeper & table, const JoinedEpoch & joined_, String partition_)
+            : Commit(std::move(client_), std::move(session_), table, joined_, Kind::Block, std::move(partition_)) {}
     };
 
     std::unique_ptr<Insert> allocateInsert(
