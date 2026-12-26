@@ -7,6 +7,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/StorageID.h>
+#include <Storages/DropPostponedException.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Common/CurrentMetrics.h>
@@ -905,7 +906,6 @@ void SharedMergeTreeSession::schedule()
 
 void SharedMergeTreeSession::run()
 {
-    FailPointInjection::pauseFailPoint(FailPoints::smt_session_pause);
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::run");
     SCOPE_EXIT({
         std::lock_guard lock(mutex);
@@ -924,6 +924,9 @@ void SharedMergeTreeSession::run()
             return;
         }
 
+        /// It stops the tables of all tests on the server, and only a few of these tasks run at the same time. So not a table that
+        /// has nothing to do.
+        FailPointInjection::pauseFailPoint(FailPoints::smt_session_pause);
         if (current && current->keeper->expired())
         {
             /// As long as the epoch is open, the parts that it can see are not deleted. An expired session does not close it.
@@ -1213,7 +1216,7 @@ bool SharedMergeTreeSession::removeMember(
     }
 }
 
-void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled)
+void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled, bool wait_for_owner)
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::leave");
     using DropAuthor = SharedMergeTreeKeeper::DropAuthor;
@@ -1275,8 +1278,19 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
                     identity.replica, identity.table_path, epoch);
                 return;
             case Owner::Unknown:
-                waitForChange(*keeper, opened.table->activePath(epoch), ownership.wait_ms);
-                continue;
+            {
+                if (wait_for_owner)
+                {
+                    waitForChange(*keeper, opened.table->activePath(epoch), ownership.wait_ms);
+                    continue;
+                }
+
+                /// The observation goes on until the next call. Nothing has failed, so `system.errors` does not count it.
+                Exception::SuppressErrorCodesScope not_an_error;
+                throw DropPostponedException(ownership.wait_ms,
+                    "It is not known yet whether another process uses the epoch {} of the replica {} at {}",
+                    epoch, identity.replica, identity.table_path);
+            }
         }
 
         switch (result)
