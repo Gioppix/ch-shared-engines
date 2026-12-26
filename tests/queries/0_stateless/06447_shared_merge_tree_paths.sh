@@ -66,6 +66,12 @@ sql "DROP TABLE replicated SYNC"
 sql "SELECT is_readonly, total_replicas, active_replicas FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
 sql "DROP TABLE t SYNC"
 
+echo "-- the default path contains the UUID of the table"
+uuid=$(sql "SELECT generateUUIDv4()")
+sql "CREATE TABLE t UUID '$uuid' (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "SELECT is_readonly, position(zookeeper_path, '$uuid') > 0 FROM system.replicas WHERE database = currentDatabase()"
+sql "DROP TABLE t SYNC"
+
 echo "-- CREATE fails after it has joined, and is repeated"
 uuid=$(sql "SELECT generateUUIDv4()")
 sql "SYSTEM ENABLE FAILPOINT smt_create_table_throw_after_join"

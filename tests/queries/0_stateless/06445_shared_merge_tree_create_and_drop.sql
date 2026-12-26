@@ -11,7 +11,7 @@ SELECT engine, replace(extract(engine_full, '^[^)]+\\)'), currentDatabase(), 'de
 SELECT '-- a second replica, with the structure from Keeper';
 CREATE TABLE r2 ENGINE = SharedMergeTree('/clickhouse/tables/{database}/06445', 'r2') ORDER BY k SETTINGS storage_policy = 's3_cache';
 SELECT name, type FROM system.columns WHERE database = currentDatabase() AND table = 'r2' ORDER BY position;
-SELECT table, engine, is_readonly, readonly_start_time, is_session_expired, replica_name, total_replicas, active_replicas, replica_is_active, zookeeper_exception
+SELECT table, engine, is_readonly, readonly_start_time, is_session_expired, replica_name, total_replicas, active_replicas, mapSort(replica_is_active), zookeeper_exception
 FROM system.replicas WHERE database = currentDatabase() ORDER BY table;
 SELECT count(), sum(k) FROM r1;
 SELECT * FROM r2;
@@ -28,7 +28,7 @@ SELECT name FROM system.zookeeper WHERE path = '/clickhouse/tables/' || currentD
 
 SELECT '-- a detached replica keeps its name';
 DETACH TABLE r1;
-SELECT table, total_replicas, active_replicas, replica_is_active FROM system.replicas WHERE database = currentDatabase();
+SELECT table, total_replicas, active_replicas, mapSort(replica_is_active) FROM system.replicas WHERE database = currentDatabase();
 ATTACH TABLE r1;
 SELECT table, is_readonly, total_replicas, active_replicas FROM system.replicas WHERE database = currentDatabase() ORDER BY table;
 
@@ -53,8 +53,8 @@ CREATE TABLE r1 (a Date) ENGINE = SharedMergeTree('/clickhouse/tables/{database}
 SELECT count() FROM r1;
 DROP TABLE r1 SYNC;
 
-SELECT '-- all engines, also with default arguments';
-CREATE TABLE e1 (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3_cache';
+SELECT '-- all engines';
+CREATE TABLE e1 (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/{table}/{shard}', '{replica}') ORDER BY k SETTINGS storage_policy = 's3_cache';
 CREATE TABLE e2 (k UInt64, ver UInt64, del UInt8) ENGINE = SharedReplacingMergeTree('/clickhouse/tables/{database}/06445_e2', '1', ver, del) ORDER BY k SETTINGS storage_policy = 's3_cache';
 CREATE TABLE e3 (k UInt64, a UInt64, b UInt64) ENGINE = SharedSummingMergeTree('/clickhouse/tables/{database}/06445_e3', '1', (a, b)) ORDER BY k SETTINGS storage_policy = 's3_cache';
 CREATE TABLE e4 (k UInt64, a AggregateFunction(sum, UInt64)) ENGINE = SharedAggregatingMergeTree('/clickhouse/tables/{database}/06445_e4', '1') ORDER BY k SETTINGS storage_policy = 's3_cache';
