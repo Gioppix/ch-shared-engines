@@ -90,5 +90,8 @@ $CLICKHOUSE_KEEPER_CLIENT -q "set '$path/v/block_numbers/1' '$numbers
 '"
 
 echo "-- the tokens go together with the table"
-sql "DROP TABLE a SYNC"
-sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'a'"
+create dropped dropped
+# Not with an insert: this version keeps the objects of a dropped table, and the merge gate compares the object storage with the tables.
+$CLICKHOUSE_KEEPER_CLIENT -q "create '$path/dropped/deduplication_hashes/1_1' ''"
+sql "DROP TABLE dropped SYNC"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'dropped'"
