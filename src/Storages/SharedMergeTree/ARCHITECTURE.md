@@ -128,9 +128,9 @@ The files that are read to open a part are not all covered by a checksum: `check
 
 **The writer calculates the hash from the bytes that it writes**, in memory, and never from what it reads back: otherwise the hash would confirm damage that happened on the way. For the manifest these are the bytes of the object. For `data.packed` they are the beginning of the archive, also if it is longer than what goes into the log entry, and also for merges, which put nothing into the entry. So every part has the hash, without another request. The writer has checked the keys in the manifest before (`checkOwnKeys`), and the hash says that a reader has the same text, so the reader does not repeat this check.
 
-The bytes can come from the filesystem cache of this server. So the next attempt after such an error reads past the cache. If that succeeds, only the copy in the cache was damaged, which goes into the log of the server.
+The bytes can come from the filesystem cache of this server. So an attempt that finds a difference removes the object from the cache (`IObjectStorage::removeCacheIfExists`), and the next attempt reads past all caches. Without the removal, every later open of the part on this server would fail once. If the next attempt succeeds, only the cached copy was damaged, which goes into the log of the server.
 
-It costs about 50 bytes in each record, 5 MB for 100,000 parts. A projection of a packed part has an archive of its own, whose head is not covered. With full storage the manifest covers projections too.
+It costs about 50 bytes in each record, 5 MB for 100,000 parts. A projection of a packed part has an archive of its own, whose head is not covered. With full storage the manifest covers projections too. **The other files** are compressed, and each compressed block has a checksum that is compared when it is read. The exception is a table with `compress_marks = 0` or `compress_primary_key = 0`: these files have only their hash in `checksums.txt`, which `CHECK TABLE` compares and a query does not, so a damaged primary index can leave out rows without an error. This is the same in `MergeTree`. Both settings are on by default, and the engine accepts the other value, but its documentation says this.
 
 ### Checks when a replica joins
 
@@ -1038,7 +1038,7 @@ A part never changes its name, and every rewrite gets a new uid, so the kind als
 | `created` | Unix time, only for information |
 | `storage` | `packed` or `full` |
 | `head` | two offsets in `data.packed`: end of the files that are read to open the part (section 4), end of marks and primary index. `0` and `0` for `full` |
-| `metadata hash` | `sipHash128` of the bytes that are read to open the part, as 32 lower-case hex digits: `data.packed` up to the first offset of `head`, or the whole manifest object (section 4) |
+| `metadata hash` | `sipHash128` (the function of `SipHash.h`, with the key 0, 0) of the bytes that are read to open the part, as 32 lower-case hex digits: `data.packed` up to the first offset of `head`, or the whole manifest object (section 4) |
 | `own blobs` | number of blobs of this uid, the manifest included |
 | `blob` | repeated: object key without the disk prefix, size, path of the file inside the part. For a packed part these are `data.packed`, `<projection>.proj/data.packed` for each projection, and the few files that packed storage writes separately |
 | `manifest` | object key, size; instead of `blob`. Format below |
