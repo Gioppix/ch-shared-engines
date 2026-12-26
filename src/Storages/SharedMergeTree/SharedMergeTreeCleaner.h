@@ -43,7 +43,9 @@ private:
   * - Old deduplication tokens. Every replica learns the new ones from the log. It reads the others from Keeper once in each epoch, as
   *   soon as there is a new one or `SYSTEM START CLEANUP` asks for it.
   *
-  * A part can go when every open epoch has passed the entry that removed it, and no query uses it any more. So a replica that is dead
+  * A part can go when every open epoch has passed the entry that removed it, no query uses it any more, and the entry is older than
+  * `old_parts_lifetime`. The last one is only a delay, so that somebody can switch off the deletion with the server setting
+  * `shared_merge_tree_delete_objects` and restore what was dropped by mistake. So a replica that is dead
   * or cut off from Keeper holds back all of that until `SYSTEM DROP REPLICA` closes its epoch.
   */
 class SharedMergeTreeCleaner
@@ -83,7 +85,7 @@ private:
         Done,
         /// The object storage has refused something. The others can go on.
         Failed,
-        /// The lease was lost, or Keeper is short of memory.
+        /// The lease was lost, Keeper is short of memory, or the deletion of objects was switched off.
         Stop,
     };
     Outcome removeGarbage(const Joined & current, const Lease & lease, const Garbage & garbage);
@@ -113,6 +115,9 @@ private:
     bool is_round_requested = false;
     /// Changes when the tokens are forgotten.
     UInt64 generation = 0;
+
+    /// Only for `task`.
+    SharedMergeTreeKeeper::Holding holding;
 
     /// The lease of another replica, as long as it is the same one. Used only by the task.
     struct ObservedLease

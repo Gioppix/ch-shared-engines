@@ -32,6 +32,7 @@ namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsUInt64 cleanup_delay_period;
     extern const MergeTreeSettingsUInt64 cleanup_delay_period_random_add;
+    extern const MergeTreeSettingsSeconds old_parts_lifetime;
     extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
     extern const MergeTreeSettingsUInt64 replicated_deduplication_window_seconds;
 }
@@ -47,6 +48,8 @@ constexpr size_t tokens_in_one_step = 10 * zkutil::MULTI_BATCH_SIZE;
 constexpr size_t entries_in_one_step = 1000;
 /// The limit of S3 for one request.
 constexpr size_t objects_in_one_step = 1000;
+/// So that the time in milliseconds cannot overflow.
+constexpr Int64 max_lifetime_seconds = 100LL * 365 * 24 * 3600;
 
 }
 
@@ -217,10 +220,17 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
     {
         /// While Keeper is short of memory, nobody can take the lease. These requests only remove, so they help.
         if (SharedMergeTreeKeeperBackoff::get(keeper)->tryStart().remainingPauseMs())
-            table.removeEntries(keeper, current.epoch, table.findGarbage(keeper, current.epoch, entries_in_one_step).empty_entries);
+        {
+            holding.holds_all = true;
+            table.removeEntries(keeper, current.epoch, table.findGarbage(keeper, current.epoch, entries_in_one_step, holding).empty_entries);
+        }
         return false;
     }
     SCOPE_EXIT({ giveUpLease(current, *lease); });
+
+    /// By the clock of Keeper alone, so the one of this server does not matter.
+    const Int64 lifetime_seconds = (*storage.getSettings())[MergeTreeSetting::old_parts_lifetime].totalSeconds();
+    holding.max_ctime = lease->ctime - 1000 * std::min(lifetime_seconds, max_lifetime_seconds);
 
     const Stopwatch watch;
     size_t removed_entries = 0;
@@ -231,9 +241,19 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
     });
     while (true)
     {
-        const auto found = table.findGarbage(keeper, current.epoch, entries_in_one_step);
+        holding.holds_all = !SharedMergeTree::isObjectDeletionEnabled();
+        const auto found = table.findGarbage(keeper, current.epoch, entries_in_one_step, holding);
+        if (holding.holds_all && found.newly_held)
+            LOG_WARNING(log, "The server setting `shared_merge_tree_delete_objects` has switched off the deletion of objects, "
+                "so {} entries of the log have to stay", found.held);
         if (found.garbage.empty() && found.empty_entries.empty())
         {
+            /// There can be others behind them.
+            if (found.newly_held && watch.elapsedMilliseconds() < max_round_ms)
+            {
+                checkStopped();
+                continue;
+            }
             if (found.is_newest_garbage)
                 appendEmptyEntry(current, found.newest_entry);
             return found.is_finished;
@@ -269,6 +289,8 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeGarbage(const Join
     while (true)
     {
         checkStopped();
+        if (!SharedMergeTree::isObjectDeletionEnabled())
+            return Outcome::Stop;
         std::optional<SharedMergeTreeKeeper::CleaningPlan> plan;
         if (!tryWrite(current, [&]
             {
@@ -309,6 +331,8 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(const Join
         if (step.empty())
             return Outcome::Done;
         checkStopped();
+        if (!SharedMergeTree::isObjectDeletionEnabled())
+            return Outcome::Stop;
         /// Not for safety: whoever has taken the lease away does the same work.
         if (!current.table->isLeaseHeld(*current.keeper, lease))
             return Outcome::Stop;

@@ -847,6 +847,11 @@ parts as inactive and deletes them only after `old_parts_lifetime` seconds.
 Inactive parts are removed if they are not used by current queries, i.e. if
 the `refcount` of the part is 1.
 
+For `SharedMergeTree`, this is the time between the commit that removes a part
+(a merge or `DROP PARTITION`, for example) and the deletion of its objects from
+the object storage. Each replica uses its own value of the setting, and any of
+them can delete the objects, so the smallest value counts.
+
 `fsync` is not called for new parts, so for some time new parts exist only
 in the server's RAM (OS cache). If the server is rebooted spontaneously, new
 parts can be lost or damaged. To protect data inactive parts are not deleted

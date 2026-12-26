@@ -1425,7 +1425,7 @@ std::optional<SharedMergeTreeKeeper::Lease> SharedMergeTreeKeeper::takeLease(zku
     Coordination::Stat stat;
     if (!keeper.tryGet(path, holder, &stat))
         return {};
-    return Lease{stat.czxid, holder == data && stat.ephemeralOwner == keeper.getClientID()};
+    return Lease{stat.czxid, stat.ctime, holder == data && stat.ephemeralOwner == keeper.getClientID()};
 }
 
 void SharedMergeTreeKeeper::removeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const

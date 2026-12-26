@@ -355,6 +355,8 @@ public:
     struct Lease
     {
         Int64 czxid;
+        /// By the clock of Keeper, in milliseconds.
+        Int64 ctime;
         /// False if another epoch or an earlier session of this one holds it.
         bool is_own;
     };
@@ -427,11 +429,29 @@ public:
         /// Nothing is left, not even something that has to wait: the log has only one entry, which
         /// each open epoch has passed and which has removed no part, and there is no `retired` record.
         bool is_finished = false;
+        /// Garbage that has to wait because of `Holding`, without the newest entry.
+        size_t held = 0;
+        /// The ones of them that were read just now. If there are any, another call can find more.
+        size_t newly_held = 0;
+    };
+
+    /// Which garbage with parts has to stay for now, although nobody needs it. This is only a delay. Whether something can go
+    /// at all never depends on it.
+    struct Holding
+    {
+        bool holds_all = false;
+        /// In milliseconds by the clock of Keeper. An entry that is younger stays.
+        Int64 max_ctime = std::numeric_limits<Int64>::max();
+        /// The entries that were held before, with their `ctime`, so that they are not read in each round and do not take the
+        /// place of others.
+        MapWithMemoryTracking<Int64, Int64> entries;
+
+        bool holds(Int64 ctime) const { return holds_all || ctime > max_ctime; }
     };
 
     /// Reads at most `max_entries` entries, the oldest first, and as many that are still in use. What it
     /// finds stays garbage forever, but only the same session can begin to clean it.
-    GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries) const;
+    GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries, Holding & holding) const;
 
     /// The division of the parts of one `Garbage`.
     struct CleaningPlan

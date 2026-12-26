@@ -72,7 +72,7 @@ UnorderedSetWithMemoryTracking<String> toSet(const VectorWithMemoryTracking<Stri
 }
 
 SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
-    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries) const
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries, Holding & holding) const
 {
     /// The order is the proof: the records first, the positions afterwards, and the references at last (`beginCleaning`), all
     /// of it in this session. An epoch that is created after the list was read never sees the parts of these records.
@@ -135,6 +135,7 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
     GarbageList result;
     const Int64 newest = sequences.back();
     result.newest_entry = newest;
+    std::erase_if(holding.entries, [&](const auto & entry) { return !std::ranges::binary_search(sequences, entry.first); });
     /// An entry in use is only read to see that nobody deletes what is still in use. These have a limit of their own, because
     /// a long query can hold the oldest ones, and that must not hold back all the others.
     VectorWithMemoryTracking<Int64> selected;
@@ -147,6 +148,11 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
         const bool is_used = in_use.contains(sequence);
         if (is_used && (being_deleted.empty() || sequence == newest))
             continue;
+        if (const auto held = holding.entries.find(sequence); !is_used && held != holding.entries.end() && holding.holds(held->second))
+        {
+            ++result.held;
+            continue;
+        }
         auto & count = is_used ? used_entries : unused_entries;
         if (count == max_entries)
             continue;
@@ -181,13 +187,22 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
             }
             if (garbage.parts.empty())
                 result.empty_entries.push_back(*garbage.sequence);
+            else if (holding.holds_all || (holding.holds(responses[i].stat.ctime) && !is_begun(garbage)))
+            {
+                holding.entries.insert_or_assign(*garbage.sequence, responses[i].stat.ctime);
+                ++result.held;
+                ++result.newly_held;
+            }
             else
                 result.garbage.push_back(std::move(garbage));
         }
     }
 
+    /// These parts have waited for `max_ctime` already before their entry has gone.
     const auto & retired = lists[1].names;
-    for (size_t start = 0; start < retired.size(); start += records_in_one_read)
+    if (holding.holds_all)
+        result.held += retired.size();
+    for (size_t start = holding.holds_all ? retired.size() : 0; start < retired.size(); start += records_in_one_read)
     {
         Strings records;
         Strings references;
