@@ -117,7 +117,7 @@ public:
     /// False disarms a late multi. It does not authorize removal of the table
     /// object. Keeper could have lost a committed table after a lost reply.
     bool resolveCreate(zkutil::ZooKeeper & keeper, Creation & creation) const;
-    String newEpoch(const UUID & random = UUIDHelpers::generateV4()) const;
+    String newEpoch(const zkutil::ZooKeeper & keeper, const UUID & random = UUIDHelpers::generateV4()) const;
 
     enum class JoinMode
     {

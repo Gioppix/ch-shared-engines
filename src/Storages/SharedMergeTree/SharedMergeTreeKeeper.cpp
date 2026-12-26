@@ -382,13 +382,15 @@ SharedMergeTreeKeeper::SharedMergeTreeKeeper(TableMarker marker_, RegistryEntry 
         throw Exception(ErrorCodes::METADATA_MISMATCH, "SharedMergeTree marker and registry disagree for {}", registry.table_path);
 }
 
-String SharedMergeTreeKeeper::newEpoch(const UUID & random) const
+String SharedMergeTreeKeeper::newEpoch(const zkutil::ZooKeeper & keeper, const UUID & random) const
 {
-    /// Two machines cloned with the same random state must not create the same
-    /// owner of a global reference in two different tables.
+    /// Two copies of a server can have the same random state. Different
+    /// sessions must not claim the same epoch, even for the same table.
+    /// The incarnation separates owners of references across tables.
     SipHash hash;
     auto incarnation = parseUUID({reinterpret_cast<const UInt8 *>(marker.incarnation.data()), marker.incarnation.size()});
     hash.update(incarnation.toUnderType());
+    hash.update(keeper.getClientID());
     hash.update(random.toUnderType());
     return getSipHash128AsHexString(hash);
 }
