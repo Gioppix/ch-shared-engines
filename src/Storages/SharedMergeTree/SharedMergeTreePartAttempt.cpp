@@ -464,6 +464,8 @@ void SharedMergeTreePartAttempt::deleteObjects()
     StoredObjects objects;
     for (const auto & key : directories->getKeys(*writer))
         objects.emplace_back(key);
+    if (objects.empty())
+        return;
     if (const auto removed = removeObjects(disk->getObjectStorage(), objects); removed.size() != objects.size())
         LOG_WARNING(log, "Deleted only {} of {} objects of the part {}, which does not belong to the table",
             removed.size(), objects.size(), id_string);
