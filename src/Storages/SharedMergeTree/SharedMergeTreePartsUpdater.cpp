@@ -1060,7 +1060,13 @@ void SharedMergeTreePartsUpdater::removeLocalPart(const String & uid)
 void SharedMergeTreePartsUpdater::addUnresolved(Unresolved commit)
 {
     if (keepUnresolved(commit))
+    {
         resolving_task->schedule();
+        return;
+    }
+    /// Its epoch is over. Without its floor, the position of the next one can go on.
+    commit = {};
+    task->schedule();
 }
 
 bool SharedMergeTreePartsUpdater::keepUnresolved(Unresolved & commit)
