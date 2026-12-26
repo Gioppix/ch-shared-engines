@@ -2378,7 +2378,7 @@ TEST_F(SharedMergeTreeKeeperTest, DistinctEpochsAcrossIncarnationsAndSessions)
     struct AnotherSession final : Coordination::TestKeeper
     {
         using TestKeeper::TestKeeper;
-        int64_t getSessionID() const override { return 1; }
+        int64_t getSessionID() const override { return session_id + 1; }
     };
     auto other_session = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(
         std::unique_ptr<Coordination::IKeeper>(std::make_unique<AnotherSession>(zkutil::ZooKeeperArgs{})));
