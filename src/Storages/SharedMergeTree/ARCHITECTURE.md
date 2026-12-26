@@ -157,6 +157,7 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/cleaning` | persistent, never deleted | uids whose blobs may already be partly deleted |
 | `T/recovery` | persistent, never deleted | `{generation, state, position}`, with the state `off` (section 19) |
 | `<root>/id` | persistent, never deleted | random `root id`, created with `<root>` |
+| `<root>/creating/<incarnation>` | ephemeral, empty | fence of a `CREATE` or of the reservation of a recovery (section 8). The parent is created with `<root>` |
 | `<root>/refs/<owner uid>/<referrer uid>` | persistent | blob sharing between parts |
 | `<root>/tables/<incarnation>` | persistent | every existing table: `T`, bucket and prefix, number of shards |
 | `<root>/dropped_tables/<incarnation>` | persistent | the same data for dropped tables whose blobs are not all deleted |
@@ -334,13 +335,13 @@ If two replicas leave at the same time, one of them changes `cversion`, the othe
 
 After a restart in the middle of a `DROP TABLE`, the process does not know its earlier epoch. Then the epoch in the node is the own one if server **and** table UUID are the own ones. The UUID is needed because a new table can use the same path and name on the same server while the old one still waits to be dropped. Every table has a UUID, because databases without UUIDs are refused (section 13). A UUID of zeros proves nothing and never counts as equal.
 
-**Who writes the entry then?** Such a process has no open epoch, but the `close epoch` entry needs an author. It takes a **fresh epoch that never joins**, with the fence id `<fresh>-f0`, and creates `closed_epochs/<fresh>` **in the same multi**, with the checks against repetition of a join (section 8). At most one such multi succeeds, because it removes `epochs/<e>` and `members/<replica>` with their `czxid`. After a lost reply the process reads both again, and takes another fresh epoch if it has to send again. If the earlier epoch is closed already, there is no entry and no author.
+**Who writes the entry then?** Such a process has no open epoch, but the `close epoch` entry needs an author. It takes a **fresh epoch that never joins**, with the fence id `<fresh>-f0`, and creates `closed_epochs/<fresh>` **in the same multi**. The checks against repetition are those of a join (section 8), and in addition `CheckNotExists` for `epochs/<fresh>`, before anything is removed. A join does not need the last one, since it creates that node itself. Without it, a repeated random value that equals an **open** epoch would mark that epoch as closed, and a sweep could delete the blobs of its running uploads. At most one such multi succeeds, because it removes `epochs/<e>` and `members/<replica>` with their `czxid`. After a lost reply the process reads both again, and takes another fresh epoch if it has to send again. If the earlier epoch is closed already, there is no entry and no author.
 
 **The rule for every log entry:** its author is an epoch that is open or proven closed, so nothing looks like lost writes of Keeper. The multi that appends the entry does one of three things:
 
 - It checks the own open epoch by `czxid`, like every commit. A process that has joined always does this, also for `SYSTEM DROP REPLICA`, so it cannot write after its epoch was closed.
 - It opens the author's epoch itself. This is a join that closes the earlier epoch of its name: the author is the **new** epoch, whose `epochs/<e>` the same multi creates.
-- It creates `closed_epochs/<author>` for a fresh epoch that never joins. This is for a process without an open epoch: `CREATE` with entry 0, the end of a drop after a restart, and `SYSTEM DROP REPLICA` from a table that is not joined. The epoch with which `CREATE` joins afterwards is another one, because an epoch that is proven closed can never join.
+- It creates `closed_epochs/<author>` for a fresh epoch that never joins, with `CheckNotExists` for `epochs/<author>` and the other checks against repetition. In the multi of `CREATE` they hold by themselves, because the tree is new. This is for a process without an open epoch: `CREATE` with entry 0, the end of a drop after a restart, and `SYSTEM DROP REPLICA` from a table that is not joined. The epoch with which `CREATE` joins afterwards is another one, because an epoch that is proven closed can never join.
 
 **`SYSTEM DROP REPLICA`** for a replica that is gone removes its name with step 2, also if it is the only one, and refuses if its `active` exists. It never drops the table. A table without replicas can still be joined, and is dropped by joining it and then dropping it. Losing or removing compute nodes, even all of them, never drops a table.
 
@@ -407,10 +408,17 @@ So one unreadable part costs the queries that need it, and nothing else.
 
 **`ATTACH` joins only under its own name.** `members/<replica>` has to exist with the own server and table UUID. If the name is missing or belongs to somebody else, the replica was removed by `SYSTEM DROP REPLICA`, or the table was dropped and another one was created at the same path. The table is then loaded readonly with this reason, as it stays readonly while a process runs (see "A closed epoch"). To join by itself would undo a decision of the operator, or show the rows of another table under the old name. The way back is `DROP TABLE`, which drops only the local table, and `CREATE`. No data has to be copied.
 
-**An incarnation is sent once.** `CREATE` writes the object `recovery/<incarnation>/table` first and then sends its multi. Several servers often do this at the same time, for example with `ON CLUSTER`, and all but one lose. An incarnation goes into **at most one** multi that creates a table, and is never retried:
+**`CREATE` has a fence, like every other attempt** (section 6). Several servers often run it at the same time, for example with `ON CLUSTER`, and all but one lose. And a multi whose reply was lost can arrive much later, even after another `CREATE` has succeeded and its table was dropped again. Without a fence it would then occupy the free path with an empty table.
 
-- The server refused the multi: the table of this incarnation does not exist and never will. The loser deletes this one object, and looks at the path again with a new incarnation. Like the discard of an attempt (section 6), this needs none of the proofs of section 10: nobody else can know the incarnation, nothing else can exist under it, and it is never used again.
-- The reply was lost: in a new session, after `sync`, look for `table-<incarnation>`. If it exists, the `CREATE` has succeeded. Otherwise the multi may still arrive, so the object stays, and the process goes on with a new incarnation. Sending the same multi again would be wrong: if the first one was committed, the second one is refused, and the delete would hit a living table.
+1. Choose a new incarnation and write the object `recovery/<incarnation>/table`.
+2. Create the ephemeral node `<root>/creating/<incarnation>`. Its path never recurs.
+3. Send the multi that creates the table. It also **removes this node**. An incarnation goes into at most one such multi, and is never sent again.
+
+- *It succeeded:* go on with the join.
+- *The server refused it:* the table of this incarnation will never exist. Remove the fence and the object, and look at the path again with a new incarnation.
+- *The reply was lost:* never send it again, but resolve it, in a new session. Remove the fence. If that succeeds, the multi can never be committed. If the fence is gone, `sync`, and read `<root>/tables/<incarnation>` and `<root>/dropped_tables/<incarnation>` in one multi-read. If one of them exists, the table was created: look at the path, with the proof of identity as always. If there is none, the fence was lost with its session, and the multi can never be committed either. In both cases without a table, remove the object and go on with a new incarnation.
+
+The object can be deleted without the proofs of section 10, like the blobs of a discarded attempt: nobody else can know the incarnation, nothing else can exist under it, and it is never used again. Only a crash can leave it behind, see "unfinished `CREATE`" in section 7. The reservation of a recovery uses the same fence.
 
 **`CREATE` confirms its join before the local definition is written**, as `ReplicatedMergeTree` does in its constructor. In the other order, a process that dies in between would leave a table that no restart can repair, because `ATTACH` would not find its name. If the process dies after the join, the name stays in Keeper with the server and the table UUID. A repeated `CREATE` with the same UUID, as in a `Replicated` database, takes it at once. Any other takes it like "anyone else" below, after one session timeout. The server alone is not enough as proof, and neither is a missing `active`: it only says that nobody is connected.
 
@@ -444,7 +452,7 @@ All in one session. If the session changes, start again.
    - The same table on the same server (server and table UUID are equal, and the UUID is not zeros), after a restart or `ATTACH`: always. An `active` node left by the earlier process is then removed in the same multi.
    - Anyone else, only by `CREATE`, for example a new server with an empty disk that replaces one that is gone:
      - `active` exists: fail at once with `REPLICA_ALREADY_EXISTS`. Usually this is a second table with the same path and name. The message names the server and says that `CREATE` can be repeated one session timeout after it is gone.
-     - No `active`, and the epoch is open: wait for one session timeout, observed within one live session, so that an owner can reconnect. If `active` appears or the node of the name changes, fail like above.
+     - No `active`, and the epoch is open: wait for one session timeout, observed within one live session, so that an owner can reconnect. If `active` appears or the node of the name changes, fail like above. The multi of the join checks that the `cversion` of `epochs/<e>` is still the one from the beginning of the wait, as in section 10. So a short reconnect that no read has seen counts as well.
      - The epoch is proven closed: take the name at once. A name is left with a closed epoch only after a cleaner has seen no `active` for the whole cutoff. Waiting again would prove nothing new.
 
    Whoever takes a name whose epoch is **closed** compares `czxid` and `version` of `members/<replica>` with `CheckStat` in the same multi. If the epoch is open, removing it already has this effect. So if two servers take the same name at the same time, exactly one succeeds.
