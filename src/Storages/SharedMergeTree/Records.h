@@ -105,6 +105,8 @@ struct Epoch
     UInt64 supported_layout = 1;
     VectorWithMemoryTracking<String> supported_features;
     Int64 created = 0;
+    UInt64 session_timeout_ms = 0;
+    std::optional<String> data_directory;
     Extensions extensions;
 };
 

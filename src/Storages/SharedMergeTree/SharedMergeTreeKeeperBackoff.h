@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 namespace zkutil
 {
@@ -25,6 +26,12 @@ class SharedMergeTreeKeeperBackoff : public std::enable_shared_from_this<SharedM
     using Clock = std::chrono::steady_clock;
     using Time = Clock::time_point;
 
+    enum class Write
+    {
+        Growing,
+        SignOfLife,
+    };
+
 public:
     /// Use the logical name from the table path, including `default`.
     static Ptr get(const String & zookeeper_name);
@@ -42,21 +49,27 @@ public:
 
         /// Run once. Return true from the callback only for a confirmed write.
         /// A lost reply or an abandoned request lets another task go first.
-        bool run(const std::function<bool()> & write);
+        bool run(const std::function<bool()> & send);
 
     private:
         friend class SharedMergeTreeKeeperBackoff;
-        Request(Ptr owner_, UInt64 delay_ms_, Time probe_ = {});
+        Request(Ptr owner_, Write write_, UInt64 delay_ms_, std::optional<Time> probe_ = {});
         void finish(bool accepted);
 
         Ptr owner;
+        Write write;
         UInt64 delay_ms;
-        Time probe;
+        std::optional<Time> probe;
     };
 
     /// Ask just before a create or set, even if the new value is smaller.
     /// Requests that only remove do not need a permit.
     [[nodiscard]] Request tryStart(Time now = Clock::now()) noexcept;
+
+    /// An empty set needs no pause unless Keeper has refused one. After
+    /// that, send one at a time until one succeeds. Its success says
+    /// nothing about writes that grow, so it cannot reset their pause.
+    [[nodiscard]] Request tryStartSign(Time now = Clock::now()) noexcept;
 
     /// Inserts and jobs can report a refusal without asking for a permit.
     /// The reconnect must use `tryStart`. Only a confirmed write through
@@ -66,10 +79,14 @@ public:
 private:
     SharedMergeTreeKeeperBackoff() = default;
 
+    Request tryStart(Write write, Time now) noexcept;
+    void reportIfRefused(Write write, Coordination::Error code, Time now);
+
     std::mutex mutex;
     std::chrono::seconds pause{};
     Time until{};
     bool probing = false;
+    bool signs_refused = false;
 };
 
 }
