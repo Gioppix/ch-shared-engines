@@ -1,0 +1,38 @@
+# Auditing `SharedMergeTree` test data
+
+Run [reconcile.py](reconcile.py) after each case, including a failed case, before teardown. Stop new writes, heal any partitions and keep Keeper and the bucket available. Use a dedicated test root and a dedicated bucket. The checker reads the whole bucket, including keys outside the disk prefix. A bucket shared with another storage policy will report that policy’s files as orphans.
+
+## Running the checker
+
+Use Python 3.10 or later with `kazoo` and `boto3`. For example, from the repository root, install the tested versions and run the offline regression checks.
+
+```sh
+python3 -m pip install --target tmp/smt/reconciler/deps kazoo==2.10.0 boto3==1.45.8
+export PYTHONPATH="$PWD/tmp/smt/reconciler/deps"
+python3 tests/shared_merge_tree/check_reconciler.py
+```
+
+Have the test harness supply these environment variables. Set the executable as the teardown hook, or run `tests/shared_merge_tree/reconcile.py` directly while the services are still up. It never writes to either service and uses unsigned S3 requests. Use only isolated test endpoints.
+
+| Variable | Meaning |
+| --- | --- |
+| `SMT_KEEPER_ENDPOINTS` | Comma-separated Keeper hosts and ports for a single ensemble. |
+| `SMT_KEEPER_ROOT` | Connection chroot, normally `/`. The registry root within it defaults to `/clickhouse/shared_merge_tree`. Override it with `--root`. |
+| `SMT_BACKEND_ENDPOINT` | Direct S3 URL to audit, bypassing any fault injection proxy. |
+| `SMT_S3_ENDPOINT` | S3 URL used by the server. The registry must match this URL or the backend. The checker never follows an endpoint read from Keeper. |
+| `SMT_BUCKET` | Dedicated bucket shared by all tables under the registry root. |
+| `SMT_DISK_PREFIX` | Optional common key prefix, empty by default. Override with `--prefix`. |
+
+## Interpreting a result
+
+- **Exit 0.** No violations in the observed inventory. By default any orphan fails. With `--gc-seconds N` an orphan no older than `N` seconds is printed as `pending`. Age uses the object's last modification time or the upload initiation time and the test host clock. This is a conservative proxy for when ownership ended, so use synchronized test services.
+- **Exit 1.** At least one violation was found. For example, a missing object, a size mismatch, a stale reference, a log gap above the lowest required position, a live range intersecting a void range or an unknown epoch. Missing data never gets a grace period.
+- **Exit 2.** The inventory could not be established. Examples include an unsupported layout, malformed record, unfinished drop, missing node or a changed inventory. Preserve the failure and rerun after resolving its cause. Both nonzero statuses must fail the test.
+
+An incarnation outside both registries that still has a valid `table` marker is reported as `waiting` for recovery or release. A missing epoch of a registered table requires investigation even if the object is new. The checker recognizes both individual and compacted closure records.
+
+## Scope
+
+[records.py](records.py) implements the version 1 records needed for the audit independently of the engine. Recovery must be `off` and there are no optional table features. A reference across tables fails the audit. Every assigned blob number counts, even when a file was rewritten and the earlier object no longer occurs in the manifest. Only the exact retired or removed uids listed in `cleaning` may be partly deleted. References and undrained log entries still protect their objects.
+
+The checker compares two S3 inventories and rechecks the creation, data and child transaction ids of the Keeper nodes it read. This detects changes during an audit but cannot create an atomic cross-service snapshot. Inventory size and object counts are checked. Manifest contents and identity records are read, while bulk data checksums, row history and recovery after loss of Keeper require separate tests. A successful audit cannot rule out a transient missing blob that was restored before inspection.

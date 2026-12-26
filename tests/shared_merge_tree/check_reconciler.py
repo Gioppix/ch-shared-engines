@@ -18,7 +18,7 @@ TABLE = f"recovery/{INC}/table"
 IDENTITY = f"incarnation: {INC}\nroot id: {EPOCH}\nshards: 1\n"
 PART = (
     f"name: p_1_2_1\nuid: {UID}\nrows: 1\nbytes: 4\nuncompressed bytes: 4\nmetadata version: 0\n"
-    f"partition: 00\nchecksum: FAFAFAFAFAFAFAFAFAFAFAFAFAFAFAFA\ncreated: 1\nstorage: packed\nhead: 1\t2\nown blobs: 1\nblob: {BLOB}\t4\tdata\n"
+    f"partition: 00\nchecksum: FAFAFAFAFAFAFAFAFAFAFAFAFAFAFAFA\ncreated: 1\nstorage: packed\nhead: 1\t2\nown blobs: 1\nown bytes: 4\nblob: {BLOB}\t4\tdata\n"
 )
 
 
@@ -35,10 +35,11 @@ class AuditTest(unittest.TestCase):
             "/t/parts/p_1_2_1": PART,
             "/t/block_numbers/p": "base: 0\n",
             "/t/cleaning": "",
+            "/t/closed_epochs": "",
             "/t/format": "layout version: 1\n",
             "/t/recovery": "generation: 0\nstate: off\nposition: 0\n",
             f"/t/epochs/{EPOCH}": "",
-            f"/t/epochs/{EPOCH}/position": "applied: 0\nresolved: 1\t0\t0\t0\n",
+            f"/t/epochs/{EPOCH}/position": "writes: 0\napplied: 0\nresolved: 1\t0\t0\t0\n",
             "/t/log/log-0000000001": (
                 f"type: insert\nepoch: {EPOCH}\nid: {UID}\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
                 f"add: p_1_2_1\n{PART}\n"
@@ -86,29 +87,45 @@ class AuditTest(unittest.TestCase):
         self.nodes.pop("/t/parts/p_1_2_1")
         self.assertIn("unexplained", self.audit()[1])
 
-    def test_partial_dropped_owner(self):
-        old = "c" * 32
-        owner = "d" * 32 + "-i1"
+    def test_partial_retired_owner(self):
+        owner = EPOCH + "-i1"
         removal = EPOCH + "-m5"
-        self.nodes[f"/root/dropped/{old}"] = (
-            IDENTITY.replace(INC, old) + "T: /old\nobject storage: s3\nendpoint: test\nbucket: b\nprefix: \n"
-        )
-        self.objects[f"recovery/{old}/table"] = encode(
-            IDENTITY.replace(INC, old) + "root: /root\nT: /old\ncreated: 1\n"
-        )
+        self.nodes[f"/t/retired/{owner}"] = f"uid: {owner}\nname: p_0_0_0\nown blobs: 2\nown bytes: 10\n"
         self.nodes[f"/root/refs/{owner}"] = ""
-        self.nodes[f"/root/refs/{owner}/{removal}"] = f"incarnation: {INC}\nT: /t\nown blobs: 2\n"
-        key = "/t/log/log-0000000001"
-        self.nodes[key] = self.nodes[key].replace("type: insert", "type: merge")
-        self.nodes[key] += f"remove: p_0_0_0\t{removal}\t0\t{owner}\t{old}\t2\n"
-        prefix = f"00/{old}/" + "d" * 32 + "/i1/"
+        self.nodes[f"/root/refs/{owner}/{removal}"] = f"incarnation: {INC}\nT: /t\nown blobs: 2\nown bytes: 10\n"
+        self.nodes["/t/log/log-0000000002"] = (
+            f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f5\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
+            f"remove: p_0_0_0_1\t{removal}\t0\t0\t{owner}\t{INC}\t2\t10\n"
+        )
+        prefix = f"00/{INC}/{EPOCH}/i1/"
         self.objects[prefix + "0"] = b"data"
-        self.assertIn("missing dropped owner", self.audit()[1])
+        self.assertIn("missing blob", self.audit()[1])
         self.objects[prefix + "1"] = b"second"
+        self.assertEqual(self.audit(), (0, ""))
+        self.objects[prefix + "1"] = b"truncated"
+        self.assertIn("wrong total bytes", self.audit()[1])
+
+    def test_unknown_epoch(self):
+        self.nodes.pop(f"/t/epochs/{EPOCH}")
+        self.assertIn("unknown epoch", self.audit()[1])
+        self.nodes[f"/t/closed_epochs/{EPOCH}"] = "created: 2\n"
+        self.assertEqual(self.audit(), (0, ""))
+
+        self.nodes.pop(f"/t/closed_epochs/{EPOCH}")
+        self.nodes["/t/closed_epochs"] = f"epoch: {EPOCH}\n"
+        self.assertEqual(self.audit(), (0, ""))
+
+    def test_rewritten_file(self):
+        for key in ("/t/parts/p_1_2_1", "/t/log/log-0000000001"):
+            self.nodes[key] = (
+                self.nodes[key].replace("own blobs: 1", "own blobs: 2").replace("own bytes: 4", "own bytes: 9")
+            )
+        self.assertIn("missing blob", self.audit()[1])
+        self.objects[BLOB[:-1] + "1"] = b"extra"
         self.assertEqual(self.audit(), (0, ""))
 
     def test_initial_position(self):
-        self.nodes[f"/t/epochs/{EPOCH}/position"] = "applied: -1\nresolved: 0\t0\t0\t0\n"
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 0\napplied: -1\nresolved: 0\t0\t0\t0\n"
         self.assertIn("log gap", self.audit()[1])
         self.nodes["/t/log/log-0000000000"] = (
             f"type: create\nepoch: {EPOCH}\nid: {EPOCH}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\n"

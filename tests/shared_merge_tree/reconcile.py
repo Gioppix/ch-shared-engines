@@ -37,7 +37,6 @@ class KeeperSnapshot:
         self.client = client
         self.root = root
         self.versions = {}
-        self.client.sync(root)
 
     def remember(self, path, stat):
         require(stat is not None, f"node disappeared {path}")
@@ -119,7 +118,7 @@ class Audit:
         self.parts = {}
         self.cleaning = set()
         self.refs = {}
-        self.dropped_owners = {}
+        self.epochs = {}
         self.root_ids = {}
         self.errors = []
 
@@ -177,21 +176,46 @@ class Audit:
             match(UID, owner)
             for referrer in self.k.children(f"{path}/{owner}"):
                 match(UID, referrer)
-                fields = self.k.fields(f"{path}/{owner}/{referrer}", {"incarnation": 1, "T": 1, "own blobs": 1})
-                self.refs[(owner, referrer)] = (fields["incarnation"], fields["T"], number(fields["own blobs"]))
+                fields = self.k.fields(
+                    f"{path}/{owner}/{referrer}", {"incarnation": 1, "T": 1, "own blobs": 1, "own bytes": 1}
+                )
+                self.refs[(owner, referrer)] = (
+                    fields["incarnation"],
+                    fields["T"],
+                    number(fields["own blobs"]),
+                    number(fields["own bytes"]),
+                )
 
     def register(self, inc, kind, part):
         require(part.uid not in self.parts, f"duplicate uid {part.uid} in {kind}")
         self.parts[part.uid] = inc, kind, part
 
-    def positions(self, table):
+    def positions(self, inc, table):
         positions = []
         in_use = set()
-        for epoch in self.k.children(f"{table}/epochs"):
+        opened = set(self.k.children(f"{table}/epochs"))
+        path = f"{table}/closed_epochs"
+        recent = set(self.k.children(path))
+        fields = self.k.fields(path, {}, repeated={"epoch": 1})
+        compacted = {epoch for (epoch,) in fields["epoch"]}
+        require(not recent & compacted and len(compacted) == len(fields["epoch"]), f"duplicate closure in {table}")
+        for epoch in compacted:
+            match(HEX, epoch)
+        closed = recent | compacted
+        require(not opened & closed, f"epoch both open and closed in {table}")
+        self.epochs[inc] = opened | closed
+        for epoch in recent:
+            match(HEX, epoch)
+            fields = self.k.fields(f"{table}/closed_epochs/{epoch}", {"created": 1})
+            number(fields["created"], 63)
+        for epoch in opened:
             match(HEX, epoch)
             fields = self.k.fields(
-                f"{table}/epochs/{epoch}/position", {"applied": 1, "resolved": 4}, repeated={"in use": 1}
+                f"{table}/epochs/{epoch}/position",
+                {"writes": 1, "applied": 1, "resolved": 4},
+                repeated={"in use": 1},
             )
+            number(fields["writes"])
             positions.append(-1 if fields["applied"] == "-1" else number(fields["applied"], 63))
             for value in fields["resolved"]:
                 number(value)
@@ -237,7 +261,7 @@ class Audit:
                 if left[1] >= right[0]:
                     self.errors.append(f"overlap in {table} between {left} and {right}")
 
-        positions, in_use = self.positions(table)
+        positions, in_use = self.positions(inc, table)
         entries = {}
         for name in self.k.children(f"{table}/log"):
             (suffix,) = match(r"log-([0-9]{10})", name)
@@ -261,7 +285,8 @@ class Audit:
                     if part.uid in removed:
                         prior = removed[part.uid]
                         require(
-                            (prior.name, prior.count, prior.deps) == (part.name, part.count, part.deps),
+                            (prior.name, prior.count, prior.size, prior.deps)
+                            == (part.name, part.count, part.size, part.deps),
                             f"inconsistent removal of {part.uid}",
                         )
                     elif seq > low and self.parts.get(part.uid) != (inc, kind, part):
@@ -278,16 +303,14 @@ class Audit:
         graph = TopologicalSorter()
         for uid, (inc, kind, part) in self.parts.items():
             graph.add(uid, *part.deps)
-            for owner, (source, count) in part.deps.items():
-                expected[owner, uid] = inc, self.tables[inc], count
+            for owner, (source, count, size) in part.deps.items():
+                expected[owner, uid] = inc, self.tables[inc], count, size
+                if source != inc:
+                    self.errors.append(f"cross-table dependency {source}/{owner} of {uid}")
                 if owner in self.parts:
-                    if source != self.parts[owner][0] or count != self.parts[owner][2].count:
-                        self.errors.append(f"wrong owner incarnation or count {source} for {owner}")
-                elif source in self.dropped or source in self.waiting:
-                    require(
-                        self.dropped_owners.setdefault((source, owner), count) == count,
-                        f"conflicting counts for {owner}",
-                    )
+                    location, _, record_owner = self.parts[owner]
+                    if (source, count, size) != (location, record_owner.count, record_owner.size):
+                        self.errors.append(f"owner metadata mismatch {source}/{owner}")
                 else:
                     self.errors.append(f"missing dependency {source}/{owner} of {uid}")
         graph.prepare()
@@ -315,28 +338,33 @@ class Audit:
 
         owners = {}
         seen = set()
-        own = 0
+        sizes = defaultdict(int)
         for key, size, _ in blobs:
             require(key not in seen, f"duplicate blob {key} of {part.uid}")
             seen.add(key)
             source, owner, index, shard = owner_of(key)
             require(source in self.shards and shard == self.shard(source, owner), f"invalid location {key}")
             if owner == part.uid:
-                own += 1
                 require(source == inc and index < part.count, f"invalid own key {key}")
             else:
                 require(owners.setdefault(owner, source) == source, f"multiple incarnations of {owner}")
                 require(owner in part.deps and index < part.deps[owner][1], f"invalid dependency key {key}")
             expected = number(size)
+            sizes[owner] += expected
             if self.prefix + key not in self.objects:
                 self.errors.append(f"missing blob {key} of {part.uid}")
             elif self.objects[self.prefix + key][0] != expected:
                 self.errors.append(f"size mismatch {key} of {part.uid}")
         require(
-            owners == {uid: source for uid, (source, _) in part.deps.items()},
+            owners == {uid: source for uid, (source, _, _) in part.deps.items()},
             f"dependency list disagrees with keys of {part.uid}",
         )
-        require(own == part.count, f"wrong own blob count {part.uid}")
+        # A file written twice may leave a numbered object out of the
+        # manifest. The inventory still has to account for all its bytes.
+        if part.uid[33] == "m":
+            for dep, (_, _, size) in part.deps.items():
+                if sizes[dep] * 2 < size:
+                    self.errors.append(f"mutation {part.uid} uses under half the bytes of {dep}")
 
     def shard(self, inc, uid):
         return zlib.crc32(uid.encode()) % self.shards[inc]
@@ -375,9 +403,10 @@ class Audit:
 
     def check_keys(self, uploads):
         present = defaultdict(set)
+        sizes = defaultdict(int)
         data = set()
         refs = {owner for owner, _ in self.refs}
-        for path, (_, modified, _) in self.objects.items():
+        for path, (size, modified, _) in self.objects.items():
             key = path.removeprefix(self.prefix)
             if path.startswith(self.prefix):
                 if re.fullmatch(rf"recovery/{HEX}/table", key):
@@ -385,22 +414,20 @@ class Audit:
                 if re.fullmatch(KEY, key):
                     inc, uid, index, shard = owner_of(key)
                     data.add(inc)
+                    if inc in self.epochs and uid[:32] not in self.epochs[inc]:
+                        self.errors.append(f"unknown epoch {inc}/{uid[:32]} for {path}")
+                        continue
                     if inc in self.shards and shard == self.shard(inc, uid):
-                        if index < self.dropped_owners.get((inc, uid), 0):
-                            present[inc, uid].add(index)
-                            continue
                         if inc in self.waiting:
                             continue
                         if uid in self.parts and self.parts[uid][0] == inc and index < self.parts[uid][2].count:
                             present[inc, uid].add(index)
+                            sizes[inc, uid] += size
                             continue
             self.orphan(path, modified)
         for inc in self.dropped:
             if inc in data and f"{self.prefix}recovery/{inc}/table" not in self.objects:
                 self.errors.append(f"early table marker removal for {inc}")
-        for (inc, uid), count in self.dropped_owners.items():
-            if len(present[inc, uid]) != count:
-                self.errors.append(f"missing dropped owner {inc}/{uid}")
         for (key, upload), initiated in uploads.items():
             self.orphan(f"multipart {key} {upload}", initiated)
 
@@ -414,12 +441,15 @@ class Audit:
                 self.errors.append(
                     f"missing blob {inc}/{uid} index={index}, found {len(present[inc, uid])}/{part.count}"
                 )
+            elif not cleaning and sizes[inc, uid] != part.size:
+                self.errors.append(f"wrong total bytes for {inc}/{uid}")
             if kind in ("parts", "detached"):
                 self.check_part(inc, part)
 
     def run(self):
-        self.registry()
         self.objects, uploads = self.bucket.inventory()
+        self.k.client.sync(self.k.root)
+        self.registry()
         self.read_markers()
         for inc, table in self.tables.items():
             key = f"{self.prefix}recovery/{inc}/table"

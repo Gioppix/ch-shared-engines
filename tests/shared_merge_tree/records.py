@@ -44,23 +44,23 @@ def part_range(name):
 def unescape(value):
     def decode(m):
         code = m[1]
-        if code.startswith("x"):
-            return chr(int(code[1:], 16))
         require(code in ESCAPES, f"invalid escape {m[0]!r}")
         return ESCAPES[code]
 
-    return re.sub(r"\\(x[0-9a-fA-F]{2}|.?)", decode, value)
+    return re.sub(r"\\(.?)", decode, value)
 
 
 def lines(data):
-    header, *body = data.decode().splitlines(keepends=True)
-    require(header == "format version: 1\n", f"invalid header {header!r}")
+    # Escaped files may contain arbitrary non-UTF-8 bytes.
+    require(data.endswith(b"\n"), "truncated record")
+    header, *body = data[:-1].decode(errors="surrogateescape").split("\n")
+    require(header == "format version: 1", f"invalid header {header!r}")
     for line in body:
-        require(line.endswith("\n") and "\r" not in line, f"invalid line {line!r}")
-        if line == "\n":
+        require("\r" not in line and "\0" not in line, f"invalid line {line!r}")
+        if not line:
             yield None
             continue
-        key, sep, raw = line[:-1].partition(": ")
+        key, sep, raw = line.partition(": ")
         require(sep and key, f"invalid line {line!r}")
         yield key, tuple(unescape(field) for field in raw.split("\t"))
 
@@ -79,9 +79,9 @@ def record(source, required, optional=(), repeated=(), nested=False):
         require(key in schema, f"unknown key {key!r}")
         require(key in repeated or key not in fields, f"duplicate {key}")
         arity = schema[key]
-        require(len(values) == arity or (arity == -1 and len(values) >= 3), f"invalid {key} fields")
+        require(len(values) == arity or (arity == -1 and len(values) >= 4), f"invalid {key} fields")
         if key in ("add", "detach"):
-            part = read_part(source, nested=True)
+            part = read_part(source, nested=key)
             require(values[0] == (part.name if key == "add" else part.uid), f"{key} record mismatch")
             fields[key].append(part)
         elif key in repeated:
@@ -100,6 +100,7 @@ class Part:
     name: str
     uid: str
     count: int
+    size: int
     deps: dict
     blobs: list
     manifest: tuple | None = None
@@ -109,7 +110,8 @@ class Part:
         number(self.uid[34:])
         part_range(self.name)
         require(self.count or self.uid[33] in "mc", f"no own blobs for {self.uid}")
-        for dep, (incarnation, count) in self.deps.items():
+        require(self.count or not self.size, "positive bytes without any blobs")
+        for dep, (incarnation, count, _) in self.deps.items():
             match(UID, dep)
             number(dep[34:])
             require(dep != self.uid, f"self reference {dep}")
@@ -119,9 +121,9 @@ class Part:
 
 def dependencies(entries):
     deps = {}
-    for uid, incarnation, count in entries:
+    for uid, incarnation, count, size in entries:
         require(uid not in deps, f"duplicate dependency {uid}")
-        deps[uid] = (incarnation, number(count))
+        deps[uid] = (incarnation, number(count), number(size))
     return deps
 
 
@@ -140,12 +142,13 @@ def read_part(source, nested=False):
                 "created",
                 "storage",
                 "own blobs",
+                "own bytes",
             ),
             1,
         )
         | {"head": 2},
-        {"partition": 1, "manifest": 2},
-        {"minmax": 2, "blob": 3, "dep": 3},
+        {"partition": 1, "manifest": 2} | ({"small files": 1} if nested == "add" else {}),
+        {"minmax": 2, "blob": 3, "dep": 4},
         nested=nested,
     )
     for key in ("rows", "bytes", "uncompressed bytes", "metadata version", "created"):
@@ -172,10 +175,16 @@ def read_part(source, nested=False):
         key, size = fields["manifest"]
         match(KEY, key)
         number(size)
+    if "small files" in fields:
+        expected = number(start) if fields["storage"] == "packed" else number(fields["manifest"][1])
+        require(
+            len(fields["small files"].encode(errors="surrogateescape")) == expected, "wrong small files length"
+        )
     return Part(
         fields["name"],
         fields["uid"],
         number(fields["own blobs"]),
+        number(fields["own bytes"]),
         dependencies(fields["dep"]),
         fields["blob"],
         fields.get("manifest"),
@@ -193,8 +202,15 @@ def read_manifest(data, owner):
 
 
 def read_retired(data):
-    fields = record(lines(data), {"uid": 1, "name": 1, "own blobs": 1}, repeated={"dep": 3})
-    return Part(fields["name"], fields["uid"], number(fields["own blobs"]), dependencies(fields["dep"]), [])
+    fields = record(lines(data), {"uid": 1, "name": 1, "own blobs": 1, "own bytes": 1}, repeated={"dep": 4})
+    return Part(
+        fields["name"],
+        fields["uid"],
+        number(fields["own blobs"]),
+        number(fields["own bytes"]),
+        dependencies(fields["dep"]),
+        [],
+    )
 
 
 LOG_KEYS = {
@@ -241,11 +257,15 @@ def read_log(data, sequence):
     if kind == "mutation":
         require("mutation" in fields, "missing mutation")
     if "mutation" in fields:
-        number(fields["mutation"][0])
+        match(r"[0-9]{10}", fields["mutation"][0])
     for (mutation,) in fields["forget mutation"]:
-        number(mutation)
+        match(r"[0-9]{10}", mutation)
     match(HEX, fields["epoch"])
-    match(rf"{UID}|{FENCE}", fields["id"])
+    require(fields["id"].startswith(fields["epoch"] + "-"), "wrong epoch in log id")
+    if kind in {"insert", "update", "attach", "merge", "mutate"}:
+        require(fields["id"] == fields["add"][0].uid, "log id differs from added uid")
+    else:
+        match(FENCE, fields["id"])
     number(fields["id"][34:])
     number(fields["created"], 63)
     for value in fields["resolved"]:
@@ -258,7 +278,7 @@ def read_log(data, sequence):
     for partition, start, end in fields["void"]:
         require(partition and number(start, 63) <= number(end, 63), "invalid void range")
     removals = []
-    for name, uid, count, *deps in fields["remove"]:
-        pairs = dependencies(zip(deps[::3], deps[1::3], deps[2::3], strict=True))
-        removals.append(Part(name, uid, number(count), pairs, []))
+    for name, uid, count, size, *deps in fields["remove"]:
+        pairs = dependencies(zip(deps[::4], deps[1::4], deps[2::4], deps[3::4], strict=True))
+        removals.append(Part(name, uid, number(count), number(size), pairs, []))
     return fields["add"], fields["detach"], removals
