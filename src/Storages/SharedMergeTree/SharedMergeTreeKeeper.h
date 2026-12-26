@@ -392,6 +392,8 @@ public:
         /// Of the entry. Nothing for a `retired` record.
         std::optional<Int64> sequence;
         VectorWithMemoryTracking<SharedMergeTree::RemovedPart> parts;
+        /// The one that has found it. The references have to be read in the same one.
+        Int64 session_id = 0;
     };
 
     struct GarbageList
@@ -405,8 +407,8 @@ public:
         bool is_newest_garbage = false;
     };
 
-    /// Reads at most about `max_entries` entries, the oldest first. What it finds stays garbage
-    /// forever, but use it only in the same session, because references are read later.
+    /// Reads at most `max_entries` entries, the oldest first, and as many that are still in use. What it
+    /// finds stays garbage forever, but only the same session can begin to clean it.
     GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries) const;
 
     /// The division of the parts of one `Garbage`.
@@ -422,7 +424,8 @@ public:
     };
 
     /// Announces the deletion of the unreferenced parts, so that an audit does not miss their objects.
-    /// Returns nothing if somebody else has finished this record. A write that grows.
+    /// Returns nothing if somebody else has finished this record. Throws `ZSESSIONEXPIRED` if another
+    /// session has found it. A write that grows.
     std::optional<CleaningPlan> beginCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Garbage & garbage) const;
     /// Only after each object of the unreferenced parts is gone. Returns false if another cleaner
     /// has changed the list. Then call `beginCleaning` again: the division can be another one by now.

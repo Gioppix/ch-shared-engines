@@ -255,6 +255,45 @@ TEST_F(SharedMergeTreeCleaningTest, FindOnlyWhatEveryEpochHasPassed)
     EXPECT_FALSE(found.is_newest_garbage);
 }
 
+TEST_F(SharedMergeTreeCleaningTest, EntriesInUseDoNotHoldBackOthers)
+{
+    /// A long query holds what these merges have removed.
+    Numbers used;
+    for (Int64 block = 0; block < 40; block += 2)
+        used.push_back(merge({insert(block), insert(block + 1)}, fmt::format("all_{}_{}_1", block, block + 1)));
+    const auto a = insert(100);
+    const auto b = insert(101);
+    const auto unused = merge({a, b}, "all_100_101_1");
+    const auto newest = unused + 1;
+    insert(102);
+    /// The others were trimmed before.
+    for (Int64 sequence = 0; sequence < used.back(); ++sequence)
+        if (!std::ranges::contains(used, sequence))
+            zk->remove(table.logPath(sequence));
+    setPosition(first, newest);
+    setPosition(second, newest, used);
+
+    /// Something is left in the list, so the entries in use are read as well.
+    setList({AttemptID{String(32, 'e'), 'i', 0}.toString()});
+    const auto found = find(16);
+    EXPECT_EQ(sequencesOf(found.garbage), (Numbers{unused}));
+    EXPECT_EQ(found.empty_entries, (Numbers{unused - 2, unused - 1}));
+}
+
+TEST_F(SharedMergeTreeCleaningTest, AnotherSessionCannotBegin)
+{
+    merge({insert(1), insert(2)}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+    auto garbage = find().garbage.at(0);
+    EXPECT_EQ(garbage.session_id, zk->getClientID());
+    ++garbage.session_id;
+    EXPECT_THROW(begin(garbage), Coordination::Exception);
+    EXPECT_TRUE(getList().empty());
+    --garbage.session_id;
+    EXPECT_TRUE(begin(garbage));
+}
+
 TEST_F(SharedMergeTreeCleaningTest, NewestEntryStays)
 {
     const auto a = insert(1);
@@ -506,8 +545,7 @@ TEST_F(SharedMergeTreeCleaningTest, RemoveEmptyEntries)
     for (Int64 i = 1; i <= 250; ++i)
         insert(i);
     setPositions(250);
-    /// Whole batches are read.
-    EXPECT_EQ(find(20).empty_entries.size(), 32);
+    EXPECT_EQ(find(20).empty_entries.size(), 20);
     auto entries = find().empty_entries;
     ASSERT_EQ(entries.size(), 250);
 

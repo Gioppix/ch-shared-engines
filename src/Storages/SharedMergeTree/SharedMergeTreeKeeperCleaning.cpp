@@ -134,17 +134,29 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
 
     GarbageList result;
     const Int64 newest = sequences.back();
-    std::erase_if(sequences, [&](Int64 sequence)
+    /// An entry in use is only read to see that nobody deletes what is still in use. These have a limit of their own, because
+    /// a long query can hold the oldest ones, and that must not hold back all the others.
+    VectorWithMemoryTracking<Int64> selected;
+    size_t unused_entries = 0;
+    size_t used_entries = 0;
+    for (const auto sequence : sequences)
     {
-        return sequence > passed_by_all
-            /// It is only read to see that nobody deletes what is still in use.
-            || (in_use.contains(sequence) && (being_deleted.empty() || sequence == newest));
-    });
-    for (size_t start = 0; start < std::min(sequences.size(), max_entries); start += entries_in_one_read)
+        if (sequence > passed_by_all)
+            break;
+        const bool is_used = in_use.contains(sequence);
+        if (is_used && (being_deleted.empty() || sequence == newest))
+            continue;
+        auto & count = is_used ? used_entries : unused_entries;
+        if (count == max_entries)
+            continue;
+        ++count;
+        selected.push_back(sequence);
+    }
+    for (size_t start = 0; start < selected.size(); start += entries_in_one_read)
     {
         Strings entries;
-        for (size_t i = start; i < std::min(start + entries_in_one_read, sequences.size()); ++i)
-            entries.push_back(logPath(sequences[i]));
+        for (size_t i = start; i < std::min(start + entries_in_one_read, selected.size()); ++i)
+            entries.push_back(logPath(selected[i]));
         auto responses = keeper.tryGet(entries);
         for (size_t i = 0; i < entries.size(); ++i)
         {
@@ -152,7 +164,7 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
             if (responses[i].error == Error::ZNONODE)
                 continue;
             checkRead(responses[i], entries[i]);
-            Garbage garbage{sequences[start + i], parseRecord<LogEntry>(responses[i].data).removed};
+            Garbage garbage{selected[start + i], parseRecord<LogEntry>(responses[i].data).removed, keeper.getClientID()};
             if (in_use.contains(*garbage.sequence))
             {
                 if (is_begun(garbage))
@@ -194,7 +206,7 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
             const auto record = parseRecord<Retired>(responses[i].data);
             if (record.uid != retired[start + i])
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "Wrong SharedMergeTree retired owner at {}", records[i]);
-            result.garbage.push_back({{}, {record}});
+            result.garbage.push_back({{}, {record}, keeper.getClientID()});
         }
     }
 
@@ -211,6 +223,11 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
 std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginCleaning(
     zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Garbage & garbage) const
 {
+    /// Another session can read from a Keeper node that lags. Then a reference that was added before the part was removed could
+    /// be missing.
+    if (garbage.session_id != keeper.getClientID())
+        throw Coordination::Exception(Error::ZSESSIONEXPIRED, "The garbage of the table {} was found in another session", tablePath());
+
     const auto record_path = garbage.sequence ? logPath(*garbage.sequence) : retiredPath(garbage.parts.at(0).uid);
     while (true)
     {
