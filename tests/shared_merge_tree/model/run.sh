@@ -453,3 +453,12 @@ check None 0 'Model checking completed. No error has been found.'
 check DeleteAbsent 12 'Invariant Discoverable is violated'
 check DeleteRevoked 12 'Invariant Discoverable is violated'
 check RegistryOnly 12 'Invariant Reserved is violated'
+
+model=TokenSwap
+check None 0 'Model checking completed. No error has been found.'
+check Set 12 'Invariant I14 is violated'
+check VersionOnly 12 'Invariant I14 is violated'
+check Overwrite 12 'Invariant I14 is violated'
+check AssumeDuplicate 12 'Invariant I14 is violated'
+check SwapProbe 12 'Invariant NoSwapWitness is violated'
+check CleanProbe 12 'Invariant NoCleanWitness is violated'
