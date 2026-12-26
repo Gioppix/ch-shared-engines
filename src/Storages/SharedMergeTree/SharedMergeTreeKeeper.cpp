@@ -26,6 +26,7 @@ namespace ErrorCodes
     extern const int METADATA_MISMATCH;
     extern const int REPLICA_ALREADY_EXISTS;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int UNKNOWN_FORMAT_VERSION;
     extern const int UNKNOWN_STATUS_OF_INSERT;
 }
 
@@ -393,35 +394,146 @@ Requests SharedMergeTreeKeeper::prepareCreate(zkutil::ZooKeeper & keeper, const 
     return ops;
 }
 
-struct SharedMergeTreeKeeper::TableState
+Coordination::RequestPtr SharedMergeTreeKeeper::TableState::checkMarker(const String & path) const
 {
-    String marker_data;
-    String registry_data;
-    Int64 marker_czxid;
-    Int32 format_version;
-};
+    return checkIdentity(path, marker_czxid);
+}
 
-SharedMergeTreeKeeper::TableState SharedMergeTreeKeeper::readTable(zkutil::ZooKeeper & keeper) const
+SharedMergeTreeKeeper::TableState SharedMergeTreeKeeper::readTableAt(
+    zkutil::ZooKeeper & keeper, const String & path, const String & root, const String & incarnation,
+    bool dropping, const String & replica, OpenResult * result)
 {
     checkFeatures(keeper);
-    auto reads = keeper.get({
-        markerPath(), joinZooKeeperPath(marker.root, "tables", marker.incarnation), marker.root + "/id",
-        tablePath() + "/format", tablePath() + "/recovery"});
+    Strings paths{
+        joinZooKeeperPath(path, (dropping ? "dropping-" : "table-") + incarnation),
+        joinZooKeeperPath(root, dropping ? "dropped" : "tables", incarnation), root + "/id", path + "/format"};
+    /// These nodes may already be gone during a drop. The marker, registry
+    /// and format are preserved until the final transaction.
+    if (!dropping)
+    {
+        paths.emplace_back(path + "/recovery");
+        if (result)
+        {
+            paths.emplace_back(path + "/metadata");
+            paths.emplace_back(path + "/columns");
+            if (!replica.empty())
+                paths.emplace_back(joinZooKeeperPath(path, "replicas", replica));
+        }
+    }
+
+    auto reads = keeper.tryGet(paths);
+    for (size_t i = 0; i < paths.size(); ++i)
+    {
+        if (reads[i].error == Error::ZNONODE)
+        {
+            if (i == 7)
+                continue;
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", paths[i]);
+        }
+        if (reads[i].error != Error::ZOK)
+            throw Coordination::Exception::fromPath(reads[i].error, paths[i]);
+    }
     auto stored = parseRecord<TableMarker>(reads[0].data);
     auto location = parseRecord<RegistryEntry>(reads[1].data);
-    auto root = parseRecord<RootID>(reads[2].data);
+    auto root_id = parseRecord<RootID>(reads[2].data);
     parseRecord<Format>(reads[3].data);
-    parseRecord<Recovery>(reads[4].data);
+    if (stored.incarnation != incarnation || stored.root != root || stored.root_id != root_id.root_id
+        || location.incarnation != incarnation || location.table_path != path || location.root_id != stored.root_id
+        || location.shards != stored.shards)
+        throw Exception(ErrorCodes::METADATA_MISMATCH, "Inconsistent SharedMergeTree identities at {}", path);
 
-    if (stored.incarnation != marker.incarnation || stored.root != marker.root || stored.root_id != marker.root_id
-        || stored.shards != marker.shards || root.root_id != marker.root_id || location.table_path != tablePath()
-        || location.incarnation != registry.incarnation || location.root_id != registry.root_id || location.shards != registry.shards
+    if (!dropping)
+    {
+        parseRecord<Recovery>(reads[4].data);
+        if (result)
+        {
+            result->metadata = std::move(reads[5].data);
+            result->metadata_version = reads[5].stat.version;
+            result->columns = std::move(reads[6].data);
+            if (!replica.empty() && reads[7].error == Error::ZOK)
+                result->member = parseRecord<Replica>(reads[7].data);
+        }
+    }
+
+    /// Carry original bytes, including optional fields, across the last replica's drop.
+    return {std::move(stored), std::move(location), std::move(reads[0].data), std::move(reads[1].data),
+            reads[0].stat.czxid, reads[3].stat.version};
+}
+
+SharedMergeTreeKeeper::TableState SharedMergeTreeKeeper::readTable(zkutil::ZooKeeper & keeper, bool dropping) const
+{
+    auto table = readTableAt(keeper, tablePath(), marker.root, marker.incarnation, dropping, {}, nullptr);
+    const auto & location = table.location;
+    if (table.identity.root_id != marker.root_id || table.identity.shards != marker.shards
         || location.object_storage != registry.object_storage || location.endpoint != registry.endpoint || location.bucket != registry.bucket
         || location.prefix != registry.prefix)
         throw Exception(ErrorCodes::METADATA_MISMATCH, "Wrong SharedMergeTree identity or object storage for {}", tablePath());
+    return table;
+}
 
-    /// Carry the original bytes, including optional fields, across the last replica's drop.
-    return {std::move(reads[0].data), std::move(reads[1].data), reads[0].stat.czxid, reads[3].stat.version};
+SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpen(
+    zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica)
+{
+    checkPathComponents(configured_root);
+    checkPathComponents(table_path);
+    if (!replica.empty())
+        checkComponent(replica);
+
+    keeper.sync(table_path);
+    Coordination::Stat stat;
+    Strings children;
+    OpenResult result;
+    if (keeper.tryGetChildren(table_path, children, &stat) == Error::ZNONODE)
+    {
+        result.state = OpenState::Missing;
+        return result;
+    }
+    if (stat.ephemeralOwner || stat.dataLength != 0 || children.empty())
+    {
+        result.state = (stat.ephemeralOwner || stat.dataLength != 0) ? OpenState::Foreign : OpenState::Empty;
+        return result;
+    }
+
+    result.state = OpenState::Foreign;
+    String incarnation;
+    for (const auto & name : children)
+    {
+        if (!name.starts_with("table-") && !name.starts_with("dropping-") && !name.starts_with("recovering-") && !name.starts_with("abandoning-"))
+            continue;
+        if (result.state != OpenState::Foreign)
+        {
+            result.state = OpenState::Damaged;
+            result.error = std::make_exception_ptr(Exception(ErrorCodes::CORRUPTED_DATA, "Several SharedMergeTree markers at {}", table_path));
+            return result;
+        }
+        incarnation = name.substr(name.find('-') + 1);
+        if (name.starts_with("table-"))
+            result.state = OpenState::Table;
+        else if (name.starts_with("dropping-"))
+            result.state = OpenState::Dropping;
+        else
+            result.state = OpenState::Recovery;
+    }
+
+    if (result.state != OpenState::Table && result.state != OpenState::Dropping)
+        return result;
+    try
+    {
+        if (incarnation.size() != 32 || incarnation.find_first_not_of("0123456789abcdef") != String::npos)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Invalid SharedMergeTree incarnation at {}", table_path);
+        auto table = readTableAt(keeper, table_path, configured_root, incarnation, result.state == OpenState::Dropping, replica, &result);
+        result.table = std::make_unique<SharedMergeTreeKeeper>(std::move(table.identity), std::move(table.location));
+        return result;
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::METADATA_MISMATCH && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION)
+            throw;
+        OpenResult damaged;
+        damaged.state = OpenState::Damaged;
+        damaged.error = std::current_exception();
+        return damaged;
+    }
 }
 
 SharedMergeTreeKeeper::JoinedEpoch SharedMergeTreeKeeper::join(
@@ -463,7 +575,7 @@ Requests SharedMergeTreeKeeper::prepareJoin(
 
     const auto list = tablePath() + "/closed_epochs";
     Requests ops{
-        checkIdentity(markerPath(), table.marker_czxid),
+        table.checkMarker(markerPath()),
         makeCheckRequest(tablePath() + "/format", table.format_version),
         /// The cleaner can move the proof from the child into the list between
         /// the read and this multi. Neither check alone would see that proof.
@@ -521,7 +633,7 @@ SharedMergeTreeKeeper::DropResult SharedMergeTreeKeeper::dropReplica(
     auto table = readTable(keeper);
     auto state = readEpoch(keeper, tablePath(), replica, &current);
     Requests ops;
-    ops.emplace_back(checkIdentity(markerPath(), table.marker_czxid));
+    ops.emplace_back(table.checkMarker(markerPath()));
     ops.emplace_back(makeCheckRequest(tablePath() + "/format", table.format_version));
     const bool last = names.size() == 1;
     if (!last)
