@@ -805,7 +805,7 @@ Text, in the style of the log entries of `ReplicatedMergeTree`: the first line i
 | Key | Value |
 |---|---|
 | `uid` | `<epoch>-<kind><counter>`, the epoch as 32 hex digits |
-| `name` | part name; in `detached` the original name |
+| `name` | part name; in `detached` the original name. **Every part name in any record** has the form `<partition id>_<first block>_<last block>_<level>`, with `_<mutation>` if it was mutated, and parsing it and writing it again gives the same bytes. The partition id is not empty and has only ASCII letters, digits and hyphens. `MergeTreePartInfo::tryParsePartName` alone is not enough, since it accepts any character before the first underscore |
 | `rows`, `bytes`, `uncompressed bytes` | integers |
 | `metadata version` | version of the schema it was written with |
 | `partition` | the bytes of `partition.dat`, as hex |
