@@ -788,7 +788,7 @@ Text, in the style of the log entries of `ReplicatedMergeTree`: the first line i
 - An empty line only ends a nested record. Keys may come in any order, except that a nested record follows its `add` or `detach` line directly. Writers use the order of the tables below.
 - Strings are escaped by `writeEscapedString`. It escapes exactly eight bytes: backspace, form feed, LF, CR, tab, NUL, backslash and the single quote. **All other bytes stay as they are**, other control characters included, because `small files` contain arbitrary bytes. A field is valid only if decoding it and escaping it again gives the same bytes. So none of the eight can appear unescaped inside a field, and no other escape sequence is accepted, for example `\x01` or `\N`. The bytes after the empty line of a manifest object are not escaped at all.
 - Integers are decimal, without sign or leading zeros. Only `applied` can be -1. Counters are `UInt64`. Sequence numbers, block numbers and times are `Int64`.
-- A repeated key is a list in the order of the lines. A list without lines is empty.
+- A repeated key is a list in the order of the lines. A list without lines is empty. Where the list is a set, a duplicate makes the record invalid: closed epochs, `cleaning`, inputs of a job, `in use`, features, forgotten mutations, and tokens. Void ranges are no set, they may touch and overlap.
 - A missing required key, a second line for a key that is not a list, or an unknown version makes the record invalid. An invalid or unreadable record makes an audit incomplete. It never counts as "no reference".
 - A uid matches `^[0-9a-f]{32}-[iumc](0|[1-9][0-9]*)$`. A fence id has the kind `f`. Each kind of an epoch has its own counter.
 
@@ -900,7 +900,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `closed_epochs` | repeated `epoch`, empty at first |
 | `closed_epochs/<e>` | `created` |
 | `epochs/<e>/position` | `writes` (raised by each write, starts at 0), `applied`, repeated `in use` (sequence number), `resolved` (four fields, as in log entries) |
-| `members/<name>` | `epoch` (the last one, open or closed), `server`, `table uuid` (never zeros. A record with zeros names nobody) |
+| `members/<name>` | `epoch` (the last one, open or closed), `server`, `table uuid` (never zeros, such a record is invalid) |
 | `deduplication_hashes/<hash>` | `name` (part), `uid`, `block` |
 | `jobs/<partition>`, `epochs`, `parts`, `log`, `members`, `detached`, `retired`, `attempts`, `block_numbers` | empty |
 | `jobs/<partition>/<fence id>` | `type` (`merge` or `mutate`), `uid`, `target` (part name), repeated `input` (part name), `created` |
