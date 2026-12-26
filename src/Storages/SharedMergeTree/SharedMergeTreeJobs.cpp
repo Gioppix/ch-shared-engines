@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeJobs.h>
 
 #include <Common/Exception.h>
+#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -20,8 +21,9 @@ namespace ErrorCodes
 using namespace SharedMergeTree;
 using Coordination::Error;
 
-SharedMergeTreeJobs::Assignment::Assignment(std::shared_ptr<ZooKeeperWithFaultInjection> client_, String fence_)
-    : client(std::move(client_)), fence(std::move(fence_))
+SharedMergeTreeJobs::Assignment::Assignment(
+    std::shared_ptr<ZooKeeperWithFaultInjection> client_, String fence_, Coordination::Requests release_)
+    : client(std::move(client_)), fence(std::move(fence_)), release(std::move(release_))
 {
 }
 
@@ -33,13 +35,27 @@ SharedMergeTreeJobs::Assignment::~Assignment() noexcept
     try
     {
         auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeJobs::Assignment");
-        /// No other check is needed, because the path contains the id of a fence and never recurs.
-        client->tryRemove(fence);
+        LockMemoryExceptionInThread lock(VariableContext::Global);
+        Coordination::Responses responses;
+        const auto code = client->tryMulti(release, responses);
+        /// Either the job is gone already, or the table is, and somebody else can use its path now.
+        if (code != Error::ZNONODE && code != Error::ZBADVERSION)
+            zkutil::KeeperMultiException::check(code, release, responses);
+        return;
     }
     catch (...)
     {
-        /// The node disappears with the session. Until then, others do not select these parts.
-        tryLogCurrentException("SharedMergeTreeJobs", "Cannot give up a job");
+        tryLogCurrentException("SharedMergeTreeJobs", "Cannot give up a job, so its Keeper session has to end");
+    }
+
+    try
+    {
+        if (!client->expired())
+            client->getKeeper()->finalize("Cannot give up a job of SharedMergeTree");
+    }
+    catch (...)
+    {
+        tryLogCurrentException("SharedMergeTreeJobs", "Cannot end the session of a job");
     }
 }
 
@@ -214,7 +230,7 @@ std::unique_ptr<SharedMergeTreeJobs::Assignment> SharedMergeTreeJobs::tryAssign(
         zkutil::makeCreateRequest(path, serializeRecord(job), zkutil::CreateMode::Ephemeral)};
 
     /// Owned before the request is sent. If the reply is lost and the session goes on, the node can exist.
-    std::unique_ptr<Assignment> assignment(new Assignment(client, path));
+    std::unique_ptr<Assignment> assignment(new Assignment(client, path, {table->checkMarker(joined), zkutil::makeRemoveRequest(path, -1)}));
     assignment->owned = true;
 
     Coordination::Responses responses;

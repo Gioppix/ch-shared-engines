@@ -24,6 +24,8 @@ public:
     std::function<void()> before_job_contents;
     /// The next multi is applied, but its reply does not arrive, and the session goes on.
     bool lose_next_reply = false;
+    /// The next multi fails before it is sent.
+    bool fail_next_multi = false;
 
     void multi(const Coordination::Requests & requests, Coordination::MultiCallback callback) override
     {
@@ -40,6 +42,8 @@ public:
 private:
     void runHooks(std::span<const Coordination::RequestPtr> requests)
     {
+        if (std::exchange(fail_next_multi, false))
+            throw std::bad_alloc();
         if (requests.empty() || !requests.front()->getPath().contains("/jobs/"))
             return;
         const auto * request = requests.front().get();
@@ -391,6 +395,36 @@ TEST_F(SharedMergeTreeJobsTest, LostReplyInALivingSessionLeavesNoJob)
     EXPECT_TRUE(listJobs().empty());
     /// The multi was applied: the version is not the one that was read.
     EXPECT_FALSE(assign(first, *predicate, makeJob(first, parts, "all_0_1_1")));
+}
+
+TEST_F(SharedMergeTreeJobsTest, CleanupDoesNotTouchAnotherOwnerOfThePath)
+{
+    const Strings parts{insert(), insert()};
+    auto assignment = assign(first, *read(), makeJob(first, parts, "all_0_1_1"));
+    ASSERT_TRUE(assignment);
+    const auto path = assignment->fencePath();
+
+    /// The table is dropped, and all of its paths appear again, also the marker.
+    zk->removeRecursive(table->tablePath());
+    for (const auto & recreated : {table->markerPath(), path})
+    {
+        zk->createAncestors(recreated);
+        zk->create(recreated, "of somebody else", zkutil::CreateMode::Persistent);
+    }
+    assignment.reset();
+    EXPECT_EQ(zk->get(path), "of somebody else");
+    EXPECT_FALSE(zk->expired());
+}
+
+TEST_F(SharedMergeTreeJobsTest, FailedCleanupEndsTheSession)
+{
+    const Strings parts{insert(), insert()};
+    auto assignment = assign(first, *read(), makeJob(first, parts, "all_0_1_1"));
+    ASSERT_TRUE(assignment);
+    hooked->fail_next_multi = true;
+    assignment.reset();
+    EXPECT_FALSE(hooked->fail_next_multi);
+    EXPECT_TRUE(zk->expired());
 }
 
 TEST_F(SharedMergeTreeJobsTest, JobsThatMustNotBeWritten)

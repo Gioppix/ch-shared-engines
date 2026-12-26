@@ -34,7 +34,8 @@ public:
         CommittingBlocksSet committing_blocks;
     };
 
-    /// An assigned job. The destructor gives it up, unless a commit has taken it over.
+    /// An assigned job. The destructor gives it up, unless a commit has taken it over. If that fails, it ends the session
+    /// of the client, because the inputs would stay taken as long as the session lives.
     class Assignment
     {
     public:
@@ -49,10 +50,11 @@ public:
 
     private:
         friend class SharedMergeTreeJobs;
-        Assignment(std::shared_ptr<ZooKeeperWithFaultInjection> client_, String fence_);
+        Assignment(std::shared_ptr<ZooKeeperWithFaultInjection> client_, String fence_, Coordination::Requests release_);
 
         std::shared_ptr<ZooKeeperWithFaultInjection> client;
         const String fence;
+        const Coordination::Requests release;
         bool owned = false;
     };
 
@@ -67,7 +69,7 @@ public:
     static std::optional<String> findMistake(const SharedMergeTree::Job & job, const String & partition);
 
     /// Returns nullptr if another job was assigned in the partition after `state` was read. After an exception
-    /// nothing stays assigned: the node is removed by its name, or disappears together with its session.
+    /// nothing stays assigned: the node is removed by its name, or its session ends.
     std::unique_ptr<Assignment> tryAssign(
         std::shared_ptr<ZooKeeperWithFaultInjection> client,
         const SharedMergeTreeKeeper::JoinedEpoch & joined,

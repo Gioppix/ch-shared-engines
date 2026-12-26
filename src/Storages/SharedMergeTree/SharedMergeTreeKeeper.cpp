@@ -595,6 +595,11 @@ Coordination::RequestPtr SharedMergeTreeKeeper::checkEpoch(const JoinedEpoch & j
     return checkIdentity(epochPath(joined.epoch), joined.epoch_czxid);
 }
 
+Coordination::RequestPtr SharedMergeTreeKeeper::checkMarker(const JoinedEpoch & joined) const
+{
+    return checkIdentity(markerPath(), joined.marker_czxid);
+}
+
 Requests SharedMergeTreeKeeper::prepareJoin(
     zkutil::ZooKeeper & keeper, const Replica & owner, const Epoch & record, JoinMode mode, const LogEntry * close_previous,
     std::optional<Int32> inactive_cversion) const
