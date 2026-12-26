@@ -474,6 +474,18 @@ class Audit:
             and not any(partition.startswith("patch-") for partition in partitions)
         )
 
+    def merges_without_rows(self, table, partitions, entries):
+        merges = [(seq, entry) for seq, entry in entries.items() if entry.unused_uid]
+        if not merges or not self.keeps_rows(table, partitions):
+            return
+        rows = {part.uid: int(part.metadata["rows"]) for entry in entries.values() for part in entry.additions}
+        for seq, entry in merges:
+            inputs = [rows.get(part.uid) for part in entry.removals]
+            if any(inputs):
+                self.errors.append(f"merge lost all rows without a reason in {table} at {seq}")
+            elif None in inputs:
+                print(f"merge without rows of trimmed inputs in {table} at {seq}")
+
     def tokens(self, inc, table, partitions, entries, closed_in_log, voids, live):
         folder = f"{table}/deduplication_hashes"
         hashes = self.k.children(folder)
@@ -676,6 +688,9 @@ class Audit:
             complete = complete and seq + 1 == previous
             previous = seq
             entry = entries[seq]
+            if uid := entry.unused_uid:
+                require(uid not in added | removed.keys() | self.parts.keys(), f"uid reused in log {uid}")
+                added.add(uid)
             for kind, group in (("parts", entry.additions), ("detached", entry.detached)):
                 for part in group:
                     require(part.uid not in added, f"uid reused in log {part.uid}")
@@ -715,6 +730,7 @@ class Audit:
             for uid, (owner, _, _) in self.parts.items():
                 if owner == inc and uid not in added:
                     self.errors.append(f"no addition for {uid} in complete log of {table}")
+        self.merges_without_rows(table, partitions, entries)
         self.tokens(inc, table, set(partitions), entries, closed_in_log, voids, ranges)
 
     def references(self):

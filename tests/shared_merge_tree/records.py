@@ -321,10 +321,15 @@ class LogEntry(NamedTuple):
     from_detached: set[str]
     tokens: set[str]
     voids: list[tuple[str, int, int]]
+    unused_uid: str | None
 
 
 def check_ranges(kind, additions, removals, voids):
-    if kind in {"merge", "mutate"}:
+    if kind == "merge" and not additions:
+        inputs = [part.info for part in removals]
+        require(len({p.partition for p in inputs}) == 1, "wrong merge partition")
+        require(all(a.last < b.first for a, b in zip(inputs, inputs[1:])), "unordered merge inputs")
+    elif kind in {"merge", "mutate"}:
         check_replacement(kind, additions[0].info, [part.info for part in removals])
     if kind == "attach":
         require(len(removals) <= 1, "multiple detached inputs")
@@ -373,7 +378,11 @@ def read_log(data, sequence):
         require(fields["id"] == fields["epoch"] + "-f0", "invalid creation fence")
     if kind in {"create", "alter"}:
         require(LOG_KEYS["create"] <= fields.keys(), f"missing schema in {kind}")
-    if kind in {"insert", "update", "attach", "merge", "mutate"}:
+    # A merge that leaves no rows adds no part. Its id is still the uid of the job.
+    unused_uid = fields["id"] if kind == "merge" and not fields["add"] else None
+    if unused_uid:
+        match(rf"{HEX}-m{NUMBER}", unused_uid)
+    elif kind in {"insert", "update", "attach", "merge", "mutate"}:
         require(len(fields["add"]) == 1, f"expected one addition in {kind}")
     if kind == "drop":
         require(fields["remove"] or fields["void"], "empty drop")
@@ -397,7 +406,7 @@ def read_log(data, sequence):
     match(HEX, fields["epoch"])
     require(fields["id"].startswith(fields["epoch"] + "-"), "wrong epoch in log id")
     if kind in {"insert", "update", "attach", "merge", "mutate"}:
-        require(fields["id"] == fields["add"][0].uid, "log id differs from added uid")
+        require(unused_uid or fields["id"] == fields["add"][0].uid, "log id differs from added uid")
     else:
         match(FENCE, fields["id"])
     number(fields["id"][34:])
@@ -438,5 +447,13 @@ def read_log(data, sequence):
             part.check_live()
     tokens = {token for (token,) in fields["token"]}
     return LogEntry(
-        additions, detached, removals, fields["epoch"], fields.get("closed"), from_detached, tokens, voids
+        additions,
+        detached,
+        removals,
+        fields["epoch"],
+        fields.get("closed"),
+        from_detached,
+        tokens,
+        voids,
+        unused_uid,
     )
