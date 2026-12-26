@@ -922,6 +922,9 @@ SharedMergeTreePartsUpdater::Floor SharedMergeTreePartsUpdater::pinFloor()
 
 void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
 {
+    /// Only in the session that has `active`: `joined` is empty as long as the epoch is only kept by signs of life. Whoever observes
+    /// the epoch relies on this, because a write of the position is not a sign of life.
+    ///
     /// Nothing deletes objects yet. Before anything does, the node also has to list the applied entries that have removed parts
     /// which a query of this server still reads (`in_use`).
     ///
