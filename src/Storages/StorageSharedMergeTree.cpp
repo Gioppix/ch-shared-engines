@@ -36,7 +36,6 @@
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
-#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/ProfileEventsScope.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -1001,7 +1000,6 @@ bool StorageSharedMergeTree::optimize(
     }
     catch (...)
     {
-        LockMemoryExceptionInThread lock_memory_exception(VariableContext::Global);
         tryLogCurrentException(log, "A merge is committed, but the query does not wait until this server has applied it", LogsLevel::information);
     }
     return true;

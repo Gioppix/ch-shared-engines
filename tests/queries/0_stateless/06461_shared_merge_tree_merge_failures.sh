@@ -125,6 +125,7 @@ echo "-- the memory limit is reached after the commit is proven, and that is no 
 insert 9
 sql "SYSTEM ENABLE FAILPOINT smt_merge_memory_limit"
 sql "OPTIMIZE TABLE r1 PARTITION 9 SETTINGS optimize_throw_if_noop = 1"
+sql "SYSTEM DISABLE FAILPOINT smt_merge_memory_limit"
 show 9
 
 echo "-- all jobs are removed during the merge"
@@ -173,6 +174,7 @@ done
 sql "KILL QUERY WHERE query_id = '$CLICKHOUSE_DATABASE-6' ASYNC FORMAT Null"
 finish_merge
 sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
+sql "SYSTEM DISABLE FAILPOINT smt_merge_memory_limit"
 show 6
 # Without the caches of this server, so that the objects are read.
 sql "SYSTEM DROP FILESYSTEM CACHE"

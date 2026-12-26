@@ -208,38 +208,43 @@ void SharedMergeTreeMergeTask::commit()
     checkEntry(entry);
     FailPointInjection::pauseFailPoint(FailPoints::smt_merge_pause_before_commit);
 
-    /// From here to the answer. A memory limit must not turn a committed merge into an error, and it must not get between an unknown
-    /// outcome and the updater that takes care of it.
-    LockMemoryExceptionInThread lock_memory_exception(VariableContext::Global);
-
-    try
     {
-        throwIfStopped();
+        /// Until the outcome is recorded. A memory limit must not turn a committed merge into an error, and it must not get between
+        /// an unknown outcome and the updater that takes care of it.
+        LockMemoryExceptionInThread lock_memory_exception(VariableContext::Global);
 
-        /// The entry can be applied before the reply arrives, so both come before the first request.
-        is_handed_over = true;
-        storage.updater->addLocalPart(entry.id, new_part);
-        selected.attempt->setSent();
+        try
+        {
+            throwIfStopped();
 
-        committed_entry = send(entry);
-        /// Proven absent, so the same part can be sent again. That needs a new job, because the old fence is used up.
-        while (!committed_entry && storage.tryAssignAgain(selected, [this] { throwIfStopped(); }))
+            /// The entry can be applied before the reply arrives, so both come before the first request.
+            is_handed_over = true;
+            storage.updater->addLocalPart(entry.id, new_part);
+            selected.attempt->setSent();
+
             committed_entry = send(entry);
-        if (!committed_entry)
-            throw Exception(ErrorCodes::ABORTED, "The merge into {} was not committed: its request was lost, and its inputs are not free any more", new_part->name);
-    }
-    catch (...)
-    {
-        /// Without the attempt the outcome is unknown, and then nothing is deleted. In all other cases there is no such entry.
-        if (selected.attempt)
-            discard();
-        throw;
+            /// Proven absent, so the same part can be sent again. That needs a new job, because the old fence is used up.
+            while (!committed_entry && storage.tryAssignAgain(selected, [this] { throwIfStopped(); }))
+                committed_entry = send(entry);
+            if (!committed_entry)
+                throw Exception(ErrorCodes::ABORTED,
+                    "The merge into {} was not committed: its request was lost, and its inputs are not free any more", new_part->name);
+        }
+        catch (...)
+        {
+            /// Without the attempt the outcome is unknown, and then nothing is deleted. In all other cases there is no such entry.
+            if (selected.attempt)
+                discard();
+            throw;
+        }
+
+        /// The commit is proven. This is not in the block above, because after an exception nothing may be deleted any more.
+        injectMemoryLimit();
+        storage.updater->acknowledge(*committed_entry);
+        selected.attempt->setCommitted();
     }
 
-    /// The commit is proven, so nothing below may throw.
-    storage.updater->acknowledge(*committed_entry);
-    selected.attempt->setCommitted();
-    injectMemoryLimit();
+    /// The merge does not depend on the rest, so nothing of it may throw.
     LOG_DEBUG(storage.log, "Merged {} parts into {} ({}) with the log entry {}", entry.removed.size(), new_part->name, entry.id, *committed_entry);
     writePartLog({});
     merge_task.reset();
@@ -344,9 +349,9 @@ void SharedMergeTreeMergeTask::throwIfStopped()
 
 void SharedMergeTreeMergeTask::writePartLog(const ExecutionStatus & status) noexcept
 {
-    LockMemoryExceptionInThread lock_memory_exception(VariableContext::Global);
     try
     {
+        injectMemoryLimit();
         auto counters = std::make_shared<ProfileEvents::Counters::Snapshot>(thread_group->performance_counters.getPartiallyAtomicSnapshot());
         storage.writePartLog(
             PartLogElement::MERGE_PARTS, status, watch.elapsed(), selected.future_part->name, new_part, selected.future_part->parts,

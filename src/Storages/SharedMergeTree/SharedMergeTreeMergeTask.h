@@ -83,7 +83,7 @@ private:
     void throwIfStopped();
     /// After a lost reply: waits until it is known whether the entry exists. Returns nothing if it is proven that it does not.
     std::optional<Int64> resolve(std::unique_ptr<SharedMergeTreeKeeper::Commit> commit, const std::exception_ptr & error);
-    /// The merge has the same result without it.
+    /// The merge has the same result without it, so an exception is only logged.
     void writePartLog(const ExecutionStatus & status) noexcept;
     /// For tests: an allocation that the memory limit refuses, unless the memory limit is locked out.
     void injectMemoryLimit();
