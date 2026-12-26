@@ -910,6 +910,27 @@ SharedMergeTreeKeeper::CloseResult SharedMergeTreeKeeper::closeOwnEpoch(
     return CloseResult::Closed;
 }
 
+SharedMergeTreeKeeper::EpochStatus SharedMergeTreeKeeper::getEpochStatus(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
+{
+    const auto list = tablePath() + "/closed_epochs";
+    const Strings paths{markerPath(), list, list + "/" + joined.epoch, epochPath(joined.epoch)};
+    keeper.sync(tablePath());
+    auto reads = keeper.tryGet(paths);
+    for (size_t i = 0; i < paths.size(); ++i)
+        if (reads[i].error != Error::ZOK && reads[i].error != Error::ZNONODE)
+            throw Coordination::Exception::fromPath(reads[i].error, paths[i]);
+
+    if (reads[0].error == Error::ZNONODE || reads[0].stat.czxid != joined.marker_czxid)
+        return EpochStatus::OtherTable;
+    if (reads[1].error == Error::ZNONODE)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", list);
+    if (reads[3].error == Error::ZOK)
+        return EpochStatus::Open;
+    if (reads[2].error == Error::ZOK || std::ranges::contains(parseRecord<ClosedEpochs>(reads[1].data).epochs, joined.epoch))
+        return EpochStatus::Closed;
+    return EpochStatus::Lost;
+}
+
 std::optional<Requests> SharedMergeTreeKeeper::prepareReconnect(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
 {
     checkFeatures(keeper);
