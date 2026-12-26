@@ -196,6 +196,8 @@ private:
     LoadedState loaded;
     /// The last content of the position node, and when it can be written again.
     SharedMergeTree::Position published;
+    /// False after a write that has failed, because only its reply can be lost.
+    bool is_published_known = false;
     time_t next_position_write = 0;
 
     mutable std::mutex state_mutex;

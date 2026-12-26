@@ -897,11 +897,12 @@ Requests SharedMergeTreeKeeper::prepareJoin(
 }
 
 SharedMergeTreeKeeper::DropResult SharedMergeTreeKeeper::dropReplica(
-    zkutil::ZooKeeper & keeper, const String & replica, const Replica & owner, const LogEntry & close, DropAuthor author) const
+    zkutil::ZooKeeper & keeper, const String & replica, const Replica & owner, const LogEntry & close, DropAuthor author,
+    std::optional<Int32> inactive_cversion) const
 {
     if (owner.epoch.empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Missing epoch of the leaving replica {}", replica);
-    auto result = leave(keeper, replica, owner.epoch, close, &owner, nullptr, author);
+    auto result = leave(keeper, replica, owner.epoch, close, &owner, nullptr, author, inactive_cversion);
     switch (result.status)
     {
         case RemoveResult::NotFound: return DropResult::NotOwner;
@@ -921,7 +922,7 @@ SharedMergeTreeKeeper::RemoveResult SharedMergeTreeKeeper::removeMember(
 
 SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch, const LogEntry & close,
-    const Replica * owner, const JoinedEpoch * author, DropAuthor drop_author) const
+    const Replica * owner, const JoinedEpoch * author, DropAuthor drop_author, std::optional<Int32> inactive_cversion) const
 {
     const bool is_own_epoch = owner && drop_author == DropAuthor::OwnEpoch;
     const auto name = replicaPath(replica);
@@ -1000,6 +1001,12 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
             ops.emplace_back(makeCheckRequest(list + "/" + close.epoch, -1, true));
             ops.emplace_back(makeCheckRequest(epochPath(close.epoch), -1, true));
             closeFreshAuthor(ops, tablePath(), close);
+        }
+        if (owner && !is_own_epoch)
+        {
+            if (!inactive_cversion || *inactive_cversion == -1)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "No confirmed inactivity for replica {}", replica);
+            ops.emplace_back(checkIdentity(epochPath(current.epoch), state.czxid, -1, *inactive_cversion));
         }
         closeEpoch(ops, tablePath(), current.epoch, state.czxid, close, is_own_epoch && state.active);
     }

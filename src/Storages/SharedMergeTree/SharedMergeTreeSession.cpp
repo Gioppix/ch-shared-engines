@@ -17,8 +17,11 @@
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
+#include <Common/thread_local_rng.h>
+#include <base/sleep.h>
 
 #include <algorithm>
+#include <random>
 
 
 namespace CurrentMetrics
@@ -45,6 +48,7 @@ namespace FailPoints
 {
     extern const char smt_create_table_throw_after_join[];
     extern const char smt_drop_replica_pause_before_removal[];
+    extern const char smt_join_throw_before_request[];
     extern const char smt_drop_table_throw_before_cleanup[];
 }
 
@@ -101,6 +105,16 @@ String describeForeignPath(zkutil::ZooKeeper & keeper, const String & path)
 bool belongsTo(const Replica & member, const SharedMergeTreeSession::Identity & identity)
 {
     return member.server == identity.server && member.table_uuid == identity.table_uuid;
+}
+
+/// Somebody else has changed the table at the same time. The pause keeps several of them from disturbing each other for long.
+void pauseBeforeRetry(size_t retries, const LoggerPtr & log, const String & what)
+{
+    if (retries && retries % 10 == 0)
+        LOG_WARNING(log, "Cannot remove {} after {} attempts, because the table changes at the same time. Will try again", what, retries);
+
+    const UInt64 max_pause_ms = std::min<UInt64>(1000, 10ULL << std::min<size_t>(retries, 7));
+    sleepForMilliseconds(std::uniform_int_distribution<UInt64>(1, max_pause_ms)(thread_local_rng));
 }
 
 }
@@ -317,8 +331,11 @@ void SharedMergeTreeSession::createOrJoin(
             std::optional<Int32> inactive_cversion;
             if (is_foreign && opened.member_open)
             {
-                waitForInactiveOwner(*keeper, *opened.table, opened.member->epoch, check_cancelled);
-                /// It counts every change of `active`. So `join` refuses if the owner was connected at any time since `open`.
+                LOG_INFO(log, "Replica {} of the table at {} is not connected. Will take its name if it does not connect within {} ms",
+                    identity.replica, identity.table_path, keeper->getSessionTimeoutMS());
+                if (!staysInactive(*keeper, *opened.table, opened.member->epoch, check_cancelled))
+                    throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
+                        "Replica {} of the table at {} already exists, and its owner has connected again", identity.replica, identity.table_path);
                 inactive_cversion = opened.member_cversion;
             }
 
@@ -396,25 +413,20 @@ void SharedMergeTreeSession::createTable(
     unfinished.reset();
 }
 
-void SharedMergeTreeSession::waitForInactiveOwner(
-    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch,
-    const std::function<void()> & check_cancelled) const
+bool SharedMergeTreeSession::staysInactive(
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const std::function<void()> & check_cancelled)
 {
     const auto timeout_ms = static_cast<UInt64>(keeper.getSessionTimeoutMS());
-    LOG_INFO(log, "Replica {} of the table at {} is not connected. Will take its name if it does not connect within {} ms",
-        identity.replica, identity.table_path, timeout_ms);
-
     auto event = std::make_shared<Poco::Event>();
     Stopwatch watch;
     for (UInt64 elapsed_ms = 0; elapsed_ms < timeout_ms; elapsed_ms = watch.elapsedMilliseconds())
     {
         check_cancelled();
-        /// An expired session throws here, and the whole wait starts again in the next one.
         if (keeper.exists(table.activePath(epoch), nullptr, event))
-            throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
-                "Replica {} of the table at {} already exists, and its owner has connected again", identity.replica, identity.table_path);
+            return false;
         event->tryWait(std::min<UInt64>(1000, timeout_ms - elapsed_ms));
     }
+    return true;
 }
 
 void SharedMergeTreeSession::join(
@@ -442,6 +454,11 @@ void SharedMergeTreeSession::join(
 
     /// Before the request is sent, because its reply can be lost.
     own_epochs.insert(epoch);
+
+    fiu_do_on(FailPoints::smt_join_throw_before_request,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the request to join is sent");
+    });
 
     /// Otherwise the name would look connected as long as the session of this server lives, and nobody could take it.
     /// The request can have succeeded although `table->join` throws, so this begins before the call. It ends only when this
@@ -684,11 +701,11 @@ void SharedMergeTreeSession::removeUnconfirmedLivenessNode(
 }
 
 bool SharedMergeTreeSession::waitForDisconnect(
-    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const Stopwatch & watch,
-    const std::function<void()> & check_cancelled)
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const std::function<void()> & check_cancelled)
 {
     const auto timeout_ms = static_cast<UInt64>(keeper.getSessionTimeoutMS());
     auto event = std::make_shared<Poco::Event>();
+    Stopwatch watch;
     while (keeper.exists(table.activePath(epoch), nullptr, event))
     {
         check_cancelled();
@@ -707,6 +724,7 @@ bool SharedMergeTreeSession::removeMember(const String & replica, const std::fun
 
     const auto current = getJoined();
     std::optional<String> epoch;
+    size_t retries = 0;
     while (true)
     {
         check_cancelled();
@@ -732,6 +750,7 @@ bool SharedMergeTreeSession::removeMember(const String & replica, const std::fun
             case RemoveResult::Retry:
             case RemoveResult::NotFound:
                 /// Look again: either the name is gone, or it has another epoch.
+                pauseBeforeRetry(retries++, log, fmt::format("the replica {} of the table at {}", replica, identity.table_path));
                 continue;
             case RemoveResult::Active:
                 throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED, "Cannot drop the replica {} of the table at {}, because it is active", replica, identity.table_path);
@@ -756,7 +775,9 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
         return;
 
     auto keeper = getKeeper();
-    Stopwatch watch;
+    bool had_connection = false;
+    std::optional<Int32> inactive_cversion;
+    size_t retries = 0;
     while (true)
     {
         check_cancelled();
@@ -791,15 +812,32 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
         {
             /// After a restart, this process does not know its epoch, and the identity shows whose name it is. But a copy of
             /// this server has the same identity, and dropping the table here must not drop it there. The copy has the name
-            /// if this process had an epoch of its own, if the epoch is not the one of the first look, or if it stays connected.
-            if (!own_epochs.empty() || !mayTakeBack(epoch) || !waitForDisconnect(*keeper, *opened.table, epoch, watch, check_cancelled))
+            /// if the epoch is not the one of the first look, because a name never goes back to an earlier epoch, or if the
+            /// owner of the epoch lives. If the epoch was closed, nobody uses it.
+            bool is_copy = !mayTakeBack(epoch) || (opened.member_open && inactive_cversion && inactive_cversion != opened.member_cversion);
+            if (!is_copy && opened.member_open && !inactive_cversion)
+            {
+                if (opened.member_active)
+                {
+                    /// It can also be the session of this server from before the restart. That one expires and never comes back.
+                    is_copy = std::exchange(had_connection, true) || !waitForDisconnect(*keeper, *opened.table, epoch, check_cancelled);
+                    if (!is_copy)
+                        continue;
+                }
+                else
+                {
+                    is_copy = !staysInactive(*keeper, *opened.table, epoch, check_cancelled);
+                    inactive_cversion = opened.member_cversion;
+                }
+            }
+            if (is_copy)
             {
                 LOG_INFO(log, "Another process with the same UUIDs has the name {} at {}, with the epoch {}, so nothing in Keeper is changed",
                     identity.replica, identity.table_path, epoch);
                 return;
             }
             result = opened.table->dropReplica(
-                *keeper, identity.replica, owner, closeEntry(opened.table->newEpoch(), 0, epoch), DropAuthor::FreshEpoch);
+                *keeper, identity.replica, owner, closeEntry(opened.table->newEpoch(), 0, epoch), DropAuthor::FreshEpoch, inactive_cversion);
         }
 
         switch (result)
@@ -807,6 +845,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             case DropResult::NotOwner:
             case DropResult::Active:
             case DropResult::Retry:
+                pauseBeforeRetry(retries++, log, fmt::format("the replica {} of the table at {}", identity.replica, identity.table_path));
                 continue;
             case DropResult::Left:
                 LOG_INFO(log, "Replica {} has left the table at {}", identity.replica, identity.table_path);

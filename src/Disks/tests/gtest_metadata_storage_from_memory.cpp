@@ -301,6 +301,9 @@ TEST(MetadataStorageFromMemory, DirectoriesAndSubdirectoryListing)
     EXPECT_TRUE(storage->existsDirectory("empty.dir"));
     EXPECT_TRUE(storage->existsFileOrDirectory("empty.dir"));
     EXPECT_FALSE(storage->existsFile("empty.dir"));
+    EXPECT_NO_THROW(storage->getLastModified("empty.dir"));
+    EXPECT_NO_THROW(storage->getLastChanged("empty.dir"));
+    EXPECT_THROW(storage->getLastModified("missing.dir"), Exception);
 
     tx->createDirectory("sub.dir");
     tx->createMetadataFile("sub.dir/a.bin", singleObject("blobs/a", "sub.dir/a.bin", 1));

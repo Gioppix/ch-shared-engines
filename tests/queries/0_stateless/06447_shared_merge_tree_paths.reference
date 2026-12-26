@@ -29,8 +29,8 @@ has its data in the bucket
 1
 1	1
 1
--- without a connection, the name goes, and the table with the last one
-1
+-- it has tried to join in vain, and the name has no connection: the name goes, and the table with the last one
+1	1
 0
 -- the default path contains the UUID of the table
 0	1
