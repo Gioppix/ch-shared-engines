@@ -140,13 +140,11 @@ public:
 
     const Identity & getIdentity() const { return identity; }
 
-    /// Any session of this server, also if the replica has not joined.
-    zkutil::ZooKeeperPtr getKeeper() const;
-
 private:
     using OpenResult = SharedMergeTreeKeeper::OpenResult;
     using JoinMode = SharedMergeTreeKeeper::JoinMode;
 
+    zkutil::ZooKeeperPtr getKeeper() const;
     OpenResult open(zkutil::ZooKeeper & keeper) const;
 
     /// An attempt to create the table that did not succeed, or for which the reply was lost.

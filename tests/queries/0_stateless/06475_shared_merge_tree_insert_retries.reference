@@ -22,3 +22,20 @@
 3
 4
 5
+-- Keeper was restored from an older snapshot, so it proves nothing that the entry is missing
+(UNKNOWN_STATUS_OF_INSERT)
+1
+2
+3
+4
+5
+6
+-- the table is detached before the outcome is known
+(UNKNOWN_STATUS_OF_INSERT)
+1
+2
+3
+4
+5
+6
+7

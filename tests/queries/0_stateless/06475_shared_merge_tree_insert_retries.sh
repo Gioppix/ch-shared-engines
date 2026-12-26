@@ -147,3 +147,48 @@ sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 wait_until_writable t
 sql "SYSTEM SYNC REPLICA t"
 sql "SELECT k FROM t ORDER BY k"
+
+function get_last_entry()
+{
+    sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/t/log'"
+}
+
+function get_entry()
+{
+    sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/log' AND name = '$1'"
+}
+
+echo "-- Keeper was restored from an older snapshot, so it proves nothing that the entry is missing"
+earlier=$(get_last_entry)
+earlier_value=$(get_entry "$earlier")
+# Any other entry will do, but it must be a valid one.
+changed=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/t/log' ORDER BY name DESC LIMIT 1 OFFSET 1")
+start_insert_with_lost_reply smt_commit_write_zk_fail_after_op "INSERT INTO t VALUES (6)"
+last=$(get_last_entry)
+last_value=$(get_entry "$last")
+[[ $last != "$earlier" ]] || echo "there is no new entry"
+keeper "rm '$path/t/log/$last'; set '$path/t/log/$earlier' '$changed'"
+sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_resolve"
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+get_error
+wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%has lost writes%' FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
+keeper "set '$path/t/log/$earlier' '$earlier_value'; create '$path/t/log/$last' '$last_value'"
+wait_until_writable t
+sql "SYSTEM SYNC REPLICA t"
+sql "SELECT k FROM t ORDER BY k"
+
+echo "-- the table is detached before the outcome is known"
+start_insert_with_lost_reply smt_commit_write_zk_fail_after_op "INSERT INTO t VALUES (7)"
+sql "DETACH TABLE t" &
+detach=$!
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+wait $detach
+sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_resolve"
+get_error
+# The insert can hold the table for another moment after its client has the answer.
+for _ in {1..600}; do
+    [[ -z $(sql "ATTACH TABLE t") ]] && break
+    sleep 0.1
+done
+wait_until_writable t
+sql "SELECT k FROM t ORDER BY k"
