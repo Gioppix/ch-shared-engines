@@ -36,8 +36,11 @@ namespace MergeTreeSetting
 namespace
 {
 
+/// After that, a replica gives up the lease, so that the work spreads over the replicas.
+constexpr UInt64 max_round_ms = 60 * 1000;
 /// A round is much shorter, so a holder that keeps the same lease for that long hangs.
 constexpr UInt64 max_lease_ms = 3 * 60 * 1000;
+constexpr size_t tokens_in_one_step = 10 * zkutil::MULTI_BATCH_SIZE;
 
 }
 
@@ -231,15 +234,20 @@ bool SharedMergeTreeCleaner::removeOldTokens(const Joined & current)
         }
     });
 
-    const bool is_done = current.table->removeTokens(*current.keeper, current.epoch, *lease, old, [this] { checkStopped(); });
-    if (is_done)
+    const Stopwatch watch;
+    for (size_t start = 0; start < old.size(); start += tokens_in_one_step)
     {
-        LOG_DEBUG(log, "Removed {} old deduplication tokens", old.size());
+        if (watch.elapsedMilliseconds() >= max_round_ms)
+            return false;
+        const TokenNodes nodes(old.begin() + start, old.begin() + std::min(start + tokens_in_one_step, old.size()));
+        if (!current.table->removeTokens(*current.keeper, current.epoch, *lease, nodes, [this] { checkStopped(); }))
+            return false;
         std::lock_guard lock(mutex);
-        for (const auto & node : old)
+        for (const auto & node : nodes)
             tokens.remove(node);
     }
-    return is_done;
+    LOG_DEBUG(log, "Removed {} old deduplication tokens", old.size());
+    return true;
 }
 
 SharedMergeTreeCleaner::TokenNodes SharedMergeTreeCleaner::findExisting(const Joined & current, TokenNodes nodes)
