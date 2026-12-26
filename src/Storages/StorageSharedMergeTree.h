@@ -4,6 +4,7 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
@@ -133,6 +134,9 @@ public:
     bool waitForProcessingQueue(UInt64 max_wait_milliseconds, SyncReplicaMode sync_mode, std::unordered_set<String> source_replicas) override;
     PartitionIdToMaxBlock getMaxAddedBlocks() const override;
 
+    ActionLock getActionLock(StorageActionBlockType action_type) override;
+    void onActionLockRemove(StorageActionBlockType action_type) override;
+
     const TableZnodeInfo & getZooKeeperInfo() const { return zookeeper_info; }
 
     /// For `SYSTEM DROP REPLICA`. Returns false if there is no such replica.
@@ -191,6 +195,8 @@ private:
     std::mutex shutdown_mutex;
     std::atomic<bool> shutdown_called = false;
 
+    /// Declared first: the updater tells it about new deduplication tokens.
+    std::unique_ptr<SharedMergeTreeCleaner> cleaner;
     std::unique_ptr<SharedMergeTreePartsUpdater> updater;
     /// Declared last: its task calls the updater and `checkTable`.
     std::unique_ptr<SharedMergeTreeSession> session;

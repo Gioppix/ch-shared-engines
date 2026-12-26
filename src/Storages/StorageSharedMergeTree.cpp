@@ -50,6 +50,11 @@
 namespace DB
 {
 
+namespace ActionLocks
+{
+    extern const StorageActionBlockType Cleanup;
+}
+
 namespace ErrorCodes
 {
     extern const int ABORTED;
@@ -186,6 +191,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     initializeDirectoriesAndFormatVersion(relative_data_path_, /*attach=*/ true, /*date_column_name=*/ "");
     loadDataParts(/*skip_sanity_checks=*/ false, /*expected_parts=*/ {});
 
+    cleaner = std::make_unique<SharedMergeTreeCleaner>(*this, table_id_, getContext());
     updater = std::make_unique<SharedMergeTreePartsUpdater>(*this, table_id_, getContext());
     session = std::make_unique<SharedMergeTreeSession>(
         getContext(), table_id_, getIdentity(zookeeper_info, table_id_, getContext()),
@@ -374,6 +380,7 @@ void StorageSharedMergeTree::startup()
         return;
     }
 
+    cleaner->start();
     updater->start();
     session->start();
 }
@@ -383,6 +390,8 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
     std::lock_guard lock(shutdown_mutex);
     shutdown_called = true;
 
+    if (cleaner)
+        cleaner->stop();
     /// Afterwards nobody can ask any more, and the objects would stay. After the time limit no new question begins, but one that has
     /// begun can still take as long as Keeper needs.
     if (updater)
@@ -837,6 +846,19 @@ PartitionIdToMaxBlock StorageSharedMergeTree::getMaxAddedBlocks() const
         max_block = std::max(max_block, part.info.max_block);
     }
     return res;
+}
+
+ActionLock StorageSharedMergeTree::getActionLock(StorageActionBlockType action_type)
+{
+    if (action_type == ActionLocks::Cleanup)
+        return cleaner->getCleanupLock();
+    return {};
+}
+
+void StorageSharedMergeTree::onActionLockRemove(StorageActionBlockType action_type)
+{
+    if (action_type == ActionLocks::Cleanup)
+        cleaner->wakeup();
 }
 
 bool StorageSharedMergeTree::dropReplica(const String & replica, const QueryStatusPtr & query_status)
