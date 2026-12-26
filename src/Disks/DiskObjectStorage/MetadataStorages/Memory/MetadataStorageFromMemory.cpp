@@ -28,8 +28,8 @@ MetadataStorageFromMemory::MetadataStorageFromMemory(
 
 void MetadataStorageFromMemory::assertExists(const std::string & path) const
 {
-    if (!existsFile(path))
-        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "File `{}` doesn't exist", path);
+    if (!existsFileOrDirectory(path))
+        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "File or directory `{}` doesn't exist", path);
 }
 
 const std::string & MetadataStorageFromMemory::getPath() const
@@ -199,14 +199,14 @@ static bool isPathInsideDirectory(std::string_view path)
     }
 }
 
-void MetadataStorageFromMemory::mountDirectory(const std::string & path, const VectorWithMemoryTracking<MountedFile> & files)
+void MetadataStorageFromMemory::mountDirectory(const std::string & path, VectorWithMemoryTracking<MountedFile> files)
 {
     const auto directory_path = normalizePath(path);
 
     /// Built aside: a table can mount many large parts while queries read others.
     InMemoryDirectoryTree mounted;
     mounted.createDirectoryRecursive(directory_path);
-    for (const auto & file : files)
+    for (auto & file : files)
     {
         if (!isPathInsideDirectory(file.path))
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Invalid path `{}` of a file in directory `{}`", file.path, path);
@@ -218,10 +218,10 @@ void MetadataStorageFromMemory::mountDirectory(const std::string & path, const V
         const auto local_path = pathToGenericString(file_path);
 
         DiskObjectStorageMetadata record(compatible_key_prefix, local_path);
-        record.objects = file.objects;
+        record.objects = std::move(file.objects);
         for (auto & object : record.objects)
             object.local_path = local_path;
-        record.inline_data = file.inline_data;
+        record.inline_data = std::move(file.inline_data);
         record.ref_count = 1;
 
         mounted.createDirectoryRecursive(file_path.parent_path());
@@ -402,6 +402,10 @@ void MetadataStorageFromMemoryTransaction::moveDirectory(const std::string & pat
 
 void MetadataStorageFromMemoryTransaction::createHardLink(const std::string & path_from, const std::string & path_to)
 {
+    /// Otherwise this disk deletes its blobs, and it does not know how many files use one.
+    if (!storage.object_key_for_path)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Hard links need an owner of the blobs outside of the memory metadata storage");
+
     std::unique_lock lock(storage.metadata_mutex);
 
     auto * source = storage.tree.getMetadata(normalizePath(path_from));
@@ -418,7 +422,6 @@ void MetadataStorageFromMemoryTransaction::createHardLink(const std::string & pa
     record.ref_count = 1;
 
     putRecordUnlocked(path_to, std::move(record));
-    source->ref_count = std::max(source->ref_count, 1);
 }
 
 void MetadataStorageFromMemoryTransaction::setLastModified(const std::string & /*path*/, const Poco::Timestamp & /*timestamp*/)

@@ -13,6 +13,7 @@
 #include <Storages/System/StorageSystemReplicas.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageReplicatedMergeTree.h>
+#include <Storages/StorageSharedMergeTree.h>
 #include <Storages/VirtualColumnUtils.h>
 #include <Storages/System/StatusRequestsPool.h>
 #include <Interpreters/ProcessList.h>
@@ -198,8 +199,8 @@ std::map<String, std::map<String, StoragePtr>> ReadFromSystemReplicas::collectRe
         auto iterator = db.second->getTablesIterator(context, table_name_filter, /* skip_not_loaded */ false);
         for (; iterator->isValid(); iterator->next())
         {
-            auto table = castStorage<StorageReplicatedMergeTree>(iterator->table(), DeferredTable::Skip);
-            if (!table)
+            auto table = resolveStorageProxy(iterator->table());
+            if (!castStorage<StorageReplicatedMergeTree>(table, DeferredTable::Skip) && !castStorage<StorageSharedMergeTree>(table, DeferredTable::Skip))
                 continue;
             if (check_access_for_tables && !access->isGranted(AccessType::SHOW_TABLES, db.first, iterator->name()))
                 continue;

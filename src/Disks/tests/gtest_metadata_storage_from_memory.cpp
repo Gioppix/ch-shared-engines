@@ -32,6 +32,13 @@ std::shared_ptr<MetadataStorageFromMemory> makeWritableStorage()
         "/", createObjectStorageKeyGeneratorByPrefix("test-prefix/"));
 }
 
+/// The caller chooses the keys and owns the blobs.
+std::shared_ptr<MetadataStorageFromMemory> makeStorageWithExternalOwner()
+{
+    return std::make_shared<MetadataStorageFromMemory>(
+        "/", nullptr, [](const std::string & path) { return ObjectStorageKey::createAsAbsolute("blobs/" + path); });
+}
+
 StoredObjects singleObject(const String & remote_path, const String & local_path, uint64_t bytes_size)
 {
     return {StoredObject(remote_path, local_path, bytes_size)};
@@ -294,6 +301,9 @@ TEST(MetadataStorageFromMemory, DirectoriesAndSubdirectoryListing)
     EXPECT_TRUE(storage->existsDirectory("empty.dir"));
     EXPECT_TRUE(storage->existsFileOrDirectory("empty.dir"));
     EXPECT_FALSE(storage->existsFile("empty.dir"));
+    EXPECT_NO_THROW(storage->getLastModified("empty.dir"));
+    EXPECT_NO_THROW(storage->getLastChanged("empty.dir"));
+    EXPECT_THROW(storage->getLastModified("missing.dir"), Exception);
 
     tx->createDirectory("sub.dir");
     tx->createMetadataFile("sub.dir/a.bin", singleObject("blobs/a", "sub.dir/a.bin", 1));
@@ -423,7 +433,7 @@ TEST(MetadataStorageFromMemory, TransientBuildStateDetection)
 
 TEST(MetadataStorageFromMemory, HardLinkedBlobIsNeverReleased)
 {
-    auto storage = makeWritableStorage();
+    auto storage = makeStorageWithExternalOwner();
     auto tx = storage->createTransaction();
 
     tx->createMetadataFile("a.bin", singleObject("blobs/x", "a.bin", 3));
@@ -446,7 +456,7 @@ TEST(MetadataStorageFromMemory, HardLinkedBlobIsNeverReleased)
 
 TEST(MetadataStorageFromMemory, HardLinkCopiesInlineData)
 {
-    auto storage = makeWritableStorage();
+    auto storage = makeStorageWithExternalOwner();
     auto tx = storage->createTransaction();
 
     tx->writeInlineDataToFile("a.txt", "content");
@@ -457,7 +467,7 @@ TEST(MetadataStorageFromMemory, HardLinkCopiesInlineData)
 
 TEST(MetadataStorageFromMemory, HardLinkValidatesPaths)
 {
-    auto storage = makeWritableStorage();
+    auto storage = makeStorageWithExternalOwner();
     auto tx = storage->createTransaction();
 
     tx->createMetadataFile("a.bin", singleObject("blobs/a", "a.bin", 1));
@@ -467,9 +477,16 @@ TEST(MetadataStorageFromMemory, HardLinkValidatesPaths)
     EXPECT_THROW(tx->createHardLink("a.bin", "b.bin"), Exception);
     EXPECT_THROW(tx->createHardLink("a.bin", "missing_directory/c.bin"), Exception);
 
-    /// A failed link does not mark the source as shared.
-    EXPECT_FALSE(storage->hasTransientBuildState());
     EXPECT_EQ(storage->getStorageObjects("b.bin").at(0).remote_path, "blobs/b");
+
+    /// A storage that deletes its blobs itself cannot share them.
+    auto owner = makeWritableStorage();
+    auto owner_tx = owner->createTransaction();
+    owner_tx->createMetadataFile("a.bin", singleObject("blobs/a", "a.bin", 1));
+    EXPECT_THROW(owner_tx->createHardLink("a.bin", "b.bin"), Exception);
+    EXPECT_FALSE(owner->existsFile("b.bin"));
+    owner_tx->unlinkFile("a.bin", /*if_exists=*/false, /*should_remove_objects=*/true);
+    EXPECT_EQ(takePendingOwnRemovals(owner_tx), std::vector<String>{"blobs/a"});
 }
 
 TEST(MetadataStorageFromMemory, MountedDirectoryNeverReleasesBlobs)
@@ -529,6 +546,16 @@ TEST(MetadataStorageFromMemory, FailedMountLeavesNothing)
     contradictory.front().inline_data = "42";
     EXPECT_THROW(storage->mountDirectory("other", contradictory), Exception);
     EXPECT_FALSE(storage->existsDirectory("other"));
+
+    /// A file cannot be a directory of another file, whatever the order.
+    for (const auto & paths : std::vector<std::vector<std::string>>{{"a", "a/b"}, {"a/b", "a"}})
+    {
+        VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> nested;
+        for (const auto & path : paths)
+            nested.push_back({.path = path, .objects = singleObject("blobs/2", "", 10), .inline_data = {}});
+        EXPECT_THROW(storage->mountDirectory("other", nested), Exception);
+        EXPECT_FALSE(storage->existsDirectory("other"));
+    }
 
     /// Not a file inside the directory, or not under the name that it is listed with.
     for (const auto * path : {"", ".", "...", "/x", "a/", "a//x", "a/./x", "..", "../x", "a/../../x"})

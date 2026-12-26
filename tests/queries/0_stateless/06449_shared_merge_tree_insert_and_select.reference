@@ -1,0 +1,59 @@
+-- one replica reads what the other one has inserted
+0	334	166833	1
+1	333	166167	1
+2	333	166500	1
+500
+1000
+333
+-- both replicas insert, and each one reads its own rows at once
+1001	5000
+1002	6000
+-- the other replica reads them without a sync
+1002	6000
+1003
+-- the parts of both are the same objects
+0_0_0_0	334	2	1	1	Packed
+0_1_1_0	1	2	1	1	Packed
+0_2_2_0	1	2	1	1	Packed
+1_0_0_0	333	2	1	1	Packed
+1_1_1_0	1	2	1	1	Packed
+2_0_0_0	333	2	1	1	Packed
+r1	1003	1
+r2	1003	1
+r1	0	0	7
+r2	0	0	7
+-- a replica that joins later, and one that starts again
+1003	517500
+1003	517500
+1004	525500
+-- a replica that is dropped takes nothing with it
+1004	525500
+-- many parts, and several of one insert
+30
+3000	4498500	3000
+30	29	1
+-- engines that combine rows
+1	2	new
+2	2	newer
+3
+all_0_0_1
+all_1_1_1
+1	15
+2	20
+-- what else a part can contain
+100	4950	66	5	295	4950	1
+0	20	950
+1	20	970
+2	20	990
+3	20	1010
+4	20	1030
+(202601,0)	16	Wide	Packed
+(202601,1)	15	Wide	Packed
+(202602,0)	14	Wide	Packed
+(202602,1)	14	Wide	Packed
+(202603,0)	15	Wide	Packed
+(202603,1)	16	Wide	Packed
+(202604,0)	5	Wide	Packed
+(202604,1)	5	Wide	Packed
+1
+1

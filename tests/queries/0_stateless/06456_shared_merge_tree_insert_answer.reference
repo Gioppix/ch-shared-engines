@@ -1,0 +1,6 @@
+-- the insert is committed
+1
+-- the reply of Keeper is lost, and Keeper cannot be asked
+(UNKNOWN_STATUS_OF_INSERT)
+1
+2

@@ -1,0 +1,59 @@
+-- a node with foreign children, and one without children
+It has 2 children: 'child', 'tree'. Of these, 'child' are empty and can be left over from the path of a dropped table. If nobody uses them, remove them one by one, not recursively
+0
+-- a table inside a table or inside the registry
+(BAD_ARGUMENTS)
+(BAD_ARGUMENTS)
+(BAD_ARGUMENTS)
+0
+-- a replica whose disk stores the data somewhere else
+has its data in the bucket
+-- the object that identifies the table differs from Keeper in one field
+0
+1	1
+(CORRUPTED_DATA)
+0
+1	1
+(CORRUPTED_DATA)
+0
+1	1
+(CORRUPTED_DATA)
+0	1	1
+-- ReplicatedMergeTree and its statements do not touch the table
+(REPLICA_ALREADY_EXISTS)
+(TABLE_WAS_NOT_DROPPED)
+(BAD_ARGUMENTS)
+(BAD_ARGUMENTS)
+0	1	1
+-- a table that has not joined is dropped, and the name has a connection: it stays
+1
+1	1
+1
+-- it has tried to join in vain, and the name has no connection: the name goes, and the table with the last one
+1	1
+0
+-- the default path contains the UUID of the table
+0	1
+-- CREATE fails after the epoch was created, and is repeated
+(FAULT_INJECTED)
+0
+1
+0
+0	1	1
+-- CREATE fails after the epoch was created, but before the replica knows about it
+(FAULT_INJECTED)
+1
+0
+0	1	1
+-- CREATE finishes an interrupted drop
+0	1	1
+-- and the interrupted DROP does not touch the new table
+0	1	1
+-- DROP is interrupted after the table was dropped in Keeper, and goes on by itself
+0
+-- a database without UUIDs
+(BAD_ARGUMENTS)
+(BAD_ARGUMENTS)
+0
+-- nothing is left in Keeper
+0
