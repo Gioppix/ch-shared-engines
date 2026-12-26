@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 
 #include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Storages/MergeTree/Compaction/PartProperties.h>
@@ -12,6 +13,35 @@ namespace DB::SharedMergeTree
 {
 namespace
 {
+
+/// Runs a hook once, right before the contents of listed jobs are read.
+class HookedKeeper final : public Coordination::TestKeeper
+{
+public:
+    using TestKeeper::TestKeeper;
+
+    std::function<void()> before_job_contents;
+
+    void multi(const Coordination::Requests & requests, Coordination::MultiCallback callback) override
+    {
+        runHook(requests);
+        TestKeeper::multi(requests, std::move(callback));
+    }
+
+    void multi(std::span<const Coordination::RequestPtr> requests, Coordination::MultiCallback callback) override
+    {
+        runHook(requests);
+        TestKeeper::multi(requests, std::move(callback));
+    }
+
+private:
+    void runHook(std::span<const Coordination::RequestPtr> requests)
+    {
+        const auto * get = requests.empty() ? nullptr : dynamic_cast<const Coordination::GetRequest *>(requests.front().get());
+        if (before_job_contents && get && get->path.contains("/jobs/"))
+            std::exchange(before_job_contents, {})();
+    }
+};
 
 /// Two replicas on one test keeper, which has no separate sessions. The end of a session is simulated by removing nodes.
 class SharedMergeTreeJobsTest : public ::testing::Test
@@ -27,11 +57,11 @@ protected:
         UInt64 fences = 1;
     };
 
-    static zkutil::ZooKeeper::Ptr makeKeeper()
+    zkutil::ZooKeeper::Ptr makeKeeper()
     {
-        zkutil::ZooKeeperArgs args;
-        args.implementation = "testkeeper";
-        return zkutil::ZooKeeper::createWithoutKillingPreviousSessions(args);
+        auto impl = std::make_unique<HookedKeeper>(zkutil::ZooKeeperArgs{});
+        hooked = impl.get();
+        return zkutil::ZooKeeper::createWithoutKillingPreviousSessions(std::unique_ptr<Coordination::IKeeper>(std::move(impl)));
     }
 
     static Member makeMember(const String & name, char digit)
@@ -42,6 +72,8 @@ protected:
         return result;
     }
 
+    /// Owned by `zk`.
+    HookedKeeper * hooked = nullptr;
     zkutil::ZooKeeper::Ptr zk = makeKeeper();
     RootID root = SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", String(32, 'b'));
     SharedMergeTreeKeeper::Creation creation = SharedMergeTreeKeeper::reserveIncarnation(*zk, "/smt", root.root_id);
@@ -286,6 +318,24 @@ TEST_F(SharedMergeTreeJobsTest, TargetOfAnEndedJobIntersectsALivePart)
     EXPECT_FALSE(canUse(*predicate, "all_2_3_1"));
     EXPECT_FALSE(assign(first, *predicate, makeJob(first, {parts[0], parts[1]}, "all_0_1_1")));
     EXPECT_TRUE(canMerge(*read(), parts[1], "all_2_3_1"));
+}
+
+TEST_F(SharedMergeTreeJobsTest, JobCommittedBeforeItsContentIsRead)
+{
+    const Strings parts{insert(), insert(), insert()};
+    const auto job = makeJob(second, {parts[0], parts[1]}, "all_0_1_1");
+    auto assignment = assign(second, *read(), job);
+    ASSERT_TRUE(assignment);
+
+    hooked->before_job_contents = [&] { commitMerge(second, *assignment, job); };
+    auto predicate = read();
+    ASSERT_FALSE(hooked->before_job_contents);
+    EXPECT_TRUE(predicate->getPartition("all").jobs.empty());
+    /// The log is applied after the contents were read, so the result of the job is known.
+    EXPECT_FALSE(canUse(*predicate, parts[0]));
+    EXPECT_FALSE(canUse(*predicate, parts[1]));
+    EXPECT_FALSE(canUse(*predicate, "all_0_1_1"));
+    EXPECT_TRUE(canUse(*predicate, parts[2]));
 }
 
 TEST_F(SharedMergeTreeJobsTest, LostReplyLeavesNoJob)
