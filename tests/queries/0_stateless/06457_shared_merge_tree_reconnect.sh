@@ -43,7 +43,8 @@ function expect()
 
 function wait_for()
 {
-    for _ in {1..600}; do
+    local end=$((SECONDS + 120))
+    while ((SECONDS < end)); do
         [[ $(sql "$1") == 1 ]] && return
         sleep 0.1
     done
@@ -67,7 +68,8 @@ function reconnect()
 function sync()
 {
     local output
-    for _ in {1..600}; do
+    local end=$((SECONDS + 120))
+    while ((SECONDS < end)); do
         output=$(sql "SYSTEM SYNC REPLICA t") && return
         sleep 0.1
     done

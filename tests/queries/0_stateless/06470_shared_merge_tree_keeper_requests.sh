@@ -38,7 +38,8 @@ before=$(count_requests)
 for ((k = 1; k <= inserts; ++k)); do
     sql "INSERT INTO t1 VALUES ($k)"
     # A query does not send requests. Without waiting, the other replica would read several entries at once.
-    for _ in {1..600}; do
+    end=$((SECONDS + 120))
+    while ((SECONDS < end)); do
         [[ $(sql "SELECT count() FROM t2") == $((k + 1)) ]] && break
         sleep 0.1
     done

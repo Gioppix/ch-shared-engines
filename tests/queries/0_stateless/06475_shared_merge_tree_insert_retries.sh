@@ -47,7 +47,8 @@ function expect()
 
 function wait_for()
 {
-    for _ in {1..600}; do
+    local end=$((SECONDS + 120))
+    while ((SECONDS < end)); do
         [[ $(sql "$1") == 1 ]] && return
         sleep 0.1
     done
@@ -63,7 +64,8 @@ function wait_until_writable()
 function sync()
 {
     local output
-    for _ in {1..600}; do
+    local end=$((SECONDS + 120))
+    while ((SECONDS < end)); do
         output=$(sql "SYSTEM SYNC REPLICA $1") && return
         sleep 0.1
     done
@@ -199,7 +201,8 @@ sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_resolve"
 get_error
 # The insert can hold the table for another moment after its client has the answer. The first `ATTACH` after that also destroys the
 # detached table, which warns that the outcome of a commit is still unknown.
-for _ in {1..600}; do
+end=$((SECONDS + 120))
+while ((SECONDS < end)); do
     sql "ATTACH TABLE t" > /dev/null && break
     sleep 0.1
 done
