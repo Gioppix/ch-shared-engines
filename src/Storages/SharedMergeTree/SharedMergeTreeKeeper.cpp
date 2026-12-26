@@ -40,15 +40,11 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_join_throw_before_confirmation[];
     extern const char smt_commit_write_zk_fail_before_op[];
     extern const char smt_commit_write_zk_fail_after_op[];
     extern const char smt_commit_merge_mutate_zk_fail_before_op[];
     extern const char smt_commit_merge_mutate_zk_fail_after_op[];
-}
-
-namespace FailPoints
-{
-    extern const char smt_join_throw_before_confirmation[];
 }
 
 using namespace SharedMergeTree;
