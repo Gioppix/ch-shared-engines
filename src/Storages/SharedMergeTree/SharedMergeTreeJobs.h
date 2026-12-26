@@ -1,0 +1,76 @@
+#pragma once
+
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+
+#include <memory>
+
+
+namespace DB
+{
+
+/// The merges and part mutations that replicas have assigned to themselves.
+///
+/// A job is an ephemeral node under `jobs/<partition>`. It is also the fence of the commit that ends it. Jobs only
+/// keep two replicas from doing the same work. The data is protected by the commit, which removes its exact inputs,
+/// and by `SharedMergeTreeMergePredicate`, which proves that no block can appear inside a merged range.
+class SharedMergeTreeJobs
+{
+public:
+    struct ListedJob
+    {
+        String fence_id;
+        SharedMergeTree::Job job;
+    };
+
+    /// One partition at one moment, except that a job which ended right after that moment is left out.
+    struct PartitionState
+    {
+        String partition;
+        /// Each assignment raises it, so an assignment that is based on an older state fails.
+        Int32 version = 0;
+        VectorWithMemoryTracking<ListedJob> jobs;
+        CommittingBlocksSet committing_blocks;
+    };
+
+    /// An assigned job. The destructor gives it up, unless a commit has taken it over.
+    class Assignment
+    {
+    public:
+        Assignment(const Assignment &) = delete;
+        Assignment & operator=(const Assignment &) = delete;
+        ~Assignment() noexcept;
+
+        const String & fencePath() const { return fence; }
+
+        /// From now on the caller is responsible for the node, usually as the fence of a commit.
+        String handOver();
+
+    private:
+        friend class SharedMergeTreeJobs;
+        Assignment(std::shared_ptr<ZooKeeperWithFaultInjection> client_, String fence_);
+
+        std::shared_ptr<ZooKeeperWithFaultInjection> client;
+        const String fence;
+        bool owned = false;
+    };
+
+    explicit SharedMergeTreeJobs(std::shared_ptr<const SharedMergeTreeKeeper> table_);
+
+    /// Partitions without any block number are left out. A job that cannot be parsed is an exception and never
+    /// counts as absent, because its inputs would look free.
+    VectorWithMemoryTracking<PartitionState> read(zkutil::ZooKeeper & keeper, const Strings & partitions) const;
+
+    /// Returns nullptr if another job was assigned in the partition after `state` was read. After an exception
+    /// nothing stays assigned: a node that was created without a reply disappears together with its session.
+    std::unique_ptr<Assignment> tryAssign(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client,
+        const SharedMergeTreeKeeper::JoinedEpoch & joined,
+        const PartitionState & state,
+        const SharedMergeTree::AttemptID & fence,
+        const SharedMergeTree::Job & job) const;
+
+private:
+    const std::shared_ptr<const SharedMergeTreeKeeper> table;
+};
+
+}

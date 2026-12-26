@@ -1,0 +1,368 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
+
+#include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Storages/MergeTree/Compaction/PartProperties.h>
+
+#include <gtest/gtest.h>
+
+
+namespace DB::SharedMergeTree
+{
+namespace
+{
+
+/// Two replicas on one test keeper, which has no separate sessions. The end of a session is simulated by removing nodes.
+class SharedMergeTreeJobsTest : public ::testing::Test
+{
+protected:
+    struct Member
+    {
+        Replica owner;
+        Epoch record;
+        SharedMergeTreeKeeper::JoinedEpoch joined{};
+        UInt64 inserts = 0;
+        UInt64 merges = 0;
+        UInt64 fences = 1;
+    };
+
+    static zkutil::ZooKeeper::Ptr makeKeeper()
+    {
+        zkutil::ZooKeeperArgs args;
+        args.implementation = "testkeeper";
+        return zkutil::ZooKeeper::createWithoutKillingPreviousSessions(args);
+    }
+
+    static Member makeMember(const String & name, char digit)
+    {
+        Member result;
+        result.owner = {String(32, digit), String(32, digit), String(32, digit), {}};
+        result.record = {name, result.owner.server, "localhost", 1, {}, 1, {}};
+        return result;
+    }
+
+    zkutil::ZooKeeper::Ptr zk = makeKeeper();
+    RootID root = SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", String(32, 'b'));
+    SharedMergeTreeKeeper::Creation creation = SharedMergeTreeKeeper::reserveIncarnation(*zk, "/smt", root.root_id);
+    TableMarker marker{creation.incarnation(), "/smt", root.root_id, 16, {}};
+    RegistryEntry registry{"/t", marker.incarnation, marker.root_id, "s3", "https://example.com", "test", "data/", 16, {}};
+    std::shared_ptr<const SharedMergeTreeKeeper> table = std::make_shared<SharedMergeTreeKeeper>(marker, registry);
+    SharedMergeTreeJobs jobs{table};
+    ZooKeeperWithFaultInjectionPtr client = std::make_shared<ZooKeeperWithFaultInjection>(zk);
+    Member first = makeMember("r1", 'c');
+    Member second = makeMember("r2", 'd');
+
+    static LogEntry makeEntry(const Member & member, const String & type, char kind, UInt64 counter)
+    {
+        LogEntry result;
+        result.type = type;
+        result.epoch = member.owner.epoch;
+        result.id = AttemptID{member.owner.epoch, kind, counter}.toString();
+        result.replica = member.record.replica;
+        result.created = 1;
+        return result;
+    }
+
+    void addPart(LogEntry & entry, const String & name) const
+    {
+        auto & part = entry.added.emplace_back().part;
+        part.name = name;
+        part.uid = entry.id;
+        part.checksum = String(32, 'A');
+        part.storage = "packed";
+        part.metadata_end = 10;
+        part.index_end = 20;
+        part.own_blobs = 1;
+        part.own_bytes = 100;
+        part.blobs.push_back({AttemptID::parse(entry.id).blobKey(marker.incarnation, marker.shards, 0), 100, "data.packed"});
+    }
+
+    void SetUp() override
+    {
+        auto create = makeEntry(first, "create", 'f', 0);
+        create.epoch = String(32, '9');
+        create.id = AttemptID{create.epoch, 'f', 0}.toString();
+        create.metadata = "metadata";
+        create.columns = "columns";
+        create.metadata_version = 0;
+        table->createTable(*zk, create, creation);
+        for (auto * member : {&first, &second})
+            member->joined = table->join(*zk, member->owner, member->record, SharedMergeTreeKeeper::JoinMode::Create);
+    }
+
+    auto allocate(const String & partition = "all") { return table->allocateInsert(client, first.joined, partition); }
+
+    String commit(SharedMergeTreeKeeper::Insert & insert)
+    {
+        auto entry = makeEntry(first, "insert", 'i', first.inserts++);
+        const auto name = fmt::format("all_{}_{}_0", insert.blockNumber(), insert.blockNumber());
+        addPart(entry, name);
+        insert.commit(entry, 0);
+        return name;
+    }
+
+    String insert() { return commit(*allocate()); }
+
+    static Job makeJob(Member & member, const Strings & inputs, const String & target)
+    {
+        return {"merge", AttemptID{member.owner.epoch, 'm', member.merges++}.toString(), target, {inputs.begin(), inputs.end()}, 1, {}};
+    }
+
+    std::unique_ptr<SharedMergeTreeJobs::Assignment> assign(
+        Member & member, const SharedMergeTreeMergePredicate & predicate, const Job & job, ZooKeeperWithFaultInjectionPtr with = nullptr)
+    {
+        return jobs.tryAssign(
+            with ? with : client, member.joined, predicate.getPartition("all"), {member.owner.epoch, 'f', member.fences++}, job);
+    }
+
+    /// Stands in for the commit of a merge, which is not part of this class.
+    void commitMerge(const Member & member, SharedMergeTreeJobs::Assignment & assignment, const Job & job)
+    {
+        auto entry = makeEntry(member, "merge", 'm', AttemptID::parse(job.uid).counter);
+        addPart(entry, job.target);
+        Coordination::Requests ops{table->checkEpoch(member.joined), zkutil::makeRemoveRequest(assignment.handOver(), -1)};
+        for (const auto & input : job.inputs)
+        {
+            const auto path = table->partsPath() + "/" + input;
+            const RemovedPart & removed = entry.removed.emplace_back(parseRecord<PartRecord>(zk->get(path)));
+            ops.push_back(zkutil::makeRemoveRequest(path, -1));
+            ASSERT_EQ(removed.name, input);
+        }
+        ops.push_back(zkutil::makeCreateRequest(
+            table->partsPath() + "/" + job.target, serializeRecord(entry.added.front().part), zkutil::CreateMode::Persistent));
+        ops.push_back(zkutil::makeCreateRequest(table->logPath() + "/log-", serializeRecord(entry), zkutil::CreateMode::PersistentSequential));
+        zk->multi(ops);
+    }
+
+    /// The live set is what the log says, never a list of `parts`.
+    ActiveDataPartSet foldLog(zkutil::ZooKeeper & keeper) const
+    {
+        ActiveDataPartSet result;
+        String data;
+        for (Int64 sequence = 0; keeper.tryGet(table->logPath(sequence), data); ++sequence)
+        {
+            const auto entry = parseRecord<LogEntry>(data);
+            for (const auto & removed : entry.removed)
+                EXPECT_TRUE(result.remove(removed.name)) << removed.name;
+            for (const auto & added : entry.added)
+                EXPECT_TRUE(result.add(added.part.name)) << added.part.name;
+        }
+        return result;
+    }
+
+    using Hook = std::function<void()>;
+
+    /// The hooks run between the steps, where other replicas can act.
+    std::unique_ptr<SharedMergeTreeMergePredicate> read(
+        const Hook & after_before = {}, const Hook & before_now = {}, const Strings & partitions = {"all"})
+    {
+        size_t calls = 0;
+        auto apply_log = [&](zkutil::ZooKeeper & keeper, const Strings &)
+        {
+            const bool is_first = calls++ == 0;
+            if (!is_first && before_now)
+                before_now();
+            auto parts = foldLog(keeper);
+            if (is_first && after_before)
+                after_before();
+            return parts;
+        };
+        return std::make_unique<SharedMergeTreeMergePredicate>(*zk, jobs, apply_log, partitions);
+    }
+
+    static MergeTreePartInfo info(const String & name)
+    {
+        return MergeTreePartInfo::fromPartName(name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
+    }
+
+    static bool canUse(const SharedMergeTreeMergePredicate & predicate, const String & name)
+    {
+        return predicate.canUsePartInMerges(name, info(name)).has_value();
+    }
+
+    static bool canMerge(const SharedMergeTreeMergePredicate & predicate, const String & left, const String & right)
+    {
+        return predicate.canMergeParts({.name = left, .info = info(left)}, {.name = right, .info = info(right)}).has_value();
+    }
+
+    Strings listJobs() const { return zk->getChildren(table->jobsPath("all")); }
+};
+
+TEST_F(SharedMergeTreeJobsTest, OnlyOneOfTwoOverlappingAssignments)
+{
+    const Strings parts{insert(), insert(), insert()};
+    auto left = read();
+    auto right = read();
+    ASSERT_TRUE(canMerge(*left, parts[0], parts[1]));
+    ASSERT_TRUE(canMerge(*right, parts[1], parts[2]));
+
+    auto winner = assign(first, *left, makeJob(first, {parts[0], parts[1]}, "all_0_1_1"));
+    ASSERT_TRUE(winner);
+    EXPECT_FALSE(assign(second, *right, makeJob(second, {parts[1], parts[2]}, "all_1_2_1")));
+    EXPECT_EQ(listJobs().size(), 1);
+
+    auto next = read();
+    EXPECT_FALSE(canUse(*next, parts[0]));
+    EXPECT_FALSE(canUse(*next, parts[1]));
+    EXPECT_TRUE(canUse(*next, parts[2]));
+
+    winner.reset();
+    EXPECT_TRUE(listJobs().empty());
+    EXPECT_TRUE(canUse(*read(), parts[1]));
+}
+
+TEST_F(SharedMergeTreeJobsTest, OpenBlockInGap)
+{
+    const auto left = insert();
+    auto open = allocate();
+    const auto right = insert();
+    EXPECT_FALSE(canMerge(*read(), left, right));
+
+    /// Committed between the reads of the blocks and of the log.
+    String middle;
+    auto predicate = read({}, [&] { middle = commit(*open); });
+    EXPECT_FALSE(canMerge(*predicate, left, right));
+
+    predicate = read();
+    EXPECT_FALSE(canMerge(*predicate, left, right));
+    EXPECT_TRUE(canMerge(*predicate, left, middle));
+    EXPECT_TRUE(canMerge(*predicate, middle, right));
+}
+
+TEST_F(SharedMergeTreeJobsTest, BlockCommittedBeforeTheFencesAreRead)
+{
+    const auto left = insert();
+    auto open = allocate();
+    const auto right = insert();
+    /// The block is in no list of open blocks. Only the second read of the log shows its part.
+    auto predicate = read([&] { commit(*open); });
+    EXPECT_TRUE(predicate->getPartition("all").committing_blocks.empty());
+    EXPECT_FALSE(canMerge(*predicate, left, right));
+}
+
+TEST_F(SharedMergeTreeJobsTest, PartsNewerThanTheFencesAreNoCandidates)
+{
+    const auto left = insert();
+    std::unique_ptr<SharedMergeTreeKeeper::Insert> open;
+    String right;
+    auto predicate = read({}, [&]
+    {
+        open = allocate();
+        right = insert();
+    });
+    /// The open block between them is unknown, so the new part must not be used.
+    EXPECT_TRUE(predicate->getPartition("all").committing_blocks.empty());
+    EXPECT_FALSE(predicate->getLiveParts().getContainingPart(right).empty());
+    EXPECT_TRUE(canUse(*predicate, left));
+    EXPECT_FALSE(canUse(*predicate, right));
+}
+
+TEST_F(SharedMergeTreeJobsTest, ReleasedBlockLeavesAFreeGap)
+{
+    const auto left = insert();
+    allocate();
+    const auto right = insert();
+    EXPECT_TRUE(canMerge(*read(), left, right));
+}
+
+TEST_F(SharedMergeTreeJobsTest, TargetOfAnEndedJobIntersectsALivePart)
+{
+    const Strings parts{insert(), insert(), insert(), insert()};
+    auto lost = assign(first, *read(), makeJob(first, {parts[0], parts[1], parts[2]}, "all_0_2_1"));
+    ASSERT_TRUE(lost);
+
+    std::unique_ptr<SharedMergeTreeMergePredicate> predicate;
+    ASSERT_NO_THROW(predicate = read({}, [&]
+    {
+        lost.reset();
+        const auto job = makeJob(second, {parts[2], parts[3]}, "all_2_3_1");
+        auto assignment = assign(second, *read(), job);
+        ASSERT_TRUE(assignment);
+        commitMerge(second, *assignment, job);
+    }));
+
+    EXPECT_FALSE(canUse(*predicate, parts[0]));
+    EXPECT_FALSE(canUse(*predicate, "all_2_3_1"));
+    EXPECT_FALSE(assign(first, *predicate, makeJob(first, {parts[0], parts[1]}, "all_0_1_1")));
+    EXPECT_TRUE(canMerge(*read(), parts[1], "all_2_3_1"));
+}
+
+TEST_F(SharedMergeTreeJobsTest, LostReplyLeavesNoJob)
+{
+    const Strings parts{insert(), insert()};
+    auto predicate = read();
+    auto faulty = std::make_shared<ZooKeeperWithFaultInjection>(zk, 0.0, 1, "test", nullptr);
+    faulty->forceFailureAfterOperation();
+    EXPECT_THROW(assign(first, *predicate, makeJob(first, parts, "all_0_1_1"), faulty), Coordination::Exception);
+    EXPECT_TRUE(listJobs().empty());
+
+    /// The version was raised, so the assignment has to start from new reads.
+    EXPECT_FALSE(assign(first, *predicate, makeJob(first, parts, "all_0_1_1")));
+    EXPECT_TRUE(assign(first, *read(), makeJob(first, parts, "all_0_1_1")));
+}
+
+TEST_F(SharedMergeTreeJobsTest, HandedOverJobStays)
+{
+    const Strings parts{insert(), insert()};
+    auto assignment = assign(first, *read(), makeJob(first, parts, "all_0_1_1"));
+    const auto path = assignment->handOver();
+    EXPECT_EQ(path, assignment->fencePath());
+    assignment.reset();
+    EXPECT_TRUE(zk->exists(path));
+}
+
+TEST_F(SharedMergeTreeJobsTest, BlockNumbersIncludeTheBase)
+{
+    zk->create(table->blockNumbersPath("all"), serializeRecord(BlockNumbers{100, {}, {}}), zkutil::CreateMode::Persistent);
+    zk->create(table->jobsPath("all"), "", zkutil::CreateMode::Persistent);
+    const auto left = insert();
+    ASSERT_EQ(left, "all_100_100_0");
+    auto open = allocate();
+    const auto right = insert();
+    auto predicate = read();
+    EXPECT_EQ(predicate->getPartition("all").committing_blocks.begin()->number, 101);
+    EXPECT_FALSE(canMerge(*predicate, left, right));
+}
+
+TEST_F(SharedMergeTreeJobsTest, OnlyTheOpenEpochCanAssign)
+{
+    const Strings parts{insert(), insert()};
+    auto predicate = read();
+    auto recreated = second;
+    ++recreated.joined.epoch_czxid;
+    EXPECT_THROW(assign(recreated, *predicate, makeJob(second, parts, "all_0_1_1")), zkutil::KeeperMultiException);
+
+    zk->removeRecursive(table->epochPath(second.owner.epoch));
+    EXPECT_THROW(assign(second, *predicate, makeJob(second, parts, "all_0_1_1")), zkutil::KeeperMultiException);
+    EXPECT_TRUE(listJobs().empty());
+    EXPECT_TRUE(assign(first, *predicate, makeJob(first, parts, "all_0_1_1")));
+}
+
+TEST_F(SharedMergeTreeJobsTest, UnreadableJobIsNotFree)
+{
+    insert();
+    const auto path = table->jobsPath("all") + "/" + AttemptID{second.owner.epoch, 'f', 7}.toString();
+    zk->create(path, "format version: 2\n", zkutil::CreateMode::Ephemeral);
+    EXPECT_THROW(read(), Exception);
+    zk->remove(path);
+    EXPECT_NO_THROW(read());
+    zk->create(table->jobsPath("all") + "/unknown", "", zkutil::CreateMode::Ephemeral);
+    EXPECT_THROW(read(), Exception);
+}
+
+TEST_F(SharedMergeTreeJobsTest, PartitionWithoutNodes)
+{
+    const auto part = insert();
+    auto predicate = read({}, {}, {"all", "other"});
+    EXPECT_TRUE(canUse(*predicate, part));
+    EXPECT_FALSE(canUse(*predicate, "other_0_0_0"));
+
+    zk->remove(table->jobsPath("all"));
+    EXPECT_THROW(read(), Exception);
+    zk->remove(table->blockNumbersPath("all"));
+    EXPECT_THROW(read(), Exception);
+}
+
+}
+}

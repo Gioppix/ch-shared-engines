@@ -1,0 +1,192 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeJobs.h>
+
+#include <Common/Exception.h>
+#include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+    extern const int LOGICAL_ERROR;
+}
+
+using namespace SharedMergeTree;
+using Coordination::Error;
+
+SharedMergeTreeJobs::Assignment::Assignment(std::shared_ptr<ZooKeeperWithFaultInjection> client_, String fence_)
+    : client(std::move(client_)), fence(std::move(fence_))
+{
+}
+
+SharedMergeTreeJobs::Assignment::~Assignment() noexcept
+{
+    if (!owned || client->expired())
+        return;
+
+    try
+    {
+        auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeJobs::Assignment");
+        /// No other check is needed, because the path contains the id of a fence and never recurs.
+        client->tryRemove(fence);
+    }
+    catch (...)
+    {
+        /// The node disappears with the session. Until then, others do not select these parts.
+        tryLogCurrentException("SharedMergeTreeJobs", "Cannot give up a job");
+    }
+}
+
+String SharedMergeTreeJobs::Assignment::handOver()
+{
+    if (!owned)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Job {} was handed over already", fence);
+    String path = fence;
+    owned = false;
+    return path;
+}
+
+SharedMergeTreeJobs::SharedMergeTreeJobs(std::shared_ptr<const SharedMergeTreeKeeper> table_)
+    : table(std::move(table_))
+{
+}
+
+VectorWithMemoryTracking<SharedMergeTreeJobs::PartitionState> SharedMergeTreeJobs::read(
+    zkutil::ZooKeeper & keeper, const Strings & partitions) const
+{
+    VectorWithMemoryTracking<PartitionState> result;
+    if (partitions.empty())
+        return result;
+
+    /// One multi-read shows the version, the jobs and the open blocks of the same moment.
+    static constexpr size_t reads_for_partition = 3;
+    Coordination::Requests requests;
+    requests.reserve(partitions.size() * reads_for_partition);
+    for (const auto & partition : partitions)
+    {
+        requests.push_back(zkutil::makeListRequest(table->jobsPath(partition)));
+        requests.push_back(zkutil::makeGetRequest(table->blockNumbersPath(partition)));
+        requests.push_back(zkutil::makeListRequest(table->blockNumbersPath(partition)));
+    }
+
+    /// The returned code only repeats the first error of a single read. These are checked below.
+    Coordination::Responses responses;
+    keeper.tryMulti(requests, responses);
+
+    Strings job_paths;
+    for (size_t i = 0; i < partitions.size(); ++i)
+    {
+        const auto & partition = partitions[i];
+        size_t missing = 0;
+        for (size_t j = 0; j < reads_for_partition; ++j)
+        {
+            const auto error = responses.at(i * reads_for_partition + j)->error;
+            if (error == Error::ZNONODE)
+                ++missing;
+            else if (error != Error::ZOK)
+                throw Coordination::Exception::fromPath(error, table->jobsPath(partition));
+        }
+
+        if (missing == reads_for_partition)
+            continue;
+        if (missing)
+            throw Exception(
+                ErrorCodes::CORRUPTED_DATA, "Partition {} in {} has either no block numbers or no jobs", partition, table->tablePath());
+
+        const auto & jobs = dynamic_cast<const Coordination::ListResponse &>(*responses[i * reads_for_partition]);
+        const auto & numbers_node = dynamic_cast<const Coordination::GetResponse &>(*responses[i * reads_for_partition + 1]);
+        const auto & blocks = dynamic_cast<const Coordination::ListResponse &>(*responses[i * reads_for_partition + 2]);
+
+        auto & state = result.emplace_back();
+        state.partition = partition;
+        state.version = jobs.stat.version;
+
+        const SharedMergeTreeBlockNumbers numbers(partition, parseRecord<BlockNumbers>(numbers_node.data).base);
+        for (const auto & name : blocks.names)
+            state.committing_blocks.emplace(CommittingBlock::Op::Unknown, numbers.fromNodeName(name));
+
+        for (const auto & name : jobs.names)
+        {
+            if (!AttemptID::parse(name).isFence())
+                throw Exception(
+                    ErrorCodes::CORRUPTED_DATA, "Unexpected job {} for partition {} in {}", name, partition, table->tablePath());
+            state.jobs.emplace_back().fence_id = name;
+            job_paths.push_back(table->jobsPath(partition) + "/" + name);
+        }
+    }
+
+    if (job_paths.empty())
+        return result;
+
+    auto contents = keeper.tryGet(job_paths);
+    size_t index = 0;
+    for (auto & state : result)
+    {
+        VectorWithMemoryTracking<ListedJob> existing;
+        existing.reserve(state.jobs.size());
+        for (auto & listed : state.jobs)
+        {
+            const auto & path = job_paths[index];
+            const auto & response = contents[index];
+            ++index;
+
+            /// The job has ended since. If it was committed, its result is in the log by now. If not, its inputs are free.
+            if (response.error == Error::ZNONODE)
+                continue;
+            if (response.error != Error::ZOK)
+                throw Coordination::Exception::fromPath(response.error, path);
+
+            try
+            {
+                listed.job = parseRecord<Job>(response.data);
+            }
+            catch (Exception & e)
+            {
+                e.addMessage("while reading job {}", path);
+                throw;
+            }
+            existing.push_back(std::move(listed));
+        }
+        state.jobs = std::move(existing);
+    }
+
+    return result;
+}
+
+std::unique_ptr<SharedMergeTreeJobs::Assignment> SharedMergeTreeJobs::tryAssign(
+    std::shared_ptr<ZooKeeperWithFaultInjection> client,
+    const SharedMergeTreeKeeper::JoinedEpoch & joined,
+    const PartitionState & state,
+    const AttemptID & fence,
+    const Job & job) const
+{
+    if (!fence.isFence() || fence.epoch != joined.epoch || AttemptID::parse(job.uid).epoch != joined.epoch)
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR, "Job {} with fence {} does not belong to epoch {}", job.uid, fence.toString(), joined.epoch);
+
+    const auto jobs_path = table->jobsPath(state.partition);
+    const auto path = jobs_path + "/" + fence.toString();
+    const Coordination::Requests ops{
+        table->checkEpoch(joined),
+        zkutil::makeSetRequest(jobs_path, "", state.version),
+        zkutil::makeCreateRequest(path, serializeRecord(job), zkutil::CreateMode::Ephemeral)};
+
+    /// Allocated before the node exists, so that nothing can throw between its creation and its owner.
+    std::unique_ptr<Assignment> assignment(new Assignment(client, path));
+
+    Coordination::Responses responses;
+    const auto code = client->tryMulti(ops, responses);
+    if (code == Error::ZBADVERSION && zkutil::getFailedOpIndex(code, responses) == 1)
+        return nullptr;
+    zkutil::KeeperMultiException::check(code, ops, responses);
+
+    assignment->owned = true;
+    return assignment;
+}
+
+}
