@@ -62,12 +62,16 @@ Resolve ==
     /\ UNCHANGED <<env, closed, observed, head, applied, trimmed, blob>>
 
 \* A complete read after sync is conclusive only for the same open epoch.
+\* Without the barrier, allow a new session to see the initial prefix.
+\* It has made no prior log observation and no reply delivered the commit.
 Scan ==
     /\ client = "scan" /\ Active
     /\ IF closed \/ trimmed
        THEN /\ client' = "unknown" /\ UNCHANGED abandoned
-       ELSE /\ abandoned' = (head = 0)
-            /\ client' = IF head = 0 THEN "done" ELSE "ack"
+       ELSE /\ \E prefix \in IF Fault = "NoScanSync" /\ epoch[writer] = 2 /\ applied = 0
+                             THEN {0, head} ELSE {head} :
+                    abandoned' = (prefix = 0)
+            /\ client' = IF abandoned' THEN "done" ELSE "ack"
     /\ UNCHANGED <<env, fence, closed, observed, head, applied, trimmed, blob>>
 
 \* A different worker acquires the same target under a fresh attempt ID.

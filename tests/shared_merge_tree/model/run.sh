@@ -16,18 +16,18 @@ echo "Logs in $PWD"
 
 check()
 {
-    local fault=$1 expected_status=$2 expected_message=$3
-    local status=0 log="test_${model}_$fault.log"
-    sed "s/${4:-Fault} = \"None\"/${4:-Fault} = \"$fault\"/" "$model.cfg" > "${model}_$fault.cfg"
+    local fault=$1 expected_status=$2 expected_message=$3 config=${5:-$model}
+    local status=0 log="test_${config}_$fault.log"
+    sed "s/${4:-Fault} = \"None\"/${4:-Fault} = \"$fault\"/" "${config}.cfg" > "${config}_$fault.cfg"
     java -Xmx768m -XX:ActiveProcessorCount=2 -XX:+UseParallelGC -Djava.io.tmpdir="$PWD" \
-        -jar "$jar" -workers 1 -noGenerateSpecTE -config "${model}_$fault.cfg" "$model.tla" > "$log" 2>&1 || status=$?
+        -jar "$jar" -workers 1 -noGenerateSpecTE -config "${config}_$fault.cfg" "$model.tla" > "$log" 2>&1 || status=$?
 
     if [[ $status != "$expected_status" ]] || ! grep -Fq "$expected_message" "$log"; then
         echo "Unexpected TLC result for $fault (exit $status), see $PWD/$log" >&2
         exit 1
     fi
 
-    echo "$model $fault  $expected_message"
+    echo "$config $fault  $expected_message"
     grep '^[0-9]* states generated,' "$log"
 }
 
@@ -72,6 +72,7 @@ check NoFinalMarker 12 'Invariant I1 is violated'
 model=Recovery
 check None 0 'Model checking completed. No error has been found.'
 check NoConsume 12 'Invariant I5 is violated'
+check NoScanSync 12 'Invariant I5 is violated'
 check AssumeAbsent 12 'Invariant I5 is violated'
 check SweepOpen 12 'Invariant I1 is violated'
 check TrimHead 12 'Invariant I13 is violated'
@@ -104,3 +105,43 @@ check ForgetHistory 12 'Invariant I25 is violated'
 model=EnableRecovery
 check None 0 'Model checking completed. No error has been found.'
 check OldBase 12 'Invariant I21 is violated'
+
+model=Move
+check None 0 'Model checking completed. No error has been found.'
+check ListBeforeClose 12 'Invariant I28 is violated'
+check EarlyDelta 12 'Invariant I28 is violated'
+check LocalList 12 'Invariant I28 is violated'
+
+model=VoidRange
+check None 0 'Model checking completed. No error has been found.'
+check LastBlock 12 'Invariant I14 is violated'
+check EarlyClean 12 'Invariant I19 is violated'
+
+model=OpenSweep
+check None 0 'Model checking completed. No error has been found.'
+check ApplyFirst 12 'Invariant I9 is violated'
+check ClosedOnly 13 'Temporal property I18 was violated'
+
+model=Join
+check None 0 'Model checking completed. No error has been found.'
+check SkipChildren 12 'Invariant I16 is violated'
+check SkipMarker 12 'Invariant I16 is violated'
+check NoFormatCheck 12 'Invariant I16 is violated'
+check NoEpochBump 12 'Invariant I16 is violated'
+check NoEpochCheck 12 'Invariant I16 is violated'
+
+model=MergeGap
+check None 0 'Model checking completed. No error has been found.'
+check FencesFirst 12 'Invariant I3 is violated'
+check RawSuffix 12 'Invariant I3 is violated'
+check MergeProbe 12 'Invariant NoMergeWitness is violated'
+
+model=Discard
+check None 0 'Model checking completed. No error has been found.'
+check Both 12 'Invariant I5 is violated'
+check Both 12 'Invariant NoLateDelete is violated' Fault DiscardLate
+
+model=MoveOrder
+check None 0 'Model checking completed. No error has been found.'
+check NoPrior 12 'Invariant I28 is violated'
+check ReverseOrder 13 'Temporal property Progress was violated'

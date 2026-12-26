@@ -4,10 +4,10 @@ EXTENDS Naturals, FiniteSets
 \* One partition. Inserts use one deduplication token. A block lock at 5 or
 \* 7 belongs to a drop. Numbers 4, 6 and 8 are attempts to insert the token.
 CONSTANT Fault
-VARIABLES next, locks, plans, watermark, token, cleaning, parts, merging,
+VARIABLES next, locks, plans, void, token, cleaning, parts, merging,
           detached, expected, droppedThrough, staleMerge
 
-vars == <<next, locks, plans, watermark, token, cleaning, parts, merging,
+vars == <<next, locks, plans, void, token, cleaning, parts, merging,
           detached, expected, droppedThrough, staleMerge>>
 Drops == {5, 7}
 Attempts == {4, 6, 8}
@@ -20,8 +20,8 @@ Init ==
     \E initial \in {{}, {1, 2, 3}} :
         /\ next = 4
         /\ locks = {}
-        /\ plans = [w \in Drops |-> [seen |-> 0, inputs |-> {}, ready |-> FALSE]]
-        /\ watermark = 0
+        /\ plans = [w \in Drops |-> [seen |-> {}, inputs |-> {}, ready |-> FALSE]]
+        /\ void = {}
         /\ token = 0
         /\ cleaning = 0
         /\ parts = {Single(i) : i \in initial}
@@ -38,21 +38,21 @@ Allocate ==
     /\ locks' = locks \cup {next}
     /\ IF next \in Drops
        THEN plans' = [plans EXCEPT ![next] =
-                [seen |-> watermark, inputs |-> Below(next), ready |-> Fault = "NoSync"]]
+                [seen |-> void, inputs |-> Below(next), ready |-> Fault = "NoSync"]]
        ELSE UNCHANGED plans
-    /\ UNCHANGED <<staleMerge, watermark, token, cleaning, parts, merging, detached, expected, droppedThrough>>
+    /\ UNCHANGED <<staleMerge, void, token, cleaning, parts, merging, detached, expected, droppedThrough>>
 
 \* These are atomic Keeper decisions. A canceled insert can retry above
-\* the cut. Only a token above the current watermark suppresses an insert.
+\* the cut. Only a token outside the current void range suppresses an insert.
 Insert(i) ==
     /\ i \in locks \cap Attempts
     /\ locks' = locks \ {i}
-    /\ IF token = 0 \/ token < watermark
+    /\ IF token = 0 \/ token \in void
        THEN /\ parts' = parts \cup {Single(i)}
             /\ token' = i
             /\ expected' = expected \cup {i}
        ELSE UNCHANGED <<parts, token, expected>>
-    /\ UNCHANGED <<staleMerge, next, plans, watermark, cleaning, merging, detached, droppedThrough>>
+    /\ UNCHANGED <<staleMerge, next, plans, void, cleaning, merging, detached, droppedThrough>>
 
 Cancel(i, w) ==
     /\ w \in locks \cap Drops
@@ -60,7 +60,7 @@ Cancel(i, w) ==
     /\ i < w
     /\ Fault # "NoCancel"
     /\ locks' = locks \ {i}
-    /\ UNCHANGED <<staleMerge, next, plans, watermark, token, cleaning, parts, merging, detached, expected, droppedThrough>>
+    /\ UNCHANGED <<staleMerge, next, plans, void, token, cleaning, parts, merging, detached, expected, droppedThrough>>
 
 Drained(w) == Fault = "NoCancel" \/ (\A i \in locks \cap Attempts : i > w)
 
@@ -70,47 +70,47 @@ Plan(w) ==
     /\ Drained(w)
     /\ Fault # "NoSync"
     /\ plans' = [plans EXCEPT ![w].inputs = Below(w), ![w].ready = TRUE]
-    /\ UNCHANGED <<staleMerge, next, locks, watermark, token, cleaning, parts, merging, detached, expected, droppedThrough>>
+    /\ UNCHANGED <<staleMerge, next, locks, void, token, cleaning, parts, merging, detached, expected, droppedThrough>>
 
 Drop(w) ==
     /\ w \in locks \cap Drops
     /\ Drained(w)
     /\ plans[w].ready
     /\ plans[w].inputs \subseteq parts
-    \* Each successful drop changes the watermark. Its value identifies
+    \* Each successful drop changes the void. Its value identifies
     \* the version read at allocation within this bounded run.
-    /\ watermark = plans[w].seen \/ Fault = "Regress"
+    /\ void = plans[w].seen \/ Fault = "Regress"
     /\ locks' = locks \ {w}
     /\ parts' = parts \ plans[w].inputs
-    /\ watermark' = w
+    /\ void' = plans[w].seen \cup (1..w \ {w})
     /\ droppedThrough' = IF w > droppedThrough THEN w ELSE droppedThrough
     /\ expected' = {i \in expected : i > w}
     /\ UNCHANGED <<staleMerge, next, plans, token, cleaning, merging, detached>>
 
 StartClean ==
-    /\ cleaning = 0 /\ token # 0 /\ token < watermark
+    /\ cleaning = 0 /\ token # 0 /\ token \in void
     /\ cleaning' = token
-    /\ UNCHANGED <<staleMerge, next, locks, plans, watermark, token, parts, merging, detached, expected, droppedThrough>>
+    /\ UNCHANGED <<staleMerge, next, locks, plans, void, token, parts, merging, detached, expected, droppedThrough>>
 
 FinishClean ==
     /\ cleaning # 0
     \* A block identifies the creation here. All these nodes have version 0.
     /\ token' = IF token = cleaning \/ Fault = "VersionOnly" THEN 0 ELSE token
     /\ cleaning' = 0
-    /\ UNCHANGED <<staleMerge, next, locks, plans, watermark, parts, merging, detached, expected, droppedThrough>>
+    /\ UNCHANGED <<staleMerge, next, locks, plans, void, parts, merging, detached, expected, droppedThrough>>
 
 \* Change a middle input without changing its block range.
 Mutate ==
     /\ Original \in parts
     /\ parts' = (parts \ {Original}) \cup {[Original EXCEPT !.version = 1]}
-    /\ UNCHANGED <<staleMerge, next, locks, plans, watermark, token, cleaning, merging, detached, expected, droppedThrough>>
+    /\ UNCHANGED <<staleMerge, next, locks, plans, void, token, cleaning, merging, detached, expected, droppedThrough>>
 
 Detach ==
     /\ Original \in parts
     /\ parts' = parts \ {Original}
     /\ detached' = IF Fault = "ReuseUid" THEN 2 ELSE 9
     /\ expected' = expected \ {2}
-    /\ UNCHANGED <<staleMerge, next, locks, plans, watermark, token, cleaning, merging, droppedThrough>>
+    /\ UNCHANGED <<staleMerge, next, locks, plans, void, token, cleaning, merging, droppedThrough>>
 
 \* Capture all inputs. There can be a change between selection and commit.
 SelectMerge ==
@@ -119,7 +119,7 @@ SelectMerge ==
     /\ \A i \in locks :
         (\A b \in Blocks(parts) : b < i) \/ (\A b \in Blocks(parts) : b > i)
     /\ merging' = parts
-    /\ UNCHANGED <<staleMerge, next, locks, plans, watermark, token, cleaning, parts, detached, expected, droppedThrough>>
+    /\ UNCHANGED <<staleMerge, next, locks, plans, void, token, cleaning, parts, detached, expected, droppedThrough>>
 
 Endpoint(p) ==
     \/ \A b \in Blocks(merging) : \E i \in p.blocks : i <= b
@@ -131,7 +131,7 @@ Merge ==
     /\ parts' = (parts \ merging) \cup {[blocks |-> Blocks(merging), version |-> 2]}
     /\ merging' = {}
     /\ staleMerge' = ~(merging \subseteq parts)
-    /\ UNCHANGED <<next, locks, plans, watermark, token, cleaning, detached, expected, droppedThrough>>
+    /\ UNCHANGED <<next, locks, plans, void, token, cleaning, detached, expected, droppedThrough>>
 
 Next ==
     \/ Allocate \/ StartClean \/ FinishClean \/ Mutate \/ Detach \/ SelectMerge \/ Merge
@@ -141,9 +141,9 @@ Next ==
         \/ \E i \in locks \cap Attempts : Cancel(i, w)
 
 I6 == ~staleMerge
-I19 == /\ watermark = droppedThrough
+I19 == /\ void = (1..droppedThrough \ {droppedThrough})
        /\ \A i \in Blocks(parts) : i > droppedThrough
-I14 == {i \in expected : i \in Attempts} = IF token > watermark THEN {token} ELSE {}
+I14 == {i \in expected : i \in Attempts} = IF token # 0 /\ token \notin void THEN {token} ELSE {}
 I4 == detached # 2
 I2 == Blocks(parts) = expected
 I3 == \A p, q \in parts :
