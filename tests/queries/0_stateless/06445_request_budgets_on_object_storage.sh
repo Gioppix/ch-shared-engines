@@ -16,8 +16,8 @@ PARTS=$((INSERTS + 2))
 
 # Usage: check <table> <engine, with REPLICA for the name of the replica>
 # Reads lines "<step> <writes> <reads> <HEAD and LIST> <Keeper>" with the largest allowed number of requests of all
-# queries of the step together, or "-" for a number that is not checked. A budget above 0 also requires at least one
-# request. Otherwise a counter that misses the requests, for example of another thread, would look like a success.
+# queries of the step together, or "-" for a number that is not checked. HEAD and LIST also count as reads. A budget
+# above 0 also requires at least one request. Otherwise a counter that misses the requests, for example of another thread, would look like a success.
 function check()
 {
     local table=$1
@@ -72,7 +72,8 @@ function check()
     do
         source="system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish'
             AND log_comment = '$table $step'"
-        written="sum(ProfileEvents['DiskS3PutObject'] + ProfileEvents['DiskS3CreateMultipartUpload'] + ProfileEvents['DiskS3CopyObject'])"
+        # All requests that change something, not a list of their kinds: a multipart upload, for example, has several kinds.
+        written="sum(ProfileEvents['DiskS3WriteRequestsCount'])"
         if [ "$step" = "replication" ]
         then
             # The other replica gets a part in the background, so its requests are in the part log and not in the query log.
@@ -80,7 +81,7 @@ function check()
                 AND event_type = 'DownloadPart' AND error = 0"
             # The part log does not have the uploads, because other threads do them. The log of the blobs has them all.
             written="(SELECT count() FROM system.blob_storage_log
-                WHERE event_type IN ('Upload', 'MultiPartUploadCreate', 'Copy') AND position(local_path,
+                WHERE event_type != 'Read' AND position(local_path,
                     (SELECT toString(uuid) FROM system.tables WHERE database = currentDatabase() AND name = '${table}_2')) > 0)"
         fi
         $CLICKHOUSE_CLIENT --param_writes "${writes/-/inf}" --param_reads "${reads/-/inf}" \
@@ -92,7 +93,7 @@ function check()
                 name || ' ok') AS verdict
             SELECT '$step', count(),
                 verdict('writes', $written, {writes:Float64}),
-                verdict('reads', sum(ProfileEvents['DiskS3GetObject']), {reads:Float64}),
+                verdict('reads', sum(ProfileEvents['DiskS3ReadRequestsCount']), {reads:Float64}),
                 verdict('HEAD and LIST', sum(ProfileEvents['DiskS3HeadObject'] + ProfileEvents['DiskS3ListObjects']), {lists:Float64}),
                 verdict('Keeper', sum(ProfileEvents['ZooKeeperTransactions']), {keeper:Float64})
             FROM $source"
