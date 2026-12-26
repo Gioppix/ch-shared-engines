@@ -138,7 +138,7 @@ public:
         Int64 epoch_czxid;
     };
 
-    /// The owner and observer use the timeout stored in the epoch record,
+    /// Both timeouts are the ones that Keeper has granted. The one of the owner is stored in the epoch record,
     /// even if the owner reconnects with a different session timeout.
     static UInt64 signPeriodMs(UInt64 owner_timeout_ms);
     static UInt64 observationTimeoutMs(UInt64 observer_timeout_ms, UInt64 owner_timeout_ms);
@@ -146,7 +146,7 @@ public:
     /// Read together before waiting for a replica without an `active` node.
     struct Observation
     {
-        Int32 member_cversion;
+        Int32 epoch_cversion;
         Int32 alive_version;
         bool operator==(const Observation &) const = default;
     };
@@ -259,9 +259,11 @@ public:
 
     /// `SYSTEM DROP REPLICA` never drops the table. Without a joined author,
     /// the entry uses a fresh epoch which is proven closed by the same multi.
+    /// An open epoch without `active` needs the observation from the start of the wait.
     RemoveResult removeMember(
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
-        const SharedMergeTree::LogEntry & close, const JoinedEpoch * author = nullptr) const;
+        const SharedMergeTree::LogEntry & close, const JoinedEpoch * author = nullptr,
+        std::optional<Observation> observation = {}) const;
 
     const String & tablePath() const
     {
@@ -291,9 +293,56 @@ public:
     String positionPath(const String & epoch) const;
     String markerPath() const;
     String epochPath(const String & epoch) const;
+    String tokenPath(const String & hash) const;
     String logPath() const;
     String logPath(Int64 sequence) const;
     static Int64 parseLogName(std::string_view name);
+
+    /// Each hash is exactly the name of a node under `deduplication_hashes`. As in
+    /// `ReplicatedMergeTree`, it begins with the partition id and an underscore. Without
+    /// it, an insert into two partitions would find its own token of the other one.
+    using TokenHashes = VectorWithMemoryTracking<String>;
+
+    /// The tokens that exist, only to save an upload. This read can lag behind,
+    /// so it decides nothing. After a hit, call `readTokens`.
+    TokenHashes findTokens(ZooKeeperWithFaultInjection & client, const TokenHashes & hashes) const;
+
+    enum class TokenState
+    {
+        Missing,
+        /// The uid is the one that was passed, so this attempt was committed.
+        Own,
+        /// The rows of another insert are in the table.
+        Duplicate,
+        /// A statement has removed the rows of that insert. A commit may replace the token.
+        Void,
+    };
+
+    struct TokenView
+    {
+        struct Item
+        {
+            String hash;
+            TokenState state = TokenState::Missing;
+            /// Of the node that a commit replaces.
+            Int64 czxid = -1;
+        };
+
+        /// In the order of the hashes that were passed.
+        VectorWithMemoryTracking<Item> tokens;
+        /// Of the node with the void ranges. A commit that replaces a token checks it.
+        Int32 void_version = 0;
+        /// If false, only `Own` still means something. `Missing` and `Void` allow no commit,
+        /// and this replica cannot wait for the rows of a `Duplicate`.
+        bool epoch_open = false;
+    };
+
+    /// The only view that decides about duplicates. Throws if the read fails or the table is gone,
+    /// which never proves a duplicate. Before an insert succeeds without a commit of its own,
+    /// the replica has to read the log to its head in the same session.
+    TokenView readTokens(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & partition,
+        const TokenHashes & hashes, const String & uid) const;
 
     struct Floor
     {
@@ -318,6 +367,9 @@ public:
             Metadata,
             MissingInput,
             ExistingOutput,
+            /// A token exists, a void one was replaced or removed meanwhile, or the void ranges of the partition have changed.
+            /// This proves no duplicate. Call `readTokens` again.
+            Token,
             Other,
         };
         Reason reason;
@@ -346,8 +398,10 @@ public:
         /// removals and creates. On refusal their index is relative to extra.
         /// Raise the acknowledged minimum to the committed sequence before
         /// returning success. An unknown outcome keeps the floor pinned.
+        /// Creates each token of the entry. One that is `Void` in `tokens` is replaced.
         CommitResult send(
-            const SharedMergeTree::LogEntry & entry, Floor floor_, const Coordination::Requests & extra = {});
+            const SharedMergeTree::LogEntry & entry, Floor floor_, const Coordination::Requests & extra = {},
+            const TokenView * tokens = nullptr);
 
         /// Only after an unknown send. Hand off this object, even on query
         /// cancellation. Returns the sequence if committed, nullopt if absent,
@@ -430,8 +484,16 @@ public:
             : Commit(std::move(client_), std::move(session_), table, joined_, Kind::Block, std::move(partition_)) {}
     };
 
-    std::unique_ptr<Insert> allocateInsert(
-        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const;
+    struct ExistingToken
+    {
+        /// The first one found. Others can exist too.
+        String hash;
+    };
+
+    /// Allocates nothing if one of the tokens exists. Do not pass the ones that are `Void`.
+    std::variant<std::unique_ptr<Insert>, ExistingToken> allocateInsert(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition,
+        const TokenHashes & absent) const;
 
 private:
     struct TableState

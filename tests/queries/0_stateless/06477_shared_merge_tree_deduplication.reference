@@ -1,0 +1,30 @@
+-- a repeated insert is not uploaded again, on any replica, and the next query on this replica sees the rows
+1	1
+2	2
+t1	OK	1	1	1
+t1	OK	2	1	1
+t1	INSERT_WAS_DEDUPLICATED	1	1	1
+t1	INSERT_WAS_DEDUPLICATED	2	1	1
+t2	INSERT_WAS_DEDUPLICATED	1	1	1
+t2	INSERT_WAS_DEDUPLICATED	2	1	1
+2	0
+0	2
+0	2
+-- a token from the client counts instead of the rows
+1	2
+-- switched off for the insert, and for the table
+2
+2
+0
+-- an async insert has a token for each query, and only the rows of the known ones are removed
+1	1
+1	2
+1	4
+2	3
+4
+4
+-- a statement has removed the rows, so the next insert replaces the token, and the one after it is a duplicate again
+2
+1
+-- the tokens go together with the table
+0
