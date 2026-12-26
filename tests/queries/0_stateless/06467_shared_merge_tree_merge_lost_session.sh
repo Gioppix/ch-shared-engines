@@ -65,6 +65,8 @@ function reconnect()
     local epochs
     epochs=$(sql "SELECT arraySort(groupArray(name)) FROM system.zookeeper WHERE path = '$path/epochs'")
     sql "SYSTEM RECONNECT ZOOKEEPER"
+    # `wait_until_joined` needs the updater. Whoever waited for it in the old session gets an error in any case.
+    sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
     wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/jobs/$1'"
     wait_until_joined r1
     wait_until_joined r2
@@ -109,7 +111,6 @@ sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
 sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
 sql "SYSTEM WAIT FAILPOINT smt_updater_pause PAUSE"
 reconnect 8
-sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
 wait
 cat "$result"
 show 8
