@@ -491,6 +491,8 @@ namespace ServerSetting
     extern const ServerSettingsNonZeroUInt64 max_prefixes_deserialization_thread_pool_size;
     extern const ServerSettingsUInt64 max_prefixes_deserialization_thread_pool_free_size;
     extern const ServerSettingsUInt64 prefixes_deserialization_thread_pool_thread_pool_queue_size;
+    extern const ServerSettingsNonZeroUInt64 max_primary_index_loading_thread_pool_size;
+    extern const ServerSettingsUInt64 max_primary_index_loading_thread_pool_free_size;
     extern const ServerSettingsUInt64 max_format_parsing_thread_pool_size;
     extern const ServerSettingsUInt64 max_format_parsing_thread_pool_free_size;
     extern const ServerSettingsUInt64 format_parsing_thread_pool_queue_size;
@@ -1912,6 +1914,11 @@ try
         server_settings[ServerSetting::max_prefixes_deserialization_thread_pool_free_size],
         server_settings[ServerSetting::prefixes_deserialization_thread_pool_thread_pool_queue_size]);
 
+    getMergeTreePrimaryIndexLoadingThreadPool().initialize(
+        server_settings[ServerSetting::max_primary_index_loading_thread_pool_size],
+        server_settings[ServerSetting::max_primary_index_loading_thread_pool_free_size],
+        /*queue_size=*/ 0); /// Unlimited, see `PartsReadAhead`. Each query schedules only a window of parts.
+
     getFormatParsingThreadPool().initialize(
         server_settings[ServerSetting::max_format_parsing_thread_pool_size],
         server_settings[ServerSetting::max_format_parsing_thread_pool_free_size],
@@ -3196,6 +3203,11 @@ try
                 new_server_settings[ServerSetting::max_prefixes_deserialization_thread_pool_size],
                 new_server_settings[ServerSetting::max_prefixes_deserialization_thread_pool_free_size],
                 new_server_settings[ServerSetting::prefixes_deserialization_thread_pool_thread_pool_queue_size]);
+
+            getMergeTreePrimaryIndexLoadingThreadPool().reloadConfiguration(
+                new_server_settings[ServerSetting::max_primary_index_loading_thread_pool_size],
+                new_server_settings[ServerSetting::max_primary_index_loading_thread_pool_free_size],
+                /*queue_size=*/ 0);
 
             getFormatParsingThreadPool().reloadConfiguration(
                 new_server_settings[ServerSetting::max_format_parsing_thread_pool_size],
