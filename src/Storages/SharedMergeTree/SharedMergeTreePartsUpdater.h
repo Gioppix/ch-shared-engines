@@ -79,6 +79,9 @@ public:
     void activate(const JoinedPtr & joined_);
     /// Without a session, queries can go on with the last state. Without an epoch they cannot: others may delete its data.
     void deactivate(bool can_read);
+    /// For whoever finds that this epoch was closed. From now on no query is answered from its state, and the session looks
+    /// at the epoch at once instead of waiting for its watch. Does nothing if the replica has joined again since.
+    void handleClosedEpoch(const Joined & joined_);
 
     /// Nothing runs in the background before `start` and after `stop`.
     void start();
@@ -160,9 +163,10 @@ private:
 
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
     static void checkSupported(Int64 number, const SharedMergeTree::LogEntry & entry);
+    using LogEntries = VectorWithMemoryTracking<std::pair<Int64, SharedMergeTree::LogEntry>>;
     /// Reads the entries after `last` together with the own epoch. An incomplete batch means that this is the head.
-    static VectorWithMemoryTracking<std::pair<Int64, SharedMergeTree::LogEntry>> readLog(
-        const Joined & current, Int64 last, size_t max_entries);
+    /// Returns nothing if the epoch was closed.
+    static std::optional<LogEntries> readLog(const Joined & current, Int64 last, size_t max_entries);
 
     void run();
     void applyEntry(Int64 number, const SharedMergeTree::LogEntry & entry);

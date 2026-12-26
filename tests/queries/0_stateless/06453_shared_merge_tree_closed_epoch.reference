@@ -1,0 +1,10 @@
+1
+-- a statement that looks at the log finds it out, and then no other query is answered either
+(TABLE_IS_READ_ONLY)
+(TABLE_IS_READ_ONLY)
+-- the replica joins again by itself
+1
+-- the same after an insert that was refused for this reason
+(TABLE_IS_READ_ONLY)
+(TABLE_IS_READ_ONLY)
+1

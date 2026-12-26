@@ -49,6 +49,7 @@ namespace FailPoints
     extern const char smt_create_table_throw_after_join[];
     extern const char smt_drop_replica_pause_before_removal[];
     extern const char smt_join_throw_before_request[];
+    extern const char smt_session_pause[];
     extern const char smt_drop_table_throw_before_cleanup[];
 }
 
@@ -565,8 +566,14 @@ std::optional<String> SharedMergeTreeSession::attach()
     return {};
 }
 
+void SharedMergeTreeSession::schedule()
+{
+    task->schedule();
+}
+
 void SharedMergeTreeSession::run()
 {
+    FailPointInjection::pauseFailPoint(FailPoints::smt_session_pause);
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::run");
     SCOPE_EXIT({
         std::lock_guard lock(mutex);

@@ -279,8 +279,11 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
 
     const auto & refused = std::get<SharedMergeTreeKeeper::Refused>(result);
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Epoch)
+    {
+        storage.updater->handleClosedEpoch(joined);
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
             "The part {} was not inserted, because the replica has lost its epoch {}", part->name, joined.epoch.epoch);
+    }
     throw Coordination::Exception(refused.code, "The part {} was not inserted, because Keeper has refused it at the path {}", part->name, refused.path);
 }
 
