@@ -139,7 +139,8 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/jobs/<partition>` | persistent, never deleted | its version serializes assignment |
 | `T/jobs/<partition>/<fence id>` | ephemeral | fence of a merge or part mutation: `{uid, target, inputs, replica}` |
 | `T/attempts/<fence id>` | ephemeral | fence of any other commit |
-| `T/mutations/<n>` | persistent sequential | as in `ReplicatedMergeTree` |
+| `T/mutations` | persistent, never deleted | `next`: the id of the next mutation |
+| `T/mutations/<n>` | persistent | as in `ReplicatedMergeTree`. `<n>` has 10 digits, but it is not a sequential node, see section 7 |
 | `T/deduplication_hashes/<hash>` | persistent | `{part name, uid, block number}` |
 | `T/replicas/<replica>` | persistent | current epoch, host |
 | `T/epochs` | persistent | its version is raised by every join |
@@ -206,10 +207,14 @@ Before it is sent, all blobs and the manifest are durable, and the creation of t
 
 1. From a live session, one multi checks `T/table-<incarnation>` and removes the fence. The check matters because block numbers start again when the path is reused. If it fails, go to 4.
 2. The removal succeeded: this send can never commit. The outcome is **absent**.
-3. `ZNONODE`: it was committed, or the fence was lost through session expiry or `DROP PARTITION`. Either way it cannot commit later. `sync`, then read each log entry from the **floor** of the attempt to the head. The uid is there: committed, even if the part was merged or dropped since. It is not there: **absent**.
+3. `ZNONODE`: it was committed, or the fence was lost through session expiry or `DROP PARTITION`. Either way it cannot commit later. `sync`, then read each log entry after the **floor** of the attempt up to the head. The uid is there: committed, even if the part was merged or dropped since. It is not there: **absent**.
 4. A gap in that range, a closed epoch or another incarnation: the evidence is gone. Throw `UNKNOWN_STATUS_OF_INSERT` and leave the blobs to the sweep.
 
 **After "absent", one of two, never both:** send the same uid again under a new fence, or **discard** it. Discarding is final: it is recorded in memory before the first delete is sent, and a discarded uid is never sent again. Otherwise a delete that is still on its way could hit a part that was committed later. Only the process that owns the epoch makes this choice. If it dies, the epoch is closed and nobody can send the uid again.
+
+**Which fence.** A commit with exactly one block number uses that node as its fence. A commit with several block numbers or none (mutations, `REPLACE`, `MOVE`, `ALTER`, `DROP PART`) also creates `attempts/<fence id>`, and that node alone decides its outcome. The block numbers are removed in the same commit.
+
+**What counts as evidence.** Finding the uid or fence id in the log proves the commit. Nothing else has to be checked, because ids never recur and entries never change. Not finding it proves something only if all of this holds: after `sync`, the entries from floor + 1 to the head were read without a gap, and *after* that read, `table-<incarnation>` and the own `epochs/<e>` still existed.
 
 **Floor.** Before it sends a multi, an attempt records the applied position in memory. A replica publishes the minimum of its applied position and all floors of unresolved attempts. The commit lands above the floor, so its entry is not trimmed before the attempt is resolved.
 
@@ -270,7 +275,7 @@ A large multi delays every other client of the same Keeper. Measured on 2026-12-
 
 ### Mutations and `ALTER`
 
-The entry in `mutations` holds a block number for each affected partition, allocated under fences as in `ReplicatedMergeTree`, and every create of a mutation sets `mutations` at the version that was read. Both commits also append a log entry. Every replica therefore applies parts, schema and mutations in one order, and a part never becomes visible before the schema it was written with.
+The entry in `mutations` holds a block number for each affected partition, allocated under fences as in `ReplicatedMergeTree`, and every create of a mutation sets `mutations` at the version that was read. The id is taken from the content of `mutations` and written by the same multi. A sequential node would get its id only during the commit, and the log entry could not contain it. Both commits also append a log entry. Every replica therefore applies parts, schema and mutations in one order, and a part never becomes visible before the schema it was written with.
 
 A mutation is done when no live part and no fence below its number is left in the affected partitions. Each part is mutated once for the whole table, so functions that are not deterministic are allowed.
 
@@ -397,7 +402,7 @@ A cleaner reads `active` of an epoch together with the `cversion` of `epochs/<e>
 
 1. checks that `cversion` of `epochs/<e>` is still the one read at the beginning, with `CheckStat`. Any reconnect in between, even a short one, creates `active` and changes it,
 2. removes `epochs/<e>/position` and `epochs/<e>`,
-3. appends an `epoch closed` entry.
+3. appends a `close epoch` entry.
 
 From then on nothing written under that epoch can be committed, and cleaning no longer waits for the replica.
 
@@ -449,7 +454,6 @@ Counts from the design, for one partition and a packed part. To be verified by c
 | Merge | reads of the sources, 1 `PUT` | 1 assignment, 1 commit |
 | Position of a replica | 0 | at most 1 write for each period, only if entries wait for cleaning or a discard is pending |
 | Cleaning cycle | bulk deletes | 1 write, and 1 multi for each group of entries |
-| Recovery, for each period with commits | 1 `PUT`, 1 `GET` | 1 write |
 | Sweep, once a day | 1 `LIST` for each 1,000 objects | a few reads |
 | Remove a merged source | 1 key in a bulk delete | shares 1 multi for each log entry |
 | Hot query | 0 | 0 |
@@ -597,11 +601,14 @@ Recovery needs some things in the layout from the first format version on, becau
 
 ## 20. Formats
 
-Text, in the style of the log entries of `ReplicatedMergeTree`: the first line is `format version: 1`, then one `key: value` for each line. Strings are escaped as in `TSV`. Binary values are lower-case hex. An unknown key is an error unless it starts with `x-`; those are kept. The formats are a draft until M2 is merged.
+Text, in the style of the log entries of `ReplicatedMergeTree`: the first line is `format version: 1`, then one `key: value` for each line. Strings are escaped as in `TSV`. Binary values are lower-case hex. An unknown key is an error unless it starts with `x-`; those are kept. This section is version 1. Changes after M2 is merged need a new version.
 
 **Rules for a parser**
 
 - A line is split at the first `": "`. A value with several fields separates them by one tab. Since strings are escaped, a raw tab or newline is always a separator.
+- Every line ends with a newline, also the last one. A record that does not end with a newline is invalid, which detects a cut record.
+- An empty line only ends a nested record. Keys may come in any order, except that a nested record follows its `add` or `detach` line directly. Writers use the order of the tables below.
+- Strings are escaped by `writeEscapedString`. Integers are decimal, without sign or leading zeros. Only `applied` can be -1. Counters are `UInt64`. Sequence numbers, block numbers and times are `Int64`.
 - A repeated key is a list in the order of the lines. A list without lines is empty.
 - A missing required key, a second line for a key that is not a list, or an unknown version makes the record invalid. An invalid or unreadable record makes an audit incomplete. It never counts as "no reference".
 - A uid matches `^[0-9a-f]{32}-[iumc](0|[1-9][0-9]*)$`. A fence id has the kind `f`. Each kind of an epoch has its own counter.
@@ -622,17 +629,18 @@ Text, in the style of the log entries of `ReplicatedMergeTree`: the first line i
 | `name` | part name; in `detached` the original name |
 | `rows`, `bytes`, `uncompressed bytes` | integers |
 | `metadata version` | version of the schema it was written with |
-| `partition`, `minmax` | serialized partition value and min/max of the partition key |
-| `checksum` | total checksum of the part |
+| `partition` | the bytes of `partition.dat`, as hex |
+| `minmax` | repeated: name of a `minmax_*.idx` file, its bytes as hex |
+| `checksum` | exactly the string of `getTotalChecksumHex`: 32 **upper-case** hex digits. To readers it is only a string to compare |
 | `created` | Unix time, only for information |
 | `storage` | `packed` or `full` |
-| `head` | two lengths: end of the small metadata files, end of marks and primary index |
+| `head` | two offsets in `data.packed`: end of the small metadata files, end of marks and primary index. `0` and `0` for `full` |
 | `own blobs` | number of blobs of this uid, the manifest included |
-| `blob` | repeated: object key without the disk prefix, size, file name |
+| `blob` | repeated: object key without the disk prefix, size, path of the file inside the part. For a packed part these are `data.packed`, `<projection>.proj/data.packed` for each projection, and the few files that packed storage writes separately |
 | `manifest` | object key, size; instead of `blob`. Format below |
 | `dep` | repeated: uid, incarnation and `own blobs` of another owner |
 
-Required: all except `minmax` (absent without a partition key), `blob` and `manifest` (exactly one kind of them), and `dep`.
+Required: all except `partition` and `minmax` (both absent without a partition key), `blob` and `manifest` (exactly one kind of them), and `dep`.
 
 **Log entry:** `type`, `epoch`, `id` (uid or fence id of the commit), `resolved` (four fields: the marks for `i`, `u`, `m` and `c`), `replica`, `created`, all required, then as needed:
 
@@ -642,10 +650,31 @@ Required: all except `minmax` (absent without a partition key), `blob` and `mani
 | `void` | repeated: partition, first block, last block |
 | `cross` | fence id of a move between two tables, incarnation of the other table |
 | `metadata`, `columns`, `metadata version` | the full new schema |
-| `mutation` | id and the full content of the mutation entry |
+| `mutation` | id, the full text of the mutation entry as an escaped string |
+| `forget mutation` | repeated: id of a mutation that was killed, or is done and no longer kept |
+| `closed` | an epoch |
 | `remove` | repeated: part name, uid, `own blobs`, then three fields for each `dep`: uid, incarnation and `own blobs` |
 | `detach` | repeated: like `add`, but the value is the uid and the record goes to `detached` |
 | `add` | repeated: the part name. The lines of the part record follow, without `format version`, up to an empty line. Its `name` has to be equal |
+
+| `type` | Written by | Keys |
+|---|---|---|
+| `create` | `CREATE`, always entry 0 | `metadata`, `columns`, `metadata version` |
+| `insert` | insert | one `add`, `token` |
+| `update` | lightweight update | one `add` |
+| `attach` | `ATTACH`, `RESTORE` | one `add`, and `remove` of the detached record if there was one |
+| `merge` | merge, TTL merge, `OPTIMIZE` | one `add`, `remove` |
+| `mutate` | mutation of one part | one `add`, one `remove` |
+| `drop` | `DROP` and `TRUNCATE`, `DROP DETACHED` | `remove`, `void` |
+| `detach` | `DETACH` | `remove`, `detach`, `void` |
+| `replace` | `REPLACE` and `ATTACH PARTITION FROM` | `add`, `remove`, `void` |
+| `move out` | `MOVE PARTITION TO TABLE`, in the source | `remove`, `void`, `cross` |
+| `move in` | the same, in the destination | `add`, `cross` |
+| `alter` | `ALTER` | `metadata`, `columns`, `metadata version`, and `mutation` if there is one |
+| `mutation` | `UPDATE`, `DELETE`, `MATERIALIZE` and similar | `mutation` |
+| `forget mutation` | `KILL MUTATION`, the cleaner | `forget mutation` |
+| `close epoch` | the cleaner, a join, a clean shutdown | `closed` |
+| `empty` | the cleaner | none |
 
 A removal needs no manifest: the keys of the uid are its prefix and the blob numbers from 0 to `own blobs` - 1. That keeps the entry of a merge with 100 sources at about 15 KB (*estimate*).
 
@@ -669,7 +698,30 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 
 **Manifest object:** `format version`, `uid`, the `blob` lines, one `file` line (name, size) for each small file, one empty line, then the bytes of the small files in the same order without separators.
 
-`position`: `applied`, and `in use` for each entry. `resolved` as in log entries. `cleaning`: repeated `uid`. Uids without a record mean nothing and are dropped at the next write. `block_numbers/<partition>`: `base`, repeated `void` (first block, last block). `recovery`: `generation`, `state`, `position`. In this document only `generation: 0`, `state: off`, `position: 0`. `refs/<owner>/<referrer>`: `incarnation` and `T` of the referrer, and `own blobs` of the owner, all required. `tables/<incarnation>` and `dropped/<incarnation>`: `T`, `incarnation`, `root id`, `object storage` (type, such as `s3`), `endpoint` (without the bucket), `bucket`, `prefix`, `shards`, all required.
+**Other records.** Each starts with `format version`, except where the table says otherwise. Keys are required unless marked.
+
+| Node | Keys |
+|---|---|
+| `format` | `layout version` (1), repeated `feature` (none in version 1) |
+| `metadata`, `columns` | the text of `ReplicatedMergeTree`, without `format version` |
+| `epochs/<e>` | `replica`, `server` (server UUID), `host`, `supported layout` (1), repeated `supported feature`, `created` |
+| `epochs/<e>/active` | empty |
+| `epochs/<e>/position` | `applied`, repeated `in use` (sequence number), `resolved` (four fields, as in log entries) |
+| `replicas/<name>` | `epoch`, absent while the replica has no open epoch |
+| `deduplication_hashes/<hash>` | `name` (part), `uid`, `block` |
+| `jobs/<partition>`, `epochs`, `parts`, `log`, `replicas`, `detached`, `retired`, `attempts`, `block_numbers` | empty |
+| `jobs/<partition>/<fence id>` | `type` (`merge` or `mutate`), `uid`, `target` (part name), repeated `input` (part name), `created` |
+| `attempts/<fence id>` | `type` (as in the log), `created` |
+| `block_numbers/<partition>` | `base`, repeated `void` (first block, last block) |
+| `block_numbers/<partition>/block-<n>` | the existing text `operation: N` of `CommittingBlock`, without `format version`. `NewPart` for everything that adds a part, `Update`, `Mutation`, and `Unknown` for drops, which add none |
+| `mutations` | `next` |
+| `mutations/<n>` | the text of `ReplicatedMergeTreeMutationEntry`, without `format version` |
+| `cleaning` | repeated `uid`. Uids without a record mean nothing and are dropped at the next write |
+| `recovery` | `generation`, `state`, `position`. In this document only 0, `off` and 0 |
+
+**First values.** `CREATE` writes entry 0. A replica that joins writes `applied: -1`, which means that nothing is applied, and `resolved` with four zeros. After reading the part set it continues from the head it saw. Counters start at 0, and a mark is the next counter to be given out when nothing is open. `mutations` starts with `next: 0`.
+
+`refs/<owner>/<referrer>`: `incarnation` and `T` of the referrer, and `own blobs` of the owner, all required. `tables/<incarnation>` and `dropped/<incarnation>`: `T`, `incarnation`, `root id`, `object storage` (type, such as `s3`), `endpoint` (without the bucket), `bucket`, `prefix`, `shards`, all required.
 
 **Identity records.** All use the general rules of this section, so each starts with `format version`. All keys are required, and none of these records ever changes.
 
