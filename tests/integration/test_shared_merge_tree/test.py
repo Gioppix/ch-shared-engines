@@ -74,11 +74,9 @@ def test_server_dies_before_the_commit_of_its_merge():
 def test_replicated_database():
     """The replicas get the table from the log of the database, and a new one from the metadata of the database in Keeper."""
 
-    def create_database(node, replica):
-        node.query(f"CREATE DATABASE r ENGINE = Replicated('/clickhouse/databases/r', 's1', '{replica}')")
-
-    create_database(node1, "r1")
-    create_database(node2, "r2")
+    create_database = "CREATE DATABASE r ENGINE = Replicated('/clickhouse/databases/r', 's1', '{replica}')"
+    for node in (node1, node2):
+        node.query(create_database)
     node1.query("CREATE TABLE r.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3'")
     node1.query("INSERT INTO r.t VALUES (1)")
     node2.query("INSERT INTO r.t VALUES (2)")
@@ -86,19 +84,18 @@ def test_replicated_database():
         node.query("SYSTEM SYNC REPLICA r.t")
         assert node.query("SELECT k FROM r.t ORDER BY k") == "1\n2\n"
 
-    path = node1.query("SELECT zookeeper_path FROM system.replicas WHERE database = 'r' AND table = 't'").strip()
-    members = f"SELECT name FROM system.zookeeper WHERE path = '{path}/members' ORDER BY name"
-    assert node1.query(members) == "r1\nr2\n"
+    uuid = node1.query("SELECT uuid FROM system.tables WHERE database = 'r' AND name = 't'").strip()
+    members = f"SELECT name FROM system.zookeeper WHERE path = '/clickhouse/tables/{uuid}/s1/members' ORDER BY name"
+    assert node1.query(members) == "1\n2\n"
 
     node2.query("DROP DATABASE r SYNC")
-    assert node1.query(members) == "r1\n"
-    create_database(node2, "r2")
+    assert node1.query(members) == "1\n"
+    node2.query(create_database)
     node2.query("SYSTEM SYNC DATABASE REPLICA r")
-    assert node1.query(members) == "r1\nr2\n"
+    assert node1.query(members) == "1\n2\n"
     assert node2.query("SELECT k FROM r.t ORDER BY k") == "1\n2\n"
 
     # Each replica drops its own table, and the last one the data.
-    uuid = path.split("/")[-2]
     node1.query("DROP TABLE r.t SYNC")
     assert node1.query(f"SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = '{uuid}'") == "0\n"
 
