@@ -90,9 +90,19 @@ class HistoryTest(unittest.TestCase):
 
     def test_incomplete(self):
         for data in (
-            history(self.insert, self.insert),
+            history(final=[]),
+            history(self.insert, self.read, dict(self.read, start=4, end=9, rows=A)),
             history(self.insert, dict(self.other, rows=A)),
             history(self.insert, dict(self.read, start=1)),
+            history(self.insert, dict(self.read, start=8)),
+            history(self.insert, dict(self.read, start=-1)),
+            history(self.insert, dict(self.read, start=6.5)),
+            history(self.insert, dict(self.read, end=7.5)),
+            history(self.insert, dict(self.read, replica="missing")),
+            history(self.insert, dict(self.read, query_id=1)),
+            history(self.insert, dict(self.read, query_id="")),
+            history(self.insert, dict(self.read, rows={})),
+            history(self.insert, dict(self.read, outcome="unknown")),
             history(self.insert, dict(self.read, outcome="error", rows=A)),
             history(self.insert, dict(self.read, kind="unknown")),
             history(dict(self.insert, outcome="error")),
@@ -100,10 +110,25 @@ class HistoryTest(unittest.TestCase):
             history(dict(self.insert, end=20)),
             history(dict(self.insert, rows=[[1, True]])),
             history(self.insert) | {"replicas": ["left", "right", "missing"]},
+            history(self.insert) | {"replicas": {"left": 1, "right": 1}},
             history(self.insert) | {"drained": None},
         ):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 check(**data)
+
+        # A duplicate label can pass the count of final reads if both are repeated.
+        data = history(self.insert)
+        data["replicas"].append("left")
+        data["operations"].append(op("extra", "left", "final", 25, 26, A))
+        with self.assertRaises(ValueError):
+            check(**data)
+
+    def test_limit(self):
+        reads = [op(str(i), "left", "read", 2 * i + 3, 2 * i + 4, A) for i in range(127)]
+        final = op("f", "left", "final", 258, 259, A)
+        check(["left"], 257, [self.insert, *reads[:-1], final])
+        with self.assertRaises(ValueError):
+            check(["left"], 257, [self.insert, *reads, final])
 
     def test_against_enumeration(self):
         # Independent oracle for two writes and two sequential snapshots.
