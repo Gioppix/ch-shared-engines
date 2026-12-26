@@ -63,6 +63,7 @@ show 1
 before=$(get_entries_behind)
 for i in 1 2 3; do sql "INSERT INTO r1 VALUES ($i)"; done
 echo "$(($(get_entries_behind) - before)) more entries behind"
+sql "SELECT holds_cleaning FROM system.shared_merge_tree_epochs WHERE database = currentDatabase() AND table = 'r1' AND replica_name = '2'"
 sql "SELECT log_max_index + 1 - log_pointer, absolute_delay, total_replicas, active_replicas, mapSort(replica_is_active), last_queue_update > now() - INTERVAL 1 HOUR,
         last_queue_update_exception, zookeeper_exception
     FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'"

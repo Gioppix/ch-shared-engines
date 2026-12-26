@@ -210,6 +210,12 @@ template <> struct Codec<Replica>
         checkUUID(r.server);
         checkUUID(r.table_uuid);
         require(r.table_uuid != "00000000000000000000000000000000", "table uuid");
+        io.optionalRow("database replica", r.database_replica, [](auto & row, auto & value) { row(value.path, value.shard, value.replica); });
+        if (r.database_replica)
+        {
+            checkPath(r.database_replica->path, io.userInputError());
+            require(!r.database_replica->shard.empty() && !r.database_replica->replica.empty(), "database replica");
+        }
     }
 };
 

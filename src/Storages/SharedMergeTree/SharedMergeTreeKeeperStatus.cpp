@@ -41,35 +41,30 @@ bool exists(const auto & read, const String & path)
     return read.error == Error::ZOK;
 }
 
-/// The cleaner removes the entries of the log that no open epoch needs. If the one before the oldest entry that is still needed is
-/// there, it is the cleaner that is behind, and no replica.
+/// The epochs with the lowest position hold back the cleaning of all entries after it. An entry in `in_use` stays too, but alone, so
+/// that does not count here.
 void findWhoHoldsCleaning(
     zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, SharedMergeTreeKeeper::ReplicaStatuses & replicas)
 {
     using State = SharedMergeTreeKeeper::ReplicaStatus::State;
     auto is_open = [](const auto & status) { return status.state == State::Active || status.state == State::Silent; };
 
-    /// Without its position nobody knows what this replica needs, so nothing is cleaned.
-    const bool is_position_missing = std::ranges::any_of(replicas, [&](const auto & status) { return is_open(status) && !status.position; });
-    std::optional<Int64> oldest;
+    bool is_position_missing = false;
+    std::optional<Int64> lowest;
     for (const auto & status : replicas)
     {
-        if (!status.position)
-            continue;
-        Int64 needed = status.position->applied + 1;
-        for (const auto entry : status.position->in_use)
-            needed = std::min(needed, entry);
-        oldest = std::min(oldest.value_or(needed), needed);
+        if (status.position)
+            lowest = std::min(lowest.value_or(status.position->applied), status.position->applied);
+        else if (is_open(status))
+            is_position_missing = true;
     }
 
-    bool is_cleaned_up_to_oldest = false;
-    if (oldest && !is_position_missing)
+    /// With -1 nothing is applied, and the log is never empty. The entry 0 can be gone since long ago.
+    bool is_entry_waiting = lowest && *lowest < 0;
+    if (lowest && *lowest >= 0 && !is_position_missing)
     {
-        Strings paths{table.logPath(*oldest)};
-        if (*oldest > 0)
-            paths.push_back(table.logPath(*oldest - 1));
-        auto reads = keeper.exists(paths);
-        is_cleaned_up_to_oldest = exists(reads[0], paths[0]) && (paths.size() == 1 || !exists(reads[1], paths[1]));
+        const Strings paths{table.logPath(*lowest + 1)};
+        is_entry_waiting = exists(keeper.exists(paths)[0], paths[0]);
     }
 
     for (auto & status : replicas)
@@ -79,10 +74,10 @@ void findWhoHoldsCleaning(
         else if (!is_open(status))
             continue;
         else if (!status.position)
+            /// Nobody knows what this replica needs, so nothing is cleaned.
             status.holds_cleaning = true;
         else if (!is_position_missing)
-            status.holds_cleaning = is_cleaned_up_to_oldest
-                && (status.position->applied < *oldest || std::ranges::contains(status.position->in_use, *oldest));
+            status.holds_cleaning = is_entry_waiting && status.position->applied == *lowest;
     }
 }
 

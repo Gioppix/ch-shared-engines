@@ -173,27 +173,20 @@ TEST_F(SharedMergeTreeStatusTest, WhoHoldsCleaning)
     appendUpTo(20);
     setPosition(1, 20);
     setPosition(2, 10);
+    /// It still uses parts of two entries. That keeps only these entries, but the second replica keeps all from 11 on.
     setPosition(3, 20, {7, 15});
-    /// Nothing was cleaned yet, so this is not because of a replica.
+    EXPECT_EQ(whoHoldsCleaning(), (Holds{false, true, false}));
+    for (Int64 entry = 0; entry <= 10; ++entry)
+        if (entry != 7)
+            zk->remove(table.logPath(entry));
+    EXPECT_EQ(whoHoldsCleaning(), (Holds{false, true, false}));
+
+    setPosition(2, 20);
     EXPECT_EQ(whoHoldsCleaning(), (Holds{false, false, false}));
 
-    for (Int64 entry = 0; entry < 7; ++entry)
-        zk->remove(table.logPath(entry));
-    EXPECT_EQ(whoHoldsCleaning(), (Holds{false, false, true}));
-
-    /// Two of them need the entry 11.
-    setPosition(3, 20, {11});
-    EXPECT_EQ(whoHoldsCleaning(), (Holds{false, false, false}));
-    for (Int64 entry = 7; entry < 11; ++entry)
-        zk->remove(table.logPath(entry));
-    EXPECT_EQ(whoHoldsCleaning(), (Holds{false, true, true}));
-
-    /// Everybody has applied everything.
-    for (size_t i = 1; i <= 3; ++i)
-        setPosition(i, 20);
-    for (Int64 entry = 11; entry < 20; ++entry)
-        zk->remove(table.logPath(entry));
-    EXPECT_EQ(whoHoldsCleaning(), (Holds{false, false, false}));
+    /// It does not finish its join.
+    setPosition(1, -1);
+    EXPECT_EQ(whoHoldsCleaning(), (Holds{true, false, false}));
 }
 
 TEST_F(SharedMergeTreeStatusTest, HeadOfTheLog)

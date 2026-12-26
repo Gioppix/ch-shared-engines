@@ -260,10 +260,18 @@ public:
     /// `SYSTEM DROP REPLICA` never drops the table. Without a joined author,
     /// the entry uses a fresh epoch which is proven closed by the same multi.
     /// An open epoch without `active` needs the observation from the start of the wait.
+    /// While the node `must_not_exist` exists, the replica counts as active.
     RemoveResult removeMember(
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
         const SharedMergeTree::LogEntry & close, const JoinedEpoch * author = nullptr,
-        std::optional<Observation> observation = {}) const;
+        std::optional<Observation> observation = {}, const std::optional<String> & must_not_exist = {}) const;
+
+    /// The names whose last owner was this replica of a `Replicated` database. There can be more than one, if its server got another
+    /// name by its config and has created the table again. Throws if a record is damaged, because it can be one of them.
+    Strings findMembers(zkutil::ZooKeeper & keeper, const SharedMergeTree::DatabaseReplica & database_replica) const;
+
+    /// The table exists, but nobody uses it. This is only possible after `removeMember`.
+    bool hasNoMembers(zkutil::ZooKeeper & keeper) const;
 
     const String & tablePath() const
     {
@@ -455,8 +463,7 @@ public:
         Int64 last_sign_time = 0;
         std::optional<SharedMergeTree::Position> position;
         std::optional<UInt64> supported_layout;
-        /// Whether everything before an entry of the log was cleaned, and this entry waits for the replica. Nothing if that is not
-        /// known.
+        /// Whether no open epoch has applied less than this one, and the log goes on after that. Nothing if that is not known.
         std::optional<bool> holds_cleaning;
         /// What is wrong with the records. Damage of one replica does not hide the others.
         String exception;
@@ -652,7 +659,7 @@ private:
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
         const SharedMergeTree::LogEntry & close, const SharedMergeTree::Replica * owner, const JoinedEpoch * author,
         DropAuthor drop_author = DropAuthor::FreshEpoch, std::optional<Observation> observation = {},
-        const std::optional<String> & local_data_directory = {}) const;
+        const std::optional<String> & local_data_directory = {}, const std::optional<String> & must_not_exist = {}) const;
 
     Int64 partitionBase(
         ZooKeeperWithFaultInjection & client, zkutil::ZooKeeper & session, const JoinedEpoch & joined, const String & partition) const;

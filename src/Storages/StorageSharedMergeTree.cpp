@@ -4,6 +4,8 @@
 #include <Core/ServerSettings.h>
 #include <Core/ServerUUID.h>
 #include <Core/Settings.h>
+#include <Databases/DatabaseReplicatedHelpers.h>
+#include <Databases/IDatabase.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Memory/MetadataStorageFromMemory.h>
@@ -42,6 +44,7 @@
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/ZooKeeper/ZooKeeperPathUtils.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/formatReadable.h>
 #include <Common/getRandomASCIIString.h>
@@ -217,6 +220,26 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             .resume = [this](const auto & joined) { return updater->resume(joined); },
             .find_lost_entries = [this](auto & keeper, const auto & table) { return updater->findLostEntries(keeper, table); },
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
+            .is_in_replicated_database = [this]
+            {
+                const auto database = DatabaseCatalog::instance().tryGetDatabase(getStorageID().database_name);
+                return !database || database->getEngineName() == "Replicated";
+            },
+            .get_database_replica = [this]() -> std::optional<DatabaseReplica>
+            {
+                /// `RENAME DATABASE` changes the catalog before the name in this table, so the name can lead to nothing for a moment.
+                /// The UUID leads to the database as soon as the table is attached, and no database is renamed before that.
+                const auto table_id = getStorageID();
+                auto database = table_id.hasUUID() ? DatabaseCatalog::instance().tryGetByUUID(table_id.uuid).first : nullptr;
+                if (!database)
+                    database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
+                if (database->getEngineName() != "Replicated")
+                    return {};
+                return DatabaseReplica{
+                    .path = zkutil::lexicallyNormalizeZooKeeperPath(getReplicatedDatabaseZooKeeperPath(database)),
+                    .shard = getReplicatedDatabaseShardName(database),
+                    .replica = getReplicatedDatabaseReplicaName(database)};
+            },
         });
 
     /// Before the definition is written on this server: `ATTACH` never takes a name that it does not find.
@@ -449,6 +472,13 @@ void StorageSharedMergeTree::drop()
         if (DatabaseCatalog::instance().isShuttingDown())
             throw Exception(ErrorCodes::ABORTED, "The server is shutting down. The table is dropped after the next start");
     }, /*wait_for_owner=*/ query_status != nullptr);
+
+    /// The default path has the UUID of the table in a parent of its node. Only empty nodes are removed, so not as long as the table
+    /// has another replica or another shard.
+    {
+        auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::drop");
+        zookeeper_info.dropAncestorZnodesIfNeeded(getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_info.zookeeper_name));
+    }
 
     /// Only the files in memory. The records of all blobs are marked as shared, so nothing is deleted in object storage.
     dropAllData();
