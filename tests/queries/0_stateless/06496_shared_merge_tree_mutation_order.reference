@@ -1,0 +1,42 @@
+-- another mutation commits first, and a partition appears
+1	1	20
+2	2	70
+(UPDATE v = v + 1 WHERE 1)	1
+(UPDATE v = v * 10 WHERE 1)	1
+1	1	20
+2	2	70
+(UPDATE v = v + 1 WHERE 1)	1
+(UPDATE v = v * 10 WHERE 1)	1
+-- an insert that has begun before the mutation
+0	0
+1	101
+2	102
+-- a mutation that cannot succeed, and the next one
+UNFINISHED
+0	1_0_0_0	1	FUNCTION_THROW_IF_VALUE_IS_NON_ZERO
+3
+0	10
+1	11
+2	12
+0	10
+1	11
+2	12
+-- a mutation is killed while a part is rewritten
+1	2
+1	1
+1	2
+1	1
+-- the reply to the commit of a part is lost, or the request
+0
+1	2
+1	2
+0
+1	3
+1	3
+-- old mutations are forgotten, also while another one is not done
+(UPDATE v = v + 4 WHERE 1)	1
+(UPDATE v = v + 5 WHERE 1)	1
+(UPDATE v = v + 6 WHERE 1)	0
+(UPDATE v = v + 4 WHERE 1)	1
+(UPDATE v = v + 5 WHERE 1)	1
+(UPDATE v = v + 6 WHERE 1)	0
