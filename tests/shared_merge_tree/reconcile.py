@@ -38,6 +38,17 @@ from records import (
 )
 
 
+def covered_blocks(blocks, ranges):
+    remaining = sorted(ranges, reverse=True)
+    covered = set()
+    for block in sorted(blocks):
+        while remaining and remaining[-1][1] < block:
+            remaining.pop()
+        if remaining and remaining[-1][0] <= block:
+            covered.add(block)
+    return covered
+
+
 class KeeperSnapshot:
     def __init__(self, client, root):
         self.client = client
@@ -365,7 +376,7 @@ class Audit:
     def read_entries(self, inc, table, closed, registered):
         names = self.k.children(f"{table}/log")
         entries = {}
-        closed_in_log = set()
+        closed_in_log = {}
         for seq, name in sorted((sequence(name, "log"), name) for name in names):
             path = f"{table}/log/{name}"
             entry = read_log(self.k.get(path), seq)
@@ -381,18 +392,33 @@ class Audit:
                     self.errors.append(f"open creation epoch {entry.epoch} in {path}")
                 if entry.epoch in registered:
                     self.errors.append(f"registered creation epoch {entry.epoch} in {table}")
-                closed_in_log.add(entry.epoch)
+                closed_in_log[entry.epoch] = seq
             if entry.closed is not None:
                 if entry.closed not in closed:
                     self.errors.append(f"missing closure for {entry.closed} in {path}")
                 if entry.closed in closed_in_log:
                     self.errors.append(f"repeated closure of {entry.closed} in {path}")
-                closed_in_log.add(entry.closed)
+                closed_in_log[entry.closed] = seq
             entries[seq] = entry
         require(entries, f"missing log head for {table}")
-        return entries
+        return entries, closed_in_log
 
-    def tokens(self, inc, table, partitions, entries):
+    def read_token(self, path, inc, partitions):
+        fields = self.k.fields(path, {"name": 1, "uid": 1, "block": 1})
+        require(not self.k.was_rewritten(path), f"rewritten token {path}")
+        # Recovery is off. Only an insert in this incarnation can own a token.
+        uid = fields["uid"]
+        epoch, counter = match(rf"({HEX})-i({NUMBER})", uid)
+        number(counter)
+        require(epoch in self.epochs[inc], f"unknown token epoch in {path}")
+        name = fields["name"]
+        info = part_name(name)
+        require(not info.patch and info.partition in partitions, f"invalid token partition in {path}")
+        require(info.first == info.last == number(fields["block"], 31), f"wrong token block in {path}")
+        require(info.level <= 1 and not info.mutation, f"invalid token part in {path}")
+        return uid, name, info
+
+    def tokens(self, inc, table, partitions, entries, closed_in_log, voids):
         folder = f"{table}/deduplication_hashes"
         hashes = self.k.children(folder)
         if not hashes:
@@ -401,8 +427,11 @@ class Audit:
         # A hash can be reused after a drop. Only the newest retained
         # insert of that hash can still own the token.
         inserts = {}
+        removals = {}
         latest = {}
         gaps = []
+        capacity = []
+        log_voids = defaultdict(list)
         previous, previous_id = 0, 0
         for seq, entry in entries.items():
             zxid = self.k.creation_id(f"{table}/log/log-{seq:010d}")
@@ -410,29 +439,30 @@ class Audit:
             # Entry zero can only be a table creation.
             if seq > previous + 1:
                 gaps.append((previous_id, zxid, seq))
+                capacity.append(seq - previous - 1)
             previous, previous_id = seq, zxid
             for part in entry.additions:
                 if part.uid[33] == "i":
                     inserts[part.uid] = part.name, seq
             for token in entry.tokens:
                 latest[token] = seq
+            for part in entry.removals:
+                removals[part.uid] = seq
+            for partition, start, end in entry.voids:
+                log_voids[partition].append((start, end))
 
         upper = [end for _, end, _ in gaps]
         trimmed = {}
+        transactions = {}
+        names = {}
+        blocks = defaultdict(dict)
         for token in hashes:
             path = f"{folder}/{token}"
-            fields = self.k.fields(path, {"name": 1, "uid": 1, "block": 1})
-            require(not self.k.was_rewritten(path), f"rewritten token {path}")
-            # Recovery is off. Only an insert in this incarnation can own a token.
-            uid = fields["uid"]
-            (epoch, counter) = match(rf"({HEX})-i({NUMBER})", uid)
-            number(counter)
-            require(epoch in self.epochs[inc], f"unknown token epoch in {path}")
-            name = fields["name"]
-            info = part_name(name)
-            require(not info.patch and info.partition in partitions, f"invalid token partition in {path}")
-            require(info.first == info.last == number(fields["block"], 31), f"wrong token block in {path}")
-            require(info.level <= 1 and not info.mutation, f"invalid token part in {path}")
+            uid, name, info = self.read_token(path, inc, partitions)
+            birth = self.k.creation_id(path)
+            owners = blocks[info.partition]
+            require(owners.setdefault(info.first, uid) == uid, f"conflicting token block in {path}")
+            names[name] = uid
             if uid in inserts:
                 original, seq = inserts[uid]
                 require(original == name and latest.get(token) == seq, f"wrong token origin in {path}")
@@ -441,16 +471,50 @@ class Audit:
             else:
                 # A trimmed insert must fit between retained entries, both
                 # by creation transaction id and after any earlier use.
-                birth = self.k.creation_id(path)
                 index = bisect_right(upper, birth)
                 require(index < len(gaps), f"no gap for token {path}")
                 lower, _, after = gaps[index]
                 require(lower < birth and latest.get(token, 0) < after, f"stale token {path}")
+                if uid in removals:
+                    require(after <= removals[uid], f"token created after removal in {path}")
+                if uid[:32] in closed_in_log:
+                    require(after <= closed_in_log[uid[:32]], f"token created after closure in {path}")
                 origin = name, birth
                 require(trimmed.setdefault(uid, origin) == origin, f"inconsistent tokens for {uid}")
-                if uid in self.parts:
-                    owner, _, part = self.parts[uid]
-                    require(owner == inc and part.name == name, f"wrong token owner in {path}")
+                # All hashes in one asynchronous insert share a single log slot.
+                if birth not in transactions:
+                    require(capacity[index] > 0, f"too many token transactions in gap before {after}")
+                    capacity[index] -= 1
+            require(transactions.setdefault(birth, uid) == uid, f"multiple token owners at {birth}")
+            if uid in self.parts:
+                owner, kind, part = self.parts[uid]
+                require(owner == inc and part.name == name, f"wrong token owner in {path}")
+                if kind == "parts":
+                    require(
+                        self.k.created_together(path, f"{table}/parts/{name}"),
+                        f"separate token and part in {path}",
+                    )
+
+        def check_owner(part):
+            require(names.get(part.name, part.uid) == part.uid, f"conflicting token name {part.name}")
+            if part.uid[33] in "ic":
+                p = part.info
+                owner = blocks[p.partition].get(p.first)
+                require(owner is None or owner == part.uid, f"conflicting token owner for {part.name}")
+
+        for entry in entries.values():
+            for part in entry.additions:
+                check_owner(part)
+            for part in entry.removals:
+                if part.uid not in entry.from_detached:
+                    check_owner(part)
+        for owner, kind, part in self.parts.values():
+            if owner == inc and (kind == "parts" or (kind == "retired" and part.uid[33] != "c")):
+                check_owner(part)
+        for partition, owners in blocks.items():
+            dropped = covered_blocks(owners, log_voids[partition])
+            missing = dropped - covered_blocks(dropped, voids[partition])
+            require(not missing, f"missing void for token blocks {sorted(missing)} in {table}/{partition}")
 
     def read_table(self, inc, table):
         self.check_reserved_children(table)
@@ -501,17 +565,16 @@ class Audit:
                 continue
             # A merge can span a hole. Its endpoints still come from
             # inputs that were present when the merge was selected.
-            voids[partition].sort(reverse=True)
+            endpoints = (block for start, end, _ in intervals for block in (start, end))
+            covered = covered_blocks(endpoints, voids[partition])
             for start, end, name in intervals:
                 for block in (start, end):
-                    while voids[partition] and voids[partition][-1][1] < block:
-                        voids[partition].pop()
-                    if voids[partition] and voids[partition][-1][0] <= block:
+                    if block in covered:
                         self.errors.append(f"void ranges cover endpoint {block} of {table}/{name}")
                         break
 
         positions, in_use, closed, registered = self.positions(inc, table)
-        entries = self.read_entries(inc, table, closed, registered)
+        entries, closed_in_log = self.read_entries(inc, table, closed, registered)
         head = max(entries)
         require(max(positions.values(), default=0) <= head, f"position above head in {table}")
         # A joining replica with applied = -1 starts from its snapshot.
@@ -580,7 +643,7 @@ class Audit:
             for uid, (owner, _, _) in self.parts.items():
                 if owner == inc and uid not in added:
                     self.errors.append(f"no addition for {uid} in complete log of {table}")
-        self.tokens(inc, table, set(partitions), entries)
+        self.tokens(inc, table, set(partitions), entries, closed_in_log, voids)
 
     def references(self):
         expected = {}

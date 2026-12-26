@@ -320,6 +320,7 @@ class LogEntry(NamedTuple):
     closed: str | None
     from_detached: set[str]
     tokens: set[str]
+    voids: list[tuple[str, int, int]]
 
 
 def check_ranges(kind, additions, removals, voids):
@@ -432,4 +433,6 @@ def read_log(data, sequence):
         if part.uid not in from_detached:
             part.check_live()
     tokens = {token for (token,) in fields["token"]}
-    return LogEntry(additions, detached, removals, fields["epoch"], fields.get("closed"), from_detached, tokens)
+    return LogEntry(
+        additions, detached, removals, fields["epoch"], fields.get("closed"), from_detached, tokens, voids
+    )

@@ -75,9 +75,11 @@ Each list of closed epochs, cleaned identifiers, features, job inputs, pinned en
 
 The checker reads every remaining node under `deduplication_hashes`. A token identifies an insert in the same incarnation, with a regular part at level 0 or 1, no mutation and one block equal to the recorded block number. Replacing a void token requires removing and creating the node. A later write to it changes `mzxid` and fails the audit.
 
-If the insert is still in the log, the checker compares the part name, uid, token and creation transaction id. A later retained insert using the same hash rules out the older owner. A token can expire while its insert is still in the log. It can also outlive both the part and the log entry.
+If the insert is still in the log, the checker compares the part name, uid, token and creation transaction id. A later retained insert using the same hash rules out the older owner. A surviving original part must have been created in the same Keeper transaction as the token. A token can expire while its insert is still in the log. It can also outlive both the part and the log entry.
 
-For a trimmed insert the token's creation transaction must fit in a gap in the retained log after any earlier use of the hash. Entry zero can only be a table creation. Several tokens of one asynchronous insert must agree on the part and transaction. A gap cannot prove what the missing insert contained. Establishing which retries succeeded, and whether a token should have expired, requires the operation history.
+For a trimmed insert the token's creation transaction must fit in a gap in the retained log after any earlier use of the hash and before any retained removal or closure of its author. Entry zero can only be a table creation. Each insert takes one log slot. Several tokens of one asynchronous insert must agree on the part and transaction. Two insert uids cannot claim the same transaction, name or block.
+
+If a retained log entry voided a block with a surviving token, the current void ranges must still cover the block. The ranges can merge or overlap. A gap cannot prove what the missing insert contained. Establishing which retries succeeded, and whether a token should have expired, requires the operation history.
 
 ## Scope
 

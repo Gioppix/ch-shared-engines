@@ -119,7 +119,6 @@ def run(k, bucket, endpoint, proxy):
     put(man, manifest)
     extras = f"manifest: {man}\t{len(manifest)}\n"
     source = part("p_1_1_0", uid, 2, extras)
-    create(t + "/parts/p_1_1_0", source)
     copy = part("p_2_2_0", clone, 0, extras + f"dep: {uid}\t{a}\t2\t{3 + len(manifest)}\n")
     create(t + "/detached/" + clone, copy)
     ref = root + "/refs/" + uid + "/" + clone
@@ -148,6 +147,7 @@ def run(k, bucket, endpoint, proxy):
     other_token = t + "/deduplication_hashes/p-2"
     value = f"name: p_1_1_0\nuid: {uid}\nblock: 1\n"
     transaction = k.transaction()
+    transaction.create(t + "/parts/p_1_1_0", (header + source).encode())
     transaction.create(log1, (header + log(1) + "token: p-1\ntoken: p-2\nadd: p_1_1_0\n" + source + "\n").encode())
     transaction.create(token, (header + value).encode())
     transaction.create(other_token, (header + value).encode())
@@ -224,6 +224,9 @@ def run(k, bucket, endpoint, proxy):
     check("healthy")
     k.delete(other_token)
     check("one token expired")
+    k.delete(t + "/parts/p_1_1_0")
+    create(t + "/parts/p_1_1_0", source)
+    check("separate part", 2, "separate token and part")
     write(token, value)
     check("rewritten token", 2, "rewritten token")
     k.delete(token)
