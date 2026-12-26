@@ -19,7 +19,7 @@ function expect()
 {
     local error=$1 output
     output=$(sql "$2")
-    grep -o -m1 "($error)" <<< "$output" || echo "expected $error, got: $output"
+    grep -o "($error)" <<< "$output" | head -n 1 | grep . || echo "expected $error, got: $output"
 }
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"

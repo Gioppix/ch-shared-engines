@@ -3,6 +3,7 @@
 #include <Processors/Sinks/SinkToStorage.h>
 #include <Storages/MergeTree/InsertBlockInfo.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Common/ProfileEvents.h>
 
@@ -44,6 +45,7 @@ private:
     void finishDelayedParts();
     /// Returns the number of the log entry.
     Int64 commit(NewPart & new_part);
+    [[noreturn]] void throwEpochClosed(const SharedMergeTreeSession::Joined & joined, const String & part_name) const;
 
     StorageSharedMergeTree & storage;
     const StorageMetadataPtr metadata_snapshot;
