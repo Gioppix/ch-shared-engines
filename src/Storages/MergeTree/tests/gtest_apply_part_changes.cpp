@@ -15,13 +15,22 @@
 #include <Common/tests/gtest_global_context.h>
 #include <Common/tests/gtest_global_register.h>
 
+#include <Poco/AutoPtr.h>
+#include <Poco/ConsoleChannel.h>
+#include <Poco/Logger.h>
+
 #include <filesystem>
 
 using namespace DB;
 
-/// `LOGICAL_ERROR` aborts in such builds.
+/// `LOGICAL_ERROR` aborts in such builds, and the message is only in the log.
 #ifdef DEBUG_OR_SANITIZER_BUILD
-#define EXPECT_LOGICAL_ERROR(statement, message) EXPECT_DEATH(statement, message)
+#define EXPECT_LOGICAL_ERROR(statement, message) \
+    EXPECT_DEATH( \
+    { \
+        Poco::Logger::root().setChannel(Poco::AutoPtr<Poco::ConsoleChannel>(new Poco::ConsoleChannel)); \
+        statement; \
+    }, message)
 #else
 #define EXPECT_LOGICAL_ERROR(statement, message) EXPECT_THROW(statement, Exception)
 #endif
@@ -147,7 +156,7 @@ TEST_F(ApplyPartChangesDeathTest, RefusesWhatDoesNotFit)
     auto second = makePart("1_2_2_0", 1, 20);
     apply({first, second}, {});
 
-    auto merged = makePart("1_1_2_1", 1, 30);
+    auto merged = makePart("1_1_3_1", 1, 30);
     EXPECT_LOGICAL_ERROR(apply({merged}, {first}), "covers the part 1_2_2_0");
 
     auto unknown = makePart("1_5_5_0", 1, 1);
@@ -157,7 +166,7 @@ TEST_F(ApplyPartChangesDeathTest, RefusesWhatDoesNotFit)
     EXPECT_LOGICAL_ERROR(apply({unknown, overlapping}, {}), "The added parts 1_5_5_0 and 1_5_6_1 overlap");
 
     apply({merged}, {first, second});
-    auto covered = makePart("1_2_2_0", 1, 20);
+    auto covered = makePart("1_3_3_0", 1, 20);
     EXPECT_THROW(apply({covered}, {}), Exception);
 
     /// The partition ID is right, but the value is not.
@@ -165,8 +174,8 @@ TEST_F(ApplyPartChangesDeathTest, RefusesWhatDoesNotFit)
     EXPECT_THROW(apply({wrong_partition}, {}), Exception);
 
     /// None of this has changed anything, so a part that was refused can be added later.
-    EXPECT_EQ(getActive(), (Strings{"1_1_2_1"}));
+    EXPECT_EQ(getActive(), (Strings{"1_1_3_1"}));
     EXPECT_EQ(table->getTotalActiveSizeInRows(), 30);
     apply({unknown}, {});
-    EXPECT_EQ(getActive(), (Strings{"1_1_2_1", "1_5_5_0"}));
+    EXPECT_EQ(getActive(), (Strings{"1_1_3_1", "1_5_5_0"}));
 }
