@@ -78,5 +78,12 @@ sql "SYSTEM DISABLE FAILPOINT smt_open_part_fail"
 sql "SELECT count(), max(k) FROM r2"
 sql "SELECT count() FROM r1 SETTINGS select_sequential_consistency = 1"
 
+echo "-- an insert that Keeper refuses, here because of the version of the schema, leaves nothing behind"
+path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
+metadata=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path' AND name = 'metadata'")
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$path/metadata' '$metadata'"
+expect KEEPER_EXCEPTION "INSERT INTO r1 VALUES (14)"
+sql "SELECT count() FROM r1 SETTINGS select_sequential_consistency = 1"
+
 sql "DROP TABLE r1 SYNC"
 sql "DROP TABLE r2 SYNC"

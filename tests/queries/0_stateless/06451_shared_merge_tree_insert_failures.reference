@@ -32,3 +32,6 @@ r2	1	1
 -- it works as soon as the part can be read
 7	13
 7
+-- an insert that Keeper refuses, here because of the version of the schema, leaves nothing behind
+(KEEPER_EXCEPTION)
+7

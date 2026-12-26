@@ -196,12 +196,17 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     part->info.max_block = insert->blockNumber();
     part->setName(part->getNewName(part->info));
 
-    bool is_used = false;
+    bool may_be_committed = false;
     part->is_temp = false;
     part->renameTo(part->name, /*remove_new_dir_if_exists=*/ false);
     SCOPE_EXIT_SAFE({
-        if (!is_used)
+        /// The entry was not sent, or Keeper has refused it. So it will never be in the log.
+        if (!may_be_committed)
+        {
+            storage.updater->removeLocalPart(attempt.uid());
+            attempt.discard();
             storage.forgetPart(std::exchange(part, nullptr));
+        }
     });
 
     LogEntry entry;
@@ -216,11 +221,12 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     /// The entry can be applied before the reply arrives, so all of this comes before the request.
     storage.updater->addLocalPart(attempt.uid(), part);
     attempt.setSent();
+    /// Throws only if nothing was sent.
     auto result = insert->send(entry, storage.updater->pinFloor());
+    may_be_committed = insert->mayBeCommitted();
 
     if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
     {
-        is_used = true;
         storage.updater->acknowledge(committed->sequence);
         attempt.setCommitted();
         LOG_DEBUG(storage.log, "Inserted the part {} ({}) with the log entry {}", part->name, attempt.uid(), committed->sequence);
@@ -230,7 +236,6 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     if (const auto * unknown = std::get_if<SharedMergeTreeKeeper::Unknown>(&result))
     {
         /// Nobody knows whether the part exists, so nothing is deleted. If its entry appears in the log, the part is used.
-        is_used = true;
         const auto uid = attempt.uid();
         storage.updater->addUnresolved({std::move(insert), std::move(new_part.attempt)});
         throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
@@ -240,8 +245,6 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     }
 
     const auto & refused = std::get<SharedMergeTreeKeeper::Refused>(result);
-    storage.updater->removeLocalPart(attempt.uid());
-    attempt.discard();
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Epoch)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
             "The part {} was not inserted, because the replica has lost its epoch {}", part->name, joined.epoch.epoch);
