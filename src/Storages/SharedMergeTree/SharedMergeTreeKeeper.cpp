@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 
 #include <Common/Exception.h>
+#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/SipHash.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <charconv>
 #include <base/EnumReflection.h>
+#include <base/scope_guard.h>
 
 
 namespace DB
@@ -153,6 +155,41 @@ void checkCreateResult(Error code, const Requests & ops, const Responses & respo
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Reserved table or database marker {} exists", check->path);
     }
     zkutil::KeeperMultiException::check(code, ops, responses);
+}
+
+/// Only Keeper knows the name of an ephemeral sequential node until we
+/// receive the response. Do not lose that name to a local memory limit.
+String createSequentialFence(auto & client, zkutil::ZooKeeper * session, const Requests & ops)
+{
+    static const String reason = "Lost the name of a SharedMergeTree fence";
+    Responses responses;
+    responses.reserve(ops.size());
+    Error code;
+    {
+        LockMemoryExceptionInThread lock(VariableContext::Global);
+        try
+        {
+            code = client.tryMulti(ops, responses);
+            if (code == Error::ZOK)
+                return std::move(dynamic_cast<Coordination::CreateResponse &>(*responses.back()).path_created);
+        }
+        catch (const Coordination::Exception &)
+        {
+            /// A Keeper rejection creates nothing. On a timeout the client
+            /// already ends the session and expires its ephemeral nodes.
+            throw;
+        }
+        catch (...)
+        {
+            if (session && !session->expired())
+            {
+                tryLogCurrentException("SharedMergeTreeKeeper", reason);
+                session->finalize(reason);
+            }
+            throw;
+        }
+    }
+    throw zkutil::KeeperMultiException(code, ops, responses);
 }
 
 void appendLog(Requests & ops, const String & table, const String & data)
@@ -419,18 +456,29 @@ SharedMergeTreeKeeper::Creation SharedMergeTreeKeeper::reserveIncarnation(
     if (parseRecord<RootID>(keeper.get(id_path, &stat)).root_id != root_id)
         throw Exception(ErrorCodes::METADATA_MISMATCH, "Wrong SharedMergeTree root id for {}", root);
 
-    auto responses = keeper.multi({
+    Creation result({}, {}, root_id);
+    result.fence = createSequentialFence(keeper, &keeper, {
         checkIdentity(id_path, stat.czxid, stat.version),
         makeCreateRequest(root + "/creating/create-", "", zkutil::CreateMode::EphemeralSequential)});
-    auto fence = std::move(dynamic_cast<Coordination::CreateResponse &>(*responses.back()).path_created);
-    const auto number = suffix(zkutil::zooKeeperNodeName(fence), "create-");
+    SCOPE_FAIL({
+        try
+        {
+            result.cancel(keeper);
+        }
+        catch (...)
+        {
+            tryLogCurrentException("SharedMergeTreeKeeper", "Cannot release an unused creation fence");
+        }
+    });
+    const auto number = suffix(zkutil::zooKeeperNodeName(result.fence), "create-");
     /// The sequential number distinguishes cloned random generators. The
     /// random value distinguishes equal numbers after a Keeper restore.
     SipHash hash;
     hash.update(parseUUID({reinterpret_cast<const UInt8 *>(root_id.data()), root_id.size()}).toUnderType());
     hash.update(number);
     hash.update(random.toUnderType());
-    return Creation(getSipHash128AsHexString(hash), std::move(fence), root_id);
+    result.id = getSipHash128AsHexString(hash);
+    return result;
 }
 
 void SharedMergeTreeKeeper::Creation::cancel(zkutil::ZooKeeper & keeper)
@@ -988,12 +1036,7 @@ std::unique_ptr<SharedMergeTreeKeeper::Insert> SharedMergeTreeKeeper::allocateIn
         checkEpoch(joined),
         makeCreateRequest(blockNumbersPath(partition) + "/block-",
                           serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart), zkutil::CreateMode::EphemeralSequential)};
-    Responses responses;
-    responses.reserve(ops.size());
-    auto code = client->tryMulti(ops, responses);
-    zkutil::KeeperMultiException::check(code, ops, responses);
-    /// Adopt the fence before parsing the suffix or doing anything else that can throw.
-    insert->fence.swap(dynamic_cast<Coordination::CreateResponse &>(*responses.back()).path_created);
+    insert->fence = createSequentialFence(*client, client->getKeeper().get(), ops);
     insert->block = numbers.fromNodeName(zkutil::zooKeeperNodeName(insert->fence));
     if (insert->block == (1LL << 30))
         LOG_WARNING(getLogger("SharedMergeTreeKeeper"), "Half the block numbers for partition {} in {} are used", partition, tablePath());

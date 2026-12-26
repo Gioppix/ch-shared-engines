@@ -1,9 +1,11 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
+#include <future>
 #include <gtest/gtest.h>
 
 
@@ -33,24 +35,38 @@ public:
     String first_path;
     std::function<void()> before_read;
 
-    void multi(const Coordination::Requests & requests, Coordination::MultiCallback callback) override
-    {
-        interleave(requests);
-        TestKeeper::multi(requests, std::move(callback));
-    }
+    bool fail_after_multi = false;
+    bool reject_multi = false;
+    bool protected_allocation = false;
 
+    using TestKeeper::multi;
     void multi(std::span<const Coordination::RequestPtr> requests, Coordination::MultiCallback callback) override
     {
-        interleave(requests);
-        TestKeeper::multi(requests, std::move(callback));
-    }
-
-private:
-    void interleave(std::span<const Coordination::RequestPtr> requests)
-    {
+        if (std::exchange(reject_multi, false))
+        {
+            Coordination::MultiResponse refused;
+            refused.error = Coordination::Error::ZOUTOFMEMORY;
+            callback(refused);
+            return;
+        }
+        if (std::exchange(fail_after_multi, false))
+        {
+            protected_allocation = LockMemoryExceptionInThread::isBlocked(VariableContext::Global, true);
+            /// Wait for the write to succeed, then throw in the calling thread
+            /// before it receives the path. The session itself is still alive.
+            auto applied = std::make_shared<std::promise<Coordination::Error>>();
+            auto future = applied->get_future();
+            TestKeeper::multi(requests, [applied](const Coordination::MultiResponse & response)
+            {
+                applied->set_value(response.error);
+            });
+            EXPECT_EQ(future.get(), Coordination::Error::ZOK);
+            throw std::bad_alloc();
+        }
         if (before_read && !requests.empty() && requests.front()->getPath() == first_path
             && dynamic_cast<const Coordination::GetRequest *>(requests.front().get()))
             std::exchange(before_read, {})();
+        TestKeeper::multi(requests, std::move(callback));
     }
 };
 
@@ -494,6 +510,38 @@ TEST_F(SharedMergeTreeKeeperTest, InsertRequiresOwnStorage)
     EXPECT_FALSE(insert->mayBeCommitted());
     EXPECT_TRUE(zk->getChildren(table.partsPath()).empty());
     EXPECT_TRUE(zk->exists(insert->fencePath()));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, BlockNumberLostToLocalException)
+{
+    allocate();
+    keeper->fail_after_multi = true;
+    EXPECT_THROW(allocate(), std::bad_alloc);
+    EXPECT_TRUE(keeper->protected_allocation);
+    EXPECT_TRUE(zk->expired());
+}
+
+TEST_F(SharedMergeTreeKeeperTest, IncarnationLostToLocalException)
+{
+    keeper->fail_after_multi = true;
+    EXPECT_THROW(reserve(), std::bad_alloc);
+    EXPECT_TRUE(keeper->protected_allocation);
+    EXPECT_TRUE(zk->expired());
+}
+
+TEST_F(SharedMergeTreeKeeperTest, RejectedAllocationKeepsSession)
+{
+    allocate();
+    keeper->reject_multi = true;
+    EXPECT_THROW(allocate(), Coordination::Exception);
+    EXPECT_FALSE(zk->expired());
+    EXPECT_TRUE(zk->exists(table.activePath(owner.epoch)));
+    EXPECT_TRUE(zk->getChildren("/t/block_numbers/all").empty());
+
+    keeper->reject_multi = true;
+    EXPECT_THROW(reserve(), Coordination::Exception);
+    EXPECT_FALSE(zk->expired());
+    EXPECT_TRUE(zk->getChildren("/smt/creating").empty());
 }
 
 TEST_F(SharedMergeTreeKeeperTest, LostAllocationReplyExpiresFence)
