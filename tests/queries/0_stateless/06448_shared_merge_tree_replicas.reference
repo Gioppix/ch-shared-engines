@@ -37,7 +37,8 @@ r1	0	1	1
 1
 r2	0	2	2	
 r2	0	1	1	
--- an epoch belongs to no name: the drop names it, and goes on when it is removed
+-- an epoch belongs to no name: the drop names it and does not wait, and the server goes on when it is removed
+the epoch is named
 1
 0
 -- all replicas are dropped at the same time
