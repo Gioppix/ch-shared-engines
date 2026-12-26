@@ -1,0 +1,61 @@
+-- packed parts
+packed1	200	19800	5	9900
+packed2	200	19800	5	9900
+packed1	400	UInt8
+packed2	400	UInt8
+packed1	1400	400	9900
+packed2	1400	400	9900
+packed1	1400	400	0
+packed2	1400	400	0
+packed1	200	19900	1400	400	0
+packed2	200	19900	1400	400	0
+1
+1
+-- full parts
+full1	200	19800	5	9900
+full2	200	19800	5	9900
+full1	400	UInt8
+full2	400	UInt8
+full1	1400	400	9900
+full2	1400	400	9900
+full1	1400	400	0
+full2	1400	400	0
+full1	200	19900	1400	400	0
+full2	200	19900	1400	400	0
+1
+1
+-- before the mutation has reached a part
+read1	55	45
+read2	55	45
+read1	55	0
+read2	55	0
+read1	55	0
+read2	55	0
+read1	65	0
+read2	65	0
+-- an insert that has begun before
+METADATA_MISMATCH
+ins1	[(1,0)]
+ins2	[(1,0)]
+no error
+ins1	[(1,0,5),(3,0,5)]
+ins2	[(1,0,5),(3,0,5)]
+METADATA_MISMATCH
+ins1	[(1,0,5),(3,0,5)]
+ins2	[(1,0,5),(3,0,5)]
+-- another statement commits first
+no error
+race1	[(1,'11')]	String
+race2	[(1,'11')]	String
+CANNOT_ASSIGN_ALTER
+race1	[(1,11)]	UInt64
+race2	[(1,11)]	UInt64
+-- a type that needs no rewrite, with an index over the column
+types1	1	1
+types2	1	1
+55
+0
+55
+55
+0
+55
