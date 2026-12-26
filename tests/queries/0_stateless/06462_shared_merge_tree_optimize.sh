@@ -133,11 +133,11 @@ expect FAULT_INJECTED sql "OPTIMIZE TABLE r2 PARTITION 9 SETTINGS optimize_throw
 sql "SYSTEM DISABLE FAILPOINT smt_open_part_fail"
 parts 8
 
-echo "-- the parts are too large to be merged into one packed part"
+echo "-- small parts, and a merge that is too large for a packed part"
 sql "CREATE TABLE small_limit (k UInt64) ENGINE = SharedMergeTree('$path/small_limit', '1') ORDER BY k SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage_on_object_storage = 100000"
 for i in 1 2; do sql "INSERT INTO small_limit VALUES ($i)"; done
 sql "OPTIMIZE TABLE small_limit SETTINGS optimize_throw_if_noop = 1"
 sql "INSERT INTO small_limit VALUES (3)"
 sql "INSERT INTO small_limit SELECT number FROM numbers(100000)"
-sql "OPTIMIZE TABLE small_limit SETTINGS optimize_throw_if_noop = 1" | grep -o -m1 'are not supported yet'
+sql "OPTIMIZE TABLE small_limit SETTINGS optimize_throw_if_noop = 1"
 sql "SELECT count(), uniqExact(_part) FROM small_limit"

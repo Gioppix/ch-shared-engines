@@ -575,6 +575,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_merge_pause_before_commit) \
     REGULAR(smt_merge_resolve_fail) \
     REGULAR(smt_merge_memory_limit) \
+    ONCE(smt_write_manifest_fail) \
     ONCE(smt_assign_job_conflict) \
     PAUSEABLE_ONCE(smt_metadata_update_pause_before_apply) \
     PAUSEABLE(mt_pause_before_register_mutation) \

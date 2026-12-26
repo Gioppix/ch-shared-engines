@@ -1616,9 +1616,6 @@ public:
     /// Has additional constraint in replicated version
     virtual bool canUseAdaptiveGranularity() const;
 
-    /// If false, all new parts are written into one archive, regardless of their size and the settings.
-    virtual bool canUseFullPartStorage() const { return true; }
-
     /// Get constant pointer to storage settings.
     /// Copy this pointer into your scope and you will get consistent settings.
     /// When `settings_changes` is provided, apply the overrides on top of the table settings.
