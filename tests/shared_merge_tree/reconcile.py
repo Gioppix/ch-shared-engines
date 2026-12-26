@@ -145,6 +145,21 @@ class KeeperSnapshot:
         require(stat.ephemeralOwner != 0, f"wrong Keeper lifetime for {path}")
         return record(lines(data), {"epoch": 1})["epoch"]
 
+    def last_cleaning(self, path):
+        """Read how the last round of a cleaner has ended. The node appears after the first round and changes at any time."""
+        try:
+            data, stat = self.client.get(path)
+        except NoNodeError:
+            return
+        require(stat.ephemeralOwner == 0, f"wrong Keeper lifetime for {path}")
+        fields = record(lines(data), {"replica": 1}, optional={"finished": 1, "error": 1})
+        require(fields["replica"], "no replica")
+        if "finished" in fields:
+            number(fields["finished"], 63)
+        if "error" in fields:
+            size = len(fields["error"].encode(errors="surrogateescape"))
+            require(0 < size <= 1000, f"error of {size} bytes")
+
     def created_after_update(self, path, other):
         created, _, _, _ = self.versions[path]
         _, updated, _, _ = self.versions[other]
@@ -296,7 +311,9 @@ class Audit:
     def check_reserved_children(self, path, inc=None):
         # These names let `ReplicatedMergeTree` mistake the directory for its own table.
         names = (
-            self.k.cleaned_children(path, lambda old, new: old ^ new <= {"cleaner"})
+            self.k.cleaned_children(
+                path, lambda old, new: old - new <= {"cleaner"} and new - old <= {"cleaner", "last_cleaning"}
+            )
             if inc
             else self.k.children(path)
         )
@@ -1072,8 +1089,15 @@ class Audit:
         self.k.verify()
         # The comparison above allows that a lease has come meanwhile.
         for inc, table in self.tables.items():
-            if inc not in self.dropped and (holder := self.k.lease(f"{table}/cleaner")) is not None:
+            if inc in self.dropped:
+                continue
+            if (holder := self.k.lease(f"{table}/cleaner")) is not None:
                 require(holder in self.epochs[inc], f"unknown cleaner {holder} of {table}")
+            try:
+                self.k.last_cleaning(f"{table}/last_cleaning")
+            except ValueError as error:
+                # Nothing is decided by this node, so everything else that was found stays true.
+                self.errors.append(f"invalid {table}/last_cleaning: {error}")
         if self.expect_retained_drops:
             count = total = 0
             for inc, paths in sorted(self.retained.items()):
