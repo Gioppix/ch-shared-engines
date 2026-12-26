@@ -69,7 +69,8 @@ SharedMergeTreeMergeTask::~SharedMergeTreeMergeTask()
 {
     /// The part goes before the attempt that owns its objects.
     merge_task.reset();
-    if (new_part)
+    /// After it was handed over, it can be a part of the table, and forgetting it would hide its rows on this server.
+    if (new_part && !is_handed_over)
         StorageSharedMergeTree::forgetPart(std::exchange(new_part, nullptr));
 }
 
@@ -209,6 +210,7 @@ void SharedMergeTreeMergeTask::commit()
         throwIfStopped();
 
         /// The entry can be applied before the reply arrives, so both come before the first request.
+        is_handed_over = true;
         storage.updater->addLocalPart(entry.id, new_part);
         selected.attempt->setSent();
 

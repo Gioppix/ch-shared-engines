@@ -109,6 +109,8 @@ private:
 
     MergeTaskPtr merge_task;
     MergeTreeData::MutableDataPartPtr new_part;
+    /// The updater knows the part, so from here on only `discard` may forget it.
+    bool is_handed_over = false;
 };
 
 using SharedMergeTreeMergeTaskPtr = std::shared_ptr<SharedMergeTreeMergeTask>;
