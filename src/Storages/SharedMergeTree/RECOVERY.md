@@ -27,14 +27,13 @@ Objects under `<disk prefix>/recovery/<incarnation>/`. None is ever rewritten.
 | `delta-<generation>-<from>-<to>-<id>` | the log entries after `from` up to `to`, as they are in Keeper | every period if there are new entries (`shared_merge_tree_recovery_period_seconds`, 30 by default), and by each statement in the third row above before it returns |
 | `base-<generation>-<position>-<id>` | state at `position`: schema, names of live parts, detached parts, removals not yet cleaned, unfinished mutations, tokens, epochs with their marks | when the deltas exceed a tenth of the live parts, or 1,000 objects |
 | `segment-<id>` | records of up to 1,000 parts and the small metadata files of each | with a base. Reused while at least half of its parts live |
-| `epoch-<e>` | empty. Shows that the epoch began while recovery was on | by a join, before the first insert of the epoch |
 | `claim-<n>` | the incarnation that recovered this one. **Permanent** unless aborted | by recovery |
 | `dropped` | empty | by `DROP TABLE`, always, also when recovery is off |
 | `disabled-<generation>` | empty | when recovery is turned off. Ends this generation |
 
-A log entry must therefore describe its change completely: `ALTER` contains the new schema, a mutation its commands and block numbers, a drop its void ranges, an insert its tokens. A new base is folded from the last base and the deltas, not read from Keeper, so comparing the two is a real test. Only the first base of a generation is read from Keeper, in the same way as a join (section 8). The fold **removes the tokens inside a void range** when it applies the entry, so a base contains only valid tokens and needs no void ranges. It also evicts old tokens by the limits of the table, in log order and by the `created` times of the entries.
+A log entry must therefore describe its change completely: `ALTER` contains the new schema, a mutation its commands and block numbers, a drop its void ranges, an insert its tokens. A new base is folded from the last base and the deltas, not read from Keeper, so comparing the two is a real test. Only the first base of a generation is read from Keeper, in the same way as a join (section 8). The fold **removes the tokens inside a void range** when it applies the entry, so a base contains only valid tokens and needs no void ranges. It evicts old tokens **by their number only, in the order of the log**. The time limit of tokens depends on the clocks of hosts and is not used here: restored tokens count as new, so a repeated insert may be suppressed a little longer than usual after a recovery, never shorter.
 
-**Use of the resolved mark** (section 10). A base keeps, for every epoch since recovery was turned on, and for each that was open at that time, whether it is closed, its highest mark for kind `i`, and the committed uids of kind `i` at or above that mark. All commits below the mark have earlier entries, so a state that contains the entry contains them too. The marks are separate for each kind because a merge can run for hours: with a common mark, every insert of those hours would be listed. An epoch needs one short line, which is never forgotten.
+**Use of the resolved mark** (section 10). A base keeps, for every epoch the table ever had, whether it is closed, its highest mark for kind `i`, and the committed uids of kind `i` at or above that mark. All commits below the mark have earlier entries, so a state that contains the entry contains them too. The marks are separate for each kind because a merge can run for hours: with a common mark, every insert of those hours would be listed. An epoch needs one short line, which is never forgotten.
 
 This closes a gap: the blob of an insert that was committed, dropped and cleaned can appear again when a delayed duplicate `PUT` lands. By then no removal record is left. But its counter is below the mark, or it is listed as committed, so recovery does not offer it.
 
@@ -102,7 +101,9 @@ Steps 1 and 2 above also protect against a Keeper that was believed lost and com
 3. **Read** the newest base and all following deltas without a gap.
 4. **Create** `T` with `recovering-<new incarnation>` instead of `table-<...>`, so no replica can join. Set `metadata` until its version equals the recovered one, as `RESTORE REPLICA` of `ReplicatedMergeTree` does. Set `base` in `block_numbers/<partition>` above every known block number.
 5. **Attach** each part under its old name as a clone: a new uid with a reference to the old one. No blob is copied. The source record that a new reference needs is here the claimed state: the claim stops all deletes of the old side, and the new side deletes nothing of an incarnation that is not in `<root>/dropped`. Unfinished mutations are created again with their old block numbers.
-6. **Offer** what is newer than the state: a uid of kind `i` with blobs becomes a detached part with the reason `unconfirmed` if its epoch is in the state or has an `epoch-<e>` object, was not closed in the state, its counter is at or above the **resolved mark** of that epoch, and the state does not list it as committed. A blob may also belong to an insert that failed. Parts with equal checksums are marked, since they can be a retried insert.
+6. **Offer** what is newer than the state: a uid of kind `i` with blobs becomes a detached part with the reason `unconfirmed` if its epoch was not closed in the state, its counter is at or above the **resolved mark** of that epoch, and the state does not list it as committed. An epoch that the state does not know began after its position. A blob may also belong to an insert that failed.
+
+   While recovery is on, an insert also writes its tokens into the part, as the small file `insert_tokens.txt`. So recovery knows the tokens of each offered part. It recognizes a retried insert exactly, marks it, and restores the token when the operator attaches the part, so that a client can still retry safely.
 
    **Such a part is checked and copied before it is offered.** The old side may have sent a delete for it that is still on its way, and a claim cannot call that back. So its blobs are copied to fresh keys, and only the copy gets a record. A packed part must have a readable index and matching sizes. A full part must have its manifest, which is written last, and every blob the manifest names. An incomplete part is reported, never offered.
 7. **Write** the first base of the new incarnation. Then one multi replaces `recovering-<...>` with `table-<...>`.
@@ -111,7 +112,7 @@ A crash in between leaves the claim and `recovering-<...>`. The same statement c
 
 The other replicas then join as usual. The blobs of the old incarnation are not deleted, because the engine never deletes blobs of an incarnation that is neither in `<root>/tables` nor in `<root>/dropped`. When the operator has looked at the unconfirmed parts, a `SYSTEM` statement adds the old incarnation to `<root>/dropped` with the key `successor`. It refuses while another table that is not yet recovered refers to those blobs.
 
-The same statement handles **owners that were dropped before the loss**. A recovered table may use blobs of a table that no longer existed, for example after a clone. Nobody recovers that table, so nobody would ever delete its blobs. The statement therefore also adds each such incarnation, which has the object `dropped`, to `<root>/dropped` with the key `foreign`, under the same condition.
+**If tables share blobs** (not in the first version, see section 7), the same statement handles **owners that were dropped before the loss**. A recovered table may use blobs of a table that no longer existed, for example after a clone. Nobody recovers that table, so nobody would ever delete its blobs. The statement therefore also adds each such incarnation, which has the object `dropped`, to `<root>/dropped` with the key `foreign`, under the same condition.
 
 ## Fences are permanent
 
@@ -179,7 +180,7 @@ A joining replica may read `segment` objects instead of single parts: list the n
 
 **A table that existed before this feature** has a `table` object and `T/recovery` in the state `off`. Turning recovery on writes its entry in the index by path and then the first base. Nothing else has to be converted.
 
-Epochs that were closed before that are unknown to the first base, because Keeper keeps no record of them. A delayed `PUT` could still bring back a dropped insert of such an epoch. That is why recovery offers inserts only of epochs that it knows: from a base, or from an `epoch-<e>` object. Blobs of any other epoch are reported, never offered.
+The first base takes the closed epochs from `T/closed_epochs`, which the core keeps for the whole life of the table. So a delayed `PUT` of an old, dropped insert is recognized: its epoch is known as closed. The file `insert_tokens.txt` is needed only for inserts after the recovery position, so parts written before the feature do not need it.
 
 ## Formats of recovery
 
