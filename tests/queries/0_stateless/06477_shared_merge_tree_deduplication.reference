@@ -26,3 +26,5 @@ t2	INSERT_WAS_DEDUPLICATED	2	1	1
 -- a statement has removed the rows, so the next insert replaces the token, and the one after it is a duplicate again
 2
 1
+-- the tokens go together with the table
+0
