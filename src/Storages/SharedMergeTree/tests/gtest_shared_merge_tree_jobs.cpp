@@ -7,6 +7,7 @@
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <IO/ReadBufferFromString.h>
 #include <IO/WriteBufferFromString.h>
 #include <Storages/MergeTree/Compaction/PartProperties.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeMutationEntry.h>
@@ -292,6 +293,8 @@ protected:
         mutation_entry.create_time = 1;
         mutation_entry.source_replica = "r1";
         mutation_entry.block_numbers = mutation.blockNumbers();
+        ReadBufferFromOwnString command(String("(DELETE WHERE 1)"));
+        mutation_entry.commands.readText(command, /*with_pure_metadata_commands=*/ false);
         WriteBufferFromOwnString text;
         mutation_entry.writeText(text);
 
