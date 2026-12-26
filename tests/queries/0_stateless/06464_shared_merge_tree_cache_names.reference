@@ -1,19 +1,29 @@
 -- no row matches, and the cache knows that
-all_0_0_0	1000
+all_1_1_0	1000
 0
 0
 0
-all_0_0_0	1000
+all_1_1_0	1000
 0
 0
 0
 -- all rows match, in a part with the same name
-all_0_0_0	1000
-1000
-1000
+all_0_0_0	1
+all_1_1_0	1000
 499
-all_0_0_0	1000
 1000
 1000
+0
+1
+all_0_0_0	1
+all_1_1_0	1000
 499
--- queries that found something in the cache
+1000
+1000
+0
+1
+-- queries on the first table that found something in the cache
+2 filter	1
+2 prewhere	1
+2 projection	1
+2 top	1
