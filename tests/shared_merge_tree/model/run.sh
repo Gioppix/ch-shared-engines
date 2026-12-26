@@ -242,7 +242,54 @@ model=MergeGap
 check None 0 'Model checking completed. No error has been found.'
 check FencesFirst 12 'Invariant I3 is violated'
 check RawSuffix 12 'Invariant I3 is violated'
+check OldConnection 12 'Invariant I3 is violated'
+check StaleNow 12 'Invariant I3 is violated'
 check MergeProbe 12 'Invariant NoMergeWitness is violated'
+
+model=Assignment
+check None 0 'Model checking completed. No error has been found.'
+check Targets 12 'Invariant NoCrossing is violated'
+check IgnoreMap 12 'Invariant NoConflict is violated'
+check SplitList 12 'Invariant NoConflict is violated'
+check SkipVersion 12 'Invariant NoConflict is violated'
+check LateContent 12 'Invariant InputsLive is violated'
+check StaleHead 12 'Invariant InputsLive is violated'
+check OvertakeProbe 12 'Invariant NoOvertakeWitness is violated'
+check CancelProbe 12 'Invariant NoCancelWitness is violated'
+check CommitProbe 12 'Invariant NoCommitWitness is violated'
+
+model=PatchOrder
+check None 0 'Model checking completed. No error has been found.'
+check LateMutation 12 'Invariant InOrder is violated'
+check IgnoreUpdate 12 'Invariant InOrder is violated'
+check IgnoreUnknown 12 'Invariant InOrder is violated'
+check SkipPatch 12 'Invariant InOrder is violated'
+check Group 12 'Invariant InOrder is violated'
+check SkipFirst 12 'Invariant InOrder is violated'
+check SplitProbe 12 'Invariant NoSplitWitness is violated'
+check CancelProbe 12 'Invariant NoCancelWitness is violated'
+check BelowProbe 12 'Invariant NoBelowWitness is violated'
+check RetryProbe 12 'Invariant NoRetryWitness is violated'
+
+model=MutationOrder
+check None 0 'Model checking completed. No error has been found.'
+check LateVersion 12 'Invariant NoSkip is violated'
+check SkipCheck 12 'Invariant NoSkip is violated'
+check KeepNumber 12 'Invariant NoSkip is violated'
+check RetryProbe 12 'Invariant NoRetryWitness is violated'
+
+model=Reconnect
+check None 0 'Model checking completed. No error has been found.'
+check NoEpoch 12 'Invariant P0 is violated'
+check Exists 12 'Invariant Owns is violated'
+check SyncOnly 12 'Invariant Owns is violated'
+check NoVersion 12 'Invariant Owns is violated'
+check CompareEarly 12 'Invariant I30 is violated'
+check SelectEarly 12 'Invariant I3 is violated'
+check RetryProbe 12 'Invariant NoRetryWitness is violated'
+check LateProbe 12 'Invariant NoLateWitness is violated'
+check Exists 12 'Invariant NoTakeover is violated' Fault ReconnectLive
+check NoVersion 12 'Invariant NoTakeover is violated' Fault ReconnectLive
 
 model=Discard
 check None 0 'Model checking completed. No error has been found.'
