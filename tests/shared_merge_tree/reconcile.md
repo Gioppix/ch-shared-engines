@@ -59,7 +59,9 @@ The checker rejects overlapping live table and registry paths. It also checks fo
 
 The registration, epoch and position must persist across session expiry. If `active` exists it must be ephemeral and name the same server. The checker verifies the session owner field on the same read as the record. A server may support a newer layout or extra features while the table still uses layout 1.
 
-The checker reads ephemeral merge and mutation jobs in `jobs/<partition>`. It checks the fence and output identifiers, the target partition and the input names. It cannot establish that the selector considered every competing operation. A job may lose its inputs before it commits.
+The checker reads ephemeral merge and mutation jobs in `jobs/<partition>`. It checks the fence and output identifiers and compares the inputs with the target, both in a job and in a retained log entry. A merge consumes disjoint parts in block order in one partition, keeps the two outer endpoints, raises the level and preserves or raises the mutation version. A mutation consumes one part, preserves its blocks and level and raises the mutation version. A job may lose its inputs before it commits. The checker cannot establish that the selector considered every competing operation.
+
+An insert adds one block at level 0 or 1. A lightweight update adds one patch block at level 0. Its mutation suffix is the nonzero block number of the update in the original partition. Patch parts cannot be relocated. An attach, replacement or move into a table gives each added regular part a single block with no mutation suffix. A detached part keeps its original name, even if it spans several blocks or has a mutation suffix.
 
 Each list of closed epochs, cleaned identifiers, features, job inputs, pinned entries, tokens or forgotten mutations must have distinct members in its own record. Void ranges can repeat or overlap. Extension keys must match `x-[a-z0-9]([a-z0-9 -]*[a-z0-9])?` and their fields follow the same escaping rules as known fields.
 
@@ -71,6 +73,8 @@ A retained addition supplies the full immutable part record, including individua
 
 When the log is complete from entry zero, every recorded part and removal must have an addition. A trimmed log must contain the head, each pinned entry and all entries after the lowest nonnegative applied position. A joining epoch at `-1` provides no evidence about the start of the retained log.
 
-Live parts of the same partition must have disjoint ranges. A merge can span a void block. Neither endpoint of a live part may be void, even for zero rows. The endpoint check excludes patch partitions until lightweight updates define their void ranges. Checking row membership inside a wider range needs the row history.
+Live parts of the same partition must have disjoint ranges. A merge can span a void block. Neither endpoint of a live part may be void, even for zero rows. Patch partitions have no void ranges. Checking row membership inside a wider range needs the row history.
+
+For `detach`, `replace`, `move out` and `drop`, each removed regular part must fit in one void range of its partition. The exception is `DROP DETACHED`. Its source must be a clone, with a uid of kind `c`. When the log still contains the original addition, the audit checks whether the removed part came from `parts` or `detached`. Without that entry a clone's uid alone cannot establish its origin.
 
 The checker compares two S3 inventories and rechecks the creation, data and child transaction ids and child versions of the Keeper nodes it read. This detects changes during an audit but cannot create an atomic cross-service snapshot. The audit excludes deduplication tokens, mutation state and empty `refs/<owner>` directories. Bulk data checksums, row history and recovery after loss of Keeper require separate tests. A successful audit cannot rule out a transient missing blob that was restored before inspection.

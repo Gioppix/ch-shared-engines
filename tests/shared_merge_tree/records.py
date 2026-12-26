@@ -33,7 +33,19 @@ def number(value, bits=64):
     return n
 
 
-def part_range(name):
+class PartName(NamedTuple):
+    partition: str
+    first: int
+    last: int
+    level: int
+    mutation: int
+
+    @property
+    def patch(self):
+        return self.partition.startswith("patch-")
+
+
+def part_name(name):
     partition, first, last, level, mutation = match(
         rf"({PARTITION})_({NUMBER})_({NUMBER})_({NUMBER})(?:_({NUMBER}))?", name
     )
@@ -41,7 +53,21 @@ def part_range(name):
     if mutation is not None:
         require(number(mutation, 31) != 0, f"invalid mutation {name}")
     require(int(first) <= int(last) < 1 << 31, f"invalid range {name}")
-    return partition, int(first), int(last)
+    return PartName(partition, int(first), int(last), int(level), int(mutation or 0))
+
+
+def check_replacement(kind, target, inputs):
+    require(inputs, f"missing {kind} inputs")
+    require(all(p.partition == target.partition for p in inputs), f"wrong {kind} partition")
+    require(inputs[0].first == target.first and inputs[-1].last == target.last, f"wrong {kind} range")
+    if kind == "mutate":
+        require(len(inputs) == 1, "expected one mutation input")
+        require(inputs[0].level == target.level, "mutation changes level")
+        require(inputs[0].mutation < target.mutation, "mutation version did not advance")
+    else:
+        require(all(a.last < b.first for a, b in zip(inputs, inputs[1:])), "unordered merge inputs")
+        require(all(p.level < target.level for p in inputs), "merge level did not advance")
+        require(all(p.mutation <= target.mutation for p in inputs), "merge lost mutation")
 
 
 def unescape(value):
@@ -112,11 +138,12 @@ class Part:
     # Removals and retired records contain only the summary above.
     metadata: dict | None = None
     small_files: bytes | None = field(default=None, compare=False)
+    info: PartName = field(init=False, compare=False)
 
     def __post_init__(self):
         match(UID, self.uid)
         number(self.uid[34:])
-        part_range(self.name)
+        self.info = part_name(self.name)
         require(self.count or self.uid[33] in "mc", f"no own blobs for {self.uid}")
         require(self.count or not self.size, "positive bytes without any blobs")
         for dep, (incarnation, count, _) in self.deps.items():
@@ -276,6 +303,53 @@ class LogEntry(NamedTuple):
     removals: list[Part]
     epoch: str
     closed: str | None
+    from_detached: set[str]
+
+
+def check_ranges(kind, additions, removals, voids):
+    if kind in {"merge", "mutate"}:
+        check_replacement(kind, additions[0].info, [part.info for part in removals])
+    if kind in {"insert", "update", "attach", "replace", "move in"}:
+        for part in additions:
+            p = part.info
+            require(p.first == p.last, f"multiple blocks in {kind}")
+            if kind == "update":
+                require(p.patch and p.level == 0 and p.mutation > 0, "invalid patch part")
+            else:
+                require(p.mutation == 0, f"unexpected mutation in {kind}")
+                if kind == "insert":
+                    require(p.level <= 1, "invalid insert level")
+                else:
+                    require(not p.patch, f"relocated patch in {kind}")
+    if kind == "attach":
+        require(len(removals) <= 1, "multiple detached inputs")
+        require(all(p.uid[33] == "c" for p in removals), "invalid detached uid")
+        require(all(not p.info.patch for p in removals), "relocated patch in attach")
+        return {part.uid for part in removals}
+    if kind not in {"detach", "replace", "move out", "drop"}:
+        return set()
+
+    # A single range must cover the whole removal. Among ranges that
+    # start early enough only the largest end matters.
+    by_partition = defaultdict(list)
+    for partition, start, end in voids:
+        by_partition[partition].append((start, end))
+    for ranges in by_partition.values():
+        ranges.sort(reverse=True)
+    ends = defaultdict(lambda: -1)
+    detached = set()
+    for part in sorted(removals, key=lambda x: x.info):
+        p = part.info
+        if p.patch:
+            require(kind != "detach", "cannot detach patch part")
+            continue
+        ranges = by_partition[p.partition]
+        while ranges and ranges[-1][0] <= p.first:
+            ends[p.partition] = max(ends[p.partition], ranges.pop()[1])
+        if ends[p.partition] < p.last:
+            require(kind == "drop" and part.uid[33] == "c", f"missing void for {part.name}")
+            detached.add(part.uid)
+    return detached
 
 
 def read_log(data, sequence):
@@ -295,10 +369,6 @@ def read_log(data, sequence):
         require(LOG_KEYS["create"] <= fields.keys(), f"missing schema in {kind}")
     if kind in {"insert", "update", "attach", "merge", "mutate"}:
         require(len(fields["add"]) == 1, f"expected one addition in {kind}")
-    if kind == "mutate":
-        require(len(fields["remove"]) == 1, "expected one mutation input")
-    if kind == "merge":
-        require(fields["remove"], "expected merge inputs")
     if kind == "drop":
         require(fields["remove"] or fields["void"], "empty drop")
     if kind in {"move in", "move out"}:
@@ -332,9 +402,13 @@ def read_log(data, sequence):
     if "cross" in fields:
         match(FENCE, fields["cross"][0])
         match(HEX, fields["cross"][1])
+    voids = []
     for partition, start, end in fields["void"]:
         match(PARTITION, partition)
-        require(number(start, 63) <= number(end, 63), "invalid void range")
+        require(not partition.startswith("patch-"), "void in patch partition")
+        first, last = number(start, 63), number(end, 63)
+        require(first <= last, "invalid void range")
+        voids.append((partition, first, last))
     removals = []
     for name, uid, count, size, *deps in fields["remove"]:
         pairs = dependencies(zip(deps[::4], deps[1::4], deps[2::4], deps[3::4], strict=True))
@@ -344,8 +418,9 @@ def read_log(data, sequence):
     if kind == "detach":
         require(detached and removals and fields["void"], "incomplete detach")
         require(
-            sorted(part.name for part in detached) == sorted(part.name for part in removals),
+            [part.name for part in detached] == [part.name for part in removals],
             "detach name mismatch",
         )
     check_owners(additions + detached + removals)
-    return LogEntry(additions, detached, removals, fields["epoch"], fields.get("closed"))
+    from_detached = check_ranges(kind, additions, removals, voids)
+    return LogEntry(additions, detached, removals, fields["epoch"], fields.get("closed"), from_detached)

@@ -23,10 +23,11 @@ from records import (
     NUMBER,
     PARTITION,
     UID,
+    check_replacement,
     lines,
     match,
     number,
-    part_range,
+    part_name,
     read_log,
     read_manifest,
     read_part,
@@ -271,9 +272,9 @@ class Audit:
                 (counter,) = match(rf"{fence[:32]}-m({NUMBER})", fields["uid"])
                 number(counter)
                 number(fields["created"], 63)
-                require(part_range(fields["target"])[0] == partition, f"wrong job partition in {path}")
-                for (name,) in fields["input"]:
-                    part_range(name)
+                target = part_name(fields["target"])
+                require(target.partition == partition, f"wrong job partition in {path}")
+                check_replacement(fields["type"], target, [part_name(name) for (name,) in fields["input"]])
 
     def replicas(self, table, opened, closed):
         owners = {}
@@ -399,16 +400,18 @@ class Audit:
                 part = read_retired(data) if kind == "retired" else read_part(lines(data))
                 require(name == (part.name if kind == "parts" else part.uid), f"misnamed record {path}")
                 self.register(inc, kind, part)
+                if kind == "detached":
+                    require(part.uid[33] == "c", f"invalid detached uid {part.uid}")
                 if kind == "retired":
                     self.reclaimable[part.uid] = self.k.created[path]
                 if kind == "parts":
-                    partition, start, end = part_range(name)
-                    ranges[partition].append((start, end, name))
+                    ranges[part.info.partition].append((part.info.first, part.info.last, name))
         voids = defaultdict(list)
         for partition in self.k.children(f"{table}/block_numbers"):
             match(PARTITION, partition)
             fields = self.k.fields(f"{table}/block_numbers/{partition}", {"base": 1}, repeated={"void": 2})
             number(fields["base"], 63)
+            require(not (fields["void"] and partition.startswith("patch-")), "void in patch partition")
             for start, end in fields["void"]:
                 require(number(start, 63) <= number(end, 63), "invalid void range")
                 voids[partition].append((int(start), int(end)))
@@ -453,6 +456,7 @@ class Audit:
         if not in_use.issubset(entries):
             self.errors.append(f"missing in-use log entries {in_use - entries.keys()} in {table}")
         added = set()
+        removed = {}
         names = set()
         complete = True
         previous = head + 1
@@ -464,6 +468,8 @@ class Audit:
                 for part in group:
                     require(part.uid not in added, f"uid reused in log {part.uid}")
                     added.add(part.uid)
+                    if part.uid in removed:
+                        require(removed[part.uid] == kind, f"wrong removal source for {part.uid}")
                     if kind == "parts":
                         require(part.name not in names, f"name reused in log {part.name}")
                         names.add(part.name)
@@ -486,6 +492,7 @@ class Audit:
                         self.parts[part.uid] = inc, kind, part
             for part in entry.removals:
                 require(part.uid not in added, f"removal before addition {part.uid}")
+                removed[part.uid] = "detached" if part.uid in entry.from_detached else "parts"
                 self.register(inc, "remove", part)
                 cleaning = (inc, part.uid) in self.cleaning
                 if seq <= (cleaning_low if cleaning else low) and seq not in in_use:
