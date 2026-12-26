@@ -537,9 +537,6 @@ void SharedMergeTreePartsUpdater::run()
         return;
     }
 
-    if (has_removed_parts)
-        forgetRemovedParts();
-
     try
     {
         writePosition(*current);
@@ -1013,7 +1010,18 @@ void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
 {
     /// Only in the session that has `active`: `joined` is empty as long as the epoch is only kept by signs of life. Whoever observes
     /// the epoch relies on this, because a write of the position is not a sign of life.
-    ///
+
+    /// Before anything else: after each entry, the rest would look at all removed parts that are still in use, which can be thousands.
+    const time_t now = time(nullptr);
+    if (now < next_position_write)
+    {
+        task->scheduleAfter(1000 * (next_position_write - now), /*overwrite=*/ false);
+        return;
+    }
+
+    if (has_removed_parts)
+        forgetRemovedParts();
+
     /// The marks come first: with older marks than the position, only less is final.
     Position record;
     record.resolved = current.attempts->getResolved();
@@ -1033,13 +1041,6 @@ void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
     if (is_published_known && record.applied == published.applied && record.in_use == published.in_use
         && !current.attempts->isWorthPublishing(published.resolved))
         return;
-
-    const time_t now = time(nullptr);
-    if (now < next_position_write)
-    {
-        task->scheduleAfter(1000 * (next_position_write - now), /*overwrite=*/ false);
-        return;
-    }
 
     const auto path = current.table->positionPath(current.epoch.epoch);
     if (!is_published_known)
