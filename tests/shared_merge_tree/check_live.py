@@ -129,10 +129,19 @@ def run(k, bucket, endpoint, proxy):
     put(key(a, rem), b"xyz")
     server = "a" * 32
     registration = f"epoch: {epoch}\nserver: {server}\ntable uuid: {'d' * 32}\n"
-    owner = f"replica: r\nserver: {server}\nhost: test\nsupported layout: 1\ncreated: 1\n"
+    owner = f"replica: r\nserver: {server}\nhost: test\nsupported layout: 1\ncreated: 1\nsession timeout: 30000\n"
+
+    def open_epoch(path, position):
+        tx = k.transaction()
+        tx.create(path, (header + owner).encode())
+        tx.create(path + "/position", (header + position).encode())
+        tx.create(path + "/alive")
+        for result in tx.commit():
+            if isinstance(result, Exception):
+                raise result
+
     create(t + "/members/r", registration)
-    create(t + "/epochs/" + epoch, owner)
-    create(t + "/epochs/" + epoch + "/position", "writes: 1\napplied: 0\nresolved: 1\t2\t3\t4\n")
+    open_epoch(t + "/epochs/" + epoch, "writes: 1\napplied: 0\nresolved: 1\t2\t3\t4\n")
 
     def log(i):
         kind = "insert" if i == 1 else "drop"
@@ -213,9 +222,20 @@ def run(k, bucket, endpoint, proxy):
     delete(packed_key)
     joining = u + "/epochs/" + "6" * 32
     create(u + "/members/r", registration.replace(epoch, "6" * 32).replace("d" * 32, "8" * 32))
-    create(joining, owner)
-    create(joining + "/position", "writes: 0\napplied: -1\nresolved: 0\t0\t0\t0\n")
+    open_epoch(joining, "writes: 0\napplied: -1\nresolved: 0\t0\t0\t0\n")
     check("join after cleaning")
+    k.set(joining + "/alive", b"")
+    check("sign of life")
+    k.set(joining + "/alive", b"x")
+    check("nonempty sign of life", 2, "invalid sign of life")
+    k.delete(joining + "/alive")
+    check("missing sign of life", 2, "invalid epoch children")
+    k.create(joining + "/alive", ephemeral=True)
+    check("ephemeral sign of life", 2, "wrong Keeper lifetime")
+    k.delete(joining + "/alive")
+    k.create(joining + "/alive")
+    check("recreated sign of life", 2, "separate creation")
+    k.delete(joining + "/alive")
     k.delete(joining + "/position")
     k.delete(joining)
     k.delete(u + "/members/r")
@@ -297,6 +317,10 @@ def run(k, bucket, endpoint, proxy):
     check("closed replica")
     k.delete(t + "/members/s")
     active = t + "/epochs/" + epoch + "/active"
+    write(t + "/epochs/" + epoch, owner + "data directory: " + server + "\n")
+    check("data directory")
+    flip(t + "/epochs/" + epoch, owner + "data directory: " + "0" * 32 + "\n", 2, "zero data directory")
+    flip(t + "/epochs/" + epoch, owner.replace("session timeout: 30000\n", ""), 2, "missing fields")
     create(active, f"server: {server}\n")
     check("persistent active", 2, "wrong Keeper lifetime")
     k.delete(active)

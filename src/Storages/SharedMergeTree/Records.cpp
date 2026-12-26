@@ -3,6 +3,8 @@
 #include <Common/quoteString.h>
 #include <IO/Deflate/Checksums.h>
 
+#include <limits>
+
 
 namespace DB::ErrorCodes
 {
@@ -175,9 +177,17 @@ template <> struct Codec<Epoch>
         io.list("supported feature", r.supported_features);
         checkUnique(r.supported_features, "duplicate supported feature");
         io.field("created", r.created);
+        io.field("session timeout", r.session_timeout_ms);
+        io.optional("data directory", r.data_directory);
         checkName(r.replica, io.userInputError());
         checkUUID(r.server);
         require(r.supported_layout >= 1, "supported layout");
+        require(r.session_timeout_ms > 0 && r.session_timeout_ms <= std::numeric_limits<Int32>::max(), "session timeout");
+        if (r.data_directory)
+        {
+            checkUUID(*r.data_directory);
+            require(*r.data_directory != "00000000000000000000000000000000", "data directory");
+        }
     }
 };
 
