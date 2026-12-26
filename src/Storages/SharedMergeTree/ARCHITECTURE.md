@@ -122,6 +122,14 @@ Packed storage below `min_bytes_for_full_part_storage_on_object_storage` (1 GiB 
 
 A manifest is stored inside the record while it is at most 1 KiB, which holds for packed parts.
 
+### Damaged metadata
+
+The files that are read to open a part are not all covered by a checksum: `checksums.txt` does not contain `columns.txt`, and nothing covers `checksums.txt` before it is parsed. Two changed bytes in `columns.txt` ended in a logical error on every replica that opened the part (tested by judge-fable on 2026-12-26). So the record has a hash of these bytes, and **it is compared before anything parses them**, also if they come from the log entry. A difference is `CORRUPTED_DATA` with the name of the part and the key of the object. Only queries that need the part fail, and it can be dropped or detached.
+
+The bytes can come from the filesystem cache of this server. So the next attempt after such an error reads past the cache. If that succeeds, only the copy in the cache was damaged, which goes into the log of the server.
+
+It costs about 50 bytes in each record, 5 MB for 100,000 parts. A projection of a packed part has an archive of its own, whose head is not covered. With full storage the manifest covers projections too.
+
 ### Checks when a replica joins
 
 `CREATE` writes a small marker object that contains the incarnation. A joining replica must read the same marker through its own disk. A replica with a different bucket or prefix is refused instead of reporting missing data later. **A different `endpoint` is no reason to refuse:** two servers can reach the same bucket through different addresses, for example inside and outside of a private network. The registry entry names the endpoint of the server that ran `CREATE`, for the operator. The marker object proves that it is the same storage, since its incarnation never repeats. **One setup is not covered by that proof:** a bucket that is replicated between two services under one name. Both have the marker, but each server would read late or not at all what the other one writes, and this design needs object storage that is strongly consistent. So a replica writes a warning to the log when its own endpoint differs from the one in the registry, and the user documentation names this setup as unsupported. Code that compares a registry entry with an earlier copy of the same entry may include the endpoint, because the entry never changes.
@@ -1028,6 +1036,7 @@ A part never changes its name, and every rewrite gets a new uid, so the kind als
 | `created` | Unix time, only for information |
 | `storage` | `packed` or `full` |
 | `head` | two offsets in `data.packed`: end of the files that are read to open the part (section 4), end of marks and primary index. `0` and `0` for `full` |
+| `metadata hash` | `sipHash128` of the bytes that are read to open the part, as 32 lower-case hex digits: `data.packed` up to the first offset of `head`, or the whole manifest object (section 4) |
 | `own blobs` | number of blobs of this uid, the manifest included |
 | `blob` | repeated: object key without the disk prefix, size, path of the file inside the part. For a packed part these are `data.packed`, `<projection>.proj/data.packed` for each projection, and the few files that packed storage writes separately |
 | `manifest` | object key, size; instead of `blob`. Format below |
