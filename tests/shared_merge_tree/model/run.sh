@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 2 ]]; then
-    echo "Usage: $0 path/to/tla2tools.jar build-directory" >&2
+if [[ $# != 2 && ( $# != 3 || ${3-} != --recovery-only ) ]]; then
+    echo "Usage: $0 path/to/tla2tools.jar build-directory [--recovery-only]" >&2
     exit 2
 fi
 
@@ -31,6 +31,47 @@ check()
     grep '^[0-9]* states generated,' "$log"
 }
 
+# The proposal for recovery from a lost Keeper is under revision.
+if [[ ${3-} == --recovery-only ]]; then
+    model=Takeover
+    check None 0 'Model checking completed. No error has been found.'
+    check SkipClaim 12 'Invariant I24 is violated'
+    check ForgetClaim 12 'Invariant I24 is violated'
+    check UncheckedDrop 12 'Invariant I24 is violated'
+    check EarlyCheck 12 'Invariant I24 is violated'
+    check StaleCandidate 12 'Invariant I24 is violated'
+    check ListFirst 12 'Invariant I24 is violated'
+    check SkipDurability 12 'Invariant I21 is violated'
+
+    model=ResolvedMark
+    check None 0 'Model checking completed. No error has been found.'
+    check SplitAllocation 12 'Invariant I27 is violated'
+    check ForgetUnknown 12 'Invariant I27 is violated'
+    check ForgetHistory 12 'Invariant I25 is violated'
+
+    model=EnableRecovery
+    check None 0 'Model checking completed. No error has been found.'
+    check OldBase 12 'Invariant I21 is violated'
+
+    model=Move
+    check None 0 'Model checking completed. No error has been found.'
+    check ListBeforeClose 12 'Invariant I28 is violated'
+    check EarlyDelta 12 'Invariant I28 is violated'
+    check LocalList 12 'Invariant I28 is violated'
+
+    model=MoveOrder
+    check None 0 'Model checking completed. No error has been found.'
+    check NoPrior 12 'Invariant I28 is violated'
+    check ReverseOrder 13 'Temporal property Progress was violated'
+
+    model=MoveMode
+    check None 0 'Model checking completed. No error has been found.'
+    check ResetFirst 12 'Invariant I28 is violated'
+    check LateMove 12 'Invariant I28 is violated'
+    check DropFirst 12 'Invariant I28 is violated'
+    exit 0
+fi
+
 model=FailureWindows
 check None 0 'Model checking completed. No error has been found.'
 check ReconnectProbe 12 'Invariant NoCallbackWitness is violated' Probe
@@ -51,6 +92,7 @@ check Endpoints 12 'Invariant I6 is violated'
 check ReuseUid 12 'Invariant I4 is violated'
 check NoCancel 12 'Invariant I19 is violated'
 check NoSync 12 'Invariant I19 is violated'
+check IgnoreVoid 12 'Invariant I14 is violated'
 check VersionOnly 12 'Invariant I14 is violated'
 check Regress 12 'Invariant I19 is violated'
 
@@ -72,6 +114,9 @@ check NoFinalMarker 12 'Invariant I1 is violated'
 model=Recovery
 check None 0 'Model checking completed. No error has been found.'
 check NoConsume 12 'Invariant I5 is violated'
+check SkipFinalEpoch 12 'Invariant FinalProof is violated'
+check BlindScan 12 'Invariant I5 is violated'
+check BlindScan 12 'Invariant I1 is violated' Fault RecoveryDelete
 check NoScanSync 12 'Invariant I5 is violated'
 check AssumeAbsent 12 'Invariant I5 is violated'
 check SweepOpen 12 'Invariant I1 is violated'
@@ -90,32 +135,6 @@ check DoubleRead 12 'Invariant I12 is violated'
 check SkipSwitch 12 'Invariant I12 is violated'
 check SkipMissing 12 'Invariant I12 is violated'
 check IgnoreLock 12 'Invariant I15 is violated'
-
-model=Takeover
-check None 0 'Model checking completed. No error has been found.'
-check SkipClaim 12 'Invariant I24 is violated'
-check ForgetClaim 12 'Invariant I24 is violated'
-check UncheckedDrop 12 'Invariant I24 is violated'
-check EarlyCheck 12 'Invariant I24 is violated'
-check StaleCandidate 12 'Invariant I24 is violated'
-check ListFirst 12 'Invariant I24 is violated'
-check SkipDurability 12 'Invariant I21 is violated'
-
-model=ResolvedMark
-check None 0 'Model checking completed. No error has been found.'
-check SplitAllocation 12 'Invariant I27 is violated'
-check ForgetUnknown 12 'Invariant I27 is violated'
-check ForgetHistory 12 'Invariant I25 is violated'
-
-model=EnableRecovery
-check None 0 'Model checking completed. No error has been found.'
-check OldBase 12 'Invariant I21 is violated'
-
-model=Move
-check None 0 'Model checking completed. No error has been found.'
-check ListBeforeClose 12 'Invariant I28 is violated'
-check EarlyDelta 12 'Invariant I28 is violated'
-check LocalList 12 'Invariant I28 is violated'
 
 model=VoidRange
 check None 0 'Model checking completed. No error has been found.'
@@ -146,11 +165,6 @@ check None 0 'Model checking completed. No error has been found.'
 check Both 12 'Invariant I5 is violated'
 check Both 12 'Invariant NoLateDelete is violated' Fault DiscardLate
 
-model=MoveOrder
-check None 0 'Model checking completed. No error has been found.'
-check NoPrior 12 'Invariant I28 is violated'
-check ReverseOrder 13 'Temporal property Progress was violated'
-
 model=SweepJoin
 check None 0 'Model checking completed. No error has been found.'
 check OwnersFirst 12 'Invariant I1 is violated'
@@ -169,12 +183,6 @@ check PartialEntry 12 'Invariant I11 is violated'
 check SkipFollower 12 'Invariant I1 is violated'
 check SkipPin 12 'Invariant I1 is violated'
 check SkipDelta 12 'Invariant I21 is violated'
-
-model=MoveMode
-check None 0 'Model checking completed. No error has been found.'
-check ResetFirst 12 'Invariant I28 is violated'
-check LateMove 12 'Invariant I28 is violated'
-check DropFirst 12 'Invariant I28 is violated'
 
 model=ReadFence
 check None 0 'Model checking completed. No error has been found.'
@@ -199,3 +207,12 @@ check None 0 'Model checking completed. No error has been found.'
 check NumbersOnly 12 'Invariant I30 is violated'
 check IgnoreApplied 12 'Invariant I30 is violated'
 check IgnoreAck 12 'Invariant I30 is violated'
+
+model=LastReplica
+check None 0 'Model checking completed. No error has been found.'
+check ForgetOwner 12 'Invariant NewOwner is violated'
+check NoStat 12 'Invariant NewOwner is violated'
+check RemoveActive 12 'Invariant ActiveWins is violated'
+check NoCVersion 12 'Invariant LastLeaves is violated'
+check SkipChildren 12 'Invariant I16 is violated'
+check TwoSteps 12 'Invariant KeepRow is violated'
