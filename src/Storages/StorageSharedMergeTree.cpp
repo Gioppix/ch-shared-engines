@@ -179,6 +179,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             .check_table = [this](const auto & table) { checkTable(table); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
+            .resume = [this](const auto & joined) { return updater->resume(joined); },
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
         });
 
@@ -366,6 +367,9 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
     std::lock_guard lock(shutdown_mutex);
     shutdown_called = true;
 
+    /// Afterwards nobody can ask any more, and the objects would stay.
+    if (updater)
+        updater->resolveCommits();
     /// Everything here can be repeated, because a late `startup` can overtake the first call.
     if (session)
         session->stop();

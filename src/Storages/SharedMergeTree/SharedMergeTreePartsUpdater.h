@@ -52,7 +52,8 @@ public:
 
     using Floor = SharedMergeTreeKeeper::Floor;
 
-    /// A commit whose reply was lost. Nothing of it can be deleted. `insert` keeps the floor, so its evidence stays in the log.
+    /// A commit whose reply was lost. Nothing of it can be deleted until `resolveCommits` has found out what has become of it.
+    /// `insert` keeps the floor, so its evidence stays in the log until then.
     struct Unresolved
     {
         std::unique_ptr<SharedMergeTreeKeeper::Insert> insert;
@@ -62,11 +63,14 @@ public:
     SharedMergeTreePartsUpdater(StorageSharedMergeTree & storage_, const StorageID & table_id, ContextPtr context_);
     ~SharedMergeTreePartsUpdater();
 
-    /// The three steps of the membership, called by the session one after the other.
+    /// The steps of the membership, called by the session one after the other.
     /// Reads all parts and the log in the new epoch, and returns the number of the last entry that they contain.
     Int64 load(const Joined & joined_);
     /// Replaces the set of parts with the loaded one and follows the log.
     void activate(const JoinedPtr & joined_);
+    /// The epoch of the last `activate` goes on in a new session, with the parts as they are. Returns what is wrong if Keeper has
+    /// lost something that it had confirmed before, for example because it was restored from an older snapshot.
+    std::optional<String> resume(const JoinedPtr & joined_);
     /// Without a session, queries can go on with the last state. Without an epoch they cannot: others may delete its data.
     void deactivate(bool can_read);
     /// For whoever finds that this epoch was closed. From now on no query is answered from its state, and the session looks
@@ -87,7 +91,7 @@ public:
     bool waitForHead(const JoinedPtr & joined_, const CheckCancelled & check_cancelled, std::optional<UInt64> timeout_ms = {});
 
     /// After a proven commit, before the client gets the answer: queries that start later wait for this entry.
-    void acknowledge(Int64 entry);
+    void acknowledge(Int64 entry, const String & id);
     void waitForEntry(Int64 entry, const CheckCancelled & check_cancelled);
     /// Returns false after the timeout, or if the replica is readonly.
     bool tryWaitForEntry(Int64 entry, UInt64 timeout_ms);
@@ -123,7 +127,10 @@ public:
     /// A part that this server has written. It is used as it is when an entry adds its uid.
     void addLocalPart(const String & uid, MergeTreeData::MutableDataPartPtr part);
     void removeLocalPart(const String & uid);
+    /// For a commit that nobody waits for any more. From now on the updater finds out whether it has succeeded.
     void addUnresolved(Unresolved commit);
+    /// Asks Keeper about these commits. A task does the same in the background.
+    void resolveCommits();
     /// For new marks of the attempts.
     void schedulePositionWrite();
 
@@ -149,10 +156,18 @@ private:
         std::multiset<Int64> positions;
     };
 
+    /// An entry of the log. The number alone does not identify it: a Keeper that has lost entries gives out their numbers again.
+    struct EntryID
+    {
+        Int64 number = -1;
+        String id;
+    };
+
     /// One state of the table that is not visible yet.
     struct LoadedState
     {
         Int64 position = -1;
+        String last_entry_id;
         TrackedParts parts;
     };
 
@@ -162,6 +177,10 @@ private:
     /// Reads the entries after `last` together with the own epoch. An incomplete batch means that this is the head.
     /// Returns nothing if the epoch was closed.
     static std::optional<LogEntries> readLog(const Joined & current, Int64 last, size_t max_entries);
+
+    std::optional<String> findLostWrites(const Joined & current) const;
+    /// False if its epoch is over. Then nobody can ask any more, and `activate` has read whether the part exists.
+    bool keepUnresolved(Unresolved & commit);
 
     void run();
     void applyEntry(Int64 number, const SharedMergeTree::LogEntry & entry);
@@ -193,6 +212,8 @@ private:
     /// Held while entries are applied, so by the task or by `activate`. Taken before the lock of the parts.
     std::mutex apply_mutex;
     LoadedState loaded;
+    /// The `id` of the entry `position`.
+    String last_applied_id;
     /// The last content of the position node, and when it can be written again.
     SharedMergeTree::Position published;
     /// False after a write that has failed, because only its reply can be lost.
@@ -216,6 +237,8 @@ private:
     VectorWithMemoryTracking<Unresolved> unresolved;
 
     std::atomic<Int64> acknowledged = -1;
+    /// The same with the `id`. Guarded by `state_mutex`.
+    EntryID last_acknowledged;
     const std::shared_ptr<Floors> floors = std::make_shared<Floors>();
 
     /// Taken after the lock of the parts.
@@ -224,7 +247,12 @@ private:
     bool opening_stopped = true;
     ThreadPool opening_pool;
 
+    /// Held while commits are resolved. Taken before all others.
+    std::mutex resolving_mutex;
+    size_t resolving_failures = 0;
+
     BackgroundSchedulePoolTaskHolder opening_task;
+    BackgroundSchedulePoolTaskHolder resolving_task;
     BackgroundSchedulePoolTaskHolder task;
 };
 

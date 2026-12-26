@@ -98,6 +98,7 @@ namespace DB
     REGULAR(smt_keep_unknown_outcome) \
     PAUSEABLE(smt_session_pause) \
     PAUSEABLE(smt_updater_pause) \
+    PAUSEABLE(smt_insert_pause_before_commit) \
     ONCE(smt_position_write_lose_reply) \
     PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \
