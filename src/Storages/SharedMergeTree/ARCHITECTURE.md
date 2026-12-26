@@ -334,7 +334,12 @@ If two replicas leave at the same time, one of them changes `cversion`, the othe
 
 After a restart in the middle of a `DROP TABLE`, the process does not know its earlier epoch. Then the epoch in the node is the own one if server **and** table UUID are the own ones. The UUID is needed because a new table can use the same path and name on the same server while the old one still waits to be dropped. Every table has a UUID, because databases without UUIDs are refused (section 13). A UUID of zeros proves nothing and never counts as equal.
 
-**Who writes the entry then?** Such a process has no open epoch, but the `close epoch` entry needs an author. It takes a **fresh epoch that never joins**, with the fence id `<fresh>-f0`, and creates `closed_epochs/<fresh>` **in the same multi**, with the checks against repetition of a join (section 8). So every epoch that appears anywhere is open or proven closed, and nothing looks like lost writes of Keeper. At most one such multi succeeds, because it removes `epochs/<e>` and `members/<replica>` with their `czxid`. After a lost reply the process reads both again, and takes another fresh epoch if it has to send again. If the earlier epoch is closed already, there is no entry and no author.
+**Who writes the entry then?** Such a process has no open epoch, but the `close epoch` entry needs an author. It takes a **fresh epoch that never joins**, with the fence id `<fresh>-f0`, and creates `closed_epochs/<fresh>` **in the same multi**, with the checks against repetition of a join (section 8). At most one such multi succeeds, because it removes `epochs/<e>` and `members/<replica>` with their `czxid`. After a lost reply the process reads both again, and takes another fresh epoch if it has to send again. If the earlier epoch is closed already, there is no entry and no author.
+
+**The rule for every log entry:** its author is an epoch that is open or proven closed, so nothing looks like lost writes of Keeper. The multi that appends the entry does one of two things:
+
+- It checks the own open epoch by `czxid`, like every commit. A process that has joined always does this, also for `SYSTEM DROP REPLICA`, so it cannot write after its epoch was closed.
+- It creates `closed_epochs/<author>` for a fresh epoch that never joins. This is for a process without an open epoch: `CREATE` with entry 0, the end of a drop after a restart, and `SYSTEM DROP REPLICA` from a table that is not joined. The epoch with which `CREATE` joins afterwards is another one, because an epoch that is proven closed can never join.
 
 **`SYSTEM DROP REPLICA`** for a replica that is gone removes its name with step 2, also if it is the only one, and refuses if its `active` exists. It never drops the table. A table without replicas can still be joined, and is dropped by joining it and then dropping it. Losing or removing compute nodes, even all of them, never drops a table.
 
@@ -887,7 +892,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `cleaning` | repeated `uid`. Uids without a record mean nothing and are dropped at the next write |
 | `recovery` | `generation`, `state`, `position`. In this document only 0, `off` and 0 |
 
-**First values.** `CREATE` writes entry 0. A replica that joins writes `applied: -1`, which means that nothing is applied, and `resolved` with four zeros. After reading the part set it continues from the head it saw, and it writes its position at the end of the join. Counters start at 0, and a mark is the next counter to be given out when nothing is open. `mutations` starts with `next: 0`.
+**First values.** `CREATE` writes entry 0, and `closed_epochs/<author>` for its author (section 7). A replica that joins writes `applied: -1`, which means that nothing is applied, and `resolved` with four zeros. After reading the part set it continues from the head it saw, and it writes its position at the end of the join. Counters start at 0, and a mark is the next counter to be given out when nothing is open. `mutations` starts with `next: 0`.
 
 `refs/<owner>/<referrer>`: `incarnation` and `T` of the referrer, `own blobs` and `own bytes` of the owner, all required. `tables/<incarnation>` and `dropped_tables/<incarnation>`: `T`, `incarnation`, `root id`, `object storage` (type, such as `s3`), `endpoint` (without the bucket), `bucket`, `prefix`, `shards`, all required.
 
