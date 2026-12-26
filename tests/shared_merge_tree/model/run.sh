@@ -503,6 +503,10 @@ check CleanProbe 12 'Invariant NoCleanWitness is violated'
 
 model=CleaningSet
 check None 0 'Model checking completed. No error has been found.'
+check IgnoreReference 12 'Invariant Kept is violated'
+check EarlyDelete 12 'Invariant Listed is violated'
+check EarlyFinish 12 'Invariant Tracked is violated'
+check NoRetire 12 'Invariant Tracked is violated'
 check Overwrite 12 'Invariant Listed is violated'
 check NoPublishVersion 12 'Invariant Listed is violated'
 check NoFinishVersion 12 'Invariant Listed is violated'
