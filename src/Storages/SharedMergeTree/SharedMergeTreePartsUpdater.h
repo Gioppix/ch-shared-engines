@@ -199,6 +199,8 @@ private:
     std::optional<String> compareEntries(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 last_trimmable) const;
     /// False if its epoch is over. Then nobody can ask any more, and `activate` has read whether the part exists.
     bool keepUnresolved(Unresolved & commit);
+    /// The part of an own insert, if the log has not decided about it yet.
+    MergeTreeData::MutableDataPartPtr takeLocalPart(const String & uid);
 
     void run();
     /// Takes the small files out of the entry.
@@ -208,7 +210,7 @@ private:
     /// Sets the watch and looks in one step, so no entry is missed in between. Returns true if the entry is already there.
     bool watchNextEntry(const Joined & current);
     /// Everything that belongs to one position changes under one lock.
-    void change(TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, Int64 new_position);
+    void change(TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, EntryID last_entry);
     void writePosition(const Joined & current);
 
     void scheduleOpening(const TrackedPartPtr & part);
@@ -241,7 +243,7 @@ private:
     /// Held while entries are applied, so by the task or by `activate`. Taken before the lock of the parts.
     mutable std::mutex apply_mutex;
     LoadedState loaded;
-    /// The `id` of the entry `position`.
+    /// The `id` of the entry `position`. Both change together, because another pair looks as if Keeper had lost writes.
     String last_applied_id;
     /// The last watch that was set in this session.
     EntryWatch next_entry_watch;

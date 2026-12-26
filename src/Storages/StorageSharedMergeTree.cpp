@@ -407,7 +407,8 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
         merge_ended.wait(merges_lock, [this] { return running_merges.empty(); });
     }
 
-    /// Afterwards nobody can ask any more, and the objects would stay.
+    /// Afterwards nobody can ask any more, and the objects would stay. After the time limit no new question begins, but one that has
+    /// begun can still take as long as Keeper needs.
     if (updater)
         updater->resolveCommits(max_resolve_on_shutdown_ms);
     /// Everything here can be repeated, because a late `startup` can overtake the first call.
@@ -429,7 +430,7 @@ void StorageSharedMergeTree::drop()
 {
     shutdown(/*is_drop=*/ true);
 
-    /// Without `SYNC` this runs on a background thread.
+    /// `DatabaseCatalog` calls this on one of its threads, also for `SYNC`, and calls it again if the drop is postponed.
     const auto query_context = CurrentThread::tryGetQueryContext();
     const auto query_status = query_context ? query_context->getProcessListElementSafe() : nullptr;
     session->leave([&]
@@ -438,7 +439,7 @@ void StorageSharedMergeTree::drop()
             query_status->checkTimeLimit();
         if (DatabaseCatalog::instance().isShuttingDown())
             throw Exception(ErrorCodes::ABORTED, "The server is shutting down. The table is dropped after the next start");
-    });
+    }, /*wait_for_owner=*/ query_status != nullptr);
 
     /// Only the files in memory. The records of all blobs are marked as shared, so nothing is deleted in object storage.
     dropAllData();
@@ -604,8 +605,8 @@ void StorageSharedMergeTree::throwNotImplemented(std::string_view what) const
 SinkToStoragePtr StorageSharedMergeTree::write(
     const ASTPtr &, const StorageMetadataPtr & metadata_snapshot, ContextPtr local_context, bool /*async_insert*/)
 {
-    /// A readonly replica refuses the insert before any row is read.
-    session->getJoined();
+    /// Throws if the replica stays readonly until somebody acts. Otherwise the sink waits.
+    session->tryGetJoinedForInsert();
     return std::make_shared<SharedMergeTreeSink>(
         *this, metadata_snapshot, local_context->getSettingsRef()[Setting::max_partitions_per_insert_block], local_context);
 }

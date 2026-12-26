@@ -1,0 +1,44 @@
+-- faults before and after the requests
+30	30	465
+30	1
+30	30
+-- the replica is readonly before the insert begins, so it waits before it uploads anything
+(TABLE_IS_READ_ONLY)
+1
+-- the session is lost before the request
+1
+1
+2
+-- the session is lost with the reply of a request that Keeper has executed
+1
+2
+3
+-- the same with a request that has not arrived
+1
+2
+3
+4
+-- the time is over before the outcome is known, so the client gets no other answer, and the part stays
+(UNKNOWN_STATUS_OF_INSERT)
+1
+2
+3
+4
+5
+-- Keeper was restored from an older snapshot, so it proves nothing that the entry is missing
+(UNKNOWN_STATUS_OF_INSERT)
+1
+2
+3
+4
+5
+6
+-- the table is detached before the outcome is known
+(UNKNOWN_STATUS_OF_INSERT)
+1
+2
+3
+4
+5
+6
+7
