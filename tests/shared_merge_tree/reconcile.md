@@ -43,7 +43,7 @@ An interrupted `CREATE` can leave a single S3 `table` object outside both regist
 
 The checker lists `<root>/creating`. Each fence must be an empty ephemeral node named `create-<number>` with the padding used for sequential nodes. An inventory alone cannot tell whether Keeper assigned that name or the client chose it.
 
-An `unfinished CREATE` notice may persist across audits. Time alone never makes it safe to remove a marker left after a lost reply.
+An `unfinished CREATE` notice may persist across audits. Time alone never makes it safe to remove a marker left after a lost reply. The same final inventory can result from removing the registry entry too soon at the end of a drop. To distinguish these cases, observe the order of deletions during the test.
 
 An object of a registered table must come from a known epoch, even if the object is new. Each retained log entry also needs an open or proven closed author. Entry zero has a fresh, closed author and its first fence id. A `close epoch` entry additionally requires proof that its target is closed. The checker recognizes both individual and compacted closure records.
 
@@ -58,6 +58,12 @@ The checker reads `<root>/tables`, `<root>/dropped_tables` and `T/members`. Each
 The checker rejects overlapping live table and registry paths. It also checks for components reserved by the protocol and for children called `replicas` or `dropped` directly under a live table or the registry root. These names can cause an older server to treat the directory as a `ReplicatedMergeTree` table. The checker does not scan unrelated ancestors or other engines' directories.
 
 The registration, epoch and position must persist across session expiry. If `active` exists it must be ephemeral and name the same server. The checker verifies the session owner field on the same read as the record. A server may support a newer layout or extra features while the table still uses layout 1.
+
+Each live part needs its partition parents. The partition lists under `jobs` and `block_numbers` must match, even for empty partitions. Their corresponding nodes must have the same creation transaction id and the jobs parent must have empty data. These checks detect a missing parent or a separate recreation. They cannot detect simultaneous replacement of both nodes.
+
+The checker reads ephemeral merge and mutation jobs in `jobs/<partition>`. It checks the fence and output identifiers, the target partition and the input names. A merge has at least one input and a mutation has exactly one. It cannot establish that the selector considered every competing operation. A job may lose its inputs before it commits.
+
+Each list of closed epochs, cleaned identifiers, features, job inputs, pinned entries, tokens or forgotten mutations must have distinct members in its own record. Void ranges can repeat or overlap. Extension keys must match `x-[a-z0-9]([a-z0-9 -]*[a-z0-9])?` and their fields follow the same escaping rules as known fields.
 
 ## Scope
 

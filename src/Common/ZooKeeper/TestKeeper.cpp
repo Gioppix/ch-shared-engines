@@ -711,7 +711,7 @@ std::pair<ResponsePtr, Undo> TestKeeperSetRequest::process(TestKeeper::Container
         ++it->second.stat.version;
         it->second.stat.mzxid = zxid;
         it->second.stat.mtime = std::chrono::system_clock::now().time_since_epoch() / std::chrono::milliseconds(1);
-        it->second.data = data;
+        it->second.stat.dataLength = static_cast<int>(data.size());
         ++container.at(parentPath(path)).stat.cversion;
         response.stat = it->second.stat;
         response.error = Error::ZOK;

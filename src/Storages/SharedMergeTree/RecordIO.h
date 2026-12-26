@@ -1,7 +1,9 @@
 #pragma once
 
 #include <Storages/SharedMergeTree/Records.h>
+#include <Storages/SharedMergeTree/RecordValidation.h>
 #include <Common/Exception.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 #include <IO/Operators.h>
 #include <IO/WriteBufferFromString.h>
 
@@ -13,22 +15,29 @@
 
 namespace DB::ErrorCodes
 {
-    extern const int CORRUPTED_DATA;
     extern const int BAD_ARGUMENTS;
+    extern const int CANNOT_PARSE_ESCAPE_SEQUENCE;
+    extern const int CORRUPTED_DATA;
+    extern const int LOGICAL_ERROR;
+    extern const int UNKNOWN_FORMAT_VERSION;
 }
 
 namespace DB::SharedMergeTree::RecordIO
 {
 
-inline void require(bool valid, std::string_view field)
-{
-    if (!valid)
-        throw Exception(ErrorCodes::CORRUPTED_DATA, "Invalid SharedMergeTree field '{}'", field);
-}
-
-void checkUUID(std::string_view value);
-void checkName(std::string_view value);
 String unescape(std::string_view value);
+
+template <typename T>
+void checkUnique(const VectorWithMemoryTracking<T> & values, std::string_view field)
+{
+    if (values.size() < 2)
+        return;
+
+    using Key = std::conditional_t<std::same_as<T, String>, std::string_view, T>;
+    UnorderedSetWithMemoryTracking<Key> seen;
+    for (const auto & value : values)
+        require(seen.emplace(value).second, field);
+}
 
 template <typename T>
 T number(std::string_view text)
@@ -95,6 +104,8 @@ private:
 class Reader
 {
 public:
+    static int userInputError() { return ErrorCodes::CORRUPTED_DATA; }
+
     enum class Kind { Record, Log, Nested, Manifest };
     explicit Reader(std::string_view text, Kind kind = Kind::Record);
 
@@ -180,6 +191,8 @@ private:
 class Writer
 {
 public:
+    static int userInputError() { return ErrorCodes::BAD_ARGUMENTS; }
+
     explicit Writer(WriteBuffer & out_) : out(out_) {}
 
     void field(std::string_view key, const auto &... values)
@@ -238,8 +251,8 @@ T read(std::string_view text, auto visit, Reader::Kind kind = Reader::Kind::Reco
     return result;
 }
 
-/// The writer also validates paths and names supplied by a user. Reject
-/// invalid arguments before publishing any bytes to Keeper or object storage.
+/// Invalid user-supplied names and paths have their own error code.
+/// A writer producing an unreadable record has violated an invariant.
 template <typename T>
 String serialize(auto write)
 {
@@ -251,9 +264,10 @@ String serialize(auto write)
     }
     catch (const Exception & e)
     {
-        if (e.code() != ErrorCodes::CORRUPTED_DATA)
+        if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION
+            && e.code() != ErrorCodes::CANNOT_PARSE_ESCAPE_SEQUENCE)
             throw;
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot serialize {}: {}", demangle(typeid(T).name()), e.message());
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot serialize {}: {}", demangle(typeid(T).name()), e.message());
     }
 }
 
