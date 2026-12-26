@@ -20,8 +20,9 @@ namespace DB
 /// query that has to look into 1000 parts on object storage waits for 1000 requests, only a few of them at a time.
 ///
 /// The parts must be analyzed about in the order of their numbers. Only a window of parts ahead of the analysis is loaded,
-/// and what was loaded for a part is kept until its analysis is finished. So a cache that is smaller than the indexes of
-/// all parts cannot evict an index before it is used.
+/// and what was loaded for a part is kept until its analysis is finished. The analysis must use what `start` returns: a cache
+/// that is smaller than the indexes of all parts may have evicted the index before the analysis gets to the part, and asking
+/// the cache would load it a second time.
 class PartsReadAhead
 {
 public:
@@ -50,8 +51,8 @@ public:
     ~PartsReadAhead();
 
     /// Before the analysis of a part. Waits if the part is being loaded, and loads it on this thread if no job has started
-    /// with it yet. Rethrows the exception of the job.
-    void start(size_t part_index);
+    /// with it yet. Rethrows the exception of the job. Returns what was loaded, or nullptr if the part needs no loading.
+    std::shared_ptr<const void> start(size_t part_index);
 
     /// After the analysis of a part. Frees what was loaded and moves the window. Not needed if the analysis failed.
     void finish(size_t part_index);

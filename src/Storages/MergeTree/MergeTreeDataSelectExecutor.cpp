@@ -417,6 +417,15 @@ static std::unique_ptr<PartsReadAhead> loadPrimaryIndexesAhead(const RangesInDat
 }
 
 
+/// Waits for the primary index of the part. Returns nullptr if it is not loaded ahead, then the analysis gets it from the part.
+static IMergeTreeDataPart::IndexPtr getIndexLoadedAhead(PartsReadAhead * read_ahead, size_t part_index)
+{
+    if (!read_ahead)
+        return nullptr;
+    return std::static_pointer_cast<const IMergeTreeDataPart::Index>(read_ahead->start(part_index));
+}
+
+
 size_t MergeTreeDataSelectExecutor::getMinMarksToLoadStatistics(size_t min_marks_per_part, size_t parts_to_load_statistics)
 {
     if (parts_to_load_statistics && min_marks_per_part > std::numeric_limits<size_t>::max() / parts_to_load_statistics)
@@ -479,11 +488,12 @@ bool MergeTreeDataSelectExecutor::hasFewerMarksToReadThan(
         if (!part_marks)
         {
             const size_t part_index = &part - parts.data();
-            if (read_ahead)
-                read_ahead->start(part_index);
+            const LoadedMergeTreeDataPartInfoForReader part_info(
+                part.data_part, /*alter_conversions_=*/ nullptr, getIndexLoadedAhead(read_ahead.get(), part_index));
 
             part_marks = markRangesFromPKRange(
-                part, metadata_snapshot, key_condition->generateForPart(part.data_part), nullptr, nullptr,
+                part_info, part.ranges, part.part_starting_offset_in_query,
+                metadata_snapshot, key_condition->generateForPart(part.data_part), nullptr, nullptr,
                 /*exact_ranges=*/nullptr, pk_to_minmax_slot_ptr, probe_settings, log).getNumberOfMarks();
 
             if (read_ahead)
@@ -1981,7 +1991,8 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
                 query_status->checkTimeLimit();
 
             auto & ranges = parts_with_ranges[part_index];
-            const LoadedMergeTreeDataPartInfoForReader part_info(ranges.data_part, /*alter_conversions_=*/ nullptr);
+            const LoadedMergeTreeDataPartInfoForReader part_info(
+                ranges.data_part, /*alter_conversions_=*/ nullptr, getIndexLoadedAhead(read_ahead.get(), part_index));
             /// Two references fit the inline buffer of `std::function`, so there is no allocation per part.
             auto get_part_for_skip_indexes = [&data_part = ranges.data_part, &filter_context]() -> MergeTreeDataPartInfoForReaderPtr
             {
@@ -1993,9 +2004,6 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
                 return std::make_shared<LoadedMergeTreeDataPartInfoForReader>(data_part, std::move(alter_conversions));
             };
             const size_t stats_offset = settings[Setting::per_part_index_stats] ? num_indexes * part_index : 0;
-
-            if (read_ahead)
-                read_ahead->start(part_index);
 
             if (analyzeSinglePart(
                     params,

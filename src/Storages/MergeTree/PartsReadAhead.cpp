@@ -72,10 +72,10 @@ void PartsReadAhead::load(size_t part_index)
     loaded_cv.notify_all();
 }
 
-void PartsReadAhead::start(size_t part_index)
+std::shared_ptr<const void> PartsReadAhead::start(size_t part_index)
 {
     if (!parts[part_index].needs_loading)
-        return;
+        return nullptr;
 
     bool load_here = false;
     {
@@ -95,6 +95,7 @@ void PartsReadAhead::start(size_t part_index)
     loaded_cv.wait(lock, [&] { return state.state != State::Loading; });
     if (state.exception)
         std::rethrow_exception(state.exception);
+    return state.loaded;
 }
 
 void PartsReadAhead::finish(size_t part_index)

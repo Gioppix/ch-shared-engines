@@ -88,12 +88,15 @@ TEST(PartsReadAhead, LoadsEachPartOnceAndKeepsIt)
                     const size_t part_index = next.fetch_add(1);
                     if (part_index >= num_parts)
                         return;
-                    read_ahead.start(part_index);
-                    if (parts[part_index].needs_loading)
+                    /// The analysis gets the same object, so it does not need to look it up in a cache.
+                    auto value = std::static_pointer_cast<const size_t>(read_ahead.start(part_index));
+                    ASSERT_EQ(value != nullptr, parts[part_index].needs_loading);
+                    if (value)
                     {
-                        auto value = loaded[part_index].lock();
-                        ASSERT_TRUE(value);
                         ASSERT_EQ(*value, part_index);
+                        ASSERT_EQ(value, loaded[part_index].lock());
+                        value.reset();
+                        ASSERT_FALSE(loaded[part_index].expired());
                     }
                     read_ahead.finish(part_index);
                     ASSERT_TRUE(loaded[part_index].expired());
