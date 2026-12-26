@@ -26,6 +26,7 @@
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
@@ -462,6 +463,7 @@ void StorageSharedMergeTree::getReplicaDelays(time_t & out_absolute_delay, time_
 
 void StorageSharedMergeTree::getStatus(ReplicatedTableStatus & res, bool with_zk_fields)
 {
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::getStatus");
     const auto joined = session->tryGetJoined();
     const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
 

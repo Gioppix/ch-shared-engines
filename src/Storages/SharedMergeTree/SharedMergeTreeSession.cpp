@@ -11,6 +11,7 @@
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
@@ -193,6 +194,7 @@ LogEntry SharedMergeTreeSession::closeEntry(const String & author, UInt64 fence,
 
 void SharedMergeTreeSession::create(const Definition & definition, const ZooKeeperRetriesInfo & retries_info)
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::create");
     auto check_cancelled = [&]
     {
         if (retries_info.query_status)
@@ -535,6 +537,7 @@ std::optional<String> SharedMergeTreeSession::attach()
 
 void SharedMergeTreeSession::run()
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::run");
     SCOPE_EXIT({
         std::lock_guard lock(mutex);
         attempted = true;
@@ -611,6 +614,7 @@ void SharedMergeTreeSession::start()
 
 void SharedMergeTreeSession::stop()
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::stop");
     JoinedPtr current;
     {
         std::lock_guard lock(mutex);
@@ -649,12 +653,13 @@ void SharedMergeTreeSession::removeUnconfirmedLivenessNode(
 {
     try
     {
-        /// A live session answers in order, so this shows whether the join had an effect.
-        String data;
-        Coordination::Stat stat;
-        if (!keeper.tryGet(table.epochPath(epoch), data, &stat) || data != serializeRecord(record))
+        /// A live session answers in order, so this shows whether the join had an effect. The node must belong to this session:
+        /// the process of a copied server can have written an equal record.
+        auto nodes = keeper.tryGet(Strings{table.epochPath(epoch), table.activePath(epoch)});
+        if (nodes[0].error != Error::ZOK || nodes[1].error != Error::ZOK || nodes[0].data != serializeRecord(record)
+            || nodes[1].stat.ephemeralOwner != keeper.getClientID())
             return;
-        removeLivenessNode(keeper, table, {.epoch = epoch, .marker_czxid = 0, .epoch_czxid = stat.czxid});
+        removeLivenessNode(keeper, table, {.epoch = epoch, .marker_czxid = 0, .epoch_czxid = nodes[0].stat.czxid});
     }
     catch (const Coordination::Exception & e)
     {
@@ -664,6 +669,7 @@ void SharedMergeTreeSession::removeUnconfirmedLivenessNode(
 
 bool SharedMergeTreeSession::removeMember(const String & replica, const std::function<void()> & check_cancelled)
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::removeMember");
     using RemoveResult = SharedMergeTreeKeeper::RemoveResult;
 
     const auto current = getJoined();
@@ -704,6 +710,7 @@ bool SharedMergeTreeSession::removeMember(const String & replica, const std::fun
 
 void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled)
 {
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::leave");
     using DropResult = SharedMergeTreeKeeper::DropResult;
 
     {
