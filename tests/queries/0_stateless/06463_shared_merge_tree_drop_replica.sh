@@ -4,6 +4,9 @@
 # no-parallel: failpoints, and SYSTEM DROP REPLICA. The style check asks for it, also if only one table is concerned
 # long: waits for more than the timeout of a session
 
+# Otherwise the output of a statement has log lines of the server, which can name other errors than the one it ends with.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
