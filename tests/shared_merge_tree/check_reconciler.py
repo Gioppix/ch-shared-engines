@@ -777,6 +777,38 @@ class AuditTest(unittest.TestCase):
                     self.assertEqual(f"not counted: {finding}" in self.notes.getvalue(), finding in false)
                     self.assertEqual(finding in found, finding not in false)
 
+    def test_dropped_table_goes(self):
+        """The rest of a dropped table can go between two reads of it. This is a change of this table, not damage."""
+        self.add_second_table()
+        for inc, table in ((INC, "/t"), ("e" * 32, "/u")):
+            self.nodes[f"/root/dropped_tables/{inc}"] = self.nodes.pop(f"/root/tables/{inc}")
+            for path in [path for path in self.nodes if path.startswith(table + "/")]:
+                del self.nodes[path]
+        for key in [key for key in self.objects if not key.startswith("recovery/")]:
+            del self.objects[key]
+        self.assertEqual(self.audit(), (0, ""))
+
+        read_markers = Audit.read_markers
+        children = KeeperSnapshot.children
+        second = TABLE.replace(INC, "e" * 32)
+
+        def lose_object(audit):
+            self.objects.pop(second, None)
+            read_markers(audit)
+
+        def lose_path(snapshot, path, **options):
+            if path == "/t":
+                self.nodes.pop(path, None)
+            return children(snapshot, path, **options)
+
+        with patch.dict(self.objects), patch.object(Audit, "read_markers", lose_object):
+            self.assertEqual(self.audit(repeat=60), (0, ""))
+            self.sleep.assert_called_once()
+        ids = {"/t": 4, f"/root/dropped_tables/{INC}": 3}
+        with patch.dict(self.nodes, {"/t": b""}), patch.object(KeeperSnapshot, "children", lose_path):
+            self.assertEqual(self.audit(repeat=60, creation_ids=ids), (0, ""))
+            self.sleep.assert_called_once()
+
     def test_change_that_is_gone(self):
         """A node can come and go between two comparisons. That is a change, not damage."""
         client = Mock()

@@ -104,7 +104,9 @@ class KeeperSnapshot:
         self.removable = set()
 
     def missing(self, path):
-        if self.client.exists(path) is not None:
+        stat = self.client.exists(path)
+        if stat is not None:
+            self.remember(path, stat)
             return False
         self.absent.add(path)
         return True
@@ -989,6 +991,7 @@ class Audit:
             if not path.startswith(self.prefix) or not marker:
                 continue
             inc = marker[1]
+            self.errors.about = inc if inc in self.tables else None
             fields = record(
                 lines(self.bucket.read(path)),
                 dict.fromkeys(("incarnation", "T", "root", "root id", "shards", "created"), 1),
@@ -1009,6 +1012,7 @@ class Audit:
             else:
                 require(fields["T"] == self.tables[inc], f"wrong table path for {key}")
             self.identity(inc, fields)
+        self.errors.about = None
 
         # A path known only from an S3 marker gives no proof of ownership.
         # Even there, `format` cannot exist by itself after an interrupted `CREATE`.
@@ -1118,9 +1122,9 @@ class Audit:
             paths[self.tables[inc]].append(inc)
         live = {table for inc, table in self.tables.items() if inc not in self.dropped}
         for table, dropped in paths.items():
+            self.errors.about = dropped[0]
             exists = not self.k.missing(table)
             children = set(self.k.children(table, allow_ephemeral=True)) if exists else set()
-            self.errors.about = dropped[0]
             if table not in live:
                 self.check_reused_path(table, children)
             for inc in dropped:
