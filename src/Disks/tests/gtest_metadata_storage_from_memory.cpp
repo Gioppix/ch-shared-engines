@@ -726,6 +726,38 @@ TEST_F(DiskObjectStorageOverMemoryMetadataTest, OwnerOfKeysDeletesBlobs)
     EXPECT_EQ(countBlobs(), 2u);
 }
 
+/// Another replica mounts a part that the first one has written.
+TEST_F(DiskObjectStorageOverMemoryMetadataTest, MountedFilesAreReadable)
+{
+    auto writer = disk->wrapWithMemoryMetadata();
+    {
+        auto tx = writer->createTransaction();
+        auto buf = tx->writeFile("data.bin", 4096, WriteMode::Rewrite, {});
+        writeString("hello", *buf);
+        buf->finalize();
+        tx->commit();
+    }
+
+    auto reader = disk->wrapWithMemoryMetadata();
+    std::dynamic_pointer_cast<MetadataStorageFromMemory>(reader->getMetadataStorage())->mountDirectory("part",
+    {
+        {.path = "data.bin", .objects = writer->getMetadataStorage()->getStorageObjects("data.bin"), .inline_data = {}},
+        {.path = "count.txt", .objects = {}, .inline_data = "42"},
+    });
+
+    auto read = [&](const String & path)
+    {
+        String content;
+        readStringUntilEOF(content, *reader->readFile(path, {}));
+        return content;
+    };
+    EXPECT_EQ(read("part/data.bin"), "hello");
+    EXPECT_EQ(read("part/count.txt"), "42");
+
+    reader->removeRecursive("part");
+    EXPECT_EQ(countBlobs(), 1u);
+}
+
 TEST_F(DiskObjectStorageOverMemoryMetadataTest, SmallWritesAreInlinedByTheTransaction)
 {
     auto wrapped = disk->wrapWithMemoryMetadata();
