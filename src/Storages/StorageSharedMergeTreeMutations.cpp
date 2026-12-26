@@ -34,11 +34,13 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_forget_done_mutations_early[];
     extern const char smt_mutation_pause_before_commit[];
 }
 
 namespace MergeTreeSetting
 {
+    extern const MergeTreeSettingsUInt64 finished_mutations_to_keep;
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
     extern const MergeTreeSettingsUInt64 replicated_max_mutations_in_one_entry;
 }
@@ -56,6 +58,11 @@ namespace
 
 constexpr UInt64 check_open_blocks_ms = 500;
 constexpr UInt64 max_wait_ms = 1000;
+constexpr UInt64 forget_mutations_period_ms = 60'000;
+constexpr size_t max_forgotten_mutations_in_entry = 100;
+/// A query takes the parts first and the mutations a moment later. If a mutation is forgotten in between, a part that is still old would be
+/// read as if there was nothing to change in it. And a client can still wait for the mutation.
+constexpr time_t min_age_of_forgotten_mutation = 300;
 
 using FirstVersions = UnorderedMapWithMemoryTracking<String, Int64>;
 
@@ -261,11 +268,13 @@ void StorageSharedMergeTree::runMutationsTask()
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::runMutationsTask");
     bool try_again = true;
+    bool has_too_many = false;
     try
     {
         /// Without a session there is nothing to do. The next join schedules this again.
         const auto joined = session->tryGetJoined();
         try_again = joined && findDoneMutations(joined);
+        has_too_many = joined && forgetDoneMutations();
     }
     catch (...)
     {
@@ -273,6 +282,9 @@ void StorageSharedMergeTree::runMutationsTask()
     }
     if (try_again)
         mutations_task->scheduleAfter(check_open_blocks_ms);
+    else if (has_too_many)
+        /// Not all replicas at the same time.
+        mutations_task->scheduleAfter(forget_mutations_period_ms / 2 + thread_local_rng() % forget_mutations_period_ms);
 }
 
 bool StorageSharedMergeTree::findDoneMutations(const SharedMergeTreeSession::JoinedPtr & joined)
@@ -493,21 +505,15 @@ void StorageSharedMergeTree::onPartMutated(const Strings & ids, const String & p
     }
 }
 
-CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id)
+bool StorageSharedMergeTree::forgetMutations(const Strings & ids, const CheckCancelled & check_cancelled)
 {
-    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::killMutation");
-    auto check_cancelled = [&]
-    {
-        if (shutdown_called)
-            throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
-    };
-
     while (true)
     {
         const auto joined = session->getJoined();
         updater->waitForHead(joined, check_cancelled);
-        if (!updater->getMutations()->getEntries().contains(mutation_id))
-            return CancellationCode::NotFound;
+        const auto mutations = updater->getMutations();
+        if (!std::ranges::all_of(ids, [&](const auto & id) { return mutations->getEntries().contains(id); }))
+            return false;
 
         const auto fence = session->makeFence(*joined);
         LogEntry entry;
@@ -516,12 +522,15 @@ CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id
         entry.id = fence.toString();
         entry.replica = session->getIdentity().replica;
         entry.created = time(nullptr);
-        entry.forget_mutations = {mutation_id};
+        entry.forget_mutations.assign(ids.begin(), ids.end());
         entry.resolved = joined->attempts->getResolved();
 
         const auto & table = *joined->table;
         const auto commit = table.createAttempt(std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper), joined->epoch, fence, entry.type);
-        const auto result = commit->send(entry, updater->pinFloor(), {zkutil::makeRemoveRequest(table.mutationsPath() + "/" + mutation_id, -1)});
+        Coordination::Requests removals;
+        for (const auto & id : ids)
+            removals.push_back(zkutil::makeRemoveRequest(table.mutationsPath() + "/" + id, -1));
+        const auto result = commit->send(entry, updater->pinFloor(), removals);
 
         std::optional<Int64> sequence;
         if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
@@ -531,23 +540,65 @@ CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id
         else
         {
             const auto & refused = std::get<Refused>(result);
-            /// Another `KILL MUTATION` was faster.
+            /// Another replica was faster.
             if (refused.extra_index && refused.code == Coordination::Error::ZNONODE)
-                return CancellationCode::NotFound;
+                return false;
             if (refused.reason == Refused::Reason::Epoch)
                 updater->handleClosedEpoch(*joined);
-            throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The mutation {} was not killed, because Keeper has refused it at the path {}: {}",
-                mutation_id, refused.path, Coordination::errorMessage(refused.code));
+            throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The mutations {} were not removed, because Keeper has refused it at the path {}: {}",
+                fmt::join(ids, ", "), refused.path, Coordination::errorMessage(refused.code));
         }
         if (!sequence)
             continue;
 
-        /// When it is applied, every replica stops its running jobs of this mutation.
+        /// When it is applied, every replica stops its running jobs of these mutations.
         updater->acknowledge(*sequence, entry.id);
         updater->waitForEntry(*sequence, check_cancelled);
-        LOG_INFO(log, "Killed the mutation {} with the log entry {}", mutation_id, *sequence);
-        return CancellationCode::CancelSent;
+        LOG_INFO(log, "Removed the mutations {} with the log entry {}", fmt::join(ids, ", "), *sequence);
+        return true;
     }
+}
+
+CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id)
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::killMutation");
+    auto check_cancelled = [&]
+    {
+        if (shutdown_called)
+            throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
+    };
+    return forgetMutations({mutation_id}, check_cancelled) ? CancellationCode::CancelSent : CancellationCode::NotFound;
+}
+
+bool StorageSharedMergeTree::forgetDoneMutations()
+{
+    const size_t to_keep = (*getSettings())[MergeTreeSetting::finished_mutations_to_keep];
+    auto min_age = min_age_of_forgotten_mutation;
+    fiu_do_on(FailPoints::smt_forget_done_mutations_early, { min_age = 0; });
+
+    Strings ids;
+    {
+        const auto mutations = updater->getMutations();
+        const auto now = time(nullptr);
+        std::lock_guard lock(mutation_statuses_mutex);
+        VectorWithMemoryTracking<std::pair<String, time_t>> done;
+        for (const auto & [id, _] : mutations->getEntries())
+            if (const auto it = mutation_statuses.find(id); it != mutation_statuses.end() && it->second.is_done)
+                done.emplace_back(id, it->second.finish_time);
+        if (done.size() <= to_keep)
+            return false;
+
+        for (const auto & [id, finish_time] : done | std::views::take(std::min(done.size() - to_keep, max_forgotten_mutations_in_entry)))
+            if (finish_time + min_age <= now)
+                ids.push_back(id);
+    }
+    if (!ids.empty())
+        forgetMutations(ids, [&]
+        {
+            if (shutdown_called)
+                throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
+        });
+    return true;
 }
 
 std::vector<MergeTreeMutationStatus> StorageSharedMergeTree::getMutationsStatus() const

@@ -200,7 +200,7 @@ private:
     struct MutationStatus
     {
         bool is_done = false;
-        /// 0 if it was done already when this server has read it.
+        /// When this server has noticed it.
         time_t finish_time = 0;
         /// With this log entry, all parts below its block numbers were mutated.
         Int64 done_position = -1;
@@ -220,6 +220,10 @@ private:
     /// nothing changes in the log, because an open block can disappear without an entry.
     bool findDoneMutations(const SharedMergeTreeSession::JoinedPtr & joined);
     void runMutationsTask();
+    /// Removes them for all replicas, whether they are done or not. Returns false if one of them is gone already.
+    bool forgetMutations(const Strings & ids, const CheckCancelled & check_cancelled);
+    /// Removes the oldest done mutations. Returns false if there are not more than the table has to keep.
+    bool forgetDoneMutations();
     /// Chooses a part of the partition and assigns its mutation to this replica. Returns nothing if there is no part for it, and no
     /// assignment if another job was assigned in the partition at the same moment.
     std::optional<SharedMergeTreeMergeTask::Selected> selectMutation(
