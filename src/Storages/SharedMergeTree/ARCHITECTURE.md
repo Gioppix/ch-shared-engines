@@ -371,7 +371,7 @@ All in one session. If the session changes, start again.
 
    Whoever takes a name whose epoch is **closed** compares `czxid` and `version` of `replicas/<replica>` with `CheckStat` in the same multi. If the epoch is open, removing it already has this effect. So if two servers take the same name at the same time, exactly one succeeds.
 
-   **The new epoch** is a fresh random UUID for each join and table, never shared between tables, because `<root>/refs` is global. The multi also contains `CheckNotExists` for `closed_epochs/<e>`, and the list that was read must not contain it. This is meant for cloned virtual machines, whose random generators can repeat. In that case the replica takes another UUID.
+   **The new epoch** is a fresh random UUID for each join and table, never shared between tables, because `<root>/refs` is global. The multi also contains `CheckNotExists` for `closed_epochs/<e>`, the list that was read must not contain it, and the version of `closed_epochs` must be the one that was read. The last check is needed because the cleaner may move a node into the list in between, and then neither of the other two would see it. This is meant for cloned virtual machines, whose random generators can repeat. In that case the replica takes another UUID.
 
    So a join either comes before a `DROP TABLE` or a new format, and is seen by it, or fails.
 2. Read `parts`, `detached`, `log`, `mutations`, `metadata` and `epochs/<e>` in one multi-read. Keeper executes the reads of a multi-read under one lock, so they show one state.
@@ -758,9 +758,9 @@ Required: all except `partition` and `minmax` (both absent without a partition k
 
 **Details of entries**
 
-- `id`: its epoch equals `epoch`. For `insert`, `update`, `attach`, `merge` and `mutate` it is the uid of the one added part.
+- `id`: its epoch equals `epoch`. For `insert`, `update`, `attach`, `merge` and `mutate` it is the uid of the one added part. For all others it is a fence id, which is taken from the counter `f` even if the fence is a block number node.
 - Kinds of added parts: `i` in `insert`, `u` in `update`, `m` in `merge` and `mutate`, and `c` in `attach`, `replace`, `move in` and `detach`. `RESTORE` writes `attach` entries, so its parts have the kind `c` with own blobs.
-- A `drop` has at least one `remove` or one `void`. For all others it is a fence id, which is taken from the counter `f` even if the fence is a block number node.
+- A `drop` has at least one `remove` or one `void`.
 - Lists may be empty where the operation allows it: no `token` without deduplication, no `remove` and `void` for `replace` into an empty partition, no `remove` for `DROP PARTITION` of an empty partition (the `void` range is still written), no `void` for `DROP DETACHED`.
 - The id of a mutation is the name of its node, always with 10 digits, also in log entries.
 - All UUIDs are 32 lower-case hex digits without hyphens: incarnation, epoch, `root id`, `server` and `table uuid`.
