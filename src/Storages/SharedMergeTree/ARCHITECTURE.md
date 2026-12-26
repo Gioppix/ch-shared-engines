@@ -200,7 +200,7 @@ Before it is sent, all blobs and the manifest are durable, and the creation of t
 
 | Response | Meaning | Action |
 |---|---|---|
-| `ZOK` | committed | apply the log through the own entry, return |
+| `ZOK` | committed | raise the **acknowledged minimum** of this replica to the number of the entry, *then* return. Queries on this node wait for it (section 8). Other statements than inserts also wait until the replica has applied the entry |
 | user error, and no earlier send of this attempt is unresolved | not committed | handle by operation, see section 7 |
 | connection loss, timeout, session expiry | unknown | resolve |
 
@@ -243,7 +243,7 @@ A `PUT` whose response was lost is repeated with the same key and content, which
 
 A `uid` has one life. `DETACH` and `ATTACH` create a new uid that refers to the blobs of the old one. A reader that still holds the part from before the `DETACH` then stays protected by the ordinary rule for the old uid.
 
-**Between two tables the first version copies.** `REPLACE`, `ATTACH PARTITION FROM` and `MOVE` copy the blobs inside the object storage to new keys, and commit after that. These statements then take time in proportion to bytes, but no data passes through the server. In return no blob is ever shared between tables, which keeps `DROP TABLE`, cleaning and audits simple. Within one table, mutations, `DETACH` and `ATTACH` share blobs through references.
+**Between two tables the first version copies.** `REPLACE`, `ATTACH PARTITION FROM` and `MOVE` copy the blobs inside the object storage to new keys, and commit after that. These statements then take time in proportion to bytes, but no data passes through the server. While a copy runs, the data exists twice, and `MOVE` and `REPLACE` free the old copy only after cleaning. The user documentation has to state both costs. In return no blob is ever shared between tables, which keeps `DROP TABLE`, cleaning and audits simple. Within one table, mutations, `DETACH` and `ATTACH` share blobs through references.
 
 The layout already allows sharing between tables: references are global and carry the incarnation. The rules for it in this document stay, are used within one table, and are checked everywhere. Sharing itself would be a feature in `T/format`, added only if copying is measured to be too slow.
 
@@ -251,15 +251,15 @@ The layout already allows sharing between tables: references are global and carr
 
 ### Insert
 
-1. Split the block by partition, compute tokens and ask Keeper once whether they exist. Then choose a uid and upload. So a retry of a committed insert uploads nothing.
+1. Split the block by partition, compute tokens and ask Keeper once whether they exist. This read is only a hint: a miss proves nothing and the insert goes on, a hit leads to the check under "Token exists". It saves the upload when a committed insert is repeated. Then choose a uid and upload.
 2. Allocate a block number, with a check of `epochs/<e>` and that the token does not exist. This may overlap with step 1.
 3. Commit.
 
-- **Token exists.** Read the token and `block_numbers/<partition>` in one multi-read. Same uid: it is our own commit. Block number inside a void range: the token is void, and the retry replaces it, checking the `czxid` of the token and the version of `block_numbers/<partition>`. Otherwise the block is a duplicate and the insert succeeds without adding rows. The replica remembers the head at that moment, so a following query on this node sees the rows of the original insert. A cache may suggest a duplicate, but only Keeper decides.
+- **Token exists**, seen by the hint or by the commit. Only a fresh view decides: in one session `sync`, then one multi-read of the token, `block_numbers/<partition>`, `table-<incarnation>`, the own `epochs/<e>` and the list of `log`. Without the `sync`, a Keeper node that lags could show a token whose rows were dropped by an acknowledged statement, and the insert would succeed without storing anything. If the read fails or the session changes, start again. That never proves a duplicate. For async inserts the same view decides which rows are filtered. Same uid: it is our own commit. Block number inside a void range: the token is void, and the retry replaces it, checking the `czxid` of the token and the version of `block_numbers/<partition>`. Otherwise the block is a duplicate and the insert succeeds without adding rows. Before it answers, the acknowledged minimum is raised to the newest entry of the same view, so a following query on this node sees the rows of the original insert. A cache may suggest a duplicate, but only Keeper decides.
 - **Async inserts** carry one token for each source insert. On a conflict only the duplicate rows are filtered and the part is written again, as in `ReplicatedMergeTree`.
 - **Metadata changed.** Apply the log up to the change, then retry. If the change affects how the block is written, the insert throws a retryable exception.
 - **Committed.** The insert answers with success as soon as the commit is proven. It does not wait for object storage. It first waits up to one second for its replica to reach the own entry, so that system tables usually show the part, but it succeeds in any case. Later queries on this node see the rows, because they wait (section 8).
-- **Outcome not known in time.** If Keeper cannot be reached until the time limit of the insert, the client gets `UNKNOWN_STATUS_OF_INSERT`. The background resolution then ends in "committed", or in "absent" and a discard. It never sends again, since rows must not appear after an error. The message advises a retry only if deduplication is on, and names its limits: a retry is recognized as a duplicate while the token is kept (by default the last 10,000 tokens and one hour). Later it would insert the rows again.
+- **Outcome not known in time.** If Keeper cannot be reached until the time limit of the insert, the client gets `UNKNOWN_STATUS_OF_INSERT`. The background resolution then ends in "committed", or in "absent" and a discard. It never sends again. A request that was sent before can still have been committed, so rows may appear after this error. That is what "unknown" means. The message advises a retry only if deduplication is on, and names its limits: a retry is recognized as a duplicate while the token is kept (by default the last 10,000 tokens and one hour). Later it would insert the rows again.
 - **Quorum.** The commit is durable without any other replica, so `insert_quorum` is satisfied by the commit itself.
 
 ### Void ranges
@@ -318,7 +318,7 @@ Every multi in steps 2 and 3 checks `dropping-<incarnation>`, so a delayed one c
 
 A replica reads entries after its position in batches with multi-read until `ZNONODE`, and applies them **in order**. Each multi-read also reads its own `epochs/<e>`. Then it calls `exists` with a watch on the next entry. Keeper sets the watch and answers in one step. If the entry exists by now, the replica goes on reading at once instead of waiting, so no commit can be missed between the read and the watch.
 
-**Applying an entry needs nothing but the entry.** The position never waits for object storage. An entry contains the records of the added parts and, up to a size limit, also their small metadata files (`small files`, 16 KiB for each part by default). With them the part is **opened** at once. Otherwise it is added as **unopened**, and a background pool opens it with one `GET`, as often as necessary. An unopened part is in the part set like any other:
+**Applying an entry needs nothing but the entry.** The position never waits for object storage. An entry contains the records of the added parts and, up to a size limit, also their small metadata files (`small files`, by default up to 16 KiB for each part and 256 KiB for the whole entry; what exceeds this is left out). With them the part is **opened** at once. Otherwise it is added as **unopened**, and a background pool opens it with one `GET`, as often as necessary. An unopened part is in the part set like any other:
 
 - A query first prunes by the records (partition, min/max). If it needs an unopened part, it waits until its time limit and then throws an exception that names the part and the error. It never skips the part.
 - `DROP`, `DETACH` and `REPLACE` need only the record. So an unreadable part can be removed.
@@ -327,7 +327,7 @@ A replica reads entries after its position in batches with multi-read until `ZNO
 So one unreadable part costs the queries that need it, and nothing else.
 
 - **At the head** is only a replica that saw `ZNONODE` for the next entry **and** its own open epoch in the same multi-read. A replica without an open epoch may be missing entries that were trimmed, so its `ZNONODE` means nothing.
-- **Read-your-writes on one node.** A replica remembers the highest entry of its own acknowledged commits, and for a duplicate insert the head at which the token was read. A query waits until the position has reached it, or throws at its time limit. The log is always applied without a gap. Applying the own entry first would show states that never existed: another replica drops a row, this one inserts it again, and a query would see both.
+- **Read-your-writes on one node.** Every acknowledged commit and every duplicate insert raises the acknowledged minimum before the client gets the answer. A query takes that number when it starts, and waits until the position has reached it, or throws at its time limit. The log is always applied without a gap. Applying the own entry first would show states that never existed: another replica drops a row, this one inserts it again, and a query would see both.
 - **Snapshots.** A query takes its part list, schema and mutations under the parts lock. They equal the state at exactly one position, apart from merges that are applied late (section 11).
 - **Other replicas** are eventually consistent. The delay is one watch notification and one Keeper read, and one `GET` if the small files are not in the entry.
 - **`select_sequential_consistency = 1`** and **`SYSTEM SYNC REPLICA`**: `sync`, read the log until the replica is at the head as defined above, then take the snapshot. The result contains every commit acknowledged before the statement started. The existing `shared_merge_tree_sequential_consistency_*` settings bound the retries.
@@ -353,7 +353,7 @@ The replica becomes readonly, but still answers ordinary queries from its last p
 - It names no other epoch: a cleaner closed the epoch. The replica joins again.
 - It names an epoch of another server: the name was taken. The replica stays readonly, reports the other server and does **not** join by itself. Otherwise two servers with one name would close each other forever.
 
-**Keeper went back in time.** Only the replica writes its own position node, and every write raises a number in it. On each new session the replica compares the node with the last write that was confirmed, and the newest log entry with the highest one it applied. If Keeper has less, an older state was restored. The replica then becomes readonly, reports it, and neither writes nor cleans until an operator decides. A cleaner needs a successful check in its session before it deletes anything.
+**Keeper went back in time.** Only the replica writes its own position node, and every write raises a number in it. On each new session the replica compares the node with the last write that was confirmed, and the newest log entry with the highest one it applied **or acknowledged**. The second can be larger, since an insert does not wait until its entry is applied. If Keeper has less, an older state was restored. The replica then becomes readonly, reports it, and neither writes nor cleans until an operator decides. A cleaner needs a successful check in its session before it deletes anything.
 
 This works while at least one process remembers. If all servers were restarted too, only epochs that Keeper does not know give a hint (section 10). So the runbook says: after restoring a snapshot of Keeper, start with cleaning switched off, run the reconciler, and only then switch it on.
 
@@ -477,8 +477,9 @@ Counts from the design, for one partition and a packed part. To be verified by c
 
 | Action | Object storage | Keeper |
 |---|---|---|
-| Insert | 1 `PUT` (multipart when large) | 2 writes, of which 1 after the upload |
-| New part on another replica | 1 `GET` | 1 notification, 1 read, 1 `exists` with a new watch |
+| Insert | 1 `PUT` (multipart when large) | 1 read of the tokens, 2 writes, of which 1 after the upload |
+| Insert that is a duplicate | 0 | 1 read, 1 `sync`, 1 multi-read |
+| New part on another replica | 0, or 1 `GET` without small files in the entry | 1 notification, 1 read, 1 `exists` with a new watch |
 | Merge | reads of the sources, 1 `PUT` | 1 assignment, 1 commit |
 | Position of a replica | 0 | at most 1 write for each period, only if entries wait for cleaning or a discard is pending |
 | Cleaning cycle | bulk deletes | 1 write, and 1 multi for each group of entries |
@@ -608,6 +609,7 @@ Each item is one or a few pull requests, leaves `master` working, and brings its
 6. Encrypted disks: the overlay has to be placed below `DiskEncrypted`.
 7. How long queries on a writing node wait for their position and for unopened parts, measured at p99 with a slow writer, several waves of new parts, and throttled object storage.
 8. Joining when segments cover only a part of the live set, and hot reads on a replica that did not merge. The local figures so far do not show that the speed of ClickHouse Cloud is reached.
+9. Sharing blobs between tables instead of copying. To be taken up if measurements show that copying is a disadvantage in practice.
 
 ## 19. Constraints from recovery
 
