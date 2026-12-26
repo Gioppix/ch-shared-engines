@@ -90,7 +90,8 @@ function remove_jobs()
 }
 
 for i in 1 2; do
-    sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path/t', '$i') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    # The cleaner must not remove entries of the log that the test looks at.
+    sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path/t', '$i') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000"
 done
 
 echo "-- the request is lost, so the same part is sent again"

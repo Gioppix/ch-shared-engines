@@ -37,7 +37,8 @@ function expect()
 }
 
 for replica in 1 2; do
-    sql "CREATE TABLE r$replica (k UInt64) ENGINE = SharedMergeTree('$path', '$replica') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    # The cleaner must not remove entries of the log that the test looks at.
+    sql "CREATE TABLE r$replica (k UInt64) ENGINE = SharedMergeTree('$path', '$replica') ORDER BY k SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000"
 done
 sql "INSERT INTO r1 VALUES (1)"
 sql "SYSTEM SYNC REPLICA r2"
