@@ -35,6 +35,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int ABORTED;
+    extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
@@ -266,7 +267,7 @@ void SharedMergeTreeMergeTask::checkRows() const
     size_t rows = new_part->rows_count;
     fiu_do_on(FailPoints::smt_merge_lose_rows, { rows = 0; });
     if (merge_task->keepsAllRows() ? rows != source_rows : (!rows && source_rows && !may_remove_all_rows))
-        throw Exception(ErrorCodes::LOGICAL_ERROR,
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
             "The merge into {} has made {} rows of {} rows, and there is no reason for that", selected.job.target, rows, source_rows);
 }
 
