@@ -78,9 +78,9 @@ echo "-- a partition that never existed"
 sql "ALTER TABLE r1 DROP PARTITION 3"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path/block_numbers' AND name = '3'"
 
-echo "-- an insert that has begun before is not lost"
+echo "-- an insert that has begun before is not lost. It takes a new block number, which is no error of Keeper"
 sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_send"
-sql "INSERT INTO r1 VALUES (1, 100)" &
+sql "INSERT INTO r1 SETTINGS insert_keeper_max_retries = 0, insert_keeper_fault_injection_probability = 0 VALUES (1, 100)" &
 wait_failpoint smt_insert_pause_before_send
 sql "ALTER TABLE r2 DROP PARTITION 1"
 sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_send"
