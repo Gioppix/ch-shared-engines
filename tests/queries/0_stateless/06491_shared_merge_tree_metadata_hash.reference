@@ -1,0 +1,26 @@
+-- parts of inserts and merges, opened by another replica
+compact	40000	399980000	10	2
+compact	40000	399980000	10	1
+10
+wide	40000	399980000	10	2
+wide	40000	399980000	10	1
+10
+spilled	40000	399980000	10	2
+spilled	40000	399980000	10	1
+10
+no_copies	40000	399980000	10	2
+no_copies	40000	399980000	10	1
+10
+full	40000	399980000	10	2
+full	40000	399980000	10	1
+10
+-- a hash that is wrong is found before the part gets into the log
+(CORRUPTED_DATA)
+0
+(CORRUPTED_DATA)
+1
+40010	399980045	1
+-- a damaged copy in a log entry stops nobody
+1000	499500	10
+1000	499500	10
+0
