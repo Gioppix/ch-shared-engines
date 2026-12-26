@@ -823,6 +823,8 @@ Text, in the style of the log entries of `ReplicatedMergeTree`: the first line i
 
 The kind and the name of a part fit together, in every record that has both: `i` is never a patch part, `u` always is one, `m` can be either, since patch parts are merged too. `c` is not one, with a single exception: a recovery gives every live part of a table a new uid of the kind `c`, patch parts included. So `c` with a patch part is an error unless the incarnation has `predecessors` (`RECOVERY.md`). A detached record is never a patch part.
 
+A part never changes its name, and every rewrite gets a new uid, so the kind also says something about the numbers in the name, in every record: `i` has one block, no mutation and level 0 or 1, and `u` has one block, level 0 and a mutation. A **live** part of the kind `c` has one block and no mutation, with any level, because it was attached or copied. Here too, a table with `predecessors` is the exception: its clones keep the names of the recovered parts. A detached clone keeps the name of the part it was made from, with any blocks and mutation. A retired one can be of either sort. `m` can have any of these forms.
+
 **Part record**, in `parts/<name>`, `detached/<uid>` and segments:
 
 | Key | Value |
