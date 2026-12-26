@@ -17,8 +17,11 @@ from botocore.config import Config
 from kazoo.client import KazooClient
 
 from records import (
+    FENCE,
     HEX,
     KEY,
+    NUMBER,
+    PARTITION,
     UID,
     lines,
     match,
@@ -62,6 +65,9 @@ class KeeperSnapshot:
         created, _, _, _ = self.versions[path]
         _, updated, _, _ = self.versions[other]
         return created > updated
+
+    def created_together(self, path, other):
+        return self.versions[path][0] == self.versions[other][0]
 
     def get(self, path, *, ephemeral=False):
         data, stat = self.client.get(path)
@@ -250,6 +256,32 @@ class Audit:
         require(part.uid not in self.parts, f"duplicate uid {part.uid} in {kind}")
         self.parts[part.uid] = inc, kind, part
 
+    def jobs(self, table, partitions):
+        require(self.k.children(f"{table}/jobs") == partitions, f"unpaired partition parents in {table}")
+        for partition in partitions:
+            match(PARTITION, partition)
+            folder = f"{table}/jobs/{partition}"
+            require(not self.k.get(folder), f"nonempty jobs parent {folder}")
+            for fence in self.k.children(folder):
+                match(FENCE, fence)
+                number(fence[34:])
+                path = f"{folder}/{fence}"
+                fields = self.k.fields(
+                    path,
+                    dict.fromkeys(("type", "uid", "target", "created"), 1),
+                    repeated={"input": 1},
+                    ephemeral=True,
+                )
+                require(fields["type"] in {"merge", "mutate"}, f"invalid job type in {path}")
+                inputs = fields["input"]
+                require(inputs if fields["type"] == "merge" else len(inputs) == 1, f"invalid job inputs in {path}")
+                (counter,) = match(rf"{fence[:32]}-m({NUMBER})", fields["uid"])
+                number(counter)
+                number(fields["created"], 63)
+                require(part_range(fields["target"])[0] == partition, f"wrong job partition in {path}")
+                for (name,) in inputs:
+                    part_range(name)
+
     def replicas(self, table, opened, closed):
         owners = {}
         for name in self.k.children(f"{table}/members"):
@@ -293,7 +325,7 @@ class Audit:
         fields = self.k.fields(path, {}, repeated={"epoch": 1})
         compacted = {epoch for (epoch,) in fields["epoch"]}
         require(len(compacted) <= 10000, f"too many compacted epochs in {table}")
-        require(not recent & compacted and len(compacted) == len(fields["epoch"]), f"duplicate closure in {table}")
+        require(not recent & compacted, f"duplicate closure in {table}")
         for epoch in compacted:
             match(HEX, epoch)
         closed = recent | compacted
@@ -379,8 +411,13 @@ class Audit:
                     partition, start, end = part_range(name)
                     ranges[partition].append((start, end, name))
         voids = defaultdict(list)
-        for partition in self.k.children(f"{table}/block_numbers"):
-            fields = self.k.fields(f"{table}/block_numbers/{partition}", {"base": 1}, repeated={"void": 2})
+        partitions = self.k.children(f"{table}/block_numbers")
+        self.jobs(table, partitions)
+        require(ranges.keys() <= set(partitions), f"missing partition parents in {table}")
+        for partition in partitions:
+            path = f"{table}/block_numbers/{partition}"
+            fields = self.k.fields(path, {"base": 1}, repeated={"void": 2})
+            require(self.k.created_together(path, f"{table}/jobs/{partition}"), f"creation mismatch for {path}")
             number(fields["base"], 63)
             for start, end in fields["void"]:
                 require(number(start, 63) <= number(end, 63), "invalid void range")

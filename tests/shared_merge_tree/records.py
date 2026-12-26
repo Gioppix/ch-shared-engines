@@ -7,10 +7,12 @@ from typing import NamedTuple
 
 HEX = "[0-9a-f]{32}"
 NUMBER = "(?:0|[1-9][0-9]*)"
+PARTITION = "[a-zA-Z0-9-]+"
 UID = rf"{HEX}-[iumc]{NUMBER}"
 FENCE = rf"{HEX}-f{NUMBER}"
 KEY = rf"([0-9a-f]{{2}})/({HEX})/({HEX})/([iumc]{NUMBER})/({NUMBER})"
 ESCAPES = {"t": "\t", "n": "\n", "r": "\r", "\\": "\\", "0": "\0", "b": "\b", "f": "\f", "'": "'"}
+SET_FIELDS = {"epoch", "uid", "feature", "supported feature", "in use", "input", "token", "forget mutation"}
 
 
 def require(condition, message):
@@ -33,12 +35,12 @@ def number(value, bits=64):
 
 def part_range(name):
     partition, first, last, level, mutation = match(
-        rf"([a-zA-Z0-9-]+)_(-?{NUMBER})_(-?{NUMBER})_({NUMBER})(?:_({NUMBER}))?", name
+        rf"({PARTITION})_({NUMBER})_({NUMBER})_({NUMBER})(?:_({NUMBER}))?", name
     )
-    number(level, 32)
+    require(int(level) < 999_999_999, f"invalid part level {name}")
     if mutation is not None:
-        number(mutation, 32)
-    require(-(1 << 63) <= int(first) <= int(last) < 1 << 63, f"invalid range {name}")
+        require(number(mutation, 31) != 0, f"invalid mutation {name}")
+    require(int(first) <= int(last) < 1 << 31, f"invalid range {name}")
     return partition, int(first), int(last)
 
 
@@ -63,7 +65,7 @@ def lines(data):
             yield None
             continue
         key, sep, raw = line.partition(": ")
-        require(sep and key and not re.search(r"[\b\f\r\t\0]", key), f"invalid line {line!r}")
+        require(sep and key, f"invalid line {line!r}")
         yield key, tuple(unescape(field) for field in raw.split("\t"))
 
 
@@ -77,6 +79,7 @@ def record(source, required, optional=(), repeated=(), nested=False):
             break
         key, values = line
         if key.startswith("x-"):
+            match(r"x-[a-z0-9](?:[a-z0-9 -]*[a-z0-9])?", key)
             continue
         require(key in schema, f"unknown key {key!r}")
         require(key in repeated or key not in fields, f"duplicate {key}")
@@ -94,6 +97,8 @@ def record(source, required, optional=(), repeated=(), nested=False):
         require(not nested, "missing empty line at end of nested record")
     missing = required.keys() - fields.keys()
     require(not missing, f"missing fields {sorted(missing)}")
+    for key in SET_FIELDS.intersection(repeated, fields):
+        require(len(set(fields[key])) == len(fields[key]), f"duplicate {key}")
     return fields
 
 
@@ -328,7 +333,8 @@ def read_log(data, sequence):
         match(FENCE, fields["cross"][0])
         match(HEX, fields["cross"][1])
     for partition, start, end in fields["void"]:
-        require(partition and number(start, 63) <= number(end, 63), "invalid void range")
+        match(PARTITION, partition)
+        require(number(start, 63) <= number(end, 63), "invalid void range")
     removals = []
     for name, uid, count, size, *deps in fields["remove"]:
         pairs = dependencies(zip(deps[::4], deps[1::4], deps[2::4], deps[3::4], strict=True))

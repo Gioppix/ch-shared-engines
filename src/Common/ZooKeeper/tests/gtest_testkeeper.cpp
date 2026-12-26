@@ -135,6 +135,20 @@ TEST(TestKeeperTest, JustWorks)
     ASSERT_TRUE(exists(keeper, "/A"));
 }
 
+TEST(TestKeeperTest, SetUpdatesDataLength)
+{
+    TestKeeper keeper = makeKeeper();
+    create(keeper, "/parent", "", /* is_ephemeral */ false);
+    create(keeper, "/parent/child", "", /* is_ephemeral */ false);
+    set(keeper, "/parent/child", "foreign");
+    auto after = list(keeper, "/parent", ListRequestType::ALL, /* with_stat */ true, /* with_data */ true);
+    ASSERT_EQ(after.error, Error::ZOK);
+    ASSERT_EQ(after.stats.size(), 1u);
+    ASSERT_EQ(after.data.size(), 1u);
+    EXPECT_EQ(after.data.front(), "foreign");
+    EXPECT_EQ(after.stats.front().dataLength, 7);
+}
+
 TEST(TestKeeperTest, FilteredListWithStatsAndDataIsAligned)
 {
     TestKeeper keeper = makeKeeper();

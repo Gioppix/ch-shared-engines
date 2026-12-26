@@ -31,7 +31,7 @@ using TestKeeperRequestPtr = std::shared_ptr<TestKeeperRequest>;
   *
   * NOTE: You can add various failure modes for better testing.
   */
-class TestKeeper final : public IKeeper
+class TestKeeper : public IKeeper
 {
 public:
     explicit TestKeeper(const zkutil::ZooKeeperArgs & args_);
