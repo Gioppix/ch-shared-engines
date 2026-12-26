@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-parallel
+# no-fasttest: needs S3
+# no-parallel: uses failpoints
+
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+# What happens to a merge if its commit fails, if its outcome is unknown, or if it cannot be committed any more.
+
+path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
+
+function sql()
+{
+    $CLICKHOUSE_CLIENT -q "$1" 2>&1
+}
+
+function disable_failpoints()
+{
+    for name in smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op smt_merge_pause_before_commit; do
+        sql "SYSTEM DISABLE FAILPOINT $name"
+    done
+}
+trap disable_failpoints EXIT
+
+function expect()
+{
+    local error=$1
+    shift
+    local output
+    output=$("$@" 2>&1)
+    grep -o -m1 "($error)" <<< "$output" || echo "expected $error, got: $output"
+}
+
+# New rows in three parts of a new partition, so that no part of an earlier case takes part.
+function insert()
+{
+    for i in 1 2 3; do sql "INSERT INTO r1 VALUES ($1, $i)"; done
+    sql "SYSTEM SYNC REPLICA r2"
+}
+
+function show()
+{
+    sql "SYSTEM SYNC REPLICA r2"
+    for table in r1 r2; do
+        sql "SELECT '$table', count(), sum(k), arraySort(groupUniqArray(_part)) FROM $table WHERE p = $1"
+    done
+    # Each merge that was committed has exactly one entry, and no job stays behind.
+    sql "SELECT 'merges', countSubstrings(value, 'merge') > 0 AS is_merge, count() FROM system.zookeeper WHERE path = '$path/t/log' AND is_merge AND position(value, '$1_0_') > 0 GROUP BY is_merge"
+    sql "SELECT 'jobs', count() FROM system.zookeeper WHERE path = '$path/t/jobs/$1'"
+}
+
+function start_paused_merge()
+{
+    sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
+    $CLICKHOUSE_CLIENT --query_id "$CLICKHOUSE_DATABASE-$1" -q "OPTIMIZE TABLE r1 PARTITION $1 SETTINGS optimize_throw_if_noop = 1" > "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge" 2>&1 &
+    sql "SYSTEM WAIT FAILPOINT smt_merge_pause_before_commit PAUSE"
+}
+
+function finish_paused_merge()
+{
+    sql "SYSTEM NOTIFY FAILPOINT smt_merge_pause_before_commit"
+    wait
+    sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
+    grep -o -m1 '(ABORTED)' "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge" || echo "expected ABORTED, got: $(cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge")"
+    rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
+}
+
+function remove_jobs()
+{
+    for job in $(sql "SELECT name FROM system.zookeeper WHERE path = '$path/t/jobs/$1'"); do
+        $CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/t/jobs/$1/$job'"
+    done
+}
+
+for i in 1 2; do
+    sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path/t', '$i') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
+done
+
+echo "-- the request is lost, so the same part is sent again"
+insert 1
+sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_before_op"
+sql "OPTIMIZE TABLE r1 PARTITION 1 SETTINGS optimize_throw_if_noop = 1"
+show 1
+
+echo "-- the reply is lost, so the merge is not repeated"
+insert 2
+sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_after_op"
+sql "OPTIMIZE TABLE r1 PARTITION 2 SETTINGS optimize_throw_if_noop = 1"
+show 2
+
+echo "-- all jobs are removed during the merge"
+insert 3
+start_paused_merge 3
+remove_jobs 3
+finish_paused_merge
+show 3
+sql "OPTIMIZE TABLE r1 PARTITION 3 SETTINGS optimize_throw_if_noop = 1"
+show 3
+
+echo "-- the inputs are gone during the merge"
+insert 4
+start_paused_merge 4
+remove_jobs 4
+sql "OPTIMIZE TABLE r2 PARTITION 4 SETTINGS optimize_throw_if_noop = 1"
+sql "SYSTEM SYNC REPLICA r1"
+finish_paused_merge
+show 4
+
+echo "-- while a merge runs, its inputs are taken"
+insert 5
+start_paused_merge 5
+expect CANNOT_ASSIGN_OPTIMIZE sql "OPTIMIZE TABLE r2 PARTITION 5 SETTINGS optimize_throw_if_noop = 1"
+echo "-- the query is killed"
+sql "KILL QUERY WHERE query_id = '$CLICKHOUSE_DATABASE-5' ASYNC FORMAT Null"
+finish_paused_merge
+show 5
+sql "OPTIMIZE TABLE r2 PARTITION 5 SETTINGS optimize_throw_if_noop = 1"
+show 5
+
+sql "DROP TABLE r1 SYNC"
+sql "DROP TABLE r2 SYNC"

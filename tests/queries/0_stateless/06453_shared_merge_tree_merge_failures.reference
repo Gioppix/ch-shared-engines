@@ -1,0 +1,36 @@
+-- the request is lost, so the same part is sent again
+r1	3	6	['1_0_2_1']
+r2	3	6	['1_0_2_1']
+merges	1	1
+jobs	0
+-- the reply is lost, so the merge is not repeated
+r1	3	6	['2_0_2_1']
+r2	3	6	['2_0_2_1']
+merges	1	1
+jobs	0
+-- all jobs are removed during the merge
+(ABORTED)
+r1	3	6	['3_0_0_0','3_1_1_0','3_2_2_0']
+r2	3	6	['3_0_0_0','3_1_1_0','3_2_2_0']
+jobs	0
+r1	3	6	['3_0_2_1']
+r2	3	6	['3_0_2_1']
+merges	1	1
+jobs	0
+-- the inputs are gone during the merge
+(ABORTED)
+r1	3	6	['4_0_2_1']
+r2	3	6	['4_0_2_1']
+merges	1	1
+jobs	0
+-- while a merge runs, its inputs are taken
+(CANNOT_ASSIGN_OPTIMIZE)
+-- the query is killed
+(ABORTED)
+r1	3	6	['5_0_0_0','5_1_1_0','5_2_2_0']
+r2	3	6	['5_0_0_0','5_1_1_0','5_2_2_0']
+jobs	0
+r1	3	6	['5_0_2_1']
+r2	3	6	['5_0_2_1']
+merges	1	1
+jobs	0
