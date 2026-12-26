@@ -24,16 +24,19 @@ function disable_failpoints()
         merge_mutate_task_pause_after_part_handoff; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
+    sql "SYSTEM START MERGES"
 }
 trap disable_failpoints EXIT
 
 function wait_for()
 {
-    for _ in {1..600}; do
+    local end=$((SECONDS + 120))
+    while ((SECONDS < end)); do
         [[ $(sql "$1") == 1 ]] && return
         sleep 0.1
     done
     echo "timeout: $1"
+    exit 1
 }
 
 # Ten parts in the partition $1, and no merge has started yet.
@@ -98,8 +101,9 @@ show 2
 
 echo "-- many merges end while there is no session. Half of the threads may wait, and the other merges give up at once"
 threads=$(sql "SELECT value FROM system.server_settings WHERE name = 'background_pool_size'")
-merges=$((threads / 2 + 3))
-sql "SYSTEM STOP MERGES r1"
+merges=$((threads / 2 + 1))
+# Of all tables, because merges of the system tables would stop at the failpoint too, and the server can have as few as 3 threads.
+sql "SYSTEM STOP MERGES"
 for k in {1..10}; do sql "INSERT INTO r1 SELECT 100 + number, $k FROM numbers($merges)"; done
 sql "SYSTEM ENABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
 sql "SYSTEM START MERGES r1"
