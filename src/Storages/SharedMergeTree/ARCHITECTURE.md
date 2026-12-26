@@ -923,7 +923,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `closed_epochs/<e>` | `created` |
 | `epochs/<e>/position` | `writes` (raised by each write, starts at 0), `applied`, repeated `in use` (sequence number), `resolved` (four fields, as in log entries) |
 | `members/<name>` | `epoch` (the last one, open or closed), `server`, `table uuid` (never zeros, such a record is invalid) |
-| `deduplication_hashes/<hash>` | `name` (part), `uid`, `block` |
+| `deduplication_hashes/<hash>` | `name` (part), `uid`, `block`. Always the inserted part, also after it was merged: a uid of the kind `i`, and a name with the one block `block`, no mutation, and level 0 or 1 |
 | `jobs/<partition>`, `epochs`, `parts`, `log`, `members`, `detached`, `retired`, `attempts`, `block_numbers` | empty |
 | `jobs/<partition>/<fence id>` | `type` (`merge` or `mutate`), `uid`, `target` (part name), repeated `input` (part name), `created`. The uid has the same epoch as the fence id: a part of an earlier epoch is never committed under a later one. `input` lists exactly the parts that the commit removes. They are in the partition of the node, like `target`. Patch parts that the job only reads are not listed. `merge`: at least one input, in the order of their blocks and without overlap. The first block of the first and the last block of the last one are those of `target`, its level is above theirs, and its mutation is not below theirs. `mutate`: one input with the same blocks and level, and a lower mutation |
 | `attempts/<fence id>` | `type` (as in the log), `created` |
