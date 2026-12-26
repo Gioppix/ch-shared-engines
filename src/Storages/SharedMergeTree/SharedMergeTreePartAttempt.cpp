@@ -314,8 +314,8 @@ std::optional<String> SharedMergeTreePartAttempt::takeSmallFiles(IMergeTreeDataP
 
 void SharedMergeTreePartAttempt::setSent()
 {
-    if (state != State::Writing)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "The part {} was sent already", id_string);
+    if (state != State::Writing && state != State::Sent)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The part {} is not used any more", id_string);
     state = State::Sent;
 }
 

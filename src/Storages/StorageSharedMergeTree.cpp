@@ -580,8 +580,8 @@ void StorageSharedMergeTree::throwNotImplemented(std::string_view what) const
 SinkToStoragePtr StorageSharedMergeTree::write(
     const ASTPtr &, const StorageMetadataPtr & metadata_snapshot, ContextPtr local_context, bool /*async_insert*/)
 {
-    /// A readonly replica refuses the insert before any row is read.
-    session->getJoined();
+    /// Throws if the replica stays readonly until somebody acts. Otherwise the sink waits.
+    session->tryGetJoinedForInsert();
     return std::make_shared<SharedMergeTreeSink>(
         *this, metadata_snapshot, local_context->getSettingsRef()[Setting::max_partitions_per_insert_block], local_context);
 }

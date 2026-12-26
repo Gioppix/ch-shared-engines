@@ -29,6 +29,7 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int FAULT_INJECTED;
     extern const int KEEPER_EXCEPTION;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNKNOWN_STATUS_OF_INSERT;
@@ -42,12 +43,18 @@ namespace MergeTreeSetting
 namespace FailPoints
 {
     extern const char smt_insert_pause_before_commit[];
+    extern const char smt_insert_pause_before_resolve[];
     extern const char smt_insert_memory_limit_after_commit[];
     extern const char smt_keep_unknown_outcome[];
 }
 
 namespace Setting
 {
+    extern const SettingsFloat insert_keeper_fault_injection_probability;
+    extern const SettingsUInt64 insert_keeper_fault_injection_seed;
+    extern const SettingsUInt64 insert_keeper_max_retries;
+    extern const SettingsUInt64 insert_keeper_retry_initial_backoff_ms;
+    extern const SettingsUInt64 insert_keeper_retry_max_backoff_ms;
     extern const SettingsUInt64 max_insert_delayed_streams_for_parallel_write;
 }
 
@@ -87,6 +94,10 @@ SharedMergeTreeSink::SharedMergeTreeSink(
     , metadata_snapshot(std::move(metadata_snapshot_))
     , max_parts_per_block(max_parts_per_block_)
     , context(std::move(context_))
+    , fault_injection(ZooKeeperWithFaultInjection::createInstance(
+        static_cast<double>(context->getSettingsRef()[Setting::insert_keeper_fault_injection_probability]),
+        context->getSettingsRef()[Setting::insert_keeper_fault_injection_seed],
+        /*zookeeper=*/ nullptr, "SharedMergeTreeSink", storage.log.load()))
 {
     try
     {
@@ -110,6 +121,8 @@ void SharedMergeTreeSink::onStart()
 {
     if (too_many_parts_exception)
         std::rethrow_exception(too_many_parts_exception);
+    /// Before any row is read.
+    waitUntilJoined();
     storage.delayInsertOrThrowIfNeeded(nullptr, context, /*allow_throw=*/ false);
 }
 
@@ -149,7 +162,7 @@ void SharedMergeTreeSink::consume(Chunk & chunk)
             /// The epoch is the one from the beginning of the upload. If it is closed before the commit, the commit is refused.
             new_part.temp_part = storage.writer.writeTempPart(
                 new_part.block, metadata_snapshot, context, /*may_have_leftover=*/ true, /*defer_fsync=*/ false, /*txn=*/ nullptr,
-                [&](const String & directory) { new_part.attempt = storage.startPart(storage.session->getJoined(), 'i', directory); });
+                [&](const String & directory) { new_part.attempt = storage.startPart(waitUntilJoined(), 'i', directory); });
             new_part.elapsed_ns = watch.elapsed();
         }
 
@@ -231,25 +244,130 @@ void SharedMergeTreeSink::throwEpochClosed(const SharedMergeTreeSession::Joined 
         "The part {} was not inserted, because the replica has lost its epoch {}", part_name, joined.epoch.epoch);
 }
 
+ZooKeeperRetriesControl SharedMergeTreeSink::createRetries(const char * name) const
+{
+    const auto & settings = context->getSettingsRef();
+    return {name, storage.log.load(), {
+        settings[Setting::insert_keeper_max_retries],
+        settings[Setting::insert_keeper_retry_initial_backoff_ms],
+        settings[Setting::insert_keeper_retry_max_backoff_ms],
+        context->getProcessListElement()}};
+}
+
+SharedMergeTreeSession::JoinedPtr SharedMergeTreeSink::tryGetJoined(ZooKeeperRetriesControl & retries) const
+{
+    auto joined = storage.session->tryGetJoinedForInsert();
+    if (!joined)
+        retries.setUserError(Exception(
+            ErrorCodes::TABLE_IS_READ_ONLY, "The replica is in readonly mode at the moment: {}", storage.session->getReadonlyReason()));
+    return joined;
+}
+
+SharedMergeTreeSession::JoinedPtr SharedMergeTreeSink::waitUntilJoined() const
+{
+    SharedMergeTreeSession::JoinedPtr joined;
+    auto retries = createRetries("SharedMergeTreeSink::waitUntilJoined");
+    retries.retryLoop([&] { joined = tryGetJoined(retries); });
+    return joined;
+}
+
 Int64 SharedMergeTreeSink::commit(NewPart & new_part)
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSink::commit");
     auto & part = new_part.temp_part->part;
     auto & attempt = *new_part.attempt;
+    const auto uid = attempt.uid();
+
+    auto record = attempt.makeRecord(*part);
+    const auto small_files = SharedMergeTreePartAttempt::takeSmallFiles(*part, record);
 
     FailPointInjection::pauseFailPoint(FailPoints::smt_insert_pause_before_commit);
 
+    /// As soon as a request is sent, only its outcome decides what the client is told.
+    LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
+
+    bool may_be_committed = false;
+    SCOPE_EXIT_SAFE({
+        /// Nothing was sent, or Keeper has refused each request, or it is proven that none has arrived. So the part will never be in
+        /// the log. Before its first request it still has its temporary directory, and then its destructor is enough.
+        if (!may_be_committed && !part->is_temp)
+        {
+            storage.updater->removeLocalPart(uid);
+            attempt.discard();
+            storage.forgetPart(std::exchange(part, nullptr));
+        }
+    });
+
+    /// The last request.
+    std::unique_ptr<SharedMergeTreeKeeper::Insert> insert;
+    std::optional<Int64> sequence;
+    auto retries = createRetries("SharedMergeTreeSink::commit");
+    try
+    {
+        retries.retryLoop([&]
+        {
+            /// A request without a reply can still arrive in Keeper. So nothing else is sent before its outcome is known. This does
+            /// not need the epoch: if it was closed since, Keeper can often tell all the same.
+            if (insert && insert->mayBeCommitted())
+                sequence = resolve(*insert, *storage.session->getKeeper());
+            if (sequence)
+                return;
+            if (const auto joined = tryGetJoined(retries))
+                sequence = send(new_part, *joined, record, small_files, insert);
+        });
+    }
+    catch (...)
+    {
+        const auto reason = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
+        may_be_committed = insert && insert->mayBeCommitted();
+        if (may_be_committed)
+        {
+            /// Nobody knows whether the part exists, so nothing is deleted. If its entry appears in the log, the part is used. The
+            /// client gets this answer for each reason to give up, also if the query was cancelled.
+            const auto name = part->name;
+            storage.updater->addUnresolved({std::move(insert), std::move(new_part.attempt)});
+            throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
+                "Unknown whether the part {} ({}) was inserted, because the reply of Keeper was lost: {}. "
+                "Either all of its rows will be visible, or none of them",
+                name, uid, reason);
+        }
+        if (getCurrentExceptionCode() == ErrorCodes::KEEPER_EXCEPTION)
+            throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The part {} was not inserted, because the request to Keeper has failed: {}",
+                part->name, reason);
+        throw;
+    }
+
+    may_be_committed = true;
+    storage.updater->acknowledge(*sequence, uid);
+    attempt.setCommitted();
+    LOG_DEBUG(storage.log, "Inserted the part {} ({}) with the log entry {}", part->name, uid, *sequence);
+    return *sequence;
+}
+
+std::optional<Int64> SharedMergeTreeSink::resolve(SharedMergeTreeKeeper::Insert & insert, zkutil::ZooKeeper & keeper)
+{
+    fiu_do_on(FailPoints::smt_keep_unknown_outcome,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure to ask Keeper about a commit");
+    });
+    return insert.resolve(keeper);
+}
+
+Int64 SharedMergeTreeSink::send(
+    NewPart & new_part, const SharedMergeTreeSession::Joined & joined, PartRecord & record, const std::optional<String> & small_files,
+    std::unique_ptr<SharedMergeTreeKeeper::Insert> & insert)
+{
+    auto & part = new_part.temp_part->part;
+    auto & attempt = *new_part.attempt;
+
     /// The upload can have begun in an earlier session, but not in an earlier epoch.
-    const auto current = storage.session->getJoined();
-    const auto & joined = *current;
     if (joined.epoch.epoch != attempt.getJoined().epoch.epoch)
         throwEpochClosed(attempt.getJoined(), part->name);
 
-    std::unique_ptr<SharedMergeTreeKeeper::Insert> insert;
     try
     {
-        insert = joined.table->allocateInsert(
-            std::make_shared<ZooKeeperWithFaultInjection>(joined.keeper), joined.epoch, part->info.getPartitionId());
+        fault_injection->setKeeper(joined.keeper);
+        insert = joined.table->allocateInsert(fault_injection, joined.epoch, part->info.getPartitionId());
     }
     catch (const zkutil::KeeperMultiException & e)
     {
@@ -259,23 +377,15 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
         throw;
     }
 
+    /// Each request has a new block number, so the part gets a new name. No entry with the old one is or will be in the log.
+    storage.updater->removeLocalPart(attempt.uid());
     /// The level stays: with `optimize_on_insert` the engines that merge rows create parts of the level 1.
     part->info.min_block = insert->blockNumber();
     part->info.max_block = insert->blockNumber();
     part->setName(part->getNewName(part->info));
-
-    bool may_be_committed = false;
     part->is_temp = false;
     part->renameTo(part->name, /*remove_new_dir_if_exists=*/ false);
-    SCOPE_EXIT_SAFE({
-        /// The entry was not sent, or Keeper has refused it. So it will never be in the log.
-        if (!may_be_committed)
-        {
-            storage.updater->removeLocalPart(attempt.uid());
-            attempt.discard();
-            storage.forgetPart(std::exchange(part, nullptr));
-        }
-    });
+    record.name = part->name;
 
     LogEntry entry;
     entry.type = "insert";
@@ -283,71 +393,36 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     entry.id = attempt.uid();
     entry.replica = storage.session->getIdentity().replica;
     entry.created = time(nullptr);
-    auto & added = entry.added.emplace_back();
-    added.part = attempt.makeRecord(*part);
-    added.small_files = SharedMergeTreePartAttempt::takeSmallFiles(*part, added.part);
+    entry.added.push_back({record, small_files});
     entry.resolved = joined.attempts->getResolved();
-
-    /// As soon as the request is sent, only its outcome decides what the client is told.
-    LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
 
     /// The entry can be applied before the reply arrives, so all of this comes before the request.
     storage.updater->addLocalPart(attempt.uid(), part);
     attempt.setSent();
     /// Throws only if nothing was sent.
-    auto result = insert->send(entry, storage.updater->pinFloor());
-    may_be_committed = insert->mayBeCommitted();
+    const auto result = insert->send(entry, storage.updater->pinFloor());
     fiu_do_on(FailPoints::smt_insert_memory_limit_after_commit, { CurrentMemoryTracker::injectFault(); });
 
-    std::exception_ptr send_error;
+    if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
+        return committed->sequence;
+
     if (const auto * unknown = std::get_if<SharedMergeTreeKeeper::Unknown>(&result))
     {
-        send_error = unknown->error;
-        bool can_resolve = !joined.keeper->expired();
-        fiu_do_on(FailPoints::smt_keep_unknown_outcome, { can_resolve = false; });
-        /// The session is alive, so Keeper can tell at once whether the entry is in the log.
-        if (can_resolve)
-        {
-            try
-            {
-                if (const auto sequence = insert->resolve(*joined.keeper))
-                    result = SharedMergeTreeKeeper::Committed{*sequence};
-            }
-            catch (...)
-            {
-                tryLogCurrentException(storage.log, "Cannot find out whether the part " + part->name + " was inserted");
-            }
-            may_be_committed = insert->mayBeCommitted();
-        }
-    }
-
-    if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
-    {
-        storage.updater->acknowledge(committed->sequence, attempt.uid());
-        attempt.setCommitted();
-        LOG_DEBUG(storage.log, "Inserted the part {} ({}) with the log entry {}", part->name, attempt.uid(), committed->sequence);
-        return committed->sequence;
-    }
-
-    if (send_error && !may_be_committed)
-        throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The part {} was not inserted, because the request to Keeper has failed: {}",
-            part->name, getExceptionMessage(send_error, /*with_stacktrace=*/ false));
-
-    if (send_error)
-    {
-        /// Nobody knows whether the part exists, so nothing is deleted. If its entry appears in the log, the part is used.
-        const auto uid = attempt.uid();
-        storage.updater->addUnresolved({std::move(insert), std::move(new_part.attempt)});
-        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
-            "Unknown whether the part {} ({}) was inserted, because the reply of Keeper was lost: {}. "
-            "Either all of its rows will be visible, or none of them",
-            part->name, uid, getExceptionMessage(send_error, /*with_stacktrace=*/ false));
+        FailPointInjection::pauseFailPoint(FailPoints::smt_insert_pause_before_resolve);
+        /// If the session is alive, Keeper can tell at once whether the entry is in the log.
+        if (!joined.keeper->expired())
+            if (const auto sequence = resolve(*insert, *joined.keeper))
+                return *sequence;
+        std::rethrow_exception(unknown->error);
     }
 
     const auto & refused = std::get<SharedMergeTreeKeeper::Refused>(result);
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Epoch)
         throwEpochClosed(joined, part->name);
-    throw Coordination::Exception(refused.code, "The part {} was not inserted, because Keeper has refused it at the path {}", part->name, refused.path);
+    /// The fence is gone together with the session that has created it, so the next one gets a new fence.
+    if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Fence)
+        throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED, "The block number at {} is not reserved any more", refused.path);
+    throw Coordination::Exception(refused.code, "Keeper has refused it at the path {}", refused.path);
 }
 
 }
