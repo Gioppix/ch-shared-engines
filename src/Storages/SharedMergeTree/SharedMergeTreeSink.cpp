@@ -8,6 +8,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/ProfileEventsScope.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/IKeeper.h>
@@ -22,8 +23,14 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int KEEPER_EXCEPTION;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNKNOWN_STATUS_OF_INSERT;
+}
+
+namespace FailPoints
+{
+    extern const char smt_keep_unknown_outcome[];
 }
 
 namespace Setting
@@ -225,6 +232,28 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     auto result = insert->send(entry, storage.updater->pinFloor());
     may_be_committed = insert->mayBeCommitted();
 
+    std::exception_ptr send_error;
+    if (const auto * unknown = std::get_if<SharedMergeTreeKeeper::Unknown>(&result))
+    {
+        send_error = unknown->error;
+        bool can_resolve = !joined.keeper->expired();
+        fiu_do_on(FailPoints::smt_keep_unknown_outcome, { can_resolve = false; });
+        /// The session is alive, so Keeper can tell at once whether the entry is in the log.
+        if (can_resolve)
+        {
+            try
+            {
+                if (const auto sequence = insert->resolve(*joined.keeper))
+                    result = SharedMergeTreeKeeper::Committed{*sequence};
+            }
+            catch (...)
+            {
+                tryLogCurrentException(storage.log, "Cannot find out whether the part " + part->name + " was inserted");
+            }
+            may_be_committed = insert->mayBeCommitted();
+        }
+    }
+
     if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
     {
         storage.updater->acknowledge(committed->sequence);
@@ -233,7 +262,11 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
         return committed->sequence;
     }
 
-    if (const auto * unknown = std::get_if<SharedMergeTreeKeeper::Unknown>(&result))
+    if (send_error && !may_be_committed)
+        throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The part {} was not inserted, because the request to Keeper has failed: {}",
+            part->name, getExceptionMessage(send_error, /*with_stacktrace=*/ false));
+
+    if (send_error)
     {
         /// Nobody knows whether the part exists, so nothing is deleted. If its entry appears in the log, the part is used.
         const auto uid = attempt.uid();
@@ -241,7 +274,7 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
         throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT,
             "Unknown whether the part {} ({}) was inserted, because the reply of Keeper was lost: {}. "
             "Either all of its rows will be visible, or none of them",
-            part->name, uid, getExceptionMessage(unknown->error, /*with_stacktrace=*/ false));
+            part->name, uid, getExceptionMessage(send_error, /*with_stacktrace=*/ false));
     }
 
     const auto & refused = std::get<SharedMergeTreeKeeper::Refused>(result);

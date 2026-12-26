@@ -93,6 +93,8 @@ namespace DB
     REGULAR(smt_open_part_fail) \
     ONCE(smt_write_part_object_twice) \
     ONCE(smt_lose_part_object) \
+    REGULAR(smt_keep_unknown_outcome) \
+    ONCE(smt_position_write_lose_reply) \
     PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \
     ONCE(cache_dictionary_update_sleep) \

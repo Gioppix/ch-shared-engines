@@ -1,21 +1,31 @@
--- the commit is lost before Keeper gets it
-(UNKNOWN_STATUS_OF_INSERT)
+-- the commit is lost before Keeper gets it. The session is alive, so Keeper can tell, and nothing stays
+(KEEPER_EXCEPTION)
 1
--- the reply is lost, but the rows are there on both replicas
+0
+-- only the reply is lost: the insert is successful
+1
+5
+1
+5
+-- Keeper cannot be asked: the client learns that the outcome is unknown. The rows are there completely or not at all
+(UNKNOWN_STATUS_OF_INSERT)
 (UNKNOWN_STATUS_OF_INSERT)
 1
 5
+17
 1
 5
+17
 -- the next insert works, also after a new join
 1
 5
 7
 9
+17
 -- an insert that fails before the commit leaves nothing behind
 (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)
 (TOO_MANY_PARTS)
-4
+5
 -- a file that is written twice: both objects belong to the part
 1
 -- an object that was not written: the part is refused and leaves nothing behind
@@ -23,15 +33,15 @@
 0
 -- a part that cannot be opened: queries fail and name it, inserts and the position go on
 (FAULT_INJECTED)
-Cannot open the part 1_5_5_0
+Cannot open the part 1_7_7_0
 r1	0	1
 r2	1	1
-11
-7
-7
+1
+8
+8
 -- it works as soon as the part can be read
-7	13
-7
+8	17
+8
 -- an insert that Keeper refuses, here because of the version of the schema, leaves nothing behind
 (KEEPER_EXCEPTION)
-7
+8
