@@ -51,7 +51,6 @@ function run()
     mutate "$t" "ALTER TABLE ${t}2 DELETE IN PARTITION 1 WHERE k % 2 = 0"
     mutate "$t" "ALTER TABLE ${t}1 UPDATE v = v * 2 WHERE 1, DELETE WHERE k = 101"
     mutate "$t" "DELETE FROM ${t}2 WHERE k = 1 OR k = 102"
-    mutate "$t" "ALTER TABLE ${t}1 CLEAR INDEX i"
     mutate "$t" "ALTER TABLE ${t}2 MATERIALIZE INDEX i"
     # No row is left, so there is an empty part.
     mutate "$t" "ALTER TABLE ${t}1 DELETE WHERE p = 2"

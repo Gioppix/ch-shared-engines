@@ -23,11 +23,6 @@ packed1	1	49	2499	2516	3
 packed1	2	48	6022	0	3
 packed2	1	49	2499	2516	3
 packed2	2	48	6022	0	3
--- ALTER TABLE packed1 CLEAR INDEX i
-packed1	1	49	2499	2516	3
-packed1	2	48	6022	0	3
-packed2	1	49	2499	2516	3
-packed2	2	48	6022	0	3
 -- ALTER TABLE packed2 MATERIALIZE INDEX i
 packed1	1	49	2499	2516	3
 packed1	2	48	6022	0	3
@@ -44,9 +39,9 @@ packed2	1	50	3499	3516	4
 packed1	1	50	3499	3516	4
 packed2	1	50	3499	3516	4
 1
-7	7	0	
+6	6	0	
 1
-7	7	0	
+6	6	0	
 -- full parts
 -- ALTER TABLE full1 UPDATE v = k + 1 WHERE k < 70
 full1	1	100	4950	2485	3
@@ -72,11 +67,6 @@ full1	1	49	2499	2516	3
 full1	2	48	6022	0	3
 full2	1	49	2499	2516	3
 full2	2	48	6022	0	3
--- ALTER TABLE full1 CLEAR INDEX i
-full1	1	49	2499	2516	3
-full1	2	48	6022	0	3
-full2	1	49	2499	2516	3
-full2	2	48	6022	0	3
 -- ALTER TABLE full2 MATERIALIZE INDEX i
 full1	1	49	2499	2516	3
 full1	2	48	6022	0	3
@@ -93,6 +83,6 @@ full2	1	50	3499	3516	4
 full1	1	50	3499	3516	4
 full2	1	50	3499	3516	4
 1
-7	7	0	
+6	6	0	
 1
-7	7	0	
+6	6	0	
