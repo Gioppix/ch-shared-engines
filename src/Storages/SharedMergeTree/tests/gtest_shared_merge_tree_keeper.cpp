@@ -994,7 +994,7 @@ TEST_F(SharedMergeTreeKeeperTest, SignOfLifeStopsTakeoverAndDrop)
     zk->remove(table.activePath(owner.epoch));
     const auto before = observe();
 
-    /// Neither the second read nor a check of the child version sees this sign.
+    /// The sign arrives after the last read by the process taking the name.
     auto signal = [&]
     {
         EXPECT_TRUE(table.signalLife(*zk, joined));
@@ -1002,7 +1002,7 @@ TEST_F(SharedMergeTreeKeeperTest, SignOfLifeStopsTakeoverAndDrop)
     keeper->before_write = signal;
     EXPECT_THROW(table.join(*zk, next, record, JoinMode::TakeOverInactive, &close, before), Exception);
     const auto after = observe();
-    EXPECT_EQ(after.member_cversion, before.member_cversion);
+    EXPECT_EQ(after.member_cversion, before.member_cversion + 1);
     EXPECT_EQ(after.alive_version, before.alive_version + 1);
     EXPECT_FALSE(zk->exists(table.epochPath(next.epoch)));
 
@@ -1013,6 +1013,25 @@ TEST_F(SharedMergeTreeKeeperTest, SignOfLifeStopsTakeoverAndDrop)
     EXPECT_FALSE(zk->exists("/t/closed_epochs/" + next.epoch));
     EXPECT_FALSE(zk->exists(table.logPath(1)));
     EXPECT_EQ(zk->get(table.replicaPath("r1")), serializeRecord(owner));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, CheckSignIndependentlyOfChildVersion)
+{
+    auto next = owner;
+    next.epoch = table.newEpoch(*zk);
+    next.table_uuid = String(32, '1');
+    const auto close = closeEntry(next.epoch);
+    zk->remove(table.activePath(owner.epoch));
+    auto before = observe();
+    ASSERT_TRUE(table.signalLife(*zk, joined));
+
+    /// Keeper also increments the parent's child version on a set.
+    /// Keep that check satisfied to exercise the other guard in isolation.
+    before.member_cversion = observe().member_cversion;
+    EXPECT_THROW(table.join(*zk, next, record, JoinMode::TakeOverInactive, &close, before), Exception);
+    EXPECT_EQ(table.dropReplica(*zk, "r1", owner, close, DropAuthor::FreshEpoch, before), DropResult::Retry);
+    EXPECT_TRUE(zk->exists(table.alivePath(owner.epoch)));
+    EXPECT_FALSE(zk->exists(table.logPath(1)));
 }
 
 TEST_F(SharedMergeTreeKeeperTest, SignOfLifeIsLocalToOneEpoch)
