@@ -62,14 +62,15 @@ class KeeperSnapshot:
         _, updated, _, _ = self.versions[other]
         return created > updated
 
-    def get(self, path):
+    def get(self, path, *, ephemeral=False):
         data, stat = self.client.get(path)
         self.remember(path, stat)
+        require((stat.ephemeralOwner != 0) == ephemeral, f"wrong Keeper lifetime for {path}")
         self.created[path] = stat.ctime / 1000
         return data
 
-    def fields(self, path, *args, **kwargs):
-        return record(lines(self.get(path)), *args, **kwargs)
+    def fields(self, path, *args, ephemeral=False, **kwargs):
+        return record(lines(self.get(path, ephemeral=ephemeral)), *args, **kwargs)
 
     def verify(self):
         self.client.sync(self.root)
@@ -222,6 +223,7 @@ class Audit:
     def replicas(self, table, opened, closed):
         owners = {}
         for name in self.k.children(f"{table}/members"):
+            require(name not in {"dropped", "replicas"}, f"reserved replica name {name} in {table}")
             path = f"{table}/members/{name}"
             fields = self.k.fields(path, {"epoch": 1, "server": 1, "table uuid": 1})
             for value in fields.values():
@@ -243,11 +245,11 @@ class Audit:
             )
             match(HEX, fields["server"])
             number(fields["created"], 63)
-            require(fields["supported layout"] == "1", f"unsupported layout in {path}")
+            require(number(fields["supported layout"]) >= 1, f"unsupported layout in {path}")
             if owners.get(epoch) != (fields["replica"], fields["server"]):
                 self.errors.append(f"wrong replica for {path}")
             if "active" in self.k.children(path):
-                active = self.k.fields(f"{path}/active", {"server": 1})
+                active = self.k.fields(f"{path}/active", {"server": 1}, ephemeral=True)
                 if active["server"] != fields["server"]:
                     self.errors.append(f"wrong active server for {path}")
 
