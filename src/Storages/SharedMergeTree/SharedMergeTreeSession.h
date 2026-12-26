@@ -72,8 +72,6 @@ public:
         SharedMergeTreeKeeper::JoinedEpoch epoch;
         /// The newest entry of the log when the replica joined.
         Int64 head = 0;
-        /// The next number for an entry that this epoch writes without a block number. Joining has used 0.
-        mutable std::atomic<UInt64> next_fence = 1;
     };
     using JoinedPtr = std::shared_ptr<const Joined>;
 
@@ -138,8 +136,13 @@ private:
 
     /// Two processes can have the same identity, for example after a server was copied. If each took the name back from the
     /// other one, this would never end. So the first look at the name goes by the identity, and from then on the name must
-    /// have an epoch that this process has found there or has tried to create.
+    /// have the epoch that was found then, or one that this process has tried to create.
     bool mayTakeBack(const String & epoch);
+
+    /// Whether the epoch has no connection any more. Waits for that until `watch` has reached the timeout of a session.
+    static bool waitForDisconnect(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const Stopwatch & watch,
+        const std::function<void()> & check_cancelled);
     String describeOtherOwner(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch) const;
 
     /// Returns why the replica must stay readonly, or nothing if it has joined.
@@ -171,13 +174,20 @@ private:
     time_t readonly_start_time = 0;
     std::optional<CurrentMetrics::Increment> readonly_metric;
 
+    /// The number for the next entry that an own epoch writes without a block number. Joining uses 0.
+    std::atomic<UInt64> next_fence = 1;
+
     /// Set once the first attempt to join has ended.
     std::condition_variable first_attempt;
     bool attempted = false;
     bool stopped = false;
 
-    /// Both are used only by `create` and by the task, which starts later.
-    UnorderedSetWithMemoryTracking<String> known_epochs;
+    /// These are used by `create`, by the task, which starts later, and by `leave`, after the task has ended.
+    ///
+    /// The epochs that this process has tried to create. They are its own, also if the reply was lost.
+    UnorderedSetWithMemoryTracking<String> own_epochs;
+    /// The epoch that the name had at the first look. It can be the own one from before a restart, or the one of a copy.
+    String found_epoch;
     size_t failures = 0;
     BackgroundSchedulePoolTaskHolder task;
 };

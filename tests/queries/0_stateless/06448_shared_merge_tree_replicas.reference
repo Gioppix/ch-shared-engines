@@ -32,6 +32,10 @@ r1	0	1	1
 -- a copy of the server has taken the name, so the replica does not take it back
 -- after a restart it does
 r1	0	1	1	
+-- if the table is dropped where the name was lost, it stays for the copy
+1
+r2	0	2	2	
+r2	0	1	1	
 -- all replicas are dropped at the same time
 3	0	3
 0

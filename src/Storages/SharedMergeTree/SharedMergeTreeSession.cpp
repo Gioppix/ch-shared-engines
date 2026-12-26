@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 
 #include <Core/BackgroundSchedulePool.h>
+#include <Core/UUID.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/StorageID.h>
@@ -8,6 +9,7 @@
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/SipHash.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -407,7 +409,13 @@ void SharedMergeTreeSession::join(
     const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode, std::optional<Int32> inactive_cversion)
 {
     std::shared_ptr<const SharedMergeTreeKeeper> table = std::move(opened.table);
-    const auto epoch = table->newEpoch();
+
+    /// A copy of this server can have the same random state, but never the same session. If both tried to create the same
+    /// epoch, the one that was refused would take the epoch of the other one for its own.
+    SipHash random;
+    random.update(UUIDHelpers::generateV4().toUnderType());
+    random.update(keeper->getClientID());
+    const auto epoch = table->newEpoch(UUID(random.get128()));
 
     const Replica owner{epoch, identity.server, identity.table_uuid, {}};
     Epoch record;
@@ -421,7 +429,7 @@ void SharedMergeTreeSession::join(
         close = closeEntry(epoch, 0, opened.member->epoch);
 
     /// Before the request is sent, because its reply can be lost.
-    known_epochs.insert(epoch);
+    own_epochs.insert(epoch);
 
     /// Otherwise the name would look connected as long as the session of this server lives, and nobody could take it.
     /// The request can have succeeded although `table->join` throws, so this begins before the call. It ends only when this
@@ -469,7 +477,8 @@ void SharedMergeTreeSession::join(
 
     /// The name never goes back to an earlier epoch.
     UnorderedSetWithMemoryTracking<String> only_this_epoch{epoch};
-    known_epochs.swap(only_this_epoch);
+    own_epochs.swap(only_this_epoch);
+    found_epoch.clear();
     setJoined(std::move(result));
     success = true;
     LOG_INFO(log, "Replica {} has joined the table at {} with the epoch {}", identity.replica, identity.table_path, epoch);
@@ -477,9 +486,9 @@ void SharedMergeTreeSession::join(
 
 bool SharedMergeTreeSession::mayTakeBack(const String & epoch)
 {
-    if (known_epochs.empty())
-        known_epochs.insert(epoch);
-    return known_epochs.contains(epoch);
+    if (own_epochs.empty() && found_epoch.empty())
+        found_epoch = epoch;
+    return epoch == found_epoch || own_epochs.contains(epoch);
 }
 
 String SharedMergeTreeSession::describeOtherOwner(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch) const
@@ -667,6 +676,23 @@ void SharedMergeTreeSession::removeUnconfirmedLivenessNode(
     }
 }
 
+bool SharedMergeTreeSession::waitForDisconnect(
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const Stopwatch & watch,
+    const std::function<void()> & check_cancelled)
+{
+    const auto timeout_ms = static_cast<UInt64>(keeper.getSessionTimeoutMS());
+    auto event = std::make_shared<Poco::Event>();
+    while (keeper.exists(table.activePath(epoch), nullptr, event))
+    {
+        check_cancelled();
+        const auto elapsed_ms = watch.elapsedMilliseconds();
+        if (elapsed_ms >= timeout_ms)
+            return false;
+        event->tryWait(std::min<UInt64>(1000, timeout_ms - elapsed_ms));
+    }
+    return true;
+}
+
 bool SharedMergeTreeSession::removeMember(const String & replica, const std::function<void()> & check_cancelled)
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::removeMember");
@@ -693,7 +719,7 @@ bool SharedMergeTreeSession::removeMember(const String & replica, const std::fun
 
         FailPointInjection::pauseFailPoint(FailPoints::smt_drop_replica_pause_before_removal);
 
-        const auto entry = closeEntry(current->epoch.epoch, current->next_fence.fetch_add(1), opened.member->epoch);
+        const auto entry = closeEntry(current->epoch.epoch, next_fence.fetch_add(1), opened.member->epoch);
         switch (current->table->removeMember(*current->keeper, replica, opened.member->epoch, entry, &current->epoch))
         {
             case RemoveResult::Retry:
@@ -711,6 +737,7 @@ bool SharedMergeTreeSession::removeMember(const String & replica, const std::fun
 void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled)
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::leave");
+    using DropAuthor = SharedMergeTreeKeeper::DropAuthor;
     using DropResult = SharedMergeTreeKeeper::DropResult;
 
     {
@@ -722,6 +749,8 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
         return;
 
     auto keeper = getKeeper();
+    Stopwatch watch;
+    std::optional<String> first_epoch;
     while (true)
     {
         check_cancelled();
@@ -744,17 +773,37 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             return;
         }
 
-        /// The server and the UUID of the table decide whose name it is. So this does not depend on what this process
-        /// remembers about its epochs, which can be incomplete if the reply to a join was lost.
-        const Replica owner{{}, identity.server, identity.table_uuid, {}};
-        const auto result = opened.table->dropReplica(
-            *keeper, identity.replica, owner, closeEntry(opened.table->newEpoch(), 0, opened.member->epoch));
+        const auto & epoch = opened.member->epoch;
+        const Replica owner{epoch, identity.server, identity.table_uuid, {}};
+        DropResult result;
+        if (own_epochs.contains(epoch))
+        {
+            result = opened.table->dropReplica(
+                *keeper, identity.replica, owner, closeEntry(epoch, next_fence.fetch_add(1), epoch), DropAuthor::OwnEpoch);
+        }
+        else
+        {
+            /// After a restart, this process does not know its epoch, and the identity shows whose name it is. But a copy of
+            /// this server has the same identity, and dropping the table here must not drop it there. The copy has the name
+            /// if this process had an epoch of its own, if the epoch changes, or if the epoch stays connected.
+            if (!first_epoch)
+                first_epoch = epoch;
+            if (!own_epochs.empty() || *first_epoch != epoch
+                || !waitForDisconnect(*keeper, *opened.table, epoch, watch, check_cancelled))
+            {
+                LOG_INFO(log, "Another process with the same UUIDs has the name {} at {}, with the epoch {}, so nothing in Keeper is changed",
+                    identity.replica, identity.table_path, epoch);
+                return;
+            }
+            result = opened.table->dropReplica(
+                *keeper, identity.replica, owner, closeEntry(opened.table->newEpoch(), 0, epoch), DropAuthor::FreshEpoch);
+        }
 
         switch (result)
         {
-            case DropResult::Retry:
-                continue;
             case DropResult::NotOwner:
+            case DropResult::Active:
+            case DropResult::Retry:
                 continue;
             case DropResult::Left:
                 LOG_INFO(log, "Replica {} has left the table at {}", identity.replica, identity.table_path);
