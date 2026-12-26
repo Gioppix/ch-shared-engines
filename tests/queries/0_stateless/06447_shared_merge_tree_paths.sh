@@ -108,9 +108,10 @@ function attach_without_joining()
     sql "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '$1'"
 }
 echo "-- a table that has not joined is dropped, and the name has a connection: it stays"
-attach_without_joining t
 epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/empty/members' AND name = '1'")
-keeper "create '$path/empty/epochs/$epoch/active' 'copy'"
+active=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/empty/epochs/$epoch' AND name = 'active'")
+attach_without_joining t
+keeper "create '$path/empty/epochs/$epoch/active' '$active'"
 sql "DROP TABLE t SYNC"
 sql "SELECT name, value LIKE '%$epoch%' FROM system.zookeeper WHERE path = '$path/empty/members'"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path/empty/epochs/$epoch' AND name = 'active'"
