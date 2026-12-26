@@ -242,3 +242,9 @@ check SkipBlock 12 'Invariant I19 is violated'
 check LeaveAttempt 12 'Invariant I5 is violated'
 check MissingBlock 12 'Invariant AckHasCommit is violated'
 check NoScan 12 'Invariant I5 is violated'
+
+model=PositionOrder
+check None 0 'Model checking completed. No error has been found.'
+check NoCAS 12 'Invariant I13 is violated'
+check NoFloor 12 'Invariant I20 is violated'
+check SplitLock 12 'Invariant I1 is violated'
