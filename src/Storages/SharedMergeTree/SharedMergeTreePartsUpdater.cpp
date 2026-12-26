@@ -42,6 +42,7 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_keep_unknown_outcome[];
+    extern const char smt_log_limit_for_small_files_is_three[];
     extern const char smt_position_write_lose_reply[];
     extern const char smt_updater_pause[];
 }
@@ -57,6 +58,8 @@ constexpr size_t parts_in_one_read = 1000;
 constexpr size_t min_entries_in_one_read = 4;
 /// Each entry can contain small files, so more of them would make the replies of Keeper long.
 constexpr size_t max_entries_in_one_read = 16;
+/// In a longer log, new entries have no small files. They would stay in Keeper as long as the slowest replica holds back the log.
+constexpr UInt64 max_log_length_for_small_files = 10'000;
 /// Reads that wait for a part spend their time in object storage, so there can be more of them than cores.
 constexpr size_t max_opening_threads = 32;
 constexpr size_t max_retry_ms = 10'000;
@@ -163,7 +166,8 @@ void SharedMergeTreePartsUpdater::checkSupported(Int64 number, const LogEntry & 
 
 std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdater::readLog(const Joined & current, Int64 last, size_t max_entries)
 {
-    Strings paths{current.table->epochPath(current.epoch.epoch)};
+    Strings paths{current.table->epochPath(current.epoch.epoch), current.table->logPath()};
+    const size_t first_entry = paths.size();
     for (size_t i = 1; i <= max_entries; ++i)
         paths.push_back(current.table->logPath(last + static_cast<Int64>(i)));
 
@@ -174,9 +178,12 @@ std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdat
         return {};
     if (responses[0].error != Error::ZOK)
         throw Coordination::Exception::fromPath(responses[0].error, paths[0]);
+    if (responses[1].error != Error::ZOK)
+        throw Coordination::Exception::fromPath(responses[1].error, paths[1]);
+    log_length = responses[1].stat.numChildren;
 
     LogEntries entries;
-    for (size_t i = 1; i < paths.size(); ++i)
+    for (size_t i = first_entry; i < paths.size(); ++i)
     {
         if (responses[i].error == Error::ZNONODE)
         {
@@ -187,11 +194,18 @@ std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdat
         }
         if (responses[i].error != Error::ZOK)
             throw Coordination::Exception::fromPath(responses[i].error, paths[i]);
-        const Int64 number = last + static_cast<Int64>(i);
+        const Int64 number = last + static_cast<Int64>(i - first_entry + 1);
         entries.emplace_back(number, parseRecord<LogEntry>(responses[i].data));
         checkSupported(number, entries.back().second);
     }
     return entries;
+}
+
+bool SharedMergeTreePartsUpdater::isLogTooLongForSmallFiles() const
+{
+    UInt64 max_length = max_log_length_for_small_files;
+    fiu_do_on(FailPoints::smt_log_limit_for_small_files_is_three, { max_length = 3; });
+    return log_length > max_length;
 }
 
 Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)

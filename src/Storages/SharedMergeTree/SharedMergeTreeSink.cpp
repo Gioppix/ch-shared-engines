@@ -24,6 +24,11 @@
 #include <algorithm>
 
 
+namespace ProfileEvents
+{
+    extern const Event SharedMergeTreeSmallFilesLeftOutOfLongLog;
+}
+
 namespace DB
 {
 
@@ -208,7 +213,12 @@ void SharedMergeTreeSink::finishDelayedParts()
         Stopwatch watch;
         {
             ProfileEventsScope counters_scope(&new_part.counters);
-            const UInt64 max_bytes = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log];
+            UInt64 max_bytes = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log];
+            if (max_bytes != 0 && storage.updater->isLogTooLongForSmallFiles())
+            {
+                ProfileEvents::increment(ProfileEvents::SharedMergeTreeSmallFilesLeftOutOfLongLog);
+                max_bytes = 0;
+            }
             SharedMergeTreePartAttempt::keepSmallFiles(*new_part.temp_part->part, std::min(max_bytes, max_bytes_of_small_files_in_entry));
             new_part.temp_part->finalize();
             new_part.temp_part->part->getDataPartStorage().commitTransaction();
