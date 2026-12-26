@@ -113,7 +113,7 @@ struct Epoch
 /// A replica of a `Replicated` database. Its server has the tables of the database.
 struct DatabaseReplica
 {
-    /// Of the database in Keeper. Its name can change.
+    /// Of the database in Keeper, because its name can change. Normalized: the path that the database itself uses can end with a slash.
     String path;
     String shard;
     String replica;

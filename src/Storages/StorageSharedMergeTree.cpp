@@ -43,6 +43,7 @@
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/ZooKeeper/ZooKeeperPathUtils.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/formatReadable.h>
 #include <Common/getRandomASCIIString.h>
@@ -224,11 +225,18 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             },
             .get_database_replica = [this]() -> std::optional<DatabaseReplica>
             {
-                const auto database = DatabaseCatalog::instance().getDatabase(getStorageID().database_name);
+                /// `RENAME DATABASE` changes the catalog before the name in this table, so the name can lead to nothing for a moment.
+                /// The UUID leads to the database as soon as the table is attached, and no database is renamed before that.
+                const auto table_id = getStorageID();
+                auto database = table_id.hasUUID() ? DatabaseCatalog::instance().tryGetByUUID(table_id.uuid).first : nullptr;
+                if (!database)
+                    database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
                 if (database->getEngineName() != "Replicated")
                     return {};
                 return DatabaseReplica{
-                    getReplicatedDatabaseZooKeeperPath(database), getReplicatedDatabaseShardName(database), getReplicatedDatabaseReplicaName(database)};
+                    .path = zkutil::lexicallyNormalizeZooKeeperPath(getReplicatedDatabaseZooKeeperPath(database)),
+                    .shard = getReplicatedDatabaseShardName(database),
+                    .replica = getReplicatedDatabaseReplicaName(database)};
             },
         });
 

@@ -404,7 +404,9 @@ void DropReplicaCommands::observeReplicasOfDatabase(
             "Cannot find the replica {} of the table {}, because its path can contain the shard. Add FROM SHARD to the query",
             full_replica_name, tables.front().first);
     const SharedMergeTree::DatabaseReplica database_replica{
-        .path = zookeeper_path, .shard = full_replica_name.substr(0, separator), .replica = full_replica_name.substr(separator + 1)};
+        .path = zkutil::lexicallyNormalizeZooKeeperPath(zookeeper_path),
+        .shard = full_replica_name.substr(0, separator),
+        .replica = full_replica_name.substr(separator + 1)};
     const TableZnodeInfo::ReplicaMacros macros{.shard = database_replica.shard, .replica = database_replica.replica};
 
     /// The server can be alive although a table is detached there and does not use its name now.
