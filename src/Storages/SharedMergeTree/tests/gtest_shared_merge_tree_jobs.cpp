@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 
+#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -31,6 +32,13 @@ public:
     bool lose_next_reply = false;
     /// The next multi fails before it is sent.
     bool fail_next_multi = false;
+    bool finalized_without_memory_limit = false;
+
+    void finalize(const String & reason) override
+    {
+        finalized_without_memory_limit = LockMemoryExceptionInThread::isBlocked(VariableContext::Global, /*fault_injection=*/ false);
+        TestKeeper::finalize(reason);
+    }
 
     void multi(const Coordination::Requests & requests, Coordination::MultiCallback callback) override
     {
@@ -431,6 +439,7 @@ TEST_F(SharedMergeTreeJobsTest, FailedCleanupEndsTheSession)
     left.reset();
     EXPECT_FALSE(hooked->fail_next_multi);
     EXPECT_TRUE(zk->expired());
+    EXPECT_TRUE(hooked->finalized_without_memory_limit);
 
     /// Nothing is sent after the end of the session, which has removed the node.
     hooked->fail_next_multi = true;

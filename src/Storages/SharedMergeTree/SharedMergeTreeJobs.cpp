@@ -32,10 +32,11 @@ SharedMergeTreeJobs::Assignment::~Assignment() noexcept
     if (!owned || client->expired())
         return;
 
+    /// Also for the second block: to end the session needs memory too.
+    LockMemoryExceptionInThread lock(VariableContext::Global);
     try
     {
         auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeJobs::Assignment");
-        LockMemoryExceptionInThread lock(VariableContext::Global);
         Coordination::Responses responses;
         const auto code = client->tryMulti(release, responses);
         /// Either the job is gone already, or the table is, and somebody else can use its path now.
