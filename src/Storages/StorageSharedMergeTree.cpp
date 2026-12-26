@@ -1110,9 +1110,17 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands &, Context
     throwNotImplemented("ALTER");
 }
 
-void StorageSharedMergeTree::checkAlterPartitionIsPossible(const PartitionCommands &, const StorageMetadataPtr &, const Settings &, ContextPtr) const
+void StorageSharedMergeTree::checkAlterPartitionIsPossible(
+    const PartitionCommands & commands, const StorageMetadataPtr & metadata_snapshot, const Settings & settings, ContextPtr query_context) const
 {
-    throwNotImplemented("ALTER of partitions");
+    for (const auto & command : commands)
+    {
+        if (command.type != PartitionCommand::DROP_PARTITION)
+            throwNotImplemented(command.typeToString());
+        if (command.detach)
+            throwNotImplemented("DETACH PARTITION");
+    }
+    MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, query_context);
 }
 
 void StorageSharedMergeTree::checkMutationIsPossible(const MutationCommands &, const Settings &) const
@@ -1133,11 +1141,6 @@ std::expected<void, PreformattedMessage> StorageSharedMergeTree::supportsLightwe
 QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &, ContextPtr)
 {
     throwNotImplemented("lightweight updates");
-}
-
-void StorageSharedMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &, ContextPtr, TableExclusiveLockHolder &)
-{
-    throwNotImplemented("TRUNCATE");
 }
 
 void StorageSharedMergeTree::backupData(BackupEntriesCollector &, const String &, const std::optional<ASTs> &)
@@ -1249,16 +1252,6 @@ CursorPromotersMap StorageSharedMergeTree::buildPromoters()
 void StorageSharedMergeTree::dropPartsNoWaitNoThrow(const Strings &)
 {
     LOG_ERROR(log, "{} does not support the removal of parts yet, so nothing is removed", getName());
-}
-
-void StorageSharedMergeTree::dropPart(const String &, bool, ContextPtr)
-{
-    throwNotImplemented("DROP PART");
-}
-
-void StorageSharedMergeTree::dropPartition(const ASTPtr &, bool, ContextPtr)
-{
-    throwNotImplemented("DROP PARTITION");
 }
 
 PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(const PartitionCommand &, const StorageMetadataPtr &, ContextPtr)
