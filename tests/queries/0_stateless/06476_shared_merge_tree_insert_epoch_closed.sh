@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-parallel
+# no-fasttest: needs S3
+# no-parallel: failpoints, and SYSTEM RECONNECT ZOOKEEPER
+
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_after_op;
+        SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_before_op;
+        SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit;
+        SYSTEM DISABLE FAILPOINT smt_insert_pause_before_resolve;
+        SYSTEM DISABLE FAILPOINT smt_session_pause;
+    "
+}
+trap disable_failpoints EXIT
+
+# Others close the epoch of the replica while an insert waits for Keeper. In the second case nobody can tell the outcome, so the
+# object of the part stays until a cleaner removes it. The audit after the test has to report this one and no other.
+
+path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
+retries="--insert_keeper_max_retries 1000 --insert_keeper_retry_initial_backoff_ms 1 --insert_keeper_retry_max_backoff_ms 100"
+
+# Without deduplication, which would hide a part that is inserted twice.
+function sql()
+{
+    # shellcheck disable=SC2086
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --deduplicate_insert disable $retries "${@:2}" -q "$1" 2>&1
+}
+
+function keeper()
+{
+    $CLICKHOUSE_KEEPER_CLIENT -q "$1"
+}
+
+function wait_for()
+{
+    for _ in {1..600}; do
+        [[ $(sql "$1") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: $1"
+}
+
+function wait_until_writable()
+{
+    wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '$1'"
+}
+
+function get_epoch()
+{
+    sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/$1/members' AND name = '1'"
+}
+
+function create()
+{
+    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$1', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+}
+
+# The replica stays without a session until the failpoint smt_session_pause is disabled.
+function lose_session()
+{
+    sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+    sql "SYSTEM RECONNECT ZOOKEEPER"
+    sql "SYSTEM WAIT FAILPOINT smt_session_pause PAUSE"
+}
+
+# Its reply gets lost, and then the session, too.
+function start_insert_with_lost_reply()
+{
+    local failpoint=$1 query=$2
+    sql "SYSTEM ENABLE FAILPOINT $failpoint"
+    sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_resolve"
+    sql "$query" "${@:3}" > "${CLICKHOUSE_TMP}/insert_${CLICKHOUSE_DATABASE}.txt" &
+    sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_resolve PAUSE"
+    lose_session
+}
+
+function get_error()
+{
+    wait
+    # The message contains the error of Keeper, too. The own one is the last.
+    grep -oE "\([A-Z_]{8,}\)" "${CLICKHOUSE_TMP}/insert_${CLICKHOUSE_DATABASE}.txt" | tail -n 1
+    rm "${CLICKHOUSE_TMP}/insert_${CLICKHOUSE_DATABASE}.txt"
+}
+
+function close_epoch()
+{
+    local proof
+    proof=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/$1/closed_epochs' LIMIT 1")
+    keeper "create '$path/$1/closed_epochs/$2' '$proof'; rmr '$path/$1/epochs/$2'"
+}
+
+create t
+# So that there is a proof to copy.
+sql "DETACH TABLE t"
+sql "ATTACH TABLE t"
+
+echo "-- others have closed the epoch before the outcome is known. An entry in the log is still certain"
+start_insert_with_lost_reply smt_commit_write_zk_fail_after_op "INSERT INTO t VALUES (1)"
+close_epoch t "$(get_epoch t)"
+sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_resolve"
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+get_error
+wait_until_writable t
+sql "SELECT k FROM t ORDER BY k"
+
+echo "-- without an entry nobody can tell any more"
+start_insert_with_lost_reply smt_commit_write_zk_fail_before_op "INSERT INTO t VALUES (2)"
+close_epoch t "$(get_epoch t)"
+sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_resolve"
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+get_error
+
+echo "-- an epoch that was closed before the request ends the insert"
+wait_until_writable t
+sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_commit"
+sql "INSERT INTO t VALUES (3)" > "${CLICKHOUSE_TMP}/insert_${CLICKHOUSE_DATABASE}.txt" &
+sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_commit PAUSE"
+close_epoch t "$(get_epoch t)"
+sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit"
+get_error
+wait_until_writable t
+sql "SELECT k FROM t ORDER BY k"

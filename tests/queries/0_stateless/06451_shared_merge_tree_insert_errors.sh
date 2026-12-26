@@ -20,12 +20,12 @@ function disable_failpoints()
 }
 trap disable_failpoints EXIT
 
-# What happens to an insert if Keeper or the object storage fails. The audit after the test finds each object that is left
-# over and each one that is missing.
+# What happens to an insert that does not wait if Keeper or the object storage fails. The audit after the test finds each object
+# that is left over and each one that is missing.
 
 function sql()
 {
-    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --insert_keeper_max_retries 0 -q "$1" 2>&1
 }
 
 function expect()
