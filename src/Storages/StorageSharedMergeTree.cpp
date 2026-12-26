@@ -617,6 +617,14 @@ String StorageSharedMergeTree::getPartDirectory(const String & part_name, const 
     return part_name + "_" + uid;
 }
 
+void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid)
+{
+    const auto directory_name = getPartDirectory(part.name, uid);
+    part.is_temp = false;
+    part.setUniqueName(directory_name);
+    part.renameTo(directory_name, /*remove_new_dir_if_exists=*/ false);
+}
+
 MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRecord & record)
 {
     Stopwatch watch;
@@ -646,6 +654,7 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
             .withPartInfo(MergeTreePartInfo::fromPartName(record.name, format_version))
             .withPartFormatFromDisk()
             .build();
+        part->setUniqueName(directory_name);
         part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
         part->modification_time = record.created;
         part->version->loadAndUpdateMetadata();

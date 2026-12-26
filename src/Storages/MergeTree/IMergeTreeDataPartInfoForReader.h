@@ -121,6 +121,10 @@ public:
     /// Used by the read pool/select processor to build a qualified part name.
     [[nodiscard]] virtual String getParentPartName() const = 0;
 
+    /// See `IMergeTreeDataPart::getNameForCacheKey` and `IMergeTreeDataPart::getPathForCacheKey`.
+    [[nodiscard]] virtual String getNameForCacheKey() const = 0;
+    [[nodiscard]] virtual String getPathForCacheKey() const = 0;
+
     /// Per-column on-disk sizes, used for read-task sizing and the block size predictor.
     /// A borrowed part (stateless worker) has no size information: the scalar getters return zero
     /// (size predictor falls back to a default estimate) and `getColumnSizes` returns null. The map is

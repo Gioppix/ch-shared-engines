@@ -166,7 +166,10 @@ private:
     SharedMergeTreePartAttemptPtr startPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
     /// The name of the directory of a part on this server. Names alone are not unique: two replicas can merge the same parts, for
     /// example if the first one has lost its job, and then this server can have both results for a moment.
+    /// Caches must not mix them up either, so this is also the unique name of the part.
     static String getPartDirectory(const String & part_name, const String & uid);
+    /// Gives a part that this server has written its final directory.
+    static void moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid);
     /// Makes a part of the table usable on this server. Reads from object storage.
     MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record);
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.

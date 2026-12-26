@@ -1,0 +1,19 @@
+-- no row matches, and the cache knows that
+all_0_0_0	1000
+0
+0
+0
+all_0_0_0	1000
+0
+0
+0
+-- all rows match, in a part with the same name
+all_0_0_0	1000
+1000
+1000
+499
+all_0_0_0	1000
+1000
+1000
+499
+-- queries that found something in the cache
