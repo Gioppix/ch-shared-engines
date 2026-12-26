@@ -262,7 +262,8 @@ private:
 TEST(PackedFilesWriter, Head)
 {
     static constexpr auto version = PackedFilesIO::VERSION_WITHOUT_UNCOMPRESSED_SIZE;
-    const std::vector<std::pair<String, String>> files{{"a.txt", "first"}, {"b.txt", ""}, {"c.bin", String(5000, 'c')}, {"d.txt", "last"}};
+    /// The large file comes first, so that only this one is moved to the temporary file.
+    const std::vector<std::pair<String, String>> files{{"c.bin", String(5000, 'c')}, {"a.txt", "first"}, {"b.txt", ""}, {"d.txt", "last"}};
 
     for (const bool spill : {false, true})
     {
