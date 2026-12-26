@@ -819,6 +819,8 @@ Text, in the style of the log entries of `ReplicatedMergeTree`: the first line i
 | `c` | clone, attach, detach, recovery | 0 or more |
 | `f` | fence, never a part | none |
 
+The kind and the name of a part fit together, in every record that has both: `i` is never a patch part, `u` always is one, `m` can be either, since patch parts are merged too. `c` is not one, with a single exception: a recovery gives every live part of a table a new uid of the kind `c`, patch parts included. So `c` with a patch part is an error unless the incarnation has `predecessors` (`RECOVERY.md`). A detached record is never a patch part.
+
 **Part record**, in `parts/<name>`, `detached/<uid>` and segments:
 
 | Key | Value |
