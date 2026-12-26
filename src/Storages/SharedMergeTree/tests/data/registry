@@ -1,0 +1,9 @@
+format version: 1
+T: /t
+incarnation: 01230123012301230123012301230123
+root id: abcdefffabcdefffabcdefffabcdefff
+object storage: s3
+endpoint: https://example.com
+bucket: test
+prefix: data/
+shards: 16

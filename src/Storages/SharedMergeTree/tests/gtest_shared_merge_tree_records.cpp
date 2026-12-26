@@ -1,0 +1,502 @@
+#include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/PartRecord.h>
+#include <Storages/SharedMergeTree/Records.h>
+#include <Common/Exception.h>
+#include <gtest/gtest.h>
+
+#include <limits>
+
+
+namespace DB::SharedMergeTree
+{
+namespace
+{
+
+constexpr auto epoch = "0123456789abcdef0123456789abcdef";
+constexpr auto incarnation = "01230123012301230123012301230123";
+
+constexpr unsigned char marker[] =
+{
+#embed "data/marker"
+};
+constexpr unsigned char registry[] =
+{
+#embed "data/registry"
+};
+constexpr unsigned char table[] =
+{
+#embed "data/table"
+};
+constexpr unsigned char position[] =
+{
+#embed "data/position"
+};
+constexpr unsigned char reference[] =
+{
+#embed "data/ref"
+};
+
+constexpr unsigned char packed_record[] =
+{
+#embed "data/packed"
+};
+constexpr unsigned char full_record[] =
+{
+#embed "data/full"
+};
+constexpr unsigned char clone_record[] =
+{
+#embed "data/clone"
+};
+constexpr unsigned char manifest_record[] =
+{
+#embed "data/manifest"
+};
+constexpr unsigned char empty_file_record[] =
+{
+#embed "data/manifest_empty"
+};
+constexpr unsigned char retired_record[] =
+{
+#embed "data/retired"
+};
+
+constexpr unsigned char create_record[] =
+{
+#embed "data/create"
+};
+constexpr unsigned char insert_record[] =
+{
+#embed "data/insert"
+};
+constexpr unsigned char merge_record[] =
+{
+#embed "data/merge"
+};
+constexpr unsigned char detach_record[] =
+{
+#embed "data/detach"
+};
+
+template <typename T, size_t N>
+T checkFixture(const unsigned char (&bytes)[N])
+{
+    std::string_view text(reinterpret_cast<const char *>(bytes), N);
+    auto value = parseRecord<T>(text);
+    EXPECT_EQ(serializeRecord(value), text);
+    return value;
+}
+
+TEST(SharedMergeTreeRecords, Identity)
+{
+    auto m = checkFixture<TableMarker>(marker);
+    auto t = checkFixture<TableObject>(table);
+    auto r = checkFixture<RegistryEntry>(registry);
+    auto ref = checkFixture<Reference>(reference);
+    EXPECT_EQ(m.root, t.root);
+    EXPECT_EQ(m.root_id, r.root_id);
+    EXPECT_EQ(t.incarnation, incarnation);
+    EXPECT_EQ(t.table_path, r.table_path);
+    EXPECT_EQ(r.shards, 16);
+    EXPECT_EQ(ref.own_bytes, 295);
+
+    r.table_path = "/a/../b";
+    EXPECT_THROW(serializeRecord(r), Exception);
+    m.shards = 257;
+    EXPECT_THROW(serializeRecord(m), Exception);
+}
+
+TEST(SharedMergeTreeRecords, AttemptIDs)
+{
+    for (char kind : std::string_view("iumcf"))
+    {
+        AttemptID id{epoch, kind, std::numeric_limits<UInt64>::max()};
+        auto parsed = AttemptID::parse(id.toString());
+        EXPECT_EQ(parsed.epoch, epoch);
+        EXPECT_EQ(parsed.kind, kind);
+        EXPECT_EQ(parsed.counter, id.counter);
+    }
+
+    auto id = AttemptID::parse(String(epoch) + "-i0");
+    EXPECT_EQ(id.blobKey(incarnation, 16, 1), "03/01230123012301230123012301230123/0123456789abcdef0123456789abcdef/i0/1");
+    EXPECT_THROW(id.blobKey(incarnation, 0, 0), Exception);
+    id.kind = 'f';
+    EXPECT_THROW(id.blobKey(incarnation, 16, 0), Exception);
+
+    for (const auto * suffix : {"", "-i", "-i01", "-i+1", "-i-1", "-m1 ", "-_0", "-i18446744073709551616", "-c1/2"})
+        EXPECT_THROW(AttemptID::parse(String(epoch) + suffix), Exception) << suffix;
+    EXPECT_THROW(AttemptID::parse("0123456789abcdef0123456789abcdeF-i0"), Exception);
+}
+
+TEST(SharedMergeTreeRecords, LastOwnerOfReplicaName)
+{
+    Replica owner{epoch, incarnation, String(32, '0'), {}};
+    auto text = serializeRecord(owner);
+    auto parsed = parseRecord<Replica>(text);
+    EXPECT_EQ(parsed.epoch, owner.epoch);
+    EXPECT_EQ(parsed.server, owner.server);
+    EXPECT_EQ(parsed.table_uuid, owner.table_uuid);
+    EXPECT_THROW(parseRecord<Replica>(text.substr(0, text.find("table uuid:"))), Exception);
+    EXPECT_THROW(parseRecord<Replica>(text.substr(0, text.find("server:"))), Exception);
+    EXPECT_THROW(parseRecord<Replica>("format version: 1\n"), Exception);
+}
+
+TEST(SharedMergeTreeRecords, Position)
+{
+    EXPECT_EQ(checkFixture<Position>(position).applied, -1);
+    auto text = "format version: 1\nin use: 3\nwrites: 7\nresolved: 9\t8\t7\t6\napplied: 11\nin use: 2\n";
+    auto value = parseRecord<Position>(text);
+    EXPECT_EQ(value.in_use, (VectorWithMemoryTracking<Int64>{3, 2}));
+    EXPECT_EQ(value.resolved, (Resolved{9, 8, 7, 6}));
+    EXPECT_EQ(serializeRecord(value), "format version: 1\nwrites: 7\napplied: 11\nin use: 3\nin use: 2\nresolved: 9\t8\t7\t6\n");
+
+    for (const auto * bad : {"", "-0", "00", "-2", "1.0", " 1", "1\t", "9223372036854775808"})
+        EXPECT_THROW(parseRecord<Position>(String("format version: 1\nwrites: 0\napplied: ") + bad + "\nresolved: 0\t0\t0\t0\n"), Exception);
+    for (const auto * bad : {"", "0\t0\t0", "0\t0\t0\t0\t", "0\t0\t0\t-1", "0\t0\t0\t01"})
+        EXPECT_THROW(parseRecord<Position>(String("format version: 1\nwrites: 0\napplied: -1\nresolved: ") + bad + "\n"), Exception);
+}
+
+TEST(SharedMergeTreeRecords, StrictVersionAndKeys)
+{
+    const String text = "format version: 1\nlayout version: 1\n";
+    EXPECT_EQ(serializeRecord(Format{}), text);
+    for (size_t size = 0; size < text.size(); ++size)
+        EXPECT_THROW(parseRecord<Format>(text.substr(0, size)), Exception);
+    for (const auto * extra : {"\n", ": value\n", "format version: 1\n", "layout version: 1\n", "feature: new\n", "unknown: x\n", "x-bad\n"})
+        EXPECT_THROW(parseRecord<Format>(text + extra), Exception) << extra;
+    EXPECT_THROW(parseRecord<Format>("format version: 2\nlayout version: 1\n"), Exception);
+    EXPECT_THROW(parseRecord<Format>("format version: 1\nlayout version: 2\n"), Exception);
+    EXPECT_THROW(parseRecord<Recovery>("format version: 1\ngeneration: 0\nstate: on\nposition: 0\n"), Exception);
+
+    const auto extended = text + "x-test: a: b\tc\\t\nx-test: d\n";
+    auto format = parseRecord<Format>(extended);
+    EXPECT_EQ(serializeRecord(format), extended);
+    format.extensions.emplace_back("x-bad: data\nfeature: magic");
+    EXPECT_THROW(serializeRecord(format), Exception);
+}
+
+TEST(SharedMergeTreeRecords, Escapes)
+{
+    Epoch value;
+    value.server = epoch;
+    value.replica = "r1";
+    value.host = "host: 9000\n\t'\\\r\b\f";
+    value.host.push_back('\0');
+    value.supported_features = {"first", "second"};
+    auto parsed = parseRecord<Epoch>(serializeRecord(value));
+    EXPECT_EQ(value.host, parsed.host);
+    EXPECT_EQ(value.supported_features, parsed.supported_features);
+    for (const auto * invalid : {"\\N", "\\xzz", "x\\", "x\ty", "x\ry"})
+        EXPECT_THROW(parseRecord<Epoch>(String("format version: 1\nreplica: r\nserver: ") + epoch + "\nhost: " + invalid
+            + "\nsupported layout: 1\ncreated: 1\n"), Exception);
+}
+
+TEST(SharedMergeTreeRecords, PackedPart)
+{
+    auto part = checkFixture<PartRecord>(packed_record);
+    EXPECT_EQ(part.partition, String("\x01\x00\xab\x00", 4));
+    ASSERT_EQ(part.minmax.size(), 2);
+    EXPECT_EQ(part.minmax[1].data, "\x02\xfd");
+    ASSERT_EQ(part.blobs.size(), 2);
+    EXPECT_EQ(part.blobs[1].path, "p.proj/data.packed");
+    EXPECT_LT(serializeRecord(part).size(), 1024);
+
+    const auto text = serializeRecord(part);
+    auto reject = [&](std::string_view from, std::string_view to)
+    {
+        auto malformed = text;
+        ASSERT_NE(malformed.find(from), String::npos);
+        malformed.replace(malformed.find(from), from.size(), to);
+        EXPECT_THROW(parseRecord<PartRecord>(malformed), Exception) << to;
+    };
+    reject("01fe", "01FE");
+    reject("minmax_y.idx", "minmax_x.idx");
+    reject("0100ab00", "0100ab0");
+    reject("ABCDEF", "abcdef");
+    reject("packed\nhead", "new\nhead");
+    reject("8\t16", "20\t16");
+    reject("8\t16", "8\t81");
+    reject("p.proj/data.packed", "../data.packed");
+    reject("p.proj/data.packed", "data.packed");
+    reject("i0/1", "i0/0");
+    reject("i0/1", "i1/1");
+    reject("i0/1", "i0/01");
+    reject("03/", "f/");
+    reject("own bytes: 100", "own bytes: 99");
+    reject("own blobs: 2", "own blobs: 1");
+    part.own_blobs = 3;
+    part.own_bytes += 10;
+    part.blobs[1].key.back() = '2';
+    EXPECT_EQ(parseRecord<PartRecord>(serializeRecord(part)).own_blobs, 3);
+    EXPECT_THROW(parseRecord<PartRecord>(text + "small files: data\n"), Exception);
+}
+
+TEST(SharedMergeTreeRecords, BlobLocation)
+{
+    auto part = checkFixture<PartRecord>(packed_record);
+    EXPECT_NO_THROW(part.checkOwnKeys(incarnation, 16));
+    EXPECT_THROW(part.checkOwnKeys(String(32, 'f'), 16), Exception);
+    EXPECT_THROW(part.checkOwnKeys(incarnation, 1), Exception);
+    auto full = checkFixture<PartRecord>(full_record);
+    auto manifest = checkFixture<Manifest>(manifest_record);
+    auto clone = checkFixture<PartRecord>(clone_record);
+    EXPECT_NO_THROW(full.checkOwnKeys(incarnation, 16, &manifest));
+    EXPECT_NO_THROW(clone.checkOwnKeys(String(32, 'f'), 1, &manifest));
+    manifest.blobs.front().key[0] = 'a';
+    EXPECT_THROW(full.checkOwnKeys(incarnation, 16, &manifest), Exception);
+    full.manifest->key[0] = 'a';
+    EXPECT_THROW(full.checkOwnKeys(incarnation, 16), Exception);
+}
+
+TEST(SharedMergeTreeRecords, ManifestAndClone)
+{
+    auto full = checkFixture<PartRecord>(full_record);
+    auto clone = checkFixture<PartRecord>(clone_record);
+    auto retired = checkFixture<Retired>(retired_record);
+    auto manifest = checkFixture<Manifest>(manifest_record);
+    EXPECT_EQ(retired.uid, clone.uid);
+    EXPECT_NE(clone.uid, manifest.uid);
+    ASSERT_EQ(manifest.files.size(), 2);
+    EXPECT_EQ(manifest.files[1].data, "a\nb\n");
+    ASSERT_TRUE(full.manifest);
+    EXPECT_EQ(full.manifest->size, sizeof(manifest_record));
+    EXPECT_NO_THROW(full.checkManifest(manifest));
+    EXPECT_NO_THROW(clone.checkManifest(manifest));
+    auto text = serializeRecord(manifest);
+    EXPECT_THROW(parseRecord<Manifest>(text + "x"), Exception);
+    EXPECT_THROW(parseRecord<Manifest>(text.substr(0, text.size() - 1)), Exception);
+    text.replace(text.find("count.txt\t3"), 11, "count.txt\t18446744073709551615");
+    EXPECT_THROW(parseRecord<Manifest>(text), Exception);
+    manifest.files[0].data = String("a\0\nb", 4);
+    EXPECT_EQ(parseRecord<Manifest>(serializeRecord(manifest)).files[0].data, manifest.files[0].data);
+
+    manifest.uid = clone.uid;
+    EXPECT_THROW(clone.checkManifest(manifest), Exception);
+    clone.deps.clear();
+    EXPECT_THROW(serializeRecord(clone), Exception);
+    full.manifest->key.back() = '0';
+    EXPECT_THROW(serializeRecord(full), Exception);
+}
+
+TEST(SharedMergeTreeRecords, EmptyFileInPackedPart)
+{
+    auto manifest = checkFixture<Manifest>(empty_file_record);
+    ASSERT_EQ(manifest.files.size(), 2);
+    EXPECT_EQ(manifest.files.front().data, "10\n");
+    EXPECT_TRUE(manifest.files.back().data.empty());
+    auto part = checkFixture<PartRecord>(packed_record);
+    part.manifest = ManifestLocation{part.blobs.back().key, sizeof(empty_file_record)};
+    part.blobs.clear();
+    part.own_bytes = 80 + sizeof(empty_file_record);
+    EXPECT_NO_THROW(parseRecord<PartRecord>(serializeRecord(part)).checkManifest(manifest));
+}
+
+TEST(SharedMergeTreeRecords, WidePart)
+{
+    auto part = checkFixture<PartRecord>(full_record);
+    auto manifest = checkFixture<Manifest>(manifest_record);
+    auto id = AttemptID::parse(part.uid);
+    manifest.blobs.clear();
+    constexpr UInt64 columns = 1000;
+    for (UInt64 i = 0; i < columns; ++i)
+        for (const auto * suffix : {".bin", ".mrk2"})
+        {
+            auto key = id.blobKey(incarnation, 16, manifest.blobs.size());
+            manifest.blobs.push_back({key, 1024, fmt::format("column_{}{}", i, suffix)});
+        }
+    auto bytes = serializeRecord(manifest);
+    part.manifest = ManifestLocation{id.blobKey(incarnation, 16, manifest.blobs.size()), bytes.size()};
+    part.own_blobs = manifest.blobs.size() + 1;
+    part.own_bytes = bytes.size() + manifest.blobs.size() * 1024;
+    auto record = serializeRecord(part);
+    EXPECT_LT(record.size(), 1024);
+    EXPECT_GT(bytes.size(), 100 * 1024);
+    EXPECT_NO_THROW(parseRecord<PartRecord>(record).checkManifest(parseRecord<Manifest>(bytes)));
+}
+
+TEST(SharedMergeTreeRecords, LogEntries)
+{
+    auto create = checkFixture<LogEntry>(create_record);
+    EXPECT_EQ(create.metadata, "metadata format version: 1\nprimary key: x\n");
+    auto insert = checkFixture<LogEntry>(insert_record);
+    ASSERT_EQ(insert.added.size(), 1);
+    EXPECT_EQ(insert.added.front().small_files, String("a\nb\0cdef", 8));
+    EXPECT_EQ(serializeRecord(insert.added.front().part), serializeRecord(checkFixture<PartRecord>(packed_record)));
+
+    auto detach = checkFixture<LogEntry>(detach_record);
+    ASSERT_EQ(detach.detached.size(), 1);
+    EXPECT_EQ(serializeRecord(detach.detached.front()), serializeRecord(checkFixture<PartRecord>(clone_record)));
+    auto merge = checkFixture<LogEntry>(merge_record);
+    ASSERT_EQ(merge.removed.size(), 2);
+    EXPECT_EQ(merge.removed[0].own_bytes, 295);
+
+    auto retired = checkFixture<Retired>(retired_record);
+    merge.removed.push_back(retired);
+    auto parsed = parseRecord<LogEntry>(serializeRecord(merge));
+    ASSERT_EQ(parsed.removed.back().deps.size(), 1);
+    EXPECT_EQ(parsed.removed.back().deps.front().own_bytes, 295);
+
+    create.type = "alter";
+    create.mutation = Mutation{"0000000001", "format version: 1\ncommands: x\ty\n"};
+    EXPECT_EQ(parseRecord<LogEntry>(serializeRecord(create)).mutation->text, create.mutation->text);
+    create.mutation->id = "1";
+    EXPECT_THROW(serializeRecord(create), Exception);
+}
+
+TEST(SharedMergeTreeRecords, RejectInvalidChanges)
+{
+    const auto text = serializeRecord(checkFixture<LogEntry>(insert_record));
+    auto reject = [&](std::string_view from, std::string_view to)
+    {
+        auto malformed = text;
+        ASSERT_NE(malformed.find(from), String::npos);
+        malformed.replace(malformed.find(from), from.size(), to);
+        EXPECT_THROW(parseRecord<LogEntry>(malformed), Exception) << to;
+    };
+    reject("type: insert", "type: unknown");
+    reject("type: insert", "type: empty");
+    reject("type: insert", "type: attach");
+    reject("add: 2", "add: 3");
+    reject("uid: ", "format version: 1\nuid: ");
+    reject("epoch: 0", "epoch: 1");
+    reject("-i0\nresolved", "-i1\nresolved");
+    reject("small files: a", "small files: ab");
+    reject("\n\nx-a:", "\nx-a:");
+    reject("x-extra:", "unknown:");
+    reject("x-a:", "unknown:");
+    EXPECT_THROW(parseRecord<LogEntry>(text + "remove: a\tbad\t0\t0\n"), Exception);
+    EXPECT_THROW(parseRecord<LogEntry>(text + "columns: data\n"), Exception);
+
+    auto label = text;
+    label.insert(label.find("add: ") + 5, "a\t");
+    label.insert(label.find("name: ") + 6, "a\\t");
+    EXPECT_THROW(parseRecord<LogEntry>(label), Exception);
+
+    auto detach = serializeRecord(checkFixture<LogEntry>(detach_record));
+    detach.insert(detach.find("own bytes: "), "small files: data\n");
+    EXPECT_THROW(parseRecord<LogEntry>(detach), Exception);
+    auto merge = checkFixture<LogEntry>(merge_record);
+    merge.removed.push_back(merge.removed.front());
+    EXPECT_THROW(serializeRecord(merge), Exception);
+}
+
+TEST(SharedMergeTreeRecords, CloneKinds)
+{
+    auto entry = checkFixture<LogEntry>(detach_record);
+    auto clone = entry.detached.front();
+    entry.detached.front().uid = String(epoch) + "-m0";
+    EXPECT_THROW(serializeRecord(entry), Exception);
+    entry.detached.clear();
+    entry.void_ranges.clear();
+    entry.removed.clear();
+    entry.type = "drop";
+    EXPECT_THROW(serializeRecord(entry), Exception);
+    entry.type = "replace";
+    entry.added.push_back({clone, {}});
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+    entry.added.front().part.uid = String(epoch) + "-m0";
+    EXPECT_THROW(serializeRecord(entry), Exception);
+    entry.type = "move in";
+    entry.cross = CrossTableMove{entry.id, incarnation};
+    EXPECT_THROW(serializeRecord(entry), Exception);
+    entry.added.front().part = clone;
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+    entry.type = "attach";
+    entry.cross.reset();
+    entry.id = clone.uid;
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+}
+
+TEST(SharedMergeTreeRecords, OwnerInventoryAcrossLogEntry)
+{
+    auto detach = checkFixture<LogEntry>(detach_record);
+    auto text = serializeRecord(detach);
+    const auto offset = text.find("\t2\t295\n");
+    ASSERT_NE(offset, String::npos);
+    for (const auto * changed : {"\t1\t295\n", "\t2\t294\n"})
+    {
+        auto malformed = text;
+        malformed.replace(offset, 7, changed);
+        EXPECT_THROW(parseRecord<LogEntry>(malformed), Exception);
+    }
+
+    auto & source = detach.removed.front();
+    source.own_blobs = 1;
+    EXPECT_THROW(serializeRecord(detach), Exception);
+    source.own_blobs = 2;
+    source.own_bytes = 294;
+    EXPECT_THROW(serializeRecord(detach), Exception);
+
+    auto merge = checkFixture<LogEntry>(merge_record);
+    Dependency shared{String(epoch) + "-i9", incarnation, 5, 400};
+    for (auto & part : merge.removed)
+        part.deps.push_back(shared);
+    text = serializeRecord(merge);
+    EXPECT_NO_THROW(parseRecord<LogEntry>(text));
+    auto & other = merge.removed.back().deps.front();
+    other.incarnation = String(32, 'f');
+    EXPECT_THROW(serializeRecord(merge), Exception);
+    text.replace(text.find(incarnation), 32, other.incarnation);
+    EXPECT_THROW(parseRecord<LogEntry>(text), Exception);
+    other = shared;
+    ++other.own_bytes;
+    EXPECT_THROW(serializeRecord(merge), Exception);
+}
+
+TEST(SharedMergeTreeRecords, NamesInDetachAndReplace)
+{
+    auto entry = checkFixture<LogEntry>(detach_record);
+    auto text = serializeRecord(entry);
+    text.replace(text.find("all_1_1_0"), 9, "all_2_2_0");
+    EXPECT_THROW(parseRecord<LogEntry>(text), Exception);
+    entry.removed.front().name = "all_2_2_0";
+    EXPECT_THROW(serializeRecord(entry), Exception);
+
+    auto first = entry.detached.front();
+    auto second = first;
+    second.uid = String(epoch) + "-c1";
+    second.name = "all_2_2_0";
+    entry.detached.push_back(second);
+    entry.removed.push_back({String(epoch) + "-m2", first.name, 0, 0, first.deps});
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+
+    entry.type = "replace";
+    entry.detached.clear();
+    entry.removed.clear();
+    entry.added = {{first, {}}, {second, {}}};
+    text = serializeRecord(entry);
+    EXPECT_NO_THROW(parseRecord<LogEntry>(text));
+    for (size_t pos = text.find(second.name); pos != String::npos; pos = text.find(second.name, pos + first.name.size()))
+        text.replace(pos, second.name.size(), first.name);
+    EXPECT_THROW(parseRecord<LogEntry>(text), Exception);
+    entry.added.back().part.name = first.name;
+    EXPECT_THROW(serializeRecord(entry), Exception);
+
+    /// Two different detached records may have the same original name.
+    entry.type = "drop";
+    entry.added.clear();
+    entry.void_ranges.clear();
+    second.name = first.name;
+    entry.removed = {first, second};
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+}
+
+TEST(SharedMergeTreeRecords, MergeWithOneHundredSources)
+{
+    auto merge = checkFixture<LogEntry>(merge_record);
+    merge.removed.clear();
+    for (UInt64 i = 0; i < 100; ++i)
+    {
+        AttemptID id{epoch, 'i', i};
+        merge.removed.push_back({id.toString(), fmt::format("0123456789abcdef0123456789abcdef_{}_{}_0", i, i), 1, 1048576, {}});
+    }
+    auto & part = merge.added.front().part;
+    part.name = "0123456789abcdef0123456789abcdef_0_99_1";
+    merge.resolved[0] = 100;
+    auto text = serializeRecord(merge);
+    EXPECT_LT(text.size(), 15 * 1024);
+    EXPECT_EQ(parseRecord<LogEntry>(text).removed.size(), 100);
+}
+
+}
+}
