@@ -192,8 +192,7 @@ void checkSmallFiles(const PartRecord & part, const std::optional<String> & smal
 {
     if (!small_files)
         return;
-    require(small_files->size() == (part.storage == "packed" ? part.metadata_end : part.manifest->size), "small files");
-    require(sipHash128String(*small_files) == part.metadata_hash, "hash of small files");
+    require(part.isMetadata(*small_files), "small files");
     if (part.storage == "full")
         part.checkManifest(parseRecord<Manifest>(*small_files));
 }
@@ -314,6 +313,11 @@ template <> struct Codec<PartRecord>
 void AddedPart::checkSmallFiles() const
 {
     SharedMergeTree::checkSmallFiles(part, small_files);
+}
+
+bool PartRecord::isMetadata(std::string_view data) const
+{
+    return data.size() == (manifest ? manifest->size : metadata_end) && sipHash128String(data.data(), data.size()) == metadata_hash;
 }
 
 void PartRecord::checkManifest(const Manifest & contents) const

@@ -271,7 +271,7 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     const auto uid = attempt.uid();
 
     auto record = attempt.makeRecord(*part);
-    const auto small_files = attempt.takeSmallFiles(*part, record);
+    const auto small_files = attempt.takeSmallFiles();
 
     FailPointInjection::pauseFailPoint(FailPoints::smt_insert_pause_before_commit);
 

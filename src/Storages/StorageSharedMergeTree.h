@@ -1,5 +1,6 @@
 #pragma once
 
+#include <IO/PackedFilesHead.h>
 #include <Storages/MergeTree/IReplicatedMergeTree.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
@@ -175,7 +176,11 @@ private:
     static void moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid);
     /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
     /// object storage. For a part with full storage they are its manifest. Each projection of a packed part needs a request of its own.
+    /// The caller has compared the small files with the hash in the record.
     MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files);
+    /// Reads the beginning of a mounted file and compares it with its hash. The files that it has are not compressed and have no
+    /// checksums of their own, so nothing may parse them before that.
+    PackedFilesHeadPtr readMetadata(const SharedMergeTree::PartRecord & record, const std::string & path, size_t size, const String & hash) const;
     SharedMergeTree::Manifest readManifest(const SharedMergeTree::PartRecord & record) const;
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
     static void forgetPart(MutableDataPartPtr part);

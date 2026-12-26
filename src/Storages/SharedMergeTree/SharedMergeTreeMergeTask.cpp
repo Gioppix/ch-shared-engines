@@ -212,7 +212,7 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
     entry.removed = selected.removed;
     auto & added = entry.added.emplace_back();
     added.part = selected.attempt->makeRecord(*new_part);
-    added.small_files = selected.attempt->takeSmallFiles(*new_part, added.part);
+    added.small_files = selected.attempt->takeSmallFiles();
     entry.resolved = joined.attempts->getResolved();
     return entry;
 }

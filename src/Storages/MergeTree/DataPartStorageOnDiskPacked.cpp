@@ -53,6 +53,7 @@ DataPartStorageOnDiskPacked::DataPartStorageOnDiskPacked(
     const PackedPartHead & head_)
     : DataPartStorageOnDiskBase(std::move(volume_), std::move(root_path_), std::move(part_dir_), std::move(transaction_))
     , head_size_to_try(head_.size_to_try)
+    , projection_heads(head_.projections)
 {
     if (initialize)
         resetReader(read_settings_, head_);
@@ -69,6 +70,7 @@ DataPartStorageOnDiskPacked::DataPartStorageOnDiskPacked(
     const PackedPartHead & head_)
     : DataPartStorageOnDiskBase(std::move(volume_), std::move(root_path_), std::move(part_dir_))
     , head_size_to_try(head_.size_to_try)
+    , projection_heads(head_.projections)
 {
     auto component_guard = Coordination::setCurrentComponent("DataPartStorageOnDiskPacked::DataPartStorageOnDiskPacked");
     if (initialize_)
@@ -85,12 +87,15 @@ MutableDataPartStoragePtr DataPartStorageOnDiskPacked::getProjection(const std::
 {
     PackedPartHead projection_head;
     projection_head.size_to_try = head_size_to_try;
+    if (auto it = projection_heads.find(name); it != projection_heads.end())
+        projection_head.data = it->second;
     auto projection = std::shared_ptr<DataPartStorageOnDiskPacked>(new DataPartStorageOnDiskPacked(volume, pathToGenericString(pathFromString(root_path) / pathFromString(part_dir)), name, use_parent_transaction ? transaction : nullptr, getReadSettings(), true, projection_head));
     if (projection->writer && temporary_data_for_transaction)
     {
         projection->temporary_data_for_transaction = temporary_data_for_transaction;
         projection->setTemporaryDataToWriter();
     }
+    projection->get_written_head_size = get_written_head_size;
     return projection;
 }
 
@@ -102,6 +107,7 @@ MutableDataPartStoragePtr DataPartStorageOnDiskPacked::getProjectionNoInitialize
         projection->temporary_data_for_transaction = temporary_data_for_transaction;
         projection->setTemporaryDataToWriter();
     }
+    projection->get_written_head_size = get_written_head_size;
     return projection;
 }
 
@@ -787,6 +793,7 @@ void DataPartStorageOnDiskPacked::releaseHead()
 {
     if (auto current_reader = reader.get())
         current_reader->releaseHead();
+    projection_heads.clear();
 }
 
 std::shared_ptr<const PackedFilesReader> DataPartStorageOnDiskPacked::getSkipIndicesPackedReader() const
@@ -935,8 +942,7 @@ void DataPartStorageOnDiskPacked::finalizeWriter()
     auto plan = writer->prepareFinalize(preferred_file_order, PackedFilesIO::VERSION_WITHOUT_UNCOMPRESSED_SIZE);
     /// Built before the archive is written, so that publishing it below cannot fail.
     MultiVersion<PackedFilesReader> new_reader(std::make_unique<const PackedFilesReader>(plan.index));
-    if (max_written_head_size)
-        written_head = writer->getHead(plan, max_written_head_size);
+    const size_t head_size = get_written_head_size ? get_written_head_size(plan.index) : 0;
 
     /// The writer keeps the part in memory (or in a temporary file), so stream the archive directly into the
     /// destination file: serializing it into a string first would hold a second copy of the part.
@@ -944,7 +950,7 @@ void DataPartStorageOnDiskPacked::finalizeWriter()
         archive_path, DBMS_DEFAULT_BUFFER_SIZE,
         WriteMode::Rewrite, writer->getWriteSettings());
 
-    writer->finalize(*buf, plan);
+    written_head = writer->finalize(*buf, plan, head_size);
 
     buf->finalize();
     if (plan.need_sync)

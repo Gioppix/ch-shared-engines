@@ -6,8 +6,10 @@
 #include <IO/PackedFilesWriter.h>
 #include <IO/PackedFilesReader.h>
 #include <IO/ReadPipeline.h>
+#include <Common/MapWithMemoryTracking.h>
 #include <Common/MultiVersion.h>
 
+#include <functional>
 #include <utility>
 
 namespace DB
@@ -84,9 +86,10 @@ public:
 
     void setPreferredFileOrder(const Strings & file_names) override { preferred_file_order = file_names; }
 
-    /// From now on the beginning of the archive is kept in memory when it is written, up to the end of a file and at most
-    /// `max_size` bytes, see `PackedFilesWriter::getHead`.
-    void keepWrittenHead(size_t max_size) { max_written_head_size = max_size; }
+    using GetHeadSize = std::function<size_t(const PackedFilesIO::Index & index)>;
+    /// From now on the beginning of each archive that is written is kept in memory, as many bytes as the function returns for its
+    /// index. The projections that `getProjection` returns after this do the same.
+    void keepWrittenHead(GetHeadSize get_head_size) { get_written_head_size = std::move(get_head_size); }
     /// The head of the archive that was written last. Empty if it was not kept.
     String takeWrittenHead() { return std::exchange(written_head, {}); }
 
@@ -135,6 +138,7 @@ private:
 
     /// For the projections of the part, whose archives are separate files.
     const size_t head_size_to_try = 0;
+    MapWithMemoryTracking<String, PackedFilesHeadPtr> projection_heads;
 
     /// Writer is initialized after creating a disk transaction.
     std::optional<PackedFilesWriter> writer;
@@ -151,7 +155,7 @@ private:
 
     Strings preferred_file_order;
 
-    size_t max_written_head_size = 0;
+    GetHeadSize get_written_head_size;
     String written_head;
 
     String getRelativeDataPath() const;

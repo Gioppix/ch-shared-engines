@@ -291,29 +291,18 @@ void PackedFilesWriter::writeIndex(WriteBuffer & out, const FinalizePlan & plan)
     }
 }
 
-String PackedFilesWriter::getHead(const FinalizePlan & plan, size_t max_size) const
+String PackedFilesWriter::finalize(WriteBuffer & out, const FinalizePlan & plan, size_t head_size) const
 {
-    if (getSerializedIndexSize(plan.ordered_file_names, plan.version) > max_size)
-        return {};
-
-    WriteBufferFromOwnString out;
-    writeIndex(out, plan);
-    for (const auto & name : plan.ordered_file_names)
+    String head;
+    auto write = [&](std::string_view data)
     {
-        const auto & location = plan.index.at(name);
-        const auto & data = written_files.at(name);
-        if (location.offset + location.size > max_size || !data->ranges_in_temporary_file.empty())
-            break;
+        head.append(data.substr(0, head_size - head.size()));
+        out.write(data.data(), data.size());
+    };
 
-        for (size_t i = 0; i < data->chunks.size(); ++i)
-            out.write(data->chunks[i].data(), data->getChunkDataSize(i));
-    }
-    return std::move(out.str());
-}
-
-void PackedFilesWriter::finalize(WriteBuffer & out, const FinalizePlan & plan) const
-{
-    writeIndex(out, plan);
+    WriteBufferFromOwnString index;
+    writeIndex(index, plan);
+    write(index.stringView());
 
     /// The data cannot be moved out of memory anymore: the temporary file is read only after all writes to it.
     if (temporary_file)
@@ -327,14 +316,18 @@ void PackedFilesWriter::finalize(WriteBuffer & out, const FinalizePlan & plan) c
         for (const auto & range : data->ranges_in_temporary_file)
         {
             auto in = temporary_file->readRange(range.position);
-            copyData(*in, out, range.size);
+            /// The file is not read twice, so that the same bytes are returned and written.
+            String begin(std::min(range.size, head_size - head.size()), '\0');
+            in->readStrict(begin.data(), begin.size());
+            write(begin);
+            copyData(*in, out, range.size - begin.size());
             written_size += range.size;
         }
 
         for (size_t i = 0; i < data->chunks.size(); ++i)
         {
             const size_t chunk_data_size = data->getChunkDataSize(i);
-            out.write(data->chunks[i].data(), chunk_data_size);
+            write({data->chunks[i].data(), chunk_data_size});
             written_size += chunk_data_size;
         }
 
@@ -342,6 +335,7 @@ void PackedFilesWriter::finalize(WriteBuffer & out, const FinalizePlan & plan) c
             throw Exception(ErrorCodes::LOGICAL_ERROR,
                 "Wrote {} bytes of file {} into packed archive, expected {}", written_size, name, plan.index.at(name).size);
     }
+    return head;
 }
 
 std::pair<PackedFilesIO::Index, bool> PackedFilesWriter::finalize(WriteBuffer & out, const Strings & files_order_hint, UInt8 version) const

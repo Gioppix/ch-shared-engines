@@ -35,6 +35,7 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/ProfileEventsScope.h>
+#include <Common/SipHash.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -70,7 +71,6 @@ namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsBool allow_remote_fs_zero_copy_replication;
     extern const MergeTreeSettingsBool leader_election;
-    extern const MergeTreeSettingsUInt64 packed_part_head_size;
     extern const MergeTreeSettingsBool table_disk;
     extern const MergeTreeSettingsBool table_readonly;
 }
@@ -645,6 +645,37 @@ static void mountDirectory(
     assert_cast<MetadataStorageFromMemory &>(*disk.getMetadataStorage()).mountDirectory(directory, std::move(files));
 }
 
+PackedFilesHeadPtr StorageSharedMergeTree::readMetadata(const PartRecord & record, const std::string & path, size_t size, const String & hash) const
+{
+    auto try_read = [&](const ReadSettings & settings)
+    {
+        auto res = PackedFilesHead::tryRead(overlay_disk, path, settings, size);
+        return res && sipHash128String(res->getData().data(), size) == hash ? res : nullptr;
+    };
+
+    auto settings = getReadSettings();
+    if (auto res = try_read(settings))
+        return res;
+
+    /// The bytes can come from a cache of this server. If its copy stayed there, each later attempt would find it again.
+    const auto object = overlay_disk->getStorageObjects(path).front().remote_path;
+    overlay_disk->getObjectStorage()->removeCacheIfExists(object);
+    settings.enable_filesystem_cache = false;
+    settings.use_page_cache_for_disks_without_file_cache = false;
+    settings.use_page_cache_with_distributed_cache = false;
+    settings.use_page_cache_for_object_storage = false;
+    settings.use_page_cache_for_local_disks = false;
+    auto res = try_read(settings);
+    if (!res)
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The object {} of the part {} ({}) is damaged: the hash of its first {} bytes is not {}, as its record in Keeper says",
+            object, record.name, record.uid, size, hash);
+
+    LOG_WARNING(log, "The copy of the object {} of the part {} ({}) in a cache of this server was damaged. The object itself is good",
+        object, record.name, record.uid);
+    return res;
+}
+
 Manifest StorageSharedMergeTree::readManifest(const PartRecord & record) const
 {
     /// As a file of the disk, so that the manifest is read through the same caches as the files of a part.
@@ -655,16 +686,7 @@ Manifest StorageSharedMergeTree::readManifest(const PartRecord & record) const
     mountDirectory(*overlay_disk, directory, std::move(files));
     SCOPE_EXIT_MEMORY_SAFE({ overlay_disk->removeRecursive(directory); });
 
-    String contents;
-    readStringUntilEOF(contents, *overlay_disk->readFile(path, getReadSettings(), record.manifest->size));
-    if (contents.size() != record.manifest->size)
-        throw Exception(ErrorCodes::CORRUPTED_DATA,
-            "The manifest {} of the part {} has {} bytes, but its record in Keeper says {}",
-            record.manifest->key, record.name, contents.size(), record.manifest->size);
-
-    auto manifest = parseRecord<Manifest>(contents);
-    record.checkManifest(manifest);
-    return manifest;
+    return parseRecord<Manifest>(readMetadata(record, path, record.manifest->size, record.metadata_hash)->getData());
 }
 
 void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid)
@@ -710,11 +732,17 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
                 return getDataPartBuilder(record.name, volume, directory_name, getReadSettings(), PartDirIntent::OpenExisting);
 
             PackedPartHead head;
-            head.size_to_try = (*getSettings())[MergeTreeSetting::packed_part_head_size];
-            if (small_files)
-                head.data = PackedFilesHead::create(*small_files);
-            else
-                head.exact_size = record.metadata_end;
+            /// All of this comes before anything parses an archive. The loader of projections would only log an exception and go on
+            /// without the projection.
+            head.data = small_files
+                ? PackedFilesHead::create(*small_files)
+                : readMetadata(record, directory / DataPartStorageOnDiskPacked::DATA_FILE_NAME, record.metadata_end, record.metadata_hash);
+            for (const auto & projection : record.projections)
+            {
+                const auto name = projection.name + ".proj";
+                head.projections.emplace(name, readMetadata(
+                    record, directory / name / DataPartStorageOnDiskPacked::DATA_FILE_NAME, projection.metadata_end, projection.metadata_hash));
+            }
             const auto part_storage = std::make_shared<DataPartStorageOnDiskPacked>(
                 volume, relative_data_path, directory_name, getReadSettings(), /*initialize_=*/ true, head);
             return MergeTreeDataPartBuilder(*this, record.name, part_storage, getReadSettings(), PartDirIntent::OpenExisting);

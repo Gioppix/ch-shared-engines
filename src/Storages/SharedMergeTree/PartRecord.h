@@ -89,9 +89,11 @@ struct PartRecord : RemovedPart
     std::optional<ManifestLocation> manifest;
     Extensions extensions;
 
-    /// Parsing a record with an external manifest only verifies the manifest
-    /// location. After fetching its contents, call both this check for all
-    /// owners and the location check below with the same contents.
+    /// Whether these are the bytes that `metadata_hash` covers.
+    bool isMetadata(std::string_view data) const;
+
+    /// Parsing a record with an external manifest only verifies the manifest location. So whoever writes a manifest calls this check
+    /// for all owners and the location check below. After that the hash proves that the contents are still the same.
     void checkManifest(const Manifest & contents) const;
 
     /// Validate the location of our own objects against the table identity.
