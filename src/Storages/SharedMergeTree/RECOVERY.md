@@ -62,7 +62,7 @@ Any replica may write a delta. Normally the holder of the cleaning lease does:
 
 **There is only one chain.** What follows a position is decided by one object, like every other question here. But deltas are deleted one day, so the chain needs a floor that is never missing:
 
-- **Which bases count.** The first state of a generation is the candidate that `start-<generation>` names. All other candidates are ignored for good, wherever their position is. A later base counts only at the last position of a delta of this chain. These positions are the same for everybody, because deltas are written once. So no base can lie in the middle of a delta and hide the rest of it.
+- **Which bases count.** The first state of a generation is the candidate that `start-<generation>` names. All other candidates are ignored for good, wherever their position is. A later base counts only at the last position of a delta of this chain. These positions are the same for everybody, because deltas are written once. So no base can lie in the middle of a delta and hide the rest of it. A base is written only after a read of `T/recovery`, in the same generation, has shown its position or a higher one. Otherwise a writer could stop between its delta and the new position, another process could fold that delta into a base, and a healthy table would look as if Keeper had gone back.
 - **Where the chain starts.** At the newest base that counts, or at the first state if there is none. Every state contains its position and the `id` of the entry there. An older state or delta is deleted only after a newer base is durable.
 - **How it goes on.** From delta to delta. Each delta contains the `id` of the entry at its beginning, which has to equal the one where the chain has arrived. Deltas that begin below the start of the chain are ignored by everybody, also if a delayed request writes one again after it was deleted.
 
@@ -79,7 +79,7 @@ All readers use one function for this: recovery, folding, joining from segments,
 |---|---|---|
 | `K = P`, same `id` | normal | go on |
 | `K < P`, and all entries after `K` up to `P` are in the log with the ids of the deltas | normal: a writer stopped after its delta | look for `closed`, then set `T/recovery` to `P` at the version from step 1, like every writer |
-| anything else, confirmed by step 4 | Keeper went back in time. The entries after `K` cannot have been trimmed, so a missing or different one was lost | the table stays readonly and has to be recovered |
+| anything else, confirmed by step 4. Also a base that counts and lies above `K` | Keeper went back in time. The entries after `K` cannot have been trimmed, so a missing or different one was lost. And `T/recovery` had already passed every base | the table stays readonly and has to be recovered |
 
 So the old and the new history can never stand next to each other, and the difference is noticed even if no process remembers anything, as far as the lost entries had reached a delta. Entries that were trimmed are never needed for this.
 
