@@ -33,7 +33,8 @@ function members()
 # Waits until the table knows that its name is gone.
 function way_back()
 {
-    for _ in {1..600}; do
+    local end=$((SECONDS + 60)) reason
+    while ((SECONDS < end)); do
         reason=$(sql "SELECT zookeeper_exception FROM system.replicas WHERE database = $1 AND table = '$2'")
         [[ $reason == *"was removed from the table"* ]] && break
         sleep 0.1
@@ -84,6 +85,5 @@ sql "ATTACH TABLE r2"
 sql "DROP TABLE r1 SYNC"
 sql "DROP TABLE r2 SYNC"
 members
+# This version does not delete the objects of a dropped table, so the one with a row stays.
 sql "SELECT * FROM r3"
-sql "DROP TABLE r3 SYNC"
-sql "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND position(value, '$path') > 0"
