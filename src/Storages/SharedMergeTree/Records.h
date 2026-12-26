@@ -110,11 +110,24 @@ struct Epoch
     Extensions extensions;
 };
 
+/// A replica of a `Replicated` database. Its server has the tables of the database.
+struct DatabaseReplica
+{
+    /// Of the database in Keeper, because its name can change. Normalized: the path that the database itself uses can end with a slash.
+    String path;
+    String shard;
+    String replica;
+
+    bool operator==(const DatabaseReplica &) const = default;
+};
+
 struct Replica
 {
     String epoch;
     String server;
     String table_uuid;
+    /// Nothing if the table is in another database.
+    std::optional<DatabaseReplica> database_replica;
     Extensions extensions;
 };
 

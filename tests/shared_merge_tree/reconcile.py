@@ -405,9 +405,13 @@ class Audit:
         for name in self.k.children(f"{table}/members"):
             require(name not in {"dropped", "replicas"}, f"reserved replica name {name} in {table}")
             path = f"{table}/members/{name}"
-            fields = self.k.fields(path, {"epoch": 1, "server": 1, "table uuid": 1})
-            for value in fields.values():
-                match(HEX, value)
+            required = {"epoch": 1, "server": 1, "table uuid": 1}
+            fields = self.k.fields(path, required, optional={"database replica": 3})
+            for key in required:
+                match(HEX, fields[key])
+            if "database replica" in fields:
+                database, shard, replica = fields["database replica"]
+                require(database.startswith("/") and shard and replica, f"invalid database replica in {path}")
             require(fields["table uuid"] != "0" * 32, f"zero table uuid in {path}")
             epoch = fields["epoch"]
             if epoch not in opened and epoch not in closed:
