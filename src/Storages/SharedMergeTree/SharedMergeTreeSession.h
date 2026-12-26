@@ -123,12 +123,23 @@ public:
     /// does not belong to this table any more, nothing in Keeper changes.
     void leave(const std::function<void()> & check_cancelled);
 
+    struct Location
+    {
+        String table_path;
+        String root;
+    };
+
     /// What a statement has seen of another replica so far.
     struct MemberObservation
     {
-        /// The session that the wait belongs to.
+        /// The session that the wait belongs to. What was observed in it proves nothing in another one.
+        zkutil::ZooKeeperPtr keeper;
+        /// Nothing if this server has not joined the table.
         JoinedPtr joined;
+        std::shared_ptr<const SharedMergeTreeKeeper> table;
         std::optional<String> epoch;
+        /// Of the replica. A name can belong to another table with the same path.
+        String table_uuid;
         /// Only if the epoch was not closed.
         std::optional<SharedMergeTreeKeeper::Observation> observation;
         Stopwatch since_observation;
@@ -142,6 +153,14 @@ public:
     /// and throws if that replica is alive. If its epoch was not closed, this returns only when more than the timeout of its session
     /// has passed since the first look. So a statement about many tables looks at all of them first, and waits only once.
     bool removeMember(const String & replica, MemberObservation & member, const std::function<void()> & check_cancelled);
+
+    /// The same for a table that this server has not joined and does not need to have. `keeper` of the observation has to be set. The
+    /// first one returns nothing also if there is no table.
+    static std::optional<UInt64> observeMember(
+        const Location & location, const String & replica, MemberObservation & member, const LoggerPtr & log);
+    static bool removeMember(
+        const Location & location, const String & replica, MemberObservation & member, const std::function<void()> & check_cancelled,
+        const LoggerPtr & log);
 
     /// The id of a new fence of this epoch. All fences take their numbers from here, so no two of them are the same.
     SharedMergeTree::AttemptID makeFence(const Joined & current);
