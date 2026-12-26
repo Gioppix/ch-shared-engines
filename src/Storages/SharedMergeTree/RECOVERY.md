@@ -111,7 +111,7 @@ A crash in between leaves the claim and `recovering-<...>`. The same statement c
 
 The other replicas then join as usual. The blobs of the old incarnation are not deleted, because the engine never deletes blobs of an incarnation that is neither in `<root>/tables` nor in `<root>/dropped`. When the operator has looked at the unconfirmed parts, a `SYSTEM` statement adds the old incarnation to `<root>/dropped` with the key `successor`. It refuses while another table that is not yet recovered refers to those blobs.
 
-The same statement handles **owners that were dropped before the loss**. A recovered table may use blobs of a table that no longer existed, for example after a clone. Nobody recovers that table, so nobody would ever delete its blobs. The statement therefore also adds each such incarnation, which has the object `dropped`, to `<root>/dropped`, with the same condition.
+The same statement handles **owners that were dropped before the loss**. A recovered table may use blobs of a table that no longer existed, for example after a clone. Nobody recovers that table, so nobody would ever delete its blobs. The statement therefore also adds each such incarnation, which has the object `dropped`, to `<root>/dropped` with the key `foreign`, under the same condition.
 
 ## Fences are permanent
 
@@ -119,7 +119,12 @@ An old Keeper can come back after any time, with workers that go on where they s
 
 That a table owns no blobs is no reason to delete its claim. It may hold references to blobs of others. If the claim were gone, an old worker that resumes a `DROP TABLE` would release these references in the old Keeper, and the old owner's cleaner would delete blobs that the recovered table uses.
 
-**Rule:** every worker that is about to delete a blob or to release a reference looks for a claim of its incarnation after its last read from Keeper. If the look fails, it does nothing.
+**Rule:** every worker that is about to delete a blob or to release a reference looks for a claim of the incarnation that owns them, after its last read from Keeper. It goes on only in one of two cases:
+
+- there is no claim that was not aborted, or
+- the claim proves its authority: the `root id` in the claim is the one of its own `<root>`, and its own node `<root>/dropped/<incarnation>` names the same `successor`.
+
+The second case is the new side, which cleans up after a table that it has taken over and released. A worker of the old Keeper has another root id and can never meet it. If the look fails, or anything does not match, the worker does nothing.
 
 ## Protection against silent mistakes
 
@@ -188,6 +193,8 @@ The general rules of section 20 apply.
 | `recovery/<incarnation>/claim-<n>` | `successor` (the new incarnation), `root id` (of the new root) |
 
 **Identity after a release.** The identity rules of section 20 have one exception. After a recovery, the operator releases the old incarnation, and it is then listed under `dropped` of the **new** root. That entry has the key `successor` and keeps the old `root id`. The audit then requires that this `root id` equals the one in the old `table` object, that a claim which is not aborted names the same `successor` and the id of the current root, and that the successor is or was a table of this root. Without `successor`, strict equality applies. The node `<root>/dropped/<incarnation>` then has the key `successor` in addition to the keys of section 20.
+
+**Owners that were dropped before the loss** have no successor and no claim. Their node under `dropped` of the new root has the key `foreign: 1` instead, and keeps the old `root id`. The audit requires that this `root id` equals the one in the old `table` object, that the object `dropped` exists as long as step 5 below was not reached, and that there is no claim that was not aborted. A node has `successor` or `foreign`, never both.
 
 ## Audit
 
