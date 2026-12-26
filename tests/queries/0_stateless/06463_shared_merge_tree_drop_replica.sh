@@ -32,15 +32,6 @@ function keeper()
     $CLICKHOUSE_KEEPER_CLIENT -q "$1"
 }
 
-function wait_for()
-{
-    for _ in {1..600}; do
-        [[ $(sql "$1") == 1 ]] && return
-        sleep 0.1
-    done
-    echo "timeout: $1"
-}
-
 function create()
 {
     sql "CREATE TABLE r$1 (k UInt64) ENGINE = SharedMergeTree('$path', '$1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
@@ -64,10 +55,13 @@ function drop_replica()
     fi
 }
 
-# The statement has looked at the epoch, and waits for a change.
+# The statement in the background has looked at the epoch, and waits for a change. Otherwise it ends, and shows its result.
 function wait_until_observed()
 {
-    wait_for "SELECT count() FROM system.processes WHERE query_id = '${CLICKHOUSE_DATABASE}_$1' AND ProfileEvents['ZooKeeperExists'] > 0"
+    while kill -0 $! 2>/dev/null; do
+        [[ $(sql "SELECT count() FROM system.processes WHERE query_id = '${CLICKHOUSE_DATABASE}_$1' AND ProfileEvents['ZooKeeperExists'] > 0") == 1 ]] && return
+        sleep 0.1
+    done
 }
 
 function waited_for_session_timeout()
