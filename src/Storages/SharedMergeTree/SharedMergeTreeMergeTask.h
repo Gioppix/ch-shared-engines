@@ -100,8 +100,8 @@ private:
     /// Returns nothing if the epoch is over. Without a session it waits until there is one.
     SharedMergeTreeSession::JoinedPtr waitForSession();
     /// Whether a merge in the background has to give up its wait for Keeper. It holds a thread that all tables of the server share,
-    /// also those that do not need Keeper.
-    bool isWaitOver() const;
+    /// also those that do not need Keeper. So only half of these threads may wait at the same time.
+    bool isWaitOver();
     /// Only if the part was not committed for sure.
     void discard();
     bool isStopped();
@@ -135,6 +135,8 @@ private:
     /// Since the first request of the commit.
     Stopwatch commit_watch;
     UInt64 max_wait_ms = 0;
+    /// Counts this merge from its first wait until its end.
+    scope_guard waits;
 
     std::mutex stop_mutex;
     std::condition_variable stop_event;

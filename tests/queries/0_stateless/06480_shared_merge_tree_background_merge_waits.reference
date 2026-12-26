@@ -6,3 +6,9 @@ r2	10	55
 readonly	1
 r1	10	55
 r2	10	55
+-- many merges end while there is no session. Half of the threads may wait, and the other merges give up at once
+gave up at once	3
+not committed	1
+waiting	0
+r1	1	1
+r2	1	1

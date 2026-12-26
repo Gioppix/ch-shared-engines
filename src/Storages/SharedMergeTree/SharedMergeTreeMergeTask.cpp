@@ -5,12 +5,14 @@
 #include <Interpreters/ProcessList.h>
 #include <Storages/MergeTree/FutureMergedMutatedPart.h>
 #include <Storages/MergeTree/MergeList.h>
+#include <Storages/MergeTree/MergeTreeBackgroundExecutor.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/MergeTree/MergeTreeMarksLoader.h>
 #include <Storages/MergeTree/StatisticsCache.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMemoryTracker.h>
+#include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
@@ -21,6 +23,11 @@
 #include <Common/logger_useful.h>
 #include <Common/setThreadName.h>
 
+
+namespace CurrentMetrics
+{
+    extern const Metric SharedMergeTreeMergesWaitingForKeeper;
+}
 
 namespace DB
 {
@@ -477,10 +484,30 @@ void SharedMergeTreeMergeTask::discard()
     selected.attempt->discard();
 }
 
-bool SharedMergeTreeMergeTask::isWaitOver() const
+bool SharedMergeTreeMergeTask::isWaitOver()
 {
-    return is_in_background
-        && (storage.merger_mutator.merges_blocker.isCancelled() || commit_watch.elapsedMilliseconds() >= max_wait_ms);
+    if (!is_in_background)
+        return false;
+    if (storage.merger_mutator.merges_blocker.isCancelled() || commit_watch.elapsedMilliseconds() >= max_wait_ms)
+        return true;
+    if (waits)
+        return false;
+
+    /// Otherwise the merges that end while Keeper is away could stop the merges of all tables.
+    auto & waiting_merges = CurrentMetrics::values[CurrentMetrics::SharedMergeTreeMergesWaitingForKeeper];
+    const auto max_waiting_merges = static_cast<CurrentMetrics::Value>(storage.getContext()->getMergeMutateExecutor()->getMaxThreads() / 2);
+    /// Not an `Increment`, because the number has to be the one before this merge. Otherwise merges that arrive together would all
+    /// see each other and give up.
+    const bool is_allowed = waiting_merges.fetch_add(1) < max_waiting_merges;
+    scope_guard decrement = [&waiting_merges] { waiting_merges.fetch_sub(1); };
+    if (!is_allowed)
+    {
+        LOG_INFO(storage.log, "The merge into {} does not wait for Keeper, because {} merges of this server wait already",
+            selected.job.target, max_waiting_merges);
+        return true;
+    }
+    waits = std::move(decrement);
+    return false;
 }
 
 bool SharedMergeTreeMergeTask::isStopped()
