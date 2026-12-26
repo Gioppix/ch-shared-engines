@@ -65,6 +65,16 @@ class HistoryTest(unittest.TestCase):
         with self.assertRaises(Violation):
             check(**history(self.unknown, op("seen", "left", "read", 3, 4, A), dict(self.read, kind="sequential")))
 
+    def test_drain(self):
+        # An unknown insert cannot commit between the two final reads.
+        with self.assertRaises(Violation):
+            check(**history(self.unknown, final=[], second=A))
+        for change in (dict(start=19), dict(outcome="error")):
+            data = history(self.unknown, final=[])
+            data["operations"][-2].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(**data)
+
     def test_realtime_and_overlap(self):
         with self.assertRaises(Violation):
             check(**history(self.insert, self.other, dict(self.read, rows=B), final=A + B))

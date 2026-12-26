@@ -1,6 +1,8 @@
 # Insert histories for `SharedMergeTree`
 
-This checker covers one initially empty table, one incarnation, at most 128 operations and synchronous single-block inserts. Run `python3 tests/shared_merge_tree/check_insert_history.py` for the examples and an independent enumeration of 96 small histories. Use `python3 tests/shared_merge_tree/insert_history.py HISTORY.json` for a recorded run.
+This checker covers one initially empty table, one incarnation, at most 128 operations and synchronous single-block inserts. Each block must belong to one partition. Parts in different partitions commit separately and a read may see only some of them. Run `python3 tests/shared_merge_tree/check_insert_history.py` for the examples and an independent enumeration of 96 small histories. Use `python3 tests/shared_merge_tree/insert_history.py HISTORY.json` for a recorded run.
+
+Use a separate `replica` label for each physical server. After a copy, two servers may have the same replica name but different local snapshots. A server that loses its name cannot supply a successful `final` read. Such a run is incomplete for this checker. Test the displaced server's refusals separately.
 
 The controller numbers invocations, completions and the drain event under one lock. A successful ordinary read uses `read`. A read with `select_sequential_consistency = 1` uses `sequential`. Record `SYSTEM SYNC REPLICA` as its own `sync` operation, followed by a separate read. Each replica must have a successful `final` sequential read after the drain. The controller must establish that outstanding attempts can no longer publish, for example by finishing all clients and checking the Keeper fences after a barrier. Recording just a timeout cannot establish a drain.
 
