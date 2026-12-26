@@ -581,6 +581,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_merge_pause_before_commit) \
     REGULAR(smt_merge_resolve_fail) \
     REGULAR(smt_merge_memory_limit) \
+    REGULAR(smt_merge_lose_rows) \
     ONCE(smt_write_manifest_fail) \
     ONCE(smt_wrong_metadata_hash) \
     ONCE(smt_assign_job_conflict) \

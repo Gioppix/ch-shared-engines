@@ -291,7 +291,7 @@ protected:
 
     auto acquireJob(const LogEntry & merge, UInt64 number = 1)
     {
-        Job job{"merge", merge.id, merge.added.front().part.name, {"all_0_0_0", "all_1_1_0"}, 1, {}};
+        Job job{"merge", merge.id, merge.added.empty() ? "all_0_1_1" : merge.added.front().part.name, {"all_0_0_0", "all_1_1_0"}, 1, {}};
         auto path = table.jobsPath("all") + "/" + AttemptID{owner.epoch, 'f', number}.toString();
         zk->create(path, serializeRecord(job), zkutil::CreateMode::Ephemeral);
         return table.adoptFence(client, zk, joined, path);
@@ -1691,6 +1691,44 @@ TEST_F(SharedMergeTreeKeeperTest, JobRequiresMergeOrMutationInItsPartition)
     EXPECT_FALSE(job->mayBeCommitted());
     EXPECT_TRUE(zk->exists(job->fencePath()));
     EXPECT_FALSE(zk->exists(table.logPath(3)));
+}
+
+/// A merge that leaves no rows only removes its sources. If a TTL has decided that, an `ALTER` in between refuses it.
+TEST_F(SharedMergeTreeKeeperTest, MergeWithoutResult)
+{
+    auto merge = prepareMerge();
+    merge.added.clear();
+    Coordination::Stat stat;
+    zk->get(table.metadataPath(), &stat);
+    const auto version = stat.version;
+    const Coordination::Requests extra{zkutil::makeCheckRequest(table.metadataPath(), version)};
+
+    {
+        auto job = acquireJob(merge, 1);
+        auto other = merge;
+        other.removed[0].name = "other_0_0_0";
+        other.removed[1].name = "other_1_1_0";
+        EXPECT_THROW(job->send(other, pin(2)), Exception);
+        EXPECT_FALSE(job->mayBeCommitted());
+    }
+
+    zk->set(table.metadataPath(), zk->get(table.metadataPath()));
+    {
+        auto job = acquireJob(merge, 2);
+        const auto result = std::get<Refused>(job->send(merge, pin(2), extra));
+        EXPECT_EQ(result.reason, Refused::Reason::Other);
+        EXPECT_EQ(result.extra_index, 0);
+        EXPECT_EQ(result.code, Coordination::Error::ZBADVERSION);
+        EXPECT_EQ(zk->getChildren(table.partsPath()).size(), 2);
+        EXPECT_FALSE(zk->exists(table.logPath(3)));
+    }
+
+    auto job = acquireJob(merge, 3);
+    const auto fence = job->fencePath();
+    EXPECT_EQ(std::get<Committed>(job->send(merge, pin(2), {zkutil::makeCheckRequest(table.metadataPath(), version + 1)})).sequence, 3);
+    EXPECT_TRUE(zk->getChildren(table.partsPath()).empty());
+    EXPECT_FALSE(zk->exists(fence));
+    EXPECT_TRUE(parseRecord<LogEntry>(zk->get(table.logPath(3))).added.empty());
 }
 
 TEST_F(SharedMergeTreeKeeperTest, RejectCommitWithReferences)

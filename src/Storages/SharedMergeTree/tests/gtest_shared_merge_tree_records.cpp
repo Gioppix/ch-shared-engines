@@ -833,6 +833,41 @@ TEST(SharedMergeTreeRecords, RejectInvalidChanges)
     expectInvalidRecord(merge);
 }
 
+/// A merge that leaves no rows only removes its sources.
+TEST(SharedMergeTreeRecords, MergeWithoutResult)
+{
+    auto merge = checkFixture<LogEntry>(merge_record);
+    merge.added.clear();
+    const auto parsed = parseRecord<LogEntry>(serializeRecord(merge));
+    EXPECT_TRUE(parsed.added.empty());
+    ASSERT_EQ(parsed.removed.size(), 2);
+
+    /// The sources do not have to be neighbours.
+    auto changed = merge;
+    changed.removed.back().name = "all_5_5_0";
+    EXPECT_NO_THROW(serializeRecord(changed));
+    changed.removed.back().name = "other_2_2_0";
+    expectInvalidRecord(changed);
+
+    changed = merge;
+    std::ranges::reverse(changed.removed);
+    expectInvalidRecord(changed);
+
+    changed = merge;
+    changed.removed.clear();
+    expectInvalidRecord(changed);
+
+    changed = merge;
+    changed.id = String(epoch) + "-f0";
+    expectInvalidRecord(changed);
+
+    /// A mutation keeps its part, even if it has no rows any more.
+    changed = merge;
+    changed.type = "mutate";
+    changed.removed.pop_back();
+    expectInvalidRecord(changed);
+}
+
 TEST(SharedMergeTreeRecords, CloneKinds)
 {
     auto entry = checkFixture<LogEntry>(detach_record);
