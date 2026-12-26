@@ -1493,6 +1493,16 @@ TEST_F(SharedMergeTreeKeeperTest, ConcurrentDropCanFinishFirst)
     EXPECT_FALSE(zk->exists("/t"));
 }
 
+TEST_F(SharedMergeTreeKeeperTest, DetachedRecordsMustBeClones)
+{
+    auto part = insertEntry(0).added.front().part;
+    const auto path = "/t/detached/" + part.uid;
+    zk->create(path, serializeRecord(part), zkutil::CreateMode::Persistent);
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    EXPECT_THROW(table.finishDrop(*zk), Exception);
+    EXPECT_EQ(zk->get(path), serializeRecord(part));
+}
+
 TEST_F(SharedMergeTreeKeeperTest, NeverDeleteARecordWithReferences)
 {
     auto part = insertEntry(0).added.front().part;

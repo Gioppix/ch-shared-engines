@@ -50,7 +50,9 @@ void checkChild(std::string_view parent, std::string_view name)
         SharedMergeTreeBlockNumbers(String(parent.substr(parent.find('/') + 1)), 0).fromNodeName(name);
     else if (parent == "parts")
         RecordIO::checkPartName(name);
-    else if (parent == "detached" || parent == "retired")
+    else if (parent == "detached")
+        RecordIO::require(AttemptID::parse(name).kind == 'c', "detached part uid");
+    else if (parent == "retired")
         RecordIO::require(!AttemptID::parse(name).isFence(), "part uid");
     else if (parent == "closed_epochs")
         RecordIO::checkUUID(name);

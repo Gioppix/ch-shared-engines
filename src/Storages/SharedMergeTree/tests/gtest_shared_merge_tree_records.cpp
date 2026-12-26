@@ -400,6 +400,41 @@ TEST(SharedMergeTreeRecords, PartNames)
     expectInvalidRecord(part);
 }
 
+TEST(SharedMergeTreeRecords, TokensDescribeTheOriginalInsert)
+{
+    auto read = [&](const String & name, const String & uid)
+    {
+        return parseRecord<Token>("format version: 1\nname: " + name + "\nuid: " + epoch + "-" + uid + "\nblock: 7\n");
+    };
+    EXPECT_EQ(read("all_7_7_0", "i0").block, 7);
+    EXPECT_EQ(read("all_7_7_1", "i1").block, 7);
+    for (const auto * uid : {"c1", "u1", "m1", "f1"})
+        EXPECT_THROW(read("all_7_7_0", uid), Exception);
+    for (const auto * name : {"patch-x-all_7_7_0", "all_7_7_0_2", "all_7_8_1", "all_6_7_1", "all_8_8_0", "all_7_7_2"})
+        EXPECT_THROW(read(name, "i1"), Exception);
+}
+
+TEST(SharedMergeTreeRecords, PartKindAfterRetirement)
+{
+    auto read = [&](const String & name, const String & uid)
+    {
+        return parseRecord<Retired>("format version: 1\nuid: " + epoch + "-" + uid + "\nname: " + name + "\nown blobs: 1\nown bytes: 42\n");
+    };
+    const String regular = "all_7_7_0";
+    const String patch = "patch-x-all_2_2_0_5";
+    EXPECT_NO_THROW(read(regular, "i0"));
+    EXPECT_NO_THROW(read(regular, "m0"));
+    EXPECT_NO_THROW(read(patch, "u0"));
+    EXPECT_NO_THROW(read(patch, "m0"));
+    EXPECT_THROW(read(patch, "i0"), Exception);
+    EXPECT_THROW(read(patch, "c0"), Exception);
+    EXPECT_THROW(read(regular, "u0"), Exception);
+    auto part = checkFixture<PartRecord>(packed_record);
+    auto bytes = serializeRecord(part);
+    bytes.replace(bytes.find(part.name), part.name.size(), patch);
+    EXPECT_THROW(parseRecord<PartRecord>(bytes), Exception);
+}
+
 TEST(SharedMergeTreeRecords, RepeatedSetMembers)
 {
     const String header = "format version: 1\n";
@@ -842,6 +877,8 @@ TEST(SharedMergeTreeRecords, LogBlockRanges)
     expectInvalidRecord(detach);
     const auto patch = String("patch-") + epoch + "-all";
     detach.removed.front().name = patch + "_2_4_1";
+    expectInvalidRecord(detach);
+    detach.removed.front().uid = AttemptID{epoch, 'm', 0}.toString();
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(detach)));
     detach.void_ranges.emplace_back(BlockRange{1, 4}, patch);
     expectInvalidRecord(detach);
