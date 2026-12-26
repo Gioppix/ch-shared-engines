@@ -478,13 +478,16 @@ class Audit:
         merges = [(seq, entry) for seq, entry in entries.items() if entry.unused_uid]
         if not merges or not self.keeps_rows(table, partitions):
             return
-        rows = {part.uid: int(part.metadata["rows"]) for entry in entries.values() for part in entry.additions}
+        additions = [part for entry in entries.values() for part in entry.additions]
+        rows = {part.uid: int(part.metadata["rows"]) for part in additions}
+        # A part from another table can bring rows that a lightweight delete has marked there.
+        proven = len(entries) == max(entries) + 1 and all(part.uid[33] != "c" for part in additions)
         for seq, entry in merges:
-            inputs = [rows.get(part.uid) for part in entry.removals]
-            if any(inputs):
-                self.errors.append(f"merge lost all rows without a reason in {table} at {seq}")
-            elif None in inputs:
-                print(f"merge without rows of trimmed inputs in {table} at {seq}")
+            if any(rows.get(part.uid, 1) for part in entry.removals):
+                if proven:
+                    self.errors.append(f"merge lost all rows without a reason in {table} at {seq}")
+                else:
+                    print(f"merge without rows of unknown origin in {table} at {seq}")
 
     def tokens(self, inc, table, partitions, entries, closed_in_log, voids, live):
         folder = f"{table}/deduplication_hashes"
