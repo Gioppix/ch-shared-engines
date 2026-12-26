@@ -242,10 +242,10 @@ void SharedMergeTreeMergeTask::commit()
         injectMemoryLimit();
         storage.updater->acknowledge(*committed_entry);
         selected.attempt->setCommitted();
+        LOG_DEBUG(storage.log, "Merged {} parts into {} ({}) with the log entry {}", entry.removed.size(), new_part->name, entry.id, *committed_entry);
     }
 
-    /// The merge does not depend on the rest, so nothing of it may throw.
-    LOG_DEBUG(storage.log, "Merged {} parts into {} ({}) with the log entry {}", entry.removed.size(), new_part->name, entry.id, *committed_entry);
+    /// The merge does not depend on it, so it is skipped if memory is short.
     writePartLog({});
     merge_task.reset();
     /// The updater has it, or it is a part of the table already.
