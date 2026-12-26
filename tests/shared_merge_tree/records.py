@@ -57,11 +57,10 @@ def part_name(name):
 
 
 def check_replacement(kind, target, inputs):
-    require(inputs, f"missing {kind} inputs")
+    require(inputs if kind == "merge" else len(inputs) == 1, f"invalid job inputs for {kind}")
     require(all(p.partition == target.partition for p in inputs), f"wrong {kind} partition")
     require(inputs[0].first == target.first and inputs[-1].last == target.last, f"wrong {kind} range")
     if kind == "mutate":
-        require(len(inputs) == 1, "expected one mutation input")
         require(inputs[0].level == target.level, "mutation changes level")
         require(inputs[0].mutation < target.mutation, "mutation version did not advance")
     else:
