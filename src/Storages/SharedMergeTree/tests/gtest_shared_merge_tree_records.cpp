@@ -52,6 +52,10 @@ constexpr unsigned char manifest_record[] =
 {
 #embed "data/manifest"
 };
+constexpr unsigned char empty_file_record[] =
+{
+#embed "data/manifest_empty"
+};
 constexpr unsigned char retired_record[] =
 {
 #embed "data/retired"
@@ -241,6 +245,19 @@ TEST(SharedMergeTreeRecords, ManifestAndClone)
     EXPECT_THROW(serializeRecord(clone), Exception);
     full.manifest->key.back() = '0';
     EXPECT_THROW(serializeRecord(full), Exception);
+}
+
+TEST(SharedMergeTreeRecords, EmptyFileInPackedPart)
+{
+    auto manifest = checkFixture<Manifest>(empty_file_record);
+    ASSERT_EQ(manifest.files.size(), 2);
+    EXPECT_EQ(manifest.files.front().data, "10\n");
+    EXPECT_TRUE(manifest.files.back().data.empty());
+    auto part = checkFixture<PartRecord>(packed_record);
+    part.manifest = ManifestLocation{part.blobs.back().key, sizeof(empty_file_record)};
+    part.blobs.clear();
+    part.own_bytes = 80 + sizeof(empty_file_record);
+    EXPECT_NO_THROW(parseRecord<PartRecord>(serializeRecord(part)).checkManifest(manifest));
 }
 
 TEST(SharedMergeTreeRecords, WidePart)
