@@ -218,6 +218,8 @@ A commit is one multi. Operations that do not apply are left out.
 
 Before it is sent, all blobs and the manifest are durable, and the creation of the fence was confirmed.
 
+**All uids that a commit adds belong to the epoch of step 1.** That check proves only that this epoch is open. A sweep treats the uids of a closed epoch as final (section 10) and can have chosen their blobs already. So a replica whose epoch was closed, and that has joined again, never commits a finished upload from before, neither an insert nor a merge or a copy. It writes the part again under a new uid. The codec refuses an entry that breaks this rule (section 20).
+
 ### Outcomes
 
 | Response | Meaning | Action |
