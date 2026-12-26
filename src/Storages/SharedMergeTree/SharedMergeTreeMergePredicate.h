@@ -50,8 +50,9 @@ public:
     /// position. Parts that are not opened yet have to be included, because they fill gaps.
     using ApplyLog = std::function<ActiveDataPartSet(zkutil::ZooKeeper & keeper, const Strings & partitions)>;
 
-    /// `before_` are the live parts at any position, as long as the log up to there was read in this session. The other
-    /// reads use the same session. In two sessions, the open blocks could be older than `before_`.
+    /// `before_` are the live parts at any position that this session is known to have reached. It is not enough that the
+    /// replica has them: after a reconnect, the Keeper node can lag behind, and the open blocks would be older than
+    /// `before_`. So `keeper` has to be the session of a joined replica, which has written in it, and never a new one.
     SharedMergeTreeMergePredicate(
         zkutil::ZooKeeper & keeper,
         const SharedMergeTreeJobs & jobs,
