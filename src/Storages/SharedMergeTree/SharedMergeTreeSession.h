@@ -138,6 +138,7 @@ private:
     void join(const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode, std::optional<Int32> inactive_cversion = {});
 
     void run();
+    void removeLivenessNode(const Joined & current) const;
     void setJoined(JoinedPtr joined_);
     void setReadonly(const String & reason);
 

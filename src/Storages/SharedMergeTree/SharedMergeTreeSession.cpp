@@ -405,6 +405,14 @@ void SharedMergeTreeSession::join(
     auto result = std::make_shared<Joined>();
     result->keeper = keeper;
     result->epoch = table->join(*keeper, owner, record, mode, close ? &*close : nullptr, inactive_cversion);
+    result->table = table;
+
+    /// Otherwise the name would look connected as long as the session of this server lives, and nobody could take it.
+    bool success = false;
+    SCOPE_EXIT_SAFE({
+        if (!success)
+            removeLivenessNode(*result);
+    });
 
     /// The node lives as long as the epoch. A new session does not find the watch, but it always joins again.
     if (!keeper->existsWatch(table->epochPath(epoch), nullptr, task->getWatchCallback()))
@@ -427,7 +435,7 @@ void SharedMergeTreeSession::join(
         table->checkEpoch(result->epoch),
         zkutil::makeSetRequest(table->positionPath(epoch), serializeRecord(position), 0)});
 
-    result->table = std::move(table);
+    success = true;
     setJoined(std::move(result));
     LOG_INFO(log, "Replica {} has joined the table at {} with the epoch {}", identity.replica, identity.table_path, epoch);
 }
@@ -560,13 +568,17 @@ void SharedMergeTreeSession::stop()
     if (!current)
         return;
     setReadonly("The table is shut down");
+    removeLivenessNode(*current);
+}
 
-    /// The session belongs to the whole server and goes on, so `active` does not disappear by itself.
+void SharedMergeTreeSession::removeLivenessNode(const Joined & current) const
+{
+    /// The session belongs to the whole server and goes on, so the node does not disappear by itself.
     try
     {
-        current->keeper->multi({
-            current->table->checkEpoch(current->epoch),
-            zkutil::makeRemoveRequest(current->table->activePath(current->epoch.epoch), -1)});
+        current.keeper->multi({
+            current.table->checkEpoch(current.epoch),
+            zkutil::makeRemoveRequest(current.table->activePath(current.epoch.epoch), -1)});
     }
     catch (const Coordination::Exception & e)
     {
