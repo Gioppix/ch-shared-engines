@@ -1,0 +1,69 @@
+#pragma once
+
+#include <Storages/SharedMergeTree/PartRecord.h>
+
+
+namespace DB::SharedMergeTree
+{
+
+struct Attempt
+{
+    String type;
+    Int64 created = 0;
+    Extensions extensions;
+};
+
+struct Job
+{
+    String type;
+    String uid;
+    String target;
+    VectorWithMemoryTracking<String> inputs;
+    Int64 created = 0;
+    Extensions extensions;
+};
+
+struct VoidRange : BlockRange
+{
+    String partition;
+};
+
+struct CrossTableMove
+{
+    String fence;
+    String incarnation;
+};
+
+struct Mutation
+{
+    String id;
+    String text;
+};
+
+struct LogEntry
+{
+    String type;
+    String epoch;
+    String id;
+    Resolved resolved{};
+    String replica;
+    Int64 created = 0;
+
+    VectorWithMemoryTracking<String> tokens;
+    VectorWithMemoryTracking<VoidRange> void_ranges;
+    std::optional<CrossTableMove> cross;
+    std::optional<String> metadata;
+    std::optional<String> columns;
+    std::optional<Int32> metadata_version;
+    std::optional<Mutation> mutation;
+    VectorWithMemoryTracking<String> forget_mutations;
+    std::optional<String> closed;
+    VectorWithMemoryTracking<RemovedPart> removed;
+    VectorWithMemoryTracking<PartRecord> detached;
+    VectorWithMemoryTracking<AddedPart> added;
+    Extensions extensions;
+};
+
+template <> LogEntry parseRecord<LogEntry>(std::string_view text);
+
+}
