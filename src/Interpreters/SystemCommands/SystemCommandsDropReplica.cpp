@@ -140,7 +140,8 @@ private:
         SharedMergeTreeSession::Location location;
         SharedMergeTreeSession::MemberObservation observed;
         bool exists = false;
-        /// Throws if the server of the replica has come back. Looked at directly before the name is removed.
+        /// Throws if the server of the replica has come back. Ends the wait early, and is the only check if the database is in another
+        /// Keeper cluster than the table. Otherwise the request that removes the name checks the same.
         std::function<void()> check_inactive = {};
     };
     using ReplicasByPath = VectorWithMemoryTracking<ReplicaByPath>;
@@ -419,9 +420,10 @@ void DropReplicaCommands::observeReplicasOfDatabase(
     const TableZnodeInfo::ReplicaMacros macros{.shard = full_replica_name.substr(0, separator), .replica = full_replica_name.substr(separator + 1)};
 
     /// The server can be alive although a table is detached there and does not use its name now.
+    const String active_path = zkutil::joinZooKeeperPath(zookeeper_path, "replicas", full_replica_name) + "/active";
     auto check_inactive = [=]
     {
-        if (zookeeper->exists(zkutil::joinZooKeeperPath(zookeeper_path, "replicas", full_replica_name) + "/active"))
+        if (zookeeper->exists(active_path))
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Replica {} is active, cannot drop it (database path: {})", full_replica_name, zookeeper_path);
     };
     check_inactive();
@@ -435,6 +437,8 @@ void DropReplicaCommands::observeReplicasOfDatabase(
         replicas.push_back(observeReplicaByPath(
             table_name, znode_info->zookeeper_name, znode_info->path, znode_info->replica_name, create.uuid));
         replicas.back().check_inactive = check_inactive;
+        if (znode_info->zookeeper_name == zookeeper_name)
+            replicas.back().observed.must_not_exist = active_path;
     }
 }
 

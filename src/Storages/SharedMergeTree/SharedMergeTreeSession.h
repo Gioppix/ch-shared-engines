@@ -143,6 +143,8 @@ public:
         std::optional<String> epoch;
         /// Of the replica. A name can belong to another table with the same path.
         String table_uuid;
+        /// A node that exists while the server of the replica is alive. Checked in the request that removes the name.
+        std::optional<String> must_not_exist;
         /// Only if the epoch was not closed.
         std::optional<SharedMergeTreeKeeper::Observation> observation;
         Stopwatch since_observation;

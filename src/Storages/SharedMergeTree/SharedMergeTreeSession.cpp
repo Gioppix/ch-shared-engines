@@ -1251,7 +1251,7 @@ bool SharedMergeTreeSession::removeMember(
         FailPointInjection::pauseFailPoint(FailPoints::smt_drop_replica_pause_before_removal);
 
         const auto * author = member.joined ? &member.joined->epoch : nullptr;
-        switch (member.table->removeMember(keeper, replica, *member.epoch, make_entry(), author, member.observation))
+        switch (member.table->removeMember(keeper, replica, *member.epoch, make_entry(), author, member.observation, member.must_not_exist))
         {
             case RemoveResult::Retry:
             case RemoveResult::NotFound:
