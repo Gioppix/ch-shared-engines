@@ -15,12 +15,14 @@ function sql()
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1"
 }
 
+# An `INSERT SELECT` without an order has no deduplication by default.
+values=$(for p in {1..30}; do echo -n "($p, 1)"; done)
 sql "CREATE TABLE t (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '1') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
-sql "INSERT INTO t SELECT number, 1 FROM numbers(30)"
+sql "INSERT INTO t VALUES $values"
 sql "SYSTEM SYNC REPLICA t"
 
 start=$(sql "SELECT now64(6)")
-sql "INSERT INTO t SELECT number, 1 FROM numbers(30)"
+sql "INSERT INTO t VALUES $values"
 end=$(sql "SELECT now64(6)")
 sql "SELECT count() FROM t"
 
