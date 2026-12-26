@@ -109,6 +109,8 @@ private:
     SharedMergeTreeKnownTokens tokens;
     /// Whether `tokens` has all tokens up to the last entry that was applied.
     bool is_complete = false;
+    /// By `wakeup`. Then the tokens are also read if there is no new one.
+    bool is_round_requested = false;
     /// Changes when the tokens are forgotten.
     UInt64 generation = 0;
 

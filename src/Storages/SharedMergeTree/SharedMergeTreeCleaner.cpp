@@ -120,6 +120,10 @@ void SharedMergeTreeCleaner::stop()
 
 void SharedMergeTreeCleaner::wakeup()
 {
+    {
+        std::lock_guard lock(mutex);
+        is_round_requested = true;
+    }
     task->schedule();
 }
 
@@ -376,8 +380,8 @@ bool SharedMergeTreeCleaner::removeOldTokens(const Joined & current)
     bool must_list = false;
     {
         std::lock_guard lock(mutex);
-        /// No insert since this epoch has begun. An idle table keeps its tokens, so they do not have to be read.
-        if (tokens.empty())
+        /// No insert since this epoch has begun. An idle table keeps its tokens, so they do not have to be read, unless somebody asks.
+        if (tokens.empty() && !is_round_requested)
             return true;
         listed_generation = generation;
         must_list = !is_complete;
@@ -395,6 +399,7 @@ bool SharedMergeTreeCleaner::removeOldTokens(const Joined & current)
         for (const auto & node : listed)
             tokens.add(node);
         is_complete = true;
+        is_round_requested = false;
         LOG_DEBUG(log, "Read {} deduplication tokens that were created before", listed.size());
     }
 
