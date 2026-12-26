@@ -86,6 +86,13 @@ wait_for "SELECT count() = 5 FROM some1"
 show_rows some
 show_merges some
 
+echo "-- rows expire while nothing else happens in the table"
+create later "t + INTERVAL 5 SECOND"
+sql "INSERT INTO later1 SELECT 1, number, now() FROM numbers(10)"
+sql "SYSTEM START MERGES later1"
+wait_for "SELECT count() = 0 FROM later1"
+show_merges later
+
 echo "-- a merge that has to read finds out that no row is left. The reply to its commit is lost, and its query is killed. Its objects are deleted later"
 create where "t DELETE WHERE k < 100" ", shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 sql "INSERT INTO where1 SELECT 1, number, now() - INTERVAL 2 DAY FROM numbers(10)"
