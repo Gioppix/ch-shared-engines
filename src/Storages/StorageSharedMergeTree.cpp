@@ -773,6 +773,8 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
             .build();
         part->setUniqueName(directory_name);
         part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
+        /// The file in the part can have an older one, see `SharedMergeTreePartAttempt::makeRecord`.
+        part->setMetadataVersion(record.metadata_version);
         part->modification_time = record.created;
         part->version->loadAndUpdateMetadata();
 

@@ -212,8 +212,10 @@ private:
     /// The partitions in which the commands can change something. The others of `view` get no block number.
     Strings getPartitionsToMutate(
         const SharedMergeTreeKeeper::MutationsView & view, const MutationCommands & commands, const ContextPtr & query_context) const;
-    /// Commits the mutation and returns the number of its log entry.
-    Int64 commitMutation(ReplicatedMergeTreeMutationEntry & mutation, const ContextPtr & query_context, const CheckCancelled & check_cancelled);
+    /// Commits the mutation and returns the number of its log entry. With `schema`, it is the mutation of an `ALTER`, and the same entry
+    /// changes the structure.
+    Int64 commitMutation(
+        ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, const ContextPtr & query_context, const CheckCancelled & check_cancelled);
     /// For `mutations_sync`. Throws if the mutation was killed, or if a part of it has failed on this server.
     void waitForDoneMutation(const String & id, UInt64 mutations_sync, const CheckCancelled & check_cancelled);
     /// A mutation is done if no part and no open block below its numbers is left. Returns true if it has to look again although

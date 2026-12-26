@@ -28,6 +28,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int ABORTED;
+    extern const int CANNOT_ASSIGN_ALTER;
     extern const int KEEPER_EXCEPTION;
     extern const int TABLE_IS_READ_ONLY;
 }
@@ -115,11 +116,11 @@ Strings StorageSharedMergeTree::getPartitionsToMutate(
 }
 
 Int64 StorageSharedMergeTree::commitMutation(
-    ReplicatedMergeTreeMutationEntry & mutation, const ContextPtr & query_context, const CheckCancelled & check_cancelled)
+    ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, const ContextPtr & query_context, const CheckCancelled & check_cancelled)
 {
     /// The interpreter has checked the commands against this one.
     const auto checked_metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ false);
-    Int32 checked_version = checked_metadata->getMetadataVersion();
+    Int32 checked_version = schema ? schema->version - 1 : checked_metadata->getMetadataVersion();
     while (true)
     {
         check_cancelled();
@@ -127,7 +128,7 @@ Int64 StorageSharedMergeTree::commitMutation(
         const auto & table = *joined->table;
 
         const auto metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
-        if (metadata->getMetadataVersion() != checked_version)
+        if (!schema && metadata->getMetadataVersion() != checked_version)
         {
             /// Otherwise a mutation could name a column that was dropped in the meantime, and would never end.
             auto validation_context = Context::createCopy(query_context);
@@ -153,7 +154,13 @@ Int64 StorageSharedMergeTree::commitMutation(
         mutation.block_numbers = commit->blockNumbers();
         mutation.create_time = time(nullptr);
         LogEntry entry;
-        entry.type = "mutation";
+        entry.type = schema ? "alter" : "mutation";
+        if (schema)
+        {
+            entry.metadata = schema->metadata;
+            entry.columns = schema->columns;
+            entry.metadata_version = schema->version;
+        }
         entry.epoch = joined->epoch.epoch;
         entry.id = fence.toString();
         entry.replica = session->getIdentity().replica;
@@ -178,6 +185,8 @@ Int64 StorageSharedMergeTree::commitMutation(
                 case Refused::Reason::Fence:
                     break;
                 case Refused::Reason::Metadata:
+                    if (schema)
+                        throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER, "Another ALTER of the table was faster. Repeat the query");
                     /// The new structure has to be known here before the commands can be checked again.
                     updater->waitForHead(joined, check_cancelled);
                     break;
@@ -224,7 +233,7 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
     /// So every replica, and every retry here, understands the same partitions.
     resolvePartitionIdsOfScopedCommands(mutation.commands, query_context);
 
-    const auto entry = commitMutation(mutation, query_context, check_cancelled);
+    const auto entry = commitMutation(mutation, /*schema=*/ nullptr, query_context, check_cancelled);
     updater->waitForEntry(entry, check_cancelled);
     waitForDoneMutation(mutation.znode_name, query_context->getSettingsRef()[Setting::mutations_sync], check_cancelled);
 }

@@ -44,6 +44,10 @@ public:
     const ByPartition & getByPartition() const { return by_partition; }
     /// Of the ones that belong to an `ALTER`.
     bool hasAlterMutations() const { return alter_mutations != 0; }
+    /// The metadata version of the last `ALTER` that had a mutation, also if the mutation was forgotten. 0 if there was none. A part that
+    /// was written with a lower one and is not in the table yet can never be added: no mutation would convert it.
+    Int32 getAltered() const { return altered; }
+    void setAltered(Int32 altered_) { altered = altered_; }
 
     /// The last mutation that a part with this data version has behind it, and the first one that it has not. 0 if there is none.
     /// The names are those that `DistributedMergePredicate` needs.
@@ -75,6 +79,7 @@ private:
     ByID by_id;
     ByPartition by_partition;
     size_t alter_mutations = 0;
+    Int32 altered = 0;
 };
 
 using SharedMergeTreeMutationsPtr = std::shared_ptr<const SharedMergeTreeMutations>;

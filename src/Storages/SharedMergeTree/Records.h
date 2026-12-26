@@ -169,6 +169,8 @@ struct BlockNumbers
 struct Mutations
 {
     UInt64 next = 0;
+    /// The metadata version of the last `ALTER` that had a mutation. Missing before the first one.
+    std::optional<Int32> altered{};
     Extensions extensions;
 };
 

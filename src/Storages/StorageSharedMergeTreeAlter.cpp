@@ -6,6 +6,7 @@
 #include <Databases/IDatabase.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/MutationsInterpreter.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/ASTSetQuery.h>
 #include <Storages/AlterCommands.h>
@@ -59,6 +60,7 @@ namespace MergeTreeSetting
 
 namespace Setting
 {
+    extern const SettingsBool allow_nondeterministic_mutations;
     extern const SettingsBool allow_suspicious_primary_key;
     extern const SettingsUInt64 alter_sync;
     extern const SettingsBool materialize_ttl_after_modify;
@@ -103,11 +105,6 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands
     {
         if (query_context->getZooKeeperMetadataTransaction())
             throwNotImplemented("ALTER of the structure in a Replicated database");
-        const auto mutation_commands = commands.getMutationCommands(
-            *old_metadata, query_context->getSettingsRef()[Setting::materialize_ttl_after_modify], query_context,
-            /*with_alters=*/ false, (*old_settings)[MergeTreeSetting::share_nested_offsets]);
-        if (!mutation_commands.empty())
-            throwNotImplemented("ALTER that changes existing parts");
     }
 
     auto new_settings = getDefaultSettings();
@@ -254,15 +251,39 @@ void StorageSharedMergeTree::alterSchema(
         .columns = new_metadata->columns.toString(/*include_comments=*/ true),
         .version = old_metadata->getMetadataVersion() + 1};
 
+    /// What has to be done with the parts that exist.
+    ReplicatedMergeTreeMutationEntry mutation;
+    mutation.commands = schema_commands.getMutationCommands(
+        *old_metadata, query_settings[Setting::materialize_ttl_after_modify], query_context,
+        /*with_alters=*/ false, (*settings)[MergeTreeSetting::share_nested_offsets]);
+
     /// For example, `ADD COLUMN IF NOT EXISTS` can have nothing to do.
     std::optional<Int64> entry;
-    if (schema.metadata != old_text.toString() || schema.columns != old_columns)
+    if (schema.metadata != old_text.toString() || schema.columns != old_columns || !mutation.commands.empty())
     {
         /// This is what every replica will do with it. Nobody could apply an entry that cannot be read.
         const auto change = getMetadataWithSchema(schema, old_metadata);
         checkDefinition(change.metadata, *settings);
         checkMetadataDoesNotExceedMaxQuerySize(getStorageID(), change.metadata, query_context);
-        entry = commitAlter(joined, schema, check_cancelled);
+        if (mutation.commands.empty())
+        {
+            entry = commitAlter(joined, schema, check_cancelled);
+        }
+        else
+        {
+            if (!query_settings[Setting::allow_nondeterministic_mutations])
+                if (const auto column = MutationsInterpreter::findNonDeterministicVirtualColumn(
+                        shared_from_this(), mutation.commands, query_context, std::make_shared<StorageInMemoryMetadata>(change.metadata)))
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "The ALTER may rebuild a projection that reads the virtual column '{}', which is not deterministic. "
+                        "See the setting allow_nondeterministic_mutations", *column);
+
+            delayMutationOrThrowIfNeeded(nullptr, query_context);
+            mutation.source_replica = session->getIdentity().replica;
+            mutation.alter_version = schema.version;
+            resolvePartitionIdsOfScopedCommands(mutation.commands, query_context);
+            entry = commitMutation(mutation, &schema, query_context, check_cancelled);
+        }
     }
 
     if (!local_commands.empty())
@@ -291,7 +312,9 @@ void StorageSharedMergeTree::alterSchema(
             definition_written.wait_for(lock, std::chrono::milliseconds(definition_retry_ms));
         }
     }
-    if (alter_sync == 2)
+    if (!mutation.commands.empty())
+        waitForDoneMutation(mutation.znode_name, alter_sync, check_cancelled);
+    else if (alter_sync == 2)
         waitForActiveReplicas(*entry, check_cancelled);
 }
 
@@ -523,8 +546,14 @@ Int32 StorageSharedMergeTree::getMetadataVersionForCommit(
 {
     updater->waitForHead(joined, check_cancelled);
     const auto current = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
-    /// There is no `ALTER` with a mutation yet. So the part is as good as every older one, except that nobody would apply a new TTL
-    /// to it, and rows can have been removed by the old one.
+    /// One number decides, and not the difference of the structures: after `DROP COLUMN c` and `ADD COLUMN c` they are equal, but readers
+    /// apply the mutation of the first one to every part that was written before it. And the mutation itself never reaches this part, because
+    /// its block number is higher.
+    if (written_with.getMetadataVersion() < updater->getMutations()->getAltered())
+        throw Exception(ErrorCodes::METADATA_MISMATCH,
+            "Columns of the table were changed during the insert. Repeat the query");
+    /// Otherwise the part is as good as every older one, except that nobody would apply a new TTL to it, and rows can have been removed by
+    /// the old one.
     if (getTTLs(written_with) != getTTLs(*current))
         throw Exception(ErrorCodes::METADATA_MISMATCH,
             "The TTL of the table was changed during the insert. Repeat the query");

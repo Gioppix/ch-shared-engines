@@ -32,7 +32,10 @@ void SharedMergeTreeMutations::add(EntryPtr entry)
     for (const auto & [partition, version] : entry->block_numbers)
         by_partition[partition].emplace(version, entry);
     if (entry->isAlterMutation())
+    {
         ++alter_mutations;
+        altered = std::max(altered, entry->alter_version);
+    }
     by_id.emplace(id, std::move(entry));
 }
 

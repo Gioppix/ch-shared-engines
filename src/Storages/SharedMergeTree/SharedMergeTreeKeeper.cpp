@@ -1583,19 +1583,34 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(const 
 {
     if (!entry.mutation || entry.mutation->id != mutation_id)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an entry with the mutation {} for {}", mutation_id, fence);
+    const bool is_alter = entry.type == "alter";
+    if (is_alter && entry.metadata_version != metadata_version + 1)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The ALTER with the mutation {} does not follow the metadata version {}", mutation_id, metadata_version);
+    if (is_alter)
+        next.altered = entry.metadata_version;
 
-    const auto path = zkutil::parentZooKeeperPath(marker) + "/mutations";
+    const auto table = zkutil::parentZooKeeperPath(marker);
+    const auto path = table + "/mutations";
     Requests extra{makeSetRequest(path, serializeRecord(next), version)};
     persistent(extra, joinZooKeeperPath(path, mutation_id), entry.mutation->text);
     const size_t first_block_fence = extra.size();
     for (const auto & block_fence : block_fences)
         extra.emplace_back(makeRemoveRequest(block_fence, -1));
+    const size_t metadata_index = extra.size();
+    if (is_alter)
+    {
+        extra.emplace_back(makeSetRequest(table + "/metadata", *entry.metadata, metadata_version));
+        extra.emplace_back(makeSetRequest(table + "/columns", *entry.columns, -1));
+    }
 
-    auto result = Commit::send(entry, std::move(floor_), extra, nullptr, metadata_version);
+    /// The `set` checks the version already, and after it the version is another one.
+    auto result = Commit::send(entry, std::move(floor_), extra, nullptr, is_alter ? std::nullopt : std::optional(metadata_version));
     if (auto * refused = std::get_if<Refused>(&result); refused && refused->extra_index)
     {
         if (*refused->extra_index == 0)
             refused->reason = Refused::Reason::Mutations;
+        else if (*refused->extra_index >= metadata_index)
+            refused->reason = Refused::Reason::Metadata;
         else if (*refused->extra_index >= first_block_fence)
             refused->reason = Refused::Reason::Fence;
     }

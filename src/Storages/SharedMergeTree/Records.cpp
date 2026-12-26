@@ -278,6 +278,8 @@ template <> struct Codec<Mutations>
     {
         io.field("next", r.next);
         require(r.next < 10'000'000'000ULL, "next");
+        io.optional("altered", r.altered);
+        require(!r.altered || *r.altered > 0, "altered");
     }
 };
 

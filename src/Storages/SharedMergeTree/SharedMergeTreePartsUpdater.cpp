@@ -205,7 +205,8 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
         zkutil::makeListRequest(table.detachedPath()),
         zkutil::makeListRequest(table.mutationsPath()),
         zkutil::makeGetRequest(table.metadataPath()),
-        zkutil::makeGetRequest(table.columnsPath())});
+        zkutil::makeGetRequest(table.columnsPath()),
+        zkutil::makeGetRequest(table.mutationsPath())});
     auto get_names = [&](size_t i) -> const auto & { return dynamic_cast<const Coordination::ListResponse &>(*responses.at(i)).names; };
     auto get_node = [&](size_t i) -> const auto & { return dynamic_cast<const Coordination::GetResponse &>(*responses.at(i)); };
     if (!get_names(2).empty())
@@ -215,6 +216,7 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
 
     LoadedState state;
     state.schema = {get_node(4).data, get_node(5).data, get_node(4).stat.version};
+    state.mutations.setAltered(parseRecord<SharedMergeTree::Mutations>(get_node(6).data).altered.value_or(0));
     for (const auto & name : get_names(1))
         state.position = std::max(state.position, SharedMergeTreeKeeper::parseLogName(name));
     state.last_entry_id = parseRecord<LogEntry>(joined_.keeper->get(table.logPath(state.position))).id;
@@ -638,7 +640,8 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
     if (entry.mutation || !entry.forget_mutations.empty())
     {
         new_mutations = std::make_shared<SharedMergeTreeMutations>(*getMutations());
-        if (entry.mutation)
+        /// The mutation of an `ALTER` is there already if the rest of the entry has failed before.
+        if (entry.mutation && !new_mutations->getEntries().contains(entry.mutation->id))
             new_mutations->add(SharedMergeTreeMutations::parse(*entry.mutation));
         for (const auto & id : entry.forget_mutations)
             new_mutations->forget(id);
@@ -650,6 +653,13 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
         number, entry.type, entry.replica, added.size(), removed.size());
     if (entry.type == "alter")
     {
+        /// Before the structure. A query that knows a renamed column, but not the mutation, would read defaults from the old parts. The
+        /// other way round, it ignores the mutation, because that is newer than its structure.
+        if (new_mutations)
+        {
+            std::lock_guard lock(mutations_mutex);
+            mutations = new_mutations;
+        }
         storage.applySchema({*entry.metadata, *entry.columns, *entry.metadata_version}, /*is_new=*/ true);
         /// A statement can wait until all replicas have applied it.
         next_position_write = 0;

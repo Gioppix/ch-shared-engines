@@ -537,7 +537,8 @@ public:
             return numbers;
         }
 
-        /// The entry contains the mutation with its id.
+        /// The entry contains the mutation with its id. If it is the one of an `ALTER`, this also replaces the structure of the table.
+        /// `metadata_version` is the version that the table has to have before.
         CommitResult send(const SharedMergeTree::LogEntry & entry, Floor floor_, Int32 metadata_version);
 
     private:
