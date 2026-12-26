@@ -246,7 +246,7 @@ A `uid` has one life. `DETACH` and `ATTACH` create a new uid that refers to the 
 - **Token exists.** Read the token and `block_numbers/<partition>` in one multi-read. Same uid: it is our own commit. Block number inside a void range: the token is void, and the retry replaces it, checking the `czxid` of the token and the version of `block_numbers/<partition>`. Otherwise the block is a duplicate and the insert succeeds without adding rows. Before it returns, the replica applies the log to the head in the session that read the token. This includes the entry of the original insert, so a following query on this node sees its rows. A cache may suggest a duplicate, but only Keeper decides.
 - **Async inserts** carry one token for each source insert. On a conflict only the duplicate rows are filtered and the part is written again, as in `ReplicatedMergeTree`.
 - **Metadata changed.** Apply the log up to the change, then retry. If the change affects how the block is written, the insert throws a retryable exception.
-- **Committed, but the replica cannot catch up**, for example because an earlier part cannot be opened. The commit stays, and nothing is rolled back. After the time limit of the insert the client gets `UNKNOWN_STATUS_OF_INSERT` with a message that says the data is committed. A retry with the same token is a duplicate and safe.
+- **Committed, but the replica cannot catch up**, for example because an earlier part cannot be opened. The commit stays, and nothing is rolled back. After the time limit of the insert the client gets `UNKNOWN_STATUS_OF_INSERT` with a message that says the data is committed. The message advises a retry only if deduplication is on, and names its limits: the retry is recognized as a duplicate while the token is kept (by default the last 10,000 tokens and one hour). Later it would insert the rows again.
 - **Quorum.** The commit is durable without any other replica, so `insert_quorum` is satisfied by the commit itself.
 
 ### Void ranges
@@ -315,7 +315,7 @@ A replica reads entries after its position in batches with multi-read until `ZNO
 All in one session. If the session changes, start again.
 
 1. **One multi:** check `table-<incarnation>` and the version of `format`, raise the version of `epochs`, create `epochs/<e>` with `active` and a conservative `position`, and create or take over `replicas/<replica>`. A taken over replica name closes its earlier epoch in the same multi. So a join either comes before a `DROP TABLE` or a new format, and is seen by it, or fails.
-2. Read `parts`, `log`, `mutations`, `metadata` and `epochs/<e>` in one multi-read. Keeper executes the reads of a multi-read under one lock, so they show one state.
+2. Read `parts`, `detached`, `log`, `mutations`, `metadata` and `epochs/<e>` in one multi-read. Keeper executes the reads of a multi-read under one lock, so they show one state.
 3. Read the records in batches and mount the parts.
 4. Apply the log to the head.
 5. Serve queries when every part that was listed but gone in step 3 is explained by an applied entry, and the epoch is still open.
@@ -382,7 +382,7 @@ A `retired` node is checked again later. When its last reference is gone, its ui
 
 **Deleting carefully.** A bulk delete can report success and still fail for single keys, so each key is checked before its record goes. Incomplete listings delete nothing. A table deletes at most a set number of objects for each period, and an unusual volume raises an alert. The runbook recommends bucket versioning with a short retention, as a net under bugs of the engine itself.
 
-**Cost of positions.** A replica writes its position node, at most once in each period with jitter, if entries wait for cleaning and its answer changed, **or if it discarded an attempt since its last write**. The second reason matters on an idle table: otherwise the mark never passes the discarded attempt, and a late `PUT` of it is never final. An idle table without discards causes no writes.
+**Cost of positions.** A replica writes its position node, at most once in each period with jitter, if entries wait for cleaning and its answer changed, **or if a discard is pending**. For each kind, the replica remembers the highest counter it discarded, until a position write or log entry with a mark **above** that counter is confirmed. While it is pending, each progress of the mark is a reason to write. One write is not always enough: if attempt 1 is discarded while attempt 0 is still open, the mark stays at 0 and passes 1 only after 0 is resolved. Without this, a late `PUT` of attempt 1 on an idle table would never become final. An idle table without a pending discard causes no writes.
 
 ### Slow replicas
 
@@ -415,8 +415,8 @@ A uid is **final** if its epoch is closed or its counter is below the mark of it
 
 1. `LIST` a batch of keys under the prefix of the incarnation. Only the uids of this batch are candidates.
 2. In one session: `sync`, then read `epochs` with all marks. A candidate whose epoch has no node belongs to a closed epoch, because the node of an epoch is created before its first key is written.
-3. Apply the log to the head. The state now contains every commit of every final candidate, as a live or as a detached part.
-4. List `log`, then `retired`. Records only move from live or detached to the log and then to `retired`, so a final candidate that is in none of these places has no owner, now and forever.
+3. Apply the log to the head. The live set now contains every live part of every final candidate.
+4. List `detached`, then `log`, then `retired`. All three are read from Keeper here and never taken from memory, because a detached part can be older than the join of this replica. Records only move from live or detached to the log and then to `retired`, so a final candidate that is in none of these places has no owner, now and forever. If one of the lists cannot be read, nothing is deleted.
 5. Read `T/table-<incarnation>` in the same session. If it still exists, delete the final candidates without an owner. If not, stop: a `DROP TABLE` may have removed records that step 4 did not see, and its own cleanup, which consults `<root>/refs`, takes over.
 
 With the owners read first, a replica could join afterwards, insert and acknowledge. Its key would then be listed, but its epoch and its part would be missing from the older view.
@@ -447,7 +447,7 @@ Counts from the design, for one partition and a packed part. To be verified by c
 | Insert | 1 `PUT` (multipart when large) | 2 writes, of which 1 after the upload |
 | New part on another replica | 1 `GET` | 1 notification, 1 read, 1 `exists` with a new watch |
 | Merge | reads of the sources, 1 `PUT` | 1 assignment, 1 commit |
-| Position of a replica | 0 | at most 1 write for each period, only if entries wait for cleaning |
+| Position of a replica | 0 | at most 1 write for each period, only if entries wait for cleaning or a discard is pending |
 | Cleaning cycle | bulk deletes, 1 `GET` with recovery | 1 write, and 1 multi for each group of entries |
 | Recovery, for each period with commits | 1 `PUT`, 1 `GET` | 1 write |
 | Sweep, once a day | 1 `LIST` for each 1,000 objects | a few reads |
@@ -679,7 +679,7 @@ Steps 1 and 2 above also protect against a Keeper that was believed lost and com
 
 A crash in between leaves the claim and `recovering-<...>`. The same statement continues from there on any server. If the new Keeper is lost too before step 7, `claim-2` is allowed only when the operator names the failed incarnation.
 
-The other replicas then join as usual. The blobs of the old incarnation are not deleted, because the engine never deletes blobs of an incarnation that is neither in `<root>/tables` nor in `<root>/dropped`. When the operator has looked at the unconfirmed parts, a `SYSTEM` statement moves the old incarnation to `<root>/dropped`. It refuses while another table that is not yet recovered refers to those blobs.
+The other replicas then join as usual. The blobs of the old incarnation are not deleted, because the engine never deletes blobs of an incarnation that is neither in `<root>/tables` nor in `<root>/dropped`. When the operator has looked at the unconfirmed parts, a `SYSTEM` statement adds the old incarnation to `<root>/dropped` with the key `successor`. It refuses while another table that is not yet recovered refers to those blobs.
 
 ### Protection against silent mistakes
 
@@ -801,8 +801,12 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `T/table-<incarnation>`, and `T/dropping-<incarnation>` with the same content | `incarnation`, `root` (the path of `<root>`), `root id`, `shards` |
 | `<root>/tables/<incarnation>`, `<root>/dropped/<incarnation>` | see above |
 | object `recovery/<incarnation>/table` | `incarnation`, `T`, `root`, `root id`, `shards`, `created` |
+| object `recovery/<incarnation>/claim-<n>` | `successor` (the new incarnation), `root id` (of the new root) |
+| `<root>/dropped/<incarnation>` after the release of a recovered table | as above, and `successor` |
 
 An audit compares them: `incarnation` equals the one in the path or key, and `T`, `root`, `root id` and `shards` are equal wherever they occur. Any difference is an error, because it means that two tables or two Keepers use the same place.
+
+There is one exception. After a recovery, the operator releases the old incarnation, and it is then listed under `dropped` of the **new** root. That entry has the key `successor` and keeps the old `root id`. The audit then requires that this `root id` equals the one in the old `table` object, that a claim which is not aborted names the same `successor` and the id of the current root, and that the successor is or was a table of this root. Without `successor`, strict equality applies.
 
 **What must exist**, for an audit with no traffic: each blob of a live, detached or retired record and of a removal in the log, except uids listed in `T/cleaning`, whose blobs may be missing; a reference for each `dep` of those records; a referrer for each reference. A node that disappears while the audit reads means that the audit has to start again.
 
