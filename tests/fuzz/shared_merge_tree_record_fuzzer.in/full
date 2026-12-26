@@ -1,0 +1,14 @@
+Eformat version: 1
+uid: 0123456789abcdef0123456789abcdef-i1
+name: all_1_1_0
+rows: 10
+bytes: 100
+uncompressed bytes: 200
+metadata version: 0
+checksum: 0123456789ABCDEF0123456789ABCDEF
+created: 1
+storage: full
+head: 0	0
+own blobs: 2
+manifest: 05/01230123012301230123012301230123/0123456789abcdef0123456789abcdef/i1/1	195
+own bytes: 295
