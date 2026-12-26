@@ -336,6 +336,13 @@ After a restart in the middle of a `DROP TABLE`, the process does not know its e
 1. **The multi of the last replica** also removes the nodes `replicas` and `epochs`, replaces `table-<incarnation>` with `dropping-<incarnation>`, and moves `<root>/tables/<incarnation>` to `<root>/dropped/<incarnation>`. From here on no replica can join, since a join creates nodes under both. No epoch is open, not even one of an earlier process that lost its connection, and no other table can clone a part.
 2. **Release references to other tables.** For each record in `parts`, `detached`, `retired` and the log: one multi removes `refs/<d>/<uid>` for its `deps` together with the record. Many records share a multi. This is safe at once, because no epoch is open that could read them.
 3. **Remove the rest of `T`.** The last multi removes `dropping-<incarnation>` and `T`. `DROP TABLE ... SYNC` returns after this step. If the process stops before that, whoever comes next goes on: a repeated `DROP TABLE`, a cleaner, or `CREATE` at the same path, which finishes steps 2 and 3 itself instead of only waiting. This is safe for several processes at once, and it deletes no blob.
+
+   **Rules for removing the tree**, for the first process and for everybody who goes on:
+
+   - `dropping-<incarnation>` and `format` stay until the last multi. So whoever goes on can see the version and the features first. It throws if it does not know one of them.
+   - The nodes are listed and removed in batches of limited size. Every multi checks `dropping-<incarnation>`. There is no recursive removal.
+   - A record is read before it is removed, and its references go in the same multi. Until M8, a record with `dep` cannot exist, so finding one throws, and nothing of it is removed.
+   - The last multi removes `format`, `dropping-<incarnation>` and `T`. Keeper refuses it if anything else is left.
 4. **Delete blobs in the background**, from `<root>/dropped/<incarnation>` alone: `LIST` the prefix of the incarnation and delete each uid without children in `<root>/refs/<uid>`. Uids that another table still uses stay until their last reference is gone. The node is removed when no blob is left and the quiet period of section 10 has passed.
 
 Every multi in steps 2 and 3 checks `dropping-<incarnation>`, so a delayed one cannot touch a new table at the same path. After a crash, any server that uses the same `<root>` continues from `<root>/dropped`.
@@ -368,7 +375,7 @@ So one unreadable part costs the queries that need it, and nothing else.
 
 | `T` | Meaning |
 |---|---|
-| does not exist, or has no children at all | the path is free. Somebody may have created the node as an ancestor or by hand. `CREATE` then requires in its multi that `T` is still the same node (`czxid`, `cversion`) without children |
+| does not exist, or has no children at all | the path is free. Somebody may have created the node as an ancestor or by hand. It must be persistent and its data empty, otherwise it belongs to something else, and `CREATE` throws, because `DROP TABLE` would remove it one day. The multi of `CREATE` requires that `T` is still the same node (`CheckStat` on `czxid`, `version` and `cversion`) |
 | exactly one `table-<incarnation>` | a table. Read marker, `format`, registry entry and `metadata` in one multi-read, compare the identity records (section 20), then join |
 | exactly one `dropping-<incarnation>` | a table that is being dropped, see above |
 | `recovering-<...>` or `abandoning-<...>` | reserved for recovery. A server that does not support recovery throws and changes nothing |
@@ -377,7 +384,8 @@ So one unreadable part costs the queries that need it, and nothing else.
 **Paths must not overlap.** All of these are refused with `BAD_ARGUMENTS` at `CREATE`:
 
 - `T` is `<root>`, inside it, or an ancestor of it.
-- `T` is inside another table. For each ancestor `A` of `T`, one multi-read checks that `A/format` does not exist. The opposite case, a table that would contain an existing one, is found by the table above, since `T` has children but no marker.
+- `T` is inside another table. The multi that creates the table contains `CheckNotExists` for `A/format` of **every ancestor** `A`, and also creates the ancestors that are missing. Checking or creating them beforehand would leave time for another `CREATE` at `A`. The opposite case, a table that would contain an existing one, is found by the table above, since `T` has children but no marker, and by comparing `cversion` if both are created at the same time.
+- A component of `T` is called `format`. Its parent would look like a table.
 
 `<root>` is in the same Keeper as `T`, also for auxiliary Keepers (`name:/path`). Each Keeper has its own `<root>` with its own `root id`.
 
