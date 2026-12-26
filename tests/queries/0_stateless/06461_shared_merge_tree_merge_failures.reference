@@ -3,6 +3,16 @@ r1	3	6	['1_0_2_1']
 r2	3	6	['1_0_2_1']
 merges	1	1
 jobs	0
+-- the same, and while the part gets its second job, another job is assigned in the partition
+r1	3	6	['7_0_2_1']
+r2	3	6	['7_0_2_1']
+merges	1	1
+jobs	0
+-- another job is assigned while the parts are selected
+r1	3	6	['8_0_2_1']
+r2	3	6	['8_0_2_1']
+merges	1	1
+jobs	0
 -- the reply is lost, so the merge is not repeated
 r1	3	6	['2_0_2_1']
 r2	3	6	['2_0_2_1']

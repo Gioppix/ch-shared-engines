@@ -80,6 +80,7 @@ namespace MergeTreeSetting
 
 namespace FailPoints
 {
+    extern const char smt_assign_job_conflict[];
     extern const char smt_lose_part_object[];
     extern const char smt_open_part_fail[];
     extern const char smt_write_part_object_twice[];
@@ -713,6 +714,7 @@ std::unique_ptr<SharedMergeTreeJobs::Assignment> StorageSharedMergeTree::tryAssi
     const MergeCandidates & candidates, const String & partition_id, const Job & job) const
 {
     const auto & joined = *candidates.joined;
+    fiu_do_on(FailPoints::smt_assign_job_conflict, { joined.keeper->set(joined.table->jobsPath(partition_id), "", -1); });
     return SharedMergeTreeJobs(joined.table).tryAssign(
         joined.keeper, joined.epoch, candidates.predicate->getPartition(partition_id), session->makeFence(joined), job);
 }
@@ -786,43 +788,47 @@ std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSha
     res.job.target = res.future_part->name;
     res.job.created = time(nullptr);
     res.assignment = tryAssign(candidates, partition_id, res.job);
-    if (!res.assignment)
-        return std::unexpected(SelectMergeFailure{
-            .reason = SelectMergeFailure::Reason::CANNOT_SELECT,
-            .explanation = PreformattedMessage::create("Another merge was assigned in the partition {} at the same time", partition_id)});
     return res;
 }
 
 bool StorageSharedMergeTree::tryAssignAgain(SharedMergeTreeMergeTask::Selected & selected, const CheckCancelled & check_cancelled) const
 {
-    /// The part belongs to its epoch.
-    const auto joined = session->tryGetJoined();
-    if (!joined || joined.get() != &selected.attempt->getJoined())
-        return false;
-
     const auto partition_id = selected.future_part->part_info.getPartitionId();
-    const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled);
-
-    MergeTreeDataPartsVector parts;
-    for (const auto & state : candidates.snapshot->parts)
+    while (true)
     {
-        if (parts.size() == selected.removed.size() || state.record->uid != selected.removed[parts.size()].uid)
-            continue;
-        if (!state.part || !candidates.predicate->canUsePartInMerges(state.record->name, state.info))
+        /// The part belongs to its epoch.
+        const auto joined = session->tryGetJoined();
+        if (!joined || joined.get() != &selected.attempt->getJoined())
             return false;
-        parts.push_back(state.part);
+
+        const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled);
+
+        MergeTreeDataPartsVector parts;
+        for (const auto & state : candidates.snapshot->parts)
+        {
+            if (parts.size() == selected.removed.size() || state.record->uid != selected.removed[parts.size()].uid)
+                continue;
+            if (!state.part || !candidates.predicate->canUsePartInMerges(state.record->name, state.info))
+                return false;
+            parts.push_back(state.part);
+        }
+        if (parts.size() != selected.removed.size())
+            return false;
+
+        const auto ranges = constructPartsRanges({std::move(parts)}, candidates.metadata_snapshot, getStoragePolicy(), time(nullptr));
+        const auto & range = ranges.at(0);
+        for (size_t i = 1; i < range.size(); ++i)
+            if (!candidates.predicate->canMergeParts(range[i - 1], range[i]))
+                return false;
+
+        selected.assignment = tryAssign(candidates, partition_id, selected.job);
+        if (selected.assignment)
+            return true;
+
+        /// Another job was assigned in the partition at the same moment. That does not mean that it has taken these sources, so look
+        /// again and do not throw the finished part away.
+        check_cancelled();
     }
-    if (parts.size() != selected.removed.size())
-        return false;
-
-    const auto ranges = constructPartsRanges({std::move(parts)}, candidates.metadata_snapshot, getStoragePolicy(), time(nullptr));
-    const auto & range = ranges.at(0);
-    for (size_t i = 1; i < range.size(); ++i)
-        if (!candidates.predicate->canMergeParts(range[i - 1], range[i]))
-            return false;
-
-    selected.assignment = tryAssign(candidates, partition_id, selected.job);
-    return selected.assignment != nullptr;
 }
 
 void StorageSharedMergeTree::stopMerges(const std::function<bool(const SharedMergeTreeMergeTask &)> & predicate) noexcept
@@ -914,6 +920,12 @@ bool StorageSharedMergeTree::optimize(
     updater->getOpenedParts(check_cancelled, partition_id);
 
     auto selected = selectPartitionMerge(partition_id, check_cancelled);
+    /// Another job was assigned in the partition at the same moment. If it has taken these parts, the next look says so.
+    while (selected && !selected->assignment)
+    {
+        check_cancelled();
+        selected = selectPartitionMerge(partition_id, check_cancelled);
+    }
     if (!selected)
         return cannot_optimize(selected.error().explanation.text);
 

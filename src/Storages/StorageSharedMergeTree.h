@@ -184,7 +184,8 @@ private:
     /// Larger merges need parts with full storage, which this version cannot write. A packed part is written to a temporary file
     /// first, so without the limit one statement could fill the local disk.
     UInt64 getMaxSourceBytesForMerge() const;
-    /// Assigns a merge of all parts of the partition to this replica.
+    /// Assigns a merge of all parts of the partition to this replica. The result has no assignment if another job was assigned in
+    /// the partition at the same moment. Then the parts have to be selected again.
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectPartitionMerge(
         const String & partition_id, const CheckCancelled & check_cancelled);
     /// A new job for a merge that is finished, but whose commit is proven absent. Returns false if its inputs are not free.

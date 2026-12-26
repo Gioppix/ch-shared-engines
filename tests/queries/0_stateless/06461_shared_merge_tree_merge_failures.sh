@@ -19,7 +19,7 @@ function sql()
 
 function disable_failpoints()
 {
-    for name in smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op smt_merge_pause_before_commit smt_merge_resolve_fail; do
+    for name in smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op smt_merge_pause_before_commit smt_merge_resolve_fail smt_assign_job_conflict; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -96,6 +96,22 @@ insert 1
 sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_before_op"
 sql "OPTIMIZE TABLE r1 PARTITION 1 SETTINGS optimize_throw_if_noop = 1"
 show 1
+
+echo "-- the same, and while the part gets its second job, another job is assigned in the partition"
+insert 7
+start_paused_merge 7
+sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_before_op"
+sql "SYSTEM ENABLE FAILPOINT smt_assign_job_conflict"
+sql "SYSTEM NOTIFY FAILPOINT smt_merge_pause_before_commit"
+wait
+cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
+sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
+show 7
+echo "-- another job is assigned while the parts are selected"
+insert 8
+sql "SYSTEM ENABLE FAILPOINT smt_assign_job_conflict"
+sql "OPTIMIZE TABLE r1 PARTITION 8 SETTINGS optimize_throw_if_noop = 1"
+show 8
 
 echo "-- the reply is lost, so the merge is not repeated"
 insert 2
