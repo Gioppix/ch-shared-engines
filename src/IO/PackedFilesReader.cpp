@@ -26,15 +26,55 @@ PackedFilesReader::PackedFilesReader(
 {
 }
 
+namespace
+{
+
+/// Comes after the first bytes of an archive if they must have the whole index.
+class EndOfExactHead final : public ReadBuffer
+{
+public:
+    EndOfExactHead(const String & data_file_name_, size_t head_size_)
+        : ReadBuffer(nullptr, 0)
+        , data_file_name(data_file_name_)
+        , head_size(head_size_)
+    {
+    }
+
+private:
+    bool nextImpl() override
+    {
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The index of the packed archive {} does not end in its first {} bytes", data_file_name, head_size);
+    }
+
+    const String data_file_name;
+    const size_t head_size;
+};
+
+}
+
 static PackedFilesIO::Index readIndexFromHead(
-    const DiskPtr & disk, const String & data_file_name, const ReadSettings & read_settings, const PackedFilesHead & head, bool is_exact)
+    const DiskPtr & disk,
+    const String & data_file_name,
+    size_t archive_size,
+    const ReadSettings & read_settings,
+    const PackedFilesHead & head,
+    bool is_exact)
 {
     const size_t head_size = head.getData().size();
-    const size_t archive_size = disk->getFileSize(data_file_name);
+    if (head_size > archive_size)
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The packed archive {} has {} bytes, but its first {} bytes are expected", data_file_name, archive_size, head_size);
 
     ReadBufferFromMemory in_memory(head.getData());
     PackedFilesIO::Index index;
-    if (is_exact || head_size >= archive_size)
+    if (is_exact)
+    {
+        EndOfExactHead end(data_file_name, head_size);
+        ConcatReadBuffer in(in_memory, end);
+        index = PackedFilesReader::readIndex(in);
+    }
+    else if (head_size == archive_size)
     {
         index = PackedFilesReader::readIndex(in_memory);
     }
@@ -66,10 +106,11 @@ static PackedFilesIO::Index readIndexFromHead(
 PackedFilesReader::PackedFilesReader(
     const DiskPtr & disk,
     const String & data_file_name,
+    size_t archive_size,
     const ReadSettings & read_settings,
     PackedFilesHeadPtr head_,
     bool is_exact)
-    : index(readIndexFromHead(disk, data_file_name, read_settings, *head_, is_exact))
+    : index(readIndexFromHead(disk, data_file_name, archive_size, read_settings, *head_, is_exact))
     , head(std::move(head_))
 {
 }

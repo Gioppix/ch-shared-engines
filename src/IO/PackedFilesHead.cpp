@@ -6,6 +6,11 @@
 #include <IO/ReadBufferFromMemory.h>
 #include <Common/ServerOwnedMemory.h>
 
+namespace CurrentMetrics
+{
+    extern const Metric PackedPartHeadBytes;
+}
+
 namespace DB
 {
 
@@ -16,6 +21,7 @@ namespace ErrorCodes
 
 PackedFilesHead::PackedFilesHead(StringWithMemoryTracking data_)
     : data(std::move(data_))
+    , metric_increment(CurrentMetrics::PackedPartHeadBytes, data.size())
 {
 }
 

@@ -755,13 +755,13 @@ void DataPartStorageOnDiskPacked::resetReader(const ReadSettings & read_settings
         return;
     }
 
+    const size_t archive_size = disk->getFileSize(data_path);
     auto new_head = known_head.data;
     if (!new_head)
     {
         size_t size = known_head.exact_size.value_or(known_head.size_to_try);
         if (!is_exact)
         {
-            const size_t archive_size = disk->getFileSize(data_path);
             size = std::min(size, archive_size);
 
             /// The whole small part takes about as long as its head, and with a filesystem cache the first query then
@@ -773,7 +773,7 @@ void DataPartStorageOnDiskPacked::resetReader(const ReadSettings & read_settings
         new_head = PackedFilesHead::read(disk, data_path, read_settings, size);
     }
 
-    reader.set(std::make_unique<const PackedFilesReader>(disk, data_path, read_settings, std::move(new_head), is_exact));
+    reader.set(std::make_unique<const PackedFilesReader>(disk, data_path, archive_size, read_settings, std::move(new_head), is_exact));
 }
 
 void DataPartStorageOnDiskPacked::releaseHead()

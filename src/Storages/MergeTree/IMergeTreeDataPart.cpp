@@ -91,7 +91,6 @@
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/escapeForFileName.h>
 #include <Common/logger_useful.h>
-#include <Common/typeid_cast.h>
 #include <Common/quoteString.h>
 #include <Common/thread_local_rng.h>
 
@@ -1987,6 +1986,15 @@ void IMergeTreeDataPart::setEstimates(const Estimates & new_estimates)
     estimates_complete = true;
 }
 
+/// The beginning of a packed archive stays in memory from opening the part until its metadata is loaded, see `PackedPartHead`.
+/// Whatever opens an existing part and keeps it has to call this, also if it does not load all metadata.
+/// The metric `PackedPartHeadBytes` shows if a part was forgotten.
+static void releasePackedPartHead(IMergeTreeDataPart & part)
+{
+    if (auto * packed_storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&part.getDataPartStorage()))
+        packed_storage->releaseHead();
+}
+
 void IMergeTreeDataPart::loadColumnsChecksumsIndexes(bool require_columns_checksums, bool check_consistency, bool load_metadata_version)
 {
     /// Memory should not be limited during ATTACH TABLE query.
@@ -1995,10 +2003,7 @@ void IMergeTreeDataPart::loadColumnsChecksumsIndexes(bool require_columns_checks
     ServerOwnedMemoryScope temporarily_disable_memory_tracker;
 
     /// All small files are read below. Projections have archives and heads of their own.
-    SCOPE_EXIT({
-        if (auto * packed_storage = typeid_cast<DataPartStorageOnDiskPacked *>(&getDataPartStorage()))
-            packed_storage->releaseHead();
-    });
+    SCOPE_EXIT({ releasePackedPartHead(*this); });
 
     /// Long-lived per-part metadata (columns substreams, checksums, index granularity, patch part
     /// index, primary index, per-column sizes, partition / minmax index, TTL infos, projections)
@@ -2216,6 +2221,9 @@ void IMergeTreeDataPart::loadProjections(
 
                 try
                 {
+                    /// For the metadata alone, and for an exception before the metadata is loaded.
+                    SCOPE_EXIT({ releasePackedPartHead(*part); });
+
                     part->modification_time = part->getDataPartStorage().getLastModified().epochTime();
 
                     if (only_metadata)
@@ -2998,6 +3006,9 @@ void IMergeTreeDataPart::loadChecksums(bool require)
 
 void IMergeTreeDataPart::loadRowsCountFileForUnexpectedPart()
 {
+    /// Nothing else is read from an unexpected part, and all of them are in memory at once.
+    SCOPE_EXIT({ releasePackedPartHead(*this); });
+
     if (storage.format_version >= MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING || part_type == Type::Compact || parent_part)
     {
         if (auto buf = readFileIfExists("count.txt"))

@@ -8,6 +8,7 @@ DROP TABLE IF EXISTS t_head;
 DROP TABLE IF EXISTS t_separate;
 DROP TABLE IF EXISTS t_long_index;
 DROP TABLE IF EXISTS t_cached;
+DROP TABLE IF EXISTS t_cached_small;
 
 -- Settings that change the files of a part or when they are read are fixed, because the test runner randomizes them.
 CREATE TABLE t_head (k UInt64, d Date, s String, PROJECTION p (SELECT s, count() GROUP BY s))
@@ -58,6 +59,19 @@ DETACH TABLE t_cached;
 ATTACH TABLE t_cached SETTINGS log_comment = 'packed_part_head: cached';
 SELECT count(), sum(length(s)) FROM t_cached;
 
+-- About 500 KiB. Such a part is read as a whole if there is a filesystem cache, so the query finds it there. Other tests cannot
+-- evict it, because the cache belongs to this test.
+SET enable_filesystem_cache = 1, read_from_filesystem_cache_if_exists_otherwise_bypass_cache = 0;
+CREATE TABLE t_cached_small (k UInt64, s String) ENGINE = MergeTree ORDER BY k
+SETTINGS disk = disk(type = cache, name = '06446_packed_part_head', disk = 's3_disk', path = '06446_packed_part_head/', max_size = '256Mi'),
+    min_bytes_for_full_part_storage = '1T', min_bytes_for_wide_part = '1T',
+    primary_key_lazy_load = 1, prewarm_mark_cache = 0, prewarm_primary_key_cache = 0, use_primary_key_cache = 0,
+    packed_part_head_size = 65536;
+INSERT INTO t_cached_small SELECT number, randomString(1024) FROM numbers(500) SETTINGS enable_filesystem_cache_on_write_operations = 0;
+DETACH TABLE t_cached_small;
+ATTACH TABLE t_cached_small SETTINGS log_comment = 'packed_part_head: cached small';
+SELECT count(), sum(length(s)) FROM t_cached_small SETTINGS log_comment = 'packed_part_head: cached small, query';
+
 SYSTEM FLUSH LOGS query_log;
 
 -- Three parts with a projection each, and the version of the format of the table.
@@ -70,7 +84,14 @@ FROM system.query_log WHERE current_database = currentDatabase() AND type = 'Que
 SELECT 'a cached disk downloads only the head', ProfileEvents['S3GetObject'] <= 2, ProfileEvents['ReadBufferFromS3Bytes'] <= 65536 + 1
 FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment = 'packed_part_head: cached';
 
+SELECT 'a cached disk downloads a small part as a whole', ProfileEvents['S3GetObject'] <= 2, ProfileEvents['ReadBufferFromS3Bytes'] > 500 * 1024
+FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment = 'packed_part_head: cached small';
+
+SELECT 'requests of the first query', ProfileEvents['S3GetObject']
+FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment = 'packed_part_head: cached small, query';
+
 DROP TABLE t_head;
 DROP TABLE t_separate;
 DROP TABLE t_long_index;
 DROP TABLE t_cached;
+DROP TABLE t_cached_small;

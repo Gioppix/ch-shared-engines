@@ -34,11 +34,13 @@ public:
 
     /// Constructor that loads the index from the first bytes of the archive, which are already in memory. The files inside
     /// of them are read from memory until `releaseHead` is called.
-    /// If `is_exact`, they must end between two files after the whole index. Otherwise their length is only a guess,
-    /// and the rest of a longer index is read from the disk. Throws if the index does not fit the size of the archive.
+    /// If `is_exact`, they must end between two files after the whole index, otherwise the archive is reported as corrupted.
+    /// If not, their length is only a guess, and the rest of a longer index is read from the disk.
+    /// `archive_size` is the size of the file on the disk, all files of the index must be inside of it.
     PackedFilesReader(
         const DiskPtr & disk,
         const String & data_file_name,
+        size_t archive_size,
         const ReadSettings & read_settings,
         PackedFilesHeadPtr head_,
         bool is_exact);

@@ -2,6 +2,7 @@
 
 #include <IO/PackedFilesIO.h>
 #include <IO/ReadSettings.h>
+#include <Common/CurrentMetrics.h>
 #include <Common/StringWithMemoryTracking.h>
 
 #include <memory>
@@ -41,6 +42,7 @@ public:
 
 private:
     const StringWithMemoryTracking data;
+    const CurrentMetrics::Increment metric_increment;
 };
 
 }

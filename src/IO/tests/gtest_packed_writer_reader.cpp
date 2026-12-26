@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <Disks/tests/gtest_disk.h>
 #include <base/scope_guard.h>
+#include <Common/CurrentMetrics.h>
 #include <IO/PackedFilesHead.h>
 #include <IO/PackedFilesWriter.h>
 #include <IO/PackedFilesReader.h>
@@ -10,6 +11,16 @@
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <Disks/DiskLocal.h>
+
+namespace CurrentMetrics
+{
+    extern const Metric PackedPartHeadBytes;
+}
+
+namespace DB::ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+}
 
 using namespace DB;
 
@@ -257,7 +268,8 @@ TEST(PackedFilesHead, AnyLength)
     auto open = [&](size_t size, bool is_exact)
     {
         auto head = PackedFilesHead::read(disk, data_filename, getReadSettings(), size);
-        PackedFilesReader reader(disk, data_filename, getReadSettings(), head, is_exact);
+        PackedFilesReader reader(disk, data_filename, archive_size, getReadSettings(), head, is_exact);
+        EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartHeadBytes), size);
 
         EXPECT_EQ(reader.getFileNames(), expected.getFileNames());
         for (const auto & [name, content] : files)
@@ -293,11 +305,25 @@ TEST(PackedFilesHead, AnyLength)
         EXPECT_FALSE(weak_head.expired());
         reader.releaseHead();
         EXPECT_TRUE(weak_head.expired());
+        EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartHeadBytes), 0);
         check_files();
     };
 
     for (size_t size = 1; size <= archive_size; ++size)
         open(size, /*is_exact=*/ false);
+
+    auto expect_corrupted = [](auto && action, size_t size)
+    {
+        try
+        {
+            action();
+            ADD_FAILURE() << "No exception for " << size;
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), ErrorCodes::CORRUPTED_DATA) << size << ": " << e.message();
+        }
+    };
 
     /// The caller promised the whole index and whole files.
     size_t accepted = 0;
@@ -313,7 +339,7 @@ TEST(PackedFilesHead, AnyLength)
         if (is_valid)
             open(size, /*is_exact=*/ true);
         else
-            EXPECT_THROW(open(size, /*is_exact=*/ true), Exception) << size;
+            expect_corrupted([&] { open(size, /*is_exact=*/ true); }, size);
         accepted += is_valid;
     }
     EXPECT_EQ(accepted, 4);
@@ -327,6 +353,11 @@ TEST(PackedFilesHead, AnyLength)
         auto out = disk->writeFile("truncated.packed");
         writeString(head->getData().substr(0, archive_size - 1), *out);
         out->finalize();
-        EXPECT_THROW(PackedFilesReader(disk, "truncated.packed", getReadSettings(), PackedFilesHead::create(head->getData()), true), Exception);
+        for (const size_t length : {archive_size, index_size})
+            expect_corrupted([&]
+            {
+                PackedFilesReader(disk, "truncated.packed", archive_size - 1, getReadSettings(),
+                    PackedFilesHead::create(head->getData().substr(0, length)), /*is_exact=*/ true);
+            }, length);
     }
 }
