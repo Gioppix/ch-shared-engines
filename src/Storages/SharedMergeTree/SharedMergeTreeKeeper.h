@@ -59,7 +59,8 @@ public:
     /// Discovery never writes. Only `CREATE` may claim an empty path or finish
     /// a pending drop. On `ATTACH` a failure to identify the table means readonly.
     static OpenResult tryOpen(
-        zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica = {});
+        zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica = {},
+        const std::function<void()> & check_cancelled = {});
 
     static SharedMergeTree::RootID initializeRoot(zkutil::ZooKeeper & keeper, const String & root, const String & candidate_id);
 
@@ -141,6 +142,22 @@ public:
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
         JoinMode mode, const SharedMergeTree::LogEntry * close_previous = nullptr, std::optional<Int32> inactive_cversion = {}) const;
 
+    enum class ReconnectResult
+    {
+        Active,
+        Closed,
+        Retry,
+    };
+
+    /// The first operation for this table on a new session. Remain read-only
+    /// until this session has installed its own `active` node. Serialize calls
+    /// per table. Only the newest session may start an attempt, including
+    /// after `Retry`. On `Closed`, read the member before considering a join.
+    ReconnectResult reconnect(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
+    /// Send once in the same session. An empty result means the epoch is gone.
+    std::optional<Coordination::Requests> prepareReconnect(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
     /// Include in every position write and reconnect multi.
     Coordination::RequestPtr checkEpoch(const JoinedEpoch & joined) const;
 
@@ -168,6 +185,8 @@ public:
 
     /// Complete a drop already committed by the last replica. A cancellation
     /// can interrupt any batch. The next caller starts from the remaining nodes.
+    /// A return does not prove that the path is free. Before reusing it,
+    /// call `tryOpen` again, since another process may have taken it already.
     void finishDrop(zkutil::ZooKeeper & keeper, const std::function<void()> & check_cancelled = {}) const;
 
     enum class RemoveResult

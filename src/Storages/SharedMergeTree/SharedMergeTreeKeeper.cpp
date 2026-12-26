@@ -622,57 +622,53 @@ SharedMergeTreeKeeper::TableState SharedMergeTreeKeeper::readTableAt(
     checkFeatures(keeper);
     Strings paths{
         joinZooKeeperPath(path, (dropping ? "dropping-" : "table-") + incarnation),
-        joinZooKeeperPath(root, dropping ? "dropped_tables" : "tables", incarnation), root + "/id", path + "/format"};
-    /// These nodes may already be gone during a drop. The marker, registry
-    /// and format are preserved until the final transaction.
-    if (!dropping)
+        joinZooKeeperPath(root, dropping ? "dropped_tables" : "tables", incarnation), root + "/id", path + "/format", path + "/recovery"};
+    if (!dropping && result)
     {
-        paths.emplace_back(path + "/recovery");
-        if (result)
-        {
-            paths.emplace_back(path + "/metadata");
-            paths.emplace_back(path + "/columns");
-            if (!replica.empty())
-                paths.emplace_back(joinZooKeeperPath(path, "members", replica));
-        }
+        paths.emplace_back(path + "/metadata");
+        paths.emplace_back(path + "/columns");
+        if (!replica.empty())
+            paths.emplace_back(joinZooKeeperPath(path, "members", replica));
     }
 
     auto reads = keeper.tryGet(paths);
-    for (size_t i = 0; i < paths.size(); ++i)
+    /// A disappearing marker invalidates the earlier directory listing.
+    if (reads[0].error != Error::ZOK)
+        throw Coordination::Exception::fromPath(reads[0].error, paths.front());
+    auto stored = parseRecord<TableMarker>(reads[0].data);
+    if (stored.root != root)
+        throw Exception(ErrorCodes::METADATA_MISMATCH, "SharedMergeTree table {} belongs to root {}, configured root is {}", path, stored.root, root);
+
+    for (size_t i = 1; i < paths.size(); ++i)
     {
         if (reads[i].error == Error::ZNONODE)
         {
-            /// A disappearing marker invalidates the earlier directory listing.
-            /// With the marker still there, all but the member are mandatory.
-            if (i == 0)
-                throw Coordination::Exception::fromPath(Error::ZNONODE, paths.front());
-            if (i == 7)
+            /// The member is optional, and another process may have removed
+            /// the recovery state while completing the drop.
+            if (i == 7 || (i == 4 && dropping))
                 continue;
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", paths[i]);
         }
         if (reads[i].error != Error::ZOK)
             throw Coordination::Exception::fromPath(reads[i].error, paths[i]);
     }
-    auto stored = parseRecord<TableMarker>(reads[0].data);
     auto location = parseRecord<RegistryEntry>(reads[1].data);
     auto root_id = parseRecord<RootID>(reads[2].data);
     parseRecord<Format>(reads[3].data);
-    if (stored.incarnation != incarnation || stored.root != root || stored.root_id != root_id.root_id
+    if (stored.incarnation != incarnation || stored.root_id != root_id.root_id
         || location.incarnation != incarnation || location.table_path != path || location.root_id != stored.root_id
         || location.shards != stored.shards)
         throw Exception(ErrorCodes::METADATA_MISMATCH, "Inconsistent SharedMergeTree identities at {}", path);
 
-    if (!dropping)
-    {
+    if (reads[4].error == Error::ZOK)
         parseRecord<Recovery>(reads[4].data);
-        if (result)
-        {
-            result->metadata = std::move(reads[5].data);
-            result->metadata_version = reads[5].stat.version;
-            result->columns = std::move(reads[6].data);
-            if (!replica.empty() && reads[7].error == Error::ZOK)
-                result->member = parseRecord<Replica>(reads[7].data);
-        }
+    if (!dropping && result)
+    {
+        result->metadata = std::move(reads[5].data);
+        result->metadata_version = reads[5].stat.version;
+        result->columns = std::move(reads[6].data);
+        if (!replica.empty() && reads[7].error == Error::ZOK)
+            result->member = parseRecord<Replica>(reads[7].data);
     }
 
     /// Carry original bytes, including optional fields, across the last replica's drop.
@@ -692,7 +688,8 @@ SharedMergeTreeKeeper::TableState SharedMergeTreeKeeper::readTable(zkutil::ZooKe
 }
 
 SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpen(
-    zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica)
+    zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica,
+    const std::function<void()> & check_cancelled)
 {
     checkPathComponents(configured_root);
     checkPathComponents(table_path);
@@ -710,6 +707,8 @@ SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpen(
             if (e.code != Error::ZNONODE)
                 throw;
             /// A concurrent drop changed the marker. Start with a new listing.
+            if (check_cancelled)
+                check_cancelled();
         }
     }
 }
@@ -802,6 +801,54 @@ SharedMergeTreeKeeper::JoinedEpoch SharedMergeTreeKeeper::join(
         || stored.shards != marker.shards || reads[1].data != serializeRecord(record))
         throw Exception(ErrorCodes::METADATA_MISMATCH, "Changed table or epoch while joining {}", tablePath());
     return {owner.epoch, reads[0].stat.czxid, reads[1].stat.czxid};
+}
+
+std::optional<Requests> SharedMergeTreeKeeper::prepareReconnect(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
+{
+    checkFeatures(keeper);
+    const auto epoch = epochPath(joined.epoch);
+    const auto active = activePath(joined.epoch);
+    keeper.sync(epoch);
+    auto reads = keeper.tryGet(Strings{epoch, active});
+    if (reads[0].error == Error::ZNONODE)
+        return {};
+    if (reads[0].error != Error::ZOK)
+        throw Coordination::Exception::fromPath(reads[0].error, epoch);
+    const auto & stat = reads[0].stat;
+    if (stat.czxid != joined.epoch_czxid)
+        return {};
+    if (stat.cversion == -1)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Cannot check child version for {}", epoch);
+
+    const auto record = parseRecord<Epoch>(reads[0].data);
+    Active node{record.server, {}};
+    /// A delayed request from an earlier session must not replace the active
+    /// node just installed by this session, even if both sessions are alive.
+    Requests ops{checkIdentity(epoch, joined.epoch_czxid, -1, stat.cversion)};
+    if (reads[1].error == Error::ZOK)
+    {
+        node = parseRecord<Active>(reads[1].data);
+        if (node.server != record.server || !reads[1].stat.ephemeralOwner)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Wrong SharedMergeTree active node at {}", active);
+        ops.emplace_back(makeRemoveRequest(active, -1));
+    }
+    else if (reads[1].error != Error::ZNONODE)
+        throw Coordination::Exception::fromPath(reads[1].error, active);
+    ops.emplace_back(makeCreateRequest(active, serializeRecord(node), zkutil::CreateMode::Ephemeral));
+    return ops;
+}
+
+SharedMergeTreeKeeper::ReconnectResult SharedMergeTreeKeeper::reconnect(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
+{
+    auto ops = prepareReconnect(keeper, joined);
+    if (!ops)
+        return ReconnectResult::Closed;
+    Responses responses;
+    auto code = keeper.tryMulti(*ops, responses);
+    if (code == Error::ZBADVERSION || code == Error::ZNONODE || code == Error::ZNODEEXISTS)
+        return ReconnectResult::Retry;
+    zkutil::KeeperMultiException::check(code, *ops, responses);
+    return ReconnectResult::Active;
 }
 
 Coordination::RequestPtr SharedMergeTreeKeeper::checkEpoch(const JoinedEpoch & joined) const
