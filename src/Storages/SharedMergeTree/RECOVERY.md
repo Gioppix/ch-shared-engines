@@ -128,32 +128,32 @@ Without this, turning recovery off and on again between the commit of a move and
 
 ## Recovery
 
-`SYSTEM RESTORE REPLICA db.table`, on a readonly replica whose `T` does not exist, or contains a `recovering-<...>` node. Several servers may run it at once, and it can be stopped and repeated at any step. Steps 1 to 7 are preparation. **Only step 8 decides.**
+`SYSTEM RESTORE REPLICA db.table`, on a readonly replica whose `T` does not exist, or contains a `recovering-<...>` or `abandoning-<...>` node. Several servers may run it at once, and it can be stopped and repeated at any step. Steps 1 to 7 are preparation. **Only step 8 decides.**
 
 **If a reservation exists,** its source and new incarnation are used, and the search in step 1 is left out. First read `end` of the source:
 
 - It names this new incarnation with the own `root id`: the decision was made and its answer got lost. The tree is complete, since it is built before the decision. Go to step 9.
-- It says anything else: this attempt is lost. Remove the tree and the reservation, and throw.
+- It says anything else: this attempt is lost. **Give up** (see below) and throw.
 - It does not exist: go on with step 3.
 
 Otherwise start at the beginning:
 
 1. **Find** the source: an incarnation whose `table` object names this `T`, that is real, has no `end`, and whose newest generation has a base and does not say `disabled`. If there is not exactly one, throw and list the candidates. The statement can also name one, but only one that meets these conditions.
 2. **Reserve** the path: one multi creates `T` with `recovering-<new incarnation>`, which contains the source, the new incarnation and the `root id`. From now on `CREATE` at this path fails, and a repeated statement goes on with the same new incarnation. **Every later multi of the recovery checks this node**, whose path never recurs. It disappears when the table is published or the attempt is given up. So a worker that was paused can change neither a published table nor a later one at the same path.
-3. **Fence:** write `generation-<generation>` of the source with `closed`. If it says `disabled`, recovery was turned off since step 1: go back to 1. There may be a newer generation. If there is none, remove the reservation and throw. What was found in step 1 is only a hint, this answer counts.
+3. **Fence:** write `generation-<generation>` of the source with `closed`. If it says `disabled`, recovery was turned off since step 1: go back to 1. There may be a newer generation. If there is none, **give up** (see below) and throw. What was found in step 1 is only a hint, this answer counts.
 4. **Announce** the attempt in object storage, before any other byte, in this order:
 
    1. `attempt-<new incarnation>` under the **source**. So everybody who can clean the source finds all its attempts with one `LIST`, also those of a Keeper that is lost,
    2. `predecessors` of the new incarnation,
    3. `table` of the new incarnation. A `table` object without `predecessors` therefore always belongs to a table from `CREATE`.
 
-   Then look for `end` of the source. If it exists and is not the own one, the attempt is lost before it has copied anything: remove the reservation and throw.
-5. **Read** the state of that generation: the newest base that **counts**, and all following deltas without a gap. If the source was itself recovered, several workers may have written a base at its first position (generation 1, position 0). Of these only the one that `start` names counts, all others are ignored for good. Later bases and deltas come only from the published table, whose tree was built from that base, so they count without further checks. Find what is newer, and check and copy it, see "Uncertain inserts" below. Each worker writes under its own epoch.
+   Then look for `end` of the source. If it exists and is not the own one, the attempt is lost before it has copied anything: **give up** (see below) and throw.
+5. **Read** the state of that generation: the newest base that **counts**, and all following deltas without a gap. If the source was itself recovered, several workers may have written a base at its first position (generation 1, position 0). Of these only the one that `start` names counts, all others are ignored for good. This holds for **every** reader of bases: recovery, folding a new base, joining from segments, audits and the system table. They use one function that knows this rule, and never choose a base by its position alone. Later bases and deltas come only from the published table, whose tree was built from that base, so they count without further checks. Find what is newer, and check and copy it, see "Uncertain inserts" below. Each worker writes under its own epoch.
 6. **Fix the state:** write a base of the new incarnation, under its own name as always. It names every part, old and copied. Then write `start` with the name of this base. If `start` exists already, another worker was faster: **use the base it names**. The own one has lost. It stays until the incarnation is cleaned, or is deleted together with old bases, and nobody ever reads it. Then write the entry in the index by path.
 7. **Build** the tree under `T` from the base in `start` and from nothing else. So tree and base cannot differ, whoever builds which part of it, and a node that exists already is right. No replica can join, because `table-<...>` does not exist. Set `metadata` until its version equals the recovered one, as `RESTORE REPLICA` of `ReplicatedMergeTree` does. Set `base` in `block_numbers/<partition>` above every known block number. Each part keeps its name and is a clone: a new uid, fixed in that base, with a reference to the old one. No blob is copied. The source record that a new reference needs is here the state that was read: the old side deletes nothing any more, and the new side deletes nothing of an incarnation that is not in `<root>/dropped`. Unfinished mutations are created again with their old block numbers.
 8. **Decide:** write `end` of the source with the new incarnation as `successor` and the own `root id`. If the object exists, compare **all** of it:
    - It is equal: the write had succeeded, by this process or another one. Go on.
-   - It is different: this attempt is lost. Remove the tree and the reservation, and throw with the content of `end`.
+   - It is different: this attempt is lost. **Give up** (see below) and throw with the content of `end`.
 9. **Publish:** one multi replaces `recovering-<...>` with `table-<...>`, closes the epochs of the workers, and adds the table to `<root>/tables`.
 
 **Uncertain inserts.** A uid of kind `i` with blobs that is newer than the state becomes a detached part with the reason `unconfirmed` if its epoch was not closed in the state, its counter is at or above the **resolved mark** of that epoch, and the state does not list it as committed. An epoch that the state does not know began after its position. A blob may also belong to an insert that failed. Blobs of other kinds are never offered. They do not have to be: every statement that writes them waits for the recovery position before it returns. A `RESTORE` waits once at its end, not for each part.
@@ -163,6 +163,14 @@ Otherwise start at the beginning:
 - *Completeness.* While recovery is on, an insert that writes **more than one object** also writes a manifest as its last object, in packed storage too, for example with projections. The keys are only numbers, so without it nobody could tell which file an object is, or whether one is missing. A part with one object must have a readable index that covers its whole size. A part with several must have its manifest, and every blob the manifest names with the size it names. This is checked on the copy. An incomplete part is reported, never offered.
 
 Before step 2, the statement proves with a scratch object that the service really refuses the second conditional write, because some S3-compatible services ignore the condition. Without that, there is no recovery.
+
+**Giving up** is the same at every step, because another worker of the same attempt may have built more than the one that notices the loss:
+
+1. One multi replaces `recovering-<new incarnation>` with `abandoning-<new incarnation>`. From then on every multi of a builder fails, since it checks the first node. Its path never recurs.
+2. Remove the records of the tree, each in one multi with the references it holds in `<root>/refs`. Every multi checks `abandoning-<...>`. Repeat until a listing finds nothing.
+3. The last multi removes `abandoning-<...>` and `T`.
+
+This is how `DROP TABLE` removes a tree (section 7). After a crash nobody else knows about this tree, so whoever wants to use the path next finishes the work: `CREATE`, `SYSTEM RESTORE REPLICA` and a worker of the same attempt all start with step 2 if they find `abandoning-<...>`, and go on only when it is gone.
 
 **A crash at any step** leaves the reservation, and the same statement goes on, on any server. All objects of the steps are either written once, or have the same content for everybody.
 
@@ -200,7 +208,7 @@ If a look fails, or anything does not match, it does nothing. Examples: A was re
 | in the third Keeper, for the copies of X | A, B, C | yes |
 | in the first Keeper, for a table D that was dropped there | D | yes, if D has no references in that Keeper |
 
-**Lost attempts** need no statement. Whoever cleans an incarnation from `<root>/dropped`, after an ordinary `DROP TABLE` too, lists its `attempt-<...>` objects, and registers each incarnation there that its `end` does not name in `<root>/dropped`, with the key `foreign`. So it does not matter whether a recovery won or the drop, or whether the Keeper of the attempt still exists: the side that has the right finds the attempt. An attempt writes `attempt-<...>` and then looks for `end`, and the cleaner sees `end` and then lists the attempts. So either the attempt stops before it copies, or the cleaner finds it.
+**Lost attempts** need no statement. Whoever cleans an incarnation from `<root>/dropped`, after an ordinary `DROP TABLE` too, lists its `attempt-<...>` objects, and registers each incarnation there that its `end` does not name in `<root>/dropped`, with the key `foreign`. A worker may have died directly after it wrote `attempt-<...>`, so that `predecessors`, `table` or both are missing. That is no error, and nobody has to wait for them: a worker copies only after it has looked for `end`, and by now `end` names somebody else. If there are no blobs under the incarnation either, there is nothing to register. So it does not matter whether a recovery won or the drop, or whether the Keeper of the attempt still exists: the side that has the right finds the attempt. An attempt writes `attempt-<...>` and then looks for `end`, and the cleaner sees `end` and then lists the attempts. So either the attempt stops before it copies, or the cleaner finds it.
 
 The node of an incarnation stays in `<root>/dropped` until its lost attempts are cleaned too, each with its own quiet period. If a worker that was paused for even longer copies something after that, the audit finds it, because `attempt-<...>` is permanent. The release statement can be repeated for every incarnation that the own root has the right to clean.
 
@@ -281,7 +289,7 @@ The general rules of section 20 apply.
 | `recovery/<incarnation>/predecessors` | repeated `predecessor`: incarnation, `root id`, shards. The last one is the direct predecessor |
 | `recovery_cross/<root id>/<name>` | `op-<fence id>`, `closed`, `cut` |
 | `recovery_index/<crc32(T)>/<incarnation>` | `T`. Readers compare the content, since hashes can collide |
-| node `T/recovering-<incarnation>` | `source`, `incarnation`, `root`, `root id`, `shards` |
+| node `T/recovering-<incarnation>`, and `T/abandoning-<incarnation>` with the same content | `source`, `incarnation`, `root`, `root id`, `shards` |
 
 **Identity after a release.** An incarnation of an older root is listed under `dropped` of the current root. That node has the key `foreign: 1` in addition to the keys of section 20, and keeps the old `root id`. For it, an audit requires that the `root id` equals the one in its `table` object, as long as that exists, and that the rule "Who may delete" gives the right to the current root. Without `foreign`, the strict equality of section 20 applies.
 
