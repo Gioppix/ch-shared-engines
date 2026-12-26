@@ -135,7 +135,6 @@ check None 0 'Model checking completed. No error has been found.'
 check MissingEntry 12 'Invariant I11 is violated'
 check DoubleRead 12 'Invariant I12 is violated'
 check SkipSwitch 12 'Invariant I12 is violated'
-check EarlyMark 12 'Invariant MarkSafe is violated'
 check SkipMissing 12 'Invariant I12 is violated'
 check IgnoreLock 12 'Invariant I15 is violated'
 
@@ -254,6 +253,7 @@ check SplitLock 12 'Invariant I1 is violated'
 check NoCAS 12 'Invariant PinRetained is violated' Fault PositionPins
 check NoDeferredPin 12 'Invariant I1 is violated'
 check SkipSwitch 12 'Invariant I12 is violated'
+check EarlyMark 12 'Invariant MarkSafe is violated'
 
 model=GuardIdentity
 check None 0 'Model checking completed. No error has been found.'
