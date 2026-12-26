@@ -666,6 +666,14 @@ TEST_F(SharedMergeTreeKeeperTest, OldTokensByCountAndAge)
     tokens.remove({"all_0", 20, 9000});
     EXPECT_FALSE(tokens.contains("all_0"));
     EXPECT_TRUE(old(5, 5).empty());
+
+    /// The clock of the next leader of Keeper is behind. Its tokens are the newest ones nevertheless.
+    tokens.add({"all_5", 30, 500});
+    tokens.add({"all_6", 31, 600});
+    EXPECT_EQ(old(2, 100), (TokenHashes{"all_1", "all_2", "all_3", "all_4"}));
+    EXPECT_TRUE(old(6, 1).empty());
+    tokens.add({"all_7", 32, 3500});
+    EXPECT_EQ(old(7, 1), (TokenHashes{"all_1", "all_2", "all_5", "all_6"}));
 }
 
 TEST_F(SharedMergeTreeKeeperTest, TokensAreReadAtOnceAfterSync)
