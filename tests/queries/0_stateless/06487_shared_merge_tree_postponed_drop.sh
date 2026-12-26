@@ -51,10 +51,19 @@ record=$(sql "SELECT replaceRegexpOne(value, 'data directory: [0-9a-f]+', 'data 
 keeper "set '$path/epochs/$epoch' '$record
 '"
 
+is_postponed="SELECT count() FROM system.dropped_tables WHERE database = currentDatabase() AND table = 'r1' AND table_dropped_time > now()"
+
+echo "-- meanwhile the table can come back"
 sql "ATTACH TABLE r1"
 sql "DROP TABLE r1 SYNC" &
+wait_for "$is_postponed"
+sql "UNDROP TABLE r1"
+wait
+sql "SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name"
+
 echo "-- the drop is repeated later"
-wait_for "SELECT count() FROM system.dropped_tables WHERE database = currentDatabase() AND table = 'r1' AND table_dropped_time > now()"
+sql "DROP TABLE r1 SYNC" &
+wait_for "$is_postponed"
 
 echo "-- meanwhile another table is dropped"
 sql "DROP TABLE other SYNC"
