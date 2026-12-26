@@ -422,16 +422,21 @@ void SharedMergeTreeSession::join(
     known_epochs.insert(epoch);
 
     /// Otherwise the name would look connected as long as the session of this server lives, and nobody could take it.
-    /// The request can have succeeded although `table->join` throws, so this begins before the call.
+    /// The request can have succeeded although `table->join` throws, so this begins before the call. It ends only when this
+    /// object has the epoch.
     bool success = false;
+    std::optional<SharedMergeTreeKeeper::JoinedEpoch> confirmed;
     SCOPE_EXIT_MEMORY_SAFE({
-        if (!success)
-            removeLivenessNode(*keeper, table->activePath(epoch));
+        if (!success && confirmed)
+            removeLivenessNode(*keeper, *table, *confirmed);
+        else if (!success)
+            removeUnconfirmedLivenessNode(*keeper, *table, epoch, record);
     });
 
     auto result = std::make_shared<Joined>();
     result->keeper = keeper;
-    result->epoch = table->join(*keeper, owner, record, mode, close ? &*close : nullptr, inactive_cversion);
+    confirmed = table->join(*keeper, owner, record, mode, close ? &*close : nullptr, inactive_cversion);
+    result->epoch = *confirmed;
     result->table = table;
 
     /// The node lives as long as the epoch. A new session does not find the watch, but it always joins again.
@@ -460,10 +465,11 @@ void SharedMergeTreeSession::join(
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure after the epoch of the replica was created");
     });
 
-    success = true;
     /// The name never goes back to an earlier epoch.
-    known_epochs = {epoch};
+    UnorderedSetWithMemoryTracking<String> only_this_epoch{epoch};
+    known_epochs.swap(only_this_epoch);
     setJoined(std::move(result));
+    success = true;
     LOG_INFO(log, "Replica {} has joined the table at {} with the epoch {}", identity.replica, identity.table_path, epoch);
 }
 
@@ -619,20 +625,40 @@ void SharedMergeTreeSession::stop()
     if (!current)
         return;
     setReadonly("The table is shut down");
-    removeLivenessNode(*current->keeper, current->table->activePath(current->epoch.epoch));
+    removeLivenessNode(*current->keeper, *current->table, current->epoch);
 }
 
-void SharedMergeTreeSession::removeLivenessNode(zkutil::ZooKeeper & keeper, const String & path) const
+void SharedMergeTreeSession::removeLivenessNode(
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const SharedMergeTreeKeeper::JoinedEpoch & epoch) const
 {
     /// The session belongs to the whole server and goes on, so the node does not disappear by itself.
+    const auto path = table.activePath(epoch.epoch);
     try
     {
-        keeper.tryRemove(path);
+        keeper.multi({table.checkEpoch(epoch), zkutil::makeRemoveRequest(path, -1)});
     }
     catch (const Coordination::Exception & e)
     {
-        /// The session has ended, and the node with it.
+        /// The session has ended, and the node with it, or the epoch was closed.
         LOG_DEBUG(log, "Cannot remove the liveness node {}: {}", path, e.displayText());
+    }
+}
+
+void SharedMergeTreeSession::removeUnconfirmedLivenessNode(
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const Epoch & record) const
+{
+    try
+    {
+        /// A live session answers in order, so this shows whether the join had an effect.
+        String data;
+        Coordination::Stat stat;
+        if (!keeper.tryGet(table.epochPath(epoch), data, &stat) || data != serializeRecord(record))
+            return;
+        removeLivenessNode(keeper, table, {.epoch = epoch, .marker_czxid = 0, .epoch_czxid = stat.czxid});
+    }
+    catch (const Coordination::Exception & e)
+    {
+        LOG_DEBUG(log, "Cannot look at the epoch {}: {}", epoch, e.displayText());
     }
 }
 

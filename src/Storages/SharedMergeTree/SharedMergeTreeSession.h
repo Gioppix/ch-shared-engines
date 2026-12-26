@@ -147,8 +147,12 @@ private:
     void join(const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode, std::optional<Int32> inactive_cversion = {});
 
     void run();
-    /// The name of an epoch is random and used once, so the node of another process is never removed.
-    void removeLivenessNode(zkutil::ZooKeeper & keeper, const String & path) const;
+    /// The liveness node is removed only together with a check that the epoch is still the one of this process.
+    void removeLivenessNode(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const SharedMergeTreeKeeper::JoinedEpoch & epoch) const;
+    /// The same if it is not known whether the epoch was created. `record` is what the request would have stored.
+    void removeUnconfirmedLivenessNode(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, const SharedMergeTree::Epoch & record) const;
     void setJoined(JoinedPtr joined_);
     void setReadonly(const String & reason);
 
