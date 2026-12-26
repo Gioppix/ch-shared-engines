@@ -8,7 +8,7 @@ DROP TABLE IF EXISTS t_index;
 DROP TABLE IF EXISTS t_index_cache;
 
 -- Settings that change when the index is loaded are fixed, because the test runner randomizes them.
-CREATE TABLE t_index (k UInt64, v String) ENGINE = MergeTree ORDER BY k
+CREATE TABLE t_index (k UInt64, v String, p UInt8) ENGINE = MergeTree ORDER BY k PARTITION BY p
 SETTINGS storage_policy = 's3_no_cache', primary_key_lazy_load = 1, prewarm_primary_key_cache = 0, use_primary_key_cache = 0,
     index_granularity = 100, max_bytes_to_merge_at_max_space_in_pool = 1, max_bytes_to_merge_at_min_space_in_pool = 1;
 
@@ -16,10 +16,10 @@ CREATE TABLE t_index_cache AS t_index
 SETTINGS storage_policy = 's3_no_cache', primary_key_lazy_load = 1, prewarm_primary_key_cache = 0, use_primary_key_cache = 1,
     index_granularity = 100, max_bytes_to_merge_at_max_space_in_pool = 1, max_bytes_to_merge_at_min_space_in_pool = 1;
 
--- 20 parts with overlapping ranges of keys.
-SET async_insert = 0, max_block_size = 1000, min_insert_block_size_rows = 1, min_insert_block_size_bytes = 1, max_insert_threads = 1;
-INSERT INTO t_index SELECT intHash64(number), toString(number) FROM numbers(20000);
-INSERT INTO t_index_cache SELECT intHash64(number), toString(number) FROM numbers(20000);
+-- One part for each of the 20 partitions, with overlapping ranges of keys. A lookup by key has to look into all of them.
+SET async_insert = 0, max_insert_threads = 1, max_block_size = 65536, min_insert_block_size_rows = 1000000, min_insert_block_size_bytes = 0;
+INSERT INTO t_index SELECT intHash64(number), toString(number), number % 20 FROM numbers(20000);
+INSERT INTO t_index_cache SELECT intHash64(number), toString(number), number % 20 FROM numbers(20000);
 SELECT table, count() FROM system.parts WHERE database = currentDatabase() AND active GROUP BY table ORDER BY table;
 
 SET use_query_condition_cache = 0, enable_parallel_replicas = 0;
