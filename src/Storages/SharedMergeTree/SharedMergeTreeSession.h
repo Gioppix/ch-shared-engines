@@ -120,8 +120,9 @@ public:
     void disconnect(bool close_epoch);
 
     /// For `DROP TABLE`, after `disconnect`: gives up the name. The last replica also drops the table. If the name
-    /// does not belong to this table any more, nothing in Keeper changes.
-    void leave(const std::function<void()> & check_cancelled);
+    /// does not belong to this table any more, nothing in Keeper changes. If the epoch is not of this process, it takes some time
+    /// to see whether anybody uses it. Without `wait_for_owner` this throws `DropPostponedException` with the time that is left.
+    void leave(const std::function<void()> & check_cancelled, bool wait_for_owner);
 
     /// For `SYSTEM DROP REPLICA`: removes the name of another replica that is gone for good. It never drops the table.
     /// Returns false if there is no such name, and throws if that replica is alive. If its epoch was not closed, this takes
