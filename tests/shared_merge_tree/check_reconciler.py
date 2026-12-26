@@ -134,6 +134,30 @@ class RecordTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_retired(encode(f"uid: {EPOCH}-c5\nname: all_1_1_0\nown blobs: 0\nown bytes: 4\n"))
 
+    def test_record_numbers(self):
+        for value in ("x", "-1", "01", str(1 << 64)):
+            for part in (
+                PART.replace("-i0", "-i" + value),
+                PART + f"dep: {EPOCH}-m{value}\t{INC}\t1\t4\n",
+                PART.replace("\t4\tdata.packed", f"\t{value}\tdata.packed"),
+                PART.split("blob: ")[0] + f"manifest: {BLOB}\t{value}\n",
+            ):
+                with self.subTest(part=part), self.assertRaises(ValueError):
+                    read_part(lines(encode(part)))
+            for entry in (
+                CREATE.replace("metadata version: 0", "metadata version: " + value),
+                CREATE.replace("resolved: 0", "resolved: " + value),
+            ):
+                with self.subTest(entry=entry), self.assertRaises(ValueError):
+                    read_log(encode(entry), 0)
+        with self.assertRaises(ValueError):
+            read_log(encode(CREATE.replace("type: create", "type: alter").replace("-f0", f"-f{1 << 64}")), 1)
+        for value in ("x", "-1", "01", str(1 << 63)):
+            with self.subTest(created=value), self.assertRaises(ValueError):
+                read_part(lines(encode(PART.replace("created: 1", "created: " + value))))
+            with self.subTest(created=value), self.assertRaises(ValueError):
+                read_log(encode(CREATE.replace("created: 1", "created: " + value)), 0)
+
     def test_patch_kind(self):
         for name, valid in (("p_1_1_0", "imc"), ("patch-a-p_1_1_0_2", "um")):
             for kind in "iumc":
@@ -254,6 +278,12 @@ class RecordTest(unittest.TestCase):
         for kind in ("attach", "replace", "move in"):
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "patch"):
                 read_log(log(kind, "patch-a-p_1_1_0"), 1)
+        for kind in ("replace", "move in"):
+            first = log(kind, "p_1_1_1")
+            second = b"add: " + log(kind, "p_2_2_1").split(b"add: ")[1].replace(b"c7", b"c8")
+            read_log(first + second, 1)
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "wrong epoch"):
+                read_log(first + second.replace(EPOCH.encode(), CREATOR.encode()), 1)
         read_log(log("insert", "p_0_0_0"), 1)
         read_log(log("attach", "p_1_1_9"), 1)
         detached = remove.replace(UID, EPOCH + "-c1")
@@ -342,6 +372,10 @@ class RecordTest(unittest.TestCase):
         other = entry.split("void: ")[1].split("\n", 1)[1]
         other = other.replace("p_1_1_1", "p_2_2_1").replace(clone, EPOCH + "-c2").replace("-i0", "-i2")
         read_log(encode(entry + other), 1)
+        prior = "d" * 32
+        with self.assertRaisesRegex(ValueError, "wrong epoch"):
+            read_log(encode(entry + other.replace(EPOCH + "-c2", prior + "-c2")), 1)
+        read_log(encode(entry.replace(EPOCH + "-i0", prior + "-i0").replace(f"/{EPOCH}/", f"/{prior}/")), 1)
         with self.assertRaisesRegex(ValueError, "duplicate detach source"):
             read_log(encode(entry + other.replace("p_2_2_1", "p_1_1_1")), 1)
         first = "detach: " + entry.split("detach: ")[1]
@@ -914,6 +948,24 @@ class AuditTest(unittest.TestCase):
         ):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 run(*args)
+
+    def test_patch_parents(self):
+        partition = f"patch-{'e' * 32}-p"
+        name = f"{partition}_0_0_0_2"
+        uid = EPOCH + "-u0"
+        key = BLOB.replace("/i0/", "/u0/")
+        part = PART.replace("p_1_1_1", name).replace(UID, uid).replace(BLOB, key)
+        self.nodes[f"/t/parts/{name}"] = part
+        self.nodes["/t/log/log-0000000002"] = (
+            f"type: update\nepoch: {EPOCH}\nid: {uid}\nresolved: 1\t1\t0\t0\nreplica: r\ncreated: 1\n"
+            f"add: {name}\n{part}\n"
+        )
+        self.objects[key] = b"data"
+        with self.assertRaisesRegex(ValueError, "missing partition parents"):
+            self.audit()
+        self.nodes[f"/t/jobs/{partition}"] = b""
+        self.nodes[f"/t/block_numbers/{partition}"] = "base: 0\n"
+        self.assertEqual(self.audit(), (0, ""))
 
     def test_partition_parents(self):
         with patch.dict(
@@ -1488,6 +1540,39 @@ class AuditTest(unittest.TestCase):
             errors = self.audit(age=age, object_age=age, gc_seconds=60)[1]
             self.assertIn("reclaimable retired", errors)
             self.assertIn("orphan stray", errors)
+
+    def test_keeper_numbers(self):
+        epoch = f"/t/epochs/{EPOCH}"
+        position = epoch + "/position"
+        for value in ("x", "-1", "01", str(1 << 64)):
+            for field, initial in (("writes", "0"), ("resolved", "1")):
+                data = self.nodes[position].replace(f"{field}: {initial}", f"{field}: {value}")
+                with (
+                    self.subTest(field=field, value=value),
+                    patch.dict(self.nodes, {position: data}),
+                    self.assertRaises(ValueError),
+                ):
+                    self.audit()
+        for value in ("x", "-1", "01", str(1 << 63)):
+            for path, data in (
+                (epoch, self.nodes[epoch].replace("created: 1", "created: " + value)),
+                (f"/t/closed_epochs/{CREATOR}", f"created: {value}\n"),
+                ("/t/block_numbers/p", f"base: {value}\n"),
+                (position, self.nodes[position] + f"in use: {value}\n"),
+            ):
+                with (
+                    self.subTest(path=path, value=value),
+                    patch.dict(self.nodes, {path: data}),
+                    self.assertRaises(ValueError),
+                ):
+                    self.audit()
+            marker = self.objects[TABLE].replace(b"created: 1", b"created: " + value.encode())
+            with (
+                self.subTest(marker=marker),
+                patch.dict(self.objects, {TABLE: marker}),
+                self.assertRaises(ValueError),
+            ):
+                self.audit()
 
     def test_invalid_keeper_state(self):
         for path, data in (
