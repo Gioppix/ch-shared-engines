@@ -1,3 +1,4 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Common/FailPoint.h>
@@ -611,6 +612,38 @@ TEST_F(SharedMergeTreeKeeperTest, NoTokensRemovedWithoutLease)
     EXPECT_EQ(zk->getChildren("/t/deduplication_hashes").size(), 2);
     EXPECT_TRUE(table.removeTokens(*zk, joined, *lease, nodes));
     EXPECT_TRUE(zk->getChildren("/t/deduplication_hashes").empty());
+}
+
+TEST_F(SharedMergeTreeKeeperTest, OldTokensByCountAndAge)
+{
+    SharedMergeTreeKnownTokens tokens;
+    auto old = [&](UInt64 window, UInt64 window_seconds)
+    {
+        TokenHashes result;
+        for (const auto & node : tokens.getOld(window, window_seconds))
+            result.push_back(node.hash);
+        return result;
+    };
+    EXPECT_TRUE(old(0, 0).empty());
+
+    /// One each second.
+    for (Int64 i = 0; i < 5; ++i)
+        tokens.add({fmt::format("all_{}", i), 10 + i, 1000 * i});
+    EXPECT_TRUE(old(5, 4).empty());
+    EXPECT_TRUE(old(5, std::numeric_limits<UInt64>::max()).empty());
+    EXPECT_EQ(old(3, 4), (TokenHashes{"all_0", "all_1"}));
+    EXPECT_EQ(old(5, 2), (TokenHashes{"all_0", "all_1"}));
+    EXPECT_EQ(old(1, 2), (TokenHashes{"all_0", "all_1", "all_2", "all_3"}));
+    EXPECT_EQ(old(0, 4).size(), 5);
+
+    /// A retry has replaced a void token. The old node can be seen later than the new one.
+    tokens.add({"all_0", 20, 9000});
+    tokens.add({"all_0", 10, 0});
+    tokens.remove({"all_0", 10, 0});
+    EXPECT_EQ(old(5, 5), (TokenHashes{"all_1", "all_2", "all_3"}));
+    tokens.remove({"all_0", 20, 9000});
+    EXPECT_FALSE(tokens.contains("all_0"));
+    EXPECT_TRUE(old(5, 5).empty());
 }
 
 TEST_F(SharedMergeTreeKeeperTest, OwnTokenProvesCommitUnderClosedEpoch)
