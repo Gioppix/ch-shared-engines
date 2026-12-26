@@ -15,6 +15,7 @@
 #include <Common/thread_local_rng.h>
 
 #include <algorithm>
+#include <limits>
 
 
 namespace CurrentMetrics
@@ -359,31 +360,45 @@ std::optional<String> SharedMergeTreePartsUpdater::resume(const JoinedPtr & join
 
 std::optional<String> SharedMergeTreePartsUpdater::findLostWrites(const Joined & current) const
 {
+    const auto position_path = current.table->positionPath(current.epoch.epoch);
+    const auto found = parseRecord<Position>(current.keeper->get(position_path));
+    if (found.writes < published.writes)
+        return fmt::format("Keeper has confirmed the write {} of {}, but now it has only the write {}", published.writes, position_path, found.writes);
+    return compareEntries(*current.keeper, *current.table, found.applied);
+}
+
+std::optional<String> SharedMergeTreePartsUpdater::findLostEntries(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table) const
+{
+    std::lock_guard apply_lock(apply_mutex);
+    /// Nobody keeps the entries for a closed epoch, so any of them can be trimmed.
+    return compareEntries(keeper, table, std::numeric_limits<Int64>::max());
+}
+
+std::optional<String> SharedMergeTreePartsUpdater::compareEntries(
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 last_trimmable) const
+{
     std::array<EntryID, 2> entries{EntryID{position, last_applied_id}, {}};
     {
         std::lock_guard lock(state_mutex);
         entries[1] = last_acknowledged;
     }
 
-    const auto & table = *current.table;
-    const auto position_path = table.positionPath(current.epoch.epoch);
-    const auto found = parseRecord<Position>(current.keeper->get(position_path));
-    if (found.writes < published.writes)
-        return fmt::format("Keeper has confirmed the write {} of {}, but now it has only the write {}", published.writes, position_path, found.writes);
-
     Int64 head = -1;
-    for (const auto & name : current.keeper->getChildren(table.logPath()))
+    for (const auto & name : keeper.getChildren(table.logPath()))
         head = std::max(head, SharedMergeTreeKeeper::parseLogName(name));
+
+    if (const auto last = std::max(entries[0].number, entries[1].number); head < last)
+        return fmt::format("The log ends with the entry {}, but the entries {} to {} were confirmed", head, head + 1, last);
 
     for (const auto & entry : entries)
     {
         if (entry.number < 0)
             continue;
         String data;
-        if (!current.keeper->tryGet(table.logPath(entry.number), data))
+        if (!keeper.tryGet(table.logPath(entry.number), data))
         {
-            /// Entries are trimmed when the positions of all replicas have passed them, except for the last one.
-            if (entry.number < head && entry.number <= found.applied)
+            /// Entries are trimmed when the positions of all open epochs have passed them, except for the last one.
+            if (entry.number < head && entry.number <= last_trimmable)
                 continue;
             return fmt::format("The log entry {} ({}) has disappeared from Keeper", entry.number, entry.id);
         }

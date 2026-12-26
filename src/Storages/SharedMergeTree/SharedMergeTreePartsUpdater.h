@@ -71,6 +71,8 @@ public:
     /// The epoch of the last `activate` goes on in a new session, with the parts as they are. Returns what is wrong if Keeper has
     /// lost something that it had confirmed before, for example because it was restored from an older snapshot.
     std::optional<String> resume(const JoinedPtr & joined_);
+    /// For a join with a new epoch, before it. The position has gone with the last epoch, so only the log is compared.
+    std::optional<String> findLostEntries(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table) const;
     /// Without a session, queries can go on with the last state. Without an epoch they cannot: others may delete its data.
     void deactivate(bool can_read);
     /// For whoever finds that this epoch was closed. From now on no query is answered from its state, and the session looks
@@ -179,6 +181,9 @@ private:
     static std::optional<LogEntries> readLog(const Joined & current, Int64 last, size_t max_entries);
 
     std::optional<String> findLostWrites(const Joined & current) const;
+    /// Compares the log with the last entries that this process has applied and acknowledged. `last_trimmable` is the last one
+    /// that others can have removed.
+    std::optional<String> compareEntries(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 last_trimmable) const;
     /// False if its epoch is over. Then nobody can ask any more, and `activate` has read whether the part exists.
     bool keepUnresolved(Unresolved & commit);
 
@@ -210,7 +215,7 @@ private:
     std::atomic<size_t> unopened_count = 0;
 
     /// Held while entries are applied, so by the task or by `activate`. Taken before the lock of the parts.
-    std::mutex apply_mutex;
+    mutable std::mutex apply_mutex;
     LoadedState loaded;
     /// The `id` of the entry `position`.
     String last_applied_id;
