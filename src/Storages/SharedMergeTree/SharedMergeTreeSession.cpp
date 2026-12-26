@@ -34,7 +34,6 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
-    extern const int CORRUPTED_DATA;
     extern const int FAULT_INJECTED;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
@@ -48,6 +47,7 @@ namespace FailPoints
     extern const char smt_create_table_throw_after_join[];
     extern const char smt_drop_replica_pause_before_removal[];
     extern const char smt_join_throw_before_request[];
+    extern const char smt_session_pause[];
     extern const char smt_drop_table_throw_before_cleanup[];
 }
 
@@ -107,8 +107,11 @@ bool belongsTo(const Replica & member, const SharedMergeTreeSession::Identity & 
 }
 
 /// Somebody else has changed the table at the same time. The pause keeps several of them from disturbing each other for long.
-void pauseBeforeRetry(size_t retries)
+void pauseBeforeRetry(size_t retries, const LoggerPtr & log, const String & what)
 {
+    if (retries && retries % 10 == 0)
+        LOG_WARNING(log, "Cannot remove {} after {} attempts, because the table changes at the same time. Will try again", what, retries);
+
     const UInt64 max_pause_ms = std::min<UInt64>(1000, 10ULL << std::min<size_t>(retries, 7));
     sleepForMilliseconds(std::uniform_int_distribution<UInt64>(1, max_pause_ms)(thread_local_rng));
 }
@@ -116,10 +119,10 @@ void pauseBeforeRetry(size_t retries)
 }
 
 SharedMergeTreeSession::SharedMergeTreeSession(
-    ContextPtr context_, const StorageID & table_id, Identity identity_, CheckTable check_table_)
+    ContextPtr context_, const StorageID & table_id, Identity identity_, Callbacks callbacks_)
     : context(std::move(context_))
     , identity(std::move(identity_))
-    , check_table(std::move(check_table_))
+    , callbacks(std::move(callbacks_))
     , log(getLogger(table_id.getNameForLogs() + " (SharedMergeTreeSession)"))
     , has_uuid(table_id.hasUUID())
     , readonly_reason(has_uuid ? "The replica has not joined yet" : no_uuid_message)
@@ -180,16 +183,19 @@ void SharedMergeTreeSession::setJoined(JoinedPtr joined_)
     readonly_reason.clear();
 }
 
-void SharedMergeTreeSession::setReadonly(const String & reason)
+void SharedMergeTreeSession::setReadonly(const String & reason, bool can_read)
 {
-    std::lock_guard lock(mutex);
-    if (joined)
     {
-        readonly_metric.emplace(CurrentMetrics::ReadonlyReplica);
-        readonly_start_time = time(nullptr);
-        joined.reset();
+        std::lock_guard lock(mutex);
+        if (joined)
+        {
+            readonly_metric.emplace(CurrentMetrics::ReadonlyReplica);
+            readonly_start_time = time(nullptr);
+            joined.reset();
+        }
+        readonly_reason = reason;
     }
-    readonly_reason = reason;
+    callbacks.deactivate(can_read);
 }
 
 LogEntry SharedMergeTreeSession::closeEntry(const String & author, UInt64 fence, const String & closed) const
@@ -298,7 +304,7 @@ void SharedMergeTreeSession::createOrJoin(
                 std::rethrow_exception(opened.error);
         }
 
-        check_table(opened);
+        callbacks.check_table(opened);
 
         const bool is_foreign = opened.member && !belongsTo(*opened.member, identity);
         if (opened.member && !is_foreign && !mayTakeBack(opened.member->epoch))
@@ -463,19 +469,10 @@ void SharedMergeTreeSession::join(
     if (!keeper->existsWatch(table->epochPath(epoch), nullptr, task->getWatchCallback()))
         throw Coordination::Exception::fromPath(Error::ZNONODE, table->epochPath(epoch));
 
-    /// All of these are read under one lock of Keeper, so they show one state.
-    auto lists = keeper->getChildren(Strings{table->partsPath(), table->logPath()});
-    if (!lists[0].names.empty())
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The table at {} has parts, which this version cannot read", identity.table_path);
-    if (lists[1].names.empty())
-        throw Exception(ErrorCodes::CORRUPTED_DATA, "The log of the table at {} is empty", identity.table_path);
-    for (const auto & name : lists[1].names)
-        result->head = std::max(result->head, SharedMergeTreeKeeper::parseLogName(name));
-
     /// The position exists from now on, so a replica of an idle table does not hold back the cleaning of the log.
     Position position;
     position.writes = 1;
-    position.applied = result->head;
+    position.applied = callbacks.load(*result);
     keeper->multi({
         table->checkEpoch(result->epoch),
         zkutil::makeSetRequest(table->positionPath(epoch), serializeRecord(position), 0)});
@@ -485,6 +482,7 @@ void SharedMergeTreeSession::join(
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure after the epoch of the replica was created");
     });
 
+    callbacks.activate(result);
     /// The name never goes back to an earlier epoch.
     UnorderedSetWithMemoryTracking<String> only_this_epoch{epoch};
     own_epochs.swap(only_this_epoch);
@@ -549,13 +547,19 @@ std::optional<String> SharedMergeTreeSession::attach()
     if (!mayTakeBack(opened.member->epoch))
         return describeOtherOwner(*keeper, *opened.table, opened.member->epoch);
 
-    check_table(opened);
+    callbacks.check_table(opened);
     join(keeper, std::move(opened), JoinMode::Attach);
     return {};
 }
 
+void SharedMergeTreeSession::schedule()
+{
+    task->schedule();
+}
+
 void SharedMergeTreeSession::run()
 {
+    FailPointInjection::pauseFailPoint(FailPoints::smt_session_pause);
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::run");
     SCOPE_EXIT({
         std::lock_guard lock(mutex);
@@ -574,13 +578,16 @@ void SharedMergeTreeSession::run()
             return;
         }
 
-        if (current)
-            setReadonly(current->keeper->expired() ? "The session in Keeper has expired" : "The epoch of the replica was closed");
+        /// As long as the epoch is open, the parts that it can see are not deleted. An expired session does not close it.
+        if (current && current->keeper->expired())
+            setReadonly("The session in Keeper has expired", /*can_read=*/ true);
+        else if (current)
+            setReadonly("The epoch of the replica was closed", /*can_read=*/ false);
 
         if (auto reason = attach())
         {
             LOG_ERROR(log, "The table stays in readonly mode: {}", *reason);
-            setReadonly(*reason);
+            setReadonly(*reason, /*can_read=*/ false);
         }
         else
         {
@@ -592,7 +599,6 @@ void SharedMergeTreeSession::run()
     {
         auto exception = std::current_exception();
         auto reason = getExceptionMessage(exception, /*with_stacktrace=*/ false);
-        setReadonly(reason);
 
         /// A race with another process ends with a user error of Keeper, and the next look at the path decides.
         bool retry = isRetryableException(exception);
@@ -608,6 +614,7 @@ void SharedMergeTreeSession::run()
         {
         }
 
+        setReadonly(reason, /*can_read=*/ retry);
         if (retry)
         {
             next_run_ms = std::min<size_t>(max_retry_ms, 100ul << std::min<size_t>(failures, 10));
@@ -647,7 +654,7 @@ void SharedMergeTreeSession::stop()
     current = tryGetJoined();
     if (!current)
         return;
-    setReadonly("The table is shut down");
+    setReadonly("The table is shut down", /*can_read=*/ true);
     removeLivenessNode(*current->keeper, *current->table, current->epoch);
 }
 
@@ -736,7 +743,7 @@ bool SharedMergeTreeSession::removeMember(const String & replica, const std::fun
             case RemoveResult::Retry:
             case RemoveResult::NotFound:
                 /// Look again: either the name is gone, or it has another epoch.
-                pauseBeforeRetry(retries++);
+                pauseBeforeRetry(retries++, log, fmt::format("the replica {} of the table at {}", replica, identity.table_path));
                 continue;
             case RemoveResult::Active:
                 throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED, "Cannot drop the replica {} of the table at {}, because it is active", replica, identity.table_path);
@@ -833,7 +840,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             case DropResult::NotOwner:
             case DropResult::Active:
             case DropResult::Retry:
-                pauseBeforeRetry(retries++);
+                pauseBeforeRetry(retries++, log, fmt::format("the replica {} of the table at {}", identity.replica, identity.table_path));
                 continue;
             case DropResult::Left:
                 LOG_INFO(log, "Replica {} has left the table at {}", identity.replica, identity.table_path);

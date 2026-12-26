@@ -672,6 +672,7 @@ public:
     /// the layout of files in packed storage.
     /// The list can be incomplete, in that case the remaining files should be written in any order.
     virtual Strings getPreferredFileOrder() const { return getCommonMetadataFiles(); }
+    static Strings getCommonMetadataFiles() { return Strings(COMMON_METADATA_FILES.begin(), COMMON_METADATA_FILES.end()); }
 
     std::optional<String> getRelativePathForPrefix(const String & prefix, bool detached = false, bool broken = false) const;
 
@@ -934,8 +935,6 @@ protected:
         "partition.dat",
         "ttl.txt",
     };
-
-    static Strings getCommonMetadataFiles() { return Strings(COMMON_METADATA_FILES.begin(), COMMON_METADATA_FILES.end()); }
 
     /// Primary key (correspond to primary.idx file).
     /// Lazily loaded in RAM. Contains each index_granularity-th value of primary key tuple.

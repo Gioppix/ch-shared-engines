@@ -28,8 +28,8 @@ MetadataStorageFromMemory::MetadataStorageFromMemory(
 
 void MetadataStorageFromMemory::assertExists(const std::string & path) const
 {
-    if (!existsFile(path))
-        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "File `{}` doesn't exist", path);
+    if (!existsFileOrDirectory(path))
+        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "File or directory `{}` doesn't exist", path);
 }
 
 const std::string & MetadataStorageFromMemory::getPath() const
