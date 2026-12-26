@@ -295,6 +295,10 @@ public:
     String epochPath(const String & epoch) const;
     String tokenPath(const String & hash) const;
     String cleanerPath() const;
+    String cleaningPath() const;
+    String retiredPath(const String & uid) const;
+    /// Its children are the parts that use objects of this one.
+    String referencesPath(const String & uid) const;
     String logPath() const;
     String logPath(Int64 sequence) const;
     static Int64 parseLogName(std::string_view name);
@@ -379,6 +383,53 @@ public:
     bool removeTokens(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease, const TokenNodes & nodes,
         const std::function<void()> & check_cancelled = {}) const;
+
+    /// A record of parts that were removed from the table and whose objects can still exist:
+    /// a drained entry of the log, or `retired/<uid>`. Each open epoch has passed the
+    /// entry and holds none of its parts, so nobody uses them any more.
+    struct Garbage
+    {
+        /// Of the entry. Nothing for a `retired` record.
+        std::optional<Int64> sequence;
+        VectorWithMemoryTracking<SharedMergeTree::RemovedPart> parts;
+    };
+
+    struct GarbageList
+    {
+        /// The ones whose deletion has begun already come first.
+        VectorWithMemoryTracking<Garbage> garbage;
+        /// Drained entries that removed no part. Only the entry itself has to go.
+        VectorWithMemoryTracking<Int64> empty_entries;
+        /// The newest entry always stays, because a join needs it. If it has removed parts too,
+        /// another entry has to follow before they can go.
+        bool is_newest_garbage = false;
+    };
+
+    /// Reads at most about `max_entries` entries, the oldest first. What it finds stays garbage
+    /// forever, but use it only in the same session, because references are read later.
+    GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries) const;
+
+    /// The division of the parts of one `Garbage`.
+    struct Cleaning
+    {
+        Garbage garbage;
+        /// All of their objects can be deleted, the one with the highest number last.
+        VectorWithMemoryTracking<SharedMergeTree::RemovedPart> unreferenced;
+        VectorWithMemoryTracking<SharedMergeTree::RemovedPart> referenced;
+        /// The content and the version of the node `cleaning` that has the unreferenced parts.
+        SharedMergeTree::Cleaning list;
+        Int32 list_version = 0;
+    };
+
+    /// Announces the deletion of the unreferenced parts, so that an audit does not miss their objects.
+    /// Returns nothing if somebody else has finished this record. A write that grows.
+    std::optional<Cleaning> beginCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Garbage & garbage) const;
+    /// Only after each object of the unreferenced parts is gone. Returns false if another cleaner
+    /// has changed the list. Then call `beginCleaning` again: the division can be another one by now.
+    /// A write that grows.
+    bool finishCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Cleaning & cleaning) const;
+    /// Only for `GarbageList::empty_entries`. Needs no lease, and Keeper accepts it also when it is short of memory.
+    void removeEntries(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const VectorWithMemoryTracking<Int64> & entries) const;
 
     struct Floor
     {

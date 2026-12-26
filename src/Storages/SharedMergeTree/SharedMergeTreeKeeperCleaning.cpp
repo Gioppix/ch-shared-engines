@@ -1,0 +1,343 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeperRequests.h>
+
+#include <Common/Exception.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
+#include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+
+#include <algorithm>
+#include <limits>
+
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+    extern const int SUPPORT_IS_DISABLED;
+    extern const int TABLE_IS_READ_ONLY;
+}
+
+using namespace SharedMergeTree;
+using Coordination::Error;
+using Coordination::Requests;
+using Coordination::Responses;
+
+namespace
+{
+
+/// An entry can contain small files, so more of them would make the replies of Keeper long.
+constexpr size_t entries_in_one_read = 16;
+constexpr size_t records_in_one_read = 100;
+/// So many can be left over by failures before nothing new is begun. The parts of one entry are never
+/// separated, so this keeps the node far below the limit of a request.
+constexpr size_t max_uids_in_list = 1000;
+
+void checkRead(const auto & read, const String & path)
+{
+    if (read.error == Error::ZNONODE)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", path);
+    if (read.error != Error::ZOK)
+        throw Coordination::Exception::fromPath(read.error, path);
+}
+
+[[noreturn]] void throwDropped(const String & table)
+{
+    throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table {} was dropped while it was cleaned", table);
+}
+
+/// A path without the marker can belong to another table. An absent node there is no proof of anything.
+void checkMarkerRead(const auto & read, const String & path, Int64 czxid, const String & table)
+{
+    if (read.error != Error::ZOK && read.error != Error::ZNONODE)
+        throw Coordination::Exception::fromPath(read.error, path);
+    if (read.error == Error::ZNONODE || read.stat.czxid != czxid)
+        throwDropped(table);
+}
+
+void checkDependencies(const RemovedPart & part)
+{
+    /// The references have to go together with the record. Leave both until that is supported.
+    if (!part.deps.empty())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot clean the part {}, because it uses objects of other parts", part.uid);
+}
+
+UnorderedSetWithMemoryTracking<String> toSet(const VectorWithMemoryTracking<String> & uids)
+{
+    return {uids.begin(), uids.end()};
+}
+
+}
+
+SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries) const
+{
+    /// The order is the proof: the records first, the positions afterwards, and the references at last (`beginCleaning`), all
+    /// of it in this session. An epoch that is created after the list was read never sees the parts of these records.
+    keeper.sync(tablePath());
+    const auto retired_path = tablePath() + "/retired";
+    const auto epochs_path = tablePath() + "/epochs";
+    auto lists = keeper.getChildren(Strings{logPath(), retired_path, epochs_path});
+
+    VectorWithMemoryTracking<Int64> sequences;
+    sequences.reserve(lists[0].names.size());
+    for (const auto & name : lists[0].names)
+        sequences.push_back(parseLogName(name));
+    std::ranges::sort(sequences);
+
+    const auto recovery_path = tablePath() + "/recovery";
+    const auto & epochs = lists[2].names;
+    Strings paths{markerPath(), recovery_path, cleaningPath()};
+    const size_t first_epoch = paths.size();
+    for (const auto & epoch : epochs)
+    {
+        paths.push_back(epochPath(epoch));
+        paths.push_back(positionPath(epoch));
+    }
+    auto reads = keeper.tryGet(paths);
+    checkMarkerRead(reads[0], paths[0], joined.marker_czxid, tablePath());
+    checkRead(reads[1], paths[1]);
+    checkRead(reads[2], paths[2]);
+    if (sequences.empty())
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The log of the table {} is empty", tablePath());
+
+    Int64 passed_by_all = std::numeric_limits<Int64>::max();
+    if (const auto recovery = parseRecord<Recovery>(reads[1].data); recovery.state != "off")
+        passed_by_all = recovery.position;
+    UnorderedSetWithMemoryTracking<Int64> in_use;
+    bool is_own_open = false;
+    for (size_t i = 0; i < epochs.size(); ++i)
+    {
+        const size_t index = first_epoch + 2 * i;
+        const auto & epoch = reads[index];
+        /// It was closed since the list was read.
+        if (epoch.error == Error::ZNONODE && reads[index + 1].error == Error::ZNONODE)
+            continue;
+        checkRead(epoch, paths[index]);
+        checkRead(reads[index + 1], paths[index + 1]);
+        const auto position = parseRecord<Position>(reads[index + 1].data);
+        passed_by_all = std::min(passed_by_all, position.applied);
+        in_use.insert(position.in_use.begin(), position.in_use.end());
+        if (epochs[i] == joined.epoch)
+            is_own_open = epoch.stat.czxid == joined.epoch_czxid;
+    }
+    if (!is_own_open)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The epoch {} of the table {} was closed", joined.epoch, tablePath());
+
+    const auto being_deleted = toSet(parseRecord<SharedMergeTree::Cleaning>(reads[2].data).uids);
+    auto is_begun = [&](const Garbage & garbage)
+    {
+        return std::ranges::any_of(garbage.parts, [&](const auto & part) { return being_deleted.contains(part.uid); });
+    };
+
+    GarbageList result;
+    const Int64 newest = sequences.back();
+    std::erase_if(sequences, [&](Int64 sequence)
+    {
+        return sequence > passed_by_all
+            /// It is only read to see that nobody deletes what is still in use.
+            || (in_use.contains(sequence) && (being_deleted.empty() || sequence == newest));
+    });
+    for (size_t start = 0; start < std::min(sequences.size(), max_entries); start += entries_in_one_read)
+    {
+        Strings entries;
+        for (size_t i = start; i < std::min(start + entries_in_one_read, sequences.size()); ++i)
+            entries.push_back(logPath(sequences[i]));
+        auto responses = keeper.tryGet(entries);
+        for (size_t i = 0; i < entries.size(); ++i)
+        {
+            /// Another cleaner was faster.
+            if (responses[i].error == Error::ZNONODE)
+                continue;
+            checkRead(responses[i], entries[i]);
+            Garbage garbage{sequences[start + i], parseRecord<LogEntry>(responses[i].data).removed};
+            if (in_use.contains(*garbage.sequence))
+            {
+                if (is_begun(garbage))
+                    throw Exception(ErrorCodes::CORRUPTED_DATA,
+                        "Objects of the parts that the log entry {} removes are being deleted, although a replica still uses them", entries[i]);
+                continue;
+            }
+            if (*garbage.sequence == newest)
+            {
+                result.is_newest_garbage = !garbage.parts.empty();
+                continue;
+            }
+            if (garbage.parts.empty())
+                result.empty_entries.push_back(*garbage.sequence);
+            else
+                result.garbage.push_back(std::move(garbage));
+        }
+    }
+
+    const auto & retired = lists[1].names;
+    for (size_t start = 0; start < retired.size(); start += records_in_one_read)
+    {
+        Strings records;
+        Strings references;
+        for (size_t i = start; i < std::min(start + records_in_one_read, retired.size()); ++i)
+        {
+            records.push_back(retiredPath(retired[i]));
+            references.push_back(referencesPath(retired[i]));
+        }
+        auto referrers = keeper.tryGetChildren(references);
+        auto responses = keeper.tryGet(records);
+        for (size_t i = 0; i < records.size(); ++i)
+        {
+            if (referrers[i].error != Error::ZNONODE)
+                checkRead(referrers[i], references[i]);
+            if (responses[i].error == Error::ZNONODE || (referrers[i].error == Error::ZOK && !referrers[i].names.empty()))
+                continue;
+            checkRead(responses[i], records[i]);
+            const auto record = parseRecord<Retired>(responses[i].data);
+            if (record.uid != retired[start + i])
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "Wrong SharedMergeTree retired owner at {}", records[i]);
+            result.garbage.push_back({{}, {record}});
+        }
+    }
+
+    for (const auto & garbage : result.garbage)
+        for (const auto & part : garbage.parts)
+            checkDependencies(part);
+    if (being_deleted.size() > max_uids_in_list)
+        std::erase_if(result.garbage, [&](const auto & garbage) { return !is_begun(garbage); });
+    else
+        std::ranges::stable_partition(result.garbage, is_begun);
+    return result;
+}
+
+std::optional<SharedMergeTreeKeeper::Cleaning> SharedMergeTreeKeeper::beginCleaning(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Garbage & garbage) const
+{
+    const auto record_path = garbage.sequence ? logPath(*garbage.sequence) : retiredPath(garbage.parts.at(0).uid);
+    while (true)
+    {
+        Cleaning result{.garbage = garbage, .unreferenced = {}, .referenced = {}, .list = {}, .list_version = 0};
+        Coordination::Stat stat;
+        result.list = parseRecord<SharedMergeTree::Cleaning>(keeper.get(cleaningPath(), &stat));
+        result.list_version = stat.version;
+        const auto being_deleted = toSet(result.list.uids);
+
+        /// Nobody can add a reference to a part that is in no table, so what has none now never gets one. The marker is read
+        /// together with them: after a drop, missing references would prove nothing.
+        Strings paths;
+        for (const auto & part : garbage.parts)
+            paths.push_back(referencesPath(part.uid));
+        paths.push_back(markerPath());
+        auto references = keeper.tryGetChildren(paths);
+        checkMarkerRead(references[garbage.parts.size()], paths.back(), joined.marker_czxid, tablePath());
+
+        const size_t listed = result.list.uids.size();
+        for (size_t i = 0; i < garbage.parts.size(); ++i)
+        {
+            const auto & part = garbage.parts[i];
+            checkDependencies(part);
+            if (references[i].error != Error::ZNONODE)
+                checkRead(references[i], paths[i]);
+            const bool is_listed = being_deleted.contains(part.uid);
+            if (references[i].error == Error::ZNONODE || references[i].names.empty())
+            {
+                result.unreferenced.push_back(part);
+                if (!is_listed)
+                    result.list.uids.push_back(part.uid);
+                continue;
+            }
+            if (is_listed || !garbage.sequence)
+                throw Exception(ErrorCodes::CORRUPTED_DATA,
+                    "The part {} at {} has got a reference after it was found to have none", part.uid, record_path);
+            result.referenced.push_back(part);
+        }
+        if (result.list.uids.size() == listed)
+            return result;
+
+        /// Without the check of the record, a slow cleaner could add a part that nobody ever removes from the list.
+        Requests ops{
+            checkMarker(joined),
+            zkutil::makeCheckRequest(record_path, -1),
+            zkutil::makeSetRequest(cleaningPath(), serializeRecord(result.list), result.list_version)};
+        Responses responses;
+        const auto code = tryWrite(keeper, ops, responses);
+        if (code == Error::ZOK)
+        {
+            result.list_version = dynamic_cast<const Coordination::SetResponse &>(*responses.back()).stat.version;
+            return result;
+        }
+        if (code != Error::ZNONODE && code != Error::ZBADVERSION)
+            zkutil::KeeperMultiException::check(code, ops, responses);
+        const auto failed = zkutil::getFailedOpIndex(code, responses);
+        if (failed == 0)
+            throwDropped(tablePath());
+        if (failed == 1)
+            return {};
+        if (code != Error::ZBADVERSION)
+            zkutil::KeeperMultiException::check(code, ops, responses);
+        /// Another cleaner has changed the list. A reference can be gone by now, so the division is made again.
+    }
+}
+
+bool SharedMergeTreeKeeper::finishCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Cleaning & cleaning) const
+{
+    const auto & garbage = cleaning.garbage;
+    Requests ops{
+        checkMarker(joined),
+        zkutil::makeRemoveRequest(garbage.sequence ? logPath(*garbage.sequence) : retiredPath(garbage.parts.at(0).uid), -1)};
+    for (const auto & part : cleaning.referenced)
+        ops.emplace_back(zkutil::makeCreateRequest(retiredPath(part.uid), serializeRecord(Retired{part, {}}), zkutil::CreateMode::Persistent));
+    const size_t list_index = ops.size();
+    if (!cleaning.unreferenced.empty())
+    {
+        UnorderedSetWithMemoryTracking<String> deleted;
+        for (const auto & part : cleaning.unreferenced)
+            deleted.insert(part.uid);
+        auto list = cleaning.list;
+        std::erase_if(list.uids, [&](const auto & uid) { return deleted.contains(uid); });
+        ops.emplace_back(zkutil::makeSetRequest(cleaningPath(), serializeRecord(list), cleaning.list_version));
+    }
+
+    Responses responses;
+    const auto code = tryWrite(keeper, ops, responses);
+    if (code == Error::ZOK)
+        return true;
+    if (code != Error::ZNONODE && code != Error::ZBADVERSION)
+        zkutil::KeeperMultiException::check(code, ops, responses);
+    const auto failed = zkutil::getFailedOpIndex(code, responses);
+    if (failed == 0)
+        throwDropped(tablePath());
+    /// Somebody else has finished the record.
+    if (failed == 1 && code == Error::ZNONODE)
+        return true;
+    if (failed != list_index || code != Error::ZBADVERSION)
+        zkutil::KeeperMultiException::check(code, ops, responses);
+    return false;
+}
+
+void SharedMergeTreeKeeper::removeEntries(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const VectorWithMemoryTracking<Int64> & entries) const
+{
+    for (size_t start = 0; start < entries.size(); start += zkutil::MULTI_BATCH_SIZE)
+    {
+        VectorWithMemoryTracking<Int64> batch(
+            entries.begin() + start, entries.begin() + std::min(start + zkutil::MULTI_BATCH_SIZE, entries.size()));
+        while (!batch.empty())
+        {
+            Requests ops{checkMarker(joined)};
+            for (const auto sequence : batch)
+                ops.emplace_back(zkutil::makeRemoveRequest(logPath(sequence), -1));
+            Responses responses;
+            const auto code = tryWrite(keeper, ops, responses);
+            if (code == Error::ZOK)
+                break;
+            if (code != Error::ZNONODE && code != Error::ZBADVERSION)
+                zkutil::KeeperMultiException::check(code, ops, responses);
+            const auto failed = zkutil::getFailedOpIndex(code, responses);
+            if (failed == 0)
+                throwDropped(tablePath());
+            /// Another cleaner was faster. The number of an entry is never used again.
+            batch.erase(batch.begin() + failed - 1);
+        }
+    }
+}
+
+}

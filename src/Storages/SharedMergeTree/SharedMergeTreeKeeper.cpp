@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeperRequests.h>
 
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -127,15 +128,6 @@ void checkPathComponents(std::string_view path)
     }
 }
 
-Coordination::RequestPtr checkIdentity(const String & path, Int64 czxid, Int32 version = -1, Int32 cversion = -1)
-{
-    if (czxid == -1)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Missing creation zxid for {}", path);
-    return makeCheckRequest(path, -1, false, Coordination::Stat{
-        .czxid = czxid, .mzxid = -1, .ctime = -1, .mtime = -1, .version = version, .cversion = cversion,
-        .aversion = -1, .ephemeralOwner = -1, .dataLength = -1, .numChildren = -1, .pzxid = -1});
-}
-
 void prepareAncestors(zkutil::ZooKeeper & keeper, Requests & ops, const String & path)
 {
     Strings parents;
@@ -176,27 +168,6 @@ void checkCreateResult(Error code, const Requests & ops, const Responses & respo
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Reserved table or database marker {} exists", check->path);
     }
     zkutil::KeeperMultiException::check(code, ops, responses);
-}
-
-/// `tryMulti` throws on `ZOUTOFMEMORY`. Keep the actual session even if
-/// an injected fault disconnects the client before the caller sees it.
-Error tryWrite(
-    zkutil::ZooKeeper & keeper, const Requests & ops, Responses & responses, ZooKeeperWithFaultInjection * client = nullptr,
-    SharedMergeTreeKeeperBackoff::Write write = SharedMergeTreeKeeperBackoff::Write::Growing)
-{
-    try
-    {
-        return client ? client->tryMulti(ops, responses) : keeper.tryMulti(ops, responses);
-    }
-    catch (const Coordination::Exception & e)
-    {
-        if (e.code == Error::ZOUTOFMEMORY)
-        {
-            LockMemoryExceptionInThread lock(VariableContext::Global);
-            SharedMergeTreeKeeperBackoff::get(keeper)->reportIfRefused(write, e.code);
-        }
-        throw;
-    }
 }
 
 /// Only Keeper knows the name of an ephemeral sequential node until we
@@ -490,6 +461,23 @@ String SharedMergeTreeKeeper::tokenPath(const String & hash) const
 String SharedMergeTreeKeeper::cleanerPath() const
 {
     return joinZooKeeperPath(tablePath(), "cleaner");
+}
+
+String SharedMergeTreeKeeper::cleaningPath() const
+{
+    return joinZooKeeperPath(tablePath(), "cleaning");
+}
+
+String SharedMergeTreeKeeper::retiredPath(const String & uid) const
+{
+    checkComponent(uid);
+    return joinZooKeeperPath(tablePath(), "retired", uid);
+}
+
+String SharedMergeTreeKeeper::referencesPath(const String & uid) const
+{
+    checkComponent(uid);
+    return joinZooKeeperPath(marker.root, "refs", uid);
 }
 
 String SharedMergeTreeKeeper::logPath() const

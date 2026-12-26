@@ -1,0 +1,544 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+
+#include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/TestKeeper.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <functional>
+
+
+namespace DB::ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+    extern const int SUPPORT_IS_DISABLED;
+    extern const int TABLE_IS_READ_ONLY;
+}
+
+namespace DB::SharedMergeTree
+{
+namespace
+{
+
+using Garbage = SharedMergeTreeKeeper::Garbage;
+using Cleaning = SharedMergeTreeKeeper::Cleaning;
+
+/// Lets another cleaner act just before a write.
+class HookedKeeper final : public Coordination::TestKeeper
+{
+public:
+    using TestKeeper::TestKeeper;
+
+    std::function<void()> before_write;
+    size_t writes = 0;
+
+    using TestKeeper::multi;
+    void multi(std::span<const Coordination::RequestPtr> requests, Coordination::MultiCallback callback) override
+    {
+        if (!requests.empty() && dynamic_cast<const Coordination::CheckRequest *>(requests.front().get()))
+        {
+            ++writes;
+            if (before_write)
+                std::exchange(before_write, {})();
+        }
+        TestKeeper::multi(requests, std::move(callback));
+    }
+};
+
+/// Two replicas. The commits and the positions are written directly.
+class SharedMergeTreeCleaningTest : public ::testing::Test
+{
+protected:
+    struct Member
+    {
+        Replica owner;
+        Epoch record;
+        SharedMergeTreeKeeper::JoinedEpoch joined{};
+    };
+
+    zkutil::ZooKeeper::Ptr makeKeeper()
+    {
+        auto impl = std::make_unique<HookedKeeper>(zkutil::ZooKeeperArgs{});
+        hooked = impl.get();
+        return zkutil::ZooKeeper::createWithoutKillingPreviousSessions(std::unique_ptr<Coordination::IKeeper>(std::move(impl)));
+    }
+
+    static Member makeMember(const String & name, char digit)
+    {
+        Member result;
+        result.owner = {String(32, digit), String(32, digit), String(32, digit), {}};
+        result.record = {name, result.owner.server, "localhost", 1, {}, 1, 30000, {}, {}};
+        return result;
+    }
+
+    /// Owned by `zk`.
+    HookedKeeper * hooked = nullptr;
+    zkutil::ZooKeeper::Ptr zk = makeKeeper();
+    RootID root = SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", String(32, 'b'));
+    SharedMergeTreeKeeper::Creation creation = SharedMergeTreeKeeper::reserveIncarnation(*zk, "/smt", root.root_id);
+    TableMarker marker{creation.incarnation(), "/smt", root.root_id, 16, {}};
+    RegistryEntry registry{"/t", marker.incarnation, marker.root_id, "s3", "https://example.com", "test", "data/", 16, {}};
+    SharedMergeTreeKeeper table{marker, registry};
+    Member first = makeMember("r1", 'c');
+    Member second = makeMember("r2", 'd');
+    UInt64 attempts = 0;
+
+    LogEntry makeEntry(const String & type, char kind)
+    {
+        LogEntry result;
+        result.type = type;
+        result.epoch = first.owner.epoch;
+        result.id = AttemptID{result.epoch, kind, attempts++}.toString();
+        result.replica = first.record.replica;
+        result.created = 1;
+        return result;
+    }
+
+    PartRecord makePart(const String & name, const String & uid) const
+    {
+        PartRecord part;
+        part.name = name;
+        part.uid = uid;
+        part.checksum = String(32, 'A');
+        part.storage = "packed";
+        part.metadata_end = 10;
+        part.index_end = 20;
+        part.own_blobs = 1;
+        part.own_bytes = 100;
+        part.blobs.push_back({AttemptID::parse(uid).blobKey(marker.incarnation, marker.shards, 0), 100, "data.packed"});
+        return part;
+    }
+
+    void SetUp() override
+    {
+        LogEntry create = makeEntry("create", 'f');
+        create.epoch = String(32, '9');
+        create.id = AttemptID{create.epoch, 'f', 0}.toString();
+        create.metadata = "metadata";
+        create.columns = "columns";
+        create.metadata_version = 0;
+        table.createTable(*zk, create, creation);
+        for (auto * member : {&first, &second})
+            member->joined = table.join(*zk, member->owner, member->record, SharedMergeTreeKeeper::JoinMode::Create);
+    }
+
+    Int64 append(const LogEntry & entry)
+    {
+        const auto path = zk->create(table.logPath() + "/log-", serializeRecord(entry), zkutil::CreateMode::PersistentSequential);
+        return SharedMergeTreeKeeper::parseLogName(zkutil::zooKeeperNodeName(path));
+    }
+
+    RemovedPart insert(Int64 block)
+    {
+        auto entry = makeEntry("insert", 'i');
+        entry.added.emplace_back().part = makePart(fmt::format("all_{}_{}_0", block, block), entry.id);
+        append(entry);
+        return entry.added.front().part;
+    }
+
+    Int64 merge(const VectorWithMemoryTracking<RemovedPart> & inputs, const String & target)
+    {
+        auto entry = makeEntry("merge", 'm');
+        entry.added.emplace_back().part = makePart(target, entry.id);
+        entry.removed = inputs;
+        return append(entry);
+    }
+
+    void setPosition(const Member & member, Int64 applied, VectorWithMemoryTracking<Int64> in_use = {}) const
+    {
+        Position position;
+        position.applied = applied;
+        position.in_use = std::move(in_use);
+        zk->set(table.positionPath(member.owner.epoch), serializeRecord(position));
+    }
+
+    void setPositions(Int64 applied) const
+    {
+        setPosition(first, applied);
+        setPosition(second, applied);
+    }
+
+    void closeEpoch(const Member & member) const
+    {
+        const auto path = table.epochPath(member.owner.epoch);
+        zk->remove(path + "/active");
+        zk->multi({
+            zkutil::makeRemoveRequest(path + "/alive", -1),
+            zkutil::makeRemoveRequest(path + "/position", -1),
+            zkutil::makeRemoveRequest(path, -1),
+            zkutil::makeCreateRequest("/t/closed_epochs/" + member.owner.epoch, serializeRecord(ClosedEpoch{1, {}}), zkutil::CreateMode::Persistent)});
+    }
+
+    void addReference(const RemovedPart & owner, const String & referrer) const
+    {
+        zk->createIfNotExists(table.referencesPath(owner.uid), "");
+        zk->create(table.referencesPath(owner.uid) + "/" + referrer,
+            serializeRecord(Reference{marker.incarnation, "/t", owner.own_blobs, owner.own_bytes, {}}), zkutil::CreateMode::Persistent);
+    }
+
+    void setList(const VectorWithMemoryTracking<String> & uids) const
+    {
+        zk->set(table.cleaningPath(), serializeRecord(SharedMergeTree::Cleaning{uids, {}}));
+    }
+
+    VectorWithMemoryTracking<String> getList() const
+    {
+        return parseRecord<SharedMergeTree::Cleaning>(zk->get(table.cleaningPath())).uids;
+    }
+
+    auto find(size_t max_entries = 1000) const { return table.findGarbage(*zk, first.joined, max_entries); }
+
+    std::optional<Cleaning> begin(const Garbage & garbage) const { return table.beginCleaning(*zk, first.joined, garbage); }
+
+    bool finish(const Cleaning & cleaning) const { return table.finishCleaning(*zk, first.joined, cleaning); }
+
+    static VectorWithMemoryTracking<Int64> sequencesOf(const VectorWithMemoryTracking<Garbage> & garbage)
+    {
+        VectorWithMemoryTracking<Int64> result;
+        for (const auto & item : garbage)
+            result.push_back(item.sequence.value_or(-1));
+        return result;
+    }
+
+    static VectorWithMemoryTracking<String> uidsOf(const VectorWithMemoryTracking<RemovedPart> & parts)
+    {
+        VectorWithMemoryTracking<String> result;
+        for (const auto & part : parts)
+            result.push_back(part.uid);
+        return result;
+    }
+
+    static int errorOf(const std::function<void()> & call)
+    {
+        try
+        {
+            call();
+        }
+        catch (const Exception & e)
+        {
+            return e.code();
+        }
+        return 0;
+    }
+};
+
+using Numbers = VectorWithMemoryTracking<Int64>;
+using UIDs = VectorWithMemoryTracking<String>;
+
+TEST_F(SharedMergeTreeCleaningTest, FindOnlyWhatEveryEpochHasPassed)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    ASSERT_EQ(merge({a, b}, "all_1_2_1"), 3);
+    insert(3);
+
+    /// A replica that is joining holds back everything.
+    setPosition(first, 4);
+    EXPECT_TRUE(find().garbage.empty());
+    EXPECT_TRUE(find().empty_entries.empty());
+
+    setPosition(second, 2);
+    EXPECT_TRUE(find().garbage.empty());
+    EXPECT_EQ(find().empty_entries, (Numbers{0, 1, 2}));
+
+    /// It has applied the merge, and a query still reads the sources.
+    setPosition(second, 3, {3});
+    EXPECT_TRUE(find().garbage.empty());
+
+    setPosition(second, 3);
+    const auto found = find();
+    ASSERT_EQ(sequencesOf(found.garbage), (Numbers{3}));
+    EXPECT_EQ(uidsOf(found.garbage[0].parts), (UIDs{a.uid, b.uid}));
+    EXPECT_EQ(found.empty_entries, (Numbers{0, 1, 2}));
+    EXPECT_FALSE(found.is_newest_garbage);
+}
+
+TEST_F(SharedMergeTreeCleaningTest, NewestEntryStays)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    setPositions(3);
+    auto found = find();
+    EXPECT_TRUE(found.garbage.empty());
+    EXPECT_EQ(found.empty_entries, (Numbers{0, 1, 2}));
+    EXPECT_TRUE(found.is_newest_garbage);
+
+    insert(3);
+    found = find();
+    EXPECT_EQ(sequencesOf(found.garbage), (Numbers{3}));
+    EXPECT_FALSE(found.is_newest_garbage);
+}
+
+TEST_F(SharedMergeTreeCleaningTest, OnlyOpenEpochsHoldBack)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPosition(first, 4);
+    EXPECT_TRUE(find().garbage.empty());
+    closeEpoch(second);
+    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{3}));
+
+    /// A closed replica proves nothing any more.
+    closeEpoch(first);
+    EXPECT_EQ(errorOf([&] { find(); }), ErrorCodes::TABLE_IS_READ_ONLY);
+}
+
+TEST_F(SharedMergeTreeCleaningTest, UnknownRecoveryStateStopsCleaning)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+    ASSERT_EQ(find().garbage.size(), 1);
+    zk->set("/t/recovery", "format version: 1\ngeneration: 0\nstate: on\nposition: 0\n");
+    EXPECT_THROW(find(), Exception);
+}
+
+TEST_F(SharedMergeTreeCleaningTest, AnnounceDeleteAndFinish)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+
+    const auto cleaning = begin(find().garbage.at(0));
+    ASSERT_TRUE(cleaning);
+    EXPECT_EQ(uidsOf(cleaning->unreferenced), (UIDs{a.uid, b.uid}));
+    EXPECT_TRUE(cleaning->referenced.empty());
+    EXPECT_EQ(getList(), (UIDs{a.uid, b.uid}));
+
+    /// The next cleaner after a crash takes it over, and writes nothing before it deletes.
+    const auto writes = hooked->writes;
+    const auto again = begin(find().garbage.at(0));
+    ASSERT_TRUE(again);
+    EXPECT_EQ(hooked->writes, writes);
+    EXPECT_EQ(again->list_version, cleaning->list_version);
+    EXPECT_EQ(uidsOf(again->unreferenced), (UIDs{a.uid, b.uid}));
+
+    EXPECT_TRUE(finish(*again));
+    EXPECT_FALSE(zk->exists(table.logPath(3)));
+    EXPECT_TRUE(getList().empty());
+    /// The first one was only slow.
+    EXPECT_TRUE(finish(*cleaning));
+    EXPECT_FALSE(begin(cleaning->garbage));
+    EXPECT_TRUE(getList().empty());
+    EXPECT_TRUE(find().garbage.empty());
+}
+
+TEST_F(SharedMergeTreeCleaningTest, ReferencedPartIsRetired)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+    const auto referrer = AttemptID{String(32, 'e'), 'm', 1}.toString();
+    addReference(b, referrer);
+
+    const auto cleaning = begin(find().garbage.at(0));
+    ASSERT_TRUE(cleaning);
+    EXPECT_EQ(uidsOf(cleaning->unreferenced), (UIDs{a.uid}));
+    EXPECT_EQ(uidsOf(cleaning->referenced), (UIDs{b.uid}));
+    EXPECT_EQ(getList(), (UIDs{a.uid}));
+    EXPECT_TRUE(finish(*cleaning));
+    EXPECT_FALSE(zk->exists(table.logPath(3)));
+    EXPECT_EQ(parseRecord<Retired>(zk->get(table.retiredPath(b.uid))).name, b.name);
+    EXPECT_TRUE(find().garbage.empty());
+
+    zk->remove(table.referencesPath(b.uid) + "/" + referrer);
+    const auto found = find();
+    ASSERT_EQ(sequencesOf(found.garbage), (Numbers{-1}));
+    const auto last = begin(found.garbage[0]);
+    ASSERT_TRUE(last);
+    EXPECT_EQ(getList(), (UIDs{b.uid}));
+    EXPECT_TRUE(finish(*last));
+    EXPECT_FALSE(zk->exists(table.retiredPath(b.uid)));
+    EXPECT_TRUE(getList().empty());
+}
+
+TEST_F(SharedMergeTreeCleaningTest, TwoCleanersDivideAgain)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    const auto c = insert(3);
+    const auto d = insert(4);
+    merge({c, d}, "all_3_4_1");
+    insert(5);
+    setPositions(7);
+    const auto referrer = AttemptID{String(32, 'e'), 'm', 1}.toString();
+    addReference(b, referrer);
+    const auto found = find();
+    ASSERT_EQ(sequencesOf(found.garbage), (Numbers{3, 6}));
+
+    /// The other one takes both entries after the first has seen the reference, and before it writes.
+    std::optional<Cleaning> other;
+    hooked->before_write = [&]
+    {
+        zk->remove(table.referencesPath(b.uid) + "/" + referrer);
+        ASSERT_TRUE(begin(found.garbage[1]));
+        other = begin(found.garbage[0]);
+    };
+    const auto cleaning = begin(found.garbage[0]);
+    ASSERT_TRUE(cleaning && other);
+    EXPECT_EQ(uidsOf(cleaning->unreferenced), (UIDs{a.uid, b.uid}));
+    EXPECT_EQ(getList(), (UIDs{c.uid, d.uid, a.uid, b.uid}));
+
+    /// What the other one is deleting stays in the list.
+    EXPECT_TRUE(finish(*cleaning));
+    EXPECT_EQ(getList(), (UIDs{c.uid, d.uid}));
+    EXPECT_FALSE(zk->exists(table.retiredPath(b.uid)));
+    EXPECT_TRUE(finish(*other));
+    EXPECT_EQ(getList(), (UIDs{c.uid, d.uid}));
+}
+
+TEST_F(SharedMergeTreeCleaningTest, OldDivisionCannotFinish)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+    const auto referrer = AttemptID{String(32, 'e'), 'm', 1}.toString();
+    addReference(b, referrer);
+    const auto garbage = find().garbage.at(0);
+    const auto slow = begin(garbage);
+    ASSERT_TRUE(slow);
+
+    /// The other one deletes the second part now, so it must not get a `retired` record.
+    zk->remove(table.referencesPath(b.uid) + "/" + referrer);
+    const auto fast = begin(garbage);
+    ASSERT_TRUE(fast);
+    EXPECT_EQ(uidsOf(fast->unreferenced), (UIDs{a.uid, b.uid}));
+    EXPECT_FALSE(finish(*slow));
+    EXPECT_TRUE(zk->exists(table.logPath(3)));
+    EXPECT_FALSE(zk->exists(table.retiredPath(b.uid)));
+    EXPECT_EQ(getList(), (UIDs{a.uid, b.uid}));
+    EXPECT_TRUE(finish(*fast));
+    EXPECT_TRUE(getList().empty());
+}
+
+TEST_F(SharedMergeTreeCleaningTest, SlowCleanerListsNothingWithoutRecord)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+    const auto garbage = find().garbage.at(0);
+    hooked->before_write = [&] { zk->remove(table.logPath(3)); };
+    EXPECT_FALSE(begin(garbage));
+    EXPECT_TRUE(getList().empty());
+}
+
+TEST_F(SharedMergeTreeCleaningTest, UseOfDeletedPartIsDamage)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+    const auto garbage = find().garbage.at(0);
+    ASSERT_TRUE(begin(garbage));
+
+    setPosition(second, 4, {3});
+    EXPECT_EQ(errorOf([&] { find(); }), ErrorCodes::CORRUPTED_DATA);
+    setPosition(second, 4);
+    addReference(a, AttemptID{String(32, 'e'), 'm', 1}.toString());
+    EXPECT_EQ(errorOf([&] { begin(garbage); }), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(getList(), (UIDs{a.uid, b.uid}));
+}
+
+TEST_F(SharedMergeTreeCleaningTest, AnotherTableAtPath)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+    const auto garbage = find().garbage.at(0);
+    const auto cleaning = begin(garbage);
+    ASSERT_TRUE(cleaning);
+
+    /// The names of the entries begin again there, and the versions too.
+    ++first.joined.marker_czxid;
+    EXPECT_EQ(errorOf([&] { find(); }), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_EQ(errorOf([&] { begin(garbage); }), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_EQ(errorOf([&] { finish(*cleaning); }), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_EQ(errorOf([&] { table.removeEntries(*zk, first.joined, {1}); }), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_TRUE(zk->exists(table.logPath(1)));
+    EXPECT_TRUE(zk->exists(table.logPath(3)));
+}
+
+TEST_F(SharedMergeTreeCleaningTest, DropDuringBegin)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+    const auto garbage = find().garbage.at(0);
+    hooked->before_write = [&] { zk->remove(table.markerPath()); };
+    EXPECT_EQ(errorOf([&] { begin(garbage); }), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_TRUE(getList().empty());
+}
+
+TEST_F(SharedMergeTreeCleaningTest, PartWithDependenciesIsRefused)
+{
+    auto a = insert(1);
+    const auto b = insert(2);
+    a.deps.push_back({AttemptID{String(32, 'e'), 'i', 1}.toString(), marker.incarnation, 1, 100});
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+    EXPECT_EQ(errorOf([&] { find(); }), ErrorCodes::SUPPORT_IS_DISABLED);
+}
+
+TEST_F(SharedMergeTreeCleaningTest, RemoveEmptyEntries)
+{
+    for (Int64 i = 1; i <= 250; ++i)
+        insert(i);
+    setPositions(250);
+    /// Whole batches are read.
+    EXPECT_EQ(find(20).empty_entries.size(), 32);
+    auto entries = find().empty_entries;
+    ASSERT_EQ(entries.size(), 250);
+
+    /// Another cleaner was faster with some of them.
+    for (Int64 sequence : {0, 7, 99, 100, 249})
+        zk->remove(table.logPath(sequence));
+    table.removeEntries(*zk, first.joined, entries);
+    EXPECT_EQ(zk->getChildren(table.logPath()), Strings{"log-0000000250"});
+    EXPECT_TRUE(find().empty_entries.empty());
+}
+
+TEST_F(SharedMergeTreeCleaningTest, NothingNewWhileListIsLong)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    const auto c = insert(3);
+    const auto d = insert(4);
+    merge({c, d}, "all_3_4_1");
+    insert(5);
+    setPositions(7);
+    ASSERT_TRUE(begin(find().garbage.at(1)));
+    /// What has begun comes first.
+    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{6, 3}));
+
+    auto uids = getList();
+    for (UInt64 i = 0; i < 1000; ++i)
+        uids.push_back(AttemptID{String(32, 'e'), 'i', i}.toString());
+    setList(uids);
+    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{6}));
+}
+
+}
+}
