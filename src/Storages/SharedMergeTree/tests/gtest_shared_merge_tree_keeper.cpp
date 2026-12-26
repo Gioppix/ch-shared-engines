@@ -33,6 +33,10 @@ using Floor = SharedMergeTreeKeeper::Floor;
 using Committed = SharedMergeTreeKeeper::Committed;
 using Unknown = SharedMergeTreeKeeper::Unknown;
 using Refused = SharedMergeTreeKeeper::Refused;
+using Insert = SharedMergeTreeKeeper::Insert;
+using ExistingToken = SharedMergeTreeKeeper::ExistingToken;
+using TokenHashes = SharedMergeTreeKeeper::TokenHashes;
+using TokenState = SharedMergeTreeKeeper::TokenState;
 
 Floor pin(Int64 position)
 {
@@ -216,7 +220,33 @@ protected:
 
     auto allocate()
     {
-        return table.allocateInsert(client, joined, "all");
+        return std::get<std::unique_ptr<Insert>>(table.allocateInsert(client, joined, "all", {}));
+    }
+
+    LogEntry insertWithTokens(const Insert & insert, UInt64 counter, const TokenHashes & hashes) const
+    {
+        auto result = insertEntry(insert.blockNumber(), counter);
+        result.tokens = hashes;
+        return result;
+    }
+
+    /// As `DROP PARTITION` does for the blocks of the parts that it removes.
+    void voidBlocks(VectorWithMemoryTracking<BlockRange> ranges) const
+    {
+        const auto path = table.blockNumbersPath("all");
+        auto numbers = parseRecord<BlockNumbers>(zk->get(path));
+        numbers.void_ranges = std::move(ranges);
+        zk->set(path, serializeRecord(numbers));
+    }
+
+    auto readTokens(const TokenHashes & hashes, const String & uid = {}) const
+    {
+        return table.readTokens(*zk, joined, "all", hashes, uid);
+    }
+
+    Token readToken(const String & hash) const
+    {
+        return parseRecord<Token>(zk->get(table.tokenPath(hash)));
     }
 
     void closeForCleanup()
@@ -322,7 +352,7 @@ TEST_F(SharedMergeTreeKeeperTest, PartitionAndJobsStartTogether)
 
     zk->set(table.jobsPath("all"), "", jobs.version);
     SharedMergeTreeKeeper reopened(marker, registry);
-    auto second = reopened.allocateInsert(client, joined, "all");
+    auto second = std::get<std::unique_ptr<Insert>>(reopened.allocateInsert(client, joined, "all", {}));
     EXPECT_EQ(second->blockNumber(), 1);
     Coordination::Stat after;
     EXPECT_TRUE(zk->exists(table.jobsPath("all"), &after));
@@ -334,24 +364,167 @@ TEST_F(SharedMergeTreeKeeperTest, PartitionAndJobsStartTogether)
     EXPECT_EQ(table.jobsPath("A-1"), "/t/jobs/A-1");
 }
 
-TEST_F(SharedMergeTreeKeeperTest, InsertCannotLogTokensWithoutCreatingThem)
+TEST_F(SharedMergeTreeKeeperTest, InsertCreatesTokens)
+{
+    EXPECT_TRUE(table.findTokens(*client, {}).empty());
+    EXPECT_TRUE(table.findTokens(*client, {"all_1", "all_2"}).empty());
+    auto before = readTokens({"all_1"});
+    EXPECT_TRUE(before.epoch_open);
+    EXPECT_EQ(before.tokens.at(0).state, TokenState::Missing);
+
+    allocate();
+    auto insert = std::get<std::unique_ptr<Insert>>(table.allocateInsert(client, joined, "all", {"all_1", "all_2"}));
+    ASSERT_EQ(insert->blockNumber(), 1);
+    auto change = insertWithTokens(*insert, 0, {"all_1", "all_2"});
+    ASSERT_EQ(std::get<Committed>(insert->send(change, pin(0))).sequence, 1);
+
+    EXPECT_EQ(parseRecord<LogEntry>(zk->get(table.logPath(1))).tokens, change.tokens);
+    for (const auto & hash : change.tokens)
+    {
+        auto token = readToken(hash);
+        EXPECT_EQ(token.name, "all_1_1_0");
+        EXPECT_EQ(token.uid, change.id);
+        EXPECT_EQ(token.block, 1);
+    }
+
+    EXPECT_EQ(table.findTokens(*client, {"all_3", "all_2", "all_1"}), (TokenHashes{"all_2", "all_1"}));
+    auto view = readTokens({"all_3", "all_2"}, insertEntry(0, 7).id);
+    ASSERT_EQ(view.tokens.size(), 2);
+    EXPECT_EQ(view.tokens[0].hash, "all_3");
+    EXPECT_EQ(view.tokens[0].state, TokenState::Missing);
+    EXPECT_EQ(view.tokens[1].hash, "all_2");
+    EXPECT_EQ(view.tokens[1].state, TokenState::Duplicate);
+    EXPECT_EQ(readTokens({"all_1"}, change.id).tokens.at(0).state, TokenState::Own);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, ExistingTokenAllocatesNothing)
 {
     auto insert = allocate();
-    auto change = insertEntry(insert->blockNumber());
-    change.tokens.push_back("token");
-    try
+    ASSERT_TRUE(std::holds_alternative<Committed>(insert->send(insertWithTokens(*insert, 0, {"all_2"}), pin(0))));
+
+    auto result = table.allocateInsert(client, joined, "all", {"all_1", "all_2", "all_3"});
+    ASSERT_TRUE(std::holds_alternative<ExistingToken>(result));
+    EXPECT_EQ(std::get<ExistingToken>(result).hash, "all_2");
+    EXPECT_TRUE(zk->getChildren(table.blockNumbersPath("all")).empty());
+    EXPECT_EQ(allocate()->blockNumber(), 1);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, ConflictingTokenRollsBackInsert)
+{
+    auto first = allocate();
+    auto second = allocate();
+    ASSERT_TRUE(std::holds_alternative<Committed>(first->send(insertWithTokens(*first, 0, {"all_2"}), pin(0))));
+
+    auto refused = std::get<Refused>(second->send(insertWithTokens(*second, 1, {"all_1", "all_2"}), pin(0)));
+    EXPECT_EQ(refused.reason, Refused::Reason::Token);
+    EXPECT_EQ(refused.code, Coordination::Error::ZNODEEXISTS);
+    EXPECT_EQ(refused.path, table.tokenPath("all_2"));
+    EXPECT_FALSE(second->mayBeCommitted());
+    EXPECT_FALSE(zk->exists(table.tokenPath("all_1")));
+    EXPECT_FALSE(zk->exists("/t/parts/all_1_1_0"));
+    EXPECT_FALSE(zk->exists(table.logPath(2)));
+    EXPECT_EQ(readToken("all_2").block, 0);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, ReplaceOnlyVoidTokens)
+{
+    for (UInt64 i = 0; i < 3; ++i)
     {
-        insert->send(change, pin(0));
-        FAIL() << "Committed without writing the token";
+        auto insert = allocate();
+        ASSERT_TRUE(std::holds_alternative<Committed>(insert->send(insertWithTokens(*insert, i, {fmt::format("all_{}", i)}), pin(0))));
     }
-    catch (const Exception & e)
+    /// Ranges can touch and overlap.
+    voidBlocks({{5, 9}, {0, 0}, {0, 1}});
+
+    const TokenHashes hashes{"all_0", "all_1", "all_2", "all_3"};
+    auto view = readTokens(hashes);
+    EXPECT_EQ(view.tokens.at(0).state, TokenState::Void);
+    EXPECT_EQ(view.tokens.at(1).state, TokenState::Void);
+    EXPECT_EQ(view.tokens.at(2).state, TokenState::Duplicate);
+    EXPECT_EQ(view.tokens.at(3).state, TokenState::Missing);
+    /// The rows were committed, whatever a later statement did.
+    EXPECT_EQ(readTokens({"all_0"}, insertEntry(0, 0).id).tokens.at(0).state, TokenState::Own);
+
+    /// A view does not permit replacing a token whose rows are in the table.
+    auto duplicate = allocate();
+    auto refused = std::get<Refused>(duplicate->send(insertWithTokens(*duplicate, 3, hashes), pin(0), {}, &view));
+    EXPECT_EQ(refused.reason, Refused::Reason::Token);
+    EXPECT_EQ(refused.path, table.tokenPath("all_2"));
+    EXPECT_EQ(readToken("all_0").block, 0);
+
+    /// Without a view nothing is replaced.
+    auto blind = allocate();
+    EXPECT_EQ(std::get<Refused>(blind->send(insertWithTokens(*blind, 3, {"all_0"}), pin(0))).reason, Refused::Reason::Token);
+
+    auto insert = std::get<std::unique_ptr<Insert>>(table.allocateInsert(client, joined, "all", {"all_3"}));
+    auto change = insertWithTokens(*insert, 3, {"all_0", "all_1", "all_3"});
+    ASSERT_TRUE(std::holds_alternative<Committed>(insert->send(change, pin(0), {}, &view)));
+    auto after = readTokens(hashes, change.id);
+    for (size_t i : {0, 1, 3})
     {
-        EXPECT_EQ(e.code(), ErrorCodes::SUPPORT_IS_DISABLED);
+        EXPECT_EQ(after.tokens.at(i).state, TokenState::Own);
+        EXPECT_NE(after.tokens.at(i).czxid, view.tokens.at(i).czxid);
+        EXPECT_EQ(readToken(hashes[i]).block, insert->blockNumber());
     }
-    EXPECT_FALSE(insert->mayBeCommitted());
-    EXPECT_TRUE(zk->exists(insert->fencePath()));
-    EXPECT_TRUE(zk->getChildren(table.partsPath()).empty());
-    EXPECT_FALSE(zk->exists(table.logPath(1)));
+    EXPECT_EQ(after.tokens.at(2).state, TokenState::Duplicate);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, OneOfTwoRetriesReplacesVoidToken)
+{
+    auto original = allocate();
+    ASSERT_TRUE(std::holds_alternative<Committed>(original->send(insertWithTokens(*original, 0, {"all_1"}), pin(0))));
+    voidBlocks({{0, 0}});
+
+    const auto view = readTokens({"all_1"});
+    auto winner = allocate();
+    auto loser = allocate();
+    auto change = insertWithTokens(*winner, 1, {"all_1"});
+    ASSERT_TRUE(std::holds_alternative<Committed>(winner->send(change, pin(0), {}, &view)));
+    auto refused = std::get<Refused>(loser->send(insertWithTokens(*loser, 2, {"all_1"}), pin(0), {}, &view));
+    EXPECT_EQ(refused.reason, Refused::Reason::Token);
+    EXPECT_EQ(refused.path, table.tokenPath("all_1"));
+    EXPECT_EQ(readToken("all_1").uid, change.id);
+    EXPECT_EQ(readTokens({"all_1"}).tokens.at(0).state, TokenState::Duplicate);
+
+    /// The cleaner has removed the token. Only a new view shows that it is missing.
+    zk->remove(table.tokenPath("all_1"));
+    auto late = allocate();
+    EXPECT_EQ(std::get<Refused>(late->send(insertWithTokens(*late, 2, {"all_1"}), pin(0), {}, &view)).reason, Refused::Reason::Token);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, ReplacedTokenNeedsCurrentVoidRanges)
+{
+    auto original = allocate();
+    ASSERT_TRUE(std::holds_alternative<Committed>(original->send(insertWithTokens(*original, 0, {"all_1"}), pin(0))));
+    voidBlocks({{0, 0}});
+    const auto view = readTokens({"all_1"});
+    voidBlocks({});
+
+    auto insert = allocate();
+    auto refused = std::get<Refused>(insert->send(insertWithTokens(*insert, 1, {"all_1"}), pin(0), {}, &view));
+    EXPECT_EQ(refused.reason, Refused::Reason::Token);
+    EXPECT_EQ(refused.code, Coordination::Error::ZBADVERSION);
+    EXPECT_EQ(refused.path, table.blockNumbersPath("all"));
+    EXPECT_EQ(readToken("all_1").block, 0);
+    EXPECT_EQ(readTokens({"all_1"}).tokens.at(0).state, TokenState::Duplicate);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, OwnTokenProvesCommitUnderClosedEpoch)
+{
+    auto insert = allocate();
+    auto change = insertWithTokens(*insert, 0, {"all_1"});
+    ASSERT_TRUE(std::holds_alternative<Committed>(insert->send(change, pin(0))));
+    closeForCleanup();
+
+    auto view = readTokens({"all_1", "all_2"}, change.id);
+    EXPECT_FALSE(view.epoch_open);
+    EXPECT_EQ(view.tokens.at(0).state, TokenState::Own);
+    EXPECT_EQ(view.tokens.at(1).state, TokenState::Missing);
+
+    /// A table that reuses the path proves nothing about this one.
+    auto other = joined;
+    ++other.marker_czxid;
+    EXPECT_THROW(table.readTokens(*zk, other, "all", {"all_1"}, change.id), Exception);
 }
 
 TEST_F(SharedMergeTreeKeeperTest, StaleMetadataRollsBackFenceRemoval)
@@ -1863,7 +2036,7 @@ TEST_F(SharedMergeTreeKeeperTest, FaultAfterPathReuse)
     auto replacement = owner;
     replacement.epoch = next.newEpoch(*zk);
     auto active = next.join(*zk, replacement, record, JoinMode::Create);
-    auto other = next.allocateInsert(std::make_shared<ZooKeeperWithFaultInjection>(zk), active, "all");
+    auto other = std::get<std::unique_ptr<Insert>>(next.allocateInsert(std::make_shared<ZooKeeperWithFaultInjection>(zk), active, "all", {}));
     ASSERT_EQ(other->fencePath(), pending->fencePath());
     ASSERT_TRUE(zk->exists(other->fencePath()));
 
