@@ -1089,72 +1089,84 @@ void SharedMergeTreeSession::removeUnconfirmedLivenessNode(
     }
 }
 
-bool SharedMergeTreeSession::removeMember(const String & replica, const std::function<void()> & check_cancelled)
+std::optional<UInt64> SharedMergeTreeSession::observeMember(const String & replica, MemberObservation & member) const
 {
-    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::removeMember");
-    using RemoveResult = SharedMergeTreeKeeper::RemoveResult;
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::observeMember");
 
     /// If its session ends, the statement fails. What was observed in it proves nothing in another one.
-    const auto current = getJoined();
-    auto & keeper = *current->keeper;
-    std::optional<String> epoch;
-    /// The background task observes the owner of the name of this replica at the same time, so the state is not shared with it.
-    std::optional<SharedMergeTreeKeeper::Observation> observation;
-    Stopwatch since_observation;
-    size_t retries = 0;
+    if (!member.joined)
+        member.joined = getJoined();
+    const auto & current = *member.joined;
+    auto & keeper = *current.keeper;
 
     auto throw_active = [&]
     {
         throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED, "Cannot drop the replica {} of the table at {}, because it is active", replica, identity.table_path);
     };
 
+    const auto opened = SharedMergeTreeKeeper::tryOpen(keeper, identity.table_path, identity.root, replica);
+    if (opened.state == SharedMergeTreeKeeper::OpenState::Damaged)
+        std::rethrow_exception(opened.error);
+    if (opened.state != SharedMergeTreeKeeper::OpenState::Table || opened.table->getMarker().incarnation != current.table->getMarker().incarnation)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table at {} is not the one that this replica has joined", identity.table_path);
+    if (!opened.member)
+        return {};
+
+    /// The epoch is a part of the request, so if somebody takes the name now, nothing happens to the new owner. The
+    /// statement was not about that one, so it does not go on with it either.
+    if (!member.epoch)
+        member.epoch = opened.member->epoch;
+    else if (*member.epoch != opened.member->epoch)
+        throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED,
+            "Did not drop the replica {} of the table at {}, because its name was taken again in the meantime", replica, identity.table_path);
+
+    if (opened.member_active)
+        throw_active();
+    if (!opened.member_open)
+        return 0;
+
+    const auto timeout_ms = SharedMergeTreeKeeper::observationTimeoutMs(
+        keeper.getNegotiatedSessionTimeoutMS(), opened.member_session_timeout_ms);
+    /// Its process can be connected without `active`, and then only gives signs of life.
+    if (!member.observation)
+    {
+        LOG_INFO(log, "Will see for {} ms whether anybody uses the epoch {} of the replica {}", timeout_ms, *member.epoch, replica);
+        member.observation = opened.observation;
+        member.since_observation.restart();
+    }
+    else if (member.observation != opened.observation)
+        throw_active();
+
+    const auto elapsed_ms = member.since_observation.elapsedMilliseconds();
+    return elapsed_ms < timeout_ms ? timeout_ms - elapsed_ms : 0;
+}
+
+bool SharedMergeTreeSession::removeMember(
+    const String & replica, MemberObservation & member, const std::function<void()> & check_cancelled)
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::removeMember");
+    using RemoveResult = SharedMergeTreeKeeper::RemoveResult;
+
+    size_t retries = 0;
     while (true)
     {
         check_cancelled();
-        const auto opened = SharedMergeTreeKeeper::tryOpen(keeper, identity.table_path, identity.root, replica);
-        if (opened.state == SharedMergeTreeKeeper::OpenState::Damaged)
-            std::rethrow_exception(opened.error);
-        if (opened.state != SharedMergeTreeKeeper::OpenState::Table || opened.table->getMarker().incarnation != current->table->getMarker().incarnation)
-            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table at {} is not the one that this replica has joined", identity.table_path);
-        if (!opened.member)
+        const auto wait_ms = observeMember(replica, member);
+        if (!wait_ms)
             return false;
 
-        /// The epoch is a part of the request, so if somebody takes the name now, nothing happens to the new owner. The
-        /// statement was not about that one, so it does not go on with it either.
-        if (!epoch)
-            epoch = opened.member->epoch;
-        else if (*epoch != opened.member->epoch)
-            throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED,
-                "Did not drop the replica {} of the table at {}, because its name was taken again in the meantime", replica, identity.table_path);
-
-        if (opened.member_active)
-            throw_active();
-        if (opened.member_open)
+        const auto & current = *member.joined;
+        auto & keeper = *current.keeper;
+        if (*wait_ms)
         {
-            const auto timeout_ms = SharedMergeTreeKeeper::observationTimeoutMs(
-                keeper.getNegotiatedSessionTimeoutMS(), opened.member_session_timeout_ms);
-            /// Its process can be connected without `active`, and then only gives signs of life.
-            if (!observation)
-            {
-                LOG_INFO(log, "Will see for {} ms whether anybody uses the epoch {} of the replica {}", timeout_ms, *epoch, replica);
-                observation = opened.observation;
-                since_observation.restart();
-            }
-            else if (observation != opened.observation)
-                throw_active();
-
-            const auto elapsed_ms = since_observation.elapsedMilliseconds();
-            if (elapsed_ms < timeout_ms)
-            {
-                waitForChange(keeper, opened.table->activePath(*epoch), timeout_ms - elapsed_ms);
-                continue;
-            }
+            waitForChange(keeper, current.table->activePath(*member.epoch), *wait_ms);
+            continue;
         }
 
         FailPointInjection::pauseFailPoint(FailPoints::smt_drop_replica_pause_before_removal);
 
-        const auto entry = closeEntry(current->epoch.epoch, next_fence.fetch_add(1), opened.member->epoch);
-        switch (current->table->removeMember(keeper, replica, opened.member->epoch, entry, &current->epoch, observation))
+        const auto entry = closeEntry(current.epoch.epoch, next_fence.fetch_add(1), *member.epoch);
+        switch (current.table->removeMember(keeper, replica, *member.epoch, entry, &current.epoch, member.observation))
         {
             case RemoveResult::Retry:
             case RemoveResult::NotFound:
@@ -1162,8 +1174,8 @@ bool SharedMergeTreeSession::removeMember(const String & replica, const std::fun
                 pauseBeforeRetry(retries++, log, fmt::format("the replica {} of the table at {}", replica, identity.table_path));
                 continue;
             case RemoveResult::Active:
-                throw_active();
-                break;
+                throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED,
+                    "Cannot drop the replica {} of the table at {}, because it is active", replica, identity.table_path);
             case RemoveResult::Removed:
                 return true;
         }

@@ -828,12 +828,24 @@ PartitionIdToMaxBlock StorageSharedMergeTree::getMaxAddedBlocks() const
     return res;
 }
 
-bool StorageSharedMergeTree::dropReplica(const String & replica, const QueryStatusPtr & query_status)
+std::optional<SharedMergeTreeSession::MemberObservation> StorageSharedMergeTree::observeReplica(
+    const String & replica, const QueryStatusPtr & query_status) const
 {
     if (replica == zookeeper_info.replica_name)
         throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED, "Cannot drop the local replica {}. Use DROP TABLE instead", replica);
+    if (query_status)
+        query_status->checkTimeLimit();
 
-    return session->removeMember(replica, [&]
+    SharedMergeTreeSession::MemberObservation observed;
+    if (!session->observeMember(replica, observed))
+        return {};
+    return observed;
+}
+
+bool StorageSharedMergeTree::dropReplica(
+    const String & replica, SharedMergeTreeSession::MemberObservation & observed, const QueryStatusPtr & query_status)
+{
+    return session->removeMember(replica, observed, [&]
     {
         if (query_status)
             query_status->checkTimeLimit();

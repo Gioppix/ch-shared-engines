@@ -135,8 +135,10 @@ public:
 
     const TableZnodeInfo & getZooKeeperInfo() const { return zookeeper_info; }
 
-    /// For `SYSTEM DROP REPLICA`. Returns false if there is no such replica.
-    bool dropReplica(const String & replica, const QueryStatusPtr & query_status);
+    /// For `SYSTEM DROP REPLICA`. The first one does not wait and changes nothing. It returns nothing if there is no such replica.
+    std::optional<SharedMergeTreeSession::MemberObservation> observeReplica(const String & replica, const QueryStatusPtr & query_status) const;
+    /// Returns false if the replica has disappeared since then.
+    bool dropReplica(const String & replica, SharedMergeTreeSession::MemberObservation & observed, const QueryStatusPtr & query_status);
 
 private:
     friend class SharedMergeTreePartsUpdater;
