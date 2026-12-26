@@ -1349,6 +1349,9 @@ class AuditTest(unittest.TestCase):
         dropped = f"/root/dropped_tables/{other}"
         self.nodes[dropped] = self.nodes[f"/root/tables/{INC}"].replace(INC, other)
         self.assertIn("survived drop", self.audit(creation_ids={dropped: 2})[1])
+        with patch.dict(self.nodes, {dropped: self.nodes[dropped] + "foreign: 1\n"}):
+            with self.assertRaisesRegex(ValueError, "unknown key 'foreign'"):
+                self.audit()
         for name in ("recovering", "abandoning", "dropping", "table"):
             with self.subTest(name=name), patch.dict(self.nodes, {f"/t/{name}-{EPOCH}": b""}):
                 self.assertIn("unexpected marker", self.audit()[1])
