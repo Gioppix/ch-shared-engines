@@ -74,12 +74,26 @@ public:
         return registry.table_path;
     }
 
+    const SharedMergeTree::TableMarker & getMarker() const
+    {
+        return marker;
+    }
+
+    const SharedMergeTree::RegistryEntry & getRegistry() const
+    {
+        return registry;
+    }
+
+    String metadataPath() const;
+    String columnsPath() const;
     String partsPath() const;
+    String detachedPath() const;
     String mutationsPath() const;
     String replicaPath(const String & name) const;
     String positionPath(const String & epoch) const;
     String markerPath() const;
     String epochPath(const String & epoch) const;
+    String logPath() const;
     String logPath(Int64 sequence) const;
     static Int64 parseLogName(std::string_view name);
 

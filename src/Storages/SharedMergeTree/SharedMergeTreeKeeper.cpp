@@ -130,6 +130,7 @@ EpochState readEpoch(zkutil::ZooKeeper & keeper, const String & table, const Str
         paths.push_back(path);
         paths.push_back(list + "/" + previous->epoch);
         paths.push_back(path + "/active");
+        paths.push_back(path + "/position");
     }
 
     auto reads = keeper.tryGet(paths);
@@ -155,6 +156,9 @@ EpochState readEpoch(zkutil::ZooKeeper & keeper, const String & table, const Str
         auto epoch = parseRecord<Epoch>(reads[1].data);
         if (epoch.replica != replica || epoch.server != previous->server)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Epoch {} does not belong to replica {} in {}", previous->epoch, replica, table);
+        if (reads[4].error != Error::ZOK)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing position for epoch {} in {}", previous->epoch, table);
+        parseRecord<Position>(reads[4].data);
     }
     if (result.active && parseRecord<Active>(reads[3].data).server != previous->server)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "Wrong active server for epoch {} in {}", previous->epoch, table);
@@ -214,9 +218,24 @@ String SharedMergeTreeKeeper::markerPath() const
     return joinZooKeeperPath(tablePath(), "table-" + marker.incarnation);
 }
 
+String SharedMergeTreeKeeper::metadataPath() const
+{
+    return joinZooKeeperPath(tablePath(), "metadata");
+}
+
+String SharedMergeTreeKeeper::columnsPath() const
+{
+    return joinZooKeeperPath(tablePath(), "columns");
+}
+
 String SharedMergeTreeKeeper::partsPath() const
 {
     return joinZooKeeperPath(tablePath(), "parts");
+}
+
+String SharedMergeTreeKeeper::detachedPath() const
+{
+    return joinZooKeeperPath(tablePath(), "detached");
 }
 
 String SharedMergeTreeKeeper::mutationsPath() const
@@ -241,11 +260,16 @@ String SharedMergeTreeKeeper::positionPath(const String & epoch) const
     return epochPath(epoch) + "/position";
 }
 
+String SharedMergeTreeKeeper::logPath() const
+{
+    return joinZooKeeperPath(tablePath(), "log");
+}
+
 String SharedMergeTreeKeeper::logPath(Int64 sequence) const
 {
     if (sequence < 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Negative log sequence {}", sequence);
-    return fmt::format("{}/log/log-{:010}", tablePath(), sequence);
+    return fmt::format("{}/log-{:010}", logPath(), sequence);
 }
 
 Int64 SharedMergeTreeKeeper::parseLogName(std::string_view name)
@@ -286,8 +310,8 @@ void SharedMergeTreeKeeper::createTable(zkutil::ZooKeeper & keeper, const LogEnt
     persistent(ops, tablePath());
     persistent(ops, markerPath(), serializeRecord(marker));
     persistent(ops, tablePath() + "/format", serializeRecord(Format{}));
-    persistent(ops, tablePath() + "/metadata", *create.metadata);
-    persistent(ops, tablePath() + "/columns", *create.columns);
+    persistent(ops, metadataPath(), *create.metadata);
+    persistent(ops, columnsPath(), *create.columns);
     for (const auto * dir : {"parts", "log", "block_numbers", "jobs", "attempts", "deduplication_hashes", "replicas", "epochs", "detached", "retired"})
         persistent(ops, joinZooKeeperPath(tablePath(), dir));
     persistent(ops, mutationsPath(), serializeRecord(Mutations{}));
@@ -490,6 +514,7 @@ std::unique_ptr<SharedMergeTreeKeeper::Insert> SharedMergeTreeKeeper::allocateIn
         makeCreateRequest(joinZooKeeperPath(tablePath(), "block_numbers", partition, "block-"),
                           serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart), zkutil::CreateMode::EphemeralSequential)};
     Responses responses;
+    responses.reserve(ops.size());
     auto code = client->tryMulti(ops, responses);
     zkutil::KeeperMultiException::check(code, ops, responses);
     /// Adopt the fence before parsing the suffix or doing anything else that can throw.
@@ -587,8 +612,11 @@ std::optional<Int64> SharedMergeTreeKeeper::Insert::resolve(zkutil::ZooKeeper & 
     /// immutable id even if the part has since been merged or removed.
     const auto log = zkutil::parentZooKeeperPath(marker) + "/log";
     live_session.sync(log);
+    Strings children;
+    if (live_session.tryGetChildren(log, children) == Error::ZNONODE)
+        throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_INSERT, "Lost log while resolving insert {}", id);
     VectorWithMemoryTracking<Int64> sequences;
-    for (const auto & name : live_session.getChildren(log))
+    for (const auto & name : children)
         sequences.push_back(parseLogName(name));
     std::ranges::sort(sequences);
     bool gap = sequences.empty() || sequences.back() < floor;

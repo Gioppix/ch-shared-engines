@@ -116,6 +116,9 @@ TEST_F(SharedMergeTreeKeeperTest, CreateJoinInsert)
 {
     EXPECT_EQ(SharedMergeTreeKeeper::initializeRoot(*zk, marker.root, String(32, 'f')).root_id, marker.root_id);
     EXPECT_EQ(parseRecord<LogEntry>(zk->get(table.logPath(0))).type, "create");
+    EXPECT_EQ(zk->get(table.metadataPath()), "metadata");
+    EXPECT_EQ(zk->get(table.columnsPath()), "columns");
+    EXPECT_TRUE(zk->getChildren(table.detachedPath()).empty());
     EXPECT_EQ(parseRecord<Position>(zk->get(table.positionPath(owner.epoch))).applied, -1);
     EXPECT_EQ(parseRecord<Replica>(zk->get(table.replicaPath("r1"))).table_uuid, owner.table_uuid);
     auto insert = allocate();
@@ -354,6 +357,14 @@ TEST_F(SharedMergeTreeKeeperTest, MissingProofCannotCloseOrTakeName)
     EXPECT_THROW(table.dropReplica(*zk, record.replica, owner, closeEntry()), Exception);
     EXPECT_EQ(zk->get(table.replicaPath("r1")), serializeRecord(owner));
     EXPECT_TRUE(zk->exists(table.markerPath()));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, MissingPositionIsNotAConcurrentDrop)
+{
+    zk->remove(table.positionPath(owner.epoch));
+    EXPECT_THROW(table.dropReplica(*zk, record.replica, owner, closeEntry()), Exception);
+    EXPECT_TRUE(zk->exists(table.markerPath()));
+    EXPECT_TRUE(zk->exists(table.epochPath(owner.epoch)));
 }
 
 TEST_F(SharedMergeTreeKeeperTest, CompactionCannotHideReusedEpoch)
