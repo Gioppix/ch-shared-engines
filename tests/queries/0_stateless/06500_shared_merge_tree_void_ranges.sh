@@ -67,5 +67,5 @@ sql "SYSTEM SYNC REPLICA r1; SELECT k, count() FROM r1 GROUP BY k ORDER BY k"
 
 echo "-- the last round had no error"
 wait_for_round
-sql "SELECT extract(value, 'replica: (.*)') IN ('1', '2'), toUnixTimestamp(now()) - toInt64(extract(value, 'finished: ([0-9]+)')) BETWEEN 0 AND 100,
+sql "SELECT extract(value, 'replica: ([0-9]+)') IN ('1', '2'), toUnixTimestamp(now()) - toInt64(extract(value, 'finished: ([0-9]+)')) BETWEEN 0 AND 100,
     value LIKE '%error%' FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"
