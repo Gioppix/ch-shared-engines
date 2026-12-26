@@ -34,6 +34,7 @@ r2	3	6	['3_0_2_1']
 merges	1	1
 jobs	0
 -- the inputs are gone during the merge
+3	6	['4_0_2_1']
 was stopped
 r1	3	6	['4_0_2_1']
 r2	3	6	['4_0_2_1']

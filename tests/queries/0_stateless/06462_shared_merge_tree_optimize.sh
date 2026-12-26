@@ -42,8 +42,7 @@ function expect()
 # New rows in three parts of a new partition, so that no part of an earlier case takes part.
 function insert()
 {
-    for i in 1 2 3; do sql "INSERT INTO r1 VALUES ($1, $i)"; done
-    sql "SYSTEM SYNC REPLICA r2"
+    sql "INSERT INTO r1 SELECT $1, 1; INSERT INTO r1 SELECT $1, 2; INSERT INTO r1 SELECT $1, 3; SYSTEM SYNC REPLICA r2"
 }
 
 function start_merge()

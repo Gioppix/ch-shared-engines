@@ -37,19 +37,18 @@ function expect()
 # New rows in three parts of a new partition, so that no part of an earlier case takes part.
 function insert()
 {
-    for i in 1 2 3; do sql "INSERT INTO r1 VALUES ($1, $i)"; done
-    sql "SYSTEM SYNC REPLICA r2"
+    sql "INSERT INTO r1 SELECT $1, 1; INSERT INTO r1 SELECT $1, 2; INSERT INTO r1 SELECT $1, 3; SYSTEM SYNC REPLICA r2"
 }
 
 function show()
 {
-    sql "SYSTEM SYNC REPLICA r2"
-    for table in r1 r2; do
-        sql "SELECT '$table', count(), sum(k), arraySort(groupUniqArray(_part)) FROM $table WHERE p = $1"
-    done
     # Each merge that was committed has exactly one entry, and no job stays behind.
-    sql "SELECT 'merges', countSubstrings(value, 'merge') > 0 AS is_merge, count() FROM system.zookeeper WHERE path = '$path/t/log' AND is_merge AND position(value, '$1_0_') > 0 GROUP BY is_merge"
-    sql "SELECT 'jobs', count() FROM system.zookeeper WHERE path = '$path/t/jobs/$1'"
+    sql "
+        SYSTEM SYNC REPLICA r2;
+        SELECT 'r1', count(), sum(k), arraySort(groupUniqArray(_part)) FROM r1 WHERE p = $1;
+        SELECT 'r2', count(), sum(k), arraySort(groupUniqArray(_part)) FROM r2 WHERE p = $1;
+        SELECT 'merges', countSubstrings(value, 'merge') > 0 AS is_merge, count() FROM system.zookeeper WHERE path = '$path/t/log' AND is_merge AND position(value, '$1_0_') > 0 GROUP BY is_merge;
+        SELECT 'jobs', count() FROM system.zookeeper WHERE path = '$path/t/jobs/$1'"
 }
 
 function start_merge()
@@ -141,7 +140,8 @@ insert 4
 start_paused_merge 4
 remove_jobs 4
 sql "OPTIMIZE TABLE r2 PARTITION 4 SETTINGS optimize_throw_if_noop = 1"
-sql "SYSTEM SYNC REPLICA r1"
+# The parts of both merges have the same name. This server still has its own one, and can read the other one at once.
+sql "SELECT count(), sum(k), arraySort(groupUniqArray(_part)) FROM r1 WHERE p = 4 SETTINGS select_sequential_consistency = 1"
 finish_paused_merge
 show 4
 

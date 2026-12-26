@@ -203,7 +203,7 @@ void SharedMergeTreeMergeTask::commit()
     new_part = merge_task->takeResultPart();
     new_part->getDataPartStorage().commitTransaction();
     new_part->is_temp = false;
-    new_part->renameTo(new_part->name, /*remove_new_dir_if_exists=*/ false);
+    new_part->renameTo(StorageSharedMergeTree::getPartDirectory(new_part->name, selected.attempt->uid()), /*remove_new_dir_if_exists=*/ false);
 
     const auto entry = makeEntry();
     checkEntry(entry);
