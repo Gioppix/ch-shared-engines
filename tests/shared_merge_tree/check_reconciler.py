@@ -1601,6 +1601,8 @@ class AuditTest(unittest.TestCase):
         self.nodes["/t/format"] = b""
         self.assertIn("format without", self.audit(creation_ids=ids)[1])
         self.nodes[f"/t/table-{EPOCH}"] = b""
+        # The new table can have a cleaner whose epoch the old one never had.
+        self.nodes["/t/cleaner"] = f"epoch: {'e' * 32}\n"
         self.assertEqual(self.audit(creation_ids=ids), (0, ""))
         self.assertIn("another registration", self.output.getvalue())
         with patch.dict(self.nodes, {f"/t/dropping-{CREATOR}": b""}):
