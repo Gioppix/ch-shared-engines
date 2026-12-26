@@ -34,11 +34,6 @@ namespace ErrorCodes
     extern const int UNKNOWN_STATUS_OF_INSERT;
 }
 
-namespace MergeTreeSetting
-{
-    extern const MergeTreeSettingsUInt64 shared_merge_tree_max_bytes_of_small_files_in_log;
-}
-
 namespace FailPoints
 {
     extern const char smt_insert_pause_before_commit[];
@@ -60,8 +55,6 @@ namespace
 /// An insert is successful as soon as its entry is in the log. It waits a moment, so that statements that do not wait for the
 /// log, such as reads from `system.parts`, see its part.
 constexpr UInt64 max_wait_for_own_entry_ms = 1000;
-/// For one log entry, whatever the setting allows for a part. An entry of an insert adds one part. Every replica reads it.
-constexpr UInt64 max_bytes_of_small_files_in_entry = 256 * 1024;
 
 /// For work that comes after the commit and that the insert does not depend on. With an exception, the client would insert the
 /// rows again.
@@ -195,8 +188,7 @@ void SharedMergeTreeSink::finishDelayedParts()
         Stopwatch watch;
         {
             ProfileEventsScope counters_scope(&new_part.counters);
-            const UInt64 max_bytes = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log];
-            SharedMergeTreePartAttempt::keepSmallFiles(*new_part.temp_part->part, std::min(max_bytes, max_bytes_of_small_files_in_entry));
+            new_part.attempt->keepSmallFiles(*new_part.temp_part->part, *storage.getSettings());
             new_part.temp_part->finalize();
             new_part.temp_part->part->getDataPartStorage().commitTransaction();
             last_entry = commit(new_part);
@@ -285,7 +277,7 @@ Int64 SharedMergeTreeSink::commit(NewPart & new_part)
     entry.created = time(nullptr);
     auto & added = entry.added.emplace_back();
     added.part = attempt.makeRecord(*part);
-    added.small_files = SharedMergeTreePartAttempt::takeSmallFiles(*part, added.part);
+    added.small_files = attempt.takeSmallFiles(*part, added.part);
     entry.resolved = joined.attempts->getResolved();
 
     /// As soon as the request is sent, only its outcome decides what the client is told.

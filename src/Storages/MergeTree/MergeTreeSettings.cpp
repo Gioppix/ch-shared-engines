@@ -2251,7 +2251,7 @@ available in ClickHouse Cloud
     DECLARE(UInt64, shared_merge_tree_max_replicas_to_merge_parts_for_each_parts_range, 5, R"(
 Max replicas which will try to assign potentially conflicting merges (allow
 to avoid redundant conflicts in merges assignment). 0 means disabled. Only
-available in ClickHouse Cloud
+available in ClickHouse Cloud. Outside of it, all replicas try to assign merges.
 )", 0, \
         {"25.1", 5, 5, "Cloud sync"}) \
     DECLARE(Bool, shared_merge_tree_use_outdated_parts_compact_format, true, R"(
@@ -3133,7 +3133,7 @@ How many seconds partition will be stored in keeper if it has no parts.
 )", 0, \
         {"25.9", 86400, 86400, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_bytes_of_small_files_in_log, 16 * 1024, R"(
-An insert into a `SharedMergeTree` table writes an entry to a log in ClickHouse Keeper. If the files that are read to open the new
+An insert or a merge in a `SharedMergeTree` table writes an entry to a log in ClickHouse Keeper. If the files that are read to open the new
 part, such as its checksums, columns and marks, have at most this many bytes together, the entry contains them. Then the other
 replicas open the part without a request to object storage. Every replica reads the entry from Keeper, so an entry never contains
 more than 256 KiB of these files.

@@ -57,7 +57,7 @@ function parts()
 }
 
 for i in 1 2; do
-    sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path/t', '$i') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path/t', '$i') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
 
 echo "-- the block numbers of a partition do not start at 0, as after a recovery"
@@ -134,7 +134,7 @@ sql "SYSTEM DISABLE FAILPOINT smt_open_part_fail"
 parts 8
 
 echo "-- small parts, and a merge that is too large for a packed part"
-sql "CREATE TABLE small_limit (k UInt64) ENGINE = SharedMergeTree('$path/small_limit', '1') ORDER BY k SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage_on_object_storage = 100000"
+sql "CREATE TABLE small_limit (k UInt64) ENGINE = SharedMergeTree('$path/small_limit', '1') ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage_on_object_storage = 100000"
 for i in 1 2; do sql "INSERT INTO small_limit VALUES ($i)"; done
 sql "OPTIMIZE TABLE small_limit SETTINGS optimize_throw_if_noop = 1"
 sql "INSERT INTO small_limit VALUES (3)"

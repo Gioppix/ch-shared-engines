@@ -3,7 +3,12 @@ r1	3	6	['1_0_2_1']
 r2	3	6	['1_0_2_1']
 merges	1
 jobs	0
--- the same, but the other replica has merged the parts in the meantime
+-- the next session is lost too, while the merge asks for its new job
+r1	3	6	['8_0_2_1']
+r2	3	6	['8_0_2_1']
+merges	1
+jobs	0
+-- the session is lost before the commit, but the other replica has merged the parts in the meantime
 was stopped
 r1	3	6	['2_0_2_1']
 r2	3	6	['2_0_2_1']

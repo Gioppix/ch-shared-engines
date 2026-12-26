@@ -64,7 +64,7 @@ function wait_until_writable()
     wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
 }
 
-sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 epoch=$(get_epoch)
 sql "INSERT INTO t VALUES (1)"
 

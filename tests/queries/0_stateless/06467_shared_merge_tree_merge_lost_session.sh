@@ -21,7 +21,7 @@ function sql()
 
 function disable_failpoints()
 {
-    for name in smt_merge_pause_before_commit smt_merge_resolve_fail smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op; do
+    for name in smt_merge_pause_before_commit smt_updater_pause smt_merge_resolve_fail smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -72,7 +72,7 @@ function show()
 }
 
 for i in 1 2; do
-    sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
 
 echo "-- the session is lost before the commit, so the finished part is committed with a new job"
@@ -86,7 +86,23 @@ wait
 cat "$result"
 show 1
 
-echo "-- the same, but the other replica has merged the parts in the meantime"
+echo "-- the next session is lost too, while the merge asks for its new job"
+insert 8
+sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
+start_merge 8
+sql "SYSTEM WAIT FAILPOINT smt_merge_pause_before_commit PAUSE"
+reconnect 8
+# Before it selects its sources again, the merge waits until the log is applied.
+sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
+sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
+sql "SYSTEM WAIT FAILPOINT smt_updater_pause PAUSE"
+reconnect 8
+sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
+wait
+cat "$result"
+show 8
+
+echo "-- the session is lost before the commit, but the other replica has merged the parts in the meantime"
 insert 2
 sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
 start_merge 2

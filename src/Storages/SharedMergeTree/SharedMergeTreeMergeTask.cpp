@@ -5,10 +5,14 @@
 #include <Interpreters/ProcessList.h>
 #include <Storages/MergeTree/FutureMergedMutatedPart.h>
 #include <Storages/MergeTree/MergeList.h>
+#include <Storages/MergeTree/MergeTreeBackgroundExecutor.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
+#include <Storages/MergeTree/MergeTreeMarksLoader.h>
+#include <Storages/MergeTree/StatisticsCache.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMemoryTracker.h>
+#include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
@@ -19,6 +23,11 @@
 #include <Common/logger_useful.h>
 #include <Common/setThreadName.h>
 
+
+namespace CurrentMetrics
+{
+    extern const Metric SharedMergeTreeMergesWaitingForKeeper;
+}
 
 namespace DB
 {
@@ -46,6 +55,11 @@ namespace
 constexpr auto min_retry_period = std::chrono::milliseconds(100);
 constexpr auto max_retry_period = std::chrono::milliseconds(1000);
 
+/// A merge in the background waits as long for Keeper as it has run itself, so the waiting never costs more than the work that it
+/// saves. These are the limits for very short and very long merges.
+constexpr UInt64 min_wait_limit_ms = 10'000;
+constexpr UInt64 max_wait_limit_ms = 600'000;
+
 }
 
 SharedMergeTreeMergeTask::SharedMergeTreeMergeTask(
@@ -54,6 +68,7 @@ SharedMergeTreeMergeTask::SharedMergeTreeMergeTask(
     , selected(std::move(selected_))
     , callback(std::move(callback_))
     , query_status(std::move(query_status_))
+    , is_in_background(!query_thread_group)
     , epoch(selected.attempt->getJoined().epoch.epoch)
 {
     for (const auto & part : selected.future_part->parts)
@@ -67,6 +82,8 @@ SharedMergeTreeMergeTask::SharedMergeTreeMergeTask(
 
     merge_list_entry = storage.getContext()->getMergeList().insert(storage.getStorageID(), selected.future_part, context, thread_group);
     (*merge_list_entry)->setAssigned();
+
+    registration = storage.registerMerge(*this);
 }
 
 SharedMergeTreeMergeTask::~SharedMergeTreeMergeTask()
@@ -96,6 +113,11 @@ void SharedMergeTreeMergeTask::setWaitingForPoolSlot(bool waiting) noexcept
 void SharedMergeTreeMergeTask::onCompleted()
 {
     callback(state == State::Done);
+}
+
+String SharedMergeTreeMergeTask::getPartitionId() const
+{
+    return selected.future_part->part_info.getPartitionId();
 }
 
 bool SharedMergeTreeMergeTask::hasInput(const String & uid) const
@@ -131,6 +153,7 @@ bool SharedMergeTreeMergeTask::executeStep()
             case State::Execute:
                 if (!merge_task->execute())
                     state = State::Commit;
+                keepSmallFiles();
                 return true;
             case State::Commit:
                 commit();
@@ -143,6 +166,12 @@ bool SharedMergeTreeMergeTask::executeStep()
     catch (...)
     {
         writePartLog(ExecutionStatus::fromCurrentException("", /*with_stacktrace=*/ true));
+        /// Otherwise there is nothing wrong with the parts.
+        if (!isStopped() && getCurrentExceptionCode() != ErrorCodes::ABORTED)
+        {
+            storage.merge_hints.onFailed(selected.job, SharedMergeTreeMergeHints::getTime());
+            has_failed = true;
+        }
         throw;
     }
 }
@@ -181,7 +210,9 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
     entry.replica = storage.session->getIdentity().replica;
     entry.created = time(nullptr);
     entry.removed = selected.removed;
-    entry.added.push_back({selected.attempt->makeRecord(*new_part), {}});
+    auto & added = entry.added.emplace_back();
+    added.part = selected.attempt->makeRecord(*new_part);
+    added.small_files = selected.attempt->takeSmallFiles(*new_part, added.part);
     entry.resolved = joined.attempts->getResolved();
     return entry;
 }
@@ -198,6 +229,15 @@ void SharedMergeTreeMergeTask::checkEntry(const LogEntry & entry) const
             entry.added.empty() ? "" : entry.added.front().part.name, entry.id, entry.removed.size(), job.target, job.uid, fmt::join(job.inputs, ", "));
 }
 
+void SharedMergeTreeMergeTask::keepSmallFiles()
+{
+    /// The new part exists after the first step. The merge finishes the archive of a packed part itself, so later is too late.
+    if (std::exchange(keeps_small_files, true))
+        return;
+    if (const auto part = merge_task->getUnfinishedPart())
+        selected.attempt->keepSmallFiles(*part, *storage.getSettings());
+}
+
 void SharedMergeTreeMergeTask::commit()
 {
     new_part = merge_task->takeResultPart();
@@ -207,6 +247,8 @@ void SharedMergeTreeMergeTask::commit()
     const auto entry = makeEntry();
     checkEntry(entry);
     FailPointInjection::pauseFailPoint(FailPoints::smt_merge_pause_before_commit);
+    max_wait_ms = std::clamp(watch.elapsedMilliseconds(), min_wait_limit_ms, max_wait_limit_ms);
+    commit_watch.restart();
 
     {
         /// Until the outcome is recorded. A memory limit must not turn a committed merge into an error, and it must not get between
@@ -245,8 +287,10 @@ void SharedMergeTreeMergeTask::commit()
         LOG_DEBUG(storage.log, "Merged {} parts into {} ({}) with the log entry {}", entry.removed.size(), new_part->name, entry.id, *committed_entry);
     }
 
-    /// The merge does not depend on it, so it is skipped if memory is short.
+    /// The merge does not depend on these, so they are skipped if memory is short.
+    prewarmCaches();
     writePartLog({});
+    StorageSharedMergeTree::incrementMergedPartsProfileEvent(new_part->getType());
     merge_task.reset();
     /// The updater has it, or it is a part of the table already.
     new_part.reset();
@@ -286,6 +330,9 @@ SharedMergeTreeSession::JoinedPtr SharedMergeTreeMergeTask::waitForSession()
         throwIfStopped();
         if (auto joined = storage.session->tryGetJoined())
             return isOf(*joined) ? joined : nullptr;
+        if (isWaitOver())
+            throw Exception(ErrorCodes::ABORTED, "The merge into {} has waited for {} ms and does not wait any longer for a session in Keeper",
+                selected.job.target, commit_watch.elapsedMilliseconds());
 
         std::unique_lock lock(stop_mutex);
         stop_event.wait_for(lock, period, [this] { return stopped; });
@@ -295,8 +342,28 @@ SharedMergeTreeSession::JoinedPtr SharedMergeTreeMergeTask::waitForSession()
 
 bool SharedMergeTreeMergeTask::assignAgain()
 {
-    const auto joined = waitForSession();
-    return joined && storage.tryAssignAgain(selected, joined, [this] { throwIfStopped(); });
+    auto period = min_retry_period;
+    while (true)
+    {
+        const auto joined = waitForSession();
+        if (!joined)
+            return false;
+        try
+        {
+            return storage.tryAssignAgain(selected, joined, [this] { throwIfStopped(); });
+        }
+        catch (...)
+        {
+            /// If this session has ended too, the finished part can be committed in the next one.
+            if (!joined->keeper->expired() || isWaitOver())
+                throw;
+            tryLogCurrentException(storage.log, "Another session has ended before a merge got a new job", LogsLevel::information);
+        }
+
+        std::unique_lock lock(stop_mutex);
+        stop_event.wait_for(lock, period, [this] { return stopped; });
+        period = std::min(2 * period, max_retry_period);
+    }
 }
 
 std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMergeTreeKeeper::Commit> commit, const std::exception_ptr & error)
@@ -332,7 +399,7 @@ std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMer
             }
         }
 
-        bool give_up = is_over || isStopped();
+        bool give_up = is_over || isStopped() || isWaitOver();
         if (!give_up)
         {
             std::unique_lock lock(stop_mutex);
@@ -361,6 +428,32 @@ void SharedMergeTreeMergeTask::discard()
     selected.attempt->discard();
 }
 
+bool SharedMergeTreeMergeTask::isWaitOver()
+{
+    if (!is_in_background)
+        return false;
+    if (storage.merger_mutator.merges_blocker.isCancelled() || commit_watch.elapsedMilliseconds() >= max_wait_ms)
+        return true;
+    if (waits)
+        return false;
+
+    /// Otherwise the merges that end while Keeper is away could stop the merges of all tables.
+    auto & waiting_merges = CurrentMetrics::values[CurrentMetrics::SharedMergeTreeMergesWaitingForKeeper];
+    const auto max_waiting_merges = static_cast<CurrentMetrics::Value>(storage.getContext()->getMergeMutateExecutor()->getMaxThreads() / 2);
+    /// Not an `Increment`, because the number has to be the one before this merge. Otherwise merges that arrive together would all
+    /// see each other and give up.
+    const bool is_allowed = waiting_merges.fetch_add(1) < max_waiting_merges;
+    scope_guard decrement = [&waiting_merges] { waiting_merges.fetch_sub(1); };
+    if (!is_allowed)
+    {
+        LOG_INFO(storage.log, "The merge into {} does not wait for Keeper, because {} merges of this server wait already",
+            selected.job.target, max_waiting_merges);
+        return true;
+    }
+    waits = std::move(decrement);
+    return false;
+}
+
 bool SharedMergeTreeMergeTask::isStopped()
 {
     if (query_status && !query_status->checkTimeLimitSoft())
@@ -376,6 +469,26 @@ void SharedMergeTreeMergeTask::throwIfStopped()
         query_status->checkTimeLimit(OverflowMode::THROW);
     if (isStopped())
         throw Exception(ErrorCodes::ABORTED, "The merge into {} was stopped", selected.job.target);
+}
+
+void SharedMergeTreeMergeTask::prewarmCaches() noexcept
+{
+    try
+    {
+        const auto caches = storage.getCachesToPrewarm(new_part->getBytesUncompressedOnDisk());
+        if (caches.mark_cache)
+            addMarksToCache(*new_part, merge_task->releaseCachedMarks(), caches.mark_cache.get());
+        if (caches.index_mark_cache)
+            addMarksToCache(*new_part, merge_task->releaseCachedIndexMarks(), caches.index_mark_cache.get());
+        if (caches.primary_index_cache)
+            new_part->moveIndexToCache(*caches.primary_index_cache);
+        if (caches.statistics_cache)
+            new_part->loadStatisticsToCache(*caches.statistics_cache);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(storage.log, "Cannot fill the caches with a merged part");
+    }
 }
 
 void SharedMergeTreeMergeTask::writePartLog(const ExecutionStatus & status) noexcept

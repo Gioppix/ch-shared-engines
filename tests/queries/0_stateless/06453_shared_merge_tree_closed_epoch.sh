@@ -51,7 +51,7 @@ function wait_for_join()
 }
 
 for replica in 1 2; do
-    sql "CREATE TABLE r$replica (k UInt64) ENGINE = SharedMergeTree('$path', '$replica') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    sql "CREATE TABLE r$replica (k UInt64) ENGINE = SharedMergeTree('$path', '$replica') ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
 sql "INSERT INTO r1 VALUES (1)"
 # Closes an epoch in the ordinary way, and `close_epoch` copies its record.

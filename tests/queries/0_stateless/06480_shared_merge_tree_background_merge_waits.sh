@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-parallel, long
+# no-fasttest: needs S3
+# no-parallel: failpoints, and SYSTEM RECONNECT ZOOKEEPER
+# long: waits until a merge gives up
+
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+# A finished merge in the background waits for a session of Keeper, but not for ever, because it holds a thread of the server.
+# The tables are not dropped at the end: the merge gate checks after the test that no discarded part has left objects behind.
+
+path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
+
+function sql()
+{
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
+}
+
+function disable_failpoints()
+{
+    for name in smt_merge_pause_before_commit smt_merge_resolve_fail smt_commit_merge_mutate_zk_fail_before_op smt_join_out_of_memory \
+        merge_mutate_task_pause_after_part_handoff; do
+        sql "SYSTEM DISABLE FAILPOINT $name"
+    done
+}
+trap disable_failpoints EXIT
+
+function wait_for()
+{
+    for _ in {1..600}; do
+        [[ $(sql "$1") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: $1"
+}
+
+# Ten parts in the partition $1, and no merge has started yet.
+function insert()
+{
+    local inserts="SYSTEM STOP MERGES r1; "
+    for k in {1..10}; do inserts+="INSERT INTO r1 SELECT $1, $k; "; done
+    sql "$inserts"
+}
+
+function wait_for_lost_request()
+{
+    wait_for "SELECT NOT enabled FROM system.fail_points WHERE name = 'smt_commit_merge_mutate_zk_fail_before_op'"
+}
+
+function show()
+{
+    for i in 1 2; do
+        sql "SELECT 'r$i', count(), sum(k) FROM r$i WHERE p = $1 SETTINGS select_sequential_consistency = 1"
+    done
+}
+
+# Only the first replica merges.
+for i in 1 2; do
+    sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = $((i - 1))"
+done
+
+echo "-- the request for the commit and the session are lost, and the same part is committed in the next session"
+insert 1
+sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
+sql "SYSTEM START MERGES r1"
+sql "SYSTEM WAIT FAILPOINT smt_merge_pause_before_commit PAUSE"
+uid=$(sql "SELECT extract(value, 'uid: (\\\\S+)') FROM system.zookeeper WHERE path = '$path/jobs/1'")
+[[ -n "$uid" ]] || echo "no uid"
+sql "SYSTEM ENABLE FAILPOINT smt_merge_resolve_fail"
+sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_before_op"
+sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
+wait_for_lost_request
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path/log' AND position(value, '$uid') > 0"
+sql "SYSTEM RECONNECT ZOOKEEPER"
+sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
+wait_for "SELECT count() = 1 FROM system.zookeeper WHERE path = '$path/log' AND position(value, '$uid') > 0"
+show 1
+
+echo "-- there is no session for a long time, so the merge ends without a result. Later the table finds out what has happened"
+insert 2
+sql "SYSTEM ENABLE FAILPOINT smt_merge_resolve_fail"
+sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_before_op"
+sql "SYSTEM ENABLE FAILPOINT smt_join_out_of_memory"
+sql "SYSTEM START MERGES r1"
+wait_for_lost_request
+sql "SYSTEM RECONNECT ZOOKEEPER"
+wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'"
+sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
+wait_for "SELECT count() = 0 FROM system.merges WHERE database = currentDatabase()"
+sql "SELECT 'readonly', is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'"
+sql "SYSTEM DISABLE FAILPOINT smt_join_out_of_memory"
+wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase()"
+wait_for "SELECT count() < 10 FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND active AND partition = '2'"
+show 2
+
+echo "-- many merges end while there is no session. Half of the threads may wait, and the other merges give up at once"
+threads=$(sql "SELECT value FROM system.server_settings WHERE name = 'background_pool_size'")
+merges=$((threads / 2 + 3))
+sql "SYSTEM STOP MERGES r1"
+for k in {1..10}; do sql "INSERT INTO r1 SELECT 100 + number, $k FROM numbers($merges)"; done
+sql "SYSTEM ENABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
+sql "SYSTEM START MERGES r1"
+wait_for "SELECT count() = $merges FROM system.merges WHERE database = currentDatabase() AND toUInt32OrZero(partition_id) >= 100"
+sql "SYSTEM ENABLE FAILPOINT smt_join_out_of_memory"
+sql "SYSTEM RECONNECT ZOOKEEPER"
+wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'"
+sql "SYSTEM DISABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
+wait_for "SELECT count() = 0 FROM system.merges WHERE database = currentDatabase()"
+sql "SYSTEM FLUSH LOGS part_log, text_log"
+sql "SELECT 'gave up at once', countDistinct(message) FROM system.text_log WHERE event_date >= yesterday()
+    AND position(logger_name, '$CLICKHOUSE_DATABASE.r1') > 0 AND message LIKE '%does not wait for Keeper, because $((threads / 2)) merges%'"
+sql "SELECT 'not committed', count() = $merges FROM system.part_log WHERE database = currentDatabase() AND table = 'r1'
+    AND event_type = 'MergeParts' AND error != 0 AND toUInt32OrZero(partition_id) >= 100"
+sql "SELECT 'waiting', value FROM system.metrics WHERE metric = 'SharedMergeTreeMergesWaitingForKeeper'"
+sql "SYSTEM DISABLE FAILPOINT smt_join_out_of_memory"
+wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase()"
+wait_for "SELECT count() = $merges FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND active AND toUInt32(partition) >= 100"
+for i in 1 2; do
+    sql "SELECT 'r$i', count() = 10 * $merges, sum(k) = 55 * $merges FROM r$i WHERE p >= 100 SETTINGS select_sequential_consistency = 1"
+done

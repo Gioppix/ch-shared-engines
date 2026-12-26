@@ -20,6 +20,7 @@ namespace DB
 class DiskObjectStorage;
 using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
 class IMergeTreeDataPart;
+struct MergeTreeSettings;
 
 /// The directories in which parts of a table are written now. The overlay disk asks here for the key of each new object.
 class SharedMergeTreePartDirectories
@@ -78,13 +79,13 @@ public:
     const SharedMergeTreeSession::Joined & getJoined() const { return *joined; }
 
     /// The record of the finished part under its final name. For a part with full storage, this writes the manifest.
-    SharedMergeTree::PartRecord makeRecord(const IMergeTreeDataPart & part) const;
+    SharedMergeTree::PartRecord makeRecord(const IMergeTreeDataPart & part);
 
-    /// For the log entry: the beginning of the archive up to `metadata_end`. With it, a replica opens the part without a request
-    /// to object storage. `keepSmallFiles` has to be called before the archive is written. Returns nothing if it is longer than
-    /// `max_bytes`, and for a part with full storage.
-    static void keepSmallFiles(IMergeTreeDataPart & part, size_t max_bytes);
-    static std::optional<String> takeSmallFiles(IMergeTreeDataPart & part, const SharedMergeTree::PartRecord & record);
+    /// For the log entry: the beginning of the archive up to `metadata_end`, or the manifest of a part with full storage. With it,
+    /// a replica opens a packed part without a request to object storage. `keepSmallFiles` has to be called before the archive is
+    /// written. Returns nothing if this is longer than the settings allow.
+    void keepSmallFiles(IMergeTreeDataPart & part, const MergeTreeSettings & settings);
+    std::optional<String> takeSmallFiles(IMergeTreeDataPart & part, const SharedMergeTree::PartRecord & record);
 
     /// Directly before the request is sent. From here on nothing is deleted, unless `discard` is called.
     void setSent();
@@ -99,7 +100,7 @@ private:
         SharedMergeTreeSession::JoinedPtr joined_, char kind, const String & directory, std::function<void()> on_discard_, LoggerPtr log_,
         SharedMergeTreePartDirectories::WriterPtr writer_);
 
-    void writeManifest(const SharedMergeTree::Manifest & manifest, SharedMergeTree::PartRecord & record) const;
+    void writeManifest(const SharedMergeTree::Manifest & manifest, SharedMergeTree::PartRecord & record);
 
     enum class State
     {
@@ -117,6 +118,8 @@ private:
     const LoggerPtr log;
     SharedMergeTreePartDirectories::WriterPtr writer;
     String id_string;
+    size_t max_bytes_of_small_files = 0;
+    String kept_manifest;
     State state = State::Writing;
 };
 

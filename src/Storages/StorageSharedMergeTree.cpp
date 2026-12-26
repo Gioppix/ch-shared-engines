@@ -382,6 +382,7 @@ void StorageSharedMergeTree::startup()
 
     updater->start();
     session->start();
+    background_operations_assignee.start();
 }
 
 void StorageSharedMergeTree::shutdown(bool is_drop)
@@ -391,6 +392,8 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
 
     merger_mutator.merges_blocker.cancelForever();
     stopMerges([](const auto &) { return true; });
+    /// Waits for the merges in the background. A commit whose reply was lost is handed over to the updater.
+    background_operations_assignee.finish();
     {
         /// An `OPTIMIZE` can still hand over a commit with an unknown outcome when it ends.
         std::unique_lock merges_lock(merges_mutex);
@@ -410,7 +413,6 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
         session->disconnect(/*close_epoch=*/ !is_drop && updater && !updater->isAnyPartInUse());
 
     stopOutdatedAndUnexpectedDataPartsLoadingTask();
-    background_operations_assignee.finish();
     background_streaming_assignee.finish();
     background_moves_assignee.finish();
 }
@@ -880,11 +882,6 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
         tryLogCurrentException(log, fmt::format("The check of the part {} has failed", part->name));
         return CheckResult(part->name, false, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
     }
-}
-
-bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee &)
-{
-    return false;
 }
 
 bool StorageSharedMergeTree::waitForProcessingQueue(UInt64 max_wait_milliseconds, SyncReplicaMode, std::unordered_set<String>)

@@ -8,9 +8,9 @@ namespace DB
 {
 
 SharedMergeTreePartsCollector::SharedMergeTreePartsCollector(
-    std::shared_ptr<const SharedMergeTreePartsUpdater::Snapshot> snapshot_, std::shared_ptr<const SharedMergeTreeMergePredicate> predicate_)
+    std::shared_ptr<const SharedMergeTreePartsUpdater::Snapshot> snapshot_, CanUsePart can_use_part_)
     : snapshot(std::move(snapshot_))
-    , predicate(std::move(predicate_))
+    , can_use_part(std::move(can_use_part_))
 {
 }
 
@@ -41,7 +41,7 @@ CollectedPartsRanges SharedMergeTreePartsCollector::grabAllPossibleRanges(
     std::vector<MergeTreeDataPartsVector> usable;
     for (auto & range : ranges)
         for (auto & part_range : splitRangeByPredicate(
-                 std::move(range), [this](const MergeTreeDataPartPtr & part) { return predicate->canUsePartInMerges(part->name, part->info); }, series_log))
+                 std::move(range), [this](const MergeTreeDataPartPtr & part) { return can_use_part(part->name, part->info); }, series_log))
             usable.push_back(std::move(part_range));
     return {constructPartsRanges(std::move(usable), metadata_snapshot, storage_policy, current_time), std::move(statistics)};
 }
@@ -59,7 +59,7 @@ std::expected<PartsRange, PreformattedMessage> SharedMergeTreePartsCollector::gr
             continue;
         if (!state.part)
             return std::unexpected(PreformattedMessage::create("Part {} is not opened yet", state.record->name));
-        if (auto result = predicate->canUsePartInMerges(state.record->name, state.info); !result)
+        if (auto result = can_use_part(state.record->name, state.info); !result)
             return std::unexpected(std::move(result.error()));
         parts.push_back(state.part);
     }
