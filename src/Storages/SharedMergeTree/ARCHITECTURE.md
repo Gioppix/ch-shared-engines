@@ -154,7 +154,8 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/epochs/<e>/position` | persistent | `{applied, in_use: [seq...], resolved}` |
 | `T/detached/<uid>` | persistent | record of a detached part |
 | `T/retired/<uid>` | persistent | retired parts whose blobs are still referenced |
-| `T/cleaning` | persistent, never deleted | uids whose blobs may already be partly deleted |
+| `T/cleaning` | persistent, never deleted | uids whose blobs may already be partly deleted. Each has a record in `log` or `retired` (section 10) |
+| `T/cleaner` | ephemeral | the lease on cleaning, only while somebody cleans. No role in safety (section 10) |
 | `T/recovery` | persistent, never deleted | `{generation, state, position}`, with the state `off` (section 19) |
 | `<root>/id` | persistent, never deleted | random `root id`, created with `<root>` |
 | `<root>/creating` | persistent, never deleted | created with `<root>` |
@@ -559,12 +560,22 @@ Being unreachable is permanent. So a cleaner may pause for any time between the 
 
 **A log entry never changes.** It is deleted as a whole or not at all, because others replay it. An entry `N` is **drained** when every open epoch has `applied >= N` (which includes the floors of unresolved attempts), none lists it in `in_use`, and `T/recovery` is `off` or at or above `N`. Only a drained entry is processed:
 
-1. Divide its removed uids into those with references and those without.
-2. Record the uids without references in `T/cleaning`, with one versioned write. Exactly these, never a whole log entry, so that an audit still protects every other uid.
+1. Read `T/cleaning` with its version. Divide the removed uids of the entry into those without references and those with references. A uid that is in `T/cleaning` already belongs to the first group: that was decided before, and it is final.
+2. **One multi:** check that the log entry still exists, and add the uids without references to `T/cleaning` at the version from step 1. Exactly these, never a whole log entry, so that an audit still protects every other uid.
 3. Delete the blobs of these uids, the manifest last.
-4. **One multi:** create `retired/<uid>` for each uid with references, remove `refs/<d>/<uid>` for each `d` in the `deps` of the deleted ones, and remove the log entry.
+4. **One multi:** create `retired/<uid>` for each uid with references, remove `refs/<d>/<uid>` for each `d` in the `deps` of the deleted ones, remove the log entry, and write `T/cleaning` without the uids of this entry, at the version that the division rests on. If none of them is in it, check that version instead.
 
-A `retired` node is checked again later. When its last reference is gone, its uid goes through steps 2 to 4 alone. Each step can be repeated after a crash. Entries without removed records are deleted once they are drained.
+A `retired` node is checked again later. When its last reference is gone, its uid goes through steps 1 to 4 alone, with `retired/<uid>` in the place of the log entry. Several entries can share the multis.
+
+**Two cleaners at once** happen whenever one loses its lease and goes on. That is harmless, because these rules hold for both:
+
+- Both multis check `table-<incarnation>` by its `czxid` (rule P0). Otherwise a late one could remove an entry of the next table at this path, since log names and versions start again there.
+- Nobody replaces the list. A write is the content that was read, plus or minus the own uids. After `ZBADVERSION`, read and divide again. If the entry is gone, somebody else has finished it.
+- So a uid is in `T/cleaning` exactly as long as its record is in `log` or `retired`: it is added together with a check of the record, and leaves together with the record. Without that check, a slow cleaner could add a uid that never leaves.
+- **Whoever cleans next takes the uids in `T/cleaning` first**, and evaluates `reclaimable` again, because no delete rests on the decision of somebody else. It can be false for a while, when a replica joins or recovery is being turned on. Then the uid waits. A reference or an `in_use` for it, however, is damage: cleaning of the table stops, with an alert.
+- An item that cannot be finished, for example because object storage refuses one key, does not hold back the others. But no new one is started while `T/cleaning` has more than 1,000 uids. The uids of one entry are never split, so the list stays at about half a megabyte in the worst case.
+
+**The lease** is the ephemeral node `T/cleaner` with the epoch of its holder. A replica creates it when there is something to clean, in a multi with the check of the marker, and gives it up after each round: when nothing is left, when object storage fails, or after ten minutes. So the work spreads over the replicas, and an idle table has no such node. It is removed only together with a check of the marker and of its own `czxid`, since the next holder uses the same path. If a replica sees the same node for thirty minutes, observed within one live session, while entries wait for cleaning, it removes it in the same way and takes over. Otherwise one server that hangs with a living session could stop the cleaning, and a log that grows too long delays inserts everywhere. Each step can be repeated after a crash. Entries without removed records are deleted once they are drained.
 
 **The newest entry always stays**, also when it has removed records and they are reclaimable, because joining needs the head. If such an entry stays the newest, the cleaner appends an empty entry and then processes it.
 
@@ -936,7 +947,8 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `block_numbers/<partition>/block-<n>` | the existing text `operation: N` of `CommittingBlock`, without `format version`. `NewPart` for everything that adds a part, `Update`, `Mutation`, and `Unknown` for drops, which add none. Read it with the strict `deserializeCommittingBlockOpFromBuffer` and refuse trailing bytes: the string helper turns malformed text into `Unknown` |
 | `mutations` | `next` |
 | `mutations/<n>` | the text of `ReplicatedMergeTreeMutationEntry`, without `format version` |
-| `cleaning` | repeated `uid`. Uids without a record mean nothing and are dropped at the next write |
+| `cleaning` | repeated `uid`. Each has a record in `log` or `retired`, as long as the table is not being dropped |
+| `cleaner` | `epoch` of the holder |
 | `recovery` | `generation`, `state`, `position`. In this document only 0, `off` and 0 |
 
 **First values.** `CREATE` writes entry 0, and `closed_epochs/<author>` for its author (section 7). A replica that joins writes `applied: -1`, which means that nothing is applied, and `resolved` with four zeros. After reading the part set it continues from the head it saw, and it writes its position at the end of the join. Counters start at 0, and a mark is the next counter to be given out when nothing is open. `mutations` starts with `next: 0`.

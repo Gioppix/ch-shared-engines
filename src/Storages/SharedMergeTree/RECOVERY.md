@@ -54,7 +54,7 @@ This closes a gap: the blob of an insert that was committed, dropped and cleaned
 
 An insert that was discarded at or above the mark is not recorded, so recovery may offer its blob if it still exists. That is allowed: it was never acknowledged, no statement removed it, and the operator decides. The opposite mistake, a mark that is too high, would hide an acknowledged insert, and I27 forbids it.
 
-Any replica may write a delta. Normally the holder of the cleaning lease does:
+Any replica may write a delta. Normally the holder of the cleaning lease does, which is also taken for this alone (`T/cleaner`, section 10):
 
 1. Read `T/recovery` with its version. Write `delta-<generation>-<position>`, by a request that fails if the object exists. If it exists, another writer was faster: read it, compare it with the log as described below, and use its last position. One delta serves all statements whose entries it contains.
 2. **Look** for `generation-<generation>`. If it says `closed`, somebody is recovering this incarnation: stop the whole table with `T/replaced`, see below.
