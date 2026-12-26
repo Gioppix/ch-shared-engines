@@ -31,6 +31,8 @@ Have the test harness supply these environment variables. Set the executable as 
 
 An incarnation outside both registries that still has a valid `table` marker is reported as `waiting` for recovery or release. A missing epoch of a registered table requires investigation even if the object is new. The checker recognizes both individual and compacted closure records.
 
+Each open epoch must match exactly one registration by replica name and server UUID. A registered replica can retain its last closed epoch. A closed epoch need not have a registration, and a table can have no replicas. The checker validates the table UUID encoding but cannot compare it with a local table that may no longer exist.
+
 ## Scope
 
 [records.py](records.py) implements the version 1 records needed for the audit independently of the engine. Recovery must be `off` and there are no optional table features. A reference across tables fails the audit. Every assigned blob number counts, even when a file was rewritten and the earlier object no longer occurs in the manifest. Only the exact retired or removed uids listed in `cleaning` may be partly deleted. References and undrained log entries still protect their objects.

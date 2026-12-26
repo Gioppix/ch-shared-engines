@@ -198,6 +198,32 @@ class Audit:
         require(part.uid not in self.parts, f"duplicate uid {part.uid} in {kind}")
         self.parts[part.uid] = inc, kind, part
 
+    def replicas(self, table, opened, closed):
+        owners = {}
+        for name in self.k.children(f"{table}/replicas"):
+            path = f"{table}/replicas/{name}"
+            fields = self.k.fields(path, {"epoch": 1, "server": 1, "table uuid": 1})
+            for value in fields.values():
+                match(HEX, value)
+            epoch = fields["epoch"]
+            if epoch not in opened and epoch not in closed:
+                self.errors.append(f"unknown epoch {epoch} in {path}")
+            if epoch in owners:
+                self.errors.append(f"duplicate replica for epoch {epoch} in {table}")
+            owners[epoch] = name, fields["server"]
+        for epoch in opened:
+            path = f"{table}/epochs/{epoch}"
+            fields = self.k.fields(
+                path,
+                dict.fromkeys(("replica", "server", "host", "supported layout", "created"), 1),
+                repeated={"supported feature": 1},
+            )
+            match(HEX, fields["server"])
+            number(fields["created"], 63)
+            require(fields["supported layout"] == "1", f"unsupported layout in {path}")
+            if owners.get(epoch) != (fields["replica"], fields["server"]):
+                self.errors.append(f"wrong replica for {path}")
+
     def positions(self, inc, table):
         positions = []
         in_use = set()
@@ -206,12 +232,14 @@ class Audit:
         recent = set(self.k.children(path))
         fields = self.k.fields(path, {}, repeated={"epoch": 1})
         compacted = {epoch for (epoch,) in fields["epoch"]}
+        require(len(compacted) <= 10000, f"too many compacted epochs in {table}")
         require(not recent & compacted and len(compacted) == len(fields["epoch"]), f"duplicate closure in {table}")
         for epoch in compacted:
             match(HEX, epoch)
         closed = recent | compacted
         require(not opened & closed, f"epoch both open and closed in {table}")
         self.epochs[inc] = opened | closed
+        self.replicas(table, opened, closed)
         for epoch in recent:
             match(HEX, epoch)
             fields = self.k.fields(f"{table}/closed_epochs/{epoch}", {"created": 1})

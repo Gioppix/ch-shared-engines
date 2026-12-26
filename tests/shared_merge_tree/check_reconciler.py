@@ -38,7 +38,8 @@ class AuditTest(unittest.TestCase):
             "/t/closed_epochs": "",
             "/t/format": "layout version: 1\n",
             "/t/recovery": "generation: 0\nstate: off\nposition: 0\n",
-            f"/t/epochs/{EPOCH}": "",
+            "/t/replicas/r": f"epoch: {EPOCH}\nserver: {INC}\ntable uuid: {'0' * 32}\n",
+            f"/t/epochs/{EPOCH}": (f"replica: r\nserver: {INC}\nhost: host\nsupported layout: 1\ncreated: 1\n"),
             f"/t/epochs/{EPOCH}/position": "writes: 0\napplied: 0\nresolved: 1\t0\t0\t0\n",
             "/t/log/log-0000000001": (
                 f"type: insert\nepoch: {EPOCH}\nid: {UID}\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
@@ -213,6 +214,41 @@ class AuditTest(unittest.TestCase):
         self.nodes.pop(f"/t/closed_epochs/{EPOCH}")
         self.nodes["/t/closed_epochs"] = f"epoch: {EPOCH}\n"
         self.assertEqual(self.audit(), (0, ""))
+
+    def test_replica_ownership(self):
+        registration = self.nodes.pop("/t/replicas/r")
+        self.assertIn("wrong replica", self.audit()[1])
+        self.nodes["/t/replicas/r"] = registration.replace(INC, EPOCH)
+        self.assertIn("wrong replica", self.audit()[1])
+        self.nodes["/t/replicas/r"] = registration
+        self.nodes["/t/replicas/other"] = registration
+        self.assertIn("duplicate replica", self.audit()[1])
+        self.nodes.pop("/t/replicas/other")
+        self.nodes[f"/t/epochs/{EPOCH}"] = self.nodes[f"/t/epochs/{EPOCH}"].replace("replica: r", "replica: x")
+        self.assertIn("wrong replica", self.audit()[1])
+
+    def test_replica_last_epoch(self):
+        self.nodes.pop(f"/t/epochs/{EPOCH}")
+        self.nodes.pop(f"/t/epochs/{EPOCH}/position")
+        self.nodes[f"/t/closed_epochs/{EPOCH}"] = "created: 2\n"
+        self.assertEqual(self.audit(), (0, ""))
+        self.nodes["/t/replicas/r"] = self.nodes["/t/replicas/r"].replace(EPOCH, "c" * 32)
+        self.assertIn("unknown epoch", self.audit()[1])
+        self.nodes.pop("/t/replicas/r")
+        self.assertEqual(self.audit(), (0, ""))
+
+    def test_replica_requires_table_uuid(self):
+        self.nodes["/t/replicas/r"] = f"epoch: {EPOCH}\nserver: {INC}\n"
+        with self.assertRaisesRegex(ValueError, "table uuid"):
+            self.audit()
+
+    def test_compacted_limit(self):
+        self.nodes["/t/closed_epochs"] = "".join(f"epoch: {i:032x}\n" for i in range(10000))
+        self.nodes[f"/t/closed_epochs/{INC}"] = "created: 2\n"
+        self.assertEqual(self.audit(), (0, ""))
+        self.nodes["/t/closed_epochs"] += f"epoch: {'c' * 32}\n"
+        with self.assertRaisesRegex(ValueError, "too many compacted"):
+            self.audit()
 
     def test_rewritten_file(self):
         for key in ("/t/parts/p_1_2_1", "/t/log/log-0000000001"):
