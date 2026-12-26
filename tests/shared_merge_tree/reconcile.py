@@ -331,15 +331,25 @@ class Audit:
             path = f"{table}/epochs/{epoch}"
             fields = self.k.fields(
                 path,
-                dict.fromkeys(("replica", "server", "host", "supported layout", "created"), 1),
+                dict.fromkeys(("replica", "server", "host", "supported layout", "created", "session timeout"), 1),
+                optional={"data directory": 1},
                 repeated={"supported feature": 1},
             )
             match(HEX, fields["server"])
             number(fields["created"], 63)
             require(number(fields["supported layout"]) >= 1, f"unsupported layout in {path}")
+            require(number(fields["session timeout"], 31) > 0, f"zero session timeout in {path}")
+            if "data directory" in fields:
+                match(HEX, fields["data directory"])
+                require(fields["data directory"] != "0" * 32, f"zero data directory in {path}")
             if owners.get(epoch) != (fields["replica"], fields["server"]):
                 self.errors.append(f"wrong replica for {path}")
-            if "active" in self.k.children(path):
+            children = set(self.k.children(path))
+            require(children - {"active"} == {"position", "alive"}, f"invalid epoch children in {path}")
+            alive = f"{path}/alive"
+            require(self.k.get(alive) == b"" and not self.k.children(alive), f"invalid sign of life in {path}")
+            require(self.k.created_together(path, alive), f"separate creation of {alive}")
+            if "active" in children:
                 active = self.k.fields(f"{path}/active", {"server": 1}, ephemeral=True)
                 if active["server"] != fields["server"]:
                     self.errors.append(f"wrong active server for {path}")
@@ -372,6 +382,7 @@ class Audit:
                 {"writes": 1, "applied": 1, "resolved": 4},
                 repeated={"in use": 1},
             )
+            require(self.k.created_together(f"{table}/epochs/{epoch}", path), f"separate creation of {path}")
             number(fields["writes"])
             positions[path] = -1 if fields["applied"] == "-1" else number(fields["applied"], 63)
             for value in fields["resolved"]:

@@ -104,7 +104,7 @@ protected:
     {
         Member result;
         result.owner = {String(32, digit), String(32, digit), String(32, digit), {}};
-        result.record = {name, result.owner.server, "localhost", 1, {}, 1, {}};
+        result.record = {name, result.owner.server, "localhost", 1, {}, 1, 30000, {}, {}};
         return result;
     }
 
