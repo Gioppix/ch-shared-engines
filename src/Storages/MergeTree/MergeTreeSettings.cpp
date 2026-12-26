@@ -2581,6 +2581,8 @@ Enable it only after all replicas are upgraded to a version that knows this sett
 write `ttl.txt` without the time, so a TTL merge executed by them is not byte-identical to the same merge
 executed with this setting, and the replica that commits it later has to fetch the merged part.
 
+It has no effect for `SharedMergeTree` tables, which always store these times.
+
 Use the same value on all replicas: `ALTER TABLE ... MODIFY SETTING` is not replicated, so use `ON CLUSTER`.
 With different values, a merged or mutated part can get a different checksum, and the replica has to fetch it.
 )", 0, \

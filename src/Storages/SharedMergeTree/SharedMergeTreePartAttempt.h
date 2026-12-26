@@ -89,6 +89,8 @@ public:
 
     /// Directly before the request is sent. From here on nothing is deleted, unless `discard` is called.
     void setSent();
+    /// The log entry names this attempt, but adds no part: the merge has left no rows. So the objects are deleted after the commit.
+    void setAddsNothing() { adds_nothing = true; }
     void setCommitted();
     /// The part was never sent, or Keeper has definitely refused it. The uid is never used again.
     void discard() noexcept;
@@ -101,6 +103,7 @@ private:
         SharedMergeTreePartDirectories::WriterPtr writer_);
 
     void writeManifest(const SharedMergeTree::Manifest & manifest, SharedMergeTree::PartRecord & record);
+    void deleteObjects();
 
     enum class State
     {
@@ -121,6 +124,7 @@ private:
     size_t max_bytes_of_small_files = 0;
     String kept_manifest;
     State state = State::Writing;
+    bool adds_nothing = false;
 };
 
 using SharedMergeTreePartAttemptPtr = std::unique_ptr<SharedMergeTreePartAttempt>;

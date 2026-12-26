@@ -237,6 +237,8 @@ private:
     void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr query_context) override;
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr query_context) override;
     void attachRestoredParts(MutableDataPartsVector && parts, const ContextPtr & query_context, const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;
+    /// In the memory of each server alone, every replica would repeat a TTL merge.
+    bool persistsTTLMergeTimes(const MergeTreeSettings &) const override { return true; }
 
     const TableZnodeInfo zookeeper_info;
     MergeTreeDataWriter writer;

@@ -90,6 +90,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool allow_remote_fs_zero_copy_replication;
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
     extern const MergeTreeSettingsBool leader_election;
+    extern const MergeTreeSettingsUInt64 max_number_of_merges_with_ttl_in_pool;
     extern const MergeTreeSettingsUInt64 packed_part_head_size;
     extern const MergeTreeSettingsBool shared_merge_tree_disable_merges_and_mutations_assignment;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_replicas_to_merge_parts_for_each_parts_range;
@@ -921,6 +922,11 @@ std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSha
 
     res.future_part = std::make_shared<FutureMergedMutatedPart>();
     res.future_part->merge_type = choices->front().merge_type;
+    if (isTTLMergeType(res.future_part->merge_type))
+    {
+        res.ttl_merge_slot = MergeList::TTLMergeSlot(getContext()->getMergeList());
+        res.ttl_merge_time = [this, partition_id, type = res.future_part->merge_type] { merger_mutator.rollbackTTLMergeTime(partition_id, type); };
+    }
     res.future_part->final = choices->front().merge_coverage == MergeCoverage::FullPartition;
     res.future_part->assign(std::move(parts), /*patch_parts_=*/ {}, /*projection=*/ nullptr);
     res.reserved_space = reserveSpace(bytes);
@@ -1310,7 +1316,7 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::scheduleDataProcessingJob");
     const MergeSelectorApplier selector(
         {{max_bytes, CompactionStatistics::getMaxResultPartRowsCount(*this), CompactionStatistics::getMaxPartsToMergeAtOnceForMemory(*this)}},
-        /*merge_with_ttl_allowed_=*/ false,
+        /*merge_with_ttl_allowed_=*/ getTotalMergesWithTTLInMergeList() < (*getSettings())[MergeTreeSetting::max_number_of_merges_with_ttl_in_pool],
         /*aggressive_=*/ false,
         /*range_filter_=*/ nullptr,
         getStorageID());

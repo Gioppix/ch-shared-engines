@@ -426,6 +426,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 zero_copy_concurrent_part_removal_max_split_times;
     extern const MergeTreeSettingsBool table_readonly;
     extern const MergeTreeSettingsBool use_primary_key_cache;
+    extern const MergeTreeSettingsBool persist_ttl_merge_times;
     extern const MergeTreeSettingsBool prewarm_primary_key_cache;
     extern const MergeTreeSettingsBool prewarm_statistics_cache;
     extern const MergeTreeSettingsBool prewarm_mark_cache;
@@ -18139,6 +18140,11 @@ MergeTreeData::LightweightUpdateResult MergeTreeData::updateLightweightImpl(cons
     patch_metadata.metadata = std::move(patch_metadata_with_version);
 
     return {std::move(pipeline), std::move(patch_metadata)};
+}
+
+bool MergeTreeData::persistsTTLMergeTimes(const MergeTreeSettings & settings) const
+{
+    return settings[MergeTreeSetting::persist_ttl_merge_times];
 }
 
 size_t MergeTreeData::getTotalMergesWithTTLInMergeList() const
