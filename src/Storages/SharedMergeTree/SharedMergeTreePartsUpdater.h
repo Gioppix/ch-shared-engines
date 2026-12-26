@@ -94,6 +94,11 @@ public:
 
     /// False before the first join, and if the epoch was closed.
     bool isReadable() const;
+    /// Whoever has taken parts must call this before using them. Otherwise the epoch that protects their objects can have been
+    /// closed just before: `isAnyPartInUse` sees either the parts that were taken, or this throws.
+    void checkReadable() const;
+    /// After `stop`: whether a query or an insert of this server still holds a part.
+    bool isAnyPartInUse() const;
     /// Before a query takes its snapshot. Throws if this replica has no state that it may show.
     void waitForQuery(bool sequential_consistency, const JoinedPtr & joined_, const CheckCancelled & check_cancelled);
     /// All parts at one position, opened.
