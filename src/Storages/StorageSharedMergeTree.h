@@ -229,6 +229,7 @@ private:
     MergeTreeDataMergerMutator merger_mutator;
 
     std::mutex merges_mutex;
+    std::condition_variable merge_ended;
     std::unordered_set<SharedMergeTreeMergeTask *> running_merges;
 
     /// Set once in the constructor. Before that `getStoragePolicy` returns the configured policy.

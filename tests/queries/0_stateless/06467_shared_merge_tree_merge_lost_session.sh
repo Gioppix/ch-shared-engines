@@ -21,7 +21,7 @@ function sql()
 
 function disable_failpoints()
 {
-    for name in smt_merge_pause_before_commit smt_merge_resolve_fail smt_commit_merge_mutate_zk_fail_before_op; do
+    for name in smt_merge_pause_before_commit smt_merge_resolve_fail smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -112,5 +112,39 @@ grep -o -m1 'UNKNOWN_STATUS_OF_TRANSACTION' "$result" || cat "$result"
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/jobs/3'"
 sql "OPTIMIZE TABLE r2 PARTITION 3 SETTINGS optimize_throw_if_noop = 1"
 show 3
+
+echo "-- the request is lost, and the table is detached before the merge knows that. The table still finds it out and deletes the objects"
+insert 4
+start=$(sql "SELECT now64(6)")
+sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_before_op"
+start_merge 4
+wait_for "SELECT NOT enabled FROM system.fail_points WHERE name = 'smt_commit_merge_mutate_zk_fail_before_op'"
+sql "DETACH TABLE r1"
+wait
+grep -o -m1 'UNKNOWN_STATUS_OF_TRANSACTION' "$result" || cat "$result"
+sql "SYSTEM FLUSH LOGS text_log"
+sql "SELECT count() FROM system.text_log WHERE event_date >= yesterday() AND event_time_microseconds >= '$start'
+    AND position(logger_name, '$CLICKHOUSE_DATABASE.r1') > 0 AND message LIKE 'The part % was not committed, and this is final%'"
+sql "ATTACH TABLE r1"
+wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase()"
+sql "OPTIMIZE TABLE r2 PARTITION 4 SETTINGS optimize_throw_if_noop = 1"
+show 4
+
+echo "-- the reply is lost, and then the entry disappears from Keeper. Nobody can say what has happened, so the query does not go on asking"
+insert 5
+sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_after_op"
+start_merge 5
+wait_for "SELECT NOT enabled FROM system.fail_points WHERE name = 'smt_commit_merge_mutate_zk_fail_after_op'"
+wait_for "SELECT countIf(countSubstrings(value, 'merge') > 0 AND position(value, '5_0_') > 0) = 1 FROM system.zookeeper WHERE path = '$path/log'"
+entry=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
+record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/log' AND name = '$entry'")
+# There has to be a later entry, or it would only look as if the merge was not committed.
+sql "INSERT INTO r2 SELECT 6, 1; SYSTEM SYNC REPLICA r1"
+$CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/log/$entry'"
+sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
+wait
+grep -o -m1 'UNKNOWN_STATUS_OF_TRANSACTION' "$result" || cat "$result"
+$CLICKHOUSE_KEEPER_CLIENT -q "create '$path/log/$entry' '$record'"
+show 5
 
 rm "$result"
