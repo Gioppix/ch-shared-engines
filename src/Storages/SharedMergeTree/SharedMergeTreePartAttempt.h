@@ -82,7 +82,7 @@ public:
     SharedMergeTree::PartRecord makeRecord(const IMergeTreeDataPart & part);
 
     /// For the log entry: the beginning of the archive up to `metadata_end`, or the manifest of a part with full storage. With it,
-    /// a replica opens the part without a request to object storage. `keepSmallFiles` has to be called before the archive is
+    /// a replica opens a packed part without a request to object storage. `keepSmallFiles` has to be called before the archive is
     /// written. Returns nothing if this is longer than the settings allow.
     void keepSmallFiles(IMergeTreeDataPart & part, const MergeTreeSettings & settings);
     std::optional<String> takeSmallFiles(IMergeTreeDataPart & part, const SharedMergeTree::PartRecord & record);

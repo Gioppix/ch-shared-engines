@@ -77,6 +77,7 @@ private:
     };
 
     void prepare();
+    void keepSmallFiles();
     void commit();
     SharedMergeTree::LogEntry makeEntry() const;
     /// Sends the commit under the current job. Returns nothing if it is proven that the entry does not exist, so that it can be
@@ -128,6 +129,7 @@ private:
     bool stopped = false;
 
     MergeTaskPtr merge_task;
+    bool keeps_small_files = false;
     MergeTreeData::MutableDataPartPtr new_part;
     /// The updater knows the part, so from here on only `discard` may forget it.
     bool is_handed_over = false;

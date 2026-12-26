@@ -146,6 +146,7 @@ bool SharedMergeTreeMergeTask::executeStep()
             case State::Execute:
                 if (!merge_task->execute())
                     state = State::Commit;
+                keepSmallFiles();
                 return true;
             case State::Commit:
                 commit();
@@ -221,10 +222,18 @@ void SharedMergeTreeMergeTask::checkEntry(const LogEntry & entry) const
             entry.added.empty() ? "" : entry.added.front().part.name, entry.id, entry.removed.size(), job.target, job.uid, fmt::join(job.inputs, ", "));
 }
 
+void SharedMergeTreeMergeTask::keepSmallFiles()
+{
+    /// The new part exists after the first step. The merge finishes the archive of a packed part itself, so later is too late.
+    if (std::exchange(keeps_small_files, true))
+        return;
+    if (const auto part = merge_task->getUnfinishedPart())
+        selected.attempt->keepSmallFiles(*part, *storage.getSettings());
+}
+
 void SharedMergeTreeMergeTask::commit()
 {
     new_part = merge_task->takeResultPart();
-    selected.attempt->keepSmallFiles(*new_part, *storage.getSettings());
     new_part->getDataPartStorage().commitTransaction();
     StorageSharedMergeTree::moveToFinalDirectory(*new_part, selected.attempt->uid());
 

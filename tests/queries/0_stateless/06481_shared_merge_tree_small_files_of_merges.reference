@@ -3,9 +3,9 @@
 1000	499500	2890
 1000	499500	2890
 1000	499500	2890
--- type and storage of the part, small files in the entry of the merge, whether the other replica needed requests to open the part
+-- type and storage of the part, small files in the entry of the merge, requests of the other replica to open the part
 compact	Compact	Packed	1	1	0
 wide	Wide	Packed	1	1	0
-full	Wide	Full	1	1	0
+full	Wide	Full	1	1	1
 disabled	Compact	Packed	0	1	1
-disabled_full	Wide	Full	0	1	1
+disabled_full	Wide	Full	0	1	2
