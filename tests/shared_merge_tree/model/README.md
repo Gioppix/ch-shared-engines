@@ -98,7 +98,11 @@ The first three checks follow [the recovery rules at `b4e14c11548`](https://gith
 
 `ValidateChain` assumes one generation, immutable ids and a log with all entries after the durable position. A successful position change increments the version. An unchanged version lets the reader compare the end it observed with the log after `sync`. Validation must finish under weak fairness because the writer has finitely many steps. `EarlyFold` is checked twice. Confirming a new delta that begins below the base can advance Keeper beyond the recoverable history. Independently, the base can make a healthy table look damaged. `DeltaFloor` tests actual rollback and mismatched ids separately.
 
-`Successor` checks permission to start a delete. The data plane and revocation of a delete already sent are outside that model. A failed conditional write and a lost successful reply both require reading the permanent decision. The model assumes atomic conditional creation and collapses repeated reads into one eventual read. Weak fairness for worker steps, at most one further loss and finitely many old requests give eventual publication and permission to clean. `Abandon` requires a worker to resume the rollback. `AttemptCleanup` assumes that listing, completion of the quiet period, a final sweep and audit eventually run when continuously enabled.
+`Successor` checks permission to start a delete. The data plane and revocation of a delete already sent are outside that model. A failed conditional write and a lost successful reply both require reading the permanent decision. The model assumes atomic conditional creation and collapses repeated reads into one eventual read.
+
+The first worker for B can stop after writing `end`, even before receiving the reply. The second can arrive after this decision. If it sees its own attempt in `end` it continues with the already selected base and finishes publication. `StopOnDecision` stops on any decision and can leave B unpublished. The second worker for B and the sole worker for C remain available. Weak fairness for worker steps, at most one further loss and finitely many old requests give eventual publication and permission to clean.
+
+`Abandon` requires a worker to resume the rollback. `AttemptCleanup` assumes that listing, completion of the quiet period, a final sweep and audit eventually run when continuously enabled.
 
 ### Core checks and earlier experiments
 
