@@ -145,7 +145,8 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/replicas/<replica>` | persistent | current epoch, host |
 | `T/epochs` | persistent | its version is raised by every join |
 | `T/epochs/<e>` | persistent | `{replica, server, supported format}`. Exists while the epoch is open |
-| `T/closed_epochs/<e>` | persistent, never deleted | proof that the epoch was closed. One small node for each start of a replica |
+| `T/closed_epochs` | persistent, never deleted | list of closed epochs that were compacted |
+| `T/closed_epochs/<e>` | persistent | proof that the epoch was closed, until it is in that list |
 | `T/epochs/<e>/active` | ephemeral | liveness |
 | `T/epochs/<e>/position` | persistent | `{applied, in_use: [seq...], resolved}` |
 | `T/detached/<uid>` | persistent | record of a detached part |
@@ -285,7 +286,7 @@ A large multi delays every other client of the same Keeper. Measured on 2026-12-
 
 The entry in `mutations` holds a block number for each affected partition, allocated under fences as in `ReplicatedMergeTree`, and every create of a mutation sets `mutations` at the version that was read. The id is taken from the content of `mutations` and written by the same multi. A sequential node would get its id only during the commit, and the log entry could not contain it. Both commits also append a log entry. Every replica therefore applies parts, schema and mutations in one order, and a part never becomes visible before the schema it was written with.
 
-A mutation is done when no live part and no fence below its number is left in the affected partitions. Each part is mutated once for the whole table, so functions that are not deterministic are allowed.
+A mutation is done when no live part and no fence below its number is left in the affected partitions. A part that cannot be opened keeps it unfinished, and `system.mutations` then names the part and the error, as a query does. Each part is mutated once for the whole table, so functions that are not deterministic are allowed.
 
 `alter_sync = 2` waits until the position of every active replica has passed the entry. A replica publishes its position at once after such an entry.
 
@@ -353,7 +354,7 @@ The replica becomes readonly, but still answers ordinary queries from its last p
 - It names no other epoch: a cleaner closed the epoch. The replica joins again.
 - It names an epoch of another server: the name was taken. The replica stays readonly, reports the other server and does **not** join by itself. Otherwise two servers with one name would close each other forever.
 
-**Keeper went back in time.** Only the replica writes its own position node, and every write raises a number in it. On each new session the replica compares the node with the last write that was confirmed, and the newest log entry with the highest one it applied **or acknowledged**. The second can be larger, since an insert does not wait until its entry is applied. If Keeper has less, an older state was restored. The replica then becomes readonly, reports it, and neither writes nor cleans until an operator decides. A cleaner needs a successful check in its session before it deletes anything.
+**Keeper went back in time.** Only the replica writes its own position node, and every write raises a number in it. On each new session the replica compares the node with the last write that was confirmed, and the log with what it knows: the highest entry it applied and the highest one it acknowledged, which can be larger, since an insert does not wait until its entry is applied. For both it remembers the number **and the `id`**. The newest entry must not have a smaller number, and the entry with that number must still have that `id`. The number alone is not enough: other replicas may have committed new entries under the lost numbers. While the own epoch is open, these entries cannot have been trimmed unless the position node says so. If anything differs, Keeper has lost writes. The replica then becomes readonly, reports it, and neither writes nor cleans until an operator decides. A cleaner needs a successful check in its session before it deletes anything.
 
 This works while at least one process remembers. If all servers were restarted too, only epochs that Keeper does not know give a hint (section 10). So the runbook says: after restoring a snapshot of Keeper, start with cleaning switched off, run the reconciler, and only then switch it on.
 
@@ -444,10 +445,12 @@ Orphans are blobs that no record names: of failed attempts, and of a `PUT` that 
 
 If no attempt is open, the mark is the next counter that will be given out.
 
-A uid is **final** if its epoch is closed (`closed_epochs/<e>` exists) or its counter is below the mark of its epoch and kind. No commit of a final uid can still succeed. The order of a sweep matters: **candidates first, owners afterwards.**
+An epoch is **closed** if `closed_epochs/<e>` exists or the list in `closed_epochs` contains it. Both are read in one multi-read. The cleaner moves old nodes into the list, in one multi that sets the list at the version it read and removes the nodes. So the proof is kept for the life of the table, at 33 bytes for each start of a replica instead of one node: 10 replicas that restart every week need 17 KB a year.
+
+A uid is **final** if its epoch is closed or its counter is below the mark of its epoch and kind. No commit of a final uid can still succeed. The order of a sweep matters: **candidates first, owners afterwards.**
 
 1. `LIST` a batch of keys under the prefix of the incarnation. Only the uids of this batch are candidates.
-2. In one session: `sync`, then read `epochs` with all marks. A candidate belongs to a closed epoch only if `closed_epochs/<e>` exists. If its epoch is in neither place, Keeper has lost writes: such a key is **never deleted**, cleaning of the table stops, and an alert says so.
+2. In one session: `sync`, then read `epochs` with all marks. A candidate belongs to a closed epoch only if there is this proof. If its epoch is in neither place, Keeper has lost writes: such a key is **never deleted**, cleaning of the table stops, and an alert says so.
 3. Apply the log to the head. The live set now contains every live part of every final candidate.
 4. List `detached`, then `log`, then `retired`. All three are read from Keeper here and never taken from memory, because a detached part can be older than the join of this replica. Records only move from live or detached to the log and then to `retired`, so a final candidate that is in none of these places has no owner, now and forever. If one of the lists cannot be read, nothing is deleted.
 5. Read `T/table-<incarnation>` in the same session. If it still exists, delete the final candidates without an owner that are older than 3 days. The age is the difference of two times from the same response of the object storage. It proves nothing and is only a net: it gives an operator time to notice a mistake. If the marker does not exist, stop: a `DROP TABLE` may have removed records that step 4 did not see, and its own cleanup, which consults `<root>/refs`, takes over.
@@ -749,6 +752,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `metadata`, `columns` | the text of `ReplicatedMergeTree`, without `format version` |
 | `epochs/<e>` | `replica`, `server` (server UUID), `host`, `supported layout` (1), repeated `supported feature`, `created` |
 | `epochs/<e>/active` | `server` |
+| `closed_epochs` | repeated `epoch`, empty at first |
 | `closed_epochs/<e>` | `created` |
 | `epochs/<e>/position` | `writes` (raised by each write, starts at 0), `applied`, repeated `in use` (sequence number), `resolved` (four fields, as in log entries) |
 | `replicas/<name>` | `epoch`, absent while the replica has no open epoch |
