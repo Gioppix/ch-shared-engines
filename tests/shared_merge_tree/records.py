@@ -102,8 +102,8 @@ class Part:
     count: int
     size: int
     deps: dict
-    blobs: list
-    manifest: tuple | None = None
+    # Removals and retired records contain only the summary above.
+    metadata: dict | None = None
 
     def __post_init__(self):
         match(UID, self.uid)
@@ -117,6 +117,14 @@ class Part:
             require(dep != self.uid, f"self reference {dep}")
             match(HEX, incarnation)
             require(count > 0, f"dependency owns no blobs {dep}")
+
+    @property
+    def blobs(self):
+        return self.metadata["blob"]
+
+    @property
+    def manifest(self):
+        return self.metadata.get("manifest")
 
 
 def dependencies(entries):
@@ -178,7 +186,7 @@ def read_part(source, nested=False):
     if "small files" in fields:
         expected = number(start) if fields["storage"] == "packed" else number(fields["manifest"][1])
         require(
-            len(fields["small files"].encode(errors="surrogateescape")) == expected, "wrong small files length"
+            len(fields.pop("small files").encode(errors="surrogateescape")) == expected, "wrong small files length"
         )
     return Part(
         fields["name"],
@@ -186,8 +194,7 @@ def read_part(source, nested=False):
         number(fields["own blobs"]),
         number(fields["own bytes"]),
         dependencies(fields["dep"]),
-        fields["blob"],
-        fields.get("manifest"),
+        dict(fields),
     )
 
 
@@ -209,7 +216,6 @@ def read_retired(data):
         number(fields["own blobs"]),
         number(fields["own bytes"]),
         dependencies(fields["dep"]),
-        [],
     )
 
 
@@ -280,5 +286,5 @@ def read_log(data, sequence):
     removals = []
     for name, uid, count, size, *deps in fields["remove"]:
         pairs = dependencies(zip(deps[::4], deps[1::4], deps[2::4], deps[3::4], strict=True))
-        removals.append(Part(name, uid, number(count), number(size), pairs, []))
+        removals.append(Part(name, uid, number(count), number(size), pairs))
     return fields["add"], fields["detach"], removals

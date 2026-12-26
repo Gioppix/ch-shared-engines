@@ -8,6 +8,7 @@ import sys
 import time
 import zlib
 from collections import defaultdict
+from dataclasses import replace
 from graphlib import TopologicalSorter
 
 import boto3
@@ -103,6 +104,13 @@ class Bucket:
 def owner_of(key):
     shard, incarnation, epoch, suffix, index = match(KEY, key)
     return incarnation, f"{epoch}-{suffix}", number(index), int(shard, 16)
+
+
+def log_sequence(name):
+    (suffix,) = match(r"log-([0-9]{10,19})", name)
+    seq = int(suffix)
+    require(seq < 1 << 63 and suffix == f"{seq:010d}", f"invalid log sequence {name}")
+    return seq
 
 
 class Audit:
@@ -248,24 +256,39 @@ class Audit:
                 self.register(inc, kind, part)
                 if kind == "parts":
                     partition, start, end = part_range(name)
-                    ranges[partition].append((start, end, name))
+                    ranges[partition].append((start, end, name, int(part.metadata["rows"])))
+        voids = defaultdict(list)
         for partition in self.k.children(f"{table}/block_numbers"):
             fields = self.k.fields(f"{table}/block_numbers/{partition}", {"base": 1}, repeated={"void": 2})
             number(fields["base"], 63)
             for start, end in fields["void"]:
                 require(number(start, 63) <= number(end, 63), "invalid void range")
-                ranges[partition].append((int(start), int(end), "void"))
-        for intervals in ranges.values():
+                voids[partition].append((int(start), int(end)))
+        for partition, intervals in ranges.items():
             intervals.sort()
             for left, right in zip(intervals, intervals[1:]):
                 if left[1] >= right[0]:
                     self.errors.append(f"overlap in {table} between {left} and {right}")
+            # A merge may span a hole. Only complete coverage by void ranges
+            # proves that a nonempty part contains rows from a void block.
+            covered = []
+            for start, end in sorted(voids[partition]):
+                if covered and start <= covered[-1][1] + 1:
+                    covered[-1] = covered[-1][0], max(end, covered[-1][1])
+                else:
+                    covered.append((start, end))
+            index = 0
+            for start, end, name, rows in intervals:
+                while index < len(covered) and covered[index][1] < start:
+                    index += 1
+                if rows and index < len(covered) and covered[index][0] <= start and end <= covered[index][1]:
+                    self.errors.append(f"void ranges cover live part {table}/{name}")
 
         positions, in_use = self.positions(inc, table)
         entries = {}
         for name in self.k.children(f"{table}/log"):
-            (suffix,) = match(r"log-([0-9]{10})", name)
-            entries[int(suffix)] = read_log(self.k.get(f"{table}/log/{name}"), int(suffix))
+            seq = log_sequence(name)
+            entries[seq] = read_log(self.k.get(f"{table}/log/{name}"), seq)
         require(entries, f"missing log head for {table}")
         head = max(entries)
         require(max(positions, default=0) <= head, f"position above head in {table}")
@@ -274,29 +297,37 @@ class Audit:
             self.errors.append(f"log gap above {low} in {table}")
         if not in_use.issubset(entries):
             self.errors.append(f"missing in-use log entries {in_use - entries.keys()} in {table}")
-        removed = {}
         added = set()
+        complete = True
+        previous = head + 1
         for seq in sorted(entries, reverse=True):
+            complete = complete and seq + 1 == previous
+            previous = seq
             additions, detached, removals = entries[seq]
             for kind, group in (("parts", additions), ("detached", detached)):
                 for part in group:
                     require(part.uid not in added, f"uid reused in log {part.uid}")
                     added.add(part.uid)
-                    if part.uid in removed:
-                        prior = removed[part.uid]
+                    current = self.parts.get(part.uid)
+                    # A hole below the applied positions may have contained
+                    # the removal. A contiguous suffix needs no such guess.
+                    if not complete and seq <= low and not current:
+                        continue
+                    if current and (current[1] == "remove" or (current[1] == "retired" and not complete)):
                         require(
-                            (prior.name, prior.count, prior.size, prior.deps)
-                            == (part.name, part.count, part.size, part.deps),
+                            current[0] == inc and current[2] == replace(part, metadata=None),
                             f"inconsistent removal of {part.uid}",
                         )
-                    elif seq > low and self.parts.get(part.uid) != (inc, kind, part):
+                        # The addition still describes individual keys, even
+                        # when only a summary remains at the removal.
+                        self.parts[part.uid] = inc, current[1], part
+                    elif current != (inc, kind, part):
                         self.errors.append(f"unexplained {kind} addition {part.uid} at {seq}")
             for part in removals:
                 self.register(inc, "remove", part)
                 require(part.uid not in added, f"removal before addition {part.uid}")
                 if (inc, part.uid) in self.cleaning and (seq > low or seq in in_use):
                     self.errors.append(f"cleaning undrained entry {seq} of {table}")
-                removed[part.uid] = part
 
     def references(self):
         expected = {}
@@ -335,6 +366,12 @@ class Audit:
             blobs.append((key, size, ""))
         else:
             blobs = part.blobs
+
+        if part.metadata["storage"] == "packed":
+            main = [number(size) for _, size, path in blobs if path == "data.packed"]
+            require(len(main) == 1, f"expected one data.packed for {part.uid}")
+            if int(part.metadata["head"][1]) > main[0]:
+                self.errors.append(f"packed head outside data.packed for {part.uid}")
 
         owners = {}
         seen = set()
@@ -443,7 +480,7 @@ class Audit:
                 )
             elif not cleaning and sizes[inc, uid] != part.size:
                 self.errors.append(f"wrong total bytes for {inc}/{uid}")
-            if kind in ("parts", "detached"):
+            if part.metadata is not None and not cleaning:
                 self.check_part(inc, part)
 
     def run(self):

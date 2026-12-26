@@ -18,7 +18,7 @@ TABLE = f"recovery/{INC}/table"
 IDENTITY = f"incarnation: {INC}\nroot id: {EPOCH}\nshards: 1\n"
 PART = (
     f"name: p_1_2_1\nuid: {UID}\nrows: 1\nbytes: 4\nuncompressed bytes: 4\nmetadata version: 0\n"
-    f"partition: 00\nchecksum: FAFAFAFAFAFAFAFAFAFAFAFAFAFAFAFA\ncreated: 1\nstorage: packed\nhead: 1\t2\nown blobs: 1\nown bytes: 4\nblob: {BLOB}\t4\tdata\n"
+    f"partition: 00\nchecksum: FAFAFAFAFAFAFAFAFAFAFAFAFAFAFAFA\ncreated: 1\nstorage: packed\nhead: 1\t2\nown blobs: 1\nown bytes: 4\nblob: {BLOB}\t4\tdata.packed\n"
 )
 
 
@@ -80,12 +80,111 @@ class AuditTest(unittest.TestCase):
         self.assertIn("cleaning protected uid", self.audit()[1])
 
     def test_void(self):
-        self.nodes["/t/block_numbers/p"] += "void: 2\t3\n"
-        self.assertIn("overlap", self.audit()[1])
+        self.nodes["/t/block_numbers/p"] += "void: 1\t1\nvoid: 2\t3\n"
+        self.assertIn("void ranges cover", self.audit()[1])
+
+    def test_merge_spans_void(self):
+        merged = BLOB.replace("/i0/", "/m0/")
+        self.objects[merged] = self.objects.pop(BLOB)
+        self.nodes["/t/parts/p_1_3_1"] = (
+            self.nodes.pop("/t/parts/p_1_2_1")
+            .replace("p_1_2_1", "p_1_3_1")
+            .replace("-i0", "-m0")
+            .replace(BLOB, merged)
+        )
+        self.nodes["/t/log/log-0000000001"] = (
+            f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 4\t0\t1\t0\nreplica: r\ncreated: 2\n"
+        )
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 1\nresolved: 4\t0\t1\t0\n"
+        self.nodes["/t/block_numbers/p"] += "void: 2\t2\n"
+        self.assertEqual(self.audit(), (0, ""))
+
+    def test_immutable_part(self):
+        log = "/t/log/log-0000000001"
+        self.nodes[log] = self.nodes[log][:-1] + "small files: a\n\n"
+        self.assertEqual(self.audit(), (0, ""))
+        for field, change in (
+            ("rows: 1", "rows: 0"),
+            ("partition: 00", "partition: 01"),
+            ("FAFA", "0000"),
+            ("head: 1\t2", "head: 1\t3"),
+            ("metadata version: 0", "metadata version: 1"),
+        ):
+            with self.subTest(field=field):
+                self.nodes["/t/parts/p_1_2_1"] = PART.replace(field, change)
+                self.assertIn("unexplained", self.audit()[1])
+
+    def test_head_out_of_bounds(self):
+        for key in ("/t/parts/p_1_2_1", "/t/log/log-0000000001"):
+            self.nodes[key] = self.nodes[key].replace("head: 1\t2", "head: 1\t5")
+        self.assertIn("packed head outside", self.audit()[1])
+
+    def test_removal_keeps_per_object_sizes(self):
+        second = BLOB[:-1] + "1"
+        self.nodes.pop("/t/parts/p_1_2_1")
+        log = "/t/log/log-0000000001"
+        self.nodes[log] = (
+            self.nodes[log].replace("own blobs: 1", "own blobs: 2").replace("own bytes: 4", "own bytes: 10")[:-1]
+            + f"blob: {second}\t6\tp.proj/data.packed\n\n"
+        )
+        self.nodes["/t/log/log-0000000002"] = (
+            f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
+            f"remove: p_1_2_1\t{UID}\t2\t10\nvoid: p\t1\t2\n"
+        )
+        self.objects[second] = b"123456"
+        self.assertEqual(self.audit(), (0, ""))
+        self.objects[BLOB], self.objects[second] = self.objects[second], self.objects[BLOB]
+        self.assertIn("size mismatch", self.audit()[1])
+        self.nodes["/t/cleaning"] = f"uid: {UID}\n"
+        self.objects.pop(second)
+        self.assertIn("cleaning undrained", self.audit()[1])
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 2\nresolved: 1\t0\t0\t0\n"
+        self.assertEqual(self.audit(), (0, ""))
+
+    def test_log_sequence(self):
+        self.nodes["/t/log/log-10000000000"] = self.nodes.pop("/t/log/log-0000000001")
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 9999999999\nresolved: 1\t0\t0\t0\n"
+        self.assertEqual(self.audit(), (0, ""))
+        for suffix in ("010000000000", "9223372036854775808"):
+            path = f"/t/log/log-{suffix}"
+            self.nodes[path] = self.nodes["/t/log/log-10000000000"]
+            with self.assertRaisesRegex(ValueError, "invalid log sequence"):
+                self.audit()
+            self.nodes.pop(path)
 
     def test_log(self):
         self.nodes.pop("/t/parts/p_1_2_1")
         self.assertIn("unexplained", self.audit()[1])
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 1\nresolved: 1\t0\t0\t0\n"
+        self.nodes["/t/cleaning"] = f"uid: {UID}\n"
+        self.nodes[f"/t/retired/{UID}"] = f"uid: {UID}\nname: p_1_2_1\nown blobs: 1\nown bytes: 4\n"
+        self.objects.pop(BLOB)
+        self.assertIn("unexplained", self.audit()[1])
+        # A drained removal may have been trimmed between these entries.
+        self.nodes["/t/log/log-0000000003"] = (
+            f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f3\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 3\n"
+        )
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 2\napplied: 3\nresolved: 1\t0\t0\t0\n"
+        self.assertEqual(self.audit(), (0, ""))
+
+    def test_removed_manifest(self):
+        manifest_key = BLOB[:-1] + "1"
+        manifest = encode(f"uid: {UID}\nblob: {BLOB}\t4\tx.bin\n\n")
+        self.objects[manifest_key] = manifest
+        total = len(manifest) + 4
+        self.nodes.pop("/t/parts/p_1_2_1")
+        log = "/t/log/log-0000000001"
+        self.nodes[log] = (
+            self.nodes[log].split("storage:")[0]
+            + f"storage: full\nhead: 0\t0\nown blobs: 2\nown bytes: {total}\nmanifest: {manifest_key}\t{len(manifest)}\n\n"
+        )
+        self.nodes["/t/log/log-0000000002"] = (
+            f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
+            f"remove: p_1_2_1\t{UID}\t2\t{total}\n"
+        )
+        self.assertEqual(self.audit(), (0, ""))
+        self.objects[manifest_key] = manifest.replace(b"\t4\t", b"\t3\t")
+        self.assertIn("size mismatch", self.audit()[1])
 
     def test_partial_retired_owner(self):
         owner = EPOCH + "-i1"

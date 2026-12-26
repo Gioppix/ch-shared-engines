@@ -26,7 +26,7 @@ Have the test harness supply these environment variables. Set the executable as 
 ## Interpreting a result
 
 - **Exit 0.** No violations in the observed inventory. By default any orphan fails. With `--gc-seconds N` an orphan no older than `N` seconds is printed as `pending`. Age uses the object's last modification time or the upload initiation time and the test host clock. This is a conservative proxy for when ownership ended, so use synchronized test services.
-- **Exit 1.** At least one violation was found. For example, a missing object, a size mismatch, a stale reference, a log gap above the lowest required position, a live range intersecting a void range or an unknown epoch. Missing data never gets a grace period.
+- **Exit 1.** At least one violation was found. Examples include a missing object, a size mismatch, a stale reference, a log gap above the lowest required position, conflicting part records or an unknown epoch. Missing data never gets a grace period.
 - **Exit 2.** The inventory could not be established. Examples include an unsupported layout, malformed record, unfinished drop, missing node or a changed inventory. Preserve the failure and rerun after resolving its cause. Both nonzero statuses must fail the test.
 
 An incarnation outside both registries that still has a valid `table` marker is reported as `waiting` for recovery or release. A missing epoch of a registered table requires investigation even if the object is new. The checker recognizes both individual and compacted closure records.
@@ -34,5 +34,9 @@ An incarnation outside both registries that still has a valid `table` marker is 
 ## Scope
 
 [records.py](records.py) implements the version 1 records needed for the audit independently of the engine. Recovery must be `off` and there are no optional table features. A reference across tables fails the audit. Every assigned blob number counts, even when a file was rewritten and the earlier object no longer occurs in the manifest. Only the exact retired or removed uids listed in `cleaning` may be partly deleted. References and undrained log entries still protect their objects.
+
+A retained addition supplies the full immutable part record, including individual blob sizes or a manifest. The checker compares it with the live or detached record, excluding the log-only `small files`. A later removal or retirement keeps the size checks until cleaning starts. After the addition is trimmed, a removal alone gives only a count and total size.
+
+Live parts of the same partition must have disjoint ranges. A merge can span a void block. The checker reports a nonempty live part whose entire range is void. Checking row membership inside a wider range needs the row history.
 
 The checker compares two S3 inventories and rechecks the creation, data and child transaction ids of the Keeper nodes it read. This detects changes during an audit but cannot create an atomic cross-service snapshot. Inventory size and object counts are checked. Manifest contents and identity records are read, while bulk data checksums, row history and recovery after loss of Keeper require separate tests. A successful audit cannot rule out a transient missing blob that was restored before inspection.
