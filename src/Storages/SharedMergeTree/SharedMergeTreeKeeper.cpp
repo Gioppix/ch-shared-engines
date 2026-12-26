@@ -200,8 +200,9 @@ struct EpochState
 };
 
 /// Reading the proofs separately can miss one that the cleaner has just compacted.
-EpochState readEpoch(zkutil::ZooKeeper & keeper, const String & table, const String & replica, const Replica * previous)
+EpochState readEpoch(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & storage, const String & replica, const Replica * previous)
 {
+    const auto & table = storage.tablePath();
     const auto list = table + "/closed_epochs";
     Strings paths{list};
     if (previous)
@@ -213,7 +214,11 @@ EpochState readEpoch(zkutil::ZooKeeper & keeper, const String & table, const Str
         paths.push_back(path + "/position");
     }
 
+    /// The table may have been dropped and its path reused since reading the member.
+    paths.push_back(storage.markerPath());
     auto reads = keeper.tryGet(paths);
+    if (auto code = reads[paths.size() - 1].error; code != Error::ZOK)
+        throw Coordination::Exception::fromPath(code, paths.back());
     if (reads[0].error == Error::ZNONODE)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", list);
     for (size_t i = 0; i < paths.size(); ++i)
@@ -576,6 +581,10 @@ SharedMergeTreeKeeper::TableState SharedMergeTreeKeeper::readTableAt(
     {
         if (reads[i].error == Error::ZNONODE)
         {
+            /// A disappearing marker invalidates the earlier directory listing.
+            /// With the marker still there, all but the member are mandatory.
+            if (i == 0)
+                throw Coordination::Exception::fromPath(Error::ZNONODE, paths.front());
             if (i == 7)
                 continue;
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", paths[i]);
@@ -629,6 +638,24 @@ SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpen(
     if (!replica.empty())
         checkComponent(replica);
 
+    while (true)
+    {
+        try
+        {
+            return tryOpenOnce(keeper, table_path, configured_root, replica);
+        }
+        catch (const Coordination::Exception & e)
+        {
+            if (e.code != Error::ZNONODE)
+                throw;
+            /// A concurrent drop changed the marker. Start with a new listing.
+        }
+    }
+}
+
+SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpenOnce(
+    zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica)
+{
     keeper.sync(table_path);
     Coordination::Stat stat;
     Strings children;
@@ -672,14 +699,14 @@ SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpen(
         if (incarnation.size() != 32 || incarnation.find_first_not_of("0123456789abcdef") != String::npos)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Invalid SharedMergeTree incarnation at {}", table_path);
         auto table = readTableAt(keeper, table_path, configured_root, incarnation, result.state == OpenState::Dropping, replica, &result);
+        result.table = std::make_unique<SharedMergeTreeKeeper>(std::move(table.identity), std::move(table.location));
         if (result.member)
         {
-            auto state = readEpoch(keeper, table_path, replica, &*result.member);
+            auto state = readEpoch(keeper, *result.table, replica, &*result.member);
             result.member_open = state.open;
             result.member_active = state.active;
             result.member_cversion = state.cversion;
         }
-        result.table = std::make_unique<SharedMergeTreeKeeper>(std::move(table.identity), std::move(table.location));
         return result;
     }
     catch (const Exception & e)
@@ -748,7 +775,7 @@ Requests SharedMergeTreeKeeper::prepareJoin(
         && (!close_previous || close_previous->closed != previous->epoch))
         throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "Replica {} changed while waiting for it to reconnect", record.replica);
 
-    auto state = readEpoch(keeper, tablePath(), record.replica, previous ? &*previous : nullptr);
+    auto state = readEpoch(keeper, *this, record.replica, previous ? &*previous : nullptr);
     if ((previous && previous->epoch == owner.epoch) || std::ranges::contains(state.compacted.epochs, owner.epoch))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot reuse epoch {}", owner.epoch);
 
@@ -827,7 +854,13 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
         return {RemoveResult::NotFound};
 
     Coordination::Stat membership;
-    auto names = keeper.getChildren(members, &membership);
+    Strings names;
+    if (keeper.tryGetChildren(members, names, &membership) == Error::ZNONODE)
+    {
+        if (!keeper.exists(markerPath()))
+            return {RemoveResult::NotFound};
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", members);
+    }
     if (!std::ranges::contains(names, replica))
         return {RemoveResult::NotFound};
 
@@ -839,8 +872,19 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     if (expected_epoch.empty() ? !owner || !sameOwner(current, *owner) : current.epoch != expected_epoch)
         return {RemoveResult::NotFound};
 
-    auto table = readTable(keeper);
-    auto state = readEpoch(keeper, tablePath(), replica, &current);
+    TableState table;
+    EpochState state;
+    try
+    {
+        table = readTable(keeper);
+        state = readEpoch(keeper, *this, replica, &current);
+    }
+    catch (const Coordination::Exception & e)
+    {
+        if (e.code == Error::ZNONODE)
+            return {RemoveResult::NotFound};
+        throw;
+    }
     if (!owner && state.active)
         return {RemoveResult::Active};
 

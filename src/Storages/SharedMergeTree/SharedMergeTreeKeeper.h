@@ -271,6 +271,8 @@ private:
         Coordination::RequestPtr checkMarker(const String & path) const;
     };
 
+    static OpenResult tryOpenOnce(
+        zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica);
     static TableState readTableAt(
         zkutil::ZooKeeper & keeper, const String & path, const String & root, const String & incarnation,
         bool dropping, const String & replica, OpenResult * result);
