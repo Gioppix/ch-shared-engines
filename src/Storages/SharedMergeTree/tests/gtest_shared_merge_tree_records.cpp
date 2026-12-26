@@ -625,6 +625,36 @@ TEST(SharedMergeTreeRecords, FullPartHasManifestAndNoProjections)
     expectInvalidRecord(part);
 }
 
+TEST(SharedMergeTreeRecords, InvalidatedColumns)
+{
+    auto part = checkFixture<PartRecord>(packed_record);
+    EXPECT_FALSE(part.invalidated_columns);
+    part.invalidated_columns = "_block_number\n_block_offset\n";
+    const auto text = serializeRecord(part);
+    EXPECT_TRUE(text.contains("\ninvalidated columns: _block_number\\n_block_offset\\n\n"));
+    EXPECT_EQ(parseRecord<PartRecord>(text).invalidated_columns, part.invalidated_columns);
+    part.invalidated_columns = "";
+    expectInvalidRecord(part);
+
+    /// It would cost a request whenever the part is opened.
+    part.invalidated_columns.reset();
+    auto wrong = part;
+    wrong.own_blobs = 3;
+    wrong.own_bytes += 10;
+    wrong.blobs.push_back({AttemptID::parse(part.uid).blobKey(incarnation, 16, 2), 10, "other.txt"});
+    EXPECT_NO_THROW(serializeRecord(wrong));
+    wrong.blobs.back().path = "invalidated_system_columns.txt";
+    expectInvalidRecord(wrong);
+
+    /// A full part has it in the manifest.
+    auto full = checkFixture<PartRecord>(full_record);
+    full.invalidated_columns = "_block_number\n";
+    expectInvalidRecord(full);
+    auto manifest = checkFixture<Manifest>(manifest_record);
+    manifest.files.push_back({"invalidated_system_columns.txt", "_block_number\n"});
+    EXPECT_EQ(parseRecord<Manifest>(serializeRecord(manifest)).files.back().data, "_block_number\n");
+}
+
 TEST(SharedMergeTreeRecords, MetadataHashOfSmallFiles)
 {
     /// The function is a part of the format. `getSipHash128AsHexString` writes the bytes in the other order.
@@ -1009,10 +1039,10 @@ TEST(SharedMergeTreeRecords, PatchRequiresOriginalPartitionVersion)
 {
     auto entry = checkFixture<LogEntry>(insert_record);
     entry.type = "update";
+    entry.id = String(epoch) + "-f0";
     const AttemptID id{epoch, 'u', 0};
-    entry.id = id.toString();
     auto & part = entry.added.front().part;
-    part.uid = entry.id;
+    part.uid = id.toString();
     for (size_t i = 0; i < part.blobs.size(); ++i)
         part.blobs[i].key = id.blobKey(incarnation, 16, i);
     const auto patch = String("patch-") + epoch + "-all";
@@ -1046,7 +1076,7 @@ TEST(SharedMergeTreeRecords, UpdateAddsManyPatchParts)
     };
     auto entry = checkFixture<LogEntry>(insert_record);
     entry.type = "update";
-    entry.id = String(epoch) + "-u0";
+    entry.id = String(epoch) + "-f0";
 
     entry.added.clear();
     expectInvalidRecord(entry);
@@ -1060,8 +1090,9 @@ TEST(SharedMergeTreeRecords, UpdateAddsManyPatchParts)
     wrong = entry;
     wrong.added[2] = patch(1, "other");
     expectInvalidRecord(wrong);
+    /// There can be several parts, so none of them is the id.
     wrong = entry;
-    std::swap(wrong.added[0], wrong.added[1]);
+    wrong.id = wrong.added[0].part.uid;
     expectInvalidRecord(wrong);
     /// Another epoch has written this part.
     wrong = entry;
@@ -1085,9 +1116,16 @@ TEST(SharedMergeTreeRecords, UpdateAddsManyPatchParts)
     entry.added.push_back(patch(max_parts_of_update));
     expectInvalidRecord(entry);
 
-    /// Only an update has more than one.
-    entry.type = "insert";
-    entry.added = {patch(0), patch(1)};
+    /// An insert has only one.
+    entry = checkFixture<LogEntry>(insert_record);
+    const AttemptID second{epoch, 'i', 5};
+    auto part = source;
+    part.uid = second.toString();
+    part.name = "202601_5_5_0";
+    for (size_t i = 0; i < part.blobs.size(); ++i)
+        part.blobs[i].key = second.blobKey(incarnation, 16, i);
+    EXPECT_NO_THROW(serializeRecord(part));
+    entry.added.push_back({part, {}});
     expectInvalidRecord(entry);
 }
 

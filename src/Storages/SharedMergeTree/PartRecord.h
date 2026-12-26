@@ -83,6 +83,8 @@ struct PartRecord : RemovedPart
     /// a full part. Compare it before parsing them.
     String metadata_hash;
     VectorWithMemoryTracking<PackedProjection> projections;
+    /// The content of `invalidated_system_columns.txt` of a packed part, which is not in the archive. A full part has it in the manifest.
+    std::optional<String> invalidated_columns;
     VectorWithMemoryTracking<Blob> blobs;
     std::optional<ManifestLocation> manifest;
     Extensions extensions;

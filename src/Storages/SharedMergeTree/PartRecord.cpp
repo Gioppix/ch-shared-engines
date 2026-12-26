@@ -15,6 +15,7 @@ namespace
 {
 
 constexpr std::string_view projection_archive_suffix = ".proj/data.packed";
+constexpr std::string_view invalidated_columns_file = "invalidated_system_columns.txt";
 
 bool isLowerHex(std::string_view text)
 {
@@ -93,6 +94,8 @@ void checkFiles(const VectorWithMemoryTracking<Blob> & blobs, const VectorWithMe
     {
         checkFilePath(blob.path);
         require(paths.emplace(blob.path).second, "duplicate blob path");
+        /// It is needed whenever the part is opened, and would cost a request of its own.
+        require(blob.path != invalidated_columns_file, "object of invalidated columns");
     }
     for (const auto & file : small_files)
     {
@@ -268,6 +271,7 @@ template <> struct Codec<PartRecord>
             require(file.path.starts_with("minmax_") && file.path.ends_with(".idx"), "minmax");
         });
         io.field("checksum", r.checksum);
+        io.optional("invalidated columns", r.invalidated_columns);
         io.field("created", r.created);
         io.field("storage", r.storage);
         io.field("head", r.metadata_end, r.index_end);
@@ -291,7 +295,8 @@ template <> struct Codec<PartRecord>
         require(r.storage == "full" || r.storage == "packed", "storage");
         require(r.metadata_end <= r.index_end && (r.storage == "packed" || r.index_end == 0), "head");
         require(r.blobs.empty() == r.manifest.has_value(), "blob or manifest");
-        require(r.storage == "packed" || (r.manifest && r.projections.empty()), "full part");
+        require(r.storage == "packed" || (r.manifest && r.projections.empty() && !r.invalidated_columns), "full part");
+        require(!r.invalidated_columns || !r.invalidated_columns->empty(), "invalidated columns");
         checkMetadataHash(r.metadata_hash);
         UnorderedSetWithMemoryTracking<std::string_view> projection_names;
         for (const auto & projection : r.projections)

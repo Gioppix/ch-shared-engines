@@ -185,27 +185,27 @@ void checkEntry(const LogEntry & entry)
         require(range.first <= range.last, "void");
     }
 
-    if (type == "insert" || type == "update" || type == "attach" || type == "merge" || type == "mutate")
+    if (type == "insert" || type == "attach" || type == "merge" || type == "mutate")
     {
-        const size_t max_parts = type == "update" ? max_parts_of_update : 1;
-        require(!entry.added.empty() && entry.added.size() <= max_parts && entry.added.front().part.uid == entry.id, "add");
+        require(entry.added.size() == 1 && entry.added.front().part.uid == entry.id, "add");
         if (type == "insert")
             require(id.kind == 'i', "insert uid");
-        if (type == "update")
-        {
-            for (const auto & added : entry.added)
-            {
-                const auto uid = AttemptID::parse(added.part.uid);
-                require(uid.kind == 'u' && uid.epoch == entry.epoch, "update uid");
-            }
-        }
         if (type == "merge" || type == "mutate")
             require(id.kind == 'm', "merge or mutation uid");
     }
     else
     {
         require(id.isFence(), "fence id");
-        require(entry.added.empty() || type == "replace" || type == "move in", "add");
+        require(entry.added.empty() || type == "update" || type == "replace" || type == "move in", "add");
+    }
+    if (type == "update")
+    {
+        require(!entry.added.empty() && entry.added.size() <= max_parts_of_update, "add");
+        for (const auto & added : entry.added)
+        {
+            const auto uid = AttemptID::parse(added.part.uid);
+            require(uid.kind == 'u' && uid.epoch == entry.epoch, "update uid");
+        }
     }
 
     if (type == "merge" || type == "mutate")
