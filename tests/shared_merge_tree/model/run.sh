@@ -33,6 +33,64 @@ check()
 
 # The proposal for recovery from a lost Keeper is under revision.
 if [[ ${3-} == --recovery-only ]]; then
+    model=Successor
+    check None 0 'Model checking completed. No error has been found.'
+    check SkipMarker 12 'Invariant I34 is violated'
+    check AssumeSuccess 12 'Invariant I24 is violated'
+    check IgnoreDisabled 12 'Invariant I24 is violated'
+    check Overwrite 12 'Invariant I24 is violated'
+    check IgnoreWinner 12 'Invariant I24 is violated'
+    check LostSource 12 'Invariant I24 is violated'
+    check OwnBase 12 'Invariant I32 is violated'
+    check TrimStart 12 'Invariant I32 is violated'
+    check ByPosition 12 'Invariant SelectedBase is violated'
+    check FirstHop 12 'Invariant I31 is violated'
+    check NoRetry 13 'Temporal property EventuallyOwned was violated'
+
+    model=Abandon
+    check None 0 'Model checking completed. No error has been found.'
+    check LeakRef 12 'Invariant I10 is violated'
+    check DeleteBlob 12 'Invariant I31 is violated'
+    check NoGuard 12 'Invariant I31 is violated'
+    check RemoveOnly 13 'Temporal property Reusable was violated'
+    check NoReservation 13 'Temporal property Reusable was violated'
+    check NoException 13 'Temporal property Reusable was violated'
+
+    model=AttemptCleanup
+    check None 0 'Model checking completed. No error has been found.'
+    check TableFirst 12 'Invariant Classifiable is violated'
+    check AfterCopy 12 'Invariant Tracked is violated'
+    check NoEndRead 12 'Invariant Discovered is violated'
+    check OwnCopies 12 'Invariant I31 is violated'
+    check EmptyList 12 'Invariant NotEarly is violated'
+    check NoAudit 13 'Temporal property Accounted was violated'
+
+    model=CreateFollow
+    check None 0 'Model checking completed. No error has been found.'
+    check ListOnly 12 'Invariant I26 is violated'
+
+    model=Replaced
+    check None 0 'Model checking completed. No error has been found.'
+    check OnlyObserver 12 'Invariant I34 is violated'
+    check BeforeSend 12 'Invariant I34 is violated'
+
+    model=DeltaFloor
+    check None 0 'Model checking completed. No error has been found.'
+    check OnlyList 12 'Invariant I33 is violated'
+    check NoBaseId 12 'Invariant I33 is violated'
+    check SkipCompare 12 'Invariant I33 is violated'
+    check JoinOnly 12 'Invariant I33 is violated'
+
+    model=DeltaWrite
+    check None 0 'Model checking completed. No error has been found.'
+    check SeparateKeys 12 'Invariant I33 is violated'
+    check PositionOnly 12 'Invariant I33 is violated'
+
+    model=FirstBase
+    check None 0 'Model checking completed. No error has been found.'
+    check OpenBase 12 'Invariant I25 is violated'
+
+    # Retain regression cases for the earlier proposal.
     model=Takeover
     check None 0 'Model checking completed. No error has been found.'
     check SkipClaim 12 'Invariant I24 is violated'
