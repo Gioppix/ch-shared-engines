@@ -386,6 +386,7 @@ def read_log(data, sequence):
     kinds = {"insert": "i", "update": "u", "merge": "m", "mutate": "m"}
     for part in fields["add"] + fields["detach"]:
         require(part.uid[33] == kinds.get(kind, "c"), f"unexpected uid kind in {kind}")
+        require(part.uid[:32] == fields["epoch"], f"wrong epoch for {part.uid} in {kind}")
     if "mutation" in fields:
         match(r"[0-9]{10}", fields["mutation"][0])
     for (mutation,) in fields["forget mutation"]:

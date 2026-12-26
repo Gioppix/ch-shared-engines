@@ -266,6 +266,12 @@ class RecordTest(unittest.TestCase):
         for kind in ("attach", "replace", "move in"):
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "patch"):
                 read_log(log(kind, "patch-a-p_1_1_0"), 1)
+        for kind in ("replace", "move in"):
+            first = log(kind, "p_1_1_1")
+            second = b"add: " + log(kind, "p_2_2_1").split(b"add: ")[1].replace(b"c7", b"c8")
+            read_log(first + second, 1)
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "wrong epoch"):
+                read_log(first + second.replace(EPOCH.encode(), CREATOR.encode()), 1)
         read_log(log("insert", "p_0_0_0"), 1)
         read_log(log("attach", "p_1_1_9"), 1)
         detached = remove.replace(UID, EPOCH + "-c1")
@@ -342,6 +348,9 @@ class RecordTest(unittest.TestCase):
         other = entry.split("void: ")[1].split("\n", 1)[1]
         other = other.replace("p_1_1_1", "p_2_2_1").replace(clone, EPOCH + "-c2").replace("-i0", "-i2")
         read_log(encode(entry + other), 1)
+        with self.assertRaisesRegex(ValueError, "wrong epoch"):
+            read_log(encode(entry + other.replace(EPOCH + "-c2", CREATOR + "-c2")), 1)
+        read_log(encode(entry.replace(EPOCH + "-i0", CREATOR + "-i0").replace(f"/{EPOCH}/", f"/{CREATOR}/")), 1)
         first = "detach: " + entry.split("detach: ")[1]
         second = "detach: " + other.split("detach: ")[1]
         with self.assertRaisesRegex(ValueError, "detach name"):
