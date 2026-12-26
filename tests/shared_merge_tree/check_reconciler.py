@@ -478,7 +478,9 @@ class AuditTest(unittest.TestCase):
         later = SimpleNamespace(**(vars(stat) | {"czxid": 2, "mzxid": 2}))
 
         def exists(path):
-            if ("/dropping-" in path or "/table-" in path) and path not in self.nodes:
+            if path == "/t" and path not in self.nodes and not any(k.startswith("/t/") for k in self.nodes):
+                return None
+            if (path.endswith("/format") or "/dropping-" in path or "/table-" in path) and path not in self.nodes:
                 return None
             job = path.startswith("/t/jobs/") and path.count("/") == 4
             if (path.endswith("/active") or path.startswith("/root/creating/") or job) != (path == inverted):
@@ -488,6 +490,8 @@ class AuditTest(unittest.TestCase):
             if creation_ids and path in creation_ids:
                 zxid = creation_ids[path]
                 return SimpleNamespace(**(vars(stat) | {"czxid": zxid, "mzxid": zxid}))
+            if path.startswith("/root/dropped_tables/"):
+                return SimpleNamespace(**(vars(stat) | {"czxid": 0, "mzxid": 0}))
             if path == f"/t/epochs/{EPOCH}":
                 return SimpleNamespace(**(vars(stat) | {"czxid": 0, "mzxid": 0}))
             return later if path == late_join else stat
@@ -1274,7 +1278,7 @@ class AuditTest(unittest.TestCase):
     def test_shard_limit(self):
         registry = f"/root/tables/{INC}"
         self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(registry).replace("shards: 1", "shards: 256")
-        self.nodes.pop(f"/t/table-{INC}")
+        self.remove_table()
         self.objects.pop(BLOB)
         self.objects[TABLE] = self.objects[TABLE].replace(b"shards: 1", b"shards: 256")
         self.assertEqual(self.audit(), (0, ""))
@@ -1286,6 +1290,8 @@ class AuditTest(unittest.TestCase):
         self.objects.pop(BLOB)
         self.assertIn("missing registry entry", self.audit()[1])
         self.nodes.pop(f"/t/table-{INC}")
+        self.assertIn("format without", self.audit()[1])
+        self.remove_table()
         self.assertEqual(self.audit(), (0, ""))
         with patch.dict(self.objects, {TABLE: self.objects[TABLE].replace(EPOCH.encode(), b"c" * 32)}):
             self.assertIn("unexpected waiting", self.audit()[1])
@@ -1306,9 +1312,59 @@ class AuditTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.audit()
 
+    def remove_table(self):
+        self.nodes = {path: value for path, value in self.nodes.items() if not path.startswith("/t/")}
+
+    def test_drop_path_reuse(self):
+        dropped = f"/root/dropped_tables/{INC}"
+        self.nodes[dropped] = self.nodes.pop(f"/root/tables/{INC}")
+        self.nodes.pop(f"/t/table-{INC}")
+        self.objects.pop(BLOB)
+        for retain in (True, False):
+            for created in (2, 3):
+                with self.subTest(retain=retain, created=created):
+                    ids = {"/t": created, dropped: 3}
+                    self.assertIn("survived drop", self.audit(creation_ids=ids, expect_retained_drops=retain)[1])
+        self.remove_table()
+        self.assertEqual(self.audit(), (0, ""))
+        self.nodes["/t"] = b""
+        ids = {"/t": 4, dropped: 3}
+        self.assertEqual(self.audit(creation_ids=ids), (0, ""))
+        self.nodes["/t/jobs"] = b""
+        self.assertEqual(self.audit(creation_ids=ids), (0, ""))
+        self.assertIn("survived drop", self.audit(creation_ids={"/t": 2, dropped: 3})[1])
+        self.nodes["/t/format"] = b""
+        self.assertIn("format without", self.audit(creation_ids=ids)[1])
+        self.nodes[f"/t/table-{EPOCH}"] = b""
+        self.assertEqual(self.audit(creation_ids=ids), (0, ""))
+        self.assertIn("another registration", self.output.getvalue())
+        with patch.dict(self.nodes, {f"/t/dropping-{CREATOR}": b""}):
+            self.assertIn("unexpected markers", self.audit(creation_ids=ids)[1])
+        self.nodes.pop(f"/t/table-{EPOCH}")
+        self.nodes["/t/table-bad"] = b""
+        self.assertIn("unexpected marker", self.audit(creation_ids=ids)[1])
+
+    def test_drop_path_markers(self):
+        other = "e" * 32
+        dropped = f"/root/dropped_tables/{other}"
+        self.nodes[dropped] = self.nodes[f"/root/tables/{INC}"].replace(INC, other)
+        self.assertIn("survived drop", self.audit(creation_ids={dropped: 2})[1])
+        with patch.dict(self.nodes, {dropped: self.nodes[dropped] + "foreign: 1\n"}):
+            with self.assertRaisesRegex(ValueError, "unknown key 'foreign'"):
+                self.audit()
+        for name in ("recovering", "abandoning", "dropping", "table"):
+            with self.subTest(name=name), patch.dict(self.nodes, {f"/t/{name}-{EPOCH}": b""}):
+                self.assertIn("unexpected marker", self.audit()[1])
+        self.nodes.pop(f"/root/tables/{INC}")
+        self.remove_table()
+        self.objects.clear()
+        for name in ("recovering", "abandoning"):
+            with self.subTest(name=name), patch.dict(self.nodes, {f"/t/{name}-{EPOCH}": b""}):
+                self.assertIn("unexpected marker", self.audit()[1])
+
     def test_dropped_age(self):
         self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(f"/root/tables/{INC}")
-        self.nodes.pop(f"/t/table-{INC}")
+        self.remove_table()
         self.assertEqual(self.audit(object_age=3600, gc_seconds=60), (0, ""))
         self.assertIn("orphan", self.audit(age=120, object_age=3600, gc_seconds=60)[1])
         self.assertEqual(self.audit(age=120, gc_seconds=60), (0, ""))
@@ -1374,6 +1430,7 @@ class AuditTest(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "unfinished"),
         ):
             self.audit(expect_retained_drops=True)
+        self.remove_table()
         with patch.dict(self.objects, {TABLE: self.objects[TABLE].replace(EPOCH.encode(), CREATOR.encode())}):
             with self.assertRaisesRegex(ValueError, "identity mismatch"):
                 self.audit(expect_retained_drops=True)
