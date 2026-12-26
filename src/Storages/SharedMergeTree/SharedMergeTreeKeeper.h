@@ -44,11 +44,22 @@ public:
     void createTable(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create) const;
     String newEpoch(const UUID & random = UUIDHelpers::generateV4()) const;
 
-    /// A takeover needs the entry that closes the previous epoch. On concurrent changes
-    /// the caller must read the name again. No join or leave is silently retried.
-    void join(
+    struct JoinedEpoch
+    {
+        String epoch;
+        Int64 marker_czxid;
+        Int64 epoch_czxid;
+    };
+
+    /// A takeover needs the entry that closes the previous epoch. An exception,
+    /// including one from the multi-read after joining, does not mean that
+    /// `owner.epoch` is closed. Read the name again before attempting another join.
+    JoinedEpoch join(
         zkutil::ZooKeeper & keeper, const SharedMergeTree::Replica & owner, const SharedMergeTree::Epoch & record,
         const SharedMergeTree::LogEntry * close_previous = nullptr) const;
+
+    /// Include in every position write and reconnect multi.
+    Coordination::RequestPtr checkEpoch(const JoinedEpoch & joined) const;
 
     /// Send once, on the same session that read the name. A retry must build a new multi.
     Coordination::Requests prepareJoin(
@@ -130,10 +141,13 @@ public:
 
     private:
         friend class SharedMergeTreeKeeper;
-        Insert(std::shared_ptr<ZooKeeperWithFaultInjection> client_, const SharedMergeTreeKeeper & table, String epoch_path_, String partition_);
+        Insert(
+            std::shared_ptr<ZooKeeperWithFaultInjection> client_, const SharedMergeTreeKeeper & table,
+            const JoinedEpoch & joined_, String partition_);
 
         enum class State { Allocated, Unknown, Committed, Absent, Rejected };
         std::shared_ptr<ZooKeeperWithFaultInjection> client;
+        JoinedEpoch joined;
         String marker;
         String incarnation;
         UInt64 shards;
@@ -147,13 +161,13 @@ public:
     };
 
     std::unique_ptr<Insert> allocateInsert(
-        std::shared_ptr<ZooKeeperWithFaultInjection> client, const String & epoch, const String & partition) const;
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const;
 
 private:
     struct TableState;
     TableState readTable(zkutil::ZooKeeper & keeper) const;
 
-    Int64 partitionBase(ZooKeeperWithFaultInjection & client, const String & epoch_path, const String & partition) const;
+    Int64 partitionBase(ZooKeeperWithFaultInjection & client, const JoinedEpoch & joined, const String & partition) const;
 
     mutable std::mutex bases_mutex;
     mutable UnorderedMapWithMemoryTracking<String, Int64> bases;
