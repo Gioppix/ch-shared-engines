@@ -622,57 +622,53 @@ SharedMergeTreeKeeper::TableState SharedMergeTreeKeeper::readTableAt(
     checkFeatures(keeper);
     Strings paths{
         joinZooKeeperPath(path, (dropping ? "dropping-" : "table-") + incarnation),
-        joinZooKeeperPath(root, dropping ? "dropped_tables" : "tables", incarnation), root + "/id", path + "/format"};
-    /// These nodes may already be gone during a drop. The marker, registry
-    /// and format are preserved until the final transaction.
-    if (!dropping)
+        joinZooKeeperPath(root, dropping ? "dropped_tables" : "tables", incarnation), root + "/id", path + "/format", path + "/recovery"};
+    if (!dropping && result)
     {
-        paths.emplace_back(path + "/recovery");
-        if (result)
-        {
-            paths.emplace_back(path + "/metadata");
-            paths.emplace_back(path + "/columns");
-            if (!replica.empty())
-                paths.emplace_back(joinZooKeeperPath(path, "members", replica));
-        }
+        paths.emplace_back(path + "/metadata");
+        paths.emplace_back(path + "/columns");
+        if (!replica.empty())
+            paths.emplace_back(joinZooKeeperPath(path, "members", replica));
     }
 
     auto reads = keeper.tryGet(paths);
-    for (size_t i = 0; i < paths.size(); ++i)
+    /// A disappearing marker invalidates the earlier directory listing.
+    if (reads[0].error != Error::ZOK)
+        throw Coordination::Exception::fromPath(reads[0].error, paths.front());
+    auto stored = parseRecord<TableMarker>(reads[0].data);
+    if (stored.root != root)
+        throw Exception(ErrorCodes::METADATA_MISMATCH, "SharedMergeTree table {} belongs to root {}, configured root is {}", path, stored.root, root);
+
+    for (size_t i = 1; i < paths.size(); ++i)
     {
         if (reads[i].error == Error::ZNONODE)
         {
-            /// A disappearing marker invalidates the earlier directory listing.
-            /// With the marker still there, all but the member are mandatory.
-            if (i == 0)
-                throw Coordination::Exception::fromPath(Error::ZNONODE, paths.front());
-            if (i == 7)
+            /// The member is optional, and another process may have removed
+            /// the recovery state while completing the drop.
+            if (i == 7 || (i == 4 && dropping))
                 continue;
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", paths[i]);
         }
         if (reads[i].error != Error::ZOK)
             throw Coordination::Exception::fromPath(reads[i].error, paths[i]);
     }
-    auto stored = parseRecord<TableMarker>(reads[0].data);
     auto location = parseRecord<RegistryEntry>(reads[1].data);
     auto root_id = parseRecord<RootID>(reads[2].data);
     parseRecord<Format>(reads[3].data);
-    if (stored.incarnation != incarnation || stored.root != root || stored.root_id != root_id.root_id
+    if (stored.incarnation != incarnation || stored.root_id != root_id.root_id
         || location.incarnation != incarnation || location.table_path != path || location.root_id != stored.root_id
         || location.shards != stored.shards)
         throw Exception(ErrorCodes::METADATA_MISMATCH, "Inconsistent SharedMergeTree identities at {}", path);
 
-    if (!dropping)
-    {
+    if (reads[4].error == Error::ZOK)
         parseRecord<Recovery>(reads[4].data);
-        if (result)
-        {
-            result->metadata = std::move(reads[5].data);
-            result->metadata_version = reads[5].stat.version;
-            result->columns = std::move(reads[6].data);
-            if (!replica.empty() && reads[7].error == Error::ZOK)
-                result->member = parseRecord<Replica>(reads[7].data);
-        }
+    if (!dropping && result)
+    {
+        result->metadata = std::move(reads[5].data);
+        result->metadata_version = reads[5].stat.version;
+        result->columns = std::move(reads[6].data);
+        if (!replica.empty() && reads[7].error == Error::ZOK)
+            result->member = parseRecord<Replica>(reads[7].data);
     }
 
     /// Carry original bytes, including optional fields, across the last replica's drop.
@@ -692,7 +688,8 @@ SharedMergeTreeKeeper::TableState SharedMergeTreeKeeper::readTable(zkutil::ZooKe
 }
 
 SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpen(
-    zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica)
+    zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica,
+    const std::function<void()> & check_cancelled)
 {
     checkPathComponents(configured_root);
     checkPathComponents(table_path);
@@ -710,6 +707,8 @@ SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpen(
             if (e.code != Error::ZNONODE)
                 throw;
             /// A concurrent drop changed the marker. Start with a new listing.
+            if (check_cancelled)
+                check_cancelled();
         }
     }
 }

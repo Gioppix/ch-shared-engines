@@ -59,7 +59,8 @@ public:
     /// Discovery never writes. Only `CREATE` may claim an empty path or finish
     /// a pending drop. On `ATTACH` a failure to identify the table means readonly.
     static OpenResult tryOpen(
-        zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica = {});
+        zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica = {},
+        const std::function<void()> & check_cancelled = {});
 
     static SharedMergeTree::RootID initializeRoot(zkutil::ZooKeeper & keeper, const String & root, const String & candidate_id);
 
@@ -165,6 +166,8 @@ public:
 
     /// Complete a drop already committed by the last replica. A cancellation
     /// can interrupt any batch. The next caller starts from the remaining nodes.
+    /// A return does not prove that the path is free. Before reusing it,
+    /// call `tryOpen` again, since another process may have taken it already.
     void finishDrop(zkutil::ZooKeeper & keeper, const std::function<void()> & check_cancelled = {}) const;
 
     enum class RemoveResult

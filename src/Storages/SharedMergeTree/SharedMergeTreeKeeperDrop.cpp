@@ -149,9 +149,17 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
             return;
         throw;
     }
-    String recovery;
-    if (keeper.tryGet(tablePath() + "/recovery", recovery))
-        parseRecord<Recovery>(recovery);
+
+    /// A second finisher may have freed the path for another table. Verify
+    /// ownership in the same multi-read before interpreting names or data.
+    auto still_dropping = [&](const auto & read)
+    {
+        if (read.error == Error::ZNONODE)
+            return false;
+        if (read.error != Error::ZOK)
+            throw Coordination::Exception::fromPath(read.error, dropping);
+        return read.stat.czxid == table.marker_czxid;
+    };
 
     /// Every successful batch makes the remaining tree smaller. Nothing can
     /// add nodes after the last replica replaced the table marker. A failed
@@ -163,7 +171,11 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
             if (check_cancelled)
                 check_cancelled();
             const auto end = std::min(start + zkutil::MULTI_BATCH_SIZE, paths.size());
-            auto records = keeper.tryGet(paths.begin() + start, paths.begin() + end);
+            VectorWithMemoryTracking<String> batch(paths.begin() + start, paths.begin() + end);
+            batch.push_back(dropping);
+            auto records = keeper.tryGet(batch.begin(), batch.end());
+            if (!still_dropping(records[batch.size() - 1]))
+                return false;
             Coordination::Requests ops{table.checkMarker(dropping), zkutil::makeCheckRequest(format, table.format_version)};
             for (size_t i = start; i < end; ++i)
             {
@@ -202,11 +214,18 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
         return true;
     };
 
-    auto childrenOf = [&](const String & path)
+    auto childrenOf = [&](const String & path, Strings & children)
     {
-        Strings children;
-        if (keeper.tryGetChildren(path, children) == Error::ZNONODE)
-            return Strings{};
+        auto reads = keeper.tryGetChildren(Strings{path, dropping});
+        if (!still_dropping(reads[1]))
+            return false;
+        if (reads[0].error == Error::ZNONODE)
+            return true;
+        if (reads[0].error != Error::ZOK)
+            throw Coordination::Exception::fromPath(reads[0].error, path);
+        children = std::move(reads[0].names);
+        if (path == tablePath())
+            return true;
         const auto parent = std::string_view(path).substr(tablePath().size() + 1);
         for (auto & child : children)
         {
@@ -221,13 +240,11 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
             }
             child = zkutil::joinZooKeeperPath(path, child);
         }
-        return children;
+        return true;
     };
 
     Strings top;
-    if (keeper.tryGetChildren(tablePath(), top) == Error::ZNONODE)
-        return;
-    if (!std::ranges::contains(top, dropping_name))
+    if (!childrenOf(tablePath(), top))
         return;
     for (const auto & name : top)
         if (name != dropping_name && name != "format" && name != "metadata" && name != "columns"
@@ -246,13 +263,16 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
             continue;
         if (check_cancelled)
             check_cancelled();
-        auto records = childrenOf(path);
+        Strings records;
+        if (!childrenOf(path, records))
+            return;
         if (name == "block_numbers" || name == "jobs")
             for (const auto & partition : records)
             {
                 if (check_cancelled)
                     check_cancelled();
-                if (!remove(childrenOf(partition)))
+                Strings fences;
+                if (!childrenOf(partition, fences) || !remove(fences))
                     return;
             }
         if (!remove(records))
