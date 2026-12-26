@@ -84,6 +84,12 @@ void checkPartition(std::string_view partition)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid SharedMergeTree partition id");
 }
 
+void checkTokenHash(const String & hash, const String & partition)
+{
+    if (!hash.starts_with(partition + "_"))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The deduplication hash {} does not begin with the partition id {}", hash, partition);
+}
+
 Int64 suffix(std::string_view name, std::string_view prefix)
 {
     if (name.starts_with(prefix))
@@ -1332,7 +1338,10 @@ SharedMergeTreeKeeper::TokenView SharedMergeTreeKeeper::readTokens(
     const size_t first_token = paths.size();
     paths.reserve(first_token + hashes.size());
     for (const auto & hash : hashes)
+    {
+        checkTokenHash(hash, partition);
         paths.push_back(tokenPath(hash));
+    }
 
     /// A Keeper node that lags could show a token whose rows were already
     /// removed by an acknowledged statement. One multi-read shows one state.
@@ -1367,9 +1376,12 @@ SharedMergeTreeKeeper::TokenView SharedMergeTreeKeeper::readTokens(
 
         const auto token = parseRecord<SharedMergeTree::Token>(read.data);
         const auto info = MergeTreePartInfo::fromPartName(token.name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
-        if (!numbers || info.getPartitionId() != partition)
+        if (info.getPartitionId() != partition)
             throw Exception(ErrorCodes::CORRUPTED_DATA,
                 "The deduplication token {} of the part {} does not belong to the partition {}", paths[first_token + i], token.name, partition);
+        if (!numbers)
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "The deduplication token {} exists, but {} does not", paths[first_token + i], paths[2]);
 
         item.czxid = read.stat.czxid;
         /// An own commit counts even if a later statement has removed its rows.
@@ -1395,7 +1407,10 @@ std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, SharedMergeTreeKeep
     Requests ops{checkEpoch(joined)};
     const size_t first_token = ops.size();
     for (const auto & hash : absent)
+    {
+        checkTokenHash(hash, partition);
         ops.emplace_back(makeCheckRequest(tokenPath(hash), -1, true));
+    }
     const size_t block_index = ops.size();
     ops.emplace_back(makeCreateRequest(
         blockNumbersPath(partition) + "/block-",
@@ -1488,6 +1503,8 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
         auto info = MergeTreePartInfo::fromPartName(part.name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
         if (info.getPartitionId() != partition || info.min_block != block || info.max_block != block || info.level > 1 || info.mutation)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Part {} does not match the insert fence {}", part.name, fence);
+        for (const auto & hash : entry.tokens)
+            checkTokenHash(hash, partition);
     }
     else if (kind == Kind::Job)
     {
