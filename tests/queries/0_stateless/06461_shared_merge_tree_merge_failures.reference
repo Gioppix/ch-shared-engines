@@ -41,3 +41,5 @@ r2	3	6	['6_0_2_1']
 merges	1	1
 jobs	0
 6
+-- the query returns only after this server has applied the merge
+7_0_2_1

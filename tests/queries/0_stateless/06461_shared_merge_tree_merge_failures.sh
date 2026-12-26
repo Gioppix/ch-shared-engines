@@ -19,7 +19,7 @@ function sql()
 
 function disable_failpoints()
 {
-    for name in smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op smt_merge_pause_before_commit smt_merge_resolve_fail; do
+    for name in smt_commit_merge_mutate_zk_fail_before_op smt_commit_merge_mutate_zk_fail_after_op smt_merge_pause_before_commit smt_merge_resolve_fail smt_apply_log_pause_before_entry; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -150,3 +150,22 @@ sql "SYSTEM DROP FILESYSTEM CACHE"
 sql "DETACH TABLE r2"
 sql "ATTACH TABLE r2"
 sql "SELECT sum(k) FROM r2 WHERE p = 6"
+
+echo "-- the query returns only after this server has applied the merge"
+insert 7
+sql "SYSTEM SYNC REPLICA r1"
+# So that only r1 can reach the failpoint.
+sql "DETACH TABLE r2"
+sql "SYSTEM ENABLE FAILPOINT smt_apply_log_pause_before_entry"
+start_merge 7
+sql "SYSTEM WAIT FAILPOINT smt_apply_log_pause_before_entry PAUSE"
+for _ in {1..10}; do
+    [[ $(sql "SELECT count() FROM system.processes WHERE query_id = '$CLICKHOUSE_DATABASE-7'") == 1 ]] || { echo "returned too early"; break; }
+done
+sql "SYSTEM NOTIFY FAILPOINT smt_apply_log_pause_before_entry"
+wait
+cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
+rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
+sql "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND partition = '7' AND active"
+sql "SYSTEM DISABLE FAILPOINT smt_apply_log_pause_before_entry"
+sql "ATTACH TABLE r2"

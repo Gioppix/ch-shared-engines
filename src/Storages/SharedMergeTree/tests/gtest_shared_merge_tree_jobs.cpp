@@ -1,3 +1,4 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 
 #include <Common/LockMemoryExceptionInThread.h>
@@ -32,6 +33,8 @@ public:
     bool lose_next_reply = false;
     /// The next multi fails before it is sent.
     bool fail_next_multi = false;
+    /// Keeper refuses the next multi, because it is short of memory.
+    bool refuse_next_multi = false;
     bool finalized_without_memory_limit = false;
 
     void finalize(const String & reason) override
@@ -43,16 +46,28 @@ public:
     void multi(const Coordination::Requests & requests, Coordination::MultiCallback callback) override
     {
         runHooks(requests);
-        TestKeeper::multi(requests, wrap(std::move(callback)));
+        if (!isRefused(callback))
+            TestKeeper::multi(requests, wrap(std::move(callback)));
     }
 
     void multi(std::span<const Coordination::RequestPtr> requests, Coordination::MultiCallback callback) override
     {
         runHooks(requests);
-        TestKeeper::multi(requests, wrap(std::move(callback)));
+        if (!isRefused(callback))
+            TestKeeper::multi(requests, wrap(std::move(callback)));
     }
 
 private:
+    bool isRefused(const Coordination::MultiCallback & callback)
+    {
+        if (!std::exchange(refuse_next_multi, false))
+            return false;
+        Coordination::MultiResponse refused;
+        refused.error = Coordination::Error::ZOUTOFMEMORY;
+        callback(refused);
+        return true;
+    }
+
     void runHooks(std::span<const Coordination::RequestPtr> requests)
     {
         if (std::exchange(fail_next_multi, false))
@@ -477,6 +492,28 @@ TEST_F(SharedMergeTreeJobsTest, FailedCleanupEndsTheSession)
     hooked->fail_next_multi = true;
     right.reset();
     EXPECT_TRUE(hooked->fail_next_multi);
+}
+
+TEST_F(SharedMergeTreeJobsTest, KeeperWithoutMemoryPausesAllTables)
+{
+    using namespace std::chrono_literals;
+    const Strings parts{insert(), insert()};
+    const auto predicate = read();
+    const auto job = makeJob(first, parts, "all_0_1_1");
+
+    /// The pause is shared by all tests of this process.
+    const auto pause = SharedMergeTreeKeeperBackoff::get(*zk);
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_TRUE(pause->tryStart(start + 60s).run([] { return true; }));
+    ASSERT_EQ(pause->tryStart().remainingPauseMs(), 0);
+
+    hooked->refuse_next_multi = true;
+    EXPECT_THROW(assign(first, *predicate, job), Coordination::Exception);
+    EXPECT_FALSE(hooked->refuse_next_multi);
+    EXPECT_GT(pause->tryStart().remainingPauseMs(), 0);
+    EXPECT_TRUE(listJobs().empty());
+
+    ASSERT_TRUE(pause->tryStart(start + 120s).run([] { return true; }));
 }
 
 TEST_F(SharedMergeTreeJobsTest, JobsThatMustNotBeWritten)

@@ -6,6 +6,7 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Storages/MergeTree/MergeTreePartInfo.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 
 
 namespace DB
@@ -237,7 +238,18 @@ std::unique_ptr<SharedMergeTreeJobs::Assignment> SharedMergeTreeJobs::tryAssign(
     assignment->owned = true;
 
     Coordination::Responses responses;
-    const auto code = session->tryMulti(ops, responses);
+    Error code;
+    try
+    {
+        code = session->tryMulti(ops, responses);
+    }
+    catch (const Coordination::Exception & e)
+    {
+        /// If Keeper is short of memory, all tables wait before they write again.
+        LockMemoryExceptionInThread lock(VariableContext::Global);
+        SharedMergeTreeKeeperBackoff::get(*session)->reportIfRefused(e.code);
+        throw;
+    }
     if (Coordination::isUserError(code))
         assignment->owned = false;
     if (code == Error::ZBADVERSION && zkutil::getFailedOpIndex(code, responses) == 1)

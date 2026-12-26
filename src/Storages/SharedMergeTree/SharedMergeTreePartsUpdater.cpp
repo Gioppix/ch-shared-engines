@@ -37,6 +37,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_apply_log_pause_before_entry[];
     extern const char smt_position_write_lose_reply[];
 }
 
@@ -380,7 +381,10 @@ void SharedMergeTreePartsUpdater::run()
                 return;
             }
             for (const auto & [number, entry] : *entries)
+            {
+                FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
+            }
 
             /// Sets the watch and looks in one step, so no entry is missed in between.
             if (entries->size() < max_entries
