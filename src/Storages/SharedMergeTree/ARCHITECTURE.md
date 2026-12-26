@@ -42,7 +42,7 @@ Four ideas carry the design:
 | Term | Meaning |
 |---|---|
 | `T` | Keeper path of the table, the first engine argument |
-| incarnation | random UUID of one life of the table, from `CREATE` to `DROP` |
+| incarnation | identifier of one life of the table, from `CREATE` to `DROP`: 128 bits, written like a UUID. It never repeats, because a number that Keeper gives out once is part of it (section 8) |
 | epoch | random UUID chosen by a replica process for one table when it joins; never reused |
 | uid | `<epoch>-<kind><counter>`, the identity of one attempt to write one part |
 | part record | the content of `parts/<name>`: `uid`, `deps`, header, manifest |
@@ -117,7 +117,7 @@ A key is written by one attempt with one content. It is never rewritten and neve
 
 Packed storage below `min_bytes_for_full_part_storage_on_object_storage` (1 GiB by default), full storage above it. No new format is added.
 
-- **Packed**: one blob. Its small metadata files, marks and primary index follow the archive index at the head. The record stores two lengths: up to the end of the small metadata files, and up to the end of marks and primary index. So a replica opens the part with **one** `GET` of exactly that range. The read must not be widened to a cache segment: measured on 2026-12-25 with a local S3 server, opening a packed part takes 9 `GET` requests without a cache, and one with the filesystem cache, but that one loads 4 MiB to use about 6 KB.
+- **Packed**: one blob. Its small metadata files, marks and primary index follow the archive index at the head. The record stores two lengths: up to the end of the small metadata files, and up to the end of marks and primary index. So a replica opens the part with **one** `GET` of exactly that range. The read must not be widened to a cache segment: measured on 2026-12-25 with a local S3 server, opening a packed part takes 9 `GET` requests without a cache, and one with the filesystem cache, but that one loads 4 MiB to use about 6 KB. Without background downloads for metadata files of packed parts it still loads 1.8 to 3.4 MB, and without any background downloads 1 MiB (measured on 2026-12-26).
 - **Full**: one blob for each file. The manifest is large, so it is a blob itself, together with the small files. It is written last and the record points to it. This is also one `GET`.
 
 A manifest is stored inside the record while it is at most 1 KiB, which holds for packed parts.
@@ -157,6 +157,8 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/cleaning` | persistent, never deleted | uids whose blobs may already be partly deleted |
 | `T/recovery` | persistent, never deleted | `{generation, state, position}`, with the state `off` (section 19) |
 | `<root>/id` | persistent, never deleted | random `root id`, created with `<root>` |
+| `<root>/creating` | persistent, never deleted | created with `<root>` |
+| `<root>/creating/create-<number>` | ephemeral sequential, empty | fence of a `CREATE` or of the reservation of a recovery. The incarnation is derived from its number (section 8) |
 | `<root>/refs/<owner uid>/<referrer uid>` | persistent | blob sharing between parts |
 | `<root>/tables/<incarnation>` | persistent | every existing table: `T`, bucket and prefix, number of shards |
 | `<root>/dropped_tables/<incarnation>` | persistent | the same data for dropped tables whose blobs are not all deleted |
@@ -176,7 +178,7 @@ With other names both statements fail and change nothing. A check in new code wo
 
 **Marker and own epoch are always checked by identity.** Their names contain random identifiers, but after a `DROP` the path `T` belongs to everybody, and a later `CREATE` below it, or another program, can create a node with exactly such a name as an ordinary ancestor. So wherever this document says that a multi checks or removes `table-<incarnation>`, `dropping-<incarnation>` or the own `epochs/<e>`, it also contains `CheckStat` with the `czxid` of that node. The process has read this `czxid` together with the content, and has verified the content. If the check fails, the process knows nothing about the path any more and looks at it again from the start (section 8, "Finding a table at a path").
 
-**Limits of the numbers.** Suffixes are `Int64`. They are read as numbers, may have more than 10 digits, and are never compared as strings. Block numbers end at `MergeTreePartInfo::MAX_BLOCK_NUMBER`, which is 2^31 - 1. An allocation above it throws. With 100 inserts a second into one partition that is after about 8 months, so a warning comes at half of it. The way out is a new table and `ATTACH PARTITION FROM`, which gives new numbers. It copies every blob in the first version, so there has to be enough time for it after the warning.
+**Limits of the numbers.** Suffixes are `Int64`. They are read as numbers, may have more than 10 digits, and are never compared as strings. Block numbers end at `MergeTreePartInfo::MAX_BLOCK_NUMBER`, which is 2^31 - 1. An allocation above it throws. With 100 inserts a second into one partition that is after about 8 months, so a warning comes at half of it. The way out is a new table and `ATTACH PARTITION FROM`, which gives new numbers. It copies every blob in the first version, so there has to be enough time for it after the warning. Mutation ids have 10 digits, and `next` has to fit too. So the last id that is given out is 9,999,999,998. After that, a statement that needs a mutation, an `ALTER` included, throws `LIMIT_EXCEEDED` and changes nothing. An `ALTER` without a mutation still works. At 100 mutations a second this takes 3 years.
 
 **A lost reply to an allocation** leaves a fence that nobody knows. The client ends its session after every lost reply, so the node disappears with the session. Until then it only holds back merges across this gap. The writer takes a new session and allocates again with the same uid.
 
@@ -334,6 +336,14 @@ If two replicas leave at the same time, one of them changes `cversion`, the othe
 
 After a restart in the middle of a `DROP TABLE`, the process does not know its earlier epoch. Then the epoch in the node is the own one if server **and** table UUID are the own ones. The UUID is needed because a new table can use the same path and name on the same server while the old one still waits to be dropped. Every table has a UUID, because databases without UUIDs are refused (section 13). A UUID of zeros proves nothing and never counts as equal.
 
+**Who writes the entry then?** Such a process has no open epoch, but the `close epoch` entry needs an author. It takes a **fresh epoch that never joins**, with the fence id `<fresh>-f0`, and creates `closed_epochs/<fresh>` **in the same multi**. The checks against repetition are those of a join (section 8), and in addition `CheckNotExists` for `epochs/<fresh>`, before anything is removed. A join does not need the last one, since it creates that node itself. Without it, a repeated random value that equals an **open** epoch would mark that epoch as closed, and a sweep could delete the blobs of its running uploads. At most one such multi succeeds, because it removes `epochs/<e>` and `members/<replica>` with their `czxid`. After a lost reply the process reads both again, and takes another fresh epoch if it has to send again. If the earlier epoch is closed already, there is no entry and no author.
+
+**The rule for every log entry:** its author is an epoch that is open or proven closed, so nothing looks like lost writes of Keeper. The multi that appends the entry does one of three things:
+
+- It checks the own open epoch by `czxid`, like every commit. A process that has joined always does this, also for `SYSTEM DROP REPLICA`, so it cannot write after its epoch was closed.
+- It opens the author's epoch itself. This is a join that closes the earlier epoch of its name: the author is the **new** epoch, whose `epochs/<e>` the same multi creates.
+- It creates `closed_epochs/<author>` for a fresh epoch that never joins, with `CheckNotExists` for `epochs/<author>` and the other checks against repetition. In the multi of `CREATE` they hold by themselves, because the tree is new. This is for a process without an open epoch: `CREATE` with entry 0, the end of a drop after a restart, and `SYSTEM DROP REPLICA` from a table that is not joined. The epoch with which `CREATE` joins afterwards is another one, because an epoch that is proven closed can never join.
+
 **`SYSTEM DROP REPLICA`** for a replica that is gone removes its name with step 2, also if it is the only one, and refuses if its `active` exists. It never drops the table. A table without replicas can still be joined, and is dropped by joining it and then dropping it. Losing or removing compute nodes, even all of them, never drops a table.
 
 **An epoch is open or proven closed.** Leaving, `SYSTEM DROP REPLICA` and joining read `epochs/<e>` of the name together with `closed_epochs/<e>` and the list in `closed_epochs`, in one multi-read. If the epoch is in neither, Keeper has lost writes, because every multi that removes the first creates the second. Then the statement throws and changes nothing.
@@ -360,7 +370,7 @@ After a restart in the middle of a `DROP TABLE`, the process does not know its e
 
 Every multi in steps 2 and 3 checks `dropping-<incarnation>`, with its `czxid`, so a delayed one cannot touch a new table at the same path, or nodes of others. After a crash, any server that uses the same `<root>` continues from `<root>/dropped_tables`.
 
-**For the reconciler:** `<root>/tables` and `<root>/dropped_tables` together list every incarnation that may own objects. An object whose key contains any other incarnation is an orphan, unless that incarnation still has a `table` object. Then Keeper may have been lost, and the audit reports the incarnation as **waiting**, never as something to delete. `<root>/refs` lists all sharing.
+**For the reconciler:** `<root>/tables` and `<root>/dropped_tables` together list every incarnation that may own objects. An object whose key contains any other incarnation is an orphan, unless that incarnation still has a `table` object. Then Keeper may have been lost, and the audit reports the incarnation as **waiting**, never as something to delete. One case is harmless: its `root id` equals the one in `<root>/id`, and there is no other object under the incarnation. This is an **unfinished `CREATE`**, see section 8, and only a note. With any other object it is waiting. `<root>/refs` lists all sharing.
 
 ## 8. Discovery and consistency
 
@@ -399,6 +409,21 @@ So one unreadable part costs the queries that need it, and nothing else.
 
 **`ATTACH` joins only under its own name.** `members/<replica>` has to exist with the own server and table UUID. If the name is missing or belongs to somebody else, the replica was removed by `SYSTEM DROP REPLICA`, or the table was dropped and another one was created at the same path. The table is then loaded readonly with this reason, as it stays readonly while a process runs (see "A closed epoch"). To join by itself would undo a decision of the operator, or show the rows of another table under the old name. The way back is `DROP TABLE`, which drops only the local table, and `CREATE`. No data has to be copied.
 
+**`CREATE` has a fence, like every other attempt** (section 6). Several servers often run it at the same time, for example with `ON CLUSTER`, and all but one lose. And a multi whose reply was lost can arrive much later, even after another `CREATE` has succeeded and its table was dropped again. Without a fence it would then occupy the free path with an empty table.
+
+1. Create the ephemeral **sequential** node `<root>/creating/create-<number>`. This is the fence. Keeper never gives out a number twice, because the parent is never deleted (section 5).
+2. **The incarnation** is `sipHash128` of the `root id`, this number and a fresh random UUID, written as 32 hex digits. So two attempts never have the same one, also if their random generators repeat, as in cloned virtual machines that run the same `ON CLUSTER` statement. The random part covers a Keeper that went back in time and gives out a number again.
+3. Write the object `recovery/<incarnation>/table`. Its key belongs to this attempt alone. A `PUT` or `DELETE` that arrives late can therefore hit nobody else.
+4. Send the multi that creates the table. It also **removes the fence**. An incarnation goes into at most one such multi, and is never sent again.
+
+- *It succeeded:* go on with the join.
+- *The server refused it:* the table of this incarnation will never exist. Delete the object, remove the fence, and look at the path again with a new incarnation.
+- *The reply was lost:* never send it again, but resolve it, in a new session. Remove the fence. If that succeeds, a multi that is still on its way can never be committed. If the fence is gone, `sync`, and read `<root>/tables/<incarnation>` and `<root>/dropped_tables/<incarnation>` in one multi-read. If one of them exists, the table was created: look at the path, with the proof of identity as always. Otherwise go on with a new incarnation. **The object stays in all cases of this kind.**
+
+**The object is deleted only after a definite refusal.** Then no proofs of section 10 are needed, like for the blobs of a discarded attempt: nobody else has this incarnation, nothing else can exist under it, and it is never used again. After a lost reply, Keeper alone is not enough to prove that the table never existed. The multi may have been committed, another replica may have joined and turned recovery on, and then Keeper came back with an older snapshot. The object is what a recovery needs to find this table. What stays behind is one small object, which an audit reports as "unfinished `CREATE`" (section 7) if nothing else exists under the incarnation. A crash can leave the same.
+
+If the reply to step 1 is lost, nothing was written yet: the process starts again, and the unknown node disappears with its session. The reservation of a recovery uses the same kind of fence, but is resolved in its own way (`RECOVERY.md`).
+
 **`CREATE` confirms its join before the local definition is written**, as `ReplicatedMergeTree` does in its constructor. In the other order, a process that dies in between would leave a table that no restart can repair, because `ATTACH` would not find its name. If the process dies after the join, the name stays in Keeper with the server and the table UUID. A repeated `CREATE` with the same UUID, as in a `Replicated` database, takes it at once. Any other takes it like "anyone else" below, after one session timeout. The server alone is not enough as proof, and neither is a missing `active`: it only says that nobody is connected.
 
 **Paths must not overlap.** All of these are refused with `BAD_ARGUMENTS` at `CREATE`:
@@ -407,7 +432,7 @@ So one unreadable part costs the queries that need it, and nothing else.
 - `T` is inside another table, **ours or one of `ReplicatedMergeTree`**, or inside a `Replicated` database. Whoever drops it removes everything below. So the multi that creates the table contains, for **every ancestor** `A`:
 
   - If `A` exists: it was read, its data is empty, and `CheckStat` on `czxid` and `version` proves that this is still so. The root of a `Replicated` database contains `DatabaseReplicated` until it is removed. **The names of children alone are not enough**: such a database removes `replicas` first, and everything else in a second step.
-  - If `A` exists: `CheckNotExists` for `A/format` (ours), `A/replicas` and `A/dropped` (`ReplicatedMergeTree`, which replaces the first with the second in one multi), and `A/max_log_ptr` (a `Replicated` database of a very old version, whose root is empty. It exists until the tree is removed).
+  - If `A` exists: `CheckNotExists` for `A/format` (ours), `A/replicas` and `A/dropped` (`ReplicatedMergeTree`, which replaces the first with the second in one multi), and `A/max_log_ptr` (a `Replicated` database of a very old version, whose root is empty). The last one only helps to detect such a database. It is no proof, because a removal by the client deletes the children one after the other. Such trees need separate paths.
   - If `A` does not exist: the multi creates it, and fails if somebody else was faster.
 
   Checking or creating ancestors beforehand would leave time for others. The exception names the node and what was found there. The opposite case, a table that would contain an existing one, is found by the table above, since `T` has children but no marker, and by comparing `cversion` if both are created at the same time. `ReplicatedMergeTree` and `Replicated` databases fail in this case too, because they have to create `A` themselves.
@@ -429,7 +454,10 @@ All in one session. If the session changes, start again.
 1. **One multi:** check `table-<incarnation>` and the version of `format`, raise the version of `epochs`, create `epochs/<e>` with `active` and a conservative `position`, and create `members/<replica>` or set it to the new epoch. If the name has an open epoch, the same multi closes that one. Who may take a name that exists:
 
    - The same table on the same server (server and table UUID are equal, and the UUID is not zeros), after a restart or `ATTACH`: always. An `active` node left by the earlier process is then removed in the same multi.
-   - Anyone else, only by `CREATE`: only if the epoch in the node has no `active` node, after waiting for one session timeout. This lets a new server with an empty disk take the name of one that is gone. Otherwise the statement fails with `REPLICA_ALREADY_EXISTS`, also for a second table on the same server.
+   - Anyone else, only by `CREATE`, for example a new server with an empty disk that replaces one that is gone:
+     - `active` exists: fail at once with `REPLICA_ALREADY_EXISTS`. Usually this is a second table with the same path and name. The message names the server and says that `CREATE` can be repeated one session timeout after it is gone.
+     - No `active`, and the epoch is open: wait for one session timeout, observed within one live session, so that an owner can reconnect. If `active` appears or the node of the name changes, fail like above. The multi of the join checks that the `cversion` of `epochs/<e>` is still the one from the beginning of the wait, as in section 10. So a short reconnect that no read has seen counts as well.
+     - The epoch is proven closed: take the name at once. A name is left with a closed epoch only after a cleaner has seen no `active` for the whole cutoff. Waiting again would prove nothing new.
 
    Whoever takes a name whose epoch is **closed** compares `czxid` and `version` of `members/<replica>` with `CheckStat` in the same multi. If the epoch is open, removing it already has this effect. So if two servers take the same name at the same time, exactly one succeeds.
 
@@ -515,7 +543,7 @@ A `retired` node is checked again later. When its last reference is gone, its ui
 
 **Deleting carefully.** A bulk delete can report success and still fail for single keys, so the result of each key in its response is checked before the record goes. No extra request is needed. Incomplete listings delete nothing. A table deletes at most a set number of objects for each period, and an unusual volume raises an alert. The runbook recommends bucket versioning with a short retention, as a net under bugs of the engine itself.
 
-**Order of position writes.** Each write contains the applied position, the floors, `in_use` and the marks **of one moment**, taken under one lock. Otherwise an entry applied in between could be published as applied without its part being in `in_use`. Each write is a multi: the check of the own `epochs/<e>` by its `czxid` (rule P0), and a `set` of `position` at the version of the last write the replica knows, never an unconditional one. After a lost answer, the replica reads both nodes in its new session after `sync`, and writes only then, at the version it has read, and only if `epochs/<e>` still has the `czxid` it has known since the join. So a delayed write of an earlier session cannot replace a newer one, which could take back an `in_use` that a cleaner has to respect. The version alone would not be enough after the path was given up.
+**Order of position writes.** Each write contains the applied position, the floors, `in_use` and the marks **of one moment**, taken under one lock. Otherwise an entry applied in between could be published as applied without its part being in `in_use`. Each write is a multi: the check of the own `epochs/<e>` by its `czxid` (rule P0), and a `set` of `position` at the version of the last write the replica knows, never an unconditional one. After a lost answer, the replica reads both nodes in its new session after `sync`, and writes only then, at the version it has read, and only if `epochs/<e>` still has the `czxid` it has known since the join. So a delayed write of an earlier session cannot replace a newer one. Blobs would not be in danger: if the older write lacks a needed entry in `in_use`, its `applied` is below that entry, since both are from one moment. But the position would go back below entries that were trimmed because of the newer one (I13), `in_use` could name an entry that does not exist any more, and the next comparison with the last confirmed write would report lost writes of Keeper. **For the blobs, taking all values at one moment is what counts** (I1). The version alone would not be enough after the path was given up.
 
 **Cost of positions.** A replica writes its position node, at most once in each period with jitter, if entries wait for cleaning and its answer changed, **if a discard is pending**, or once at the end of a join. For each kind, the replica remembers the highest counter it discarded, until a position write or log entry with a mark **above** that counter is confirmed. While it is pending, each progress of the mark is a reason to write. One write is not always enough: if attempt 1 is discarded while attempt 0 is still open, the mark stays at 0 and passes 1 only after 0 is resolved. Without this, a late `PUT` of attempt 1 on an idle table would never become final. An idle table without a pending discard causes no writes.
 
@@ -575,7 +603,7 @@ A sweep runs once a day while the table is written to, and for a quiet period of
 
 Loading heads in the background costs one `GET` for each new part and replica. A join does not do it for the whole table, only for parts that queries need. `prewarm_primary_key_cache` and `prewarm_mark_cache` control it, and are on by default for this engine.
 
-**After a merge.** The merged part is a new blob, and cold on every replica. Today this includes the replica that merged, unless the disk **and** the default profile of the server enable write-through. `SharedMergeTree` decides this itself through a table setting: the writer fills its cache while writing, without depending on the profile. For the others, a replica may apply a merge entry late: it keeps reading the sources, warms the merged part, then switches. Meanwhile it reports the entry in `in_use`, so nothing is deleted. This is allowed only if the merge kept every row (no TTL, and no engine that combines rows), only while no later entry consumes the merged part, and for a limited time. A read with a fence (`SYSTEM SYNC REPLICA` or sequential consistency) switches first. It is a later milestone.
+**After a merge.** The merged part is a new blob, and cold on every replica. Today this includes the replica that merged, unless the disk **and** the default profile of the server enable write-through. `SharedMergeTree` decides this itself through a table setting: the writer fills its cache while writing, without depending on the profile. For the others, a replica may apply a merge entry late: it keeps reading the sources, warms the merged part, then switches. Meanwhile it reports the entry in `in_use`, so nothing is deleted. This is allowed only if the merge kept every row (no TTL, and no engine that combines rows), only while no later entry removes the merged part, whether by a merge, a mutation or a drop, and for a limited time. Before it applies such an entry, the replica switches. A read with a fence (`SYSTEM SYNC REPLICA` or sequential consistency) switches first. It is a later milestone.
 
 **Many replicas reading.** `isSharedStorage` lets parallel replicas and distributed index analysis treat all nodes as holding the same data.
 
@@ -741,11 +769,11 @@ Recovery needs some things in the layout from the first format version on, becau
 | C10 | The entries of a move between two tables name each other (`cross`). The multi checks the versions of both `T/recovery` nodes and requires both to be `off`, until `RECOVERY.md` defines the other states. | 7, 20 |
 | C11 | All code that deletes a blob or releases a reference goes through one function. It is the place where recovery adds its last check. The only exception is the undo of a failed upload in the disk transaction: that uid was never sent, and its discard is recorded before the undo runs. | 10 |
 | C12 | `DROP TABLE` releases no reference and deletes nothing in its first multi. Recovery adds its steps directly after that multi. | 7 |
-| C13 | A server that finds a state of `T/recovery` it does not know, or a required feature in `T/format` it does not know, does not clean and does not write. | 14 |
+| C13 | A server that finds a state of `T/recovery` it does not know, or a required feature in `T/format` it does not know, does not clean and does not write. It reports `UNKNOWN_FORMAT_VERSION`, not damaged data, because a newer server may have written it. | 14 |
 
 ## 20. Formats
 
-Text, in the style of the log entries of `ReplicatedMergeTree`: the first line is `format version: 1`, then one `key: value` for each line. Strings are escaped as in `TSV`. Binary values are lower-case hex. An unknown key is an error unless it starts with `x-`; those are kept. This section is version 1. Changes after M2 is merged need a new version.
+Text, in the style of the log entries of `ReplicatedMergeTree`: the first line is `format version: 1`, then one `key: value` for each line. Strings are escaped as in `TSV`. Binary values are lower-case hex. An unknown key is an error unless it starts with `x-`; those are kept as they are. They follow the same rules as all others: fields separated by one tab, each a string escaped as below. So a raw control character such as CR or NUL makes the record invalid, in every line and for every reader. This section is version 1. Changes after M2 is merged need a new version.
 
 **Rules for a parser**
 
@@ -860,7 +888,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 |---|---|
 | `format` | `layout version` (1), repeated `feature` (none in version 1) |
 | `metadata`, `columns` | the text of `ReplicatedMergeTree`, without `format version` |
-| `epochs/<e>` | `replica`, `server` (server UUID), `host`, `supported layout` (1), repeated `supported feature`, `created` |
+| `epochs/<e>` | `replica`, `server` (server UUID), `host`, `supported layout` (this version writes 1), repeated `supported feature`, `created`. A reader accepts every layout from 1 on and every feature here, since they only say what **another** server can do |
 | `epochs/<e>/active` | `server` |
 | `closed_epochs` | repeated `epoch`, empty at first |
 | `closed_epochs/<e>` | `created` |
@@ -877,7 +905,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `cleaning` | repeated `uid`. Uids without a record mean nothing and are dropped at the next write |
 | `recovery` | `generation`, `state`, `position`. In this document only 0, `off` and 0 |
 
-**First values.** `CREATE` writes entry 0. A replica that joins writes `applied: -1`, which means that nothing is applied, and `resolved` with four zeros. After reading the part set it continues from the head it saw, and it writes its position at the end of the join. Counters start at 0, and a mark is the next counter to be given out when nothing is open. `mutations` starts with `next: 0`.
+**First values.** `CREATE` writes entry 0, and `closed_epochs/<author>` for its author (section 7). A replica that joins writes `applied: -1`, which means that nothing is applied, and `resolved` with four zeros. After reading the part set it continues from the head it saw, and it writes its position at the end of the join. Counters start at 0, and a mark is the next counter to be given out when nothing is open. `mutations` starts with `next: 0`.
 
 `refs/<owner>/<referrer>`: `incarnation` and `T` of the referrer, `own blobs` and `own bytes` of the owner, all required. `tables/<incarnation>` and `dropped_tables/<incarnation>`: `T`, `incarnation`, `root id`, `object storage` (type, such as `s3`), `endpoint` (without the bucket), `bucket`, `prefix`, `shards`, all required.
 
