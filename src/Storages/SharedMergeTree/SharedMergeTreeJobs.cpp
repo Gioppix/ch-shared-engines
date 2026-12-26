@@ -5,7 +5,6 @@
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
-#include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 
 
@@ -22,14 +21,14 @@ using namespace SharedMergeTree;
 using Coordination::Error;
 
 SharedMergeTreeJobs::Assignment::Assignment(
-    std::shared_ptr<ZooKeeperWithFaultInjection> client_, String fence_, Coordination::Requests release_)
-    : client(std::move(client_)), fence(std::move(fence_)), release(std::move(release_))
+    std::shared_ptr<zkutil::ZooKeeper> session_, String fence_, Coordination::Requests release_)
+    : session(std::move(session_)), fence(std::move(fence_)), release(std::move(release_))
 {
 }
 
 SharedMergeTreeJobs::Assignment::~Assignment() noexcept
 {
-    if (!owned || client->expired())
+    if (!owned || session->expired())
         return;
 
     /// Also for the second block: to end the session needs memory too.
@@ -38,7 +37,7 @@ SharedMergeTreeJobs::Assignment::~Assignment() noexcept
     {
         auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeJobs::Assignment");
         Coordination::Responses responses;
-        const auto code = client->tryMulti(release, responses);
+        const auto code = session->tryMulti(release, responses);
         /// Either the job is gone already, or the table is, and somebody else can use its path now.
         if (code != Error::ZNONODE && code != Error::ZBADVERSION)
             zkutil::KeeperMultiException::check(code, release, responses);
@@ -51,8 +50,8 @@ SharedMergeTreeJobs::Assignment::~Assignment() noexcept
 
     try
     {
-        if (!client->expired())
-            client->getKeeper()->finalize("Cannot give up a job of SharedMergeTree");
+        if (!session->expired())
+            session->finalize("Cannot give up a job of SharedMergeTree");
     }
     catch (...)
     {
@@ -211,12 +210,15 @@ std::optional<String> SharedMergeTreeJobs::findMistake(const Job & job, const St
 }
 
 std::unique_ptr<SharedMergeTreeJobs::Assignment> SharedMergeTreeJobs::tryAssign(
-    std::shared_ptr<ZooKeeperWithFaultInjection> client,
+    std::shared_ptr<zkutil::ZooKeeper> session,
     const SharedMergeTreeKeeper::JoinedEpoch & joined,
     const PartitionState & state,
     const AttemptID & fence,
     const Job & job) const
 {
+    /// `ZooKeeperWithFaultInjection` has no session after an injected fault.
+    if (!session)
+        throw zkutil::KeeperException::fromMessage(Error::ZSESSIONEXPIRED, "No Keeper session to assign a job");
     if (!fence.isFence() || fence.epoch != joined.epoch || AttemptID::parse(job.uid).epoch != joined.epoch)
         throw Exception(
             ErrorCodes::LOGICAL_ERROR, "Job {} with fence {} does not belong to epoch {}", job.uid, fence.toString(), joined.epoch);
@@ -231,11 +233,11 @@ std::unique_ptr<SharedMergeTreeJobs::Assignment> SharedMergeTreeJobs::tryAssign(
         zkutil::makeCreateRequest(path, serializeRecord(job), zkutil::CreateMode::Ephemeral)};
 
     /// Owned before the request is sent. If the reply is lost and the session goes on, the node can exist.
-    std::unique_ptr<Assignment> assignment(new Assignment(client, path, {table->checkMarker(joined), zkutil::makeRemoveRequest(path, -1)}));
+    std::unique_ptr<Assignment> assignment(new Assignment(session, path, {table->checkMarker(joined), zkutil::makeRemoveRequest(path, -1)}));
     assignment->owned = true;
 
     Coordination::Responses responses;
-    const auto code = client->tryMulti(ops, responses);
+    const auto code = session->tryMulti(ops, responses);
     if (Coordination::isUserError(code))
         assignment->owned = false;
     if (code == Error::ZBADVERSION && zkutil::getFailedOpIndex(code, responses) == 1)

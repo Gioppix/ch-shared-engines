@@ -178,10 +178,10 @@ protected:
     }
 
     std::unique_ptr<SharedMergeTreeJobs::Assignment> assign(
-        Member & member, const SharedMergeTreeMergePredicate & predicate, const Job & job, ZooKeeperWithFaultInjectionPtr with = nullptr)
+        Member & member, const SharedMergeTreeMergePredicate & predicate, const Job & job, zkutil::ZooKeeper::Ptr with = nullptr)
     {
         return jobs.tryAssign(
-            with ? with : client, member.joined, predicate.getPartition("all"), {member.owner.epoch, 'f', member.fences++}, job);
+            with ? with : zk, member.joined, predicate.getPartition("all"), {member.owner.epoch, 'f', member.fences++}, job);
     }
 
     /// Stands in for the commit of a merge, which is not part of this class.
@@ -384,20 +384,6 @@ TEST_F(SharedMergeTreeJobsTest, JobCommittedBeforeItsContentIsRead)
     EXPECT_TRUE(canUse(*predicate, parts[2]));
 }
 
-TEST_F(SharedMergeTreeJobsTest, LostReplyLeavesNoJob)
-{
-    const Strings parts{insert(), insert()};
-    auto predicate = read();
-    auto faulty = std::make_shared<ZooKeeperWithFaultInjection>(zk, 0.0, 1, "test", nullptr);
-    faulty->forceFailureAfterOperation();
-    EXPECT_THROW(assign(first, *predicate, makeJob(first, parts, "all_0_1_1"), faulty), Coordination::Exception);
-    EXPECT_TRUE(listJobs().empty());
-
-    /// The version was raised, so the assignment has to start from new reads.
-    EXPECT_FALSE(assign(first, *predicate, makeJob(first, parts, "all_0_1_1")));
-    EXPECT_TRUE(assign(first, *read(), makeJob(first, parts, "all_0_1_1")));
-}
-
 TEST_F(SharedMergeTreeJobsTest, LostReplyInALivingSessionLeavesNoJob)
 {
     const Strings parts{insert(), insert()};
@@ -406,8 +392,9 @@ TEST_F(SharedMergeTreeJobsTest, LostReplyInALivingSessionLeavesNoJob)
     EXPECT_THROW(assign(first, *predicate, makeJob(first, parts, "all_0_1_1")), Coordination::Exception);
     ASSERT_FALSE(hooked->lose_next_reply);
     EXPECT_TRUE(listJobs().empty());
-    /// The multi was applied: the version is not the one that was read.
+    /// The multi was applied and raised the version, so the assignment has to start from new reads.
     EXPECT_FALSE(assign(first, *predicate, makeJob(first, parts, "all_0_1_1")));
+    EXPECT_TRUE(assign(first, *read(), makeJob(first, parts, "all_0_1_1")));
 }
 
 TEST_F(SharedMergeTreeJobsTest, CleanupDoesNotTouchAnotherOwnerOfThePath)
@@ -427,6 +414,50 @@ TEST_F(SharedMergeTreeJobsTest, CleanupDoesNotTouchAnotherOwnerOfThePath)
     assignment.reset();
     EXPECT_EQ(zk->get(path), "of somebody else");
     EXPECT_FALSE(zk->expired());
+}
+
+TEST_F(SharedMergeTreeJobsTest, InjectedFaultDoesNotTouchAnotherOwnerOfThePath)
+{
+    const Strings parts{insert(), insert()};
+    ZooKeeperWithFaultInjection faulty(zk, 0.0, 1, "test", nullptr);
+    auto assignment = assign(first, *read(), makeJob(first, parts, "all_0_1_1"), faulty.getKeeper());
+    ASSERT_TRUE(assignment);
+    const auto path = assignment->fencePath();
+
+    zk->removeRecursive(table->tablePath());
+    for (const auto & recreated : {table->markerPath(), path})
+    {
+        zk->createAncestors(recreated);
+        zk->create(recreated, "of somebody else", zkutil::CreateMode::Persistent);
+    }
+    faulty.forceFailureBeforeOperation();
+    EXPECT_THROW(faulty.exists(path), Coordination::Exception);
+    EXPECT_EQ(zk->get(path), "of somebody else");
+    assignment.reset();
+    EXPECT_EQ(zk->get(path), "of somebody else");
+}
+
+TEST_F(SharedMergeTreeJobsTest, JobIsGivenUpInItsOwnSession)
+{
+    const Strings parts{insert(), insert()};
+    ZooKeeperWithFaultInjection faulty(zk, 0.0, 1, "test", nullptr);
+    auto assignment = assign(first, *read(), makeJob(first, parts, "all_0_1_1"), faulty.getKeeper());
+    ASSERT_TRUE(assignment);
+    EXPECT_EQ(assignment->getSession(), zk);
+
+    /// The client has lost its session, but the session of the job lives.
+    faulty.forceFailureBeforeOperation();
+    EXPECT_THROW(faulty.exists("/"), Coordination::Exception);
+    ASSERT_FALSE(faulty.getKeeper());
+    EXPECT_EQ(listJobs().size(), 1);
+    assignment.reset();
+    EXPECT_TRUE(listJobs().empty());
+
+    auto predicate = read();
+    EXPECT_THROW(
+        jobs.tryAssign(
+            faulty.getKeeper(), first.joined, predicate->getPartition("all"), {first.owner.epoch, 'f', 100}, makeJob(first, parts, "all_0_1_1")),
+        Coordination::Exception);
 }
 
 TEST_F(SharedMergeTreeJobsTest, FailedCleanupEndsTheSession)

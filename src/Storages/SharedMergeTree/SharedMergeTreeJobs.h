@@ -34,8 +34,8 @@ public:
         CommittingBlocksSet committing_blocks;
     };
 
-    /// An assigned job. The destructor gives it up, unless a commit has taken it over. If that fails, it ends the session
-    /// of the client, because the inputs would stay taken as long as the session lives.
+    /// An assigned job. The destructor gives it up, unless a commit has taken it over. If that fails, it ends the session,
+    /// because the inputs would stay taken as long as the session lives.
     class Assignment
     {
     public:
@@ -44,15 +44,17 @@ public:
         ~Assignment() noexcept;
 
         const String & fencePath() const { return fence; }
+        /// The session that owns the node. A commit of this job has to use the same one.
+        const std::shared_ptr<zkutil::ZooKeeper> & getSession() const { return session; }
 
         /// From now on the caller is responsible for the node, usually as the fence of a commit.
         String handOver();
 
     private:
         friend class SharedMergeTreeJobs;
-        Assignment(std::shared_ptr<ZooKeeperWithFaultInjection> client_, String fence_, Coordination::Requests release_);
+        Assignment(std::shared_ptr<zkutil::ZooKeeper> session_, String fence_, Coordination::Requests release_);
 
-        std::shared_ptr<ZooKeeperWithFaultInjection> client;
+        const std::shared_ptr<zkutil::ZooKeeper> session;
         const String fence;
         const Coordination::Requests release;
         bool owned = false;
@@ -70,8 +72,11 @@ public:
 
     /// Returns nullptr if another job was assigned in the partition after `state` was read. After an exception
     /// nothing stays assigned: the node is removed by its name, or its session ends.
+    ///
+    /// Takes the session itself and not `ZooKeeperWithFaultInjection`. That one remembers ephemeral nodes and removes them
+    /// after an injected fault by their path alone, which can belong to another table by then.
     std::unique_ptr<Assignment> tryAssign(
-        std::shared_ptr<ZooKeeperWithFaultInjection> client,
+        std::shared_ptr<zkutil::ZooKeeper> session,
         const SharedMergeTreeKeeper::JoinedEpoch & joined,
         const PartitionState & state,
         const SharedMergeTree::AttemptID & fence,
