@@ -8,6 +8,8 @@ from io import BytesIO, StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from kazoo.exceptions import NoNodeError
+
 from reconcile import Audit, Bucket, KeeperSnapshot, main
 from records import lines, part_name, read_log, read_manifest, read_part, read_retired, record
 
@@ -27,6 +29,7 @@ PART = (
     f"name: p_1_1_1\nuid: {UID}\nrows: 1\nbytes: 4\nuncompressed bytes: 4\nmetadata version: 0\n"
     f"partition: 00\nchecksum: FAFAFAFAFAFAFAFAFAFAFAFAFAFAFAFA\ncreated: 1\nstorage: packed\nhead: 1\t2\nown blobs: 1\nown bytes: 4\nblob: {BLOB}\t4\tdata.packed\n"
 )
+SCHEMA = b"metadata format version: 1\nmode: 0\nsign column: \nprimary key: a\n"
 
 
 def encode(text):
@@ -418,6 +421,17 @@ class InventoryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed node"):
             snapshot.verify()
 
+        # A cleaner changes the children of a node, but never the node itself.
+        cleaned = KeeperSnapshot(client, ROOT)
+        client.get_children.return_value = (
+            [],
+            SimpleNamespace(czxid=1, mzxid=1, pzxid=1, cversion=0, ephemeralOwner=0),
+        )
+        cleaned.cleaned_children("/t", set.issuperset)
+        client.exists.return_value = SimpleNamespace(czxid=2, mzxid=2, pzxid=2, cversion=0)
+        with self.assertRaisesRegex(ValueError, "changed node"):
+            cleaned.verify()
+
         client.exists.return_value = None
         missing = KeeperSnapshot(client, ROOT)
         self.assertTrue(missing.missing("/t"))
@@ -496,6 +510,8 @@ class AuditTest(unittest.TestCase):
             "/t/block_numbers/p": "base: 0\n",
             "/t/jobs/p": b"",
             "/t/cleaning": "",
+            "/t/metadata": SCHEMA,
+            "/t/mutations": "next: 0\n",
             "/t/closed_epochs": "",
             "/t/format": "layout version: 1\n",
             "/t/recovery": "generation: 0\nstate: off\nposition: 0\n",
@@ -526,6 +542,8 @@ class AuditTest(unittest.TestCase):
         inverted=None,
         rewritten=None,
         creation_ids=None,
+        gone=(),
+        meanwhile=None,
     ):
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
         stat = SimpleNamespace(
@@ -534,13 +552,19 @@ class AuditTest(unittest.TestCase):
         ephemeral = SimpleNamespace(**(vars(stat) | {"ephemeralOwner": 1234}))
         later = SimpleNamespace(**(vars(stat) | {"czxid": 2, "mzxid": 2}))
 
+        # These nodes go after their parent was listed. `meanwhile` changes the nodes before the final check.
+        gone = set(gone)
+
         def exists(path):
+            if path in gone:
+                return None
             if path == "/t" and path not in self.nodes and not any(k.startswith("/t/") for k in self.nodes):
                 return None
             if (path.endswith("/format") or "/dropping-" in path or "/table-" in path) and path not in self.nodes:
                 return None
             job = path.startswith("/t/jobs/") and path.count("/") == 4
-            if (path.endswith("/active") or path.startswith("/root/creating/") or job) != (path == inverted):
+            ephemeral_path = path.endswith(("/active", "/cleaner")) or path.startswith("/root/creating/")
+            if (ephemeral_path or job) != (path == inverted):
                 return ephemeral
             if path == rewritten:
                 return SimpleNamespace(**(vars(stat) | {"mzxid": 2}))
@@ -553,23 +577,32 @@ class AuditTest(unittest.TestCase):
                 return SimpleNamespace(**(vars(stat) | {"czxid": 0, "mzxid": 0}))
             return later if path == late_join else stat
 
+        def get(path):
+            if path in gone or path not in self.nodes:
+                raise NoNodeError
+            data = self.nodes[path]
+            return data if isinstance(data, bytes) else encode(data), exists(path)
+
+        def get_children(path, include_data=False):
+            names = [key.rsplit("/", 1)[1] for key in self.nodes if key.rsplit("/", 1)[0] == path]
+            return (names, exists(path)) if include_data else names
+
+        def inventory():
+            if meanwhile and bucket.inventory.call_count == 2:
+                before = set(self.nodes)
+                meanwhile()
+                gone.update(before - self.nodes.keys())
+            return {k: (len(v), modified, "etag") for k, v in self.objects.items()}, uploads
+
         client = Mock()
-        client.get.side_effect = lambda path: (
-            self.nodes[path] if isinstance(self.nodes[path], bytes) else encode(self.nodes[path]),
-            exists(path),
-        )
-        client.get_children.side_effect = lambda path, include_data: (
-            [key.rsplit("/", 1)[1] for key in self.nodes if key.rsplit("/", 1)[0] == path],
-            exists(path),
-        )
+        client.get.side_effect = get
+        client.get_children.side_effect = get_children
         client.exists.side_effect = exists
         bucket = Mock(bucket="b")
         bucket.read.side_effect = lambda key, size=None: self.objects[key][:size]
         modified = now - timedelta(seconds=object_age)
         uploads = {(upload, "pending"): modified} if upload else {}
-        bucket.inventory.return_value = ({k: (len(v), modified, "etag") for k, v in self.objects.items()}, uploads)
-        if changed:
-            bucket.inventory.side_effect = [bucket.inventory.return_value, ({}, {})]
+        bucket.inventory.side_effect = [inventory(), ({}, {})] if changed else inventory
         audit = Audit(
             KeeperSnapshot(client, ROOT), bucket, {"test"}, "", gc_seconds, allow_waiting, expect_retained_drops
         )
@@ -641,6 +674,123 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "token"):
             self.audit()
 
+    def test_token_of_a_lost_part(self):
+        token = "/t/deduplication_hashes/p-1"
+        newer = "/t/log/log-0000000003"
+        self.nodes[token] = f"name: p_0_0_0\nuid: {EPOCH}-i2\nblock: 0\n"
+        self.nodes[newer] = self.nodes.pop("/t/log/log-0000000001")
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 2\nresolved: 3\t0\t0\t0\n"
+        lost = 1, "no part or void for token blocks [0] in /t/p"
+        self.assertEqual(self.audit(late_join=newer), lost)
+        for schema, expected in (
+            (SCHEMA + b"ttl: d + toIntervalDay(1)\n", (0, "")),
+            (SCHEMA + b"is_deleted column: b\n", (0, "")),
+            (SCHEMA + b"constraints: ttl\ncolumns to sum: a\n", lost),
+            *((SCHEMA.replace(b"mode: 0", f"mode: {mode}".encode()), (0, "")) for mode in (1, 2, 7)),
+            *((SCHEMA.replace(b"mode: 0", f"mode: {mode}".encode()), lost) for mode in (3, 5, 6, 8)),
+        ):
+            with self.subTest(schema=schema), patch.dict(self.nodes, {"/t/metadata": schema}):
+                self.assertEqual(self.audit(late_join=newer), expected)
+        # An unknown schema must not switch the check off without a word.
+        for schema in (
+            SCHEMA + b"unknown: 1\n",
+            SCHEMA.replace(b"mode: 0", b"mode: 4"),
+            SCHEMA.replace(b"mode: 0\n", b""),
+            SCHEMA.replace(b"version: 1", b"version: 2"),
+        ):
+            with (
+                self.subTest(schema=schema),
+                patch.dict(self.nodes, {"/t/metadata": schema}),
+                self.assertRaisesRegex(ValueError, "unknown schema"),
+            ):
+                self.audit(late_join=newer)
+        # A former TTL or a lightweight delete can explain it too.
+        for path in ("/t/metadata", "/t/mutations"):
+            with self.subTest(path=path):
+                self.assertEqual(self.audit(late_join=newer, rewritten=path), (0, ""))
+        with patch.dict(self.nodes, {"/t/block_numbers/patch-a-p": "base: 0\n", "/t/jobs/patch-a-p": b""}):
+            self.assertEqual(self.audit(late_join=newer), (0, ""))
+        self.nodes["/t/block_numbers/p"] += "void: 0\t0\n"
+        self.assertEqual(self.audit(late_join=newer), (0, ""))
+
+    def test_token_inside_a_merged_part(self):
+        token = "/t/deduplication_hashes/t"
+        head = "/t/log/log-0000000005"
+        self.nodes.pop("/t/log/log-0000000001")
+        self.nodes.pop("/t/parts/p_1_1_1")
+        self.nodes[head] = (
+            f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f5\nresolved: 2\t0\t1\t0\nreplica: r\ncreated: 1\n"
+        )
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 4\nresolved: 2\t0\t1\t0\n"
+        uid = EPOCH + "-m0"
+        key = BLOB.replace("i0", "m0")
+        self.objects[key] = self.objects.pop(BLOB)
+        path = "/t/parts/p_0_2_1"
+        self.nodes[path] = PART.replace(UID, uid).replace(BLOB, key).replace("name: p_1_1_1", "name: p_0_2_1")
+        ids = {token: 1, path: 2, head: 5}
+        for block, expected in ((1, (0, "")), (3, (1, "no part or void for token blocks [3] in /t/p"))):
+            self.nodes[token] = f"name: p_{block}_{block}_0\nuid: {UID}\nblock: {block}\n"
+            self.assertEqual(self.audit(creation_ids=ids), expected)
+
+    def test_lease(self):
+        lease = "/t/cleaner"
+        self.nodes[f"/t/closed_epochs/{CREATOR}"] = "created: 1\n"
+        for holder in (EPOCH, CREATOR):
+            self.nodes[lease] = f"epoch: {holder}\n"
+            self.assertEqual(self.audit(), (0, ""))
+            self.assertEqual(self.audit(gone=[lease]), (0, ""))
+        with self.assertRaisesRegex(ValueError, "wrong Keeper lifetime"):
+            self.audit(inverted=lease)
+        for invalid in ("", f"epoch: {'e' * 32}\n", "epoch: 1\n", f"epoch: {EPOCH}\nuid: {UID}\n"):
+            with (
+                self.subTest(invalid=invalid),
+                patch.dict(self.nodes, {lease: invalid}),
+                self.assertRaises(ValueError),
+            ):
+                self.audit()
+        # Another replica can clean at the end, or nobody. Nothing else may come or go.
+        with patch.dict(self.nodes):
+            self.assertEqual(self.audit(meanwhile=lambda: self.nodes.pop(lease)), (0, ""))
+            for holder, options, error in (
+                (EPOCH, {}, None),
+                (EPOCH, {"inverted": lease}, "wrong Keeper lifetime"),
+                ("e" * 32, {}, "unknown cleaner"),
+            ):
+                self.nodes.pop(lease, None)
+
+                def arrive(holder=holder):
+                    self.nodes[lease] = f"epoch: {holder}\n"
+
+                with self.subTest(holder=holder, options=options):
+                    if error is None:
+                        self.assertEqual(self.audit(meanwhile=arrive), (0, ""))
+                    else:
+                        with self.assertRaisesRegex(ValueError, error):
+                            self.audit(meanwhile=arrive, **options)
+        for change in (
+            lambda: self.nodes.update({"/t/other": ""}),
+            lambda: self.nodes.pop("/t/unread"),
+        ):
+            with (
+                patch.dict(self.nodes, {"/t/unread": ""}),
+                self.assertRaisesRegex(ValueError, "changed children"),
+            ):
+                self.audit(meanwhile=change)
+
+    def test_removed_tokens(self):
+        folder = "/t/deduplication_hashes"
+        first, second = f"{folder}/p-1", f"{folder}/p-2"
+        self.nodes["/t/log/log-0000000001"] += "token: p-1\ntoken: p-2\n"
+        self.nodes[first] = self.nodes[second] = f"name: p_1_1_1\nuid: {UID}\nblock: 1\n"
+        self.assertEqual(self.audit(gone=[first]), (0, ""))
+        with patch.dict(self.nodes):
+            self.assertEqual(self.audit(meanwhile=lambda: self.nodes.pop(first)), (0, ""))
+        with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, "changed children"):
+            self.audit(meanwhile=lambda: self.nodes.update({f"{folder}/p-3": self.nodes[first]}))
+        # Only a token may go. A part that goes is still a change.
+        with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, "node disappeared"):
+            self.audit(meanwhile=lambda: self.nodes.pop("/t/parts/p_1_1_1"))
+
     def test_trimmed_insert(self):
         log = "/t/log/log-0000000001"
         token = "/t/deduplication_hashes/p-1"
@@ -688,6 +838,7 @@ class AuditTest(unittest.TestCase):
         )
         self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 2\napplied: 5\nresolved: 3\t0\t0\t0\n"
         self.nodes[token] = f"name: p_2_2_0\nuid: {EPOCH}-i2\nblock: 2\n"
+        self.nodes["/t/block_numbers/p"] += "void: 2\t2\n"
         with self.assertRaisesRegex(ValueError, "token"):
             self.audit()
         with self.assertRaisesRegex(ValueError, "token"):
@@ -727,6 +878,7 @@ class AuditTest(unittest.TestCase):
         first = "/t/deduplication_hashes/p-1"
         second = "/t/deduplication_hashes/p-2"
         self.nodes[first] = self.nodes[second] = f"name: p_0_0_0\nuid: {EPOCH}-i2\nblock: 0\n"
+        self.nodes["/t/block_numbers/p"] += "void: 0\t0\n"
         start = "/t/log/log-0000000003"
         end = "/t/log/log-0000000004"
         self.nodes[start] = self.nodes.pop("/t/log/log-0000000001")
@@ -752,6 +904,7 @@ class AuditTest(unittest.TestCase):
         four = "/t/log/log-0000000004"
         self.nodes[first] = f"name: p_2_2_0\nuid: {EPOCH}-i2\nblock: 2\n"
         self.nodes[second] = f"name: p_3_3_0\nuid: {EPOCH}-i3\nblock: 3\n"
+        self.nodes["/t/block_numbers/p"] += "void: 2\t3\n"
         self.nodes[three] = (
             f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f4\nresolved: 4\t0\t0\t0\nreplica: r\ncreated: 1\n"
         )
@@ -807,6 +960,7 @@ class AuditTest(unittest.TestCase):
         four = "/t/log/log-0000000004"
         token = "/t/deduplication_hashes/t"
         old = "e" * 32
+        self.nodes["/t/block_numbers/p"] += "void: 2\t2\n"
         self.nodes[zero] = CREATE
         self.nodes[f"/t/closed_epochs/{CREATOR}"] = "created: 1\n"
         self.nodes[f"/t/closed_epochs/{old}"] = "created: 1\n"
@@ -1447,6 +1601,8 @@ class AuditTest(unittest.TestCase):
         self.nodes["/t/format"] = b""
         self.assertIn("format without", self.audit(creation_ids=ids)[1])
         self.nodes[f"/t/table-{EPOCH}"] = b""
+        # The new table can have a cleaner whose epoch the old one never had.
+        self.nodes["/t/cleaner"] = f"epoch: {'e' * 32}\n"
         self.assertEqual(self.audit(creation_ids=ids), (0, ""))
         self.assertIn("another registration", self.output.getvalue())
         with patch.dict(self.nodes, {f"/t/dropping-{CREATOR}": b""}):

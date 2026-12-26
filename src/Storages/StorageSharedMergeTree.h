@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
@@ -106,6 +107,7 @@ public:
 
     /// For `SYSTEM STOP MERGES`.
     ActionLock getActionLock(StorageActionBlockType action_type) override;
+    void onActionLockRemove(StorageActionBlockType action_type) override;
 
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;
@@ -149,6 +151,7 @@ public:
     bool dropReplica(const String & replica, const QueryStatusPtr & query_status);
 
 private:
+    friend class SharedMergeTreeCleaner;
     friend class SharedMergeTreeMergeTask;
     friend class SharedMergeTreePartsUpdater;
     friend class SharedMergeTreeSink;
@@ -250,6 +253,8 @@ private:
     std::mutex shutdown_mutex;
     std::atomic<bool> shutdown_called = false;
 
+    /// Declared first: the updater tells it about new deduplication tokens.
+    std::unique_ptr<SharedMergeTreeCleaner> cleaner;
     std::unique_ptr<SharedMergeTreePartsUpdater> updater;
     /// Declared last: its task calls the updater and `checkTable`.
     std::unique_ptr<SharedMergeTreeSession> session;

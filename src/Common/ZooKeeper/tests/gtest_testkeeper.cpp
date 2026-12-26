@@ -507,6 +507,24 @@ TEST(TestKeeperTest, FinalizeExpiresListWatches)
         EXPECT_EQ(counters[i]->load(), 1u) << "watch " << i;
 }
 
+TEST(TestKeeperTest, EphemeralNodeBelongsToSession)
+{
+    auto keeper = makeKeeper();
+    create(keeper, "/ephemeral", "", /* is_ephemeral */ true);
+    create(keeper, "/persistent", "", /* is_ephemeral */ false);
+
+    auto owner = [&](const String & path)
+    {
+        std::promise<ExistsResponse> sink;
+        auto future = sink.get_future();
+        keeper.exists(path, [&](const auto & response) { sink.set_value(response); }, {});
+        return future.get().stat.ephemeralOwner;
+    };
+    EXPECT_NE(keeper.getSessionID(), 0);
+    EXPECT_EQ(owner("/ephemeral"), keeper.getSessionID());
+    EXPECT_EQ(owner("/persistent"), 0);
+}
+
 TEST(TestKeeperTest, NoOpWritesTriggerNoWatches)
 {
     TestKeeper keeper = makeKeeper();
