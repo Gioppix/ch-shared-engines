@@ -8,6 +8,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/../shell_config.sh
 
 # What happens to a merge if its commit fails, if its outcome is unknown, or if it cannot be committed any more.
+# The tables are not dropped at the end: the merge gate checks after the test that no discarded part has left objects behind.
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
 
@@ -118,6 +119,3 @@ finish_paused_merge
 show 5
 sql "OPTIMIZE TABLE r2 PARTITION 5 SETTINGS optimize_throw_if_noop = 1"
 show 5
-
-sql "DROP TABLE r1 SYNC"
-sql "DROP TABLE r2 SYNC"

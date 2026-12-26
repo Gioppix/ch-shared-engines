@@ -3,8 +3,10 @@
 
 -- `OPTIMIZE` of a `SharedMergeTree` merges the parts for all replicas.
 
-DROP TABLE IF EXISTS r1 SYNC;
-DROP TABLE IF EXISTS r2 SYNC;
+-- The tables are not dropped at the end: the merge gate compares them with the object storage after the test.
+
+-- With this setting, an insert would create parts of the level 1.
+SET optimize_on_insert = 0;
 
 CREATE TABLE r1 (p UInt8, k UInt64, v String) ENGINE = SharedReplacingMergeTree('/clickhouse/tables/{database}/t', '1')
 PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache';
@@ -52,6 +54,3 @@ CHECK TABLE r2 SETTINGS check_query_single_value_result = 1;
 SELECT 'not supported yet';
 OPTIMIZE TABLE r1 FINAL; -- { serverError NOT_IMPLEMENTED }
 OPTIMIZE TABLE r1 DEDUPLICATE; -- { serverError NOT_IMPLEMENTED }
-
-DROP TABLE r1 SYNC;
-DROP TABLE r2 SYNC;
