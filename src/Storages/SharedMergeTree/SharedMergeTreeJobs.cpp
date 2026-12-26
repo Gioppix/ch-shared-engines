@@ -5,6 +5,7 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Storages/MergeTree/MergeTreePartInfo.h>
 
 
 namespace DB
@@ -158,6 +159,40 @@ VectorWithMemoryTracking<SharedMergeTreeJobs::PartitionState> SharedMergeTreeJob
     return result;
 }
 
+std::optional<String> SharedMergeTreeJobs::findMistake(const Job & job, const String & partition)
+{
+    static constexpr auto format_version = MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING;
+
+    if (job.inputs.empty())
+        return "it has no inputs";
+
+    const auto target = MergeTreePartInfo::fromPartName(job.target, format_version);
+    if (target.getPartitionId() != partition)
+        return "its target is in another partition";
+
+    VectorWithMemoryTracking<MergeTreePartInfo> inputs;
+    inputs.reserve(job.inputs.size());
+    for (const auto & name : job.inputs)
+    {
+        const auto & input = inputs.emplace_back(MergeTreePartInfo::fromPartName(name, format_version));
+        if (input.getPartitionId() != partition)
+            return "input " + name + " is in another partition";
+        if (inputs.size() > 1 && inputs[inputs.size() - 2].max_block >= input.min_block)
+            return "input " + name + " is not above the previous one";
+        if (job.type == "merge" && (input.level >= target.level || input.mutation > target.mutation))
+            return "input " + name + " has a higher version than the target";
+    }
+
+    if (inputs.front().min_block != target.min_block || inputs.back().max_block != target.max_block)
+        return "its target does not cover exactly the blocks of the inputs";
+
+    if (job.type == "mutate"
+        && (inputs.size() != 1 || inputs.front().level != target.level || inputs.front().mutation >= target.mutation))
+        return "its target is not a mutation of one input";
+
+    return {};
+}
+
 std::unique_ptr<SharedMergeTreeJobs::Assignment> SharedMergeTreeJobs::tryAssign(
     std::shared_ptr<ZooKeeperWithFaultInjection> client,
     const SharedMergeTreeKeeper::JoinedEpoch & joined,
@@ -168,6 +203,8 @@ std::unique_ptr<SharedMergeTreeJobs::Assignment> SharedMergeTreeJobs::tryAssign(
     if (!fence.isFence() || fence.epoch != joined.epoch || AttemptID::parse(job.uid).epoch != joined.epoch)
         throw Exception(
             ErrorCodes::LOGICAL_ERROR, "Job {} with fence {} does not belong to epoch {}", job.uid, fence.toString(), joined.epoch);
+    if (auto mistake = findMistake(job, state.partition))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Job {} for part {} is wrong: {}", job.uid, job.target, *mistake);
 
     const auto jobs_path = table->jobsPath(state.partition);
     const auto path = jobs_path + "/" + fence.toString();

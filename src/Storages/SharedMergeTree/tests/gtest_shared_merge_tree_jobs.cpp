@@ -360,6 +360,35 @@ TEST_F(SharedMergeTreeJobsTest, LostReplyLeavesNoJob)
     EXPECT_TRUE(assign(first, *read(), makeJob(first, parts, "all_0_1_1")));
 }
 
+TEST_F(SharedMergeTreeJobsTest, JobsThatMustNotBeWritten)
+{
+    auto is_valid = [&](const String & type, const Strings & inputs, const String & target)
+    {
+        auto job = makeJob(first, inputs, target);
+        job.type = type;
+        return !SharedMergeTreeJobs::findMistake(job, "all");
+    };
+
+    EXPECT_TRUE(is_valid("merge", {"all_1_1_0", "all_3_4_1"}, "all_1_4_2"));
+    EXPECT_TRUE(is_valid("merge", {"all_1_4_2"}, "all_1_4_3"));
+    EXPECT_TRUE(is_valid("merge", {"all_1_1_0_7", "all_8_8_0"}, "all_1_8_1_7"));
+    EXPECT_TRUE(is_valid("mutate", {"all_1_4_2"}, "all_1_4_2_7"));
+    EXPECT_TRUE(is_valid("mutate", {"all_1_4_2_7"}, "all_1_4_2_9"));
+
+    EXPECT_FALSE(is_valid("merge", {}, "all_1_4_2"));
+    EXPECT_FALSE(is_valid("merge", {"other_1_1_0", "other_2_2_0"}, "other_1_2_1"));
+    EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "other_2_2_0"}, "all_1_2_1"));
+    EXPECT_FALSE(is_valid("merge", {"all_2_2_0", "all_1_1_0"}, "all_1_2_1"));
+    EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "all_1_1_0", "all_2_2_0"}, "all_1_2_1"));
+    EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "all_2_2_0"}, "all_0_2_1"));
+    EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "all_2_2_0"}, "all_1_3_1"));
+    EXPECT_FALSE(is_valid("merge", {"all_1_1_0", "all_2_3_1"}, "all_1_3_1"));
+    EXPECT_FALSE(is_valid("merge", {"all_1_1_0_7", "all_8_8_0"}, "all_1_8_1"));
+    EXPECT_FALSE(is_valid("mutate", {"all_1_4_2"}, "all_1_4_3_7"));
+    EXPECT_FALSE(is_valid("mutate", {"all_1_4_2_7"}, "all_1_4_2_7"));
+    EXPECT_FALSE(is_valid("mutate", {"all_1_1_0", "all_2_2_0"}, "all_1_2_0_7"));
+}
+
 TEST_F(SharedMergeTreeJobsTest, HandedOverJobStays)
 {
     const Strings parts{insert(), insert()};
