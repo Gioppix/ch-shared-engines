@@ -78,6 +78,43 @@ void persistent(Requests & ops, const String & path, const String & data = {})
     ops.emplace_back(makeCreateRequest(path, data, zkutil::CreateMode::Persistent));
 }
 
+void checkPathComponents(std::string_view path)
+{
+    checkKeeperPath(path);
+    while (!path.empty())
+    {
+        path.remove_prefix(1);
+        const auto component = path.substr(0, path.find('/'));
+        if (component == "format" || component.starts_with("table-") || component.starts_with("dropping-")
+            || component.starts_with("recovering-") || component.starts_with("abandoning-"))
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Reserved SharedMergeTree path component '{}'", component);
+        path.remove_prefix(component.size());
+    }
+}
+
+void prepareAncestors(Requests & ops, const String & path)
+{
+    /// Creating an ancestor separately can add a child to a table that has
+    /// appeared since the last read. Claim the entire path in one multi.
+    for (auto pos = path.find('/', 1); pos != String::npos; pos = path.find('/', pos + 1))
+    {
+        auto parent = path.substr(0, pos);
+        ops.emplace_back(makeCheckRequest(parent + "/format", -1, true));
+        ops.emplace_back(makeCreateRequest(parent, "", zkutil::CreateMode::Persistent, true));
+    }
+}
+
+void checkCreateResult(Error code, const Requests & ops, const Responses & responses)
+{
+    if (code == Error::ZNODEEXISTS)
+    {
+        const auto & op = ops.at(zkutil::getFailedOpIndex(code, responses));
+        if (const auto * check = dynamic_cast<const Coordination::CheckRequest *>(op.get()); check && check->not_exists)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot create a SharedMergeTree path below {}", zkutil::parentZooKeeperPath(check->path));
+    }
+    zkutil::KeeperMultiException::check(code, ops, responses);
+}
+
 void appendLog(Requests & ops, const String & table, const String & data)
 {
     ops.emplace_back(makeCreateRequest(joinZooKeeperPath(table, "log/log-"), data, zkutil::CreateMode::PersistentSequential));
@@ -203,6 +240,10 @@ SharedMergeTreeKeeper::SharedMergeTreeKeeper(TableMarker marker_, RegistryEntry 
     /// Validate even locally constructed identities before deriving paths from them.
     serializeRecord(marker);
     serializeRecord(registry);
+    checkPathComponents(marker.root);
+    checkPathComponents(tablePath());
+    if (tablePath() == marker.root || tablePath().starts_with(marker.root + "/") || marker.root.starts_with(tablePath() + "/"))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "SharedMergeTree table path {} overlaps root {}", tablePath(), marker.root);
     if (marker.incarnation != registry.incarnation || marker.root_id != registry.root_id || marker.shards != registry.shards)
         throw Exception(ErrorCodes::METADATA_MISMATCH, "SharedMergeTree marker and registry disagree for {}", registry.table_path);
 }
@@ -285,34 +326,58 @@ Int64 SharedMergeTreeKeeper::parseLogName(std::string_view name)
 RootID SharedMergeTreeKeeper::initializeRoot(zkutil::ZooKeeper & keeper, const String & root, const String & candidate_id)
 {
     checkFeatures(keeper);
-    checkKeeperPath(root);
+    checkPathComponents(root);
     RootID candidate{candidate_id, {}};
     const auto path = joinZooKeeperPath(root, "id");
     Requests ops;
+    prepareAncestors(ops, root);
+    const auto root_index = ops.size();
     persistent(ops, root);
     persistent(ops, path, serializeRecord(candidate));
     for (const auto * dir : {"tables", "dropped", "refs"})
         persistent(ops, joinZooKeeperPath(root, dir));
 
-    keeper.createAncestors(root);
     Responses responses;
     auto code = keeper.tryMulti(ops, responses);
-    if (code == Error::ZNODEEXISTS && zkutil::getFailedOpIndex(code, responses) == 0)
+    if (code == Error::ZNODEEXISTS && zkutil::getFailedOpIndex(code, responses) == root_index)
         return parseRecord<RootID>(keeper.get(path));
-    zkutil::KeeperMultiException::check(code, ops, responses);
+    checkCreateResult(code, ops, responses);
     return candidate;
 }
 
 void SharedMergeTreeKeeper::createTable(zkutil::ZooKeeper & keeper, const LogEntry & create) const
 {
+    auto ops = prepareCreate(keeper, create);
+    Responses responses;
+    auto code = keeper.tryMulti(ops, responses);
+    checkCreateResult(code, ops, responses);
+}
+
+Requests SharedMergeTreeKeeper::prepareCreate(zkutil::ZooKeeper & keeper, const LogEntry & create) const
+{
     checkFeatures(keeper);
-    if (parseRecord<RootID>(keeper.get(marker.root + "/id")).root_id != marker.root_id)
+    Coordination::Stat root_stat;
+    const auto id_path = marker.root + "/id";
+    if (parseRecord<RootID>(keeper.get(id_path, &root_stat)).root_id != marker.root_id)
         throw Exception(ErrorCodes::METADATA_MISMATCH, "Wrong SharedMergeTree root id for {}", tablePath());
     if (create.type != "create" || create.metadata_version != 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected a create entry at metadata version zero");
     auto data = serializeRecord(create);
-    Requests ops;
-    persistent(ops, tablePath());
+    Requests ops{checkIdentity(id_path, root_stat.czxid, root_stat.version)};
+    prepareAncestors(ops, tablePath());
+    Coordination::Stat stat;
+    if (keeper.exists(tablePath(), &stat))
+    {
+        if (stat.ephemeralOwner || stat.dataLength != 0)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an empty persistent node at {}", tablePath());
+        if (stat.numChildren)
+            throw Coordination::Exception::fromPath(Error::ZNODEEXISTS, tablePath());
+        ops.emplace_back(makeCheckRequest(tablePath(), -1, false, Coordination::Stat{
+            .czxid = stat.czxid, .mzxid = -1, .ctime = -1, .mtime = -1, .version = stat.version, .cversion = stat.cversion,
+            .aversion = -1, .ephemeralOwner = 0, .dataLength = 0, .numChildren = 0, .pzxid = -1}));
+    }
+    else
+        persistent(ops, tablePath());
     persistent(ops, markerPath(), serializeRecord(marker));
     persistent(ops, tablePath() + "/format", serializeRecord(Format{}));
     persistent(ops, metadataPath(), *create.metadata);
@@ -325,8 +390,7 @@ void SharedMergeTreeKeeper::createTable(zkutil::ZooKeeper & keeper, const LogEnt
     persistent(ops, tablePath() + "/recovery", serializeRecord(Recovery{}));
     persistent(ops, joinZooKeeperPath(marker.root, "tables", marker.incarnation), serializeRecord(registry));
     appendLog(ops, tablePath(), data);
-    keeper.createAncestors(tablePath());
-    keeper.multi(ops);
+    return ops;
 }
 
 struct SharedMergeTreeKeeper::TableState

@@ -41,6 +41,7 @@ public:
     SharedMergeTreeKeeper(SharedMergeTree::TableMarker marker_, SharedMergeTree::RegistryEntry registry_);
 
     static SharedMergeTree::RootID initializeRoot(zkutil::ZooKeeper & keeper, const String & root, const String & candidate_id);
+    Coordination::Requests prepareCreate(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create) const;
     void createTable(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create) const;
     String newEpoch(const UUID & random = UUIDHelpers::generateV4()) const;
 
