@@ -307,31 +307,29 @@ A backup holds its parts in memory on the replica that reads them, and that repl
 
 ### `DROP TABLE`
 
-`DROP TABLE` has two parts: every replica leaves, and the last one also drops the table. It first waits until no local query uses the table and no attempt is open.
+`DROP TABLE` on a replica first waits until no local query uses the table and no attempt is open. Then it leaves the table. The last replica leaves **and drops the table in the same multi**. There is never a table that a second step would still have to drop, so nothing can be repeated late against replicas that joined meanwhile.
 
-**Leaving.** One multi:
+1. **Read** `replicas` with its children and `cversion`, and `replicas/<replica>`. Decide whose name it is, see below.
+2. **Other replicas exist.** One multi: check `table-<incarnation>`, compare the `cversion` of `replicas` with `CheckStat`, close the own epoch (remove `active`, `position` and `epochs/<e>`, create `closed_epochs/<e>`, append a `close epoch` entry), and remove `replicas/<replica>`.
+3. **No other replica exists.** One multi: the same without the comparison, and in addition everything from step 1 of "the table itself is dropped" below. It removes the nodes `replicas` and `epochs`, which Keeper refuses if a join has added a child.
+4. If the multi fails because something changed, start again at 1.
 
-1. check `table-<incarnation>`,
-2. remove `active`, `position` and `epochs/<e>`, create `closed_epochs/<e>`, append a `close epoch` entry,
-3. remove `replicas/<replica>`.
+If two replicas leave at the same time, one of them changes `cversion`, the other fails, reads again and finds that it is the last one. The node `replicas` exists as long as the incarnation, so its `cversion` never starts again.
 
-**Whose name is it?** `replicas/<replica>` always names the **last** epoch of this name, open or closed, with its server and the UUID of the table there. Closing an epoch does not change it, only a join does. A replica that wants to leave reads the node first:
+**Whose name is it?** `replicas/<replica>` always names the **last** epoch of this name, open or closed, with its server and the UUID of the table there. Closing an epoch does not change it, only a join does.
 
-- **It names the own epoch.** If that is open, the multi above removes it. `epochs/<e>` never recurs, and while it is open the node names it, so no further guard is needed. If it is closed already, for example by a cleaner, the multi only checks `table-<incarnation>`, compares `czxid` and `version` of the node with `CheckStat`, and removes it. If the comparison fails, read again.
-- **It names another epoch.** Somebody else has joined under this name since, even if that epoch is closed by now. Only the local table is dropped, and nothing in Keeper is touched.
-- **It does not exist.** The replica has left already, for example before a crash. Go on with the next part.
+- **It names the own epoch.** Go on. If the epoch is closed already, for example by a cleaner, the multi leaves out closing it, and compares `czxid` and `version` of `replicas/<replica>` with `CheckStat` instead.
+- **It names another epoch, or does not exist.** Somebody else has joined under this name since, or the name was removed, or this replica has left before a crash. Only the local table is dropped, and nothing in Keeper is touched. A name that is missing gives no right to drop the table.
 
-After a restart in the middle of a `DROP TABLE`, the process does not know its earlier epoch. Then the epoch in the node is the own one if server **and** table UUID are the own ones. The UUID is needed because a new table can use the same path and name on the same server while the old one still waits to be dropped.
+After a restart in the middle of a `DROP TABLE`, the process does not know its earlier epoch. Then the epoch in the node is the own one if server **and** table UUID are the own ones. The UUID is needed because a new table can use the same path and name on the same server while the old one still waits to be dropped. A UUID of zeros, as in an `Ordinary` database, proves nothing and never counts as equal.
 
-Leaving takes nothing from other replicas, so it needs no comparison with them. The version of `epochs` is raised only by joins.
+**`SYSTEM DROP REPLICA`** for a replica that is gone removes its name with step 2, also if it is the only one, and refuses if its `active` exists. It never drops the table. A table without replicas can still be joined, and is dropped by joining it and then dropping it. Losing or removing compute nodes, even all of them, never drops a table.
 
-**Is this the last replica?** Nobody has to count. After leaving, the replica simply tries the first multi below. It removes `replicas` and `epochs`, and Keeper refuses that while either has a child. So a join that came first wins, and a join that comes later fails because its parent nodes are gone. If two replicas leave at the same time, both try, and exactly one succeeds. The other finds that `table-<incarnation>` is gone and is done. After a crash between the two parts, the repeated `DROP TABLE` tries again. Until then the table exists without replicas and can still be joined.
+**Closing the epoch of somebody else** (`SYSTEM DROP REPLICA`, a join that takes over a name, a cleaner) never removes `active`. If the owner has reconnected in the meantime, `epochs/<e>` has the child `active` again, and Keeper refuses to remove it. So a replica that is alive always wins. Only a replica that closes its own epoch removes its own `active`.
 
-**`SYSTEM DROP REPLICA`** for a replica that is gone does only the first part, with the epoch named in `replicas/<replica>`, and refuses if its `active` exists. It compares the node with `CheckStat` as well, so a join in between wins. It never tries the second part. Losing or removing compute nodes, even all of them, never drops a table.
+**The table itself is dropped:**
 
-If no replica is left, the table itself is dropped:
-
-1. **One multi** removes the nodes `replicas` and `epochs`, which fails if either still has children, replaces `table-<incarnation>` with `dropping-<incarnation>`, and moves `<root>/tables/<incarnation>` to `<root>/dropped/<incarnation>`. From here on no replica can join, since a join creates nodes under both. No epoch is open, not even one of an earlier process that lost its connection, and no other table can clone a part.
+1. **The multi of the last replica** also removes the nodes `replicas` and `epochs`, replaces `table-<incarnation>` with `dropping-<incarnation>`, and moves `<root>/tables/<incarnation>` to `<root>/dropped/<incarnation>`. From here on no replica can join, since a join creates nodes under both. No epoch is open, not even one of an earlier process that lost its connection, and no other table can clone a part.
 2. **Release references to other tables.** For each record in `parts`, `detached`, `retired` and the log: one multi removes `refs/<d>/<uid>` for its `deps` together with the record. Many records share a multi. This is safe at once, because no epoch is open that could read them.
 3. **Remove the rest of `T`.** The last multi removes `dropping-<incarnation>` and `T`. Until then `CREATE` at the same path waits. `DROP TABLE ... SYNC` returns after this step.
 4. **Delete blobs in the background**, from `<root>/dropped/<incarnation>` alone: `LIST` the prefix of the incarnation and delete each uid without children in `<root>/refs/<uid>`. Uids that another table still uses stay until their last reference is gone. The node is removed when no blob is left and the quiet period of section 10 has passed.
@@ -366,7 +364,7 @@ All in one session. If the session changes, start again.
 
 1. **One multi:** check `table-<incarnation>` and the version of `format`, raise the version of `epochs`, create `epochs/<e>` with `active` and a conservative `position`, and create `replicas/<replica>` or set it to the new epoch. If the name has an open epoch, the same multi closes that one. Who may take a name that exists:
 
-   - The same table on the same server (server and table UUID are equal), after a restart or `ATTACH`: always.
+   - The same table on the same server (server and table UUID are equal, and the UUID is not zeros), after a restart or `ATTACH`: always. An `active` node left by the earlier process is then removed in the same multi.
    - Anyone else, `CREATE` included: only if the epoch in the node has no `active` node, after waiting for one session timeout. This lets a new server with an empty disk take the name of one that is gone. Otherwise the statement fails with `REPLICA_ALREADY_EXISTS`, also for a second table on the same server.
 
    So a join either comes before a `DROP TABLE` or a new format, and is seen by it, or fails.
@@ -794,7 +792,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `closed_epochs` | repeated `epoch`, empty at first |
 | `closed_epochs/<e>` | `created` |
 | `epochs/<e>/position` | `writes` (raised by each write, starts at 0), `applied`, repeated `in use` (sequence number), `resolved` (four fields, as in log entries) |
-| `replicas/<name>` | `epoch` (the last one, open or closed), `server`, `table uuid` (zeros in an `Ordinary` database) |
+| `replicas/<name>` | `epoch` (the last one, open or closed), `server`, `table uuid` (zeros in an `Ordinary` database, which never count as equal) |
 | `deduplication_hashes/<hash>` | `name` (part), `uid`, `block` |
 | `jobs/<partition>`, `epochs`, `parts`, `log`, `replicas`, `detached`, `retired`, `attempts`, `block_numbers` | empty |
 | `jobs/<partition>/<fence id>` | `type` (`merge` or `mutate`), `uid`, `target` (part name), repeated `input` (part name), `created` |
