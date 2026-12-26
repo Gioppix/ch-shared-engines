@@ -155,7 +155,7 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/jobs/<partition>` | persistent, never deleted | its version serializes assignment. Created together with `block_numbers/<partition>`, by the first multi that needs the partition. A partition `patch-<...>` has both nodes too: a patch part takes its own block number there, and patch parts are merged there. The `UPDATE` holds a second number, in the original partition, which becomes the mutation in the name of the patch part |
 | `T/jobs/<partition>/<fence id>` | ephemeral | fence of a merge or part mutation: `{type, uid, target, inputs, created}`. The replica follows from the epoch in the fence id |
 | `T/attempts/<fence id>` | ephemeral | fence of any other commit |
-| `T/mutations` | persistent, never deleted | `next`: the id of the next mutation. `altered`: the metadata version of the last `ALTER` that had a mutation, 0 before the first one, and 0 if it is missing (section 7) |
+| `T/mutations` | persistent, never deleted | `next`: the id of the next mutation. `altered`: the metadata version of the last `ALTER` that had a mutation (section 7). The key is missing before the first one, which counts as 0 |
 | `T/last_cleaning` | persistent, never deleted | `finished`, `replica`, `error`: the end of the last round of cleaning. Written by the cleaner after each round, also after one that has stopped. Only for people and metrics, no decision depends on it |
 | `T/mutations/<n>` | persistent | as in `ReplicatedMergeTree`. `<n>` has 10 digits, but it is not a sequential node, see section 7 |
 | `T/deduplication_hashes/<hash>` | persistent | `{part name, uid, block number}` |
@@ -1308,7 +1308,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `attempts/<fence id>` | `type` (as in the log), `created` |
 | `block_numbers/<partition>` | `base`, repeated `void` (first block, last block) |
 | `block_numbers/<partition>/block-<n>` | the existing text `operation: N` of `CommittingBlock`, without `format version`. `NewPart` for everything that adds a part, `Update`, `Mutation`, and `Unknown` for drops, which add none. Read it with the strict `deserializeCommittingBlockOpFromBuffer` and refuse trailing bytes: the string helper turns malformed text into `Unknown` |
-| `mutations` | `next`, `altered` |
+| `mutations` | `next`, and optionally `altered`: a number above 0, never written as 0. It is missing until the first `ALTER` with a mutation and never removed or lowered after that |
 | `mutations/<n>` | the text of `ReplicatedMergeTreeMutationEntry`, without `format version` |
 | `cleaning` | repeated `uid`. Each has a record in `log` or `retired`, as long as the table is not being dropped |
 | `cleaner` | `epoch` of the holder |
