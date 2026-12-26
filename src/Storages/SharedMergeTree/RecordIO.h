@@ -5,6 +5,7 @@
 #include <IO/Operators.h>
 #include <IO/WriteBufferFromString.h>
 
+#include <base/demangle.h>
 #include <charconv>
 #include <concepts>
 #include <type_traits>
@@ -13,7 +14,7 @@
 namespace DB::ErrorCodes
 {
     extern const int CORRUPTED_DATA;
-    extern const int UNKNOWN_FORMAT_VERSION;
+    extern const int BAD_ARGUMENTS;
 }
 
 namespace DB::SharedMergeTree::RecordIO
@@ -120,10 +121,7 @@ public:
         for (auto & line : lines)
             if (line.key == key)
             {
-                Columns columns(line.value);
-                process(columns, values.emplace_back());
-                require(columns.done(), key);
-                line.key = {};
+                consume(line, [&](Columns & columns) { process(columns, values.emplace_back()); });
             }
     }
 
@@ -134,10 +132,7 @@ public:
             if (line.key == key)
             {
                 require(!seen, key);
-                Columns columns(line.value);
-                process(columns);
-                require(columns.done(), key);
-                line.key = {};
+                consume(line, process);
                 seen = true;
             }
         require(seen || !required, key);
@@ -161,6 +156,25 @@ public:
 
     VectorWithMemoryTracking<Line> lines;
     std::string_view payload;
+
+private:
+    static void addContext(Exception & e, const Line & line);
+
+    static void consume(Line & line, auto process)
+    {
+        try
+        {
+            Columns columns(line.value);
+            process(columns);
+            require(columns.done(), line.key);
+        }
+        catch (Exception & e)
+        {
+            addContext(e, line);
+            throw;
+        }
+        line.key = {};
+    }
 };
 
 class Writer
@@ -224,6 +238,25 @@ T read(std::string_view text, auto visit, Reader::Kind kind = Reader::Kind::Reco
     return result;
 }
 
+/// The writer also validates paths and names supplied by a user. Reject
+/// invalid arguments before publishing any bytes to Keeper or object storage.
+template <typename T>
+String serialize(auto write)
+{
+    try
+    {
+        WriteBufferFromOwnString out;
+        write(out);
+        return std::move(out.str());
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() != ErrorCodes::CORRUPTED_DATA)
+            throw;
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot serialize {}: {}", demangle(typeid(T).name()), e.message());
+    }
+}
+
 inline void write(WriteBuffer & out, const auto & record, auto visit)
 {
     out << "format version: 1\n";
@@ -247,9 +280,7 @@ template <typename T> T parseRecord(std::string_view text)
 
 template <typename T> String serializeRecord(const T & record)
 {
-    WriteBufferFromOwnString out;
-    RecordIO::write(out, record, Codec<T>{});
-    return std::move(out.str());
+    return RecordIO::serialize<T>([&](WriteBuffer & out) { RecordIO::write(out, record, Codec<T>{}); });
 }
 
 }
