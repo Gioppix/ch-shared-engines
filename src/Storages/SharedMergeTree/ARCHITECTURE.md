@@ -664,7 +664,15 @@ A cleaner reads `active` of an epoch together with the `pzxid` of `epochs/<e>` a
 
 From then on nothing written under that epoch can be committed, and cleaning no longer waits for the replica.
 
-**A reader that was paused for longer than the cutoff** may resume after its blobs were deleted. Since keys are never used again, it reads either the right bytes or gets 404. A 404 on a part fails the query with an exception. **It never makes a part look empty, broken or lost, and never causes a write to Keeper.** The limit of the contract: a query on a replica that is cut off from Keeper for longer than the cutoff can fail. It cannot return wrong data.
+**A reader that was paused for longer than the cutoff** may resume after its blobs were deleted. Since keys are never used again, it reads either the right bytes or gets 404. A 404 on a part fails the query with an exception. **It never makes a part look empty, broken or lost, and never causes a write to Keeper.** The limit of the contract: a query on a replica that is cut off from Keeper for longer than the cutoff can fail. It cannot return wrong data. The same holds for a query on a detached table: it is safe for the cutoff, or for one observation if somebody takes the name or drops the replica (section 8). `ReplicatedMergeTree` lets such a query finish, so the user documentation has to name this difference.
+
+**A read that finds an object missing looks at its own epoch before it reports.** Otherwise a query that has only lost its protection looks like lost data, for the operator and for every checker.
+
+- The epoch is closed, or the incarnation is gone: `TABLE_IS_READ_ONLY`, the same error as for every query under a closed epoch, with the reason. A client can repeat the query, on this replica after it has joined again or on another one.
+- The epoch is open: an object of a live part is missing. That is damage: `CORRUPTED_DATA`, with the name of the part and the key.
+- Keeper cannot be asked: neither of the two. The error says that the object is missing and that the reason is not known.
+
+The audit and the checker of histories accept the first error only for a query whose epoch was closed before it ended. No other missing object is ever legal.
 
 ### Orphans
 
