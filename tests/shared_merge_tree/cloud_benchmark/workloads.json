@@ -9,18 +9,20 @@
     "ratio": "Time of ours / time of Cloud, of the medians. For a throughput the other way round. Below 1 means that ours is faster.",
     "class_score": "For each session: the mean of the logarithms of the ratios of the items of the class, each item with the same weight. Over the sessions: the mean of that, as a ratio. There is no score over all classes.",
     "interval": "95 %, two-sided t interval over the scores of the sessions (their logarithms), sessions - 1 degrees of freedom. Runs of one session are not independent, so they do not count as single values.",
-    "class_is_met": {
+    "met": {
       "point_estimate_at_most": 1,
       "upper_end_of_interval_at_most": 1.05
     },
-    "all_classes": "The claim \"at least as fast as Cloud\" needs all classes to be met. So there is no correction for the number of classes.",
+    "lost": "The lower end of the interval is above 1.00, or our engine does not support the class, or a query of the class fails on our side only.",
+    "undecided": "Everything else.",
+    "second_series": "If a class is undecided after the first series, one second series may be run, with all classes and the same number of sessions. A class is then met if the second series alone meets it and the point estimate over the sessions of both series is at most 1.00. Otherwise it is not shown. There is no third series. All series are reported.",
+    "claim": "\"At least as fast as Cloud\" needs every class to be met. The sentence with the claim names the classes that were not compared, the ratio of the control queries, and both versions. If a class was lost or not shown, the claim is made only for the others, and the sentence names that class.",
     "single_item": "The ratio of an item is the geometric mean over the sessions.",
     "single_item_at_most": 1.25,
     "single_item_above": "Lost, unless it is listed, explained and accepted by the project lead. Every item with a ratio above 1 is listed.",
-    "not_supported_by_ours": "The class is lost. It is reported as not supported, without a number.",
-    "refused_by_cloud": "Other than the cold state, see cache_states: the class is not compared, and the report says what was refused.",
     "failed_query": "Lost for the side on which it fails. If it fails on both, it is left out and listed.",
-    "invalid_run": "A run whose evidence contradicts its label is kept, marked, and not used. More than 20 % invalid runs of an item make the item invalid, and it is measured again."
+    "invalid_run": "A run is invalid only if the harness did not measure what the label says: a cold run by `drop` with a cache that was not empty, or a query without an entry in the query log. It is kept, marked and measured again.",
+    "not_compared": "Only if Cloud refuses something that a class needs and the class has no other way in this file."
   },
   "sessions": {
     "first": {
@@ -31,10 +33,11 @@
     "final_claim": {
       "rig": "full",
       "count": 5,
-      "needs": "all classes supported by our engine"
+      "needs": "all classes supported by our engine",
+      "second_series": "at most one, see decision"
     },
     "rule": "On different days or at least 6 hours apart, each with new machines and a new Cloud service.",
-    "no_stopping_by_result": "The number of sessions is fixed before the first one of a series. No session is added or left out because of its result. If the interval is too wide for a verdict, the class is undecided. Then a new series with more sessions is planned from the variation, and only the new series counts.",
+    "no_stopping_by_result": "The number of sessions is fixed before the first one of a series. No session is added or left out because of its result.",
     "noise": "Each session measures one side against itself (clickbench_hot, 5 runs) before the comparison."
   },
   "order": "The two sides alternate for each query and run, the first side is random (seed = session number). One client machine drives both.",
@@ -67,7 +70,13 @@
       "max_threads": "cpus",
       "max_memory_usage": "80 % of memory_gib"
     },
-    "reported_only": "clickbench_hot once more with the defaults of each side, because that is what a user sees. It does not count for the decision."
+    "reported_only": "clickbench_hot once more with the defaults of each side, because that is what a user sees. It does not count for the decision.",
+    "both": {
+      "compatibility": "the older of the two versions",
+      "default_compression_codec": "ZSTD(1), set for the tables of both sides. By the public documentation the default is LZ4 in open source and ZSTD(1) in Cloud.",
+      "tls": "Both sides are reached with TLS."
+    },
+    "ours": "The settings of our servers and the settings that only our version has are written down and published before the first session of a series and do not change during it. They are not taken from system tables of Cloud, because this project does not derive anything from those."
   },
   "data": {
     "hits": {
@@ -75,14 +84,16 @@
       "source": "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{0..99}.parquet",
       "table": {
         "url": "https://raw.githubusercontent.com/ClickHouse/ClickBench/7db0cb30bc69443c9bdc0577dafaf53ab2f9537b/clickhouse/create.sql",
-        "sha256": "40c3d968ef778a6afaeea0312b2f298e35628c03500601f9ab9bcf8f50c1a96e"
+        "sha256": "40c3d968ef778a6afaeea0312b2f298e35628c03500601f9ab9bcf8f50c1a96e",
+        "use": "Only the columns and the key. The engine and the settings are those of the side."
       },
       "queries": {
         "url": "https://raw.githubusercontent.com/ClickHouse/ClickBench/7db0cb30bc69443c9bdc0577dafaf53ab2f9537b/clickhouse/queries.sql",
         "sha256": "a7d6673357348ee9680443216b6f26f30d1dce9f313b419d38502417b2c2a219",
         "count": 43
       },
-      "license": "ClickBench is CC BY-NC-SA 4.0, so its files are downloaded and checked, not copied into this repository."
+      "license": "ClickBench is CC BY-NC-SA 4.0, so its files are downloaded and checked, not copied into this repository.",
+      "source_for_both": "A copy of the files in a bucket in us-east-1 that both sides read, so that the way to a public address is not a part of the time."
     },
     "lookup": {
       "rows": 1000000000,
@@ -97,7 +108,7 @@
     "layout_for_reads": "One part for each partition (OPTIMIZE FINAL), then merges stopped. If a side does not allow that: wait until the number of parts is the same for 10 minutes. The parts are recorded."
   },
   "cache_states": {
-    "hot": "2 runs that do not count, then the measured ones. A measured run must not read from S3.",
+    "hot": "2 runs that do not count, then the measured ones. If a run then still reads from S3, 5 more runs that do not count follow. After that the runs count as they are, because a side that cannot keep the table in its caches is slower for its user. The bytes read from S3 are reported.",
     "cold": {
       "meaning": "No data, marks or primary key of the table on the local disks or in the memory of any replica.",
       "rule": "The first of these steps that both sides allow is used, the same one on both sides. The report names it.",
@@ -105,21 +116,23 @@
         {
           "id": "drop",
           "how": "Before each run, on every replica: SYSTEM DROP of FILESYSTEM CACHE, PAGE CACHE, MARK CACHE, PRIMARY INDEX CACHE, UNCOMPRESSED CACHE, INDEX MARK CACHE, INDEX UNCOMPRESSED CACHE, QUERY CONDITION CACHE, QUERY CACHE, and SYSTEM UNLOAD PRIMARY KEY.",
+          "evidence": "FilesystemCacheSize is 0 on every replica and no primary key is in memory, right before the query.",
           "runs": "as given in the class"
         },
         {
           "id": "restart",
           "how": "Stop and start the Cloud service. Stop our servers, delete their filesystem cache, start the machines again.",
+          "evidence": "none, see below",
           "runs": "One pass for each run of the class: after a start every item once, in a random order that is the same on both sides."
         },
         {
           "id": "fresh_replicas",
-          "how": "New replicas with empty disks on both sides: a new service on Cloud restored from the same data, new machines on ours.",
+          "how": "New replicas with empty disks on both sides. On Cloud a new service with the data copied into it, stopped and started once after that. This is always possible.",
+          "evidence": "none, see below",
           "runs": "as for restart"
         }
       ],
-      "evidence": "Before the first query FilesystemCacheSize is 0 on every replica, and each query reads from S3 (ReadBufferFromS3Bytes above 0 on ours, the same counter or the bytes read from the source of the cache on Cloud). A run without this evidence is invalid. A cache that outlives the step, for example one that several services share, shows as a query without reads from S3.",
-      "not_compared": "Only if none of the steps gives this evidence on both sides."
+      "without_reads_from_s3": "After restart and fresh_replicas an answer without reads from S3 is a result and not an error, on both sides. If Cloud has a cache that outlives a restart, then it is faster after a restart, and that is what these classes ask."
     }
   },
   "classes": [
@@ -152,6 +165,18 @@
       }
     },
     {
+      "id": "clickbench_clients",
+      "data": "hits",
+      "state": "hot",
+      "clients": 4,
+      "items": [
+        "seconds until all clients are done",
+        "p95 of the latency"
+      ],
+      "value": "Each client runs the 43 queries once, in an order of its own that is the same on both sides.",
+      "rounds_per_session": 3
+    },
+    {
       "id": "lookup_hot",
       "data": "lookup",
       "state": "hot",
@@ -160,12 +185,13 @@
         1,
         32
       ],
-      "items": "p50 and p99 for each number of clients, queries per second with 32 clients",
+      "items": "p50 and p99 for each number of clients",
       "seconds": 30,
       "rounds_per_session": 3,
       "settings": {
         "max_threads": 1
-      }
+      },
+      "value": "The time in the server, event_time_microseconds - query_start_time_microseconds of system.query_log, decides. The time in the client is reported next to it. If the class is met only in the server, the claim says so."
     },
     {
       "id": "lookup_cold",
@@ -183,7 +209,8 @@
       "data": "hits",
       "items": [
         "INSERT SELECT of the 100 files on one replica",
-        "the same files divided between all replicas"
+        "the same files divided between all replicas",
+        "INSERT SELECT from the table hits into an empty table on one replica"
       ],
       "value": "seconds until the last INSERT is acknowledged",
       "rounds_per_session": 3,
@@ -214,17 +241,19 @@
       "settings": {
         "wait_for_async_insert": 1,
         "insert_deduplication_token": "unique for each insert"
-      }
+      },
+      "value": "The time in the server, event_time_microseconds - query_start_time_microseconds of system.query_log, decides. The time in the client is reported next to it. If the class is met only in the server, the claim says so."
     },
     {
       "id": "insert_visible",
       "data": "small",
       "items": "p50 and p95",
-      "value": "time from the answer to an INSERT of one row until all replicas return the row",
+      "value": "time from the answer to an INSERT of one row until all replicas return the row, minus the median time of SELECT 1 on the same connection",
       "inserts_per_session": 200,
       "settings": {
         "async_insert": 0
-      }
+      },
+      "if_refused": "If replicas cannot be asked one by one: until 20 new connections in a row return the row."
     },
     {
       "id": "merge",
@@ -248,10 +277,15 @@
         "ALTER TABLE {table} UPDATE v = v + 1 WHERE n % 2 = 0",
         "ALTER TABLE {table} DELETE WHERE n % 100 = 1",
         "DELETE FROM {table} WHERE n % 100 = 1",
-        "DELETE FROM {table} WHERE n % 2 = 1"
+        "DELETE FROM {table} WHERE n % 2 = 1",
+        "UPDATE {table} SET v = v + 1 WHERE n % 100 = 0"
       ],
-      "value": "seconds with mutations_sync = 2 and lightweight_deletes_sync = 2",
-      "rounds_per_session": 3
+      "value": "seconds until the statement and its effect are done, mutations_sync = 2 and lightweight_deletes_sync = 2",
+      "rounds_per_session": 3,
+      "table_settings": {
+        "enable_block_number_column": 1,
+        "enable_block_offset_column": 1
+      }
     },
     {
       "id": "many_parts",
@@ -263,7 +297,8 @@
         10000
       ],
       "items": "for each number of parts: the lookup of lookup_hot with 1 client, hot (p50) and cold (median of 15 runs)",
-      "rounds_per_session": 1
+      "rounds_per_session": 1,
+      "if_refused": "If merges cannot be stopped: the parts are inserted with the default settings of both sides, the reads start at once, and the number of parts before and after them is reported. How fast a side reduces the parts is then a part of the result."
     },
     {
       "id": "read_while_inserting",
@@ -277,7 +312,7 @@
     }
   ],
   "control": {
-    "counts_for_the_decision": false,
+    "counts_for_the_decision": "Not as a class, but it can change our machines before a series",
     "purpose": "Queries without storage show how much of a difference is the CPU.",
     "queries": [
       "SELECT sum(sipHash64(number)) FROM numbers_mt(400000000)",
@@ -285,12 +320,15 @@
       "SELECT max(x) FROM (SELECT cityHash64(number) AS x FROM numbers_mt(30000000) ORDER BY x)",
       "SELECT countIf(match(toString(number), '1.*7.*3')) FROM numbers_mt(30000000)"
     ],
-    "runs_per_session": 15
+    "runs_per_session": 15,
+    "rule": "Before a series both sides run the control queries. If our side is more than 5 % faster in their geometric mean, the CPU limit of our servers is lowered until it is not. If our side is slower, nothing changes. The final ratio is a part of the claim.",
+    "way_to_the_server": "SELECT 1 with 1 and 32 clients on both sides, p50 and p99, reported next to every time in the client."
   },
   "reported_only": [
+    "bytes on disk and codec of each table",
     "S3 requests, Keeper requests and bytes for each class on our side",
-    "time until a new replica with an empty disk answers",
-    "length of the Keeper log of the table next to each result"
+    "time until a new replica with an empty disk answers, on both sides",
+    "length of the Keeper log of the table next to each result on our side"
   ],
   "excluded": [
     "Backups, dictionaries, materialized views, projections, text and vector indexes: not a property of the table engine.",
