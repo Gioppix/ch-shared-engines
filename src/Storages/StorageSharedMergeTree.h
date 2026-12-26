@@ -11,10 +11,12 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/TableZnodeInfo.h>
+#include <base/scope_guard.h>
 
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
 
 
 namespace DB
@@ -189,6 +191,9 @@ private:
     void onApplied(const SharedMergeTreePartsUpdater::AppliedEntry & entry) noexcept;
     void onJoined(const SharedMergeTreeSession::JoinedPtr & joined) noexcept;
     void stopMerges(const std::function<bool(const SharedMergeTreeMergeTask &)> & predicate) noexcept;
+    /// As long as the result exists, the merge can be stopped. The list owns nothing: the last owner of a merge deletes the
+    /// objects of its part, and that must not be the thread that applies the log.
+    [[nodiscard]] scope_guard registerMerge(SharedMergeTreeMergeTask & merge);
 
     [[noreturn]] void throwNotImplemented(std::string_view what) const;
 
@@ -210,7 +215,7 @@ private:
     MergeTreeDataMergerMutator merger_mutator;
 
     std::mutex merges_mutex;
-    std::vector<std::weak_ptr<SharedMergeTreeMergeTask>> running_merges;
+    std::unordered_set<SharedMergeTreeMergeTask *> running_merges;
 
     /// Set once in the constructor. Before that `getStoragePolicy` returns the configured policy.
     StoragePolicyPtr overlay_policy;

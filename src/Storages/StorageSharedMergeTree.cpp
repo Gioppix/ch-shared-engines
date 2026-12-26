@@ -787,7 +787,7 @@ bool StorageSharedMergeTree::tryAssignAgain(SharedMergeTreeMergeTask::Selected &
     {
         if (parts.size() == selected.removed.size() || state.record->uid != selected.removed[parts.size()].uid)
             continue;
-        if (!candidates.predicate->canUsePartInMerges(state.record->name, state.info))
+        if (!state.part || !candidates.predicate->canUsePartInMerges(state.record->name, state.info))
             return false;
         parts.push_back(state.part);
     }
@@ -807,10 +807,20 @@ bool StorageSharedMergeTree::tryAssignAgain(SharedMergeTreeMergeTask::Selected &
 void StorageSharedMergeTree::stopMerges(const std::function<bool(const SharedMergeTreeMergeTask &)> & predicate) noexcept
 {
     std::lock_guard lock(merges_mutex);
-    std::erase_if(running_merges, [](const auto & merge) { return merge.expired(); });
-    for (const auto & weak_merge : running_merges)
-        if (const auto merge = weak_merge.lock(); merge && predicate(*merge))
+    for (auto * merge : running_merges)
+        if (predicate(*merge))
             merge->stop();
+}
+
+scope_guard StorageSharedMergeTree::registerMerge(SharedMergeTreeMergeTask & merge)
+{
+    std::lock_guard lock(merges_mutex);
+    running_merges.insert(&merge);
+    return [this, &merge]
+    {
+        std::lock_guard unregister_lock(merges_mutex);
+        running_merges.erase(&merge);
+    };
 }
 
 void StorageSharedMergeTree::onApplied(const SharedMergeTreePartsUpdater::AppliedEntry & entry) noexcept
@@ -888,10 +898,7 @@ bool StorageSharedMergeTree::optimize(
 
     const auto merge = std::make_shared<SharedMergeTreeMergeTask>(
         *this, std::move(*selected), [](bool) {}, CurrentThread::getGroup(), query_status);
-    {
-        std::lock_guard lock(merges_mutex);
-        running_merges.push_back(merge);
-    }
+    const auto registration = registerMerge(*merge);
     /// Whatever was applied before the merge was in the list has not stopped it.
     const auto joined = session->tryGetJoined();
     size_t live_inputs = 0;
