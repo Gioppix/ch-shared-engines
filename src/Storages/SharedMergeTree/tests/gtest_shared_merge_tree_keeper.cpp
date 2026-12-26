@@ -2983,6 +2983,40 @@ TEST_F(SharedMergeTreeKeeperTest, DropRequiresOriginalIdentityAndKnownFormat)
     EXPECT_TRUE(zk->exists("/t/parts/all_0_0_0"));
 }
 
+TEST_F(SharedMergeTreeKeeperTest, DropRefusesMalformedPartitionAndFenceNames)
+{
+    auto insert = allocate();
+    const auto jobs = table.jobsPath("all");
+    const auto invalid_partition = "/t/jobs/p.q";
+    zk->create(invalid_partition, "", zkutil::CreateMode::Persistent);
+    zk->create(jobs + "/bad", serializeRecord(Job{"merge", AttemptID{owner.epoch, 'm', 0}.toString(), "all_0_1_1",
+        {"all_0_0_0", "all_1_1_0"}, 1, {}}), zkutil::CreateMode::Ephemeral);
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    auto refused = [&](const String & path)
+    {
+        try
+        {
+            table.finishDrop(*zk);
+            FAIL() << "Dropped an unrecognized node";
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_TRUE(e.message().contains(path));
+        }
+        EXPECT_TRUE(zk->exists(path));
+        EXPECT_TRUE(zk->exists("/t/dropping-" + marker.incarnation));
+    };
+    zk->create("/t/foreign", "", zkutil::CreateMode::Persistent);
+    refused("/t/foreign");
+    zk->remove("/t/foreign");
+    refused(invalid_partition);
+    zk->remove(invalid_partition);
+    refused(jobs + "/bad");
+    zk->remove(jobs + "/bad");
+    table.finishDrop(*zk);
+    EXPECT_FALSE(zk->exists("/t"));
+}
+
 TEST_F(SharedMergeTreeKeeperTest, DropGoesOnAfterDamagedRecords)
 {
     auto part = insertEntry(0).added.front().part;
@@ -3039,40 +3073,6 @@ TEST_F(SharedMergeTreeKeeperTest, NobodyUsesTableWithDamagedRecovery)
             EXPECT_EQ(e.code(), code) << data;
         }
     }
-}
-
-TEST_F(SharedMergeTreeKeeperTest, DropRefusesMalformedPartitionAndFenceNames)
-{
-    auto insert = allocate();
-    const auto jobs = table.jobsPath("all");
-    const auto invalid_partition = "/t/jobs/p.q";
-    zk->create(invalid_partition, "", zkutil::CreateMode::Persistent);
-    zk->create(jobs + "/bad", serializeRecord(Job{"merge", AttemptID{owner.epoch, 'm', 0}.toString(), "all_0_1_1",
-        {"all_0_0_0", "all_1_1_0"}, 1, {}}), zkutil::CreateMode::Ephemeral);
-    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
-    auto refused = [&](const String & path)
-    {
-        try
-        {
-            table.finishDrop(*zk);
-            FAIL() << "Dropped an unrecognized node";
-        }
-        catch (const Exception & e)
-        {
-            EXPECT_TRUE(e.message().contains(path));
-        }
-        EXPECT_TRUE(zk->exists(path));
-        EXPECT_TRUE(zk->exists("/t/dropping-" + marker.incarnation));
-    };
-    zk->create("/t/foreign", "", zkutil::CreateMode::Persistent);
-    refused("/t/foreign");
-    zk->remove("/t/foreign");
-    refused(invalid_partition);
-    zk->remove(invalid_partition);
-    refused(jobs + "/bad");
-    zk->remove(jobs + "/bad");
-    table.finishDrop(*zk);
-    EXPECT_FALSE(zk->exists("/t"));
 }
 
 TEST_F(SharedMergeTreeKeeperTest, DropDoesNotParseAnotherTablesRecords)
