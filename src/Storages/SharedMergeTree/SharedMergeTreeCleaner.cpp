@@ -8,10 +8,12 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/StorageSharedMergeTree.h>
+#include <Common/FailPoint.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 #include <Common/thread_local_rng.h>
+#include <base/sleep.h>
 #include <base/scope_guard.h>
 
 #include <algorithm>
@@ -28,11 +30,17 @@ namespace ErrorCodes
     extern const int ABORTED;
 }
 
+namespace FailPoints
+{
+    extern const char smt_slow_deletion_of_objects[];
+}
+
 namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsUInt64 cleanup_delay_period;
     extern const MergeTreeSettingsUInt64 cleanup_delay_period_random_add;
     extern const MergeTreeSettingsSeconds old_parts_lifetime;
+    extern const MergeTreeSettingsUInt64 shared_merge_tree_max_deleted_objects_per_hour;
     extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
     extern const MergeTreeSettingsUInt64 replicated_deduplication_window_seconds;
 }
@@ -42,14 +50,29 @@ namespace
 
 /// After that, a replica gives up the lease, so that the work spreads over the replicas.
 constexpr UInt64 max_round_ms = 60 * 1000;
-/// A round is much shorter, so a holder that keeps the same lease for that long hangs.
-constexpr UInt64 max_lease_ms = 3 * 60 * 1000;
 constexpr size_t tokens_in_one_step = 10 * zkutil::MULTI_BATCH_SIZE;
 constexpr size_t entries_in_one_step = 1000;
-/// The limit of S3 for one request.
-constexpr size_t objects_in_one_step = 1000;
 /// So that the time in milliseconds cannot overflow.
 constexpr Int64 max_lifetime_seconds = 100LL * 365 * 24 * 3600;
+constexpr UInt64 minutes_in_window = 60;
+
+struct Pace
+{
+    /// The limit of S3 for one request.
+    size_t objects_in_one_step = 1000;
+    /// The deletion of the objects of one entry can take longer than `max_lease_ms`, so the lease is replaced in between.
+    UInt64 renew_lease_ms = 60 * 1000;
+    /// A holder that keeps the same lease for that long hangs.
+    UInt64 max_lease_ms = 3 * 60 * 1000;
+    UInt64 pause_ms = 0;
+};
+
+Pace getPace()
+{
+    Pace pace;
+    fiu_do_on(FailPoints::smt_slow_deletion_of_objects, { pace = {1, 500, 1500, 300}; });
+    return pace;
+}
 
 }
 
@@ -226,7 +249,8 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
         }
         return false;
     }
-    SCOPE_EXIT({ giveUpLease(current, *lease); });
+    HeldLease held{*lease};
+    SCOPE_EXIT({ giveUpLease(current, held.lease); });
 
     /// By the clock of Keeper alone, so the one of this server does not matter.
     const Int64 lifetime_seconds = (*storage.getSettings())[MergeTreeSetting::old_parts_lifetime].totalSeconds();
@@ -241,11 +265,11 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
     });
     while (true)
     {
-        holding.holds_all = !SharedMergeTree::isObjectDeletionEnabled();
+        const std::string_view obstacle = findObstacle();
+        holding.holds_all = !obstacle.empty();
         const auto found = table.findGarbage(keeper, current.epoch, entries_in_one_step, holding);
         if (holding.holds_all && found.newly_held)
-            LOG_WARNING(log, "The server setting `shared_merge_tree_delete_objects` has switched off the deletion of objects, "
-                "so {} entries of the log have to stay", found.held);
+            LOG_WARNING(log, "{}, so {} entries of the log have to stay", obstacle, found.held);
         if (found.garbage.empty() && found.empty_entries.empty())
         {
             /// There can be others behind them.
@@ -267,7 +291,10 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
         {
             if (watch.elapsedMilliseconds() >= max_round_ms)
                 return false;
-            const auto outcome = removeGarbage(current, *lease, garbage);
+            /// Only between two entries. If the limit stopped the deletion in the middle, a large entry would never be finished.
+            if (!findObstacle().empty())
+                break;
+            const auto outcome = removeGarbage(current, held, garbage);
             if (outcome == Outcome::Stop)
                 return false;
             if (outcome == Outcome::Failed)
@@ -284,7 +311,58 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
     }
 }
 
-SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeGarbage(const Joined & current, const Lease & lease, const Garbage & garbage)
+std::string_view SharedMergeTreeCleaner::findObstacle() const
+{
+    if (!SharedMergeTree::isObjectDeletionEnabled())
+        return "The server setting `shared_merge_tree_delete_objects` has switched off the deletion of objects";
+    const UInt64 max_objects = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_deleted_objects_per_hour];
+    if (max_objects && getObjectsDeletedInLastHour() >= max_objects)
+        return "This replica has deleted `shared_merge_tree_max_deleted_objects_per_hour` objects in the last hour";
+    return {};
+}
+
+void SharedMergeTreeCleaner::countDeletedObjects(UInt64 count)
+{
+    const UInt64 minute = deletion_watch.elapsedSeconds() / 60;
+    std::lock_guard lock(mutex);
+    while (!deleted_objects.empty() && deleted_objects.front().minute + minutes_in_window <= minute)
+        deleted_objects.pop_front();
+    if (deleted_objects.empty() || deleted_objects.back().minute != minute)
+        deleted_objects.push_back({minute, 0});
+    deleted_objects.back().count += count;
+}
+
+UInt64 SharedMergeTreeCleaner::getObjectsDeletedInLastHour() const
+{
+    const UInt64 minute = deletion_watch.elapsedSeconds() / 60;
+    std::lock_guard lock(mutex);
+    UInt64 result = 0;
+    for (const auto & deleted : deleted_objects)
+        if (deleted.minute + minutes_in_window > minute)
+            result += deleted.count;
+    return result;
+}
+
+bool SharedMergeTreeCleaner::keepLease(const Joined & current, HeldLease & held)
+{
+    if (held.watch.elapsedMilliseconds() < getPace().renew_lease_ms)
+        return current.table->isLeaseHeld(*current.keeper, held.lease);
+
+    std::optional<Lease> renewed;
+    if (!tryWrite(current, [&]
+        {
+            renewed = current.table->renewLease(*current.keeper, current.epoch, held.lease);
+            return renewed.has_value();
+        }))
+        /// Keeper is short of memory, so nobody else can take a lease either.
+        return current.table->isLeaseHeld(*current.keeper, held.lease);
+    if (!renewed)
+        return false;
+    held = HeldLease{*renewed};
+    return true;
+}
+
+SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeGarbage(const Joined & current, HeldLease & held, const Garbage & garbage)
 {
     while (true)
     {
@@ -302,7 +380,7 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeGarbage(const Join
         if (!plan)
             return Outcome::Done;
 
-        if (const auto outcome = deleteObjects(current, lease, plan->unreferenced); outcome != Outcome::Done)
+        if (const auto outcome = deleteObjects(current, held, plan->unreferenced); outcome != Outcome::Done)
             return outcome;
 
         bool is_finished = false;
@@ -318,8 +396,9 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeGarbage(const Join
     }
 }
 
-SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(const Joined & current, const Lease & lease, const RemovedParts & parts)
+SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(const Joined & current, HeldLease & held, const RemovedParts & parts)
 {
+    const auto pace = getPace();
     const auto & marker = current.table->getMarker();
     const auto object_storage = storage.overlay_disk->getObjectStorage();
     StoredObjects objects;
@@ -334,11 +413,14 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(const Join
         if (!SharedMergeTree::isObjectDeletionEnabled())
             return Outcome::Stop;
         /// Not for safety: whoever has taken the lease away does the same work.
-        if (!current.table->isLeaseHeld(*current.keeper, lease))
+        if (!keepLease(current, held))
             return Outcome::Stop;
+        if (pace.pause_ms)
+            sleepForMilliseconds(pace.pause_ms);
         try
         {
             const auto removed = SharedMergeTree::removeObjects(object_storage, step);
+            countDeletedObjects(removed.size());
             if (removed.size() != step.size())
             {
                 LOG_WARNING(log, "The object storage has deleted only {} of {} objects, will try again. The first one of them is {}",
@@ -363,7 +445,7 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(const Join
         {
             auto & target = number + 1 == part.own_blobs ? last_objects : objects;
             target.emplace_back(storage.getObjectPath(id.blobKey(marker.incarnation, marker.shards, number)));
-            if (objects.size() < objects_in_one_step)
+            if (objects.size() < pace.objects_in_one_step)
                 continue;
             if (const auto outcome = delete_step(objects); outcome != Outcome::Done)
                 return outcome;
@@ -372,10 +454,10 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(const Join
     if (const auto outcome = delete_step(objects); outcome != Outcome::Done)
         return outcome;
 
-    for (size_t start = 0; start < last_objects.size(); start += objects_in_one_step)
+    for (size_t start = 0; start < last_objects.size(); start += pace.objects_in_one_step)
     {
         StoredObjects step(
-            last_objects.begin() + start, last_objects.begin() + std::min(start + objects_in_one_step, last_objects.size()));
+            last_objects.begin() + start, last_objects.begin() + std::min(start + pace.objects_in_one_step, last_objects.size()));
         if (const auto outcome = delete_step(step); outcome != Outcome::Done)
             return outcome;
     }
@@ -529,7 +611,7 @@ std::optional<SharedMergeTreeCleaner::Lease> SharedMergeTreeCleaner::takeLease(c
     const auto session_id = current.keeper->getClientID();
     if (!observed_lease || observed_lease->czxid != lease->czxid || observed_lease->session_id != session_id)
         observed_lease = ObservedLease{lease->czxid, session_id};
-    else if (observed_lease->watch.elapsedMilliseconds() >= max_lease_ms)
+    else if (observed_lease->watch.elapsedMilliseconds() >= getPace().max_lease_ms)
     {
         LOG_WARNING(log, "Another replica has held the lease on cleaning for {} ms, so it is taken away", observed_lease->watch.elapsedMilliseconds());
         current.table->removeLease(*current.keeper, current.epoch, *lease);

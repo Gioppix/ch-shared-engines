@@ -2173,6 +2173,16 @@ For testing. Do not change it.
 Stop merges assignment for shared merge tree. Only available in ClickHouse
 Cloud
 )", 0) \
+    DECLARE(UInt64, shared_merge_tree_max_deleted_objects_per_hour, 1000000, R"(
+The number of objects of merged and dropped parts that a replica of a
+`SharedMergeTree` table deletes from the object storage in one hour. When it is
+reached, the rest has to wait. It slows down the damage that a defect can do.
+`0` means no limit.
+
+If a table needs more than that all the time, its log in ClickHouse Keeper grows
+without end, so raise the setting for such a table.
+)", 0, \
+        {"27.1", 1000000, 1000000, "New setting"}) \
     DECLARE(Bool, shared_merge_tree_use_zookeeper_connection_pool, false, R"(
 If enabled, SharedMergeTree uses one of server-level pooled ZooKeeper sessions.
 )", 0, \

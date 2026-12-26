@@ -3,6 +3,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Common/ActionBlocker.h>
+#include <Common/DequeWithMemoryTracking.h>
 #include <Common/Stopwatch.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 
@@ -68,12 +69,21 @@ public:
     /// For a new epoch: this replica may not have seen each entry of the log.
     void onNewEpoch();
 
+    /// Only the objects of merged and dropped parts, and only the ones that this replica has deleted.
+    UInt64 getObjectsDeletedInLastHour() const;
+
 private:
     using Joined = SharedMergeTreeSession::Joined;
     using Lease = SharedMergeTreeKeeper::Lease;
     using TokenNodes = SharedMergeTreeKeeper::TokenNodes;
     using Garbage = SharedMergeTreeKeeper::Garbage;
     using RemovedParts = VectorWithMemoryTracking<SharedMergeTree::RemovedPart>;
+
+    struct HeldLease
+    {
+        Lease lease;
+        Stopwatch watch{};
+    };
 
     void run();
     void scheduleNextRun();
@@ -88,8 +98,14 @@ private:
         /// The lease was lost, Keeper is short of memory, or the deletion of objects was switched off.
         Stop,
     };
-    Outcome removeGarbage(const Joined & current, const Lease & lease, const Garbage & garbage);
-    Outcome deleteObjects(const Joined & current, const Lease & lease, const RemovedParts & parts);
+    Outcome removeGarbage(const Joined & current, HeldLease & held, const Garbage & garbage);
+    Outcome deleteObjects(const Joined & current, HeldLease & held, const RemovedParts & parts);
+    /// Whether the lease is still the own one. Replaces it when it gets old, so that no other replica takes it away and begins the
+    /// same entry again.
+    bool keepLease(const Joined & current, HeldLease & held);
+    /// Why no garbage with parts may go now, or nothing.
+    std::string_view findObstacle() const;
+    void countDeletedObjects(UInt64 count);
     /// So that the last entry can go, too.
     void appendEmptyEntry(const Joined & current, Int64 newest_entry);
 
@@ -107,7 +123,7 @@ private:
     StorageSharedMergeTree & storage;
     const LoggerPtr log;
 
-    std::mutex mutex;
+    mutable std::mutex mutex;
     SharedMergeTreeKnownTokens tokens;
     /// Whether `tokens` has all tokens up to the last entry that was applied.
     bool is_complete = false;
@@ -118,6 +134,15 @@ private:
 
     /// Only for `task`.
     SharedMergeTreeKeeper::Holding holding;
+
+    /// The objects that this replica has deleted in each minute.
+    struct DeletedObjects
+    {
+        UInt64 minute;
+        UInt64 count;
+    };
+    DequeWithMemoryTracking<DeletedObjects> deleted_objects;
+    Stopwatch deletion_watch;
 
     /// The lease of another replica, as long as it is the same one. Used only by the task.
     struct ObservedLease

@@ -367,6 +367,8 @@ public:
     /// Removes only this node, never the one of a later holder.
     void removeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const;
     bool isLeaseHeld(zkutil::ZooKeeper & keeper, const Lease & lease) const;
+    /// Replaces the node, so that others see that the holder goes on. A write that grows. Returns nothing if the lease was lost.
+    std::optional<Lease> renewLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const;
 
     struct TokenNode
     {

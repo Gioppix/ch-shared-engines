@@ -58,6 +58,9 @@ public:
 
     std::string getName() const override { return "Shared" + merging_params.getModeName() + "MergeTree"; }
 
+    /// For the asynchronous metrics.
+    UInt64 getObjectsDeletedInLastHour() const;
+
     bool supportsReplication() const override { return true; }
     bool supportsDeduplication() const override { return true; }
     bool isSharedStorage() const override { return true; }
