@@ -29,7 +29,7 @@ public:
     bool empty() const { return nodes.empty(); }
     bool contains(const String & hash) const { return nodes.contains(hash); }
 
-    /// The oldest first: all except for the last `window` ones, and all that are more than `window_seconds` older than the
+    /// In the order of creation: all except for the last `window` ones, and all that are more than `window_seconds` older than the
     /// last one. The time is the one of Keeper, so an idle table keeps its tokens.
     TokenNodes getOld(UInt64 window, UInt64 window_seconds) const;
 

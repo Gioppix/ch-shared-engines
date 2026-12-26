@@ -66,7 +66,9 @@ SharedMergeTreeKnownTokens::TokenNodes SharedMergeTreeKnownTokens::getOld(UInt64
     sorted.reserve(nodes.size());
     for (const auto & [_, node] : nodes)
         sorted.push_back(&node);
-    std::ranges::sort(sorted, {}, [](const auto * node) { return std::tie(node->ctime, node->czxid, node->hash); });
+    /// By the order of creation and not by the time: after a change of the leader of Keeper, the clock can be behind. Then the new
+    /// tokens would look older than the last ones before, and the token of an insert that was just acknowledged could be removed.
+    std::ranges::sort(sorted, {}, [](const auto * node) { return std::tie(node->czxid, node->hash); });
 
     const Int64 last_ctime = sorted.back()->ctime;
     const UInt64 max_age_ms = 1000 * std::min(window_seconds, std::numeric_limits<UInt64>::max() / 1000);
@@ -74,9 +76,9 @@ SharedMergeTreeKnownTokens::TokenNodes SharedMergeTreeKnownTokens::getOld(UInt64
     TokenNodes result;
     for (size_t i = 0; i < sorted.size(); ++i)
     {
-        if (i >= beyond_window && static_cast<UInt64>(last_ctime - sorted[i]->ctime) <= max_age_ms)
-            break;
-        result.push_back(*sorted[i]);
+        const Int64 age_ms = last_ctime - sorted[i]->ctime;
+        if (i < beyond_window || (age_ms > 0 && static_cast<UInt64>(age_ms) > max_age_ms))
+            result.push_back(*sorted[i]);
     }
     return result;
 }
