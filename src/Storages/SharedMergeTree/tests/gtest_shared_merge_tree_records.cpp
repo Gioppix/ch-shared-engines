@@ -803,6 +803,34 @@ TEST(SharedMergeTreeRecords, JobInputsAndTarget)
     expectInvalidRecord(job);
 }
 
+TEST(SharedMergeTreeRecords, ClonesBelongToTheCommittingEpoch)
+{
+    auto entry = checkFixture<LogEntry>(detach_record);
+    auto check = [&]
+    {
+        auto bytes = serializeRecord(entry);
+        const String other(32, 'f');
+        /// Change the author, leaving the clone and its source alone.
+        bytes.replace(bytes.find("epoch: ") + 7, 32, other);
+        bytes.replace(bytes.find("id: ") + 4, 32, other);
+        EXPECT_THROW(parseRecord<LogEntry>(bytes), Exception);
+        auto wrong = entry;
+        wrong.epoch = other;
+        wrong.id = other + "-f1";
+        expectInvalidRecord(wrong);
+    };
+    check();
+    entry.type = "replace";
+    entry.added.push_back({entry.detached.front(), {}});
+    entry.detached.clear();
+    check();
+    entry.type = "move in";
+    entry.removed.clear();
+    entry.void_ranges.clear();
+    entry.cross = CrossTableMove{String(epoch) + "-f2", incarnation};
+    check();
+}
+
 TEST(SharedMergeTreeRecords, ReplaceMergedAndMutatedSource)
 {
     auto entry = checkFixture<LogEntry>(detach_record);

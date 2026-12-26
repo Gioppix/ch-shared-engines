@@ -13,6 +13,11 @@
 
 namespace DB
 {
+namespace ErrorCodes
+{
+    extern const int SUPPORT_IS_DISABLED;
+}
+
 namespace SharedMergeTree
 {
 namespace
@@ -312,6 +317,26 @@ TEST_F(SharedMergeTreeKeeperTest, PartitionAndJobsStartTogether)
     EXPECT_THROW(table.jobsPath("p.q"), Exception);
     EXPECT_THROW(table.blockNumbersPath("p.q"), Exception);
     EXPECT_EQ(table.jobsPath("A-1"), "/t/jobs/A-1");
+}
+
+TEST_F(SharedMergeTreeKeeperTest, InsertCannotLogTokensWithoutCreatingThem)
+{
+    auto insert = allocate();
+    auto change = insertEntry(insert->blockNumber());
+    change.tokens.push_back("token");
+    try
+    {
+        insert->send(change, pin(0));
+        FAIL() << "Committed without writing the token";
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::SUPPORT_IS_DISABLED);
+    }
+    EXPECT_FALSE(insert->mayBeCommitted());
+    EXPECT_TRUE(zk->exists(insert->fencePath()));
+    EXPECT_TRUE(zk->getChildren(table.partsPath()).empty());
+    EXPECT_FALSE(zk->exists(table.logPath(1)));
 }
 
 TEST_F(SharedMergeTreeKeeperTest, StaleMetadataRollsBackFenceRemoval)
