@@ -171,7 +171,12 @@ std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdat
     for (size_t i = 1; i < paths.size(); ++i)
     {
         if (responses[i].error == Error::ZNONODE)
+        {
+            for (size_t j = i + 1; j < paths.size(); ++j)
+                if (responses[j].error == Error::ZOK)
+                    throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} is missing, although {} exists", paths[i], paths[j]);
             break;
+        }
         if (responses[i].error != Error::ZOK)
             throw Coordination::Exception::fromPath(responses[i].error, paths[i]);
         const Int64 number = last + static_cast<Int64>(i);
@@ -901,6 +906,9 @@ SharedMergeTreePartsUpdater::Floor SharedMergeTreePartsUpdater::pinFloor()
 
 void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
 {
+    /// Nothing deletes objects yet. Before anything does, the node also has to list the applied entries that have removed parts
+    /// which a query of this server still reads (`in_use`).
+    ///
     /// The marks come first: with older marks than the position, only less is final.
     Position record;
     record.resolved = current.attempts->getResolved();

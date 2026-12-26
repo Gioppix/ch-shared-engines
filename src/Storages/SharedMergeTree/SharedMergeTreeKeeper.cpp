@@ -249,7 +249,8 @@ void closeEpoch(
 
     const auto path = joinZooKeeperPath(table, "epochs", epoch);
     /// A reconnect changes the child version even if the session has already
-    /// expired again. A sign of life without a reconnect changes only `alive`.
+    /// expired again. Check the version of `alive` directly as well, without
+    /// relying on a set to change the child version of its parent.
     ops.emplace_back(checkIdentity(path, czxid, -1, observation ? observation->member_cversion : -1));
     /// Leave another process's liveness node alone. If it reconnects, removing its
     /// epoch will fail with `ZNOTEMPTY` and abort this entire multi.
@@ -814,6 +815,7 @@ SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpenOnce(
             result.observation = state.observation;
             result.member_data_directory = std::move(state.data_directory);
             result.member_session_timeout_ms = state.session_timeout_ms;
+            result.member_epoch_czxid = state.czxid;
         }
         return result;
     }

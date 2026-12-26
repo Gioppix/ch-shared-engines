@@ -5192,8 +5192,11 @@ If the data in ClickHouse Keeper was lost or damaged, you can save data by movin
                 "and no deduplication of inserts. `DROP TABLE` does not delete objects from object storage.\n\n"
                 "If a server is copied together with its data directory, the tables of the copy stay readonly as long as the original server is "
                 "connected to Keeper, and `DROP TABLE` on the copy does not affect the original server. An original server that has not reached Keeper "
-                "for more than a session timeout counts as gone, and the copy takes over its tables. This protection is complete with ClickHouse Keeper "
-                "26.8 or newer. It does not work for a virtual machine that was cloned while it was running.", base),
+                "for more than a session timeout counts as gone, and the copy takes over its tables. From then on, `DROP TABLE` on the copy drops the "
+                "replica of the original server, and the table itself if it has no other replica. To get rid of a copy, stop it and do not drop its "
+                "tables. Then restart the original server, or detach its tables and attach them again.\n\n"
+                "This protection is complete with ClickHouse Keeper 26.8 or newer. It does not work for a virtual machine that was cloned while it "
+                "was running, or for one that continues from a snapshot of its memory.", base),
             .syntax = fmt::format("ENGINE = Shared{}('zoo_path', 'replica_name'{}) ORDER BY expr", base, arguments),
             .related = {base, "Replicated" + base}});
     }

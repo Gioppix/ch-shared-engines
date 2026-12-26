@@ -12,6 +12,7 @@ function disable_failpoints()
 {
     $CLICKHOUSE_CLIENT -q "
         SYSTEM DISABLE FAILPOINT smt_create_table_throw_after_join;
+        SYSTEM DISABLE FAILPOINT smt_disconnect_like_crash;
         SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_cleanup;
         SYSTEM DISABLE FAILPOINT smt_join_throw_before_confirmation;
         SYSTEM DISABLE FAILPOINT smt_join_throw_before_request;
@@ -113,12 +114,14 @@ sql "SELECT is_readonly, total_replicas, active_replicas FROM system.replicas WH
 # It can also belong to a copy of the server.
 echo "-- a table that has not joined is dropped, and the name has a connection: it stays"
 epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/empty/members' AND name = '1'")
-active=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/empty/epochs/$epoch' AND name = 'active'")
+sql "SYSTEM ENABLE FAILPOINT smt_disconnect_like_crash"
 sql "DETACH TABLE t"
+sql "SYSTEM DISABLE FAILPOINT smt_disconnect_like_crash"
+copy=$(sql "SELECT replaceRegexpOne(value, 'data directory: [0-9a-f]+', 'data directory: $epoch') FROM system.zookeeper WHERE path = '$path/empty/epochs' AND name = '$epoch'")
+keeper "set '$path/empty/epochs/$epoch' '$copy'"
 replace_object "replaceOne(base64Decode('$data'), 'shards: 16', 'shards: 32')"
 sql "ATTACH TABLE t"
 sql "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
-keeper "create '$path/empty/epochs/$epoch/active' '$active'"
 sql "DROP TABLE t SYNC"
 sql "SELECT name, value LIKE '%$epoch%' FROM system.zookeeper WHERE path = '$path/empty/members'"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path/empty/epochs/$epoch' AND name = 'active'"

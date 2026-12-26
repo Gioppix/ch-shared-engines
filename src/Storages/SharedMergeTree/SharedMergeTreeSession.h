@@ -207,9 +207,13 @@ private:
         const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode,
         const std::optional<SharedMergeTreeKeeper::Observation> & observation);
 
+    /// For an epoch that this process has created without getting the reply. A join can take long, for example while Keeper has
+    /// no memory, so it sends signs of life for this epoch, too.
+    void holdFoundEpoch(const zkutil::ZooKeeperPtr & keeper, const OpenResult & opened);
     /// Without `active`, others can see only by this that the epoch of this process is in use. Sends a sign if one is due, and
     /// returns the milliseconds until the next one. Returns nothing if the epoch was closed.
     std::optional<UInt64> signLife(zkutil::ZooKeeper & keeper);
+    void forgetHeld();
     /// Returns false if the epoch can still be open.
     bool closeEpoch(const Joined & current);
 
@@ -271,10 +275,12 @@ private:
 
     /// The last epoch of this process, until it is known to be closed. In contrast to `joined`, it stays without a session.
     JoinedPtr held;
-    /// The parts of the table were loaded in this epoch.
+    /// The parts were loaded in this epoch. Otherwise the ones that the table still has are from an earlier epoch, and nobody
+    /// keeps their objects any more.
     bool is_held_loaded = false;
-    /// The time since `active` of this epoch was lost, or since Keeper has accepted the last sign of life.
-    Stopwatch since_last_sign;
+    /// The time since `active` of this epoch was lost, or since Keeper has accepted the last sign of life. If nobody knows it, a
+    /// sign is due.
+    std::optional<Stopwatch> since_last_sign;
     UInt64 sign_period_ms = 0;
     size_t failures = 0;
     BackgroundSchedulePoolTaskHolder task;
