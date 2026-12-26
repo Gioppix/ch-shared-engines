@@ -111,7 +111,8 @@ public:
 
     /// Creates the directory at `path`, which must not exist, with `files` that are stored already. The
     /// blobs belong to another owner: every record is marked as shared. Readers see the whole directory
-    /// or nothing.
+    /// or nothing. Throws if a file is listed twice, has blobs and inline data, or has a path that is not a
+    /// plain relative one.
     void mountDirectory(const std::string & path, const VectorWithMemoryTracking<MountedFile> & files);
 
     /// True if any shared-blob (`ref_count > 0`) mark is present. Marks are consumed by the

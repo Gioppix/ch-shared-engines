@@ -60,8 +60,9 @@ public:
     /// `from`.
     void moveDirectory(const NormalizedPath & from, const NormalizedPath & to);
 
-    /// Link the root of another tree as the directory at `path`, which must not exist.
-    void attachTree(const NormalizedPath & path, InMemoryDirectoryTree && tree);
+    /// Take the directory at `path` from another tree. It must not exist in this one, and the other
+    /// tree must not be used after that.
+    void attachDirectory(const NormalizedPath & path, InMemoryDirectoryTree && from);
 
     /// Visit every file metadata under the directory at `path` with its full path.
     void forEachMetadataUnder(const NormalizedPath & path, const std::function<void(const std::string &, DiskObjectStorageMetadata &)> & visitor) const;

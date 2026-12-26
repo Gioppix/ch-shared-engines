@@ -184,33 +184,53 @@ DiskObjectStorageMetadata & MetadataStorageFromMemory::findRecordOfBlobUnlocked(
     return *found;
 }
 
+/// `normalizePath` gives a file with such a path another name, or puts it outside of the directory.
+static bool isPathInsideDirectory(std::string_view path)
+{
+    while (true)
+    {
+        const size_t slash = path.find('/');
+        /// Also true if the component is empty.
+        if (path.substr(0, slash).find_first_not_of('.') == std::string_view::npos)
+            return false;
+        if (slash == std::string_view::npos)
+            return true;
+        path.remove_prefix(slash + 1);
+    }
+}
+
 void MetadataStorageFromMemory::mountDirectory(const std::string & path, const VectorWithMemoryTracking<MountedFile> & files)
 {
     const auto directory_path = normalizePath(path);
 
     /// Built aside: a table can mount many large parts while queries read others.
-    InMemoryDirectoryTree directory;
+    InMemoryDirectoryTree mounted;
+    mounted.createDirectoryRecursive(directory_path);
     for (const auto & file : files)
     {
-        chassert(file.objects.empty() || file.inline_data.empty());
+        if (!isPathInsideDirectory(file.path))
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Invalid path `{}` of a file in directory `{}`", file.path, path);
+        if (!file.objects.empty() && !file.inline_data.empty())
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "File `{}` in directory `{}` has both blobs and inline data", file.path, path);
 
-        const auto file_path = normalizePath(file.path);
-        const auto full_path = pathToGenericString(directory_path / file_path);
+        /// As a whole, like the paths of all lookups: the leading dots of a relative path would be lost.
+        const auto file_path = normalizePath(pathToGenericString(directory_path / pathFromString(file.path)));
+        const auto local_path = pathToGenericString(file_path);
 
-        DiskObjectStorageMetadata record(compatible_key_prefix, full_path);
+        DiskObjectStorageMetadata record(compatible_key_prefix, local_path);
         record.objects = file.objects;
         for (auto & object : record.objects)
-            object.local_path = full_path;
+            object.local_path = local_path;
         record.inline_data = file.inline_data;
         record.ref_count = 1;
 
-        directory.createDirectoryRecursive(file_path.parent_path());
-        if (directory.putFile(file_path, std::move(record)))
+        mounted.createDirectoryRecursive(file_path.parent_path());
+        if (mounted.putFile(file_path, std::move(record)))
             throw Exception(ErrorCodes::CORRUPTED_DATA, "File `{}` is listed twice in directory `{}`", file.path, path);
     }
 
     std::unique_lock lock(metadata_mutex);
-    tree.attachTree(directory_path, std::move(directory));
+    tree.attachDirectory(directory_path, std::move(mounted));
 }
 
 bool MetadataStorageFromMemory::hasTransientBuildState() const

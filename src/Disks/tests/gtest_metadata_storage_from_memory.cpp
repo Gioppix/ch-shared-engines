@@ -523,6 +523,52 @@ TEST(MetadataStorageFromMemory, FailedMountLeavesNothing)
     duplicate.push_back(files.front());
     EXPECT_THROW(storage->mountDirectory("other", duplicate), Exception);
     EXPECT_FALSE(storage->existsDirectory("other"));
+
+    /// A file is stored in blobs or inline, not both.
+    auto contradictory = files;
+    contradictory.front().inline_data = "42";
+    EXPECT_THROW(storage->mountDirectory("other", contradictory), Exception);
+    EXPECT_FALSE(storage->existsDirectory("other"));
+
+    /// Not a file inside the directory, or not under the name that it is listed with.
+    for (const auto * path : {"", ".", "...", "/x", "a/", "a//x", "a/./x", "..", "../x", "a/../../x"})
+    {
+        auto invalid = files;
+        invalid.push_back({.path = path, .objects = singleObject("blobs/2", "", 10), .inline_data = {}});
+        EXPECT_THROW(storage->mountDirectory("other", invalid), Exception) << "Path '" << path << "'";
+        EXPECT_FALSE(storage->existsDirectory("other"));
+        EXPECT_FALSE(storage->existsFileOrDirectory("x"));
+    }
+    EXPECT_EQ(storage->listDirectory(""), std::vector<std::string>{"part"});
+}
+
+/// The replica that mounts a part sees the files under the same names as the one that wrote it.
+TEST(MetadataStorageFromMemory, MountedFilesKeepTheirNames)
+{
+    const std::vector<std::string> names{"x", ".x", "x.bin", ".hidden/x.bin", ".hidden/..y", "p.proj/.x", "last."};
+
+    auto writer = makeWritableStorage();
+    auto tx = writer->createTransaction();
+    for (const auto * directory : {"part", "part/.hidden", "part/p.proj"})
+        tx->createDirectory(directory);
+
+    VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> files;
+    for (const auto & name : names)
+    {
+        tx->createMetadataFile("part/" + name, singleObject("blobs/" + name, "part/" + name, 1));
+        files.push_back({.path = name, .objects = singleObject("blobs/" + name, "", 1), .inline_data = {}});
+    }
+
+    auto reader = makeWritableStorage();
+    reader->mountDirectory("part", files);
+
+    for (const auto * directory : {"part", "part/.hidden", "part/p.proj"})
+        EXPECT_EQ(reader->listDirectory(directory), writer->listDirectory(directory));
+    for (const auto & name : names)
+    {
+        ASSERT_TRUE(reader->existsFile("part/" + name)) << name;
+        EXPECT_EQ(reader->getStorageObjects("part/" + name).at(0).remote_path, "blobs/" + name);
+    }
 }
 
 /// A real disk transaction bound to a memory metadata storage: uploads hit the real object
