@@ -28,15 +28,18 @@
 #include <Formats/NativeWriter.h>
 #include <IO/LimitReadBuffer.h>
 #include <IO/Progress.h>
+#include <IO/ReadBufferFromString.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteBuffer.h>
 #include <IO/WriteBufferFromPocoSocket.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/AsynchronousInsertQueue.h>
+#include <Interpreters/Cluster.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Storages/StorageProxy.h>
 #include <Interpreters/InternalTextLogsQueue.h>
+#include <Interpreters/ProcessList.h>
 #include <Interpreters/Session.h>
 #include <Interpreters/Squashing.h>
 #include <Interpreters/TablesStatus.h>
@@ -46,7 +49,7 @@
 #include <Parsers/ASTInsertQuery.h>
 #include <Server/TCPServer.h>
 #include <Storages/ObjectStorage/StorageObjectStorageCluster.h>
-#include <Storages/StorageReplicatedMergeTree.h>
+#include <Storages/MergeTree/IReplicatedMergeTree.h>
 #include <base/defines.h>
 #include <base/scope_guard.h>
 #include <Poco/Net/SocketAddress.h>
@@ -1965,7 +1968,7 @@ void TCPHandler::processTablesStatusRequest()
         /// The initiator asks about this table by name, so a lazily loaded replica is loaded to report its delay.
         /// A table function is not executed for that: it can take as long as its remote source answers,
         /// and the initiator asks while it connects, before every query to the table.
-        if (auto * replicated_table = castStorage<StorageReplicatedMergeTree>(resolveStorageProxyLoading(table), DeferredTable::Skip).get())
+        if (auto * replicated_table = castStorage<IReplicatedMergeTree>(resolveStorageProxyLoading(table), DeferredTable::Skip).get())
         {
             status.is_replicated = true;
             status.absolute_delay = static_cast<UInt32>(replicated_table->getAbsoluteDelay());

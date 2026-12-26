@@ -66,9 +66,10 @@ Discard ==
     /\ UNCHANGED <<env, client, attempt, locks, revoked, committed>>
 
 LoseSession ==
+    LET owner == IF Fault = "CurrentOwner" THEN Session(writer) ELSE request.session IN
     \E s \in live :
         /\ Expire(s)
-        /\ IF s = request.session
+        /\ IF s = owner \/ Fault = "AnyExpiry"
            THEN /\ locks' = {} /\ attempt' = FALSE
            ELSE UNCHANGED <<locks, attempt>>
         /\ UNCHANGED <<client, revoked, committed, exposed>>
@@ -91,4 +92,7 @@ Next ==
 I5 == committed => client # "absent" /\ ~exposed
 I19 == committed => revoked = {}
 AckHasCommit == client = "ack" => committed
+FenceLifetime ==
+    /\ (attempt \/ locks # {}) => request.session \in live
+    /\ (client = "prepared" /\ request.session \in live) => attempt /\ locks = Blocks \ revoked
 =============================================================================
