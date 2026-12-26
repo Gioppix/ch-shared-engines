@@ -42,7 +42,7 @@ Four ideas carry the design:
 | Term | Meaning |
 |---|---|
 | `T` | Keeper path of the table, the first engine argument |
-| incarnation | random UUID of one life of the table, from `CREATE` to `DROP` |
+| incarnation | identifier of one life of the table, from `CREATE` to `DROP`: 128 bits, written like a UUID. It never repeats, because a number that Keeper gives out once is part of it (section 8) |
 | epoch | random UUID chosen by a replica process for one table when it joins; never reused |
 | uid | `<epoch>-<kind><counter>`, the identity of one attempt to write one part |
 | part record | the content of `parts/<name>`: `uid`, `deps`, header, manifest |
@@ -157,7 +157,8 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/cleaning` | persistent, never deleted | uids whose blobs may already be partly deleted |
 | `T/recovery` | persistent, never deleted | `{generation, state, position}`, with the state `off` (section 19) |
 | `<root>/id` | persistent, never deleted | random `root id`, created with `<root>` |
-| `<root>/creating/<incarnation>` | ephemeral, empty | fence of a `CREATE` or of the reservation of a recovery (section 8). The parent is created with `<root>` |
+| `<root>/creating` | persistent, never deleted | created with `<root>` |
+| `<root>/creating/create-<number>` | ephemeral sequential, empty | fence of a `CREATE` or of the reservation of a recovery. The incarnation is derived from its number (section 8) |
 | `<root>/refs/<owner uid>/<referrer uid>` | persistent | blob sharing between parts |
 | `<root>/tables/<incarnation>` | persistent | every existing table: `T`, bucket and prefix, number of shards |
 | `<root>/dropped_tables/<incarnation>` | persistent | the same data for dropped tables whose blobs are not all deleted |
@@ -410,15 +411,16 @@ So one unreadable part costs the queries that need it, and nothing else.
 
 **`CREATE` has a fence, like every other attempt** (section 6). Several servers often run it at the same time, for example with `ON CLUSTER`, and all but one lose. And a multi whose reply was lost can arrive much later, even after another `CREATE` has succeeded and its table was dropped again. Without a fence it would then occupy the free path with an empty table.
 
-1. **Reserve a new incarnation.** It is a random UUID. One multi checks that `<root>/tables/<incarnation>` and `<root>/dropped_tables/<incarnation>` do not exist and creates the ephemeral node `<root>/creating/<incarnation>`. If it is refused, or if its reply is lost, take another random value and touch nothing under the first one. Only a fence whose creation was confirmed is one's own. Random values can repeat, for example in cloned virtual machines that run the same `ON CLUSTER` statement. Then one of them gets the incarnation and the other one does not.
-2. Check that the object `recovery/<incarnation>/table` does not exist, and write it. If it exists, it belongs to a table of a Keeper that was lost: remove the fence and go back to 1.
-3. Send the multi that creates the table. It also **removes the fence**, compared by its `czxid` like everything whose name could recur (rule P0). An incarnation goes into at most one such multi, and is never sent again.
+1. Create the ephemeral **sequential** node `<root>/creating/create-<number>`. This is the fence. Keeper never gives out a number twice, because the parent is never deleted (section 5).
+2. **The incarnation** is `sipHash128` of the `root id`, this number and a fresh random UUID, written as 32 hex digits. So two attempts never have the same one, also if their random generators repeat, as in cloned virtual machines that run the same `ON CLUSTER` statement. The random part covers a Keeper that went back in time and gives out a number again.
+3. Write the object `recovery/<incarnation>/table`. Its key belongs to this attempt alone. A `PUT` or `DELETE` that arrives late can therefore hit nobody else.
+4. Send the multi that creates the table. It also **removes the fence**. An incarnation goes into at most one such multi, and is never sent again.
 
 - *It succeeded:* go on with the join.
 - *The server refused it:* the table of this incarnation will never exist. Remove the fence and the object, and look at the path again with a new incarnation.
-- *The reply was lost:* never send it again, but resolve it, in a new session. Remove the fence, again compared by its `czxid`. If that succeeds, the multi can never be committed. If the fence is gone, or a node with another `czxid` is there, `sync`, and read `<root>/tables/<incarnation>` and `<root>/dropped_tables/<incarnation>` in one multi-read. If one of them exists, the table was created: look at the path, with the proof of identity as always. If there is none, the fence was lost with its session, and the multi can never be committed either. In both cases without a table, remove the object and go on with a new incarnation.
+- *The reply was lost:* never send it again, but resolve it, in a new session. Remove the fence. If that succeeds, the multi can never be committed. If the fence is gone, `sync`, and read `<root>/tables/<incarnation>` and `<root>/dropped_tables/<incarnation>` in one multi-read. If one of them exists, the table was created: look at the path, with the proof of identity as always. If there is none, the fence was lost with its session, and the multi can never be committed either. In both cases without a table, remove the object and go on with a new incarnation.
 
-The object can be deleted without the proofs of section 10, like the blobs of a discarded attempt: nobody else can know the incarnation, nothing else can exist under it, and it is never used again. Only a crash can leave it behind, see "unfinished `CREATE`" in section 7. The reservation of a recovery uses the same fence.
+The object can be deleted without the proofs of section 10, like the blobs of a discarded attempt: nobody else has this incarnation, nothing else can exist under it, and it is never used again. If the reply to step 1 is lost, nothing was written yet: the process starts again, and the unknown node disappears with its session. Only a crash can leave it behind, see "unfinished `CREATE`" in section 7. The reservation of a recovery uses the same fence.
 
 **`CREATE` confirms its join before the local definition is written**, as `ReplicatedMergeTree` does in its constructor. In the other order, a process that dies in between would leave a table that no restart can repair, because `ATTACH` would not find its name. If the process dies after the join, the name stays in Keeper with the server and the table UUID. A repeated `CREATE` with the same UUID, as in a `Replicated` database, takes it at once. Any other takes it like "anyone else" below, after one session timeout. The server alone is not enough as proof, and neither is a missing `active`: it only says that nobody is connected.
 
