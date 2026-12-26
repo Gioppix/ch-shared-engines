@@ -95,6 +95,9 @@ public:
     /// Starts the background task. Returns after its first attempt to join, whether it succeeded or not.
     void start();
 
+    /// Looks at the epoch as soon as possible, without waiting for its watch.
+    void schedule();
+
     /// Stops the background task and removes the liveness node. The epoch stays open, and the next process takes
     /// the name back. Can be called repeatedly, also before `start`. Nothing starts again after that.
     void stop();

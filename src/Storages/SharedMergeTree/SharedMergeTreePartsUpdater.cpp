@@ -148,7 +148,7 @@ void SharedMergeTreePartsUpdater::checkSupported(Int64 number, const LogEntry & 
             "The log entry {} of the type '{}' was written by a newer version, and this version cannot apply it", number, entry.type);
 }
 
-VectorWithMemoryTracking<std::pair<Int64, LogEntry>> SharedMergeTreePartsUpdater::readLog(const Joined & current, Int64 last, size_t max_entries)
+std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdater::readLog(const Joined & current, Int64 last, size_t max_entries)
 {
     Strings paths{current.table->epochPath(current.epoch.epoch)};
     for (size_t i = 1; i <= max_entries; ++i)
@@ -157,10 +157,12 @@ VectorWithMemoryTracking<std::pair<Int64, LogEntry>> SharedMergeTreePartsUpdater
     /// One request. Entries are trimmed only if every open epoch has applied them, so a missing entry means that this is the
     /// head, but only as long as the own epoch is open.
     auto responses = current.keeper->tryGet(paths);
+    if (responses[0].error == Error::ZNONODE)
+        return {};
     if (responses[0].error != Error::ZOK)
         throw Coordination::Exception::fromPath(responses[0].error, paths[0]);
 
-    VectorWithMemoryTracking<std::pair<Int64, LogEntry>> entries;
+    LogEntries entries;
     for (size_t i = 1; i < paths.size(); ++i)
     {
         if (responses[i].error == Error::ZNONODE)
@@ -223,7 +225,9 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
     for (size_t max_entries = min_entries_in_one_read;; max_entries = std::min(2 * max_entries, max_entries_in_one_read))
     {
         const auto entries = readLog(joined_, state.position, max_entries);
-        for (const auto & [number, entry] : entries)
+        if (!entries)
+            throw Coordination::Exception::fromPath(Error::ZNONODE, table.epochPath(joined_.epoch.epoch));
+        for (const auto & [number, entry] : *entries)
         {
             for (const auto & removed : entry.removed)
             {
@@ -243,7 +247,7 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
             }
             state.position = number;
         }
-        if (entries.size() < max_entries)
+        if (entries->size() < max_entries)
             break;
     }
     if (!missing.empty())
@@ -329,6 +333,20 @@ void SharedMergeTreePartsUpdater::deactivate(bool can_read)
     state_changed.notify_all();
 }
 
+void SharedMergeTreePartsUpdater::handleClosedEpoch(const Joined & joined_)
+{
+    {
+        std::lock_guard lock(state_mutex);
+        if (joined.get() != &joined_)
+            return;
+        joined.reset();
+        readable = false;
+    }
+    state_changed.notify_all();
+    LOG_INFO(log, "The epoch {} was closed, so no query is answered until the replica has joined again", joined_.epoch.epoch);
+    storage.session->schedule();
+}
+
 void SharedMergeTreePartsUpdater::run()
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreePartsUpdater::run");
@@ -355,11 +373,16 @@ void SharedMergeTreePartsUpdater::run()
         for (size_t max_entries = min_entries_in_one_read;; max_entries = std::min(2 * max_entries, max_entries_in_one_read))
         {
             const auto entries = readLog(*current, position, max_entries);
-            for (const auto & [number, entry] : entries)
+            if (!entries)
+            {
+                handleClosedEpoch(*current);
+                return;
+            }
+            for (const auto & [number, entry] : *entries)
                 applyEntry(number, entry);
 
             /// Sets the watch and looks in one step, so no entry is missed in between.
-            if (entries.size() < max_entries
+            if (entries->size() < max_entries
                 && !current->keeper->existsWatch(current->table->logPath(position + 1), nullptr, task->getWatchCallback()))
                 break;
         }
