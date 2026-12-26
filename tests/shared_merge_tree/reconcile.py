@@ -833,7 +833,7 @@ class Audit:
             if owner != part.uid:
                 require(not part.count, f"own blobs with borrowed manifest {part.uid}")
             manifest = self.bucket.read(self.prefix + key)
-            blobs = read_manifest(manifest, owner)
+            blobs = read_manifest(manifest, owner, part.info.patch)
             blobs.append((key, size, ""))
         else:
             blobs = part.blobs
