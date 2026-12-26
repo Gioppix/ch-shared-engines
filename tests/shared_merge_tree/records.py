@@ -1,0 +1,333 @@
+"""Independent reader for the version 1 `SharedMergeTree` audit records."""
+
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+HEX = "[0-9a-f]{32}"
+NUMBER = "(?:0|[1-9][0-9]*)"
+UID = rf"{HEX}-[iumc]{NUMBER}"
+FENCE = rf"{HEX}-f{NUMBER}"
+KEY = rf"([0-9a-f]{{2}})/({HEX})/({HEX})/([iumc]{NUMBER})/({NUMBER})"
+ESCAPES = {"t": "\t", "n": "\n", "r": "\r", "\\": "\\", "0": "\0", "b": "\b", "f": "\f", "'": "'"}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def match(pattern, value):
+    result = re.fullmatch(pattern, value)
+    require(result, f"invalid {value!r} for {pattern}")
+    return result.groups()
+
+
+def number(value, bits=64):
+    match(NUMBER, value)
+    n = int(value)
+    require(n < 1 << bits, f"out of range {value}")
+    return n
+
+
+def part_range(name):
+    partition, first, last, level, mutation = match(
+        rf"([a-zA-Z0-9-]+)_(-?{NUMBER})_(-?{NUMBER})_({NUMBER})(?:_({NUMBER}))?", name
+    )
+    number(level, 32)
+    if mutation is not None:
+        number(mutation, 32)
+    require(-(1 << 63) <= int(first) <= int(last) < 1 << 63, f"invalid range {name}")
+    return partition, int(first), int(last)
+
+
+def unescape(value):
+    def decode(m):
+        code = m[1]
+        require(code in ESCAPES, f"invalid escape {m[0]!r}")
+        return ESCAPES[code]
+
+    return re.sub(r"\\(.?)", decode, value)
+
+
+def lines(data):
+    # Escaped files may contain arbitrary non-UTF-8 bytes.
+    require(data.endswith(b"\n"), "truncated record")
+    header, *body = data[:-1].decode(errors="surrogateescape").split("\n")
+    require(header == "format version: 1", f"invalid header {header!r}")
+    for line in body:
+        require("\r" not in line and "\0" not in line, f"invalid line {line!r}")
+        if not line:
+            yield None
+            continue
+        key, sep, raw = line.partition(": ")
+        require(sep and key, f"invalid line {line!r}")
+        yield key, tuple(unescape(field) for field in raw.split("\t"))
+
+
+def record(source, required, optional=(), repeated=(), nested=False):
+    """The schema maps each key to its arity. Only `remove` has a variable tail."""
+    schema = required | dict(optional) | dict(repeated)
+    fields = defaultdict(list)
+    for line in source:
+        if line is None:
+            require(nested, "unexpected empty line")
+            break
+        key, values = line
+        if key.startswith("x-"):
+            continue
+        require(key in schema, f"unknown key {key!r}")
+        require(key in repeated or key not in fields, f"duplicate {key}")
+        arity = schema[key]
+        require(len(values) == arity or (arity == -1 and len(values) >= 4), f"invalid {key} fields")
+        if key in ("add", "detach"):
+            part = read_part(source, nested=key)
+            require(values[0] == (part.name if key == "add" else part.uid), f"{key} record mismatch")
+            fields[key].append(part)
+        elif key in repeated:
+            fields[key].append(values)
+        else:
+            fields[key] = values[0] if arity == 1 else values
+    else:
+        require(not nested, "missing empty line at end of nested record")
+    missing = required.keys() - fields.keys()
+    require(not missing, f"missing fields {sorted(missing)}")
+    return fields
+
+
+@dataclass
+class Part:
+    name: str
+    uid: str
+    count: int
+    size: int
+    deps: dict
+    # Removals and retired records contain only the summary above.
+    metadata: dict | None = None
+    small_files: bytes | None = field(default=None, compare=False)
+
+    def __post_init__(self):
+        match(UID, self.uid)
+        number(self.uid[34:])
+        part_range(self.name)
+        require(self.count or self.uid[33] in "mc", f"no own blobs for {self.uid}")
+        require(self.count or not self.size, "positive bytes without any blobs")
+        for dep, (incarnation, count, _) in self.deps.items():
+            match(UID, dep)
+            number(dep[34:])
+            require(dep != self.uid, f"self reference {dep}")
+            match(HEX, incarnation)
+            require(count > 0, f"dependency owns no blobs {dep}")
+
+    @property
+    def blobs(self):
+        return self.metadata["blob"]
+
+    @property
+    def manifest(self):
+        return self.metadata.get("manifest")
+
+
+def dependencies(entries):
+    deps = {}
+    for uid, incarnation, count, size in entries:
+        require(uid not in deps, f"duplicate dependency {uid}")
+        deps[uid] = (incarnation, number(count), number(size))
+    return deps
+
+
+def read_part(source, nested=False):
+    fields = record(
+        source,
+        dict.fromkeys(
+            (
+                "uid",
+                "name",
+                "rows",
+                "bytes",
+                "uncompressed bytes",
+                "metadata version",
+                "checksum",
+                "created",
+                "storage",
+                "own blobs",
+                "own bytes",
+            ),
+            1,
+        )
+        | {"head": 2},
+        {"partition": 1, "manifest": 2} | ({"small files": 1} if nested == "add" else {}),
+        {"minmax": 2, "blob": 3, "dep": 4},
+        nested=nested,
+    )
+    for key in ("rows", "bytes", "uncompressed bytes", "metadata version", "created"):
+        number(fields[key])
+    number(fields["created"], 63)
+    match(r"[0-9A-F]{32}", fields["checksum"])
+    if "partition" in fields:
+        match(r"(?:[a-f0-9]{2})*", fields["partition"])
+    require("partition" in fields or not fields["minmax"], "minmax without partition")
+    require(len(dict(fields["minmax"])) == len(fields["minmax"]), "duplicate minmax file")
+    for filename, data in fields["minmax"]:
+        match(r"minmax_.+\.idx", filename)
+        match(r"(?:[a-f0-9]{2})*", data)
+    start, end = fields["head"]
+    require(number(start) <= number(end), "invalid head lengths")
+    require(fields["storage"] in ("packed", "full"), "unknown storage")
+    if fields["storage"] == "full":
+        require(start == end == "0", "full part with nonzero packed offsets")
+    require(bool(fields["blob"]) != ("manifest" in fields), "expected either blobs or a manifest")
+    for key, size, _ in fields["blob"]:
+        match(KEY, key)
+        number(size)
+    if "manifest" in fields:
+        key, size = fields["manifest"]
+        match(KEY, key)
+        number(size)
+    small_files = None
+    if "small files" in fields:
+        small_files = fields.pop("small files").encode(errors="surrogateescape")
+        require(fields["storage"] == "packed" or "manifest" in fields, "no manifest for small files")
+        expected = number(start) if fields["storage"] == "packed" else number(fields["manifest"][1])
+        require(len(small_files) == expected, "wrong small files length")
+    return Part(
+        fields["name"],
+        fields["uid"],
+        number(fields["own blobs"]),
+        number(fields["own bytes"]),
+        dependencies(fields["dep"]),
+        dict(fields),
+        small_files,
+    )
+
+
+def read_manifest(data, owner):
+    header, sep, payload = data.partition(b"\n\n")
+    require(sep, "missing manifest delimiter")
+    fields = record(lines(header + b"\n"), {"uid": 1}, repeated={"blob": 3, "file": 2})
+    require(fields["uid"] == owner, "manifest owner mismatch")
+    require(sum(number(size) for _, size in fields["file"]) == len(payload), "manifest payload length mismatch")
+    require(len(dict(fields["file"])) == len(fields["file"]), "duplicate file")
+    for path, _ in fields["file"]:
+        require(path.rsplit("/", 1)[-1] != "data.packed", "inline data.packed")
+    return fields["blob"]
+
+
+def read_retired(data):
+    fields = record(lines(data), {"uid": 1, "name": 1, "own blobs": 1, "own bytes": 1}, repeated={"dep": 4})
+    return Part(
+        fields["name"],
+        fields["uid"],
+        number(fields["own blobs"]),
+        number(fields["own bytes"]),
+        dependencies(fields["dep"]),
+    )
+
+
+LOG_KEYS = {
+    "create": {"metadata", "columns", "metadata version"},
+    "insert": {"add", "token"},
+    "update": {"add"},
+    "attach": {"add", "remove"},
+    "merge": {"add", "remove"},
+    "mutate": {"add", "remove"},
+    "drop": {"remove", "void"},
+    "detach": {"remove", "detach", "void"},
+    "replace": {"add", "remove", "void"},
+    "move out": {"remove", "void", "cross"},
+    "move in": {"add", "cross"},
+    "alter": {"metadata", "columns", "metadata version", "mutation"},
+    "mutation": {"mutation"},
+    "forget mutation": {"forget mutation"},
+    "close epoch": {"closed"},
+    "empty": set(),
+}
+
+
+def check_owners(parts):
+    sizes = {}
+    sources = {}
+    for part in parts:
+        sizes.setdefault(part.uid, set()).add((part.count, part.size))
+        for owner, (inc, count, size) in part.deps.items():
+            sizes.setdefault(owner, set()).add((count, size))
+            sources.setdefault(owner, set()).add(inc)
+        if part.metadata is not None:
+            keys = [part.manifest[0]] if part.manifest else [key for key, _, _ in part.blobs]
+            for key in keys:
+                _, inc, epoch, suffix, _ = match(KEY, key)
+                sources.setdefault(f"{epoch}-{suffix}", set()).add(inc)
+    for uid, values in sizes.items():
+        require(len(values) == 1, f"inconsistent owner size for {uid}")
+    for uid, values in sources.items():
+        require(len(values) == 1, f"inconsistent owner incarnation for {uid}")
+
+
+def read_log(data, sequence):
+    common = {"type": 1, "epoch": 1, "id": 1, "resolved": 4, "replica": 1, "created": 1}
+    fields = record(
+        lines(data),
+        common,
+        {"closed": 1, "cross": 2, "metadata": 1, "columns": 1, "metadata version": 1, "mutation": 2},
+        {"forget mutation": 1, "void": 3, "token": 1, "add": 1, "detach": 1, "remove": -1},
+    )
+    kind = fields["type"]
+    require(kind in LOG_KEYS and fields.keys() - common.keys() <= LOG_KEYS[kind], f"invalid log entry {kind}")
+    require((sequence == 0) == (kind == "create"), f"unexpected {kind} at {sequence}")
+    if kind in {"create", "alter"}:
+        require(LOG_KEYS["create"] <= fields.keys(), f"missing schema in {kind}")
+    if kind in {"insert", "update", "attach", "merge", "mutate"}:
+        require(len(fields["add"]) == 1, f"expected one addition in {kind}")
+    if kind == "mutate":
+        require(len(fields["remove"]) == 1, "expected one mutation input")
+    if kind == "merge":
+        require(fields["remove"], "expected merge inputs")
+    if kind == "drop":
+        require(fields["remove"] or fields["void"], "empty drop")
+    if kind in {"move in", "move out"}:
+        require("cross" in fields, "missing move identity")
+    if kind == "close epoch":
+        require("closed" in fields, "missing closed epoch")
+        match(HEX, fields["closed"])
+    if kind == "mutation":
+        require("mutation" in fields, "missing mutation")
+    if kind == "forget mutation":
+        require(fields["forget mutation"], "missing mutation to forget")
+    kinds = {"insert": "i", "update": "u", "merge": "m", "mutate": "m"}
+    for part in fields["add"] + fields["detach"]:
+        require(part.uid[33] == kinds.get(kind, "c"), f"unexpected uid kind in {kind}")
+    if "mutation" in fields:
+        match(r"[0-9]{10}", fields["mutation"][0])
+    for (mutation,) in fields["forget mutation"]:
+        match(r"[0-9]{10}", mutation)
+    match(HEX, fields["epoch"])
+    require(fields["id"].startswith(fields["epoch"] + "-"), "wrong epoch in log id")
+    if kind in {"insert", "update", "attach", "merge", "mutate"}:
+        require(fields["id"] == fields["add"][0].uid, "log id differs from added uid")
+    else:
+        match(FENCE, fields["id"])
+    number(fields["id"][34:])
+    number(fields["created"], 63)
+    for value in fields["resolved"]:
+        number(value)
+    if "metadata version" in fields:
+        number(fields["metadata version"])
+    if "cross" in fields:
+        match(FENCE, fields["cross"][0])
+        match(HEX, fields["cross"][1])
+    for partition, start, end in fields["void"]:
+        require(partition and number(start, 63) <= number(end, 63), "invalid void range")
+    removals = []
+    for name, uid, count, size, *deps in fields["remove"]:
+        pairs = dependencies(zip(deps[::4], deps[1::4], deps[2::4], deps[3::4], strict=True))
+        removals.append(Part(name, uid, number(count), number(size), pairs))
+    additions, detached = fields["add"], fields["detach"]
+    require(len({part.name for part in additions}) == len(additions), "duplicate addition name")
+    if kind == "detach":
+        require(detached and removals and fields["void"], "incomplete detach")
+        require(
+            sorted(part.name for part in detached) == sorted(part.name for part in removals),
+            "detach name mismatch",
+        )
+    check_owners(additions + detached + removals)
+    return additions, detached, removals
