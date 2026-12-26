@@ -44,7 +44,6 @@
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
-#include <Common/ZooKeeper/ZooKeeperPathUtils.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/formatReadable.h>
 #include <Common/getRandomASCIIString.h>
@@ -236,7 +235,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
                 if (database->getEngineName() != "Replicated")
                     return {};
                 return DatabaseReplica{
-                    .path = zkutil::lexicallyNormalizeZooKeeperPath(getReplicatedDatabaseZooKeeperPath(database)),
+                    .path = getReplicatedDatabaseZooKeeperPath(database),
                     .shard = getReplicatedDatabaseShardName(database),
                     .replica = getReplicatedDatabaseReplicaName(database)};
             },
