@@ -328,7 +328,7 @@ std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMer
     {
         const auto joined = storage.session->tryGetJoined();
         /// After another join the old epoch is closed, and nobody can prove anything about it any more.
-        const bool is_over = joined && !isOf(*joined);
+        bool is_over = joined && !isOf(*joined);
         if (joined && !is_over)
         {
             try
@@ -343,6 +343,8 @@ std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMer
             }
             catch (...)
             {
+                /// The log or the table was damaged, so asking again does not help.
+                is_over = getCurrentExceptionCode() == ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION;
                 tryLogCurrentException(storage.log, "Still unknown whether a merge was committed", LogsLevel::information);
             }
         }

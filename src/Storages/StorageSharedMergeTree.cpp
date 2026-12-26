@@ -445,6 +445,11 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
     stopMerges([](const auto &) { return true; });
     /// Waits for the merges in the background. A commit whose reply was lost is handed over to the updater.
     background_operations_assignee.finish();
+    {
+        /// An `OPTIMIZE` can still hand over a commit with an unknown outcome when it ends.
+        std::unique_lock merges_lock(merges_mutex);
+        merge_ended.wait(merges_lock, [this] { return running_merges.empty(); });
+    }
 
     /// Afterwards nobody can ask any more, and the objects would stay.
     if (updater)
@@ -836,7 +841,9 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::readMergeCandida
     MergeCandidates res;
     res.joined = joined;
 
-    /// These parts are at least as new as the join, because it replaces them before it hands out `joined`.
+    /// This session has seen all entries that these parts come from, so what is read in it from now on is newer. A join reads the
+    /// parts in the new session. If a new session goes on with the epoch, `SharedMergeTreePartsUpdater::resume` has checked that its
+    /// log reaches as far as the parts. If the session changes now, `applyToHead` throws.
     const NameSet partition_ids{partition_id};
     auto before = to_set(updater->getSnapshot(partition_ids));
     auto apply_log = [&](zkutil::ZooKeeper &, const Strings &)
@@ -977,14 +984,14 @@ scope_guard StorageSharedMergeTree::registerMerge(SharedMergeTreeMergeTask & mer
 {
     scope_guard res = [this, &merge]
     {
-        {
-            std::lock_guard lock(merges_mutex);
-            running_merges.erase(&merge);
-        }
         if (merge.isCommitted())
             merge_hints.onCommitted(merge.getJob(), SharedMergeTreeMergeHints::getTime());
         else if (!merge.hasFailed())
             merge_hints.onStopped(merge.getJob());
+
+        std::lock_guard unregister_lock(merges_mutex);
+        running_merges.erase(&merge);
+        merge_ended.notify_all();
     };
 
     merge_hints.onStarted(merge.getJob());

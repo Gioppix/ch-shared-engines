@@ -240,6 +240,7 @@ private:
     MergeTreeDataMergerMutator merger_mutator;
 
     std::mutex merges_mutex;
+    std::condition_variable merge_ended;
     std::unordered_set<SharedMergeTreeMergeTask *> running_merges;
     SharedMergeTreeMergeHints merge_hints;
 
