@@ -541,6 +541,7 @@ class AuditTest(unittest.TestCase):
         late_join=None,
         inverted=None,
         rewritten=None,
+        rewritten_during_log=None,
         creation_ids=None,
         gone=(),
         meanwhile=None,
@@ -554,6 +555,7 @@ class AuditTest(unittest.TestCase):
 
         # These nodes go after their parent was listed. `meanwhile` changes the nodes before the final check.
         gone = set(gone)
+        rewritten_nodes = {rewritten}
 
         def exists(path):
             if path in gone:
@@ -566,7 +568,7 @@ class AuditTest(unittest.TestCase):
             ephemeral_path = path.endswith(("/active", "/cleaner")) or path.startswith("/root/creating/")
             if (ephemeral_path or job) != (path == inverted):
                 return ephemeral
-            if path == rewritten:
+            if path in rewritten_nodes:
                 return SimpleNamespace(**(vars(stat) | {"mzxid": 2}))
             if creation_ids and path in creation_ids:
                 zxid = creation_ids[path]
@@ -580,6 +582,8 @@ class AuditTest(unittest.TestCase):
         def get(path):
             if path in gone or path not in self.nodes:
                 raise NoNodeError
+            if path.startswith("/t/log/"):
+                rewritten_nodes.add(rewritten_during_log)
             data = self.nodes[path]
             return data if isinstance(data, bytes) else encode(data), exists(path)
 
@@ -606,6 +610,7 @@ class AuditTest(unittest.TestCase):
         audit = Audit(
             KeeperSnapshot(client, ROOT), bucket, {"test"}, "", gc_seconds, allow_waiting, expect_retained_drops
         )
+        self.found = audit.errors
         self.output = StringIO()
         with redirect_stdout(self.output), patch("reconcile.time.time", return_value=now.timestamp()):
             status = audit.run()
@@ -632,6 +637,17 @@ class AuditTest(unittest.TestCase):
         self.nodes["/t/closed_epochs"] = f"epoch: {CREATOR}\n"
         with self.assertRaisesRegex(ValueError, "duplicate closure"):
             self.audit()
+
+    def test_position_changes_while_log_is_read(self):
+        """A server does not need an entry any more and writes this, and then a cleaner removes the entry. All is well."""
+        position = f"/t/epochs/{EPOCH}/position"
+        self.nodes[position] += "in use: 0\n"
+        missing = "missing in-use log entries {0} in /t"
+        self.assertEqual(self.audit(), (1, missing))
+        self.assertEqual(self.found, [missing])
+        with self.assertRaisesRegex(ValueError, f"changed node {position}"):
+            self.audit(rewritten_during_log=position)
+        self.assertEqual(self.found, [])
 
     def test_tokens(self):
         log = "/t/log/log-0000000001"
