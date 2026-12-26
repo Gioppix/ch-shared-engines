@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/DataPartStorageOnDiskFull.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
 
 #include <Common/Jemalloc.h>
 #include <Common/ServerOwnedMemory.h>
@@ -12,6 +13,11 @@
 
 namespace DB
 {
+
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsUInt64 packed_part_head_size;
+}
 
 namespace ErrorCodes
 {
@@ -105,13 +111,21 @@ std::shared_ptr<IMergeTreeDataPart> MergeTreeDataPartBuilder::build()
     }
 }
 
-MutableDataPartStoragePtr MergeTreeDataPartBuilder::getPartStorageByType(
+static PackedPartHead getPackedPartHeadToTry(const MergeTreeData & data)
+{
+    PackedPartHead head;
+    head.size_to_try = (*data.getSettings())[MergeTreeSetting::packed_part_head_size];
+    return head;
+}
+
+static MutableDataPartStoragePtr createPartStorage(
     MergeTreeDataPartStorageType storage_type_,
     const VolumePtr & volume_,
     const String & root_path_,
     const String & part_dir_,
     bool initialize,
-    [[maybe_unused]] const ReadSettings & read_settings)
+    const ReadSettings & read_settings,
+    const PackedPartHead & packed_part_head)
 {
     if (!volume_)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot create part storage, because volume is not specified");
@@ -129,11 +143,22 @@ MutableDataPartStoragePtr MergeTreeDataPartBuilder::getPartStorageByType(
         case Type::Full:
             return std::make_shared<DataPartStorageOnDiskFull>(volume_, root_path_, part_dir_);
         case Type::Packed:
-            return std::make_shared<DataPartStorageOnDiskPacked>(volume_, root_path_, part_dir_, read_settings, initialize);
+            return std::make_shared<DataPartStorageOnDiskPacked>(volume_, root_path_, part_dir_, read_settings, initialize, packed_part_head);
         default:
             throw Exception(ErrorCodes::UNKNOWN_PART_TYPE,
                 "Unknown type of storage for part {}", pathFromString(root_path_) / pathFromString(part_dir_));
     }
+}
+
+MutableDataPartStoragePtr MergeTreeDataPartBuilder::getPartStorageByType(
+    MergeTreeDataPartStorageType storage_type_,
+    const VolumePtr & volume_,
+    const String & root_path_,
+    const String & part_dir_,
+    bool initialize,
+    const ReadSettings & read_settings)
+{
+    return createPartStorage(storage_type_, volume_, root_path_, part_dir_, initialize, read_settings, {});
 }
 
 MergeTreeDataPartBuilder & MergeTreeDataPartBuilder::withPartInfo(MergeTreePartInfo part_info_)
@@ -165,7 +190,8 @@ MergeTreeDataPartBuilder & MergeTreeDataPartBuilder::withPartType(MergeTreeDataP
 
 MergeTreeDataPartBuilder & MergeTreeDataPartBuilder::withPartStorageType(MergeTreeDataPartStorageType storage_type_)
 {
-    part_storage = getPartStorageByType(storage_type_, volume, root_path, part_dir, intent == PartDirIntent::OpenExisting, read_settings);
+    part_storage = createPartStorage(
+        storage_type_, volume, root_path, part_dir, intent == PartDirIntent::OpenExisting, read_settings, getPackedPartHeadToTry(data));
     return *this;
 }
 
@@ -175,12 +201,12 @@ MergeTreeDataPartBuilder & MergeTreeDataPartBuilder::withPartFormat(MergeTreeDat
     return part_storage ? *this : withPartStorageType(format_.storage_type);
 }
 
-MergeTreeDataPartBuilder::PartStorageAndMarkType
-MergeTreeDataPartBuilder::getPartStorageAndMarkType(
+static MergeTreeDataPartBuilder::PartStorageAndMarkType openPartStorage(
     const VolumePtr & volume_,
     const String & root_path_,
     const String & part_dir_,
-    const ReadSettings & read_settings_)
+    const ReadSettings & read_settings_,
+    const PackedPartHead & packed_part_head)
 {
     auto disk = volume_->getDisk();
     auto part_relative_path = pathFromString(root_path_) / pathFromString(part_dir_);
@@ -192,19 +218,31 @@ MergeTreeDataPartBuilder::getPartStorageAndMarkType(
 
         if (MarkType::isMarkFileExtension(ext))
         {
-            auto storage = getPartStorageByType(MergeTreeDataPartStorageType::Full, volume_, root_path_, part_dir_, true, read_settings_);
+            auto storage = createPartStorage(
+                MergeTreeDataPartStorageType::Full, volume_, root_path_, part_dir_, true, read_settings_, packed_part_head);
             return {std::move(storage), MarkType(ext)};
         }
 
         if (it->name() == DataPartStorageOnDiskPacked::DATA_FILE_NAME)
         {
-            auto storage = getPartStorageByType(MergeTreeDataPartStorageType::Packed, volume_, root_path_, part_dir_, true, read_settings_);
+            auto storage = createPartStorage(
+                MergeTreeDataPartStorageType::Packed, volume_, root_path_, part_dir_, true, read_settings_, packed_part_head);
             auto mark_type = MergeTreeIndexGranularityInfo::getMarksTypeFromFilesystem(*storage);
             return {storage, mark_type};
         }
     }
 
     return {};
+}
+
+MergeTreeDataPartBuilder::PartStorageAndMarkType
+MergeTreeDataPartBuilder::getPartStorageAndMarkType(
+    const VolumePtr & volume_,
+    const String & root_path_,
+    const String & part_dir_,
+    const ReadSettings & read_settings_)
+{
+    return openPartStorage(volume_, root_path_, part_dir_, read_settings_, {});
 }
 
 MutableDataPartStoragePtr MergeTreeDataPartBuilder::getPartStorageForRemoval(
@@ -235,7 +273,7 @@ MergeTreeDataPartBuilder & MergeTreeDataPartBuilder::withPartFormatFromDisk()
 MergeTreeDataPartBuilder & MergeTreeDataPartBuilder::withPartFormatFromVolume()
 {
     chassert(volume);
-    auto [storage, mark_type] = getPartStorageAndMarkType(volume, root_path, part_dir, read_settings);
+    auto [storage, mark_type] = openPartStorage(volume, root_path, part_dir, read_settings, getPackedPartHeadToTry(data));
 
     if (!storage || !mark_type)
     {

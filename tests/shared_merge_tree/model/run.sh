@@ -501,6 +501,18 @@ check InactiveEnough 12 'Invariant I1 is violated'
 check PinProbe 12 'Invariant NoPinnedWitness is violated'
 check CleanProbe 12 'Invariant NoCleanWitness is violated'
 
+model=CloseRemote
+check None 0 'Model checking completed. No error has been found.'
+check SkipSign 12 'Invariant Allowed is violated'
+check SkipChildren 12 'Invariant Allowed is violated'
+check EarlyStart 12 'Invariant Allowed is violated'
+check EarlyLag 12 'Invariant Allowed is violated'
+check Cversion 12 'Invariant Bounded is violated'
+check IgnoreUse 12 'Invariant Pinned is violated'
+check TableEpoch 12 'Invariant Reason is violated'
+check LagProbe 12 'Invariant NoLagWitness is violated'
+check ReaderProbe 12 'Invariant NoReaderWitness is violated'
+
 model=CleaningSet
 check None 0 'Model checking completed. No error has been found.'
 check IgnoreReference 12 'Invariant Kept is violated'
