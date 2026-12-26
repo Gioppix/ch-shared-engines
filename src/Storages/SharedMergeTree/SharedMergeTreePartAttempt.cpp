@@ -262,14 +262,14 @@ SharedMergeTreePartAttempt::SharedMergeTreePartAttempt(
     writer->id.kind = kind;
     writer->incarnation = marker.incarnation;
     writer->shards = marker.shards;
-    writer->id.counter = joined->attempts.open(kind);
+    writer->id.counter = joined->attempts->open(kind);
     try
     {
         id_string = writer->id.toString();
     }
     catch (...)
     {
-        joined->attempts.discard(kind, writer->id.counter);
+        joined->attempts->discard(kind, writer->id.counter);
         throw;
     }
 }
@@ -374,7 +374,7 @@ void SharedMergeTreePartAttempt::setCommitted()
 {
     state = State::Committed;
     directories->remove(writing_directory);
-    joined->attempts.commit(writer->id.kind, writer->id.counter);
+    joined->attempts->commit(writer->id.kind, writer->id.counter);
 }
 
 void SharedMergeTreePartAttempt::discard() noexcept
@@ -386,7 +386,7 @@ void SharedMergeTreePartAttempt::discard() noexcept
         LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
         const auto keys = directories->getKeys(*writer);
         directories->remove(writing_directory);
-        joined->attempts.discard(writer->id.kind, writer->id.counter);
+        joined->attempts->discard(writer->id.kind, writer->id.counter);
         on_discard();
 
         StoredObjects objects;

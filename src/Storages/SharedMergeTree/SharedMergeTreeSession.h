@@ -7,6 +7,7 @@
 #include <Interpreters/Context_fwd.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/Logger.h>
+#include <Common/Stopwatch.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
 
 #include <atomic>
@@ -47,7 +48,14 @@ public:
         String server;
         String table_uuid;
         String host;
+        /// See `getDataDirectoryID`.
+        std::optional<String> data_directory;
     };
+
+    /// Identifies the data directory of this server as long as the machine runs. A server holds a lock on its directory, so if
+    /// another process has had the same one, that process has ended. A copy of the server has another one. Empty if the
+    /// system does not tell when it was booted: then the directory proves nothing.
+    static std::optional<String> getDataDirectoryID(const String & path);
 
     /// The parts of a new table that only the storage knows.
     struct Definition
@@ -68,8 +76,8 @@ public:
         zkutil::ZooKeeperPtr keeper;
         std::shared_ptr<const SharedMergeTreeKeeper> table;
         SharedMergeTreeKeeper::JoinedEpoch epoch;
-        /// The parts that this epoch writes.
-        mutable SharedMergeTreeAttempts attempts;
+        /// The parts that this epoch writes. The same object in each session of the epoch.
+        std::shared_ptr<SharedMergeTreeAttempts> attempts;
     };
     using JoinedPtr = std::shared_ptr<const Joined>;
 
@@ -82,6 +90,11 @@ public:
         std::function<Int64(const Joined &)> load;
         /// The parts that were loaded become the parts of the table. Called before anybody else gets the new epoch.
         std::function<void(const JoinedPtr &)> activate;
+        /// The epoch goes on in a new session, so the parts are still the right ones. Returns why this is not possible, if Keeper
+        /// does not have everything that it has confirmed before.
+        std::function<std::optional<String>(const JoinedPtr &)> resume;
+        /// Before a join with a new epoch. Returns which entries of the log are missing although this process knows them.
+        std::function<std::optional<String>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &)> find_lost_entries;
         /// `can_read` is false if other replicas do not have to keep the data of this one any more.
         std::function<void(bool can_read)> deactivate;
     };
@@ -98,11 +111,15 @@ public:
     /// Looks at the epoch as soon as possible, without waiting for its watch.
     void schedule();
 
-    /// Stops the background task and removes the liveness node. The epoch stays open, and the next process takes
-    /// the name back. Can be called repeatedly, also before `start`. Nothing starts again after that.
+    /// Stops the background task. The replica is readonly and does not join again. Can be called repeatedly, also before `start`.
     void stop();
 
-    /// For `DROP TABLE`, after `stop`: gives up the name. The last replica also drops the table. If the name
+    /// After `stop`: shows others that this process does not use its epoch any more. With `close_epoch`, the next one can
+    /// take the name at once, wherever it runs. That is only allowed if no query uses a part, because nobody keeps the data
+    /// for a closed epoch.
+    void disconnect(bool close_epoch);
+
+    /// For `DROP TABLE`, after `disconnect`: gives up the name. The last replica also drops the table. If the name
     /// does not belong to this table any more, nothing in Keeper changes.
     void leave(const std::function<void()> & check_cancelled);
 
@@ -146,27 +163,68 @@ private:
         zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const;
     /// After this the attempt cannot take effect any more, or it already has.
     void resolve(zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const;
-    /// Observe an epoch without a connection for the timeout plus one sign period. Return false on a reconnect.
-    /// A brief connection changes the child version. A sign of life without a connection changes the version of `alive`.
-    /// Pass both versions from before the wait into the next request. Start again if the session expires.
-    static bool staysInactive(
-        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, UInt64 timeout_ms,
-        const std::function<void()> & check_cancelled);
+    /// Who uses the epoch that the name of this replica has. See "Is anybody alive under an epoch?" in `ARCHITECTURE.md`.
+    enum class Owner
+    {
+        /// This process has tried to create it.
+        This,
+        /// The epoch was closed, or its process has ended.
+        Nobody,
+        /// Somebody who is alive, or who has taken the name after the first look.
+        Other,
+        /// Look again after `wait_ms`, or as soon as `active` has changed.
+        Unknown,
+    };
+
+    struct Ownership
+    {
+        Owner owner;
+        UInt64 wait_ms = 0;
+        /// The request that closes the epoch has to check it.
+        std::optional<SharedMergeTreeKeeper::Observation> observation = {};
+    };
 
     /// Two processes can have the same identity, for example after a server was copied. If each took the name back from the
     /// other one, this would never end. So the first look at the name goes by the identity, and from then on the name must
     /// have the epoch that was found then, or one that this process has tried to create.
-    bool mayTakeBack(const String & epoch);
-
-    /// Waits for one timeout of a session until the epoch has no connection. Returns false if it still has one then.
-    static bool waitForDisconnect(
-        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch, UInt64 timeout_ms,
-        const std::function<void()> & check_cancelled);
+    void rememberFirstLook(const OpenResult & opened);
+    /// Does not wait. `opened` must have a member and must have been read in this session just before.
+    Ownership findOwner(const zkutil::ZooKeeper & keeper, const OpenResult & opened);
     String describeOtherOwner(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const String & epoch) const;
 
-    /// Returns why the replica must stay readonly, or nothing if it has joined.
-    std::optional<String> attach();
-    void join(const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode, std::optional<SharedMergeTreeKeeper::Observation> observation = {});
+    /// Why the replica is still readonly after an attempt to join.
+    struct Obstacle
+    {
+        String reason;
+        /// Empty if somebody has to act first.
+        std::optional<UInt64> retry_ms = {};
+        bool can_read = false;
+    };
+
+    static Obstacle describePause(UInt64 pause_ms);
+    static String describeLostWrites(const String & evidence);
+    /// If Keeper was restored from an older snapshot, it does not have everything that it has confirmed to this process. Only for
+    /// a process whose last epoch is gone, so before it joins with a new one.
+    std::optional<String> findLostWrites(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table) const;
+    /// Goes on with the epoch `held` in a new session. Returns nothing if the replica is connected again, or if the epoch was
+    /// closed. Then `held` is empty.
+    std::optional<Obstacle> reconnect(const zkutil::ZooKeeperPtr & keeper);
+    /// Joins with a new epoch. Returns nothing if the replica has joined.
+    std::optional<Obstacle> attach(const zkutil::ZooKeeperPtr & keeper);
+    /// Returns nothing if the replica has joined, and otherwise the milliseconds to wait, because Keeper is out of memory.
+    [[nodiscard]] std::optional<UInt64> join(
+        const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode,
+        const std::optional<SharedMergeTreeKeeper::Observation> & observation);
+
+    /// For an epoch that this process has created without getting the reply. A join can take long, for example while Keeper has
+    /// no memory, so it sends signs of life for this epoch, too.
+    void holdFoundEpoch(const zkutil::ZooKeeperPtr & keeper, const OpenResult & opened);
+    /// Without `active`, others can see only by this that the epoch of this process is in use. Sends a sign if one is due, and
+    /// returns the milliseconds until the next one. Returns nothing if the epoch was closed.
+    std::optional<UInt64> signLife(zkutil::ZooKeeper & keeper);
+    void forgetHeld();
+    /// Returns false if the epoch can still be open.
+    bool closeEpoch(const Joined & current);
 
     void run();
     /// The liveness node is removed only together with a check that the epoch is still the one of this process.
@@ -206,7 +264,35 @@ private:
     /// The epochs that this process has tried to create. They are its own, also if the reply was lost.
     UnorderedSetWithMemoryTracking<String> own_epochs;
     /// The epoch that the name had at the first look. It can be the own one from before a restart, or the one of a copy.
+    /// Empty if there was no name, or the one of another table.
     String found_epoch;
+    bool has_looked = false;
+
+    /// An epoch of which it is not known yet whether its process is alive. Only valid in one session.
+    struct ObservedEpoch
+    {
+        String epoch;
+        Int64 session_id;
+        /// The time since `active` has been missing, or since the first look if it is still there.
+        Stopwatch watch{};
+        /// Set as soon as `active` is missing.
+        std::optional<SharedMergeTreeKeeper::Observation> versions = {};
+        /// Its process has shown up. If it is connected, it is still there.
+        bool is_alive = false;
+    };
+    std::optional<ObservedEpoch> observed;
+
+    /// The last epoch in which this process could write, also after it was closed.
+    std::optional<SharedMergeTreeKeeper::JoinedEpoch> last_joined_epoch;
+    /// The last epoch of this process, until it is known to be closed. In contrast to `joined`, it stays without a session.
+    JoinedPtr held;
+    /// The parts were loaded in this epoch. Otherwise the ones that the table still has are from an earlier epoch, and nobody
+    /// keeps their objects any more.
+    bool is_held_loaded = false;
+    /// The time since `active` of this epoch was lost, or since Keeper has accepted the last sign of life. If nobody knows it, a
+    /// sign is due.
+    std::optional<Stopwatch> since_last_sign;
+    UInt64 sign_period_ms = 0;
     size_t failures = 0;
     BackgroundSchedulePoolTaskHolder task;
 };

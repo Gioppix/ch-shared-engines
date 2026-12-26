@@ -57,8 +57,8 @@ public:
     void stop() noexcept;
     bool hasInput(const String & uid) const;
     const SharedMergeTree::Job & getJob() const { return selected.job; }
-    /// A merge of an epoch that is closed cannot be committed.
-    bool isOf(const SharedMergeTreeSession::Joined * joined) const { return epoch_owner == joined; }
+    /// A merge of an epoch that is closed cannot be committed. A new session of the same epoch does not end it.
+    bool isOf(const SharedMergeTreeSession::Joined & joined) const { return joined.epoch.epoch == epoch; }
     /// The number of the log entry, after the last step.
     Int64 getEntry() const { return committed_entry.value(); }
 
@@ -77,6 +77,10 @@ private:
     /// Sends the commit under the current job. Returns nothing if it is proven that the entry does not exist, so that it can be
     /// sent again. Throws if it was refused. If the outcome stays unknown, it also throws, and the attempt is given away.
     std::optional<Int64> send(const SharedMergeTree::LogEntry & entry);
+    /// Reserves the same inputs with a new job. Returns false if they are not free any more, or if the epoch is over.
+    bool assignAgain();
+    /// Returns nothing if the epoch is over. Without a session it waits until there is one.
+    SharedMergeTreeSession::JoinedPtr waitForSession();
     /// Only if the part was not committed for sure.
     void discard();
     bool isStopped();
@@ -98,8 +102,7 @@ private:
     Priority priority;
     State state = State::Prepare;
     std::optional<Int64> committed_entry;
-    /// Only to compare it.
-    const SharedMergeTreeSession::Joined * const epoch_owner;
+    const String epoch;
 
     ContextMutablePtr context;
     ThreadGroupPtr thread_group;

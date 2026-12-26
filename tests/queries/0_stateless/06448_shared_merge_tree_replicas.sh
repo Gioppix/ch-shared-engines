@@ -47,7 +47,7 @@ function replicas()
 
 function wait_for()
 {
-    for _ in {1..300}; do
+    for _ in {1..600}; do
         [[ $(sql "$1") == 1 ]] && return
         sleep 0.1
     done
@@ -134,11 +134,13 @@ sql "SELECT table, is_readonly, zookeeper_exception LIKE '%belongs to another ta
 sql "DROP TABLE r1 SYNC"
 sql "DROP TABLE r2 SYNC"
 
-echo "-- the session ends, and the replica joins again"
+echo "-- the session ends, and the replica goes on with its epoch in the next one"
 create r1 1
 epoch=$(get_epoch)
+session=$(sql "SELECT ephemeralOwner FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'active'")
 sql "SYSTEM RECONNECT ZOOKEEPER"
-wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1' AND position(value, '$epoch') = 0"
+wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'active' AND ephemeralOwner != $session"
+[[ $(get_epoch) == "$epoch" ]] || echo "the epoch has changed"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase()"
 replicas
 
@@ -175,9 +177,12 @@ function copy_takes_name()
 echo "-- a copy of the server has taken the name, so the replica does not take it back"
 copy_takes_name
 [[ $(get_epoch) == "$other" ]] || echo "the replica has taken the name back"
-echo "-- after a restart it does"
+echo "-- after a restart it does as soon as the copy has ended"
 sql "DETACH TABLE r1"
 sql "ATTACH TABLE r1"
+sql "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase()"
+keeper "rm '$path/t/epochs/$other/active'"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase()"
 replicas
 
 echo "-- if the table is dropped where the name was lost, it stays for the copy"

@@ -821,6 +821,7 @@ SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpenOnce(
             result.observation = state.observation;
             result.member_data_directory = std::move(state.data_directory);
             result.member_session_timeout_ms = state.session_timeout_ms;
+            result.member_epoch_czxid = state.czxid;
         }
         return result;
     }
@@ -914,6 +915,27 @@ SharedMergeTreeKeeper::CloseResult SharedMergeTreeKeeper::closeOwnEpoch(
     return CloseResult::Closed;
 }
 
+SharedMergeTreeKeeper::EpochStatus SharedMergeTreeKeeper::getEpochStatus(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
+{
+    const auto list = tablePath() + "/closed_epochs";
+    const Strings paths{markerPath(), list, list + "/" + joined.epoch, epochPath(joined.epoch)};
+    keeper.sync(tablePath());
+    auto reads = keeper.tryGet(paths);
+    for (size_t i = 0; i < paths.size(); ++i)
+        if (reads[i].error != Error::ZOK && reads[i].error != Error::ZNONODE)
+            throw Coordination::Exception::fromPath(reads[i].error, paths[i]);
+
+    if (reads[0].error == Error::ZNONODE || reads[0].stat.czxid != joined.marker_czxid)
+        return EpochStatus::OtherTable;
+    if (reads[1].error == Error::ZNONODE)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", list);
+    if (reads[3].error == Error::ZOK)
+        return EpochStatus::Open;
+    if (reads[2].error == Error::ZOK || std::ranges::contains(parseRecord<ClosedEpochs>(reads[1].data).epochs, joined.epoch))
+        return EpochStatus::Closed;
+    return EpochStatus::Lost;
+}
+
 std::optional<Requests> SharedMergeTreeKeeper::prepareReconnect(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
 {
     checkFeatures(keeper);
@@ -992,11 +1014,11 @@ Requests SharedMergeTreeKeeper::prepareJoin(
     if (keeper.tryGet(name, data, &stat))
         previous = parseRecord<Replica>(data);
     const bool own_name = previous && sameOwner(*previous, owner);
-    if (mode == JoinMode::Attach && !own_name)
+    if ((mode == JoinMode::Attach || mode == JoinMode::ReplaceOwn) && !own_name)
         throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "This table no longer owns replica {}", record.replica);
     if (mode == JoinMode::Create && previous && !own_name)
         throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "Replica {} belongs to another table or server", record.replica);
-    if (observation && previous && (!close_previous || close_previous->closed != previous->epoch))
+    if ((observation || mode == JoinMode::ReplaceOwn) && previous && (!close_previous || close_previous->closed != previous->epoch))
         throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "Replica {} changed while waiting for it to reconnect", record.replica);
 
     auto state = readEpoch(keeper, *this, record.replica, previous ? &*previous : nullptr);
@@ -1018,9 +1040,13 @@ Requests SharedMergeTreeKeeper::prepareJoin(
         ops.emplace_back(checkIdentity(name, stat.czxid, stat.version));
         if (state.open)
         {
-            if (state.active && (mode == JoinMode::TakeOverInactive || observation))
+            /// A copy on a different volume has both UUIDs. Another table
+            /// on this server can have the same data directory.
+            const bool same_directory = own_name && record.data_directory && record.data_directory == state.data_directory;
+            const bool may_replace = mode == JoinMode::ReplaceOwn || (mode != JoinMode::TakeOverInactive && same_directory);
+            if (state.active && (!may_replace || observation))
                 throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "Replica {} is active on another table or server", record.replica);
-            if (mode == JoinMode::TakeOverInactive && !observation)
+            if (!may_replace && !observation)
                 throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "No confirmed inactivity for replica {}", record.replica);
             if (!close_previous)
                 throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS, "Open epoch {} must be closed when taking over {}", previous->epoch, name);

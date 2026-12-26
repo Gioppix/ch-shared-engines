@@ -1,0 +1,15 @@
+-- Keeper does not know the last epoch
+(TABLE_IS_READ_ONLY)
+(TABLE_IS_READ_ONLY)
+-- the epoch is open again although it was gone
+-- Keeper knows again that it was closed, so the replica goes on
+1
+-- the epoch was closed after Keeper was restored, and the number of an acknowledged insert was given out again
+(TABLE_IS_READ_ONLY)
+(TABLE_IS_READ_ONLY)
+3
+-- the same, but the log ends before this number
+(TABLE_IS_READ_ONLY)
+-- the epoch was closed, and then others have trimmed the entry that the replica has applied last. Nothing is missing
+-- Keeper was restored from a snapshot from before the replica was created. Nobody has removed its name
+-- somebody has removed it

@@ -162,9 +162,13 @@ private:
     /// server still writes another part to the directory.
     SharedMergeTreePartAttemptPtr tryStartPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
     SharedMergeTreePartAttemptPtr startPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
-    /// The name of the directory of a part on this server. Names alone are not unique: two replicas can merge the same parts, for
-    /// example if the first one has lost its job, and then this server can have both results for a moment.
+    /// The name of the directory of a part on this server, and its unique name for caches. The name of a part alone is not unique:
+    /// block numbers start again if a table is created again with the same UUID, and also if Keeper has lost writes. And two
+    /// replicas can merge the same parts, for example if the first one has lost its job. Then this server can have both results for
+    /// a moment.
     static String getPartDirectory(const String & part_name, const String & uid);
+    /// Gives a part that this server has written its final directory.
+    static void moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid);
     /// Makes a part of the table usable on this server. Reads from object storage.
     MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record);
     SharedMergeTree::Manifest readManifest(const SharedMergeTree::PartRecord & record) const;
@@ -192,8 +196,10 @@ private:
     /// the partition at the same moment. Then the parts have to be selected again.
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectPartitionMerge(
         const String & partition_id, const CheckCancelled & check_cancelled);
-    /// A new job for a merge that is finished, but whose commit is proven absent. Returns false if its inputs are not free.
-    bool tryAssignAgain(SharedMergeTreeMergeTask::Selected & selected, const CheckCancelled & check_cancelled) const;
+    /// A new job for a merge that is finished, but whose commit is proven absent. `joined` can be a later session of its epoch.
+    /// Returns false if its inputs are not free.
+    bool tryAssignAgain(
+        SharedMergeTreeMergeTask::Selected & selected, const SharedMergeTreeSession::JoinedPtr & joined, const CheckCancelled & check_cancelled) const;
 
     /// Both are called while the log is applied, so they only take notes. Merges that cannot be committed any more are stopped.
     void onApplied(const SharedMergeTreePartsUpdater::AppliedEntry & entry) noexcept;

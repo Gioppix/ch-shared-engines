@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-parallel
+# no-fasttest: needs S3
+# no-parallel: failpoints, and SYSTEM RECONNECT ZOOKEEPER
+
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+# A merge belongs to the epoch of its replica and not to the session, so it survives a new session, although its job does not. And
+# a merge that nobody waits for any more does not hold up the other replicas.
+# The tables are not dropped at the end: the merge gate checks after the test that no discarded part has left objects behind.
+
+path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
+result="$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
+
+function sql()
+{
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
+}
+
+function disable_failpoints()
+{
+    for name in smt_merge_pause_before_commit smt_merge_resolve_fail smt_commit_merge_mutate_zk_fail_before_op; do
+        sql "SYSTEM DISABLE FAILPOINT $name"
+    done
+}
+trap disable_failpoints EXIT
+
+function wait_for()
+{
+    for _ in {1..600}; do
+        [[ $(sql "$1") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: $1"
+}
+
+# New rows in three parts of a new partition, so that no part of an earlier case takes part.
+function insert()
+{
+    sql "INSERT INTO r1 SELECT $1, 1; INSERT INTO r1 SELECT $1, 2; INSERT INTO r1 SELECT $1, 3; SYSTEM SYNC REPLICA r2"
+}
+
+function start_merge()
+{
+    # shellcheck disable=SC2086
+    timeout 120 $CLICKHOUSE_CLIENT --query_id "$CLICKHOUSE_DATABASE-$1" -q "OPTIMIZE TABLE r1 PARTITION $1 SETTINGS optimize_throw_if_noop = 1" > "$result" 2>&1 &
+}
+
+# The job is an ephemeral node, so it goes with the session.
+function reconnect()
+{
+    local epochs
+    epochs=$(sql "SELECT arraySort(groupArray(name)) FROM system.zookeeper WHERE path = '$path/epochs'")
+    sql "SYSTEM RECONNECT ZOOKEEPER"
+    wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/jobs/$1'"
+    wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase()"
+    [[ $(sql "SELECT arraySort(groupArray(name)) FROM system.zookeeper WHERE path = '$path/epochs'") == "$epochs" ]] || echo "the epochs have changed"
+}
+
+function show()
+{
+    # Each merge that was committed has exactly one entry, and no job stays behind.
+    sql "
+        SYSTEM SYNC REPLICA r1;
+        SYSTEM SYNC REPLICA r2;
+        SELECT 'r1', count(), sum(k), arraySort(groupUniqArray(_part)) FROM r1 WHERE p = $1;
+        SELECT 'r2', count(), sum(k), arraySort(groupUniqArray(_part)) FROM r2 WHERE p = $1;
+        SELECT 'merges', countIf(countSubstrings(value, 'merge') > 0 AND position(value, '$1_0_') > 0) FROM system.zookeeper WHERE path = '$path/log';
+        SELECT 'jobs', count() FROM system.zookeeper WHERE path = '$path/jobs/$1'"
+}
+
+for i in 1 2; do
+    sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
+done
+
+echo "-- the session is lost before the commit, so the finished part is committed with a new job"
+insert 1
+sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
+start_merge 1
+sql "SYSTEM WAIT FAILPOINT smt_merge_pause_before_commit PAUSE"
+reconnect 1
+sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
+wait
+cat "$result"
+show 1
+
+echo "-- the same, but the other replica has merged the parts in the meantime"
+insert 2
+sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
+start_merge 2
+sql "SYSTEM WAIT FAILPOINT smt_merge_pause_before_commit PAUSE"
+reconnect 2
+sql "OPTIMIZE TABLE r2 PARTITION 2 SETTINGS optimize_throw_if_noop = 1"
+sql "SYSTEM SYNC REPLICA r1"
+sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
+wait
+grep -o -m1 'was stopped' "$result" || cat "$result"
+show 2
+
+echo "-- the request is lost, and the query is killed before it knows that. The other replica can merge the parts soon"
+insert 3
+sql "SYSTEM ENABLE FAILPOINT smt_merge_resolve_fail"
+sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_before_op"
+start_merge 3
+wait_for "SELECT NOT enabled FROM system.fail_points WHERE name = 'smt_commit_merge_mutate_zk_fail_before_op'"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path/jobs/3'"
+sql "KILL QUERY WHERE query_id = '$CLICKHOUSE_DATABASE-3' ASYNC FORMAT Null"
+wait
+grep -o -m1 'UNKNOWN_STATUS_OF_TRANSACTION' "$result" || cat "$result"
+wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/jobs/3'"
+sql "OPTIMIZE TABLE r2 PARTITION 3 SETTINGS optimize_throw_if_noop = 1"
+show 3
+
+rm "$result"
