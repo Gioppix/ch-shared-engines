@@ -43,9 +43,10 @@ sql "SELECT k FROM r2 ORDER BY k"
 
 echo "-- the next insert works, also after a new join"
 sql "INSERT INTO r1 VALUES (7)"
-# Warns that the outcome of the two commits is still unknown.
-$CLICKHOUSE_CLIENT --send_logs_level fatal -q "DETACH TABLE r1"
-sql "ATTACH TABLE r1"
+# `ATTACH` destroys the detached table, which warns that the outcome of its two commits is still unknown.
+for statement in DETACH ATTACH; do
+    $CLICKHOUSE_CLIENT --send_logs_level fatal -q "$statement TABLE r1" 2>&1
+done
 sql "INSERT INTO r1 VALUES (9)"
 sql "SELECT k FROM r1 ORDER BY k"
 
