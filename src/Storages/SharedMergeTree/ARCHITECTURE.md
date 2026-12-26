@@ -150,6 +150,7 @@ Everything is under `T`, except references between parts, which are global so th
 | `T/retired/<uid>` | persistent | retired parts whose blobs are still referenced |
 | `T/cleaning` | persistent, never deleted | uids whose blobs may already be partly deleted |
 | `T/recovery` | persistent, never deleted | `{generation, state, position}`: how far the table can be recovered from object storage (section 19) |
+| `<root>/id` | persistent, never deleted | random `root id`, created with `<root>` |
 | `<root>/refs/<owner uid>/<referrer uid>` | persistent | blob sharing between parts |
 | `<root>/tables/<incarnation>` | persistent | every existing table: `T`, bucket and prefix, number of shards |
 | `<root>/dropped/<incarnation>` | persistent | the same data for dropped tables whose blobs are not all deleted |
@@ -790,7 +791,18 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 
 **Manifest object:** `format version`, `uid`, the `blob` lines, one `file` line (name, size) for each small file, one empty line, then the bytes of the small files in the same order without separators.
 
-`position`: `applied`, and `in use` for each entry. `resolved` as in log entries. `cleaning`: repeated `uid`. Uids without a record mean nothing and are dropped at the next write. `block_numbers/<partition>`: `base`, repeated `void` (first block, last block). `recovery`: `generation`, `state` (`off`, `starting`, `on`, `stopping`), `position`. `refs/<owner>/<referrer>`: `incarnation` and `T` of the referrer, both required. `tables/<incarnation>` and `dropped/<incarnation>`: `T`, `object storage` (type, such as `s3`), `endpoint` (without the bucket), `bucket`, `prefix`, `shards`, all required.
+`position`: `applied`, and `in use` for each entry. `resolved` as in log entries. `cleaning`: repeated `uid`. Uids without a record mean nothing and are dropped at the next write. `block_numbers/<partition>`: `base`, repeated `void` (first block, last block). `recovery`: `generation`, `state` (`off`, `starting`, `on`, `stopping`), `position`. `refs/<owner>/<referrer>`: `incarnation` and `T` of the referrer, both required. `tables/<incarnation>` and `dropped/<incarnation>`: `T`, `incarnation`, `root id`, `object storage` (type, such as `s3`), `endpoint` (without the bucket), `bucket`, `prefix`, `shards`, all required.
+
+**Identity records.** All use the general rules of this section, so each starts with `format version`. All keys are required, and none of these records ever changes.
+
+| Record | Keys |
+|---|---|
+| `<root>/id` | `root id` (32 hex digits) |
+| `T/table-<incarnation>`, and `T/dropping-<incarnation>` with the same content | `incarnation`, `root` (the path of `<root>`), `root id`, `shards` |
+| `<root>/tables/<incarnation>`, `<root>/dropped/<incarnation>` | see above |
+| object `recovery/<incarnation>/table` | `incarnation`, `T`, `root`, `root id`, `shards`, `created` |
+
+An audit compares them: `incarnation` equals the one in the path or key, and `T`, `root`, `root id` and `shards` are equal wherever they occur. Any difference is an error, because it means that two tables or two Keepers use the same place.
 
 **What must exist**, for an audit with no traffic: each blob of a live, detached or retired record and of a removal in the log, except uids listed in `T/cleaning`, whose blobs may be missing; a reference for each `dep` of those records; a referrer for each reference. A node that disappears while the audit reads means that the audit has to start again.
 
