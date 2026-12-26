@@ -404,12 +404,12 @@ class SharedEngineReplacer:
     TEMP_FILE_MARKER = "shared_engine_replacer_tmp"
 
     SPECIALIZED_ENGINES = "Collapsing|VersionedCollapsing|Summing|Replacing|Aggregating|Coalescing|Graphite"
-    # The last group is the opening parenthesis of the arguments, or both parentheses if there are
-    # no arguments.
-    ENGINES_NON_REPLICATED_REGEXP = rf"(?i)(ENGINE[ =]{{0,5}})((?:{SPECIALIZED_ENGINES}|)MergeTree)\b(\s*\(\s*\)|\s*\(|)"
+    ENGINES_NON_REPLICATED_REGEXP = (
+        rf"(?i)(ENGINE[ =]{{0,5}})((?:{SPECIALIZED_ENGINES}|)MergeTree)\b"
+    )
     # The lookahead skips names in string literals, such as `WHERE engine = 'ReplicatedMergeTree'`.
     ENGINES_REPLICATED_REGEXP = (
-        rf"\bReplicated((?:{SPECIALIZED_ENGINES}|)MergeTree)(?=[\s;(])"
+        rf"\bReplicated((?:{SPECIALIZED_ENGINES}|)MergeTree)(?=[\s;(]|$)"
     )
     NEW_SYNTAX_REPLICATED_MERGE_TREE_RE = (
         r"Replicated[a-zA-Z]*MergeTree\((\\?'.*\\?')?,?(\\?'.*\\?')?[a-zA-Z, _}{]*\)"
@@ -455,45 +455,96 @@ class SharedEngineReplacer:
         r"cluster\(parallel_replicas": r"cluster(default",
     }
 
-    @staticmethod
-    def _get_engine_arguments(line, pos):
+    # How string literals, quoted identifiers and comments of SQL end.
+    SQL_OPENING_RE = re.compile(r"'|\"|`|/\*|--")
+    SQL_CLOSING_RE = {
+        "'": re.compile(r"(?:[^'\\]|\\.|'')*'", re.DOTALL),
+        '"': re.compile(r'(?:[^"\\]|\\.|"")*"', re.DOTALL),
+        "`": re.compile(r"(?:[^`\\]|\\.|``)*`", re.DOTALL),
+        "/*": re.compile(r".*?\*/", re.DOTALL),
+        "--": re.compile(r".*", re.DOTALL),
+    }
+
+    # The same among the arguments of an engine. There the quotes of a literal can be escaped once
+    # more: '\''a'\'' in a shell script and \'a\' in a reference.
+    ARGUMENT_QUOTED_RE = re.compile(
+        r"'\\''.*?'\\''"
+        r"|\\'(?:\\\\(?:\\['\\]|[^\\])|\\[^'\\]|[^\\])*\\'"
+        r"|'(?:[^'\\]|\\.|'')*'"
+        r'|"(?:[^"\\]|\\.|"")*"'
+        r"|`(?:[^`\\]|\\.|``)*`",
+        re.DOTALL,
+    )
+    ARGUMENT_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+
+    def _find_literals_and_comments(self, line, opening):
         """
-        Returns the arguments of the engine whose name ends at `pos`, or `None` if the list of
-        arguments does not end on this line.
+        Returns the ranges of `line` that are string literals, quoted identifiers or comments, and
+        the opening of the last one if it continues on the next line. `opening` is the one that
+        continues from the previous line.
+        """
+        ranges = []
+        begin = pos = 0
+        while True:
+            if opening is None:
+                match = self.SQL_OPENING_RE.search(line, pos)
+                if match is None:
+                    return ranges, None
+                opening = match.group()
+                begin, pos = match.span()
+
+            match = self.SQL_CLOSING_RE[opening].match(line, pos)
+            if match is None:
+                ranges.append((begin, len(line)))
+                return ranges, opening
+
+            pos = match.end()
+            ranges.append((begin, pos))
+            opening = None
+
+    def _parse_engine_arguments(self, line, pos):
+        """
+        Parses the arguments of the engine whose name ends at `pos`. Returns the arguments without
+        comments, and the range between the parentheses. The arguments are `None` if the closing
+        parenthesis is not on this line.
         """
         opening = re.compile(r"\s*\(").match(line, pos)
         if opening is None:
-            return []
+            return [], (pos, pos)
 
-        arguments = []
-        start = opening.end()
+        arguments = [""]
         depth = 1
-        quoted = False
-        for i in range(start, len(line)):
-            char = line[i]
-            if char == "'":
-                quoted = not quoted
-            elif quoted:
+        begin = pos = opening.end()
+        while pos < len(line) and not line.startswith("--", pos):
+            if comment := self.ARGUMENT_COMMENT_RE.match(line, pos):
+                pos = comment.end()
                 continue
-            elif char == "(":
+
+            quoted = self.ARGUMENT_QUOTED_RE.match(line, pos)
+            token = quoted.group() if quoted else line[pos]
+            if token == "(":
                 depth += 1
-            elif char == ")":
+            elif token == ")":
                 depth -= 1
+                if depth == 0:
+                    arguments = [argument.strip() for argument in arguments]
+                    return [argument for argument in arguments if argument], (begin, pos)
 
-            if depth == 0 or (depth == 1 and char == ","):
-                arguments.append(line[start:i].strip())
-                start = i + 1
-            if depth == 0:
-                return [argument for argument in arguments if argument]
+            if token == "," and depth == 1:
+                arguments.append("")
+            else:
+                arguments[-1] += token
+            pos += len(token)
 
-        return None
+        return None, (begin, pos)
 
     @staticmethod
-    def _can_replace_engine(arguments):
-        # The old syntax is `MergeTree(date, [sampling,] key, index_granularity, ...)`. Only there an
-        # argument can be a number. Tables in the old syntax are left as they are.
-        return arguments is not None and not any(
-            argument.isdecimal() for argument in arguments
+    def _is_old_syntax(arguments):
+        # `MergeTree(date, [sampling,] key, index_granularity, ...)`. Only there an argument can be a
+        # number. Tables in the old syntax are left as they are.
+        return any(
+            re.fullmatch(r"[0-9][0-9_]*|0[xX][0-9a-fA-F]+", argument)
+            for argument in arguments
         )
 
     @classmethod
@@ -528,46 +579,58 @@ class SharedEngineReplacer:
         return re.match(r"^(CREATE|ENGINE).*", line, flags=re.IGNORECASE)
 
     def _replace_non_replicated(
-        self, line, escape_quotes, use_random_path, add_path=True, replace_with="Shared"
+        self,
+        line,
+        escape_quotes,
+        use_random_path,
+        literals_and_comments,
+        add_path=True,
+        replace_with="Shared",
     ):
-        def replace(match):
-            engine_clause, engine, parentheses = match.groups()
-            arguments = self._get_engine_arguments(line, match.end(2))
-            if not self._can_replace_engine(arguments):
-                return match.group()
+        basename_no_ext = os.path.splitext(os.path.basename(self.file_name))[0]
+        quote = "\\'" if escape_quotes else "'"
 
-            if not add_path:
-                # in cloud run we remove SMT parameters to use default ZK path and replica
-                return (
-                    engine_clause
-                    + replace_with
-                    + engine
-                    + (parentheses if arguments else "")
+        result = ""
+        pos = 0
+        for match in re.finditer(self.ENGINES_NON_REPLICATED_REGEXP, line):
+            if any(begin <= match.start() < end for begin, end in literals_and_comments):
+                continue
+
+            engine = match.group(2)
+            arguments, (begin, end) = self._parse_engine_arguments(line, match.end())
+            if arguments is None or self._is_old_syntax(arguments):
+                continue
+            # `MergeTree` has arguments only in the old syntax.
+            if arguments and engine.lower() == "mergetree":
+                continue
+
+            new_arguments = []
+            # in cloud run we remove SMT parameters to use default ZK path and replica
+            if add_path:
+                shared_path = "/" + os.path.join(
+                    basename_no_ext.replace("_", "/"), str(os.getpid())
                 )
+                if use_random_path:
+                    self.replaced_engines += 1
+                    shared_path = os.path.join(
+                        shared_path, self.random_path, str(self.replaced_engines)
+                    )
+                new_arguments += [f"{quote}{shared_path}{quote}", f"{quote}1{quote}"]
+            if arguments:
+                new_arguments.append(line[begin:end])
 
-            basename_no_ext = os.path.splitext(os.path.basename(self.file_name))[0]
-            shared_path = "/" + os.path.join(
-                basename_no_ext.replace("_", "/"), str(os.getpid())
-            )
-            if use_random_path:
-                shared_path = os.path.join(shared_path, str(random.randint(1, 1000)))
+            result += line[pos : match.start(2)] + replace_with + engine
+            if new_arguments:
+                result += "(" + ", ".join(new_arguments) + ")"
+            # Skip the closing parenthesis, if there is a list of arguments.
+            pos = end + 1 if begin > match.end() else end
 
-            quote = "\\'" if escape_quotes else "'"
-            engine_path = f"({quote}{shared_path}{quote}, {quote}1{quote}"
-            return (
-                engine_clause
-                + replace_with
-                + engine
-                + engine_path
-                + (", " if arguments else ")")
-            )
-
-        return re.sub(self.ENGINES_NON_REPLICATED_REGEXP, replace, line)
+        return result + line[pos:]
 
     def _replace_replicated(self, line):
         def replace(match):
-            arguments = self._get_engine_arguments(line, match.end())
-            if not self._can_replace_engine(arguments):
+            arguments, _ = self._parse_engine_arguments(line, match.end())
+            if arguments is None or self._is_old_syntax(arguments):
                 return match.group()
             return "Shared" + match.group(1)
 
@@ -665,6 +728,9 @@ class SharedEngineReplacer:
         self.reference_file = reference_file
         self.cloud = cloud
         self.with_echo = False
+        # Tables of one test must not share a path, unless its output contains the path.
+        self.random_path = str(random.randint(1, 1000))
+        self.replaced_engines = 0
         use_random_path = not reference_file and not self._has_show_create_table()
 
         if not self._need_to_replace_something():
@@ -681,7 +747,14 @@ class SharedEngineReplacer:
             open(self.file_name, "r", newline="", encoding="utf-8") as source,
             open(self.temp_file_path, "w", newline="", encoding="utf-8") as modified,
         ):
+            # The opening of a literal or comment that continues on the next line.
+            opening = None
             for line in source:
+                is_sql = file_name.endswith(".sql") and not reference_file
+                line_opening = opening
+                if is_sql:
+                    _, opening = self._find_literals_and_comments(line, line_opening)
+
                 # Replace table engines if echo enabled to match changed reference
                 if (
                     self.cloud or self.args.replace_log_memory_with_mergetree
@@ -732,8 +805,18 @@ class SharedEngineReplacer:
                         line = re.sub(pattern, replacement, line)
 
                 if self.replace_non_replicated:
+                    # The replacements above can have changed the positions in the line.
+                    literals_and_comments = []
+                    if is_sql:
+                        literals_and_comments, _ = self._find_literals_and_comments(
+                            line, line_opening
+                        )
                     line = self._replace_non_replicated(
-                        line, reference_file, use_random_path, add_path=not self.cloud
+                        line,
+                        reference_file,
+                        use_random_path,
+                        literals_and_comments,
+                        add_path=not self.cloud,
                     )
 
                 modified.write(line)
