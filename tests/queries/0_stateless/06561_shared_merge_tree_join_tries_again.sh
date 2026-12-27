@@ -37,6 +37,7 @@ function wait_for()
         sleep 0.1
     done
     echo "timeout: $1"
+    exit 1
 }
 
 function wait_for_failures()
@@ -94,6 +95,7 @@ wait_for_join
 echo $(($(count_closed_epochs) - closed))
 sql "SELECT k FROM t ORDER BY k"
 
+# Each new epoch closes the one before, and its watch wakes up the task too. Without the pause, that would never end.
 echo "-- after the epoch was created, a sign of life does not begin the next attempt"
 sql "DETACH TABLE t"
 closed=$(count_closed_epochs)
