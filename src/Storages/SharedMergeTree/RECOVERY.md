@@ -244,6 +244,8 @@ The blobs of the old incarnation are not deleted at first, because the engine ne
 
 It refuses while another table that is not yet recovered refers to their blobs.
 
+**`start-1` must never become optional.** Until R6, a dropped table is cleaned only if `recovery/<incarnation>/` has no object but `table` (section 7 of the architecture, `DROP TABLE`, step 4). So `start-1` is written before anybody can join a table with this feature, and it is never deleted. Without it, the data of a table that was recovered under another Keeper could be deleted by the old one.
+
 **Who may delete.** Before a worker deletes a blob or releases a reference, it looks, after its last read from Keeper, whether it still has the right. It needs only permanent objects for that, so the right cannot get lost when something is cleaned up:
 
 1. Start with the incarnation that owns the blob or the reference. If it is a lost attempt, start with its direct predecessor instead, because the `end` of that one decided.

@@ -1180,7 +1180,14 @@ class AuditTest(unittest.TestCase):
     def test_last_cleaning(self):
         node = "/t/last_cleaning"
         longest = "\\n" + "e" * 999
-        valid = ("", "finished: 1\n", f"error: {longest}\n", "finished: 1\nerror: Keeper\\tis away\n")
+        valid = (
+            "",
+            "finished: 1\n",
+            f"error: {longest}\n",
+            "finished: 1\nerror: Keeper\\tis away\n",
+            "swept: 1\n",
+            f"finished: 2\nerror: e\nswept: 1\nsweep error: {longest}\n",
+        )
         for fields in valid:
             text = "replica: r\n" + fields
             with self.subTest(fields=fields[:40]), patch.dict(self.nodes, {node: text}):
@@ -1200,6 +1207,11 @@ class AuditTest(unittest.TestCase):
             ("replica: r\nerror: \n", "error of 0 bytes"),
             (f"replica: r\nerror: {longest}e\n", "error of 1001 bytes"),
             (f"replica: r\nerror: {'ä' * 501}\n", "error of 1002 bytes"),
+            ("replica: r\nswept: -1\n", "invalid '-1'"),
+            ("replica: r\nswept: 1\nswept: 1\n", "duplicate"),
+            ("replica: r\nfinished: 1\nsweep error: e\n", "sweep error without a sweep"),
+            ("replica: r\nswept: 1\nsweep error: \n", "sweep error of 0 bytes"),
+            (f"replica: r\nswept: 1\nsweep error: {longest}e\n", "sweep error of 1001 bytes"),
             ("replica: r\nrounds: 1\n", "unknown key"),
             (b"replica: r\n", "invalid header"),
         ):
@@ -1260,6 +1272,29 @@ class AuditTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "changed children"),
             ):
                 self.audit(meanwhile=change)
+
+    def test_lease_of_a_dropped_table(self):
+        node = f"/root/dropped_tables/{INC}"
+        lease = f"{node}/cleaner"
+        self.nodes[node] = self.nodes.pop(f"/root/tables/{INC}")
+        self.remove_table()
+        self.objects.pop(BLOB)
+        self.assertEqual(self.audit(), (0, ""))
+        # It comes and goes at any time, and its content says nothing about this table.
+        with patch.dict(self.nodes):
+            self.assertEqual(self.audit(meanwhile=lambda: self.nodes.update({lease: "epoch: 1\n"})), (0, ""))
+        with patch.dict(self.nodes, {lease: "epoch: 1\n"}):
+            self.assertEqual(self.audit(), (0, ""))
+            with self.assertRaisesRegex(ValueError, "wrong Keeper lifetime"):
+                self.audit(inverted=lease)
+            self.assertEqual(self.audit(meanwhile=lambda: self.nodes.pop(lease)), (0, ""))
+        with (
+            patch.dict(self.nodes, {f"{node}/other": ""}),
+            self.assertRaisesRegex(ValueError, "unexpected nodes"),
+        ):
+            self.audit()
+        with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, "changed children"):
+            self.audit(meanwhile=lambda: self.nodes.update({f"{node}/other": ""}))
 
     def test_removed_tokens(self):
         folder = "/t/deduplication_hashes"
