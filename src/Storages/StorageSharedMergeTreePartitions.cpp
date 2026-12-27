@@ -1710,7 +1710,8 @@ private:
                     if (copies.front().new_part.attempt->getJoined().epoch.epoch != current->epoch.epoch)
                         throw Exception(ErrorCodes::ABORTED, "This replica had to join the table again, so the uploaded parts cannot be used any more");
                     return storage->tryReplacePartition(current, /*partition_id=*/ {}, /*replace=*/ false, copies, commit);
-                });
+                }, "Do not repeat the RESTORE until you have checked which rows were added. "
+                   "With `allow_non_empty_tables` = 1 a retry can add the same rows twice");
             }
             catch (Exception & e)
             {
@@ -1721,7 +1722,7 @@ private:
                         is_unknown ? fmt::format(", and nobody knows yet whether the next {} are, too", std::min(max_parts_of_replace, total - start)) : "",
                         needs_empty_table
                             ? "The table was empty before. If nothing was inserted since, run TRUNCATE TABLE before the RESTORE is repeated"
-                            : "The table can have other rows, which TRUNCATE TABLE would remove too. The names of the added parts are in the log of the server");
+                            : "The table can have other rows, which TRUNCATE TABLE would remove too. Check the part names in the server log against the table");
                 throw;
             }
         }

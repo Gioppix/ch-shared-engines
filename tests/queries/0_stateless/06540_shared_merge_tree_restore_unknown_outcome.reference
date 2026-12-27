@@ -1,5 +1,6 @@
 BACKUP_CREATED
 -- the request is lost
+Do not repeat the RESTORE
 0 of them are there, and nobody knows yet whether the next 9 are
 (UNKNOWN_STATUS_OF_TRANSACTION)
 1 unknown
@@ -7,6 +8,7 @@ BACKUP_CREATED
 replica 1	0	0	0	0
 replica 2	0	0	0	0
 -- the reply is lost
+Do not repeat the RESTORE
 0 of them are there, and nobody knows yet whether the next 9 are
 (UNKNOWN_STATUS_OF_TRANSACTION)
 1 unknown
@@ -30,3 +32,12 @@ replica 2	30	735	9	3
 RESTORED
 replica 1	30	735	9	3
 replica 2	30	735	9	3
+-- a lost reply when the table already had rows
+Do not repeat the RESTORE
+0 of them are there, and nobody knows yet whether the next 9 are
+The table can have other rows
+(UNKNOWN_STATUS_OF_TRANSACTION)
+1 unknown
+0 unknown
+replica 1	60	1470	18	3
+replica 2	60	1470	18	3
