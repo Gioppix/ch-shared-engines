@@ -103,6 +103,12 @@ public:
     Snapshot getSnapshot() const;
     Snapshot getSnapshot(const NameSet & partition_ids) const;
 
+    /// The records of the detached parts at the same position, by their uid. No query reads such a part, so none of them is open.
+    using DetachedParts = MapWithMemoryTracking<String, std::shared_ptr<const SharedMergeTree::PartRecord>>;
+    DetachedParts getDetachedParts() const;
+    /// Nothing if there is none with this uid.
+    std::shared_ptr<const SharedMergeTree::PartRecord> tryGetDetachedPart(const String & uid) const;
+
     /// Applies the log up to the head in the session of `joined_`, and returns the parts of these partitions. Throws if
     /// `joined_` is not the current one any more.
     Snapshot applyToHead(const JoinedPtr & joined_, const NameSet & partition_ids, const CheckCancelled & check_cancelled);
@@ -224,7 +230,14 @@ private:
         String last_entry_id;
         Schema schema;
         TrackedParts parts;
+        DetachedParts detached;
         SharedMergeTreeMutations mutations;
+    };
+
+    struct DetachedChange
+    {
+        DetachedParts added;
+        VectorWithMemoryTracking<String> removed;
     };
 
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
@@ -266,8 +279,8 @@ private:
     /// Everything that belongs to one position changes under one lock.
     /// `new_mutations` is null if they stay the same.
     void change(
-        TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, SharedMergeTreeMutationsPtr new_mutations,
-        EntryID last_entry);
+        TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, DetachedChange detached,
+        SharedMergeTreeMutationsPtr new_mutations, EntryID last_entry);
     void writePosition(const Joined & current);
     /// Without this, removed parts would stay in memory although nobody reads them, and all of them would count as used.
     /// A task of its own, because it waits until their directories are deleted, and a slow disk must not hold back the log.
@@ -292,6 +305,7 @@ private:
 
     /// The current state. Guarded by the lock of the parts of the storage, like the parts that are opened.
     TrackedParts parts;
+    DetachedParts detached_parts;
     std::atomic<Int64> position = -1;
     /// Changes together with the parts.
     Int64 last_removal = -1;

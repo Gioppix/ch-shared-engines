@@ -250,6 +250,7 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
         added.part = selected.mutation
             ? selected.attempt->makeRecord(*new_part, selected.mutation->source.get(), selected.mutation->alter_version)
             : selected.attempt->makeRecord(*new_part);
+        selected.attempt->checkPart(*new_part);
         added.small_files = selected.attempt->takeSmallFiles();
     }
     entry.resolved = joined.attempts->getResolved();
@@ -511,6 +512,9 @@ std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMer
         if (give_up)
         {
             injectMemoryLimit();
+            /// It holds the name of its temporary directory. If the updater finds out that there is no such entry, the same range can be
+            /// merged again at once.
+            merge_task.reset();
             /// If the entry appears in the log, the part is used.
             storage.updater->addUnresolved({std::move(commit), std::move(attempt)});
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,

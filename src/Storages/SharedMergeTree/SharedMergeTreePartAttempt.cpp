@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 
+#include <Core/SettingsEnums.h>
 #include <DataTypes/IDataType.h>
 #include <DataTypes/Serializations/ISerialization.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
@@ -40,6 +41,10 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_new_part_differs_from_files[];
+    extern const char smt_new_part_has_other_size_in_files[];
+    extern const char smt_new_part_loses_columns_substreams[];
+    extern const char smt_new_part_loses_stream[];
     extern const char smt_write_manifest_fail[];
 }
 
@@ -173,7 +178,7 @@ String getFileContents(const IMergeTreeDataPart & part, const String & name, con
         }
     }
 
-    /// With `part_minmax_index_columns = 'with_block_number_offset'`, the index in memory is corrected after it was written.
+    /// The value in memory can be written in another way than the one in the file.
     String contents;
     auto in = part.getDataPartStorage().readFile(name, getReadSettings(), std::nullopt);
     readStringUntilEOF(contents, *in);
@@ -195,7 +200,9 @@ void fillPartition(const IMergeTreeDataPart & part, PartRecord & record)
 
     const auto index = part.getMinMaxIndex();
     size_t i = 0;
-    for (const auto & [column, type] : MergeTreeData::getMinMaxColumns(*metadata, part.storage.getSettings()))
+    /// Without `_block_number` and `_block_offset`. They change if the part gets another block number, and the files keep the old ones.
+    for (const auto & [column, type] : MergeTreeData::getMinMaxColumns(
+        *metadata, part.storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY))
     {
         String name = "minmax_" + escapeForFileName(column) + ".idx";
         if (!part.checksums.has(name))
@@ -270,11 +277,12 @@ bool SharedMergeTreePartDirectories::tryAdd(const Strings & directories, const W
     return true;
 }
 
-void SharedMergeTreePartDirectories::remove(const Strings & directories) noexcept
+void SharedMergeTreePartDirectories::remove(const Strings & directories, const WriterPtr & writer)
 {
     std::lock_guard lock(mutex);
     for (const auto & directory : directories)
-        writers.erase(directory);
+        if (auto it = writers.find(directory); it != writers.end() && it->second == writer)
+            writers.erase(it);
 }
 
 VectorWithMemoryTracking<String> SharedMergeTreePartDirectories::getKeys(const Writer & writer) const
@@ -291,11 +299,10 @@ std::unique_ptr<SharedMergeTreePartAttempt> SharedMergeTreePartAttempt::tryStart
     if (!part_directories->tryAdd(directories, writer))
         return nullptr;
 
-    scope_guard remove_directories([&] { part_directories->remove(directories); });
-    std::unique_ptr<SharedMergeTreePartAttempt> res(new SharedMergeTreePartAttempt(
-        part_directories, std::move(disk), std::move(joined), kind, directories, std::move(on_discard), std::move(log), std::move(writer)));
-    remove_directories.release();
-    return res;
+    /// If the entries stayed, this server could not merge the same parts again. So the guard allocates nothing, and `writer` is copied below.
+    SCOPE_FAIL({ part_directories->remove(directories, writer); });
+    return std::unique_ptr<SharedMergeTreePartAttempt>(new SharedMergeTreePartAttempt(
+        part_directories, std::move(disk), std::move(joined), kind, directories, std::move(on_discard), std::move(log), writer));
 }
 
 SharedMergeTreePartAttempt::SharedMergeTreePartAttempt(
@@ -332,7 +339,7 @@ SharedMergeTreePartAttempt::~SharedMergeTreePartAttempt()
     if (state == State::Writing)
         discard();
     /// If the outcome of the commit stayed unknown, only the objects are kept.
-    directories->remove(writing_directories);
+    directories->remove(writing_directories, writer);
 }
 
 void SharedMergeTreePartAttempt::copySharedObjects(IMergeTreeDataPart & part)
@@ -463,6 +470,12 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part, con
 
     if (is_packed)
     {
+        const auto invalidated = std::ranges::find(manifest.files, IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, &File::path);
+        if (invalidated != manifest.files.end())
+        {
+            record.invalidated_columns = std::move(invalidated->data);
+            manifest.files.erase(invalidated);
+        }
         if (!manifest.files.empty())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The file {} of the new packed part {} has no object", manifest.files.front().path, part.name);
         record.blobs = std::move(manifest.blobs);
@@ -470,6 +483,95 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part, con
     }
     else
         writeManifest(manifest, record);
+    return record;
+}
+
+void SharedMergeTreePartAttempt::checkPart(IMergeTreeDataPart & part) const
+{
+    [[maybe_unused]] auto lose_stream = [&]
+    {
+        auto it = std::ranges::find_if(part.checksums.files, [](const auto & file) { return file.first.ends_with(".bin"); });
+        part.checksums.files.erase(it);
+    };
+    fiu_do_on(FailPoints::smt_new_part_loses_stream, { lose_stream(); });
+
+    /// Every column has its streams in the checksums, and every file of the checksums exists and has its size.
+    part.checkConsistency(/*require_part_metadata=*/ true);
+
+    fiu_do_on(FailPoints::smt_new_part_differs_from_files, { lose_stream(); });
+
+    /// This was about the part in memory. Others see only the files.
+    UnorderedMapWithMemoryTracking<String, String> files;
+    if (part.getDataPartStorage().getType() == MergeTreeDataPartStorageType::Packed)
+    {
+        for (const auto & [name, location] : getArchiveIndex(part))
+            if (location.offset + location.size <= small_files.size())
+                files.emplace(name, small_files.substr(location.offset, location.size));
+    }
+    else
+    {
+        for (auto & file : parseRecord<Manifest>(small_files).files)
+            files.emplace(std::move(file.path), std::move(file.data));
+    }
+
+    fiu_do_on(FailPoints::smt_new_part_has_other_size_in_files,
+    {
+        auto checksums = part.checksums;
+        ++checksums.files.begin()->second.file_size;
+        files["checksums.txt"] = checksums.getSerializedString();
+    });
+    fiu_do_on(FailPoints::smt_new_part_loses_columns_substreams, { files.erase(IMergeTreeDataPart::COLUMNS_SUBSTREAMS_FILE_NAME); });
+
+    auto check = [&](const String & name, bool is_same)
+    {
+        if (!is_same)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The file {} of the new part {} ({}) does not describe the part that was written",
+                name, part.name, id_string);
+    };
+    check("columns.txt", files["columns.txt"] == part.getColumns().toString());
+    /// With the sizes: a reader compares them with the files. The total checksum does not contain them.
+    check("checksums.txt", files["checksums.txt"] == part.checksums.getSerializedString());
+
+    const auto & substreams = part.getColumnsSubstreams();
+    const auto it = files.find(IMergeTreeDataPart::COLUMNS_SUBSTREAMS_FILE_NAME);
+    /// Then no server can open the part without the file.
+    const bool needs_substreams = !substreams.empty()
+        || (part.getType() == MergeTreeDataPartType::Compact && part.index_granularity_info.mark_type.with_substreams);
+    check(IMergeTreeDataPart::COLUMNS_SUBSTREAMS_FILE_NAME, it == files.end() ? !needs_substreams : it->second == substreams.toString());
+}
+
+PartRecord SharedMergeTreePartAttempt::makeClone(const PartRecord & source) const
+{
+    PartRecord record = source;
+    record.uid = id_string;
+    record.created = time(nullptr);
+    if (source.own_blobs)
+        record.deps.push_back({source.uid, writer->incarnation, source.own_blobs, source.own_bytes});
+    record.own_blobs = 0;
+    record.own_bytes = 0;
+    return record;
+}
+
+PartRecord SharedMergeTreePartAttempt::makeAttached(const PartRecord & source, const String & name, Manifest manifest)
+{
+    auto record = makeClone(source);
+    record.name = name;
+
+    WriteBufferFromOwnString invalidated;
+    IMergeTreeDataPart::writeInvalidatedSystemColumns(invalidated, IMergeTreeDataPart::getSystemColumnsToInvalidate(
+        MergeTreePartInfo::fromPartName(name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING)));
+    if (!record.manifest)
+    {
+        record.invalidated_columns = invalidated.str();
+        return record;
+    }
+
+    manifest.uid = id_string;
+    std::erase_if(manifest.files, [](const auto & file) { return file.path == IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME; });
+    manifest.files.push_back({IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, invalidated.str()});
+    std::ranges::sort(manifest.files, {}, &File::path);
+    record.removeUnusedOwners(manifest);
+    writeManifest(manifest, record);
     return record;
 }
 
@@ -540,7 +642,7 @@ void SharedMergeTreePartAttempt::setCommitted()
             tryLogCurrentException(log, "Cannot delete the objects of an empty merged part");
         }
     }
-    directories->remove(writing_directories);
+    directories->remove(writing_directories, writer);
     joined->attempts->commit(writer->id.kind, writer->id.counter);
 }
 
@@ -563,7 +665,7 @@ void SharedMergeTreePartAttempt::discard() noexcept
     try
     {
         LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
-        directories->remove(writing_directories);
+        directories->remove(writing_directories, writer);
         joined->attempts->discard(writer->id.kind, writer->id.counter);
         on_discard();
         deleteObjects();
