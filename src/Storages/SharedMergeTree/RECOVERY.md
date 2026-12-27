@@ -327,7 +327,7 @@ A joining replica may read `segment` objects instead of single parts: list the n
 | 17 | M15 is marked **Model**: the models of the write-once objects, of several losses and of who may delete have to pass before it is merged |
 | 5 | `T/recovery` gets the states `starting`, `on` and `stopping`, and the key `id` of the entry at its position. Both belong to the feature `recovery` in `T/format`. A table has this feature if it was created with recovery on or if recovery was turned on later, and keeps it |
 | 7, `MOVE PARTITION TO TABLE` | allowed if both tables are `off` or `on`, with an `op` object if both are `on` |
-| 7, `DROP TABLE` | two steps directly after the first multi, see below |
+| 7, `DROP TABLE` | three steps directly after the first multi, see below |
 | 10 | an entry is drained only at or below the recovery position. The one function that deletes blobs and releases references follows `end` |
 | 11 | joining may read `segment` objects |
 | 13 | `SYSTEM RESTORE REPLICA`, a statement that releases old incarnations, `system.shared_merge_tree_recoverable`, and the check in `CREATE` |
@@ -335,7 +335,10 @@ A joining replica may read `segment` objects instead of single parts: list the n
 **`DROP TABLE` of the last replica, after its first multi** and before anything else is removed:
 
 1. Settle earlier moves to and from other tables, as described above.
-2. Write `end` with `dropped`. If the object exists and names a successor, a recovery has taken over the table: stop for good, release no reference and delete nothing.
+2. While recovery is on, write the last delta from what the log still has, up to the entry before the first multi of the drop. The first multi closes the last epoch, so no entry can follow.
+3. Write `end` with `dropped`. If the object exists and names a successor, a recovery has taken over the table: stop for good, release no reference and delete nothing.
+
+Step 2 is for a `DROP TABLE` by mistake. The keys of the objects do not say which parts were live, and the records are deleted with the tree. With the last delta, the chain describes the whole table at the moment of the drop, also the inserts of the last seconds. As long as the objects are kept, their rows can be brought back into a new table. If the object storage does not answer, the drop waits, as for `end`.
 
 The statement is acknowledged only after that. So a table whose drop was acknowledged can never be recovered, and a table that was recovered can never be dropped by the old side.
 
