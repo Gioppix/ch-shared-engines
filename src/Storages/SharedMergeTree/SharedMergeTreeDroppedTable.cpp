@@ -27,7 +27,7 @@ using Coordination::Responses;
 namespace
 {
 
-constexpr size_t uids_in_one_read = 100;
+constexpr size_t nodes_in_one_read = 100;
 
 void checkRead(Error error, const String & path)
 {
@@ -176,9 +176,9 @@ SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(zkutil::ZooK
 
     UIDs result;
     const Strings all(uids.begin(), uids.end());
-    for (size_t start = 0; start < all.size(); start += uids_in_one_read)
+    for (size_t start = 0; start < all.size(); start += nodes_in_one_read)
     {
-        const size_t count = std::min(uids_in_one_read, all.size() - start);
+        const size_t count = std::min(nodes_in_one_read, all.size() - start);
         Strings owners;
         for (size_t i = start; i < start + count; ++i)
             owners.push_back(referencesPath(all[i]));
@@ -197,20 +197,24 @@ SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(zkutil::ZooK
         /// disappeared since the list was read, its table can have handed the uid on to another one before, so the next round decides.
         UnorderedSetWithMemoryTracking<String> used;
         Strings own;
-        auto contents = keeper.tryGet(references);
+        zkutil::ZooKeeper::MultiTryGetResponse contents;
         for (size_t i = 0; i < references.size(); ++i)
         {
+            /// A part can be shared with many others.
+            const size_t in_batch = i % nodes_in_one_read;
+            if (in_batch == 0)
+                contents = keeper.tryGet(references.begin() + i, references.begin() + std::min(i + nodes_in_one_read, references.size()));
             const auto owner = references[i].substr(0, references[i].rfind('/'));
-            if (contents[i].error == Error::ZNONODE)
+            if (contents[in_batch].error == Error::ZNONODE)
             {
                 used.insert(owner);
                 continue;
             }
-            checkRead(contents[i].error, references[i]);
+            checkRead(contents[in_batch].error, references[i]);
             bool is_own = false;
             try
             {
-                is_own = parseRecord<Reference>(contents[i].data).incarnation == registry.incarnation;
+                is_own = parseRecord<Reference>(contents[in_batch].data).incarnation == registry.incarnation;
             }
             catch (const Exception & e)
             {

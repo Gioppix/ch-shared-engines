@@ -10,6 +10,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
 #include <Storages/System/SystemTableSourceRegistry.h>
 #include <Common/Exception.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 
@@ -26,6 +27,8 @@ namespace ServerSetting
 
 namespace
 {
+
+constexpr size_t tables_in_one_read = 100;
 
 enum class State : int8_t
 {
@@ -90,41 +93,58 @@ void StorageSystemSharedMergeTreeDropped::fillData(
         if (code != Coordination::Error::ZOK)
             throw Coordination::Exception::fromPath(code, SharedMergeTreeDroppedTable::listPath(root));
 
-        Strings paths;
-        for (const auto & incarnation : incarnations)
-            paths.push_back(SharedMergeTreeDroppedTable::listPath(root) + "/" + incarnation);
-        auto nodes = keeper->tryGet(paths);
-        for (size_t row = 0; row < incarnations.size(); ++row)
+        for (size_t start = 0; start < incarnations.size(); start += tables_in_one_read)
         {
-            if (nodes[row].error == Coordination::Error::ZNONODE)
-                continue;
-            if (nodes[row].error != Coordination::Error::ZOK)
-                throw Coordination::Exception::fromPath(nodes[row].error, paths[row]);
+            const size_t count = std::min(tables_in_one_read, incarnations.size() - start);
+            Strings paths;
+            for (size_t row = 0; row < count; ++row)
+                paths.push_back(SharedMergeTreeDroppedTable::listPath(root) + "/" + incarnations[start + row]);
+            auto nodes = keeper->tryGet(paths);
 
-            SharedMergeTree::RegistryEntry registry;
-            State state = State::Unknown;
-            String error = cleaner.getLastError(name, root, incarnations[row]);
-            try
+            VectorWithMemoryTracking<SharedMergeTree::RegistryEntry> registries(count);
+            Strings errors(count);
+            Strings records;
+            for (size_t row = 0; row < count; ++row)
             {
-                registry = SharedMergeTree::parseRecord<SharedMergeTree::RegistryEntry>(nodes[row].data);
+                if (nodes[row].error != Coordination::Error::ZOK && nodes[row].error != Coordination::Error::ZNONODE)
+                    throw Coordination::Exception::fromPath(nodes[row].error, paths[row]);
+                try
+                {
+                    if (nodes[row].error == Coordination::Error::ZOK)
+                        registries[row] = SharedMergeTree::parseRecord<SharedMergeTree::RegistryEntry>(nodes[row].data);
+                }
+                catch (const Exception & e)
+                {
+                    errors[row] = e.message();
+                }
+                /// The first path stands for a table whose own one is not known, its state is not shown.
+                records.push_back(registries[row].table_path.empty()
+                    ? paths[row] : registries[row].table_path + "/dropping-" + incarnations[start + row]);
             }
-            catch (const Exception & e)
-            {
-                error = e.message();
-            }
-            if (!registry.table_path.empty())
-                state = keeper->exists(registry.table_path + "/dropping-" + incarnations[row]) ? State::RemovingRecords : State::DeletingObjects;
+            auto left = keeper->exists(records);
 
-            size_t i = 0;
-            res_columns[i++]->insert(name);
-            res_columns[i++]->insert(registry.table_path);
-            res_columns[i++]->insert(incarnations[row]);
-            res_columns[i++]->insert(static_cast<UInt64>(nodes[row].stat.ctime / 1000));
-            res_columns[i++]->insert(static_cast<Int8>(state));
-            res_columns[i++]->insert(registry.endpoint);
-            res_columns[i++]->insert(registry.bucket);
-            res_columns[i++]->insert(registry.prefix);
-            res_columns[i++]->insert(error);
+            for (size_t row = 0; row < count; ++row)
+            {
+                /// Another server has just finished with it.
+                if (nodes[row].error == Coordination::Error::ZNONODE)
+                    continue;
+                const auto & incarnation = incarnations[start + row];
+                const auto & registry = registries[row];
+                State state = State::Unknown;
+                if (!registry.table_path.empty())
+                    state = left[row].error == Coordination::Error::ZOK ? State::RemovingRecords : State::DeletingObjects;
+
+                size_t i = 0;
+                res_columns[i++]->insert(name);
+                res_columns[i++]->insert(registry.table_path);
+                res_columns[i++]->insert(incarnation);
+                res_columns[i++]->insert(static_cast<UInt64>(nodes[row].stat.ctime / 1000));
+                res_columns[i++]->insert(static_cast<Int8>(state));
+                res_columns[i++]->insert(registry.endpoint);
+                res_columns[i++]->insert(registry.bucket);
+                res_columns[i++]->insert(registry.prefix);
+                res_columns[i++]->insert(errors[row].empty() ? cleaner.getLastError(name, root, incarnation) : errors[row]);
+            }
         }
     }
 }

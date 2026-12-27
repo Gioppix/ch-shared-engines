@@ -64,6 +64,7 @@ public:
     Worker(const ContextPtr & context_, const Location & location_, const ObjectStoragePtr & object_storage_)
         : context(context_->getGlobalContext())
         , location(location_)
+        , storage_with_caches(object_storage_)
         , object_storage(object_storage_)
         , prefix((std::filesystem::path(location.prefix) / "").string())
         , holder(getRandomHolder())
@@ -98,6 +99,16 @@ private:
     {
         Lease lease;
         Stopwatch watch{};
+    };
+
+    struct Waiting
+    {
+        UInt64 lifetime;
+        UInt64 wait_ms;
+        Stopwatch watch{};
+
+        /// Another lifetime counts at once.
+        bool isTooEarly() const { return lifetime == getLifetime() && watch.elapsedMilliseconds() < wait_ms; }
     };
 
     static UInt64 getLifetime()
@@ -136,7 +147,7 @@ private:
             const auto keeper = context->getDefaultOrAuxiliaryZooKeeper(location.zookeeper_name);
             const auto incarnations = SharedMergeTreeDroppedTable::list(*keeper, location.root);
             auto is_gone = [&](const auto & entry) { return std::ranges::find(incarnations, entry.first) == incarnations.end(); };
-            std::erase_if(complete_rounds, is_gone);
+            std::erase_if(waiting, is_gone);
             {
                 std::lock_guard lock(mutex);
                 std::erase_if(errors, is_gone);
@@ -145,6 +156,9 @@ private:
             {
                 if (stopped)
                     return;
+                if (const auto it = waiting.find(incarnation); it != waiting.end() && it->second.isTooEarly())
+                    continue;
+                waiting.erase(incarnation);
                 String error;
                 try
                 {
@@ -206,9 +220,13 @@ private:
 
         /// By the clock of Keeper alone. If it has gone back, the table is young.
         const Int64 age_ms = lease->ctime - table.getDropTime();
-        const Int64 lifetime_ms = 1000 * static_cast<Int64>(getLifetime());
+        const UInt64 lifetime = getLifetime();
+        const Int64 lifetime_ms = 1000 * static_cast<Int64>(lifetime);
+        /// Nothing can happen before, so do not ask Keeper about each of many tables in every round.
+        auto wait = [&](Int64 wait_ms) { waiting.insert_or_assign(incarnation, Waiting{lifetime, static_cast<UInt64>(wait_ms)}); };
         if (table.isRecordLeft(keeper))
         {
+            /// The next round looks again.
             if (age_ms < std::min(max_wait_for_records_ms, lifetime_ms))
                 return;
             fiu_do_on(FailPoints::smt_drop_table_throw_before_cleanup,
@@ -219,17 +237,17 @@ private:
             table.finishDrop(keeper, [this] { checkStopped(); });
         }
         if (age_ms < lifetime_ms)
+        {
+            wait(std::min(lifetime_ms - age_ms, lifetime_ms));
             return;
-        /// What is left belongs to other tables, too, or can only be an upload that arrives late. Do not list it each hour.
-        if (const auto it = complete_rounds.find(incarnation); it != complete_rounds.end() && it->second.elapsedMilliseconds() < 1000 * getLifetime())
-            return;
+        }
 
-        const bool has_objects = deleteObjects(keeper, table, held);
-        complete_rounds.insert_or_assign(incarnation, Stopwatch());
-        if (has_objects)
+        /// What is left after that belongs to other tables, too, or is an upload that arrives late.
+        if (deleteObjects(keeper, table, held) || age_ms < static_cast<Int64>(1 + quiet_lifetimes) * lifetime_ms)
+        {
+            wait(lifetime_ms);
             return;
-        if (age_ms < static_cast<Int64>(1 + quiet_lifetimes) * lifetime_ms)
-            return;
+        }
         /// Nothing is left. The object `table` goes first: without the registration nobody would look for it any more.
         checkDeletionIsEnabled();
         checkHasNoRecovery(incarnation, /*has_objects=*/ false);
@@ -331,7 +349,7 @@ private:
     {
         if (objects.empty())
             return;
-        const auto removed = removeObjects(object_storage, objects);
+        const auto removed = removeObjects(storage_with_caches, objects);
         if (removed.size() == objects.size())
             return;
         /// It can have been switched off meanwhile.
@@ -342,13 +360,16 @@ private:
 
     const ContextPtr context;
     const Location location;
+    /// To delete, so that the entries of the caches go, too.
+    const ObjectStoragePtr storage_with_caches;
+    /// To list.
     ObjectStoragePtr object_storage;
     const String prefix;
     const String holder;
     const LoggerPtr log;
 
-    /// When the objects of a table were listed for the last time without an error. Only for the task.
-    MapWithMemoryTracking<String, Stopwatch> complete_rounds;
+    /// The tables with which there is nothing to do for now. Only for the task.
+    MapWithMemoryTracking<String, Waiting> waiting;
 
     mutable std::mutex mutex;
     MapWithMemoryTracking<String, String> errors;
