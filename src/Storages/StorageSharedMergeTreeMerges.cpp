@@ -402,6 +402,8 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
             return std::unexpected(SelectMergeFailure{SelectMergeFailure::Reason::CANNOT_SELECT, std::move(reason)});
         };
 
+        /// From the last look.
+        is_busy = false;
         if (options.deduplicate
             && (candidates.metadata_snapshot->getColumns() != options.deduplicate_metadata_snapshot->getColumns()
                 || candidates.metadata_snapshot->getProjections() != options.deduplicate_metadata_snapshot->getProjections()))
