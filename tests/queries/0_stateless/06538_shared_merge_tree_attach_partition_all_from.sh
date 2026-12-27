@@ -29,10 +29,10 @@ path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
 columns="p UInt8, k UInt64, v UInt64, s String"
 settings="min_bytes_for_full_part_storage = 1, min_rows_for_full_part_storage = 0, min_bytes_for_wide_part = 0"
 shared="$settings, storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, enable_block_number_column = 1"
-sql "CREATE TABLE source ($columns) ENGINE = ReplacingMergeTree PARTITION BY p ORDER BY k SETTINGS $settings"
+sql "CREATE TABLE source ($columns) ENGINE = ReplacingMergeTree PARTITION BY p ORDER BY (p, k) SETTINGS $settings"
 sql "SYSTEM STOP MERGES source"
 for table in t moved; do
-    sql "CREATE TABLE $table ($columns) ENGINE = SharedReplacingMergeTree('$path/$table', '1') PARTITION BY p ORDER BY k SETTINGS $shared"
+    sql "CREATE TABLE $table ($columns) ENGINE = SharedReplacingMergeTree('$path/$table', '1') PARTITION BY p ORDER BY (p, k) SETTINGS $shared"
 done
 # The first parts are the largest ones, so that their copies end last.
 for i in {1..12}; do
@@ -56,7 +56,7 @@ sql "ALTER TABLE t DROP PARTITION ALL"
 query_id="$CLICKHOUSE_DATABASE-attach-all"
 sql "SYSTEM ENABLE FAILPOINT smt_replace_partition_pause_before_commit"
 $CLICKHOUSE_CLIENT --query_id "$query_id" -q "ALTER TABLE t ATTACH PARTITION ALL FROM source" 2>&1 |
-    grep -oE "QUERY_WAS_CANCELLED|The partitions .* were attached before this error" | sort -u &
+    grep -oE "QUERY_WAS_CANCELLED|These partitions were attached before the error, do not attach them again: [0-9]*" | sort -u &
 sql "SYSTEM WAIT FAILPOINT smt_replace_partition_pause_before_commit PAUSE"
 sql "KILL QUERY WHERE query_id = '$query_id' ASYNC FORMAT Null"
 sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_commit"

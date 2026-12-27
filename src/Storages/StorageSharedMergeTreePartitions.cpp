@@ -987,7 +987,7 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
         {
             /// Whoever repeats the whole statement would have their rows twice.
             if (!attached.empty())
-                e.addMessage("The partitions {} were attached before this error. Do not attach them again", fmt::join(attached, ", "));
+                e.addMessage("These partitions were attached before the error, do not attach them again: {}", fmt::join(attached, ", "));
             throw;
         }
         attached.push_back(partition_id);
