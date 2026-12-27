@@ -376,6 +376,16 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
 
     const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
     const auto columns = ColumnsDescription::parse(table.columns);
+    auto throw_different = [&]
+    {
+        throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS,
+            "The structure of the table at {} is different from the local one. Local columns:\n{}\nColumns in Keeper:\n{}",
+            zookeeper_info.path, metadata_snapshot->getColumns().toString(/*include_comments=*/ true), table.columns);
+    };
+    /// First, because the keys in Keeper can have columns that are not in the local table. Comparing them would only say that these are unknown.
+    if (columns != metadata_snapshot->getColumns())
+        throw_different();
+
     const auto metadata = ReplicatedMergeTreeTableMetadata::parseAndNormalize(
         table.metadata, columns,
         metadata_snapshot->add_minmax_index_for_numeric_columns,
@@ -384,10 +394,8 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
     const bool is_metadata_equal = ReplicatedMergeTreeTableMetadata(*this, metadata_snapshot).checkEquals(
         metadata, metadata_snapshot->columns, metadata_snapshot->virtuals, getStorageID().getNameForLogs(), getContext());
 
-    if (!is_metadata_equal || columns != metadata_snapshot->getColumns())
-        throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS,
-            "The structure of the table at {} is different from the local one. Local columns:\n{}\nColumns in Keeper:\n{}",
-            zookeeper_info.path, metadata_snapshot->getColumns().toString(/*include_comments=*/ true), table.columns);
+    if (!is_metadata_equal)
+        throw_different();
 }
 
 void StorageSharedMergeTree::startup()
