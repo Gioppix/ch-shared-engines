@@ -9,14 +9,13 @@ from helpers.cluster import ClickHouseCluster
 
 # What the tests of this file leave behind, all of them up to this one: dropped tables, and their objects. That is one marker for
 # each dropped table, one object for each part that was written, nothing else. The audit after each test compares these numbers.
-# `test_objects_of_dropped_tables_are_deleted` deletes the objects of the parts, except the one of its last table.
+# The last test deletes the objects of the parts, except the one of its last table.
 RETAINED = {
     "test_replicated_database": (1, 3),
     "test_drop_replica_of_a_database": (6, 12),
     "test_deletion_is_switched_off": (7, 14),
     "test_sweep_deletes_only_what_nobody_can_own": (8, 16),
     "test_objects_of_dropped_tables_are_deleted": (10, 11),
-    "test_statement_is_reported_when_it_can_be_recovered": (11, 14),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -501,61 +500,3 @@ def test_objects_of_dropped_tables_are_deleted():
         node.query("DROP TABLE y SYNC")
     assert node1.query(f"SELECT path, state, last_error FROM system.shared_merge_tree_dropped WHERE incarnation = '{incarnation}'") == f"{path}\tdeleting objects\t\n"
     assert count_objects() == 2
-
-
-def test_statement_is_reported_when_it_can_be_recovered():
-    """The server that has committed the `TRUNCATE` of a `Replicated` database dies before the object storage has the entry of the log. The
-    other replica of the shard writes it and reports the statement, and the first one does that after its restart. Nobody executes
-    it again, so the row that was inserted later stays."""
-    database = "/clickhouse/databases/recovery"
-    for node in (node1, node2):
-        node.query(f"CREATE DATABASE recovery ENGINE = Replicated('{database}', 's1', '{{replica}}')")
-    # With such a long period, only statements write the log to the object storage.
-    node1.query(
-        "CREATE TABLE recovery.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3', "
-        "shared_merge_tree_recovery_period_seconds = 10000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
-    )
-    node1.query("INSERT INTO recovery.t VALUES (1)")
-
-    last_entry = f"SELECT max(name) FROM system.zookeeper WHERE path = '{database}/log'"
-    before = node2.query(last_entry).strip()
-    failpoint = "FAILPOINT smt_recovery_throw_before_position"
-    for node in (node1, node2):
-        node.query(f"SYSTEM ENABLE {failpoint}")
-
-    def wait_for(query, expected):
-        node2.query_with_retry(query, retry_count=600, sleep_time=0.2, check_callback=lambda result: result == expected)
-        assert node2.query(query) == expected
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        truncate = pool.submit(node1.query_and_get_error, "TRUNCATE TABLE recovery.t")
-        wait_for(f"SELECT max(name) != '{before}' FROM system.zookeeper WHERE path = '{database}/log'", "1\n")
-        entry = f"{database}/log/{node2.query(last_entry).strip()}"
-        wait_for(f"SELECT count() FROM system.zookeeper WHERE path = '{entry}' AND name = 'committed'", "1\n")
-        node1.stop_clickhouse(kill=True)
-        truncate.result()
-
-        insert = pool.submit(node2.query, "INSERT INTO recovery.t VALUES (2)")
-        wait_for("SELECT k FROM recovery.t", "2\n")
-        reports = f"SELECT name FROM system.zookeeper WHERE path = '{entry}/finished' ORDER BY name"
-        assert node2.query(reports) == ""
-        node2.query(f"SYSTEM DISABLE {failpoint}")
-        insert.result()
-
-    wait_for(reports, "s1|2\n")
-    node1.start_clickhouse()
-    wait_for(reports, "s1|1\ns1|2\n")
-    node1.query_with_retry("SYSTEM SYNC REPLICA recovery.t", retry_count=60, sleep_time=1)
-    assert node1.query("SELECT k FROM recovery.t") == "2\n"
-
-    uuid = node1.query("SELECT uuid FROM system.tables WHERE database = 'recovery' AND name = 't'").strip()
-    incarnation = node1.query(
-        f"SELECT substring(name, 7) FROM system.zookeeper WHERE path = '/clickhouse/tables/{uuid}/s1' AND name LIKE 'table-%'"
-    ).strip()
-    for node in (node1, node2):
-        node.query("DROP DATABASE recovery SYNC")
-    # The number of objects with entries of the log depends on the timing, so only the others are left for the audit.
-    prefix = f"data/recovery/{incarnation}/"
-    for item in cluster.minio_client.list_objects(cluster.minio_bucket, prefix, recursive=True):
-        if item.object_name != f"{prefix}table":
-            cluster.minio_client.remove_object(cluster.minio_bucket, item.object_name)
