@@ -173,6 +173,14 @@ SharedMergeTreePartsUpdater::TrackedPartPtr SharedMergeTreePartsUpdater::track(c
     return res;
 }
 
+SharedMergeTreeMutations::EntryPtr SharedMergeTreePartsUpdater::parseMutation(const Mutation & mutation) const
+{
+    auto entry = SharedMergeTreeMutations::parse(mutation);
+    /// Whoever committed it has replaced every expression with the `ID '...'` of its partition, so nothing is evaluated here.
+    storage.resolvePartitionIdsOfScopedCommands(entry->commands, storage.getContext(), /*only_pinned=*/ true);
+    return entry;
+}
+
 void SharedMergeTreePartsUpdater::checkSupported(Int64 number, const LogEntry & entry)
 {
     /// The codec has checked that only an `alter` entry has a structure.
@@ -303,7 +311,7 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
             else if (response.error != Error::ZOK)
                 throw Coordination::Exception::fromPath(response.error, paths[i - begin]);
             else
-                state.mutations.add(SharedMergeTreeMutations::parse({mutation_ids[i], response.data}));
+                state.mutations.add(parseMutation({mutation_ids[i], response.data}));
         }
     }
 
@@ -334,7 +342,7 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
             if (entry.type == "alter")
                 state.schema = {*entry.metadata, *entry.columns, *entry.metadata_version};
             if (entry.mutation)
-                state.mutations.add(SharedMergeTreeMutations::parse(*entry.mutation));
+                state.mutations.add(parseMutation(*entry.mutation));
             for (const auto & id : entry.forget_mutations)
                 if (!missing_mutations.erase(id))
                     state.mutations.forget(id);
@@ -681,7 +689,7 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
     {
         new_mutations = std::make_shared<SharedMergeTreeMutations>(*getMutations());
         if (entry.mutation)
-            new_mutations->add(SharedMergeTreeMutations::parse(*entry.mutation));
+            new_mutations->add(parseMutation(*entry.mutation));
         for (const auto & id : entry.forget_mutations)
             new_mutations->forget(id);
         /// As after an `ALTER`.

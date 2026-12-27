@@ -32,7 +32,8 @@ public:
     using ByVersion = std::map<Int64, EntryPtr>;
     using ByPartition = std::unordered_map<String, ByVersion>;
 
-    static EntryPtr parse(const SharedMergeTree::Mutation & mutation);
+    /// The partitions of commands with `IN PARTITION` are not resolved yet, see `SharedMergeTreePartsUpdater::parseMutation`.
+    static std::shared_ptr<ReplicatedMergeTreeMutationEntry> parse(const SharedMergeTree::Mutation & mutation);
 
     /// Throws if the order above would be violated.
     void add(EntryPtr entry);

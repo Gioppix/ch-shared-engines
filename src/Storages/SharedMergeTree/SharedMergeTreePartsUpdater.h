@@ -224,6 +224,9 @@ private:
 
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
     static void checkSupported(Int64 number, const SharedMergeTree::LogEntry & entry);
+    /// With the partitions of the commands that name some. A query that applies mutations while it reads leaves out a command
+    /// whose partitions are not known.
+    SharedMergeTreeMutations::EntryPtr parseMutation(const SharedMergeTree::Mutation & mutation) const;
     struct ReadEntry
     {
         Int64 number;

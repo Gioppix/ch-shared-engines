@@ -13,9 +13,9 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
 }
 
-SharedMergeTreeMutations::EntryPtr SharedMergeTreeMutations::parse(const SharedMergeTree::Mutation & mutation)
+std::shared_ptr<ReplicatedMergeTreeMutationEntry> SharedMergeTreeMutations::parse(const SharedMergeTree::Mutation & mutation)
 {
-    return std::make_shared<const ReplicatedMergeTreeMutationEntry>(ReplicatedMergeTreeMutationEntry::parse(mutation.text, mutation.id));
+    return std::make_shared<ReplicatedMergeTreeMutationEntry>(ReplicatedMergeTreeMutationEntry::parse(mutation.text, mutation.id));
 }
 
 void SharedMergeTreeMutations::add(EntryPtr entry)
