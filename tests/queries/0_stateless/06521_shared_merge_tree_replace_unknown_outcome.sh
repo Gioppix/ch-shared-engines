@@ -83,7 +83,7 @@ sql "ALTER TABLE r1 ATTACH PARTITION ID 'all'"
 sql "ALTER TABLE r1 REPLACE PARTITION ID 'all' FROM source"
 show
 
-echo "-- to repeat `ATTACH PARTITION FROM` would add the rows again if only its reply was lost"
+echo "-- to repeat ATTACH PARTITION FROM would add the rows again if only its reply was lost"
 lose before "ALTER TABLE r1 ATTACH PARTITION ID 'all' FROM source" "look at the partition first"
 lose after "ALTER TABLE r1 ATTACH PARTITION ID 'all' FROM source" "look at the partition first"
 

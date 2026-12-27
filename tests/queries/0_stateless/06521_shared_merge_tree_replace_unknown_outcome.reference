@@ -33,7 +33,7 @@ detached	3
 replica 1	30	735	3
 replica 2	30	735	3
 detached	0
--- to repeat `ATTACH PARTITION FROM` would add the rows again if only its reply was lost
+-- to repeat ATTACH PARTITION FROM would add the rows again if only its reply was lost
 look at the partition first
 1 unknown
 0 unknown
