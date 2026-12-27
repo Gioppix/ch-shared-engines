@@ -16188,6 +16188,11 @@ MergeTreeData & MergeTreeData::checkStructureAndGetMergeTreeData(
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
             "REPLACE/ATTACH PARTITION FROM a source table with `leader_election` is not supported");
 
+    /// Its disk accepts only files of new parts of that table, and only the parts that this server has opened would be found.
+    if (src_data->isSharedStorage())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "REPLACE/ATTACH PARTITION FROM a table with the engine {} is not supported yet. Use INSERT ... SELECT", src_data->getName());
+
     if (my_snapshot->getColumns().getAllPhysical().sizeOfDifference(src_snapshot->getColumns().getAllPhysical()))
         throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS, "Tables have different structure");
 
