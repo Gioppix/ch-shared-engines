@@ -490,7 +490,7 @@ private:
         const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
         const DataPartsVector & parts, const String & command);
     /// With every `ALTER` that was acknowledged on any replica.
-    StorageMetadataPtr getNewestMetadata(const CheckCancelled & check_cancelled) const;
+    StorageMetadataHandle getNewestMetadata(const CheckCancelled & check_cancelled) const;
     /// For parts of this table that are copied to another one, with the structure that was compared. A copy gets the metadata version of the
     /// other table, so nothing would ever convert it, and columns that the other table does not know could appear later.
     void checkCanBeCopied(const DataPartsVector & parts, Int32 metadata_version, const String & command) const;

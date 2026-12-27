@@ -835,7 +835,7 @@ void StorageSharedMergeTree::checkHasSameDefaults(
             }
 }
 
-StorageMetadataPtr StorageSharedMergeTree::getNewestMetadata(const CheckCancelled & check_cancelled) const
+StorageMetadataHandle StorageSharedMergeTree::getNewestMetadata(const CheckCancelled & check_cancelled) const
 {
     /// Without a session, the statement fails later, or waits for one.
     if (const auto joined = session->tryGetJoined())
