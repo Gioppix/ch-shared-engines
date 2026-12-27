@@ -32,12 +32,16 @@ from records import (
     match,
     number,
     part_name,
+    read_insert_tokens,
     read_log,
     read_manifest,
     read_part,
     read_retired,
+    read_start,
+    read_state,
     record,
     require,
+    small_file,
 )
 
 
@@ -299,6 +303,10 @@ class Audit:
         self.refs = {}
         self.epochs = {}
         self.root_ids = {}
+        # The tables with the feature `recovery`, and what their first state has to contain.
+        self.recovery = {}
+        self.recovery_objects = defaultdict(dict)
+        self.insert_tokens = {}
         self.errors = []
 
     def identity(self, inc, fields):
@@ -503,11 +511,40 @@ class Audit:
                 number(value)
             for (seq,) in fields["in use"]:
                 in_use.add(number(seq, 63))
-        recovery = self.k.fields(f"{table}/recovery", {"generation": 1, "state": 1, "position": 1})
-        require(
-            recovery == {"generation": "0", "state": "off", "position": "0"}, f"unsupported recovery mode {table}"
-        )
         return positions, in_use, closed, registered
+
+    def read_recovery(self, inc, table, features, closed, registered, entries):
+        path = f"{table}/recovery"
+        fields = self.k.fields(path, {"generation": 1, "state": 1, "position": 1}, {"id": 1})
+        if not features:
+            require(
+                fields == {"generation": "0", "state": "off", "position": "0"}, f"unsupported recovery mode {table}"
+            )
+            return
+        # Deltas are not written yet, so the state after entry zero is the only one.
+        require(
+            fields["state"] in {"starting", "on"} and (fields["generation"], fields["position"]) == ("1", "0"),
+            f"unsupported recovery mode {table}",
+        )
+        require("id" in fields, f"missing id in {path}")
+        (creator,) = match(rf"({HEX})-f0", fields["id"])
+        require(self.k.missing(f"{table}/replaced"), f"unsupported replaced table {table}")
+        if creator not in closed or (0 in entries and entries[0].epoch != creator):
+            self.errors.append(f"recovery of {table} starts with {fields['id']}, which has not created it")
+        # Nobody joins before the first state counts. Otherwise a commit could be lost that was confirmed.
+        if fields["state"] == "starting" and (registered or closed != {creator} or set(entries) != {0}):
+            self.errors.append(f"epochs or commits before recovery is on in {table}")
+        self.recovery[inc] = {
+            "state": fields["state"],
+            "id": fields["id"],
+            "creator": creator,
+            "metadata": self.k.get(f"{table}/metadata").decode(errors="surrogateescape"),
+            "columns": self.k.get(f"{table}/columns").decode(errors="surrogateescape"),
+        }
+        for entry in entries.values():
+            for part in entry.additions:
+                if part.uid[33] == "i":
+                    self.insert_tokens[part.uid] = entry.tokens
 
     def read_entries(self, inc, table, closed, registered):
         names = self.k.children(f"{table}/log")
@@ -699,7 +736,8 @@ class Audit:
         )
         self.identity(inc, marker)
         layout = self.k.fields(f"{table}/format", {"layout version": 1}, repeated={"feature": 1})
-        require(layout["layout version"] == "1" and not layout["feature"], f"unsupported table format {table}")
+        features = [name for (name,) in layout["feature"]]
+        require(layout["layout version"] == "1" and features in ([], ["recovery"]), f"unsupported table format {table}")
         cleaning = self.k.fields(f"{table}/cleaning", {}, repeated={"uid": 1})
         for (uid,) in cleaning["uid"]:
             match(UID, uid)
@@ -751,6 +789,7 @@ class Audit:
 
         positions, in_use, closed, registered = self.positions(inc, table)
         entries, closed_in_log = self.read_entries(inc, table, closed, registered)
+        self.read_recovery(inc, table, features, closed, registered, entries)
         # A cleaner can trim an entry as soon as a server has written that it does not need it any more. So what is found
         # below is only true if the positions were still the same when the log was read. The log cannot be read first,
         # because a position can be above a head that was read before.
@@ -847,6 +886,86 @@ class Audit:
                     f"reference mismatch {pair} expected {expected.get(pair)}, found {self.refs.get(pair)}"
                 )
 
+    def add_recovery_object(self, inc, name, path):
+        """Whether an object below `recovery/<incarnation>/` can belong there. Nothing deletes those of a dropped table yet."""
+        if inc not in self.recovery and inc not in self.dropped:
+            return False
+        if re.fullmatch(rf"scratch-{HEX}", name):
+            # It decides nothing. It stays if the process ends while it proves that conditions are respected.
+            print(f"pending {path}")
+        elif re.fullmatch(rf"start-0{{9}}1|first-0{{9}}1-0{{20}}-{HEX}", name):
+            self.recovery_objects[inc][name] = path
+        else:
+            return False
+        if inc in self.retained:
+            self.retained[inc].append(path)
+        return True
+
+    def check_recovery_objects(self):
+        for inc in sorted(self.recovery.keys() | self.recovery_objects.keys()):
+            table = self.recovery.get(inc)
+            objects = dict(self.recovery_objects[inc])
+            start = objects.pop("start-0000000001", None)
+            first = read_start(self.bucket.read(start)) if start else None
+            if first and first not in objects:
+                self.errors.append(f"missing first state {first} of {inc}")
+            if not first and (not table or table["state"] == "on"):
+                self.errors.append(f"missing start of the recovery of {inc}")
+            for name, path in objects.items():
+                if name != first:
+                    # Two servers can turn recovery on at the same time. The state of the slower one never counts.
+                    print(f"pending candidate {path}")
+                self.check_first_state(inc, table, path)
+
+    def check_first_state(self, inc, table, path):
+        fields = dict(read_state(self.bucket.read(path)))
+        (creator,) = match(rf"({HEX})-f0", fields["id"])
+        del fields["token window"]
+        schema = {key: table[key] if table else fields[key] for key in ("metadata", "columns")}
+        expected = schema | {
+            "incarnation": inc,
+            "generation": "1",
+            "position": "0",
+            "id": table["id"] if table else fields["id"],
+            "metadata version": "0",
+            "next": "0",
+            "epoch": [[creator, "closed", "0"]],
+        }
+        expected |= {key: [] for key in ("mutation", "partition", "segment", "part", "detached", "token", "committed")}
+        fields = {key: [list(row) for row in value] if isinstance(value, list) else value for key, value in fields.items()}
+        for key in sorted(expected.keys() | fields.keys()):
+            if fields.get(key, []) != expected.get(key, []):
+                self.errors.append(f"wrong {key} in the first state {path}")
+
+    def check_insert(self, part, manifest):
+        """With recovery, an insert says in the object storage which tokens it has and which object is which file."""
+        content = None
+        if part.metadata["storage"] == "full":
+            content = small_file(manifest, "insert_tokens.txt")
+        else:
+            (packed,) = (key for key, _, path in part.blobs if path == "data.packed")
+            if self.prefix + packed not in self.objects:
+                return
+            # The files are in the archive as they are. Two other ones begin in nearly the same way.
+            archive = self.bucket.read(self.prefix + packed)
+            pattern = rb"(?<!columns )(?<!ttl )format version: 1\n(?:token: [^\n]*\n)*"
+            found = re.findall(pattern, archive) if b"insert_tokens.txt" in archive else []
+            if len(found) == 1:
+                content = found[0]
+            last = self.prefix + packed.rsplit("/", 1)[0] + f"/{part.count - 1}"
+            if part.count > 1 and last in self.objects:
+                try:
+                    blobs = read_manifest(self.bucket.read(last), part.uid)
+                except ValueError as error:
+                    self.errors.append(f"last object {last} of the insert is no manifest: {error}")
+                else:
+                    if sorted(map(tuple, blobs)) != sorted(map(tuple, part.blobs)):
+                        self.errors.append(f"manifest {last} disagrees with the record of {part.uid}")
+        if content is None:
+            self.errors.append(f"insert {part.uid} without insert_tokens.txt")
+        elif read_insert_tokens(content) != self.insert_tokens.get(part.uid, read_insert_tokens(content)):
+            self.errors.append(f"insert_tokens.txt of {part.uid} disagrees with its log entry")
+
     def check_part(self, inc, part):
         manifest = None
         if part.manifest:
@@ -906,6 +1025,8 @@ class Audit:
             owners == {uid: source for uid, (source, _, _) in part.deps.items()},
             f"dependency list disagrees with keys of {part.uid}",
         )
+        if inc in self.recovery and part.uid[33] == "i":
+            self.check_insert(part, manifest)
         # A file written twice may leave a numbered object out of the
         # manifest. The inventory still has to account for all its bytes.
         if part.uid[33] == "m":
@@ -973,6 +1094,9 @@ class Audit:
             timestamp = modified.timestamp()
             if path.startswith(self.prefix):
                 if re.fullmatch(rf"recovery/{HEX}/table", key):
+                    continue
+                recovery = re.fullmatch(rf"recovery/({HEX})/((?:start-|first-|scratch-).+)", key)
+                if recovery and self.add_recovery_object(*recovery.groups(), path):
                     continue
                 # Count even an unexpected object below an incarnation.
                 # A lone table marker can precede an interrupted `CREATE`.
@@ -1089,6 +1213,7 @@ class Audit:
                     self.errors.append(f"missing table marker {key}")
         self.references()
         self.check_keys(uploads)
+        self.check_recovery_objects()
         require((self.objects, uploads) == self.bucket.inventory(), "object inventory changed during audit")
         self.k.verify()
         # The comparison above allows that a lease has come meanwhile.

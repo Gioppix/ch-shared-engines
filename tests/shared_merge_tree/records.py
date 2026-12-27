@@ -273,6 +273,69 @@ def read_retired(data):
     )
 
 
+STATE_NAME = rf"(first|base)-([0-9]{{10}})-([0-9]{{20}})-({HEX})"
+
+
+def read_start(data):
+    """The object `start-<generation>`. Returns the name of the state that counts."""
+    first = record(lines(data), {"first": 1})["first"]
+    require(match(STATE_NAME, first)[0] == "first", f"generation starts with {first}")
+    return first
+
+
+def read_state(data):
+    """An object `first-...` or `base-...`, see "The format of a state" in `RECOVERY.md`."""
+    fields = record(
+        lines(data),
+        dict.fromkeys(
+            (
+                "incarnation",
+                "generation",
+                "position",
+                "id",
+                "metadata version",
+                "metadata",
+                "columns",
+                "next",
+                "token window",
+            ),
+            1,
+        ),
+        {"altered": 1},
+        {
+            "mutation": 2,
+            "partition": 2,
+            "segment": 1,
+            "part": 3,
+            "detached": 3,
+            "token": 4,
+            "epoch": 3,
+            "committed": 1,
+        },
+    )
+    for key in ("generation", "metadata version", "next", "token window"):
+        number(fields[key])
+    number(fields["position"], 63)
+    return fields
+
+
+def read_insert_tokens(data):
+    """The file `insert_tokens.txt` of an inserted part."""
+    tokens = [token for (token,) in record(lines(data), {}, repeated={"token": 1})["token"]]
+    require(len(set(tokens)) == len(tokens), "duplicate token of an insert")
+    return set(tokens)
+
+
+def small_file(manifest, name):
+    """The contents of a file that has no object. Nothing if the manifest does not have it."""
+    header, _, payload = manifest.partition(b"\n\n")
+    for path, size in record(lines(header + b"\n"), {"uid": 1}, repeated={"blob": 3, "file": 2})["file"]:
+        if path == name:
+            return payload[: number(size)]
+        payload = payload[number(size) :]
+    return None
+
+
 LOG_KEYS = {
     "create": {"metadata", "columns", "metadata version"},
     "insert": {"add", "token"},

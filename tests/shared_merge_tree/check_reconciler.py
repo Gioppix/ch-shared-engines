@@ -529,6 +529,8 @@ class InventoryTest(unittest.TestCase):
 
 
 class AuditTest(unittest.TestCase):
+    recovery_off = "generation: 0\nstate: off\nposition: 0\n"
+
     def setUp(self):
         self.nodes = {
             "/root/id": f"root id: {EPOCH}\n",
@@ -542,7 +544,7 @@ class AuditTest(unittest.TestCase):
             "/t/mutations": "next: 0\n",
             "/t/closed_epochs": "",
             "/t/format": "layout version: 1\n",
-            "/t/recovery": "generation: 0\nstate: off\nposition: 0\n",
+            "/t/recovery": self.recovery_off,
             "/t/members/r": f"epoch: {EPOCH}\nserver: {INC}\ntable uuid: {'d' * 32}\n",
             f"/t/epochs/{EPOCH}": (
                 f"replica: r\nserver: {INC}\nhost: host\nsupported layout: 1\ncreated: 1\nsession timeout: 30000\n"
@@ -590,7 +592,7 @@ class AuditTest(unittest.TestCase):
                 return None
             if path == "/t" and path not in self.nodes and not any(k.startswith("/t/") for k in self.nodes):
                 return None
-            if (path.endswith("/format") or "/dropping-" in path or "/table-" in path) and path not in self.nodes:
+            if (path.endswith(("/format", "/replaced")) or "/dropping-" in path or "/table-" in path) and path not in self.nodes:
                 return None
             job = path.startswith("/t/jobs/") and path.count("/") == 4
             ephemeral_path = path.endswith(("/active", "/cleaner")) or path.startswith("/root/creating/")
@@ -1873,6 +1875,135 @@ class AuditTest(unittest.TestCase):
                 self.assertRaises(ValueError),
             ):
                 self.audit()
+
+    def turn_recovery_on(self):
+        """The table was created with recovery, and has one insert with a token. Returns the name of its first state."""
+        archive = b"data insert_tokens.txt columns format version: 1\nttl format version: 1\n" + encode("token: p_7\n")
+        part = PART.replace("own bytes: 4", f"own bytes: {len(archive)}").replace("\t4\t", f"\t{len(archive)}\t")
+        entry = self.nodes["/t/log/log-0000000001"].replace(PART, part)
+        first = f"first-0000000001-{0:020d}-{'7' * 32}"
+        self.nodes |= {
+            "/t/format": "layout version: 1\nfeature: recovery\n",
+            "/t/recovery": f"generation: 1\nstate: on\nposition: 0\nid: {CREATOR}-f0\n",
+            "/t/columns": b"a UInt64",
+            "/t/closed_epochs": f"epoch: {CREATOR}\n",
+            "/t/parts/p_1_1_1": part,
+            "/t/log/log-0000000001": entry + "token: p_7\n",
+            "/t/deduplication_hashes/p_7": f"name: p_1_1_1\nuid: {UID}\nblock: 1\n",
+        }
+        schema = SCHEMA.decode().replace("\n", "\\n")
+        self.objects |= {
+            BLOB: archive,
+            f"recovery/{INC}/start-0000000001": encode(f"first: {first}\n"),
+            f"recovery/{INC}/{first}": encode(
+                f"incarnation: {INC}\ngeneration: 1\nposition: 0\nid: {CREATOR}-f0\nmetadata version: 0\n"
+                f"metadata: {schema}\ncolumns: a UInt64\nnext: 0\ntoken window: 10000\nepoch: {CREATOR}\tclosed\t0\n"
+            ),
+        }
+        return first
+
+    def test_recovery_objects(self):
+        first = self.turn_recovery_on()
+        directory = f"recovery/{INC}/"
+        start = f"{directory}start-0000000001"
+        self.assertEqual(self.audit(), (0, ""))
+
+        # They belong to nobody if the table does not have the feature.
+        with patch.dict(self.nodes, {"/t/format": "layout version: 1\n", "/t/recovery": self.recovery_off}):
+            self.assertIn(f"orphan {directory}{first}", self.audit()[1])
+
+        # The state of a server that was slower, and a proof that was interrupted.
+        for name in (first.replace("7" * 32, "8" * 32), f"scratch-{'8' * 32}"):
+            with self.subTest(name=name), patch.dict(self.objects, {directory + name: self.objects[directory + first]}):
+                self.assertEqual(self.audit()[0], 0)
+        for name in (
+            "start-0000000002",
+            "first-0000000001-00000000000000000001-" + "8" * 32,
+            "scratch-x",
+            "delta-0000000001-00000000000000000000",
+            "unknown",
+        ):
+            with self.subTest(name=name), patch.dict(self.objects, {directory + name: b"x"}):
+                self.assertIn(f"orphan {directory}{name}", self.audit()[1])
+
+        for name, message in ((first, "missing first state"), ("start-0000000001", "missing start")):
+            objects = {key: value for key, value in self.objects.items() if key != directory + name}
+            with self.subTest(missing=name), patch.dict(self.objects, objects, clear=True):
+                self.assertIn(message, self.audit()[1])
+
+        state = self.objects[directory + first].decode()
+        for before, after, key in (
+            (f"incarnation: {INC}", f"incarnation: {EPOCH}", "incarnation"),
+            ("position: 0", "position: 1", "position"),
+            (f"id: {CREATOR}", f"id: {EPOCH}", "id"),
+            ("a UInt64", "a UInt32", "columns"),
+            ("mode: 0", "mode: 1", "metadata"),
+            ("closed\t0", "open\t0", "epoch"),
+            ("closed\t0", "closed\t1", "epoch"),
+            ("next: 0", "next: 1", "next"),
+            ("next: 0\n", f"next: 0\ncommitted: {UID}\n", "committed"),
+            ("next: 0\n", f"next: 0\nsegment: {INC}\npart: p_1_1_1\t{UID}\t0\n", "part"),
+        ):
+            changed = state.replace(before, after)
+            self.assertNotEqual(state, changed)
+            with self.subTest(after=after), patch.dict(self.objects, {directory + first: changed.encode()}):
+                self.assertIn(f"wrong {key} in the first state", self.audit()[1])
+        for key, data in ((start, encode("first: base\n")), (directory + first, state.replace("columns", "x").encode())):
+            with self.subTest(data=data), patch.dict(self.objects, {key: data}), self.assertRaises(ValueError):
+                self.audit()
+
+    def test_recovery_state(self):
+        self.turn_recovery_on()
+        node = self.nodes["/t/recovery"]
+        for before, after, message in (
+            (f"id: {CREATOR}", f"id: {EPOCH}", "has not created it"),
+            ("state: on", "state: starting", "before recovery is on"),
+        ):
+            with self.subTest(after=after), patch.dict(self.nodes, {"/t/recovery": node.replace(before, after)}):
+                self.assertIn(message, self.audit()[1])
+        for data in (
+            self.recovery_off,
+            node.replace("state: on", "state: stopping"),
+            node.replace("generation: 1", "generation: 2"),
+            node.replace("position: 0", "position: 1"),
+            node.split("id:")[0],
+        ):
+            with self.subTest(data=data), patch.dict(self.nodes, {"/t/recovery": data}), self.assertRaises(ValueError):
+                self.audit()
+        with patch.dict(self.nodes, {"/t/replaced": "generation: 1\n"}), self.assertRaises(ValueError):
+            self.audit()
+
+    def test_recovery_of_inserts(self):
+        self.turn_recovery_on()
+        archive = self.objects[BLOB]
+        for before, after, message in (
+            (b"token: p_7", b"token: p_8", "disagrees with its log entry"),
+            (b"insert_tokens.txt", b"insert_tokens.bin", "without insert_tokens.txt"),
+            (b"\nformat version", b"\nformat_version", "without insert_tokens.txt"),
+        ):
+            with self.subTest(after=after), patch.dict(self.objects, {BLOB: archive.replace(before, after)}):
+                self.assertIn(message, self.audit()[1])
+
+        # An insert with a projection: a second archive, and the manifest as the last object.
+        projection, manifest = BLOB[:-1] + "1", BLOB[:-1] + "2"
+        blobs = f"blob: {BLOB}\t{len(archive)}\tdata.packed\nblob: {projection}\t3\tp.proj/data.packed\n"
+        contents = encode(f"uid: {UID}\n{blobs}") + b"\n"
+        part = self.nodes["/t/parts/p_1_1_1"]
+        several = (
+            part.split("own blobs:")[0]
+            + f"own blobs: 3\nown bytes: {len(archive) + 3 + len(contents)}\n{blobs}"
+        )
+        nodes = {"/t/parts/p_1_1_1": several, "/t/log/log-0000000001": self.nodes["/t/log/log-0000000001"].replace(part, several)}
+        with patch.dict(self.nodes, nodes), patch.dict(self.objects, {projection: b"123", manifest: contents}):
+            self.assertEqual(self.audit(), (0, ""))
+            for changed, message in (
+                (contents.replace(b"p.proj", b"q.proj"), "disagrees with the record"),
+                (b"x" * len(contents), "is no manifest"),
+            ):
+                with self.subTest(message=message), patch.dict(self.objects, {manifest: changed}):
+                    self.assertIn(message, self.audit()[1])
+            self.objects.pop(manifest)
+            self.assertIn("missing blob", self.audit()[1])
 
     def test_invalid_keeper_state(self):
         for path, data in (
