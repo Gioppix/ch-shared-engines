@@ -259,6 +259,19 @@ wait_for "SELECT count() FROM system.zookeeper WHERE path = '$root/c' AND name =
 wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'c_1'"
 [[ $(count_data_objects c) == "$before" && "$before" -ge 4 ]] || echo "unexpected number of objects, before that it was $before"
 
+echo "-- the table stays like this until somebody drops it, so its next looks at Keeper write nothing"
+epoch=$(sql "SELECT name FROM system.zookeeper WHERE path = '$root/c/epochs'")
+for i in 1 2; do
+    sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+    sql "SYSTEM WAIT FAILPOINT smt_session_pause PAUSE"
+    nodes[i]=$(sql "SELECT maxIf(ephemeralOwner, name = 'active') AS session, arraySort(groupArray((name, czxid, mzxid)))
+        FROM system.zookeeper WHERE path = '$root/c/epochs/$epoch' FORMAT TSV")
+    sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+done
+# In a new session it has to write.
+[[ ${nodes[1]%%$'\t'*} != "${nodes[2]%%$'\t'*}" || ${nodes[1]} == "${nodes[2]}" ]] || echo "written: ${nodes[1]}, then ${nodes[2]}"
+[[ ${nodes[1]} == *active* ]] || echo "no session: ${nodes[1]}"
+
 echo "-- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop"
 close_generation t
 expect UNKNOWN_STATUS_OF_TRANSACTION "was recovered in another Keeper" "ALTER TABLE t_1 DROP PARTITION 5"
