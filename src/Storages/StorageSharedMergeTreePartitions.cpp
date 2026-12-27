@@ -785,6 +785,11 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
         }
         return tryReplacePartition(joined, partition_id, replace, copies, statement);
     });
+
+    if (!is_same_engine && !source_parts.empty() && metadata_snapshot->hasProjections())
+        LOG_WARNING(log, "The parts of the partition {} were copied from another engine without their projections, so they are not merged "
+            "with new parts until the projections are built. For that, set `materialize_projections_on_merge` = 1 and run "
+            "OPTIMIZE TABLE {} PARTITION ID '{}' FINAL before the next insert", partition_id, getStorageID().getFullTableName(), partition_id);
 }
 
 }

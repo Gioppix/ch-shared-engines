@@ -3,6 +3,9 @@
 # no-fasttest: needs S3
 # long: many statements for four kinds of parts
 
+# Otherwise the output of a statement has the warnings of the server.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
@@ -62,7 +65,8 @@ for storage in packed full; do
             sql "CHECK TABLE ${name}_$i SETTINGS check_query_single_value_result = 1"
         done
         echo "-- replace"
-        sql "ALTER TABLE ${name}_2 REPLACE PARTITION 1 FROM ${name}_local"
+        echo "$(sql "ALTER TABLE ${name}_2 REPLACE PARTITION 1 FROM ${name}_local SETTINGS send_logs_level = 'warning'" |
+            grep -c "without their projections") warning"
         show ${name}_1
         sql "SELECT count(), sum(skp_idx_v), countIf(v = 'word3') FROM ${name}_1"
         echo "-- a merge builds the indexes and statistics again, and the projection only with a setting"
