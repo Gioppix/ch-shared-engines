@@ -1104,6 +1104,8 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
                 identity.replica, identity.table_path)};
         /// The same as `CREATE` does when it finds the table without this name.
         callbacks.check_table(opened);
+        if (auto problem = findRecoveryProblem(*keeper, *opened.table, opened.marker_czxid))
+            return problem;
         Coordination::Stat marker;
         keeper->get(opened.table->markerPath(), &marker);
         restore_for->table = RestoredTable{opened.table->getMarker().incarnation, marker.ctime};
