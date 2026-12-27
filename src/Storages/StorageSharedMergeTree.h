@@ -199,6 +199,8 @@ public:
     bool dropReplica(const String & replica, SharedMergeTreeSession::MemberObservation & observed, const QueryStatusPtr & query_status);
 
 private:
+    static inline const String recovery_setting_name = "shared_merge_tree_recovery_period_seconds";
+
     friend class SharedMergeTreeCleaner;
     friend class SharedMergeTreeMergeTask;
     friend class SharedMergeTreePartsUpdater;
@@ -206,7 +208,7 @@ private:
     friend class SharedMergeTreeSink;
 
     void initializeOverlay(const String & relative_data_path_);
-    void checkDefinition(const StorageInMemoryMetadata & metadata_) const;
+    void checkDefinition(const StorageInMemoryMetadata & metadata_, const MergeTreeSettings & settings) const;
 
     SharedMergeTreeSession::Definition getDefinition() const;
     /// Throws if this server would read another place than the other replicas, or with another structure.
@@ -271,6 +273,26 @@ private:
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectMerge(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
         const CheckCancelled & check_cancelled);
+    /// What `OPTIMIZE` asks for.
+    struct OptimizeOptions
+    {
+        QueryStatusPtr query_status;
+        bool final = false;
+        bool skip_merged_partitions = false;
+        bool deduplicate = false;
+        Names deduplicate_by_columns;
+        /// The columns were found in this one.
+        StorageMetadataPtr deduplicate_metadata_snapshot;
+        bool cleanup = false;
+    };
+    /// Without a selector it merges the whole partition. With `FINAL` these are all parts that were there when it began, and it waits
+    /// until nobody else merges them. Then the only possible errors are the ones that waiting does not solve.
+    std::expected<void, SelectMergeFailure> optimizePartition(
+        const String & partition_id, const OptimizeOptions & options, const MergeSelectorApplier * selector);
+    /// `OPTIMIZE` without a partition does one merge within the limits of merges in the background.
+    std::expected<void, SelectMergeFailure> optimizeAnyPartition(const OptimizeOptions & options);
+    /// `OPTIMIZE ... FINAL` of all partitions. Several of them are merged at the same time.
+    std::expected<void, SelectMergeFailure> optimizeAllPartitions(const OptimizeOptions & options);
     /// The partitions in which this replica should look for a merge now, according to what it knows without asking Keeper.
     Strings getPartitionsToMerge(const MergeSelectorApplier & selector);
     /// A new job for a merge that is finished, but whose commit is proven absent. `joined` can be a later session of its epoch.
@@ -306,6 +328,8 @@ private:
     void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr query_context) override;
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr query_context) override;
     void attachRestoredParts(MutableDataPartsVector && parts, const ContextPtr & query_context, const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;
+    /// In the memory of each server alone, every replica would repeat a TTL merge.
+    bool persistsTTLMergeTimes(const MergeTreeSettings &) const override { return true; }
 
     const TableZnodeInfo zookeeper_info;
     MergeTreeDataWriter writer;

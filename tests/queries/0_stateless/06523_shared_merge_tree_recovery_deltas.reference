@@ -14,8 +14,9 @@
 0
 1
 1
--- Keeper has lost the last entry, and no process remembers it
+-- Keeper does not have an entry that the object storage has, and no process remembers it
 (TABLE_IS_READ_ONLY)
+2
 3
 5
 -- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop
