@@ -4,6 +4,7 @@
 #include <Core/ServerSettings.h>
 #include <Core/ServerUUID.h>
 #include <Core/Settings.h>
+#include <Databases/DatabaseReplicated.h>
 #include <Databases/DatabaseReplicatedHelpers.h>
 #include <Databases/IDatabase.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
@@ -43,6 +44,7 @@
 #include <Common/Stopwatch.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/DateLUTImpl.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/formatReadable.h>
@@ -152,6 +154,17 @@ std::function<void()> getCheckCancelled()
     };
 }
 
+/// Nothing if the database of the table has another engine.
+DatabasePtr getReplicatedDatabase(const StorageID & table_id)
+{
+    /// `RENAME DATABASE` changes the catalog before the name in this table, so the name can lead to nothing for a moment.
+    /// The UUID leads to the database as soon as the table is attached, and no database is renamed before that.
+    auto database = table_id.hasUUID() ? DatabaseCatalog::instance().tryGetByUUID(table_id.uuid).first : nullptr;
+    if (!database)
+        database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
+    return database->getEngineName() == "Replicated" ? database : nullptr;
+}
+
 SharedMergeTreeSession::Identity getIdentity(const TableZnodeInfo & info, const StorageID & table_id, const ContextPtr & context)
 {
     return {
@@ -219,20 +232,27 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             .resume = [this](const auto & joined) { return updater->resume(joined); },
             .find_lost_entries = [this](auto & keeper, const auto & table) { return updater->findLostEntries(keeper, table); },
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
-            .is_in_replicated_database = [this]
+            .check_database_replica = [this]
             {
-                const auto database = DatabaseCatalog::instance().tryGetDatabase(getStorageID().database_name);
-                return !database || database->getEngineName() == "Replicated";
+                const auto database = getReplicatedDatabase(getStorageID());
+                if (!database)
+                    return;
+                if (isReplicatedDatabaseReplicaRegistered(database))
+                    return;
+                const auto name = DatabaseReplicated::getFullReplicaName(
+                    getReplicatedDatabaseShardName(database), getReplicatedDatabaseReplicaName(database));
+                const auto path = zkutil::joinZooKeeperPath(getReplicatedDatabaseZooKeeperPath(database), "replicas", name);
+                throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                    "This server is not registered in the Replicated database {} any more: the node {} in Keeper is missing, is marked as "
+                    "dropped, or belongs to another database. Otherwise a DROP TABLE on another server would not reach this table, and its "
+                    "data would stay for ever. If the node is marked, let SYSTEM DROP DATABASE REPLICA finish on another server. "
+                    "Then use SYSTEM RESTORE DATABASE REPLICA {} first",
+                    backQuoteIfNeed(database->getDatabaseName()), path, backQuoteIfNeed(database->getDatabaseName()));
             },
             .get_database_replica = [this]() -> std::optional<DatabaseReplica>
             {
-                /// `RENAME DATABASE` changes the catalog before the name in this table, so the name can lead to nothing for a moment.
-                /// The UUID leads to the database as soon as the table is attached, and no database is renamed before that.
-                const auto table_id = getStorageID();
-                auto database = table_id.hasUUID() ? DatabaseCatalog::instance().tryGetByUUID(table_id.uuid).first : nullptr;
+                const auto database = getReplicatedDatabase(getStorageID());
                 if (!database)
-                    database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
-                if (database->getEngineName() != "Replicated")
                     return {};
                 return DatabaseReplica{
                     .path = getReplicatedDatabaseZooKeeperPath(database),
@@ -492,6 +512,16 @@ void StorageSharedMergeTree::drop()
 
     /// Only the files in memory. The records of all blobs are marked as shared, so nothing is deleted in object storage.
     dropAllData();
+}
+
+void StorageSharedMergeTree::restoreReplica()
+{
+    /// After a restart, nothing but the definition tells whether this is the table that the replica had before. The operator can see it here.
+    if (const auto table = session->restore(getCheckCancelled()))
+        LOG_INFO(log, "SYSTEM RESTORE REPLICA has joined the table {} at {}, created at {}, with {} parts and {} rows",
+            table->incarnation, zookeeper_info.path, DateLUT::serverTimezoneInstance().timeToString(table->created_ms / 1000),
+            /// Also the ones that are not opened yet, which is all of them now.
+            updater->getSnapshot().parts.size(), updater->getTotals().rows);
 }
 
 void StorageSharedMergeTree::checkTableCanBeRenamed(const StorageID & new_name) const
@@ -1145,7 +1175,8 @@ std::optional<SharedMergeTreeSession::MemberObservation> StorageSharedMergeTree:
     const String & replica, const QueryStatusPtr & query_status) const
 {
     if (replica == zookeeper_info.replica_name)
-        throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED, "Cannot drop the local replica {}. Use DROP TABLE instead", replica);
+        throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED, "Cannot drop the local replica {}. Run this on another server. "
+            "DROP TABLE removes this replica, too, but in a Replicated database it drops the table on all servers", replica);
     if (query_status)
         query_status->checkTimeLimit();
 
