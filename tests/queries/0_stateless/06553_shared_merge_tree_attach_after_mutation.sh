@@ -53,6 +53,15 @@ attach updated 2
 sql "OPTIMIZE TABLE updated FINAL"
 sql "SELECT count() FROM updated"
 
+echo "-- one part of the partition is too old, so none is attached"
+create partly
+sql "ALTER TABLE partly DETACH PARTITION 1"
+sql "ALTER TABLE partly RENAME COLUMN b TO c"
+sql "INSERT INTO partly (p, a, c) VALUES (1, 100, 100)"
+sql "ALTER TABLE partly DETACH PARTITION 1"
+attach partly 1
+sql "SELECT count() FROM system.detached_parts WHERE database = currentDatabase() AND table = 'partly'"
+
 echo "-- the ALTER comes while the part is attached"
 create race
 sql "ALTER TABLE race DETACH PARTITION 1"

@@ -277,9 +277,17 @@ void StorageSharedMergeTree::alterSchema(
         mutation.commands.push_back(*MutationCommand::parse(*drop, /*parse_alter_commands=*/ true));
     }
 
+    const bool changes_structure = schema.metadata != old_text.toString() || schema.columns != old_columns;
+    /// `CLEAR COLUMN` and `CLEAR INDEX`. The mutation of a new structure has to reach every part. Otherwise the parts of the other partitions
+    /// could never be detached and attached again, see `tryAttachPart`.
+    const bool is_in_partition = !mutation.commands.empty() && std::ranges::all_of(mutation.commands, &MutationCommand::has_partition);
+    if (changes_structure && is_in_partition)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "CLEAR ... IN PARTITION cannot be in one ALTER with a change of the structure. Use two statements");
+
     /// For example, `ADD COLUMN IF NOT EXISTS` can have nothing to do.
     std::optional<Int64> entry;
-    if (schema.metadata != old_text.toString() || schema.columns != old_columns || !mutation.commands.empty())
+    if (changes_structure || !mutation.commands.empty())
     {
         /// This is what every replica will do with it. Nobody could apply an entry that cannot be read.
         const auto change = getMetadataWithSchema(schema, old_metadata);
@@ -316,10 +324,18 @@ void StorageSharedMergeTree::alterSchema(
 
             delayMutationOrThrowIfNeeded(nullptr, query_context);
             mutation.source_replica = session->getIdentity().replica;
-            mutation.alter_version = schema.version;
             resolvePartitionIdsOfScopedCommands(mutation.commands, query_context);
-            auto wait_for_mutations = [&] { return waitForMutationsBeforeAlter(/*only_of_alters=*/ false, deadline, check_cancelled); };
-            entry = commitMutation(mutation, &schema, wait_for_mutations, query_context, check_cancelled);
+            if (is_in_partition)
+            {
+                /// It changes values and not the structure, like an `UPDATE`.
+                entry = commitMutation(mutation, /*schema=*/ nullptr, /*wait_for_mutations=*/ {}, query_context, check_cancelled);
+            }
+            else
+            {
+                mutation.alter_version = schema.version;
+                auto wait_for_mutations = [&] { return waitForMutationsBeforeAlter(/*only_of_alters=*/ false, deadline, check_cancelled); };
+                entry = commitMutation(mutation, &schema, wait_for_mutations, query_context, check_cancelled);
+            }
         }
     }
 
@@ -359,7 +375,7 @@ void StorageSharedMergeTree::alterSchema(
     catch (Exception & e)
     {
         if (entry)
-            e.addMessage("The structure of the table is changed nevertheless, because the ALTER was committed as the log entry {}", *entry);
+            e.addMessage("The ALTER was committed nevertheless, as the log entry {}", *entry);
         throw;
     }
 }

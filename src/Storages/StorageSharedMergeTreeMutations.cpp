@@ -896,7 +896,7 @@ CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id
             if (part.record->metadata_version < it->second->alter_version)
                 throw Exception(ErrorCodes::CANNOT_KILL,
                     "The mutation {} belongs to an ALTER and has not reached the part {} yet. Without it, the values of dropped or renamed "
-                    "columns of the part would be lost or come back. Wait until it is done, or drop the part if the mutation fails each time",
+                    "columns of the part would be lost or come back. Wait until it is done, or detach the part with DETACH PART if the mutation fails each time",
                     mutation_id, part.record->name);
     return forgetMutations({mutation_id}, check_cancelled) ? CancellationCode::CancelSent : CancellationCode::NotFound;
 }

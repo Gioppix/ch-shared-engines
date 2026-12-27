@@ -450,6 +450,8 @@ private:
     /// Both return false if they have to begin again with a new block number.
     bool tryDropPartition(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool detach, PartitionStatement & statement);
+    /// Throws if the detached part has missed a mutation that changed the structure of all others.
+    void checkHasMutationsOfAlters(const SharedMergeTree::PartRecord & detached) const;
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);

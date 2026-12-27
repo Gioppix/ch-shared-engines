@@ -489,6 +489,17 @@ void StorageSharedMergeTree::dropDetached(const ASTPtr & partition, bool part, b
     });
 }
 
+/// An `ALTER` without a mutation is no harm: the record keeps the version that the part was written with, as if it had been in the table all the
+/// time. But a mutation never reaches a part with a later block number, and it can be forgotten already.
+void StorageSharedMergeTree::checkHasMutationsOfAlters(const PartRecord & detached) const
+{
+    if (const auto altered = updater->getMutations()->getAltered(); detached.metadata_version < altered)
+        throw Exception(ErrorCodes::METADATA_MISMATCH,
+            "The detached part {} has the structure of the metadata version {}, but the ALTER with the version {} has changed all existing parts. "
+            "It was not there, so it can only be attached to a table with the structure that it had",
+            detached.name, detached.metadata_version, altered);
+}
+
 bool StorageSharedMergeTree::tryAttachPart(
     const JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement)
 {
@@ -500,13 +511,7 @@ bool StorageSharedMergeTree::tryAttachPart(
     const auto & detached = *detached_record;
     const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
     const auto metadata_version = metadata_snapshot->getMetadataVersion();
-    /// An `ALTER` without a mutation is no harm: the record keeps the version that the part was written with, as if it had been in the table all
-    /// the time. But a mutation never reaches a part with a later block number, and it can be forgotten already.
-    if (const auto altered = updater->getMutations()->getAltered(); detached.metadata_version < altered)
-        throw Exception(ErrorCodes::METADATA_MISMATCH,
-            "The detached part {} has the structure of the metadata version {}, but the ALTER with the version {} has changed all existing parts. "
-            "It was not there, so it can only be attached to a table with the structure that it had",
-            detached.name, detached.metadata_version, altered);
+    checkHasMutationsOfAlters(detached);
 
     PartitionStatement::NewParts new_parts;
     auto & [attempt, part] = new_parts.emplace_back(statement.startClone(joined), nullptr);
@@ -544,6 +549,9 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     {
         updater->waitForHead(joined, [&] { search.checkCancelled(); });
         records = selectDetachedParts(command.partition, command.part, /*part_like=*/ false, query_context);
+        /// Before the first one is attached.
+        for (const auto & record : records)
+            checkHasMutationsOfAlters(*record);
         return true;
     });
 
@@ -553,8 +561,17 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     {
         String new_name;
         PartitionStatement statement(*this, query_context);
-        statement.run(fmt::format("the attach of the part {}", record->name),
-            [&](const JoinedPtr & joined) { return tryAttachPart(joined, record->uid, new_name, statement); });
+        try
+        {
+            statement.run(fmt::format("the attach of the part {}", record->name),
+                [&](const JoinedPtr & joined) { return tryAttachPart(joined, record->uid, new_name, statement); });
+        }
+        catch (Exception & e)
+        {
+            if (!results.empty())
+                e.addMessage("{} of {} parts were attached before", results.size(), records.size());
+            throw;
+        }
         if (!new_name.empty())
             results.push_back({
                 .command_type = "ATTACH_PART",

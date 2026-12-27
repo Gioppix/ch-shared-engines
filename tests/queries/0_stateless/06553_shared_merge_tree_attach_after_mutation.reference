@@ -12,6 +12,9 @@ attached
 2	0
 attached
 0
+-- one part of the partition is too old, so none is attached
+METADATA_MISMATCH
+2
 -- the ALTER comes while the part is attached
 METADATA_MISMATCH
 2	33
