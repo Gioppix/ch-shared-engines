@@ -632,7 +632,7 @@ class AuditTest(unittest.TestCase):
             f"/t/epochs/{EPOCH}/alive": b"",
             f"/t/epochs/{EPOCH}/position": "writes: 0\napplied: 0\nresolved: 1\t0\t0\t0\n",
             "/t/log/log-0000000001": (
-                f"type: insert\nepoch: {EPOCH}\nid: {UID}\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
+                f"type: insert\nepoch: {EPOCH}\nid: {UID}\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\n"
                 f"add: p_1_1_1\n{PART}\n"
             ),
         }
@@ -858,6 +858,38 @@ class AuditTest(unittest.TestCase):
                     self.assertEqual(f"not counted: {finding}" in self.notes.getvalue(), finding in false)
                     self.assertEqual(finding in found, finding not in false)
 
+    def test_dropped_table_goes(self):
+        """The rest of a dropped table can go between two reads of it. This is a change of this table, not damage."""
+        self.add_second_table()
+        for inc, table in ((INC, "/t"), ("e" * 32, "/u")):
+            self.nodes[f"/root/dropped_tables/{inc}"] = self.nodes.pop(f"/root/tables/{inc}")
+            for path in [path for path in self.nodes if path.startswith(table + "/")]:
+                del self.nodes[path]
+        for key in [key for key in self.objects if not key.startswith("recovery/")]:
+            del self.objects[key]
+        self.assertEqual(self.audit(), (0, ""))
+
+        read_markers = Audit.read_markers
+        children = KeeperSnapshot.children
+        second = TABLE.replace(INC, "e" * 32)
+
+        def lose_object(audit):
+            self.objects.pop(second, None)
+            read_markers(audit)
+
+        def lose_path(snapshot, path, **options):
+            if path == "/t":
+                self.nodes.pop(path, None)
+            return children(snapshot, path, **options)
+
+        with patch.dict(self.objects), patch.object(Audit, "read_markers", lose_object):
+            self.assertEqual(self.audit(repeat=60), (0, ""))
+            self.sleep.assert_called_once()
+        ids = {"/t": 4, f"/root/dropped_tables/{INC}": 3}
+        with patch.dict(self.nodes, {"/t": b""}), patch.object(KeeperSnapshot, "children", lose_path):
+            self.assertEqual(self.audit(repeat=60, creation_ids=ids), (0, ""))
+            self.sleep.assert_called_once()
+
     def test_change_that_is_gone(self):
         """A node can come and go between two comparisons. That is a change, not damage."""
         client = Mock()
@@ -945,6 +977,28 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(), (0, ""))
         with self.assertRaisesRegex(ValueError, "inventory changed"):
             self.audit(changed=True)
+
+    def test_finished_attempts(self):
+        """The marks of an entry say which attempts are over. An attempt that is committed by it or later is not."""
+        first, second = "/t/log/log-0000000001", "/t/log/log-0000000002"
+        insert = self.nodes.pop(first)
+        empty = f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 2\nresolved: 1\t0\t0\t0\n"
+        with patch.dict(self.nodes, {first: insert, second: empty}):
+            self.assertEqual(self.audit(), (0, ""))
+        finding = f"addition of {UID} in {{}}, although all below 1 were finished"
+        with patch.dict(self.nodes, {first: empty, second: insert}):
+            self.assertEqual(self.audit(), (1, finding.format(second)))
+        with patch.dict(self.nodes, {first: insert.replace("resolved: 0", "resolved: 1"), second: empty}):
+            self.assertEqual(self.audit(), (1, finding.format(first)))
+        # The number is the one of an insert.
+        with patch.dict(self.nodes, {first: empty.replace("1\t0\t0\t0", "0\t1\t1\t1"), second: insert}):
+            self.assertEqual(self.audit(), (0, ""))
+        # Each epoch counts for itself.
+        other = "d" * 32
+        closed = {f"/t/closed_epochs/{other}": "created: 1\n"}
+        with patch.dict(self.nodes, {first: empty.replace(EPOCH, other), second: insert} | closed):
+            self.assertEqual(self.audit(), (0, ""))
 
     def test_altered(self):
         """The last `ALTER` with a mutation cannot be newer than the schema, whose version is 2 here."""
@@ -1587,7 +1641,7 @@ class AuditTest(unittest.TestCase):
         part = PART.replace("p_1_1_1", name).replace(UID, uid).replace(BLOB, key)
         self.nodes[f"/t/parts/{name}"] = part
         self.nodes["/t/log/log-0000000002"] = (
-            f"type: update\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t1\t0\t0\nreplica: r\ncreated: 1\n"
+            f"type: update\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
             f"add: {name}\n{part}\n"
         )
         self.objects[key] = b"data"

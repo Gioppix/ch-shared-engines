@@ -1045,7 +1045,7 @@ public:
 
     /// Execute a merge of the specified parts to a temporary directory without committing.
     /// Used by OPTIMIZE ... DRY RUN PARTS.
-    void optimizeDryRun(
+    virtual void optimizeDryRun(
         const Names & part_names,
         const StorageMetadataPtr & metadata_snapshot,
         bool deduplicate,

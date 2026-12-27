@@ -11,7 +11,7 @@ stopped
 QUERY_WAS_CANCELLED
 3_0_1_1	20
 merges	1
--- with a TTL there is another merge only if some rows have expired since the other one began
+-- with a TTL there is another merge only if the other one has left expired rows
 4_0_1_2	10
 merges	2
 5_0_1_1	20
