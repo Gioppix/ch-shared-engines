@@ -18,7 +18,7 @@ function sql()
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --select_sequential_consistency 1 --alter_sync 2 --mutations_sync 2 -q "$1" 2>&1
 }
 
-function get_error() { grep -oE '\([A-Z_]{8,}\)' | tail -n 1; }
+function get_error() { grep -oE '\([A-Z_]{8,}\)' | tail -n 1 | grep . || echo ok; }
 
 trap 'sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_commit; SYSTEM DISABLE FAILPOINT smt_move_partition_pause_after_copy"' EXIT
 
@@ -110,14 +110,14 @@ sql "SELECT (SELECT count() FROM source), (SELECT count() FROM target)"
 echo "-- the bounds of a TTL"
 for table in expired longer; do
     sql "CREATE TABLE $table (d DateTime, k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/$table', '1') ORDER BY k TTL d + INTERVAL 1 DAY
-        SETTINGS storage_policy = 's3_cache', materialize_ttl_after_modify = 0, merge_with_ttl_timeout = 0"
+        SETTINGS storage_policy = 's3_cache', merge_with_ttl_timeout = 0"
     sql "SYSTEM STOP MERGES $table"
 done
 sql "INSERT INTO expired SELECT now() - INTERVAL 10 DAY, number FROM numbers(5) SETTINGS optimize_on_insert = 0"
-for table in expired longer; do sql "ALTER TABLE $table MODIFY TTL d + INTERVAL 50 YEAR"; done
+for table in expired longer; do sql "ALTER TABLE $table MODIFY TTL d + INTERVAL 50 YEAR SETTINGS materialize_ttl_after_modify = 0"; done
 sql "ALTER TABLE longer ATTACH PARTITION tuple() FROM expired"
-sql "SELECT DISTINCT 'the same hash', countDistinct(extract(value, 'ttl hash: ([0-9a-f]+)')) FROM system.zookeeper
-    WHERE path IN ('/clickhouse/tables/$CLICKHOUSE_DATABASE/expired/parts', '/clickhouse/tables/$CLICKHOUSE_DATABASE/longer/parts')"
+sql "SELECT 'the same hash', countDistinct(hash), countIf(hash != '') FROM (SELECT extract(value, 'ttl hash: ([0-9a-f]+)') AS hash FROM system.zookeeper
+    WHERE path IN ('/clickhouse/tables/$CLICKHOUSE_DATABASE/expired/parts', '/clickhouse/tables/$CLICKHOUSE_DATABASE/longer/parts'))"
 sql "SYSTEM START MERGES longer"
 sql "OPTIMIZE TABLE longer FINAL"
 sql "SELECT count() FROM longer"
