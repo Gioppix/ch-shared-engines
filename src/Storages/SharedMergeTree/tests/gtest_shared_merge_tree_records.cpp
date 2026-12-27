@@ -179,7 +179,7 @@ TEST(SharedMergeTreeRecords, AttemptIDs)
 
 TEST(SharedMergeTreeRecords, LastOwnerOfReplicaName)
 {
-    Replica owner{epoch, incarnation, String(32, 'a'), {}};
+    Replica owner{epoch, incarnation, String(32, 'a'), {}, {}};
     auto text = serializeRecord(owner);
     auto parsed = parseRecord<Replica>(text);
     EXPECT_EQ(parsed.epoch, owner.epoch);
@@ -188,6 +188,15 @@ TEST(SharedMergeTreeRecords, LastOwnerOfReplicaName)
     EXPECT_THROW(parseRecord<Replica>(text.substr(0, text.find("table uuid:"))), Exception);
     EXPECT_THROW(parseRecord<Replica>(text.substr(0, text.find("server:"))), Exception);
     EXPECT_THROW(parseRecord<Replica>("format version: 1\n"), Exception);
+
+    EXPECT_FALSE(parsed.database_replica);
+    owner.database_replica = {"/databases/d", "s\t1", "r"};
+    const auto with_database = serializeRecord(owner);
+    EXPECT_EQ(with_database, text + "database replica: /databases/d\ts\\t1\tr\n");
+    EXPECT_EQ(parseRecord<Replica>(with_database).database_replica, owner.database_replica);
+    for (const auto * value : {"", "/databases/d", "/databases/d\ts", "/databases/d\t\tr", "/databases/d\ts\t", "databases/d\ts\tr", "/databases/d\ts\tr\tr"})
+        EXPECT_THROW(parseRecord<Replica>(fmt::format("{}database replica: {}\n", text, value)), Exception) << value;
+    owner.database_replica.reset();
 
     text.replace(text.find(owner.table_uuid), owner.table_uuid.size(), String(32, '0'));
     EXPECT_THROW(parseRecord<Replica>(text), Exception);

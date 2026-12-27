@@ -8,6 +8,7 @@ from io import BytesIO, StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import reconcile
 from kazoo.exceptions import NoNodeError
 
 from reconcile import Audit, Bucket, KeeperSnapshot, main
@@ -632,10 +633,18 @@ class AuditTest(unittest.TestCase):
         creation_ids=None,
         gone=(),
         meanwhile=None,
+        repeat=None,
+        pause=lambda: None,
     ):
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
         stat = SimpleNamespace(
-            czxid=1, mzxid=1, pzxid=1, cversion=1, ctime=(now.timestamp() - age) * 1000, ephemeralOwner=0
+            czxid=1,
+            mzxid=1,
+            pzxid=1,
+            cversion=1,
+            version=2,
+            ctime=(now.timestamp() - age) * 1000,
+            ephemeralOwner=0,
         )
         ephemeral = SimpleNamespace(**(vars(stat) | {"ephemeralOwner": 1234}))
         later = SimpleNamespace(**(vars(stat) | {"czxid": 2, "mzxid": 2}))
@@ -694,19 +703,247 @@ class AuditTest(unittest.TestCase):
         modified = now - timedelta(seconds=object_age)
         uploads = {(upload, "pending"): modified} if upload else {}
         bucket.inventory.side_effect = [inventory(), ({}, {})] if changed else inventory
-        audit = Audit(
-            KeeperSnapshot(client, ROOT), bucket, {"test"}, "", gc_seconds, allow_waiting, expect_retained_drops
-        )
-        self.found = audit.errors
+
+        def make():
+            audit = Audit(
+                KeeperSnapshot(client, ROOT),
+                bucket,
+                {"test"},
+                "",
+                gc_seconds,
+                allow_waiting,
+                expect_retained_drops,
+            )
+            self.found = audit.errors
+            return audit
+
+        # `pause` changes the state between two readings.
         self.output = StringIO()
-        with redirect_stdout(self.output), patch("reconcile.time.time", return_value=now.timestamp()):
-            status = audit.run()
+        self.notes = StringIO()
+        with (
+            redirect_stdout(self.output),
+            redirect_stderr(self.notes),
+            patch("reconcile.time.time", return_value=now.timestamp()),
+            patch("reconcile.time.sleep", side_effect=lambda _: pause()) as self.sleep,
+        ):
+            if repeat is None:
+                audit = make()
+                status = audit.run()
+            else:
+                audit, status = reconcile.repeat_audit(make, repeat)
         return status, "\n".join(audit.errors)
+
+    def add_second_table(self):
+        def convert(text):
+            for old, new in ((INC, "e" * 32), (EPOCH, "f" * 32), ("/t/", "/u/"), ("T: /t\n", "T: /u\n")):
+                text = text.replace(old, new)
+            return text.replace(f"root id: {'f' * 32}", f"root id: {EPOCH}")
+
+        for path, data in list(self.nodes.items()):
+            if path.startswith(("/t/", "/root/tables/")):
+                self.nodes[convert(path)] = data if isinstance(data, bytes) else convert(data)
+        for key, data in list(self.objects.items()):
+            self.objects[convert(key)] = convert(data.decode()).encode()
+
+    def test_audit_starts_again(self):
+        """A cleaner trims the log while the audit reads. The next reading is complete."""
+        first = "/t/log/log-0000000001"
+        second = (UID.replace("-i0", "-i1"), BLOB.replace("/i0/", "/i1/"), PART.replace("p_1_1_1", "p_2_2_1"))
+        part = second[2].replace("-i0", "-i1").replace("/i0/", "/i1/")
+        self.nodes["/t/parts/p_2_2_1"] = part
+        self.nodes["/t/log/log-0000000002"] = (
+            self.nodes[first]
+            .replace(PART, part)
+            .replace("p_1_1_1", "p_2_2_1")
+            .replace(f"id: {UID}", f"id: {second[0]}")
+        )
+        self.objects[second[1]] = b"data"
+        position = f"/t/epochs/{EPOCH}/position"
+        self.nodes[position] = self.nodes[position].replace("applied: 0", "applied: 2")
+        self.assertEqual(self.audit(repeat=60), (0, ""))
+        self.sleep.assert_not_called()
+
+        def trim():
+            self.nodes.pop(first)
+
+        with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, f"node disappeared {first}"):
+            self.audit(meanwhile=trim)
+        with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, f"node disappeared {first}"):
+            self.audit(meanwhile=trim, repeat=0)
+        with patch.dict(self.nodes):
+            self.assertEqual(self.audit(meanwhile=trim, repeat=60), (0, ""))
+        self.assertEqual(self.notes.getvalue(), f"audit starts again: node disappeared {first}\n")
+        # Only the last reading is printed.
+        self.assertEqual(self.output.getvalue(), "tables=1 parts=2 refs=0 objects=3 uploads=0 errors=0\n")
+
+    def test_findings_before_the_audit_starts_again(self):
+        """A finding about a table that has changed can be false. About another one it is true and must not get lost."""
+        self.add_second_table()
+        self.assertEqual(self.audit(), (0, ""))
+        self.assertTrue(self.output.getvalue().startswith("tables=2 parts=2 "))
+        orphan = BLOB.replace("/i0/", "/i5/")
+        for change, reason, counts in (
+            (lambda: self.nodes.update({"/t/other": ""}), "changed children of /t", False),
+            (lambda: self.nodes.update({"/u/other": ""}), "changed children of /u", True),
+            (lambda: self.objects.update({"unknown": b"x"}), "object inventory changed", True),
+        ):
+            for repaired in (True, False):
+
+                def pause(repaired=repaired):
+                    self.objects.pop("unknown", None)
+                    if repaired:
+                        del self.objects[orphan]
+
+                with (
+                    self.subTest(reason=reason, repaired=repaired),
+                    patch.dict(self.nodes),
+                    patch.dict(self.objects, {orphan: b"data"}),
+                ):
+                    status, found = self.audit(meanwhile=change, pause=pause, repeat=60)
+                    self.sleep.assert_called_once()
+                    self.assertIn(f"audit starts again: {reason}", self.notes.getvalue())
+                    self.assertEqual(f"not counted: orphan {orphan}" in self.notes.getvalue(), not counts)
+                    self.assertEqual(status, int(counts or not repaired))
+                    self.assertEqual(found.count(f"orphan {orphan}"), status)
+        # The age of the same orphan is different in each reading.
+        self.assertEqual(reconcile.without_age(f"orphan {orphan} age=12.5s"), f"orphan {orphan}")
+
+    def test_doubtful_findings(self):
+        """The references belong to two tables, and the lists of the tables and of the references to all of them."""
+        self.add_second_table()
+        owner = f"/root/refs/{UID}"
+        other = f"/root/refs/{UID.replace('-i0', '-i7')}"
+        orphan = BLOB.replace("/i0/", "/i5/")
+        self.nodes[owner] = self.nodes[other] = ""
+        self.nodes[f"{owner}/{UID.replace('-i0', '-c1')}"] = (
+            f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"
+        )
+        self.objects[orphan] = b"data"
+
+        def repair():
+            self.objects.pop(orphan)
+            for path in [path for path in self.nodes if path.startswith("/root/refs/")]:
+                del self.nodes[path]
+
+        for change, false in (
+            (lambda: self.nodes.update({"/u/other": ""}), ["reference mismatch"]),
+            (lambda: self.nodes.pop(other), ["reference mismatch", "orphan"]),
+        ):
+            with self.subTest(false=false), patch.dict(self.nodes), patch.dict(self.objects):
+                _, found = self.audit(meanwhile=change, pause=repair, repeat=60)
+                self.sleep.assert_called_once()
+                for finding in ("reference mismatch", "orphan"):
+                    self.assertEqual(f"not counted: {finding}" in self.notes.getvalue(), finding in false)
+                    self.assertEqual(finding in found, finding not in false)
+
+    def test_change_that_is_gone(self):
+        """A node can come and go between two comparisons. That is a change, not damage."""
+        client = Mock()
+        audit = Audit(KeeperSnapshot(client, ROOT), Mock(), {"test"}, "", 0)
+        client.exists.return_value = None
+        self.assertTrue(audit.k.missing("/t"))
+        client.exists.return_value = SimpleNamespace(czxid=4, mzxid=4, pzxid=4, cversion=1)
+        self.assertEqual(audit.find_changes(), {None: "node appeared /t"})
+        client.exists.return_value = None
+        self.assertEqual(audit.find_changes(), {None: "node appeared /t"})
+
+    def test_audit_cannot_be_completed(self):
+        """Damage does not go away by reading it again. All that was found is printed."""
+        self.add_second_table()
+        first = f"/t/epochs/{EPOCH}/position"
+        second = f"/u/epochs/{'f' * 32}/position"
+        healthy = self.nodes[first]
+        damaged = self.nodes[second].replace("applied: 0", "applied: 9")
+        self.nodes[first] += "in use: 0\n"
+        found = "found by the incomplete audit: missing in-use log entries {0} in /t\n"
+        with patch.dict(self.nodes, {second: damaged}), self.assertRaisesRegex(ValueError, "position above head"):
+            self.audit(repeat=60)
+        self.sleep.assert_not_called()
+        self.assertEqual(self.notes.getvalue(), found)
+
+        # The same if only another table has changed. A server could repair this one before the next reading.
+        with patch.dict(self.nodes, {second: damaged}), self.assertRaisesRegex(ValueError, "position above head"):
+            self.audit(meanwhile=lambda: self.nodes.update({"/t/other": ""}), repeat=60)
+        self.sleep.assert_not_called()
+        self.assertEqual(self.notes.getvalue(), found)
+
+        # If this one has changed, the damage can be an illusion, but it is printed.
+        with patch.dict(self.nodes, {first: healthy, second: damaged}):
+            self.assertEqual(
+                self.audit(
+                    meanwhile=lambda: self.nodes.update({"/u/other": ""}),
+                    pause=lambda: self.nodes.update({second: healthy.replace("/t/", "/u/")}),
+                    repeat=60,
+                ),
+                (0, ""),
+            )
+        self.sleep.assert_called_once()
+        self.assertRegex(
+            self.notes.getvalue(),
+            "^not counted: .*position above head.*\naudit starts again: changed children of /u\n$",
+        )
+
+        # Here the finding is gone in the second reading, which ends because of other damage.
+        def pause():
+            self.nodes.update({first: healthy, second: damaged})
+
+        with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, "position above head"):
+            self.audit(meanwhile=lambda: self.nodes.update({"/u/other": ""}), pause=pause, repeat=60)
+        self.sleep.assert_called_once()
+        self.assertEqual(self.notes.getvalue(), "audit starts again: changed children of /u\n" + found)
+
+    def test_object_of_running_job(self):
+        """A merge has written its part and has not committed it yet. It is an orphan only if the job is gone."""
+        job = f"/t/jobs/p/{EPOCH}-f1"
+        blob = BLOB.replace("/i0/", "/m7/")
+        self.nodes[job] = f"type: merge\nuid: {EPOCH}-m7\ntarget: p_1_1_2\ncreated: 1\ninput: p_1_1_1\n"
+        self.assertEqual(self.audit(), (0, ""))
+        self.objects[blob] = b"data"
+        with self.assertRaisesRegex(ValueError, f"running job {job}"):
+            self.audit(repeat=0)
+        for discarded in (True, False):
+
+            def pause(discarded=discarded):
+                del self.nodes[job]
+                if discarded:
+                    del self.objects[blob]
+
+            with self.subTest(discarded=discarded), patch.dict(self.nodes), patch.dict(self.objects):
+                status, found = self.audit(repeat=60, pause=pause)
+                self.assertEqual(self.notes.getvalue(), f"audit starts again: running job {job}\n")
+                self.assertEqual((status, found.count(f"orphan {blob}")), (0, 0) if discarded else (1, 1))
+        # The same for an upload that is not finished.
+        del self.objects[blob]
+        with self.assertRaisesRegex(ValueError, f"running job {job}"):
+            self.audit(repeat=0, upload=blob)
+        del self.nodes[job]
+        self.assertIn(f"orphan multipart {blob}", self.audit(repeat=60, upload=blob)[1])
 
     def test_match(self):
         self.assertEqual(self.audit(), (0, ""))
         with self.assertRaisesRegex(ValueError, "inventory changed"):
             self.audit(changed=True)
+
+    def test_altered(self):
+        """The last `ALTER` with a mutation cannot be newer than the schema, whose version is 2 here."""
+        for text, expected in (
+            ("next: 0\naltered: 1\n", ""),
+            ("next: 0\naltered: 2\n", ""),
+            ("next: 0\naltered: 3\n", "altered 3 of /t above metadata version 2"),
+        ):
+            with self.subTest(text=text), patch.dict(self.nodes, {"/t/mutations": text}):
+                self.assertEqual(self.audit(), (int(bool(expected)), expected))
+        for text, message in (
+            ("next: 0\naltered: 0\n", "altered 0"),
+            ("next: 0\naltered: 1\naltered: 1\n", "duplicate altered"),
+            ("next: 0\naltered: -1\n", "invalid"),
+            ("altered: 1\n", "missing fields"),
+            ("next: x\n", "invalid"),
+            ("next: 0\nother: 1\n", "unknown key"),
+        ):
+            with self.subTest(text=text), patch.dict(self.nodes, {"/t/mutations": text}):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.audit()
 
     def test_set_fields(self):
         for path, line in (
