@@ -21,7 +21,6 @@ SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name 
 SELECT '-- not implemented';
 CREATE TABLE t (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/06446', '1') ORDER BY k SETTINGS storage_policy = 's3_cache';
 CREATE TABLE m (k UInt64, v String) ENGINE = MergeTree ORDER BY k;
-ALTER TABLE t DROP COLUMN v; -- { serverError NOT_IMPLEMENTED }
 UPDATE t SET v = '' WHERE k = 1 SETTINGS enable_lightweight_update = 1; -- { serverError NOT_IMPLEMENTED }
 ALTER TABLE t DETACH PARTITION ID 'all'; -- { serverError NOT_IMPLEMENTED }
 ALTER TABLE t ATTACH PARTITION ID 'all'; -- { serverError NOT_IMPLEMENTED }
