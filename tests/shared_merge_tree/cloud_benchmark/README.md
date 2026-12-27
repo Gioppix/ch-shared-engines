@@ -49,7 +49,7 @@ Reads with empty caches matter most when the storage is separate, so they are le
 | `run.py` | runs the classes on both sides and writes every single result, can be interrupted and goes on where it was |
 | `report.py` | the decision by the rules of `workloads.json` |
 | `servers.py` | the configuration of our servers and Keepers, that is all that differs from the defaults |
-| `service.py` | opens the Cloud service for one client and a limited time, and closes it |
+| `service.py` | opens the Cloud service for one client and a limited time, and closes it. After a restart of the machine that runs it, call `service.py close` |
 | `connection.py` | HTTP(S) to both sides, only the standard library |
 
 `run.py --rehearsal` uses a hundredth of the data and few runs. It works with any two servers, for example two databases on one test cluster, and `report.py` never makes a decision from it. Other than in a real session, TLS and a copy of the ClickBench files in the region are not needed.

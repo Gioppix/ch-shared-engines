@@ -11,9 +11,16 @@ class ClickHouseError(RuntimeError):
     pass
 
 
+# Text that must not get into the results, because they can be published, for example the address of a bucket: {text: what is shown}
+hidden = {}
+
+
 class Client:
-    def __init__(self, address, secure, user, password, database, timeout=7200):
-        self.address, (host, port) = address, address.rsplit(":", 1)
+    """`name` stands for the server in messages. Its address does not get into them."""
+
+    def __init__(self, name, address, secure, user, password, database, timeout=7200):
+        self.name, (host, port) = name, address.rsplit(":", 1)
+        hidden[host] = f"<{name}>"
         self.connection = (http.client.HTTPSConnection if secure else http.client.HTTPConnection)(host, int(port), timeout=timeout)
         self.headers = {"X-ClickHouse-User": user, "X-ClickHouse-Key": password}
         self.database = database
@@ -43,7 +50,10 @@ class Client:
         self.last_used = time.monotonic()
         # An exception after the first byte of the result comes with the status 200.
         if response.status != 200 or b"__exception__" in result[-32768:]:
-            raise ClickHouseError(f"{self.address}: {result[-2000:].decode(errors='replace').strip()}")
+            text = result[-2000:].decode(errors="replace").strip()
+            for private, shown in hidden.items():
+                text = text.replace(private, shown)
+            raise ClickHouseError(f"{self.name}: {text}")
         return result, seconds
 
     def rows(self, sql, settings=None):
@@ -59,10 +69,11 @@ class Side:
 
     {"hosts": ["address:port", ...], "secure": false, "user": "default", "password_env": "NAME", "database": "compare",
      "cluster": "name for clusterAllReplicas", "on_cluster": true, "expect_engine": "SharedMergeTree", "engine": "...", "table_settings": {},
-     "settings": {}, "empty_caches": ["command", "argument"], "other_caches": ["DISTRIBUTED CACHE"]}
+     "settings": {}, "empty_caches": ["command", "argument"], "other_caches": ["DISTRIBUTED CACHE"], "parts_limit": 1000000}
 
     `on_cluster` is false where the database replicates DDL itself. `{table}` in `engine` is replaced. `empty_caches` is a command that brings
-    all replicas into the cold state in the steps `restart` and `fresh_replicas`, and returns when they answer.
+    all replicas into the cold state in the steps `restart` and `fresh_replicas`, and returns when they answer. `parts_limit` is the largest value of
+    `parts_to_delay_insert` and `parts_to_throw_insert` that the side accepts. The smaller one of both sides is used for both.
     """
 
     def __init__(self, name, config):
@@ -75,7 +86,7 @@ class Side:
         self.replicas = self.client.value(f"SELECT count() FROM clusterAllReplicas('{self.cluster}', system.one)")
 
     def connect(self, index=0):
-        return Client(self.hosts[index % len(self.hosts)], self.config.get("secure", False), self.config.get("user", "default"),
+        return Client(self.name, self.hosts[index % len(self.hosts)], self.config.get("secure", False), self.config.get("user", "default"),
                       self.password, self.config["database"])
 
     @property

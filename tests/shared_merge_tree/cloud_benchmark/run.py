@@ -22,7 +22,7 @@ import time
 import urllib.request
 import uuid
 
-from connection import ClickHouseError, Side
+from connection import ClickHouseError, Side, hidden
 
 HERE = Path(__file__).resolve().parent
 CACHES = ["FILESYSTEM CACHE", "PAGE CACHE", "MARK CACHE", "PRIMARY INDEX CACHE", "UNCOMPRESSED CACHE", "INDEX MARK CACHE",
@@ -109,11 +109,12 @@ class Session:
         self.settings = {**self.list["settings"]["all"], "max_threads": self.rig["cpus"],
                          "max_memory_usage": int(self.rig["memory_gib"] * 0.8 * 2**30), "compatibility": f"{older[0]}.{older[1]}"}
         self.merges_run, self.one_address = args.merges_cannot_be_stopped, args.replicas_cannot_be_asked
-        # Cloud allows at most 3000.
-        limit = 3000 if self.merges_run else 1000000
+        limit = min(side.config.get("parts_limit", 1000000) for side in self.sides.values())
         self.many_parts_allowed = {"parts_to_delay_insert": limit, "parts_to_throw_insert": limit}
         self.hits_source, self.rehearsal_files = args.hits_source, args.rehearsal_files
         self.reuse_tables = args.rehearsal and args.reuse_tables
+        if args.hits_source:
+            hidden[args.hits_source.split("://")[-1].split("/")[0]] = "<source of hits>"
         if not args.rehearsal:
             if not all(config.get("secure") for config in (side.config for side in self.sides.values())):
                 raise ValueError("both sides must be reached with TLS")
@@ -343,7 +344,7 @@ class Session:
                 side.client.execute(f"OPTIMIZE TABLE {table} FINAL", {"alter_sync": 2, "optimize_throw_if_noop": 0})
                 break
             except ClickHouseError as error:
-                # Cloud gives up after 30 s if merges that it has started by itself still run.
+                # A service can give up while merges that it has started by itself still run.
                 if "TIMEOUT_EXCEEDED" not in str(error) or time.monotonic() > end:
                     raise
         if not self.merges_run:
