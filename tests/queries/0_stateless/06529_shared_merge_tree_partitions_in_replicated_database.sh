@@ -48,13 +48,13 @@ function show_common_commits()
     local entry
     entry=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$db_path/log'")
     sql "SELECT count() FROM system.zookeeper
-        WHERE path IN ('$path/$shard1/s/log', '$path/$shard2/s/log', '$path/$shard1/d/log', '$path/$shard2/d/log') AND value LIKE '%type: $1%'
+        WHERE path IN ('$path/s1/s/log', '$path/s2/s/log', '$path/s1/d/log', '$path/s2/d/log') AND value LIKE '%type: $1%'
             AND czxid IN (SELECT czxid FROM system.zookeeper WHERE path = '$db_path/log/$entry/finished')"
 }
 
 for i in 1 2; do sql "CREATE DATABASE ${CLICKHOUSE_DATABASE}_shard$i ENGINE = Replicated('$db_path', 's$i', 'r1')"; done
 for table in s d; do
-    sql "CREATE TABLE $shard1.$table (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path/{database}/$table', '1') PARTITION BY p ORDER BY k
+    sql "CREATE TABLE $shard1.$table (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path/{shard}/$table', '{replica}') PARTITION BY p ORDER BY k
         SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0,
             shared_merge_tree_dropped_parts_lifetime = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
@@ -100,7 +100,7 @@ sql "TRUNCATE TABLE $shard1.s"
 for shard in $shard1 $shard2; do
     for table in s d; do sql "SYSTEM START CLEANUP $shard.$table"; done
 done
-for shard in $shard1 $shard2; do
+for shard in s1 s2; do
     for table in s d; do
         wait_for "SELECT countIf(value LIKE '%remove: %') = 0 FROM system.zookeeper WHERE path = '$path/$shard/$table/log'"
     done
