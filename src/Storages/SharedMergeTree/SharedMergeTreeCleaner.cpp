@@ -33,6 +33,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_cleaner_pause_after_entry[];
     extern const char smt_slow_deletion_of_objects[];
 }
 
@@ -487,6 +488,7 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
             }
             ++removed_entries;
             removed_parts += garbage.parts.size();
+            FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_after_entry);
         }
         checkStopped();
         if (has_failed || watch.elapsedMilliseconds() >= max_round_ms)
