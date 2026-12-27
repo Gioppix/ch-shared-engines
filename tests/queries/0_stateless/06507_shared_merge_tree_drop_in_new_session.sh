@@ -35,7 +35,7 @@ function wait_for()
 }
 
 sql "CREATE TABLE r (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '1') PARTITION BY p ORDER BY k
-    SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000"
+    SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000"
 sql "INSERT INTO r VALUES (7, 1), (8, 2)"
 
 sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
