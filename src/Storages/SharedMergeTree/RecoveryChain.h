@@ -36,6 +36,11 @@ struct RecoveryChain
 /// does not fit.
 std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation);
 
+/// Read a generation that has started, including the records of all live and detached parts. The result has no segments:
+/// every record is in `records`. Does not write any object, also if a newer base replaces the one that is being read.
+FoldedState readRecoveryState(
+    const SharedMergeTreeRecoveryObjects & objects, const TableObject & table, UInt64 generation, const std::function<void()> & check_cancelled);
+
 /// What Keeper has to show to prove that it has not lost anything that the object storage contains.
 struct RecoveryChainEnd
 {
