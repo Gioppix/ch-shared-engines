@@ -82,6 +82,9 @@ constexpr size_t min_retry_ms = 100;
 constexpr size_t max_retry_ms = 10'000;
 /// Closing the epoch only saves time for the next process, so it must not hold up the shutdown of a server.
 constexpr size_t max_close_ms = 3'000;
+/// After a join that was in vain. Each one costs a read of all parts and holds back the log again.
+constexpr UInt64 min_pause_before_join_ms = 10'000;
+constexpr UInt64 max_pause_before_join_ms = 600'000;
 
 constexpr auto no_uuid_message
     = "A SharedMergeTree table needs a UUID, which a table has only in a database with the engine Atomic or Replicated";
@@ -966,6 +969,48 @@ void SharedMergeTreeSession::forgetHeld()
     is_held_loaded = false;
 }
 
+bool SharedMergeTreeSession::closeLateEpoch(const Joined & current, bool was_in_vain)
+{
+    if (!closeEpoch(current))
+        return false;
+    std::lock_guard lock(mutex);
+    joins_in_vain = was_in_vain ? joins_in_vain + 1 : 0;
+    since_join_in_vain.restart();
+    return true;
+}
+
+void SharedMergeTreeSession::closeUnloadedEpoch(const zkutil::ZooKeeperPtr & keeper)
+{
+    const UInt64 max_log_entries = callbacks.get_max_log_entries();
+    Coordination::Stat stat;
+    if (!keeper->exists(held->table->logPath(), &stat) || static_cast<UInt64>(stat.numChildren) <= max_log_entries)
+        return;
+
+    const Joined current{keeper, held->table, held->epoch, held->attempts};
+    if (!closeLateEpoch(current, /*was_in_vain=*/ true))
+        return;
+    LOG_WARNING(log, "The parts of the table could not be loaded in the epoch {}, and the log of the table has {} entries, more than {} "
+        "(`shared_merge_tree_max_log_entries`). The epoch would hold back all of them, so it was closed",
+        held->epoch.epoch, stat.numChildren, max_log_entries);
+    forgetHeld();
+}
+
+std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::findPauseBeforeJoin() const
+{
+    std::lock_guard lock(mutex);
+    if (!joins_in_vain)
+        return {};
+    const auto pause_ms = std::min(max_pause_before_join_ms, min_pause_before_join_ms << std::min<size_t>(joins_in_vain - 1, 10));
+    const auto elapsed_ms = since_join_in_vain.elapsedMilliseconds();
+    if (elapsed_ms >= pause_ms)
+        return {};
+    return Obstacle{
+        .reason = fmt::format(
+            "The replica was too far behind the log of the table (see the setting `shared_merge_tree_max_log_entries`), and to join again "
+            "has not helped {} times in a row, so it waits before the next time. The reason is in the log of this server", joins_in_vain),
+        .retry_ms = pause_ms - elapsed_ms};
+}
+
 std::optional<UInt64> SharedMergeTreeSession::signLife(zkutil::ZooKeeper & keeper)
 {
     const auto elapsed_ms = since_last_sign ? since_last_sign->elapsedMilliseconds() : sign_period_ms;
@@ -1034,6 +1079,10 @@ void SharedMergeTreeSession::run()
         std::optional<Obstacle> obstacle;
         if (held && is_held_loaded)
             obstacle = reconnect(keeper);
+        else if (held)
+            closeUnloadedEpoch(keeper);
+        if (!obstacle && !tryGetJoined())
+            obstacle = findPauseBeforeJoin();
         if (!obstacle && !tryGetJoined())
             obstacle = attach(keeper);
 

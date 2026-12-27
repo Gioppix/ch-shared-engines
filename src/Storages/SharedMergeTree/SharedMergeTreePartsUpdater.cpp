@@ -45,6 +45,7 @@ namespace FailPoints
 {
     extern const char smt_apply_log_pause_before_entry[];
     extern const char smt_keep_unknown_outcome[];
+    extern const char smt_load_parts_fail[];
     extern const char smt_log_limit_for_small_files_is_three[];
     extern const char smt_position_write_lose_reply[];
     extern const char smt_updater_pause[];
@@ -61,6 +62,7 @@ constexpr size_t parts_in_one_read = 1000;
 constexpr size_t min_entries_in_one_read = 4;
 /// Each entry can contain small files, so more of them would make the replies of Keeper long.
 constexpr size_t max_entries_in_one_read = 16;
+constexpr size_t max_bytes_in_one_read = 4 * 1024 * 1024;
 /// In a longer log, new entries have no small files. They would stay in Keeper as long as the slowest replica holds back the log.
 constexpr UInt64 max_log_length_for_small_files = 10'000;
 /// Reads that wait for a part spend their time in object storage, so there can be more of them than cores.
@@ -179,12 +181,18 @@ void SharedMergeTreePartsUpdater::checkSupported(Int64 number, const LogEntry & 
             "The log entry {} of the type '{}' was written by a newer version, and this version cannot apply it", number, entry.type);
 }
 
-std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdater::readLog(const Joined & current, Int64 last, size_t max_entries)
+std::optional<SharedMergeTreePartsUpdater::LogRead> SharedMergeTreePartsUpdater::readLog(
+    const Joined & current, Int64 last, size_t max_entries, std::optional<UInt64> max_lag)
 {
     Strings paths{current.table->epochPath(current.epoch.epoch), current.table->logPath()};
     const size_t first_entry = paths.size();
     for (size_t i = 1; i <= max_entries; ++i)
         paths.push_back(current.table->logPath(last + static_cast<Int64>(i)));
+    /// The numbers have no gaps, so this entry exists if and only if the replica is too far behind. All entries that it has not
+    /// applied are still there, so in a short log there is nothing to look for.
+    const size_t end = paths.size();
+    if (max_lag && log_length > *max_lag)
+        paths.push_back(current.table->logPath(last + static_cast<Int64>(*max_lag) + 1));
 
     /// One request. Entries are trimmed only if every open epoch has applied them, so a missing entry means that this is the
     /// head, but only as long as the own epoch is open.
@@ -200,8 +208,14 @@ std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdat
     if (responses[first_entry].error == Error::ZOK)
         oldest_unapplied_time = responses[first_entry].stat.ctime;
 
-    LogEntries entries;
-    for (size_t i = first_entry; i < paths.size(); ++i)
+    LogRead result;
+    if (end < paths.size() && responses[first_entry].error == Error::ZOK && responses[end].error == Error::ZOK)
+    {
+        result.is_too_far_behind = true;
+        return result;
+    }
+
+    for (size_t i = first_entry; i < end; ++i)
     {
         if (responses[i].error == Error::ZNONODE)
         {
@@ -214,10 +228,30 @@ std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdat
             throw Coordination::Exception::fromPath(responses[i].error, paths[i]);
         const Int64 number = last + static_cast<Int64>(i - first_entry + 1);
         const auto & stat = responses[i].stat;
-        entries.push_back({number, parseRecord<LogEntry>(responses[i].data), stat.czxid, stat.ctime});
-        checkSupported(number, entries.back().entry);
+        result.entries.push_back({number, parseRecord<LogEntry>(responses[i].data), stat.czxid, stat.ctime});
+        result.bytes += responses[i].data.size();
+        checkSupported(number, result.entries.back().entry);
     }
-    return entries;
+    return result;
+}
+
+size_t SharedMergeTreePartsUpdater::getNextReadSize(size_t max_entries, const LogRead & last)
+{
+    const size_t next = std::min(2 * max_entries, max_entries_in_one_read);
+    if (last.entries.empty())
+        return next;
+    const size_t bytes_in_entry = std::max<size_t>(1, last.bytes / last.entries.size());
+    return std::clamp<size_t>(max_bytes_in_one_read / bytes_in_entry, 1, next);
+}
+
+UInt64 SharedMergeTreePartsUpdater::readLogLength(const Joined & current)
+{
+    const auto path = current.table->logPath();
+    Coordination::Stat stat;
+    if (!current.keeper->exists(path, &stat))
+        throw Coordination::Exception::fromPath(Error::ZNONODE, path);
+    log_length = stat.numChildren;
+    return stat.numChildren;
 }
 
 bool SharedMergeTreePartsUpdater::isLogTooLongForSmallFiles() const
@@ -230,6 +264,10 @@ bool SharedMergeTreePartsUpdater::isLogTooLongForSmallFiles() const
 Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
 {
     const auto & table = *joined_.table;
+    fiu_do_on(FailPoints::smt_load_parts_fail,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while the parts of the table are read");
+    });
 
     /// All of these are read under one lock of Keeper, so they show one state.
     auto lists = joined_.keeper->getChildren(Strings{table.partsPath(), table.logPath(), table.detachedPath(), table.mutationsPath()});
@@ -274,12 +312,12 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
     }
 
     /// Parts can have been added and removed since the lists were read. The entries after the position say which.
-    for (size_t max_entries = min_entries_in_one_read;; max_entries = std::min(2 * max_entries, max_entries_in_one_read))
+    for (size_t max_entries = min_entries_in_one_read;;)
     {
-        const auto entries = readLog(joined_, state.position, max_entries);
-        if (!entries)
+        const auto read = readLog(joined_, state.position, max_entries, /*max_lag=*/ {});
+        if (!read)
             throw Coordination::Exception::fromPath(Error::ZNONODE, table.epochPath(joined_.epoch.epoch));
-        for (const auto & [number, entry, czxid, ctime] : *entries)
+        for (const auto & [number, entry, czxid, ctime] : read->entries)
         {
             for (const auto & removed : entry.removed)
             {
@@ -300,8 +338,9 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
             state.position = number;
             state.last_entry_id = entry.id;
         }
-        if (entries->size() < max_entries)
+        if (read->entries.size() < max_entries)
             break;
+        max_entries = getNextReadSize(max_entries, *read);
     }
     if (!missing.empty())
         throw Exception(ErrorCodes::CORRUPTED_DATA,
@@ -346,6 +385,7 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         /// It belongs to the last session.
         next_entry_watch = {};
         oldest_unapplied_time = 0;
+        has_reached_head = false;
         /// The session has written this at the end of the join.
         published = {};
         published.writes = 1;
@@ -536,15 +576,27 @@ void SharedMergeTreePartsUpdater::run()
 
         /// An own commit wakes the task up twice, through its watch and through `acknowledge`. The second time, nothing is new.
         const bool has_news = request || position < acknowledged || !isWatchingNextEntry();
-        for (size_t max_entries = min_entries_in_one_read; has_news; max_entries = std::min(2 * max_entries, max_entries_in_one_read))
+        const UInt64 max_lag = storage.getMaxLogEntries();
+        for (size_t max_entries = min_entries_in_one_read; has_news;)
         {
-            auto entries = readLog(*current, position, max_entries);
-            if (!entries)
+            auto read = readLog(*current, position, max_entries, max_lag);
+            if (read && read->is_too_far_behind)
+            {
+                LOG_WARNING(log, "The replica has applied the log of the table only to the entry {} and is more than {} entries behind "
+                    "(`shared_merge_tree_max_log_entries`). It would hold back the log for all replicas, so it closes its epoch and "
+                    "joins the table again", position.load(), max_lag);
+                if (storage.session->closeLateEpoch(*current, /*was_in_vain=*/ !has_reached_head))
+                    read.reset();
+                else
+                    throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                        "The replica is too far behind the log of the table, and its epoch {} could not be closed", current->epoch.epoch);
+            }
+            if (!read)
             {
                 handleClosedEpoch(*current);
                 return;
             }
-            for (auto & [number, entry, czxid, ctime] : *entries)
+            for (auto & [number, entry, czxid, ctime] : read->entries)
             {
                 oldest_unapplied_time = ctime;
                 FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
@@ -553,8 +605,12 @@ void SharedMergeTreePartsUpdater::run()
             }
             oldest_unapplied_time = 0;
 
-            if (entries->size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))
+            if (read->entries.size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))
+            {
+                has_reached_head = true;
                 break;
+            }
+            max_entries = getNextReadSize(max_entries, *read);
         }
 
         {

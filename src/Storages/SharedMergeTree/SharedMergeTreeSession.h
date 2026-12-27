@@ -100,6 +100,8 @@ public:
         /// The epoch goes on in a new session, so the parts are still the right ones. Returns why this is not possible, if Keeper
         /// does not have everything that it has confirmed before.
         std::function<std::optional<String>(const JoinedPtr &)> resume;
+        /// See the setting `shared_merge_tree_max_log_entries`.
+        std::function<UInt64()> get_max_log_entries;
         /// Before a join with a new epoch. Returns which entries of the log are missing although this process knows them.
         std::function<std::optional<String>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &)> find_lost_entries;
         /// `can_read` is false if other replicas do not have to keep the data of this one any more.
@@ -121,6 +123,11 @@ public:
 
     /// Looks at the epoch as soon as possible, without waiting for its watch.
     void schedule();
+
+    /// For a replica that is too far behind the log. Without an open epoch, it holds back nobody. It joins again from the set of parts.
+    /// `was_in_vain` is true if it has not caught up since the last join. Then it waits longer each time. Returns false if the epoch
+    /// can still be open.
+    bool closeLateEpoch(const Joined & current, bool was_in_vain);
 
     /// Stops the background task. The replica is readonly and does not join again. Can be called repeatedly, also before `start`.
     void stop();
@@ -288,6 +295,10 @@ private:
     /// returns the milliseconds until the next one. Returns nothing if the epoch was closed.
     std::optional<UInt64> signLife(zkutil::ZooKeeper & keeper);
     void forgetHeld();
+    /// The parts could not be loaded in the epoch `held`, so it holds back the whole log. This must not go on for ever.
+    void closeUnloadedEpoch(const zkutil::ZooKeeperPtr & keeper);
+    /// The pause after a join that has not helped a replica that is too far behind.
+    std::optional<Obstacle> findPauseBeforeJoin() const;
     /// Returns false if the epoch can still be open.
     bool closeEpoch(const Joined & current);
 
@@ -320,6 +331,11 @@ private:
     bool readonly_ends_by_itself;
     time_t readonly_start_time = 0;
     std::optional<CurrentMetrics::Increment> readonly_metric;
+
+    /// The joins since the replica has caught up with the log for the last time, and the time since the epoch of the last one was
+    /// closed because of the length of the log.
+    size_t joins_in_vain = 0;
+    Stopwatch since_join_in_vain;
 
     /// The number for the next entry that an own epoch writes without a block number. Joining uses 0.
     std::atomic<UInt64> next_fence = 1;

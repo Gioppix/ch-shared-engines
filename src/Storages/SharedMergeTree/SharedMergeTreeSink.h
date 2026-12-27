@@ -79,6 +79,8 @@ private:
     /// If the replica is readonly for a moment only, it returns nothing, and `retries` tries again. Throws if somebody has to act.
     SharedMergeTreeSession::JoinedPtr tryGetJoined(ZooKeeperRetriesControl & retries) const;
     SharedMergeTreeSession::JoinedPtr waitUntilJoined() const;
+    /// Before anything is uploaded or holds back the log.
+    void delayOrThrowIfLogIsTooLong(bool allow_throw) const;
 
     TokenHashes getTokens(const NewPart & new_part) const;
     /// Saves the upload if the rows are already in the table, usually because a client repeats an insert.

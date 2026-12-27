@@ -133,6 +133,9 @@ public:
     Int64 getPosition() const { return position; }
     /// Whether a new entry has to do without small files.
     bool isLogTooLongForSmallFiles() const;
+    /// The number of entries in the log when this replica has read it for the last time. Others can have made it shorter since.
+    UInt64 getLogLength() const { return log_length; }
+    UInt64 readLogLength(const Joined & current);
 
     /// The time of the oldest entry that was read and not applied, in milliseconds by the clock of Keeper. 0 if there is none.
     Int64 getOldestUnappliedTime() const { return oldest_unapplied_time; }
@@ -214,10 +217,18 @@ private:
         Int64 czxid;
         Int64 ctime;
     };
-    using LogEntries = VectorWithMemoryTracking<ReadEntry>;
+    struct LogRead
+    {
+        VectorWithMemoryTracking<ReadEntry> entries;
+        /// The size of the entries in Keeper.
+        size_t bytes = 0;
+        /// More than `max_lag` entries have not been applied. Then `entries` is empty.
+        bool is_too_far_behind = false;
+    };
     /// Reads the entries after `last` together with the own epoch. An incomplete batch means that this is the head.
     /// Returns nothing if the epoch was closed.
-    std::optional<LogEntries> readLog(const Joined & current, Int64 last, size_t max_entries);
+    std::optional<LogRead> readLog(const Joined & current, Int64 last, size_t max_entries, std::optional<UInt64> max_lag);
+    static size_t getNextReadSize(size_t max_entries, const LogRead & last);
 
     std::optional<String> findLostWrites(const Joined & current) const;
     /// Compares the log with the last entries that this process has applied and acknowledged. `last_trimmable` is the last one
@@ -305,8 +316,9 @@ private:
     /// How many more `resolveCommits` has taken out for a moment.
     size_t resolving_commits = 0;
 
-    /// The number of entries in the log when it was read for the last time.
     std::atomic<UInt64> log_length = 0;
+    /// Since the last join, there was a moment without an entry left to apply.
+    bool has_reached_head = false;
     std::atomic<Int64> acknowledged = -1;
     /// The same with the `id`. Guarded by `state_mutex`.
     EntryID last_acknowledged;
