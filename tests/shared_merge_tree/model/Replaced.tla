@@ -3,16 +3,15 @@ EXTENDS Naturals, Sequences
 
 \* A observes the permanent fence in object storage. B has not
 \* received a watch yet. Its own commit may already be in flight.
-\* C restarts after the marker exists. It joins, so that queries work,
+\* C restarts, also after the marker exists. It joins, so that queries work,
 \* and closes its earlier epoch.
 \*
-\* This Keeper may have come back without the last acknowledged insert of
-\* that epoch, which no delta contains. Then nobody here notices the loss,
-\* and the insert is found only by its objects. Recovery does not offer the
-\* objects of an epoch that is closed in the state it has read.
+\* That epoch had two acknowledged inserts at or above its mark. This Keeper
+\* has come back without the second one, which no delta contains. Nobody here
+\* notices the loss, and the insert is found only by its objects.
 CONSTANT Fault
 VARIABLES closed, observed, marker, sent, committed, dropped,
-          log,       \* Entry 1 removes a part that C's earlier epoch can still use.
+          log,       \* The first insert, and the removal of a part that C's earlier epoch can still use.
           joined, open,
           chain,     \* The deltas contain the first entries, up to this one.
           position,  \* T/recovery
@@ -31,7 +30,7 @@ Entry(kind) == [kind |-> kind, late |-> marker]
 Init ==
     /\ closed = FALSE /\ observed = FALSE /\ marker = FALSE
     /\ sent = FALSE /\ committed = FALSE /\ dropped = FALSE
-    /\ log = <<[kind |-> "remove", late |-> FALSE]>>
+    /\ log = <<[kind |-> "first", late |-> FALSE], [kind |-> "remove", late |-> FALSE]>>
     /\ joined = FALSE /\ open = TRUE
     /\ chain = 0 /\ position = 0 /\ writer = "idle" /\ from = 0 /\ to = 0
     /\ state = None /\ cleaner = "idle" /\ blob = TRUE
@@ -66,9 +65,8 @@ Commit ==
     /\ log' = Append(log, Entry("insert"))
     /\ UNCHANGED <<closed, observed, marker, dropped, joined, open, delta, state, clean>>
 
-\* Without the marker, a join is a commit like any other and needs a look.
 Join ==
-    /\ marker /\ ~dropped /\ ~joined
+    /\ ~dropped /\ ~joined
     /\ joined' = TRUE /\ log' = Append(log, Entry("join"))
     /\ UNCHANGED <<core, open, delta, state, clean>>
 
@@ -107,10 +105,10 @@ SetPosition ==
     /\ position' = IF position = from /\ ~dropped THEN chain ELSE position
     /\ UNCHANGED <<core, log, joined, open, chain, from, to, state, clean>>
 
-\* All other replicas have applied entry 1.
+\* All other replicas have applied entry 2.
 MayDelete ==
     /\ ~open
-    /\ position >= 1 \/ Fault \in {"NoPosition", "NoGuards"}
+    /\ position >= 2 \/ Fault \in {"NoPosition", "NoGuards"}
     /\ ~closed \/ Fault \in {"NoRight", "NoGuards"}
 
 Clean ==
@@ -132,11 +130,22 @@ Next ==
 
 I34 == \A i \in 1..Len(log) : log[i].late => log[i].kind \in {"join", "close"}
 
-\* The acknowledged insert that Keeper has forgotten is offered.
-I27 == state /= None => \A i \in 1..state : log[i].kind /= "close"
+HasClose == \E i \in 1..state : log[i].kind = "close"
+
+\* A base lists the committed uids at or above the mark, also after the epoch was closed.
+Listed == IF state = 0 \/ (Fault = "DropCommitted" /\ HasClose) THEN {} ELSE {1}
+Offered == IF Fault = "SkipClosed" /\ HasClose THEN {} ELSE {1, 2} \ Listed
+
+\* Both inserts were acknowledged. Each is in the state or offered.
+I27 == state /= None => 2 \in Offered /\ (state = 0 => 1 \in Offered)
+
+\* Nothing is offered that the state contains.
+I25 == state /= None /\ state >= 1 => 1 \notin Offered
 
 \* A state without the removal still names the objects of the part.
-I21 == state = 0 => blob
+I21 == state < 2 => blob
 
-NoJoinWitness == Fault = "JoinProbe" => ~(~open /\ state >= 1 /\ state /= None /\ position >= 1)
+ChainEnds == \A i \in 1..chain : ~log[i].late
+
+NoJoinWitness == Fault = "JoinProbe" => ~(state /= None /\ HasClose /\ marker /\ cleaner = "done")
 =============================================================================
