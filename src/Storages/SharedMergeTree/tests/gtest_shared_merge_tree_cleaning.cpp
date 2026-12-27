@@ -51,6 +51,8 @@ public:
 class SharedMergeTreeCleaningTest : public ::testing::Test
 {
 protected:
+    explicit SharedMergeTreeCleaningTest(bool has_recovery = false) : table(marker, registry, has_recovery) { }
+
     struct Member
     {
         Replica owner;
@@ -80,7 +82,7 @@ protected:
     SharedMergeTreeKeeper::Creation creation = SharedMergeTreeKeeper::reserveIncarnation(*zk, "/smt", root.root_id);
     TableMarker marker{creation.incarnation(), "/smt", root.root_id, 16, {}};
     RegistryEntry registry{"/t", marker.incarnation, marker.root_id, "s3", "https://example.com", "test", "data/", 16, {}};
-    SharedMergeTreeKeeper table{marker, registry};
+    SharedMergeTreeKeeper table;
     Member first = makeMember("r1", 'c');
     Member second = makeMember("r2", 'd');
     UInt64 attempts = 0;
@@ -524,7 +526,7 @@ TEST_F(SharedMergeTreeCleaningTest, UnknownRecoveryStateStopsCleaning)
     insert(3);
     setPositions(4);
     ASSERT_EQ(find().garbage.size(), 1);
-    zk->set("/t/recovery", "format version: 1\ngeneration: 0\nstate: on\nposition: 0\n");
+    zk->set("/t/recovery", "format version: 1\ngeneration: 1\nstate: future\nposition: 0\n");
     EXPECT_THROW(find(), Exception);
 }
 
@@ -765,6 +767,78 @@ TEST_F(SharedMergeTreeCleaningTest, NothingNewWhileListIsLong)
         uids.push_back(AttemptID{String(32, 'e'), 'i', i}.toString());
     setList(uids);
     EXPECT_EQ(sequencesOf(find().garbage), (Numbers{6}));
+}
+
+class SharedMergeTreeRecoverableCleaningTest : public SharedMergeTreeCleaningTest
+{
+protected:
+    SharedMergeTreeRecoverableCleaningTest() : SharedMergeTreeCleaningTest(/*has_recovery=*/ true) { }
+
+    void setRecovery(Int64 position) const
+    {
+        zk->set(table.recoveryPath(), serializeRecord(Recovery{1, "on", position, String(32, '9') + "-f0", {}}));
+    }
+};
+
+/// Otherwise the newest state in the object storage could name objects that are gone.
+TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingAboveTheRecoveryPosition)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+    EXPECT_TRUE(find().garbage.empty());
+    setRecovery(2);
+    EXPECT_TRUE(find().garbage.empty());
+    setRecovery(3);
+    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{3}));
+}
+
+TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingIsDeletedAfterReplacement)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    const auto c = insert(3);
+    const auto d = insert(4);
+    merge({c, d}, "all_3_4_1");
+    insert(5);
+    setPositions(7);
+    setRecovery(7);
+
+    const auto found = find();
+    ASSERT_EQ(sequencesOf(found.garbage), (Numbers{3, 6}));
+    const auto begun = begin(found.garbage[0]);
+    ASSERT_TRUE(begun);
+    const auto list = getList();
+    const auto entries = zk->getChildren(table.logPath()).size();
+
+    zk->create(table.replacedPath(), "", zkutil::CreateMode::Persistent);
+    /// Its parts are in the list already, so nothing would be written before the objects are deleted.
+    EXPECT_EQ(errorOf([&] { begin(found.garbage[0]); }), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_EQ(errorOf([&] { begin(found.garbage[1]); }), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_THROW(finish(*begun), Coordination::Exception);
+    EXPECT_THROW(table.removeEntries(*zk, first.joined, found.empty_entries), Coordination::Exception);
+    EXPECT_EQ(getList(), list);
+    EXPECT_EQ(zk->getChildren(table.logPath()).size(), entries);
+}
+
+/// The node appears after the last look, and before the write.
+TEST_F(SharedMergeTreeRecoverableCleaningTest, ReplacementBeforeAnnouncement)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+    setRecovery(4);
+
+    const auto found = find();
+    ASSERT_EQ(found.garbage.size(), 1);
+    hooked->before_write = [&] { zk->create(table.replacedPath(), "", zkutil::CreateMode::Persistent); };
+    EXPECT_THROW(begin(found.garbage[0]), Coordination::Exception);
+    EXPECT_TRUE(getList().empty());
 }
 
 }
