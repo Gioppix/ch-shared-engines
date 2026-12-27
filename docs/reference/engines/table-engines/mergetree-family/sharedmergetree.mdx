@@ -10,7 +10,7 @@ The replicas of a `SharedMergeTree` table share one copy of the data. The data i
 There is one engine for each engine of the `MergeTree` family: `SharedMergeTree`, `SharedReplacingMergeTree`, `SharedSummingMergeTree`, `SharedAggregatingMergeTree`, `SharedCollapsingMergeTree`, `SharedVersionedCollapsingMergeTree`, `SharedCoalescingMergeTree` and `SharedGraphiteMergeTree`.
 
 <Note>
-The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: `UPDATE`, `DELETE` and other mutations, every `ALTER` of the structure, `DETACH`, `ATTACH`, `REPLACE` and `MOVE` of partitions, `BACKUP` and `RESTORE`.
+The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: `UPDATE`, `DELETE` and other mutations, every `ALTER` of the structure, `ATTACH PARTITION ... FROM`, `REPLACE` and `MOVE` of partitions, `BACKUP` and `RESTORE`.
 </Note>
 
 ## Create a table {#create-a-table}
@@ -46,6 +46,21 @@ SYSTEM DROP REPLICA 'name' FROM TABLE events;
 ```
 
 For a `Replicated` database, use `SYSTEM DROP DATABASE REPLICA ... WITH TABLES`. As long as the name is registered, a `DROP TABLE` on the other servers does not drop the table, and the data stays in the object storage. To find such names, compare `total_replicas` with `active_replicas` in `system.replicas`.
+
+## Detach and attach partitions {#detach-and-attach-partitions}
+
+```sql
+ALTER TABLE events DETACH PARTITION 202612;
+ALTER TABLE events ATTACH PARTITION 202612;
+ALTER TABLE events DROP DETACHED PARTITION 202612 SETTINGS allow_drop_detached = 1;
+```
+
+The statements work as for [other engines](/reference/statements/alter/partition), also for a single part with `PART 'name'`, with these differences:
+
+- All replicas share the detached parts too. A part that was detached on one replica can be attached on another one, and `system.detached_parts` shows the same parts on every replica.
+- Nothing is copied. A detached part keeps its objects in the object storage until `DROP DETACHED`, or until the whole table is dropped. There is no `detached` directory, so files cannot be put there by hand.
+- More than 1,000 parts are detached in several steps. If the statement fails in between, some parts are detached and others are not. Run it again to detach the rest.
+- `ATTACH` adds the parts one by one, each with a new block number. A damaged part is refused and stays detached.
 
 ## How long removed data stays {#how-long-removed-data-stays}
 
