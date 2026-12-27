@@ -336,9 +336,17 @@ private:
     class PartsOfRestore;
     CopiedPart uploadPartFromBackup(
         const SharedMergeTreeSession::JoinedPtr & joined, const IBackup & backup, const String & path_in_backup, const MergeTreePartInfo & info,
-        const StorageMetadataPtr & metadata_snapshot, const PartitionStatement & statement, const ContextPtr & query_context);
-    /// Throws if the parts of the backup would not fit this table. Returns whether they keep their level.
-    bool checkDefinitionFromBackup(const RestorerFromBackup & restorer, const StorageMetadataPtr & metadata_snapshot) const;
+        const StorageMetadataPtr & metadata_snapshot, bool keep_calculated_files, const PartitionStatement & statement,
+        const ContextPtr & query_context);
+    /// What the parts of a backup can keep in this table.
+    struct DefinitionInBackup
+    {
+        bool keep_level = false;
+        /// Skip indexes, projections and statistics.
+        bool keep_calculated_files = false;
+    };
+    /// Throws if the parts would not fit the table.
+    DefinitionInBackup checkDefinitionFromBackup(const RestorerFromBackup & restorer, const StorageMetadataPtr & metadata_snapshot) const;
     /// One commit adds all of these parts and, with `replace`, removes all others of the partition. Keeps `copies` if it returns false.
     bool tryReplacePartition(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool replace, CopiedParts & copies,

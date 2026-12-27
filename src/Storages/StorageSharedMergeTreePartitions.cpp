@@ -7,6 +7,7 @@
 #include <Core/Settings.h>
 #include <DataTypes/IDataType.h>
 #include <Disks/SingleDiskVolume.h>
+#include <Disks/TemporaryFileOnDisk.h>
 #include <IO/copyData.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Interpreters/Context.h>
@@ -16,6 +17,7 @@
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTPartition.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskBase.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
@@ -805,7 +807,7 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
 
 StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::uploadPartFromBackup(
     const JoinedPtr & joined, const IBackup & backup, const String & path_in_backup, const MergeTreePartInfo & info,
-    const StorageMetadataPtr & metadata_snapshot, const PartitionStatement & statement, const ContextPtr & query_context)
+    const StorageMetadataPtr & metadata_snapshot, bool keep_calculated_files, const PartitionStatement & statement, const ContextPtr & query_context)
 {
     const auto directory = "tmp_restore_" + getRandomASCIIString(32);
     const auto path = std::filesystem::path(relative_data_path) / directory;
@@ -813,9 +815,58 @@ StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::uploadPartFromBackup(
     auto & [attempt, part] = result.new_part;
     attempt = startPart(joined, 'c', directory);
 
-    overlay_disk->createDirectories(path);
+    const auto invalidated_columns = IMergeTreeDataPart::getSystemColumnsToInvalidate(info);
+    auto names = backup.listFiles(path_in_backup, /*recursive=*/ true);
+    const bool is_packed = std::ranges::contains(names, DataPartStorageOnDiskPacked::DATA_FILE_NAME);
+    MergeTreeDataPartChecksums new_checksums;
+    if (!keep_calculated_files && is_packed)
+    {
+        /// The calculated files are inside the archive, so it is written again. Such a part is small.
+        const auto temporary_disk = query_context->getGlobalTemporaryVolume()->getDisk();
+        const TemporaryFileOnDisk temporary(temporary_disk, "tmp_restore_");
+        const std::filesystem::path temporary_path = temporary.getRelativePath();
+        temporary_disk->createDirectories(temporary_path);
+        backup.copyFileToDisk(joinBackupPath(path_in_backup, DataPartStorageOnDiskPacked::DATA_FILE_NAME), temporary_disk,
+            temporary_path / DataPartStorageOnDiskPacked::DATA_FILE_NAME, WriteMode::Rewrite, /*sync=*/ false);
+
+        const DataPartStorageOnDiskPacked source(
+            std::make_shared<SingleDiskVolume>("volume_" + directory, temporary_disk, 0), temporary_path.parent_path(), temporary_path.filename(),
+            query_context->getReadSettings(), /*initialize_=*/ true);
+        MergeTreeDataPartChecksums checksums;
+        checksums.read(*source.readFile("checksums.txt", query_context->getReadSettings(), /*read_hint=*/ {}));
+        const SharedMergeTree::CopyPartSettings copy_settings
+        {
+            .read_settings = query_context->getReadSettings(),
+            .write_settings = query_context->getWriteSettings(),
+            .temporary_data = query_context->getTempDataOnDisk(),
+            .max_bytes_to_buffer_for_packed_part = (*getSettings())[MergeTreeSetting::max_bytes_to_buffer_for_packed_part],
+            .check_cancelled = [&] { statement.checkCancelled(); },
+        };
+        SharedMergeTree::copyPartWithoutCalculatedFiles(
+            source, checksums, overlay_disk, relative_data_path, directory, invalidated_columns, copy_settings);
+        names.clear();
+    }
+    else
+        overlay_disk->createDirectories(path);
+
+    if (!keep_calculated_files && !is_packed)
+    {
+        new_checksums.read(*backup.readFile(joinBackupPath(path_in_backup, "checksums.txt")));
+        NameSet all_names(names.begin(), names.end());
+        for (const auto & [name, _] : new_checksums.files)
+            all_names.insert(name);
+        const auto calculated = SharedMergeTree::getCalculatedFiles(all_names);
+        for (const auto & name : calculated)
+            new_checksums.remove(name);
+        /// The files in subdirectories belong to projections.
+        std::erase_if(names, [&](const auto & name) { return calculated.contains(name) || name.contains('/') || name == "checksums.txt"; });
+        const auto out = overlay_disk->writeFile(path / "checksums.txt", 4096, WriteMode::Rewrite, query_context->getWriteSettings());
+        new_checksums.write(*out);
+        out->finalize();
+    }
+
     NameSet projections;
-    for (const auto & name : backup.listFiles(path_in_backup, /*recursive=*/ true))
+    for (const auto & name : names)
     {
         statement.checkCancelled();
         /// The version in the record is the one that counts, and transactions are not supported.
@@ -838,8 +889,8 @@ StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::uploadPartFromBackup(
             backup.copyFileToDisk(file_in_backup, overlay_disk, path / name, WriteMode::Rewrite, /*sync=*/ false);
     }
     /// The part gets a new block number, so the stored ones do not count any more.
-    IMergeTreeDataPart::writeInvalidatedSystemColumnsFile(
-        *overlay_disk, path, IMergeTreeDataPart::getSystemColumnsToInvalidate(info), query_context->getWriteSettings());
+    if (!names.empty())
+        IMergeTreeDataPart::writeInvalidatedSystemColumnsFile(*overlay_disk, path, invalidated_columns, query_context->getWriteSettings());
 
     const auto volume = std::make_shared<SingleDiskVolume>("volume_" + directory, overlay_disk, 0);
     part = getDataPartBuilder(info.getPartNameAndCheckFormat(format_version), volume, directory, getReadSettings(), PartDirIntent::OpenExisting)
@@ -880,9 +931,9 @@ class StorageSharedMergeTree::PartsOfRestore : private boost::noncopyable
 public:
     PartsOfRestore(
         std::shared_ptr<StorageSharedMergeTree> storage_, BackupPtr backup_, ContextPtr context_, JoinedPtr joined_,
-        StorageMetadataPtr metadata_snapshot_, bool keep_level_, size_t parts_left_)
+        StorageMetadataPtr metadata_snapshot_, DefinitionInBackup definition_, size_t parts_left_)
         : storage(std::move(storage_)), backup(std::move(backup_)), context(std::move(context_)), joined(std::move(joined_))
-        , metadata_snapshot(std::move(metadata_snapshot_)), keep_level(keep_level_), statement(*storage, context), parts_left(parts_left_)
+        , metadata_snapshot(std::move(metadata_snapshot_)), definition(definition_), statement(*storage, context), parts_left(parts_left_)
     {
     }
 
@@ -894,8 +945,8 @@ public:
 
     void upload(const MergeTreePartInfo & info_in_backup, const String & path_in_backup)
     {
-        const MergeTreePartInfo info(info_in_backup.getPartitionId(), 0, 0, keep_level ? info_in_backup.level : 0);
-        auto copy = storage->uploadPartFromBackup(joined, *backup, path_in_backup, info, metadata_snapshot, statement, context);
+        const MergeTreePartInfo info(info_in_backup.getPartitionId(), 0, 0, definition.keep_level ? info_in_backup.level : 0);
+        auto copy = storage->uploadPartFromBackup(joined, *backup, path_in_backup, info, metadata_snapshot, definition.keep_calculated_files, statement, context);
         {
             std::lock_guard lock(mutex);
             /// So that the rows keep their order.
@@ -947,6 +998,10 @@ private:
             }
         }
         LOG_INFO(storage->log, "Restored {} parts from the backup", total);
+        if (!definition.keep_calculated_files && metadata_snapshot->hasProjections())
+            LOG_WARNING(storage->log, "The definition in the backup is not the one of the table, so its parts were restored without their projections. "
+                "They are not merged with new parts until the projections are built with ALTER TABLE {} MATERIALIZE PROJECTION",
+                storage->getStorageID().getFullTableName());
     }
 
     const std::shared_ptr<StorageSharedMergeTree> storage;
@@ -954,7 +1009,7 @@ private:
     const ContextPtr context;
     const JoinedPtr joined;
     const StorageMetadataPtr metadata_snapshot;
-    const bool keep_level;
+    const DefinitionInBackup definition;
     PartitionStatement statement;
 
     std::mutex mutex;
@@ -962,7 +1017,7 @@ private:
     size_t parts_left;
 };
 
-bool StorageSharedMergeTree::checkDefinitionFromBackup(const RestorerFromBackup & restorer, const StorageMetadataPtr & metadata_snapshot) const
+StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefinitionFromBackup(const RestorerFromBackup & restorer, const StorageMetadataPtr & metadata_snapshot) const
 {
     const auto query = restorer.getCreateQueryFromBackup(*this);
     const auto * definition = query->as<ASTCreateQuery>() ? query->as<ASTCreateQuery>()->storage : nullptr;
@@ -972,7 +1027,7 @@ bool StorageSharedMergeTree::checkDefinitionFromBackup(const RestorerFromBackup 
         throwNotImplemented(fmt::format("RESTORE from a backup of {}", definition->engine->name));
     if (restorer.isTableDefinitionSameAsInBackup(*this))
         /// The rules of `Graphite` are in the config of the server.
-        return merging_params.mode != MergingParams::Graphite;
+        return {.keep_level = merging_params.mode != MergingParams::Graphite, .keep_calculated_files = true};
 
     /// The parts are named by the partition key and sorted by the sorting key.
     const auto check_key = [&](const char * what, const ASTPtr & in_backup, const KeyDescription & expected)
@@ -989,8 +1044,9 @@ bool StorageSharedMergeTree::checkDefinitionFromBackup(const RestorerFromBackup 
     const auto get = [](const IAST * ast) { return ast ? ast->clone() : nullptr; };
     check_key("partition", get(definition->partition_by), metadata_snapshot->getPartitionKey());
     check_key("sorting", get(definition->order_by ? definition->order_by : definition->primary_key), metadata_snapshot->getSortingKey());
-    /// `FINAL` takes a part with a level as merged by the rules of this table.
-    return merging_params.mode == MergingParams::Ordinary;
+    /// `FINAL` takes a part with a level as merged by the rules of this table. An index, a projection or a statistic of the same name can
+    /// have another expression, and nothing in the part shows that. Queries would leave out rows.
+    return {.keep_level = merging_params.mode == MergingParams::Ordinary, .keep_calculated_files = false};
 }
 
 void StorageSharedMergeTree::restoreDataFromBackup(
@@ -1022,7 +1078,7 @@ void StorageSharedMergeTree::restoreDataFromBackup(
     }
 
     const auto metadata_snapshot = getInMemoryMetadataPtr(context, /*bypass_metadata_cache=*/ true);
-    const bool keep_level = checkDefinitionFromBackup(restorer, metadata_snapshot);
+    const auto definition = checkDefinitionFromBackup(restorer, metadata_snapshot);
 
     std::optional<std::unordered_set<String>> partition_ids;
     if (partitions)
@@ -1041,7 +1097,7 @@ void StorageSharedMergeTree::restoreDataFromBackup(
         return;
 
     const auto parts = std::make_shared<PartsOfRestore>(
-        std::static_pointer_cast<StorageSharedMergeTree>(shared_from_this()), backup, context, joined, metadata_snapshot, keep_level, selected.size());
+        std::static_pointer_cast<StorageSharedMergeTree>(shared_from_this()), backup, context, joined, metadata_snapshot, definition, selected.size());
     for (const auto & [info, path] : selected)
         restorer.addDataRestoreTask([parts, info, path, current_component = Coordination::getCurrentComponent()]
         {
