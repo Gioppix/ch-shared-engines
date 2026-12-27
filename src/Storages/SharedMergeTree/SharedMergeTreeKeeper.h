@@ -8,11 +8,13 @@
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/UUID.h>
 
+#include <atomic>
 #include <exception>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <variant>
 
 
@@ -553,6 +555,7 @@ public:
     using CommitResult = std::variant<Committed, Refused, Unknown>;
     class Insert;
     class Mutation;
+    class Update;
 
     class Commit
     {
@@ -562,7 +565,7 @@ public:
         ~Commit() noexcept;
 
         /// One send per fence, except that a drop can be sent again after a refusal, with another `id`. Its block number still holds
-        /// back everything that could add a part below it. Use the exact input and output records in the
+        /// back everything that could add a part below it. An `UPDATE` can be sent again too, see there. Use the exact input and output records in the
         /// entry. Extra operations follow the epoch check and precede the
         /// removals and creates. On refusal their index is relative to extra.
         /// Raise the acknowledged minimum to the committed sequence before
@@ -601,6 +604,7 @@ public:
         friend class SharedMergeTreeKeeper;
         friend class Insert;
         friend class Mutation;
+        friend class Update;
         enum class Kind
         {
             Block,
@@ -608,6 +612,7 @@ public:
             Job,
             Attempt,
             Mutation,
+            Update,
         };
         enum class State
         {
@@ -632,7 +637,7 @@ public:
         String partition;
         String fence;
         Int64 block = 0;
-        /// The block numbers of a mutation. They hold back merges, but `fence` alone decides about the commit.
+        /// The block numbers of a mutation or an `UPDATE`. They hold back jobs, but `fence` alone decides about the commit.
         Strings block_fences;
         State state = State::Allocated;
         String id;
@@ -725,6 +730,66 @@ public:
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const MutationsView & view,
         const Strings & partitions, const SharedMergeTree::AttemptID & fence) const;
 
+    /// A lightweight `UPDATE` before its commit. All its patch parts appear at once.
+    class Update : private Commit
+    {
+    public:
+        using Commit::resolve;
+        using Commit::mayBeCommitted;
+        using Commit::fencePath;
+        using BlockNumbers = Mutation::BlockNumbers;
+
+        /// The number in each partition whose rows can change. It is the version of the patches for this partition.
+        const BlockNumbers & blockNumbers() const
+        {
+            return numbers;
+        }
+
+        struct Patch
+        {
+            String partition;
+            Int64 block;
+        };
+        using Patches = VectorWithMemoryTracking<Patch>;
+
+        /// Of `allocatePatches`.
+        const Patches & getPatches() const
+        {
+            return patches;
+        }
+
+        /// The parts of the entry have the numbers of `getPatches`, in the same order. `view` has the partitions that they change.
+        ///
+        /// After some refusals the same parts can be sent again, because the numbers are still there:
+        /// - `Partition`: a statement has taken rows out of a partition since `view` was read. Read it again.
+        /// - `Metadata`: the table does not have `metadata_version`. Apply the log to its head. Only if no `ALTER` with a mutation is
+        ///   newer than the parts, they still fit to the table, and can be sent with the new version.
+        /// After the reason `Fence` the rows that the `UPDATE` has read are going away. Then it has to begin again.
+        CommitResult send(const SharedMergeTree::LogEntry & entry, Floor floor_, const PartitionViews & view, Int32 metadata_version);
+
+    private:
+        friend class SharedMergeTreeKeeper;
+        Update(
+            std::shared_ptr<ZooKeeperWithFaultInjection> client_, std::shared_ptr<zkutil::ZooKeeper> session_,
+            const SharedMergeTreeKeeper & table, const JoinedEpoch & joined_)
+            : Commit(std::move(client_), std::move(session_), table, joined_, Kind::Update, {}) {}
+
+        BlockNumbers numbers;
+        Patches patches;
+    };
+
+    /// The parents of the locks of `update_parallel_mode`. `CREATE` does not make them.
+    void createUpdateNodes(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
+    /// Takes a block number in each of `partitions`, which exist. From now on no job goes past these numbers.
+    std::unique_ptr<Update> allocateUpdate(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const Strings & partitions,
+        const SharedMergeTree::AttemptID & fence) const;
+
+    /// Takes the own block number of each patch part. `partitions` are the ones of the parts, so one can be there several times.
+    /// Called once, when all parts are written.
+    void allocatePatches(Update & update, const Strings & partitions) const;
+
     struct ExistingToken
     {
         /// The first one found. Others can exist too.
@@ -788,6 +853,14 @@ private:
     /// Of partitions that exist. The session has to have seen the epoch, see `partitionBase`.
     VectorWithMemoryTracking<Int64> readBases(zkutil::ZooKeeper & session, const Strings & partitions) const;
     void warnIfBlockIsHigh(Int64 block, const String & partition) const;
+    /// Creates the fence of `commit` in `attempts`, and a block number in each partition. Returns nothing if a version in `checks`
+    /// is another one. The first of them has to be the one of the epoch.
+    std::optional<std::map<String, Int64>> allocateNumbers(
+        Commit & commit, const Coordination::Requests & checks, const Strings & partitions, CommittingBlock::Op op,
+        const SharedMergeTree::AttemptID & fence, const String & type) const;
+
+    /// They are never removed while the table exists.
+    mutable std::atomic<bool> has_update_nodes = false;
 
     mutable std::mutex bases_mutex;
     mutable UnorderedMapWithMemoryTracking<String, Int64> bases;
