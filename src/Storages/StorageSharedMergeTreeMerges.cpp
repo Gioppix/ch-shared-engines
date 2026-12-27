@@ -80,6 +80,7 @@ namespace ActionLocks
 namespace FailPoints
 {
     extern const char smt_assign_job_conflict[];
+    extern const char smt_merge_predicate_pause_before_log[];
 }
 
 namespace Setting
@@ -170,6 +171,7 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::readMergeCandida
     auto before = to_set(updater->getSnapshot(partition_ids));
     auto apply_log = [&](zkutil::ZooKeeper &, const Strings &)
     {
+        FailPointInjection::pauseFailPoint(FailPoints::smt_merge_predicate_pause_before_log);
         auto now = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>(updater->applyToHead(joined, partition_ids, check_cancelled));
         res.snapshot = now;
         return to_set(*now);
