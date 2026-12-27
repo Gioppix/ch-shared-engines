@@ -42,7 +42,24 @@ function check_waited()
 }
 
 create a 10000
+create b 10000
+create plain 0
 sql "INSERT INTO a SELECT number FROM numbers(50)"
+sql "INSERT INTO plain SELECT number FROM numbers(100, 20)"
+
+echo "-- two tables cannot be recovered to the same moment, so no partition moves"
+for tables in "a b" "a plain" "plain a"; do
+    read -r from to <<< "$tables"
+    sql "ALTER TABLE $from MOVE PARTITION $([[ $from == a ]] && echo 0 || echo 10) TO TABLE $to" | grep -oF -m1 "one of them can be recovered from the object storage"
+done
+sql "SELECT (SELECT count() FROM a), (SELECT count() FROM b), (SELECT count() FROM plain)"
+
+echo "-- copies from another table"
+sql "ALTER TABLE a ATTACH PARTITION 10 FROM plain"
+check_waited a replace
+sql "ALTER TABLE b ATTACH PARTITION ALL FROM plain"
+check_waited b replace
+sql "SELECT (SELECT count() FROM a), (SELECT count() FROM b)"
 
 echo "-- detached parts"
 sql "ALTER TABLE a DETACH PARTITION 1"
@@ -56,21 +73,31 @@ sql "ALTER TABLE a ATTACH PARTITION 1"
 sql "ALTER TABLE a DETACH PARTITION 2"
 sql "SELECT (SELECT count() FROM a), (SELECT count() FROM system.detached_parts WHERE database = currentDatabase() AND table = 'a')"
 
-echo "-- a statement is cancelled after its commit, before the object storage has the entry: its new part stays"
+# Calls a statement, and cancels it as soon as the table has so many entries of this type.
+function cancel_after_commit()
+{
+    local type=$1 count=$2 query_id="$CLICKHOUSE_DATABASE-$1"
+    sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
+    $CLICKHOUSE_CLIENT --query_id "$query_id" -q "$3" 2>&1 |
+        grep -oE "but the object storage does not have it yet|QUERY_WAS_CANCELLED|do not attach them again: [0-9]+" | sort -u &
+    for _ in {1..600}; do
+        [[ $(sql "SELECT count() FROM system.zookeeper WHERE path = '$root/a/log' AND value LIKE '%type: $type\n%'") == "$count" ]] && break
+        sleep 0.1
+    done
+    sql "KILL QUERY WHERE query_id = '$query_id' SYNC FORMAT Null"
+    wait
+    sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+}
+
+echo "-- a statement is cancelled after its commit, before the object storage has the entry: its new parts stay"
 sql "ALTER TABLE a DETACH PARTITION 3"
-sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
-$CLICKHOUSE_CLIENT --query_id "$CLICKHOUSE_DATABASE-attach" -q "ALTER TABLE a ATTACH PARTITION 3" 2>&1 |
-    grep -oE "but the object storage does not have it yet|QUERY_WAS_CANCELLED" | sort -u &
-for _ in {1..600}; do
-    [[ $(sql "SELECT count() FROM system.zookeeper WHERE path = '$root/a/log' AND value LIKE '%type: attach\n%'") == 2 ]] && break
-    sleep 0.1
-done
-sql "KILL QUERY WHERE query_id = '$CLICKHOUSE_DATABASE-attach' SYNC FORMAT Null"
-wait
-sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
-sql "SELECT count(), sum(k) FROM a WHERE k BETWEEN 30 AND 39 SETTINGS enable_filesystem_cache = 0"
+cancel_after_commit attach 2 "ALTER TABLE a ATTACH PARTITION 3"
+sql "INSERT INTO plain SELECT number FROM numbers(40, 5)"
+cancel_after_commit replace 2 "ALTER TABLE a REPLACE PARTITION 4 FROM plain"
+cancel_after_commit replace 3 "ALTER TABLE a ATTACH PARTITION 11 FROM plain"
+sql "SELECT count(), sum(k) FROM a WHERE k BETWEEN 30 AND 49 OR k BETWEEN 110 AND 119 SETTINGS enable_filesystem_cache = 0"
 sql "DETACH TABLE a; ATTACH TABLE a"
-sql "SELECT count(), sum(k) FROM a WHERE k BETWEEN 30 AND 39 SETTINGS enable_filesystem_cache = 0"
+sql "SELECT count(), sum(k) FROM a WHERE k BETWEEN 30 AND 49 OR k BETWEEN 110 AND 119 SETTINGS enable_filesystem_cache = 0"
 sql "ALTER TABLE a DROP PARTITION 4"
 check_waited a drop
 

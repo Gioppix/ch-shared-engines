@@ -1,0 +1,96 @@
+=== packed
+-- attach from each kind of table
+replica 1	1	600	59700	20300	5
+replica 2	1	600	59700	20300	5
+-- the version is the one of this table, and a part that was merged by other rules counts as not merged
+1_0_0_0	0	packed
+1_1_1_0	0	packed
+1_2_2_0	0	packed
+1_3_3_0	0	packed
+1_4_4_0	0	packed
+1	600
+-- the source can go
+replica 1	1	600	59700	20300	5
+replica 2	1	600	59700	20300	5
+1
+-- replace: the old parts go and the new ones come with one entry
+replica 1	1	600	59700	20300	5
+replica 1	2	1	7	1	1
+replica 2	1	600	59700	20300	5
+replica 2	2	1	7	1	1
+1 entry
+-- the replaced rows can be inserted again
+replica 1	1	600	59700	20300	5
+replica 1	2	2	8	4	2
+replica 2	1	600	59700	20300	5
+replica 2	2	2	8	4	2
+-- a partition of the same table, also in place of itself
+replica 1	1	600	59700	20300	5
+replica 1	2	4	16	8	4
+replica 2	1	600	59700	20300	5
+replica 2	2	4	16	8	4
+-- a drop of the partition just before the commit
+replica 1	1	600	59700	20300	5
+replica 1	2	1	7	1	1
+replica 2	1	600	59700	20300	5
+replica 2	2	1	7	1	1
+-- refused, and nothing has changed
+BAD_ARGUMENTS
+SUPPORT_IS_DISABLED
+INCOMPATIBLE_COLUMNS
+0 entries
+replica 1	1	600	59700	20300	5
+replica 1	2	1	7	1	1
+replica 2	1	600	59700	20300	5
+replica 2	2	1	7	1	1
+-- without parts in the source, only if this is allowed
+replica 1	2	1	7	1	1
+replica 2	2	1	7	1	1
+=== full
+-- attach from each kind of table
+replica 1	1	600	59700	20300	5
+replica 2	1	600	59700	20300	5
+-- the version is the one of this table, and a part that was merged by other rules counts as not merged
+1_0_0_0	0	full
+1_1_1_0	0	full
+1_2_2_0	0	full
+1_3_3_0	0	full
+1_4_4_0	0	full
+1	600
+-- the source can go
+replica 1	1	600	59700	20300	5
+replica 2	1	600	59700	20300	5
+1
+-- replace: the old parts go and the new ones come with one entry
+replica 1	1	600	59700	20300	5
+replica 1	2	1	7	1	1
+replica 2	1	600	59700	20300	5
+replica 2	2	1	7	1	1
+1 entry
+-- the replaced rows can be inserted again
+replica 1	1	600	59700	20300	5
+replica 1	2	2	8	4	2
+replica 2	1	600	59700	20300	5
+replica 2	2	2	8	4	2
+-- a partition of the same table, also in place of itself
+replica 1	1	600	59700	20300	5
+replica 1	2	4	16	8	4
+replica 2	1	600	59700	20300	5
+replica 2	2	4	16	8	4
+-- a drop of the partition just before the commit
+replica 1	1	600	59700	20300	5
+replica 1	2	1	7	1	1
+replica 2	1	600	59700	20300	5
+replica 2	2	1	7	1	1
+-- refused, and nothing has changed
+BAD_ARGUMENTS
+SUPPORT_IS_DISABLED
+INCOMPATIBLE_COLUMNS
+0 entries
+replica 1	1	600	59700	20300	5
+replica 1	2	1	7	1	1
+replica 2	1	600	59700	20300	5
+replica 2	2	1	7	1	1
+-- without parts in the source, only if this is allowed
+replica 1	2	1	7	1	1
+replica 2	2	1	7	1	1

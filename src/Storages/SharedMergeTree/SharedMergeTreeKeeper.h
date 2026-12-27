@@ -502,6 +502,9 @@ public:
     };
     using PartitionViews = MapWithMemoryTracking<String, PartitionView>;
 
+    /// Afterwards `readPartitions` finds the partition, also if it was never used before.
+    void createPartition(const std::shared_ptr<zkutil::ZooKeeper> & keeper, const JoinedEpoch & joined, const String & partition) const;
+
     /// A fresh view. The partitions that never had a block number are left out, so there is nothing to remove in them.
     /// Throws if the table or the epoch is gone, because then nobody can say that.
     PartitionViews readPartitions(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Strings & partitions) const;
@@ -714,6 +717,8 @@ public:
     struct Committed
     {
         Int64 sequence;
+        /// Only of a move: the entry in the log of the table that the parts have left.
+        std::optional<Int64> source_sequence;
     };
 
     /// Definite refusal, including for an insert. This fence cannot have
@@ -741,6 +746,8 @@ public:
         Coordination::Error code;
         String path;
         std::optional<size_t> extra_index;
+        /// Only of a move: whether the request belongs to the table that the parts leave.
+        bool is_in_source = false;
     };
 
     struct Unknown
@@ -758,6 +765,18 @@ public:
         Commit & operator=(const Commit &) = delete;
         ~Commit() noexcept;
 
+        /// The other side of `MOVE PARTITION`: the table that the parts leave, with the fence of `allocateDrop`.
+        struct MoveSource
+        {
+            /// `send` gives it back after a refusal, then it can be used again.
+            std::unique_ptr<Commit> commit;
+            SharedMergeTree::LogEntry entry;
+            Floor floor;
+            const PartitionViews & partitions;
+            /// Of the schema that was compared with the one of the other table. A part with a newer one must not leave this table.
+            Int32 metadata_version;
+        };
+
         /// One send per fence, except that a drop can be sent again after a refusal, with another `id`. Its block number still holds
         /// back everything that could add a part below it. Use the exact input and output records in the
         /// entry. Extra operations follow the epoch check and precede the
@@ -767,15 +786,18 @@ public:
         /// returning success. An unknown outcome keeps the floor pinned.
         /// Creates each token of the entry. One that is `Void` in `tokens` is replaced.
         /// Adds the void ranges of the entry to `partitions`, which needs each partition that has one.
+        /// A move is one multi for both tables, in the session of both. The fence of this commit alone decides its outcome.
         CommitResult send(
             const SharedMergeTree::LogEntry & entry, Floor floor_, const Coordination::Requests & extra = {},
-            const TokenView * tokens = nullptr, const PartitionViews * partitions = nullptr);
+            const TokenView * tokens = nullptr, const PartitionViews * partitions = nullptr, MoveSource * move_source = nullptr);
 
         /// Only after an unknown send. Hand off this object, even on query
         /// cancellation. Returns the sequence if committed, nullopt if absent,
         /// and throws while the outcome is unknown. A retry needs a new fence.
         /// Keep a uid, but never reuse a fence id as the next entry's id.
         std::optional<Int64> resolve(zkutil::ZooKeeper & live_session);
+        /// After `resolve`, like the one of `Committed`. Not set if the entry is gone.
+        std::optional<Int64> getSourceSequence() const { return source_sequence; }
         bool mayBeCommitted() const
         {
             return state == State::Unknown || state == State::Committed;
@@ -786,10 +808,16 @@ public:
             return fence;
         }
 
-        /// Only of an insert, `allocateDrop` or `allocateAttach`.
+        /// Only of an insert, `allocateDrop`, `allocateAttach` or an `allocateReplace` that removes the parts below it.
         Int64 blockNumber() const
         {
             return block;
+        }
+
+        /// Only of `allocateReplace`: one for each new part, in ascending order.
+        const VectorWithMemoryTracking<Int64> & blockNumbers() const
+        {
+            return new_blocks;
         }
 
     private:
@@ -799,6 +827,8 @@ public:
         {
             Block,
             Drop,
+            /// New parts in place of all others of the partition, or in addition to them.
+            Replace,
             Job,
             Attempt,
         };
@@ -814,6 +844,27 @@ public:
             std::shared_ptr<ZooKeeperWithFaultInjection> client_, std::shared_ptr<zkutil::ZooKeeper> session_,
             const SharedMergeTreeKeeper & table, const JoinedEpoch & joined_, Kind kind_, String partition_);
 
+        /// The index of the first request of each group in the multi.
+        struct Layout
+        {
+            size_t epoch = 0;
+            size_t fence = 0;
+            size_t metadata = 0;
+            size_t first_input = 0;
+            size_t first_output = 0;
+            size_t first_partition = 0;
+            size_t first_token = 0;
+            size_t replaced = 0;
+            size_t log = 0;
+        };
+
+        void check(const SharedMergeTree::LogEntry & entry, const Floor & floor_) const;
+        Layout append(
+            Coordination::Requests & ops, const SharedMergeTree::LogEntry & entry, const Coordination::Requests & extra,
+            const TokenView * tokens, const PartitionViews * partitions, std::optional<Int32> metadata_version = {}) const;
+        static Refused getRefusal(const Layout & layout, size_t index, Coordination::Error code, const String & path);
+        std::optional<Int64> resolveOwn(zkutil::ZooKeeper & live_session);
+
         std::shared_ptr<ZooKeeperWithFaultInjection> client;
         std::shared_ptr<zkutil::ZooKeeper> session;
         JoinedEpoch joined;
@@ -827,9 +878,17 @@ public:
         String partition;
         String fence;
         Int64 block = 0;
+        /// Besides `fence`, which alone decides about the outcome. They are removed by the commit, too.
+        Strings block_paths;
+        VectorWithMemoryTracking<Int64> new_blocks;
         State state = State::Allocated;
         String id;
         Floor floor{-1, {}};
+        /// Set by `resolve`.
+        std::optional<Int64> resolved_sequence;
+        std::optional<Int64> source_sequence;
+        /// Of a move, from `send` until the outcome is known.
+        std::unique_ptr<Commit> source;
     };
 
     /// Adopt a confirmed fence together with the session that created it.
@@ -877,6 +936,17 @@ public:
     /// The block number of one attached part.
     std::unique_ptr<Commit> allocateAttach(
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const;
+
+    /// For `REPLACE PARTITION` and `ATTACH PARTITION FROM`: one block number for each of `count` new parts. With `view`, there is one
+    /// more below them, and the commit removes all parts below that one, as the commit of a drop does. `view` has to be older than
+    /// this call. Ask for them only when the new parts are complete, because no merge goes across these numbers.
+    std::unique_ptr<Commit> allocateReplace(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,
+        const String & partition, const PartitionView * view, size_t count, const String & type = "replace") const;
+
+    /// Requests for the commit of a move from the table `other` to this one. Throws if one of them has recovery, because
+    /// `RECOVERY.md` needs more for that.
+    Coordination::Requests checkNoRecovery(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & other) const;
 
     /// Removes each fence below the one of the drop whose operation can add a part. After that, only merges can change the parts
     /// below it. The operations notice it and take a new block number.
