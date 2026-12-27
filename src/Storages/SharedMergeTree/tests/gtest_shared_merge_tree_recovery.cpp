@@ -866,6 +866,21 @@ TEST_F(SharedMergeTreeRecoveryBase, MissingSegment)
     EXPECT_EQ(list("base-").size(), 1);
 }
 
+TEST_F(SharedMergeTreeRecoveryBase, PartWithTheRightUIDAndAnotherName)
+{
+    const auto base = writeBase(5);
+    ASSERT_TRUE(base);
+    const auto name = getSegmentName(*base, 0);
+    auto segment = makeObjects().tryRead<Segment>(name);
+    ASSERT_TRUE(segment);
+    segment->parts.front().part.name = "all_42_42_0";
+    makeObjects().write(name, *segment);
+    writeDelta(5, 7);
+    const auto before = list("");
+    EXPECT_THROW(writeBase(7), Exception);
+    EXPECT_EQ(list(""), before);
+}
+
 /// Somebody has begun to recover the table, or the emergency brake is on.
 TEST_F(SharedMergeTreeRecoveryBase, NothingIsDeleted)
 {
