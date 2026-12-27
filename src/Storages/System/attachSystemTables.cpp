@@ -3217,13 +3217,16 @@ WHERE database = 'default' AND table = 'events'
 LIMIT 10;
 ```
 
-Find out how long the data of a partition is still there that was dropped by mistake. To keep it, set the server setting `shared_merge_tree_delete_objects` to 0 on all servers before that.
+Look at the data of a partition that was dropped by mistake. **First set the server setting `shared_merge_tree_delete_objects` to 0 on all servers**, because this query cannot prove that there is time left.
 
 ```sql
-SELECT min(ready_time)
+SELECT name, uid, hostName() AS host, state, ready_time, exception
 FROM clusterAllReplicas('default', system.shared_merge_tree_garbage)
-WHERE database = 'default' AND table = 'events' AND partition_id = '202612';
+WHERE database = 'default' AND table = 'events' AND (partition_id = '202612' OR state = 'unknown')
+ORDER BY name, uid, host;
 ```
+
+Every replica deletes by its own settings. The objects of a part stay until the smallest `ready_time` only if all replicas have answered and each of them shows `waits for age`. In every other case they can be deleted at any time: `ready` and `deleting` have no `ready_time`, so an aggregate like `min(ready_time)` skips them.
 
 .see_also
 - [system.shared_merge_tree_epochs](/reference/system-tables/shared_merge_tree_epochs)

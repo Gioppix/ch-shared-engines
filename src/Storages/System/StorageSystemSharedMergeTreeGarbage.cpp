@@ -3,6 +3,7 @@
 #include <Columns/IColumn.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeDateTime.h>
+#include <DataTypes/DataTypeDateTime64.h>
 #include <DataTypes/DataTypeEnum.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeNullable.h>
@@ -152,7 +153,7 @@ private:
             add(static_cast<Int8>(row.state));
             add(Array(row.waits_for.begin(), row.waits_for.end()));
             add(row.references);
-            add(row.ready_time ? to_time(*row.ready_time) : Field());
+            add(row.ready_time ? Field(DecimalField<DateTime64>(*row.ready_time / 1000, /*scale_=*/ 0)) : Field());
             add(row.exception);
         }
         const size_t num_rows = rows.size();
@@ -256,9 +257,11 @@ ColumnsDescription StorageSystemSharedMergeTreeGarbage::getColumnsDescription()
         {"waits_for", make_intrusive<DataTypeArray>(make_intrusive<DataTypeString>()),
             "The replicas that have not applied the log entry yet, or still use its parts, for example in a long query."},
         {"references", make_intrusive<DataTypeUInt64>(), "The number of other parts that use objects of the part."},
-        {"ready_time", nullable(make_intrusive<DataTypeDateTime>()),
+        /// Not `DateTime`, which ends in 2106: the settings allow 100 years.
+        {"ready_time", nullable(make_intrusive<DataTypeDateTime64>(/*scale_=*/ 0)),
             "For `waits for age`: when the objects can be deleted by the settings `old_parts_lifetime` and `shared_merge_tree_dropped_parts_lifetime` "
-            "of the table on this server. Every replica cleans by its own settings, so the smallest value of all replicas counts."},
+            "of the table on this server. Every replica deletes by its own settings, so another one can do it earlier. NULL in every other state. "
+            "This does not mean that there is time left."},
         {"exception", make_intrusive<DataTypeString>(),
             "What is wrong with the record, or why ClickHouse Keeper could not be asked. In the second case, this is the last row of the table."},
     };
