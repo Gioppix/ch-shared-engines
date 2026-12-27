@@ -77,14 +77,15 @@ The data is copied, so it takes time and is stored twice for a while. If both ta
 
 This is also the way from `MergeTree` or `ReplicatedMergeTree` to `SharedMergeTree`: create the new table, stop the inserts into the old one, run `ATTACH PARTITION ... FROM` for each partition, compare the numbers of rows, and rename the tables.
 
-Skip indexes, statistics and projections of the other engine are not copied, because they can be older than the columns they belong to. The queries give the right results without them, but can be slower at first:
+Skip indexes, statistics and projections of the other engine are not copied, because they can be older than the columns they belong to. The queries give the right results without them, but can be slower at first. The next merge of a part builds its skip indexes and statistics again.
 
-| | How it is built again |
-|---|---|
-| Skip indexes, statistics | by the next merge of the part |
-| Projections | only by merges with `materialize_projections_on_merge = 1`. Without this setting, a merge of such a part with others gives a part without the projection |
+**If the table has projections, build them before you insert new rows.** Parts with and without a projection are never merged with each other. So the copied parts would stay apart from the new ones, and an engine like `SharedReplacingMergeTree` would not replace rows between them. A merge builds a missing projection only with this setting:
 
-To build all of them at once, run `OPTIMIZE TABLE events PARTITION 202612 FINAL` with this setting of the table.
+```sql
+ALTER TABLE events MODIFY SETTING materialize_projections_on_merge = 1;
+ALTER TABLE events ATTACH PARTITION 202612 FROM events_old;
+OPTIMIZE TABLE events PARTITION 202612 FINAL;
+```
 
 ## How long removed data stays {#how-long-removed-data-stays}
 
