@@ -121,6 +121,7 @@ namespace DB
     ONCE(smt_position_write_lose_reply) \
     PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \
+    PAUSEABLE_ONCE(smt_attach_pause_before_commit) \
     PAUSEABLE_ONCE(smt_drop_partition_pause_before_commit) \
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_block_numbers) \
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_commit) \
@@ -608,6 +609,12 @@ namespace DB
     PAUSEABLE_ONCE(smt_merge_commit_pause_after_state_swap) \
     PAUSEABLE_ONCE(smt_apply_log_pause_before_entry) \
     PAUSEABLE_ONCE(smt_merge_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_alter_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_mutation_pause_before_commit) \
+    REGULAR(smt_forget_done_mutations_early) \
+    PAUSEABLE_ONCE(smt_snapshot_pause_after_parts) \
+    PAUSEABLE_ONCE(smt_snapshot_pause_before_parts) \
+    REGULAR(smt_alter_passes_over_mutations) \
     PAUSEABLE_ONCE(smt_merge_predicate_pause_before_log) \
     REGULAR(smt_merge_resolve_fail) \
     REGULAR(smt_merge_memory_limit) \

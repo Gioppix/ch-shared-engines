@@ -21,6 +21,7 @@
 #include <Common/LockMemoryExceptionInThread.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/OptimizedRegularExpression.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
 #include <Common/likePatternToRegexp.h>
 #include <Common/quoteString.h>
@@ -56,6 +57,7 @@ namespace ErrorCodes
     extern const int BAD_DATA_PART_NAME;
     extern const int FAULT_INJECTED;
     extern const int LIMIT_EXCEEDED;
+    extern const int METADATA_MISMATCH;
     extern const int NO_SUCH_DATA_PART;
     extern const int NOT_IMPLEMENTED;
     extern const int SUPPORT_IS_DISABLED;
@@ -65,6 +67,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_attach_pause_before_commit[];
     extern const char smt_drop_partition_pause_before_commit[];
     extern const char smt_drop_partition_in_small_chunks[];
     extern const char smt_move_partition_pause_after_copy[];
@@ -283,10 +286,11 @@ public:
     }
 
     /// Returns nothing if it was committed. Keeps the commit if nobody knows, and then throws.
+    /// See `SharedMergeTreeKeeper::Commit::send` for `metadata_version`.
     std::optional<Refused> send(
         const SharedMergeTreeSession::Joined & joined, std::unique_ptr<SharedMergeTreeKeeper::Commit> & commit, const LogEntry & entry,
         const SharedMergeTreeKeeper::PartitionViews & views, NewParts && new_parts, bool is_last, bool keep_refused_parts = false,
-        Source * source = nullptr)
+        Source * source = nullptr, std::optional<Int32> metadata_version = {})
     {
         const String source_id = source ? source->commit.entry.id : "";
         const auto result = [&]
@@ -309,7 +313,7 @@ public:
                     attempt->setSent();
                 }
                 return commit->send(
-                    entry, storage.updater->pinFloor(), extra, /*tokens=*/ nullptr, &views,
+                    entry, storage.updater->pinFloor(), extra, /*tokens=*/ nullptr, &views, metadata_version,
                     source ? &source->commit : nullptr);
             }
             catch (...)
@@ -351,6 +355,17 @@ public:
                 /// In a session that is over, the next step would end in the same way.
                 if (refused.code == Coordination::Error::ZSESSIONEXPIRED)
                     break;
+                return refused;
+            case Refused::Reason::Metadata:
+                /// An `ALTER` changes the node together with the log, so the next step sees a higher version. Otherwise somebody else has changed
+                /// the node, and every further step would be refused too.
+                if (!metadata_version)
+                    throw Exception(ErrorCodes::METADATA_MISMATCH,
+                        "The structure of {} was changed by an ALTER since the statement has compared the two tables. Nothing was changed by this step. Repeat the statement",
+                        (refused.is_in_source ? source->storage : storage).getStorageID().getNameForLogs());
+                if (refused_metadata_version == metadata_version)
+                    break;
+                refused_metadata_version = metadata_version;
                 return refused;
             case Refused::Reason::Epoch:
                 if (refused.is_in_source)
@@ -439,6 +454,8 @@ private:
     /// The last commit of the statement, which has an entry above everything that the statement has read. After an earlier one, another
     /// statement can have done the rest.
     bool has_last_commit = false;
+
+    std::optional<Int32> refused_metadata_version;
 };
 
 /// The proof is in `ARCHITECTURE.md`, section 7, "`DROP PARTITION`". The model is `Partition.tla`.
@@ -658,6 +675,18 @@ void StorageSharedMergeTree::dropDetached(const ASTPtr & partition, bool part, b
     });
 }
 
+/// An `ALTER` without a mutation is no harm: the record keeps the version that the part was written with, as if it had been in the table all the
+/// time. But a mutation never reaches a part with a later block number, and it can be forgotten already.
+void StorageSharedMergeTree::checkHasMutationsOfAlters(const PartRecord & detached) const
+{
+    if (const auto altered = updater->getMutations()->getAltered(); detached.metadata_version < altered)
+        throw Exception(ErrorCodes::METADATA_MISMATCH,
+            "The detached part {} has the structure of the metadata version {}, but the ALTER with the version {} has changed all existing parts. "
+            "It was not there, so it can only be attached to a table with the structure that it had. "
+            "Other parts can get the present structure by OPTIMIZE TABLE ... PARTITION ... FINAL before they are detached",
+            detached.name, detached.metadata_version, altered);
+}
+
 bool StorageSharedMergeTree::tryAttachPart(
     const JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement)
 {
@@ -667,6 +696,9 @@ bool StorageSharedMergeTree::tryAttachPart(
     if (!detached_record)
         return true;
     const auto & detached = *detached_record;
+    const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+    const auto metadata_version = metadata_snapshot->getMetadataVersion();
+    checkHasMutationsOfAlters(detached);
 
     PartitionStatement::NewParts new_parts;
     auto & [attempt, part] = new_parts.emplace_back(statement.startClone(joined), nullptr);
@@ -686,8 +718,10 @@ bool StorageSharedMergeTree::tryAttachPart(
     entry.added.push_back({attempt->makeAttached(detached, new_name, std::move(manifest)), {}});
     /// A damaged part is refused here. In the table it would make queries fail.
     part = openPart(entry.added.front().part, /*small_files=*/ {});
-    /// Refused if another statement has taken the detached part, or if a drop of the partition has taken the block number away.
-    return !statement.send(*joined, attach, entry, /*views=*/ {}, std::move(new_parts), /*is_last=*/ true);
+    FailPointInjection::pauseFailPoint(FailPoints::smt_attach_pause_before_commit);
+    /// Refused if another statement has taken the detached part, if a drop of the partition has taken the block number away, or after an `ALTER`.
+    return !statement.send(*joined, attach, entry, /*views=*/ {}, std::move(new_parts), /*is_last=*/ true, /*keep_refused_parts=*/ false,
+        /*source=*/ nullptr, metadata_version);
 }
 
 PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
@@ -703,6 +737,9 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     {
         updater->waitForHead(joined, [&] { search.checkCancelled(); });
         records = selectDetachedParts(command.partition, command.part, /*part_like=*/ false, query_context);
+        /// Before the first one is attached.
+        for (const auto & record : records)
+            checkHasMutationsOfAlters(*record);
         return true;
     });
     /// An earlier statement can have attached them without being confirmed, as in `run`.
@@ -715,8 +752,17 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     {
         String new_name;
         PartitionStatement statement(*this, query_context);
-        statement.run(fmt::format("the attach of the part {}", record->name),
-            [&](const JoinedPtr & joined) { return tryAttachPart(joined, record->uid, new_name, statement); });
+        try
+        {
+            statement.run(fmt::format("the attach of the part {}", record->name),
+                [&](const JoinedPtr & joined) { return tryAttachPart(joined, record->uid, new_name, statement); });
+        }
+        catch (Exception & e)
+        {
+            if (!results.empty())
+                e.addMessage("{} of {} parts were attached before", results.size(), records.size());
+            throw;
+        }
         if (!new_name.empty())
             results.push_back({
                 .command_type = "ATTACH_PART",
@@ -751,6 +797,69 @@ void StorageSharedMergeTree::checkHasSameTTL(
                     "Cannot execute {}, because {} has the TTL '{}' here and '{}' in {}. A copied part keeps the times at which its rows expire, so "
                     "this table would delete them by the TTL of the other one. Give both the same TTL, or use INSERT ... SELECT",
                     command, owner, expected[owner], found[owner], source.getStorageID().getNameForLogs());
+}
+
+void StorageSharedMergeTree::checkHasSameDefaults(
+    const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
+    const DataPartsVector & parts, const String & command)
+{
+    const auto get_default = [](const StorageInMemoryMetadata & table, const String & name) -> String
+    {
+        const auto * column = table.getColumns().tryGet(name);
+        if (!column || !column->default_desc.expression)
+            return {};
+        return toString(column->default_desc.kind) + " " + column->default_desc.expression->formatIgnoringRedundantParentheses();
+    };
+    SetWithMemoryTracking<String> different;
+    /// The default of any other column can contain it.
+    std::optional<String> different_alias;
+    for (const auto & column : metadata.getColumns())
+        if (get_default(metadata, column.name) != get_default(source_metadata, column.name))
+        {
+            different.insert(column.name);
+            if (column.default_desc.kind == ColumnDefaultKind::Alias)
+                different_alias = column.name;
+        }
+    if (different.empty())
+        return;
+
+    for (const auto & part : parts)
+        for (const auto & column : metadata.getColumns().getAllPhysical())
+            if (!part->tryGetColumn(column.name) && (different_alias || different.contains(column.name)))
+            {
+                const auto & name = different.contains(column.name) ? column.name : *different_alias;
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot execute {}, because the part {} is older than the column {}, so the default of the table is calculated for it while "
+                    "reading. The definitions of {} are different: '{}' here and '{}' in {}. Run ALTER TABLE ... MATERIALIZE COLUMN {} there first",
+                    command, part->name, backQuote(column.name), backQuote(name), get_default(metadata, name), get_default(source_metadata, name),
+                    source.getStorageID().getNameForLogs(), backQuote(column.name));
+            }
+}
+
+StorageMetadataHandle StorageSharedMergeTree::getNewestMetadata(const CheckCancelled & check_cancelled) const
+{
+    /// Without a session, the statement fails later, or waits for one.
+    if (const auto joined = session->tryGetJoined())
+        updater->waitForHead(joined, check_cancelled);
+    return getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+}
+
+void StorageSharedMergeTree::checkCanBeCopied(const DataPartsVector & parts, Int32 metadata_version, const String & command) const
+{
+    /// After the parts were taken. So if an `ALTER` comes now, this refuses too much, but never too little.
+    const auto altered = updater->getMutations()->getAltered();
+    for (const auto & part : parts)
+    {
+        if (part->getMetadataVersion() > metadata_version)
+            throw Exception(ErrorCodes::METADATA_MISMATCH,
+                "Cannot execute {}, because the structure of {} was changed by an ALTER since the statement has compared the two tables. Repeat the statement",
+                command, getStorageID().getNameForLogs());
+        if (part->getMetadataVersion() < altered)
+            throw Exception(ErrorCodes::METADATA_MISMATCH,
+                "Cannot execute {}, because the part {} of {} does not have the structure of the last ALTER yet, and no mutation would change its copy. "
+                "Wait until the mutation is done, see system.mutations. If it was killed, run OPTIMIZE TABLE ... PARTITION ... FINAL",
+                command, part->name, getStorageID().getNameForLogs());
+    }
 }
 
 struct StorageSharedMergeTree::CopiedPart
@@ -819,9 +928,11 @@ StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::copyPart(
         .build();
     part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
     part->setMetadataVersion(metadata_version);
+    /// Empty if the source has another engine. Then nobody knows by which TTL its bounds were calculated, and a merge calculates them again.
+    part->setTTLHash(source->getTTLHash());
     part->modification_time = time(nullptr);
     part->version->loadAndUpdateMetadata();
-    result.record = attempt->makeRecord(*part, /*is_copy=*/ true);
+    result.record = attempt->makeRecord(*part, /*source=*/ nullptr, /*min_metadata_version=*/ 0, /*is_copy=*/ true);
     return result;
 }
 
@@ -1004,8 +1115,13 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     if (is_all && replace)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "REPLACE PARTITION ALL FROM is not supported. Replace each partition by itself");
 
-    const auto metadata_snapshot = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
-    const auto source_metadata_snapshot = source_table->getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    const auto shared_source = castStorage<StorageSharedMergeTree>(source_table, DeferredTable::Load);
+    const bool is_same_engine = shared_source != nullptr;
+    const PartitionStatement search(*this, query_context);
+    const auto check_cancelled = [&] { search.checkCancelled(); };
+    const auto metadata_snapshot = getNewestMetadata(check_cancelled);
+    const auto source_metadata_snapshot = shared_source
+        ? shared_source->getNewestMetadata(check_cancelled) : source_table->getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
     auto & source = checkStructureAndGetMergeTreeData(
         source_table, source_metadata_snapshot, metadata_snapshot, /*allow_different_partition_key=*/ false);
     std::optional<String> only_partition_id;
@@ -1019,13 +1135,9 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     MapWithMemoryTracking<String, DataPartsVector> partitions;
     if (only_partition_id)
         partitions[*only_partition_id];
-    const auto shared_source = castStorage<StorageSharedMergeTree>(source_table, DeferredTable::Load);
-    const bool is_same_engine = shared_source != nullptr;
     if (shared_source)
     {
         /// All parts that were acknowledged on any replica. As long as they are held here, nobody deletes their objects.
-        const PartitionStatement search(*this, query_context);
-        const auto check_cancelled = [&] { search.checkCancelled(); };
         const auto source_joined = shared_source->session->tryGetJoined();
         if (!source_joined)
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table {} is in readonly mode at the moment", source.getStorageID().getNameForLogs());
@@ -1034,7 +1146,10 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
             partitions[part->info.getPartitionId()].push_back(part);
         shared_source->updater->checkReadable();
         for (const auto & [partition_id, parts] : partitions)
+        {
             source.assertNoPatchesForParts(parts, /*patches=*/ {}, get_command(partition_id));
+            shared_source->checkCanBeCopied(parts, source_metadata_snapshot->getMetadataVersion(), get_command(partition_id));
+        }
     }
     else
     {
@@ -1052,6 +1167,7 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     for (const auto & [partition_id, parts] : partitions)
     {
         source.assertNoUnappliedMetadataMutationsForParts(parts, source_metadata_snapshot, get_command(partition_id));
+        checkHasSameDefaults(*metadata_snapshot, source, *source_metadata_snapshot, parts, get_command(partition_id));
         checkCanCopy(parts, get_command(partition_id));
         if (parts.size() > max_parts_of_replace)
             throw Exception(ErrorCodes::LIMIT_EXCEEDED,
@@ -1152,7 +1268,9 @@ bool StorageSharedMergeTree::tryMovePartition(
         for (const auto & part : parts)
             data_parts.push_back(part.part);
         source.assertNoPatchesForParts(data_parts, /*patches=*/ {}, command);
+        source.checkCanBeCopied(data_parts, source_metadata_snapshot->getMetadataVersion(), command);
         source.assertNoUnappliedMetadataMutationsForParts(data_parts, source_metadata_snapshot, command);
+        checkHasSameDefaults(*metadata_snapshot, source, *source_metadata_snapshot, data_parts, command);
         checkCanCopy(data_parts, command);
 
         PartsToCopy parts_to_copy;
@@ -1246,8 +1364,10 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
     const auto lock = lockForShare(query_context->getCurrentQueryId(), query_settings[Setting::lock_acquire_timeout]);
     const auto source_lock = source.lockForShare(query_context->getCurrentQueryId(), query_settings[Setting::lock_acquire_timeout]);
 
-    const auto metadata_snapshot = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
-    const auto source_metadata_snapshot = source.getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    const PartitionStatement search(*this, query_context);
+    const auto check_cancelled = [&] { search.checkCancelled(); };
+    const auto metadata_snapshot = getNewestMetadata(check_cancelled);
+    const auto source_metadata_snapshot = source.getNewestMetadata(check_cancelled);
     checkStructureAndGetMergeTreeData(source, source_metadata_snapshot, metadata_snapshot);
     if (zookeeper_info.zookeeper_name != source.zookeeper_info.zookeeper_name)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,

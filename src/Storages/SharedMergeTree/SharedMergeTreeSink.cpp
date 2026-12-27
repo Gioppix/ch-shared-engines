@@ -595,6 +595,7 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
     const auto uid = attempt.uid();
     const auto tokens = getTokens(new_part);
 
+    part->setTTLHash(storage.getTTLHash(*metadata_snapshot));
     auto record = attempt.makeRecord(*part);
     const auto small_files = attempt.takeSmallFiles();
 
@@ -659,7 +660,10 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
                 }
             }
 
-            const auto result = send(new_part, *joined, record, small_files, tokens, view, insert);
+            std::variant<Int64, Refusal> result = Refusal::Metadata;
+            /// At once if the table was altered in the meantime and the part is good all the same. The tokens were not the reason.
+            while (std::holds_alternative<Refusal>(result) && std::get<Refusal>(result) == Refusal::Metadata)
+                result = send(new_part, joined, record, small_files, tokens, view, insert);
             if (const auto * committed = std::get_if<Int64>(&result))
             {
                 sequence = *committed;
@@ -728,9 +732,10 @@ std::optional<Int64> SharedMergeTreeSink::resolve(SharedMergeTreeKeeper::Insert 
 }
 
 std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
-    NewPart & new_part, const SharedMergeTreeSession::Joined & joined, PartRecord & record, const std::optional<String> & small_files,
+    NewPart & new_part, const SharedMergeTreeSession::JoinedPtr & joined_ptr, PartRecord & record, const std::optional<String> & small_files,
     const TokenHashes & tokens, const TokenView & view, std::unique_ptr<SharedMergeTreeKeeper::Insert> & insert)
 {
+    const auto & joined = *joined_ptr;
     auto & part = new_part.temp_part->part;
     auto & attempt = *new_part.attempt;
 
@@ -785,7 +790,7 @@ std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
     storage.updater->addLocalPart(attempt.uid(), part);
     attempt.setSent();
     /// Throws only if nothing was sent.
-    const auto result = insert->send(entry, storage.updater->pinFloor(), /*extra=*/ {}, &view);
+    const auto result = insert->send(entry, storage.updater->pinFloor(), /*extra=*/ {}, &view, /*partitions=*/ nullptr, checked_metadata_version);
     fiu_do_on(FailPoints::smt_insert_memory_limit_after_commit, { CurrentMemoryTracker::injectFault(); });
 
     if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
@@ -821,6 +826,25 @@ std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
     /// The fence is gone together with the session that has created it, so the next session gets a new one.
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Fence)
         throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED, "The block number at {} is not reserved any more", refused.path);
+    if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Metadata)
+    {
+        insert.reset();
+        const auto refused_version = checked_metadata_version.value_or(record.metadata_version);
+        const auto query_status = context->getProcessListElement();
+        checked_metadata_version = storage.getMetadataVersionForCommit(joined_ptr, *metadata_snapshot, [&]
+        {
+            if (query_status)
+                query_status->checkTimeLimit();
+        });
+        /// An `ALTER` changes the node together with the log, so by now the version is a higher one. Otherwise somebody else has changed the
+        /// node, and every further try would be refused too.
+        if (*checked_metadata_version == refused_version)
+            throw Coordination::Exception(refused.code,
+                "Keeper has refused it at the path {}, but the log has no newer structure than the version {}", refused.path, refused_version);
+        LOG_DEBUG(storage.log, "The table was altered while the part {} was written. It is committed with the metadata version {}",
+            part->name, *checked_metadata_version);
+        return Refusal::Metadata;
+    }
     throw Coordination::Exception(refused.code, "Keeper has refused it at the path {}", refused.path);
 }
 

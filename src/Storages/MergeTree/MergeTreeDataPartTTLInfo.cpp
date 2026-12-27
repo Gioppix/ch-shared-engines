@@ -97,6 +97,16 @@ void MergeTreeDataPartTTLInfos::update(const MergeTreeDataPartTTLInfos & other_i
     recompression_ttl_applied_at = std::max(recompression_ttl_applied_at, other_infos.recompression_ttl_applied_at);
 }
 
+void MergeTreeDataPartTTLInfos::forgetBoundsOfDataTTLs()
+{
+    table_ttl = {};
+    rows_where_ttl.clear();
+    group_by_ttl.clear();
+    columns_ttl.clear();
+    part_min_ttl = 0;
+    part_max_ttl = 0;
+}
+
 void MergeTreeDataPartTTLInfos::resetBounds()
 {
     MergeTreeDataPartTTLInfos reset;

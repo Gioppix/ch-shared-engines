@@ -84,7 +84,7 @@ SharedMergeTreeJobs::SharedMergeTreeJobs(std::shared_ptr<const SharedMergeTreeKe
 }
 
 VectorWithMemoryTracking<SharedMergeTreeJobs::PartitionState> SharedMergeTreeJobs::read(
-    zkutil::ZooKeeper & keeper, const Strings & partitions) const
+    zkutil::ZooKeeper & keeper, const Strings & partitions, bool read_operations) const
 {
     VectorWithMemoryTracking<PartitionState> result;
     if (partitions.empty())
@@ -105,6 +105,14 @@ VectorWithMemoryTracking<SharedMergeTreeJobs::PartitionState> SharedMergeTreeJob
     Coordination::Responses responses;
     keeper.tryMulti(requests, responses);
 
+    struct OpenBlock
+    {
+        size_t state;
+        SharedMergeTreeBlockNumbers numbers;
+        String name;
+    };
+    VectorWithMemoryTracking<OpenBlock> open_blocks;
+    Strings block_paths;
     Strings job_paths;
     for (size_t i = 0; i < partitions.size(); ++i)
     {
@@ -135,7 +143,15 @@ VectorWithMemoryTracking<SharedMergeTreeJobs::PartitionState> SharedMergeTreeJob
 
         const SharedMergeTreeBlockNumbers numbers(partition, parseRecord<BlockNumbers>(numbers_node.data).base);
         for (const auto & name : blocks.names)
-            state.committing_blocks.emplace(CommittingBlock::Op::Unknown, numbers.fromNodeName(name));
+        {
+            if (!read_operations)
+            {
+                state.committing_blocks.emplace(CommittingBlock::Op::Unknown, numbers.fromNodeName(name));
+                continue;
+            }
+            open_blocks.push_back({result.size() - 1, numbers, name});
+            block_paths.push_back(table->blockNumbersPath(partition) + "/" + name);
+        }
 
         for (const auto & name : jobs.names)
         {
@@ -147,10 +163,22 @@ VectorWithMemoryTracking<SharedMergeTreeJobs::PartitionState> SharedMergeTreeJob
         }
     }
 
-    if (job_paths.empty())
+    if (job_paths.empty() && block_paths.empty())
         return result;
 
-    auto contents = keeper.tryGet(job_paths);
+    auto paths = job_paths;
+    paths.insert(paths.end(), block_paths.begin(), block_paths.end());
+    auto contents = keeper.tryGet(paths);
+    for (size_t i = 0; i < open_blocks.size(); ++i)
+    {
+        const auto & response = contents[job_paths.size() + i];
+        if (response.error == Error::ZNONODE)
+            continue;
+        if (response.error != Error::ZOK)
+            throw Coordination::Exception::fromPath(response.error, block_paths[i]);
+        result[open_blocks[i].state].committing_blocks.insert(open_blocks[i].numbers.parse(open_blocks[i].name, response.data));
+    }
+
     size_t index = 0;
     for (auto & state : result)
     {

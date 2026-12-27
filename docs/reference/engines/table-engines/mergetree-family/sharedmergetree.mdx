@@ -10,7 +10,7 @@ The replicas of a `SharedMergeTree` table share one copy of the data. The data i
 There is one engine for each engine of the `MergeTree` family: `SharedMergeTree`, `SharedReplacingMergeTree`, `SharedSummingMergeTree`, `SharedAggregatingMergeTree`, `SharedCollapsingMergeTree`, `SharedVersionedCollapsingMergeTree`, `SharedCoalescingMergeTree` and `SharedGraphiteMergeTree`.
 
 <Note>
-The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: `UPDATE`, `DELETE` and other mutations, every `ALTER` of the structure, `FREEZE` and `FETCH` of partitions, `MOVE` of a partition to a disk or a volume, `CREATE TABLE ... CLONE AS`, `OPTIMIZE ... DRY RUN`, `BACKUP` and `RESTORE`.
+The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: the lightweight `UPDATE`, mutations and every `ALTER` of the structure in a `Replicated` database, `FREEZE` and `FETCH` of partitions, `MOVE` of a partition to a disk or a volume, `CREATE TABLE ... CLONE AS`, `OPTIMIZE ... DRY RUN`, `BACKUP` and `RESTORE`.
 </Note>
 
 ## Create a table {#create-a-table}
@@ -72,6 +72,58 @@ The statements work as for [other engines](/reference/statements/alter/partition
 - More than 1,000 parts are detached in several steps. If the statement fails in between, some parts are detached and others are not. Run it again to detach the rest.
 - `ATTACH` adds the parts one by one, each with a new block number. A damaged part is refused and stays detached.
 
+## Change the structure of a table {#change-the-structure-of-a-table}
+
+`ALTER TABLE` changes the table on all replicas. If existing parts have to be rewritten, for example for `MODIFY COLUMN` with another type, a mutation does that in the background, see `system.mutations`. Queries see the new structure at once.
+
+### What an ALTER waits for {#what-an-alter-waits-for}
+
+An `ALTER` that rewrites parts waits until all earlier mutations of the table are done, also an `UPDATE` or `DELETE`. It waits for at most `lock_acquire_timeout`, 120 seconds by default, and then ends with `CANNOT_ASSIGN_ALTER` and changes nothing. So a long `UPDATE` holds it up, and with a steady stream of them it can fail. Meanwhile, other `ALTER` statements of the structure on the same server wait too, and can end with `TIMEOUT_EXCEEDED`:
+
+```sql
+ALTER TABLE events RENAME COLUMN message TO text SETTINGS lock_acquire_timeout = 3600;
+```
+
+### One change for each column {#one-change-for-each-column}
+
+One `ALTER` can change a column only once. It also cannot drop an index, a projection or statistics and add new ones with the same name. Use two statements:
+
+```sql
+ALTER TABLE events DROP COLUMN message;
+ALTER TABLE events ADD COLUMN message LowCardinality(String);
+```
+
+### Columns with a projection, a TTL or an index {#columns-with-a-projection-a-ttl-or-an-index}
+
+A column cannot be dropped, cleared, renamed or changed in its type or expression as long as a projection or a TTL uses it. A projection with `SELECT *` uses all columns. Drop it, change the column, and add it again:
+
+```sql
+ALTER TABLE events DROP PROJECTION by_message;
+ALTER TABLE events MODIFY COLUMN message LowCardinality(String);
+ALTER TABLE events ADD PROJECTION by_message (SELECT * ORDER BY message);
+ALTER TABLE events MATERIALIZE PROJECTION by_message;
+```
+
+For a TTL, use `REMOVE TTL`, and `MODIFY TTL` after the change.
+
+The same is needed for an index in two cases: if the `DEFAULT`, `MATERIALIZED` or `ALIAS` expression of a column changes, and if the type changes without a rewrite of the parts, such as the time zone of a `DateTime`, and the index is over an expression like `toHour(time)`.
+
+The `DEFAULT`, `MATERIALIZED` or `ALIAS` expression of a column in the sorting key can only be changed if the primary key contains the column too.
+
+### Change a TTL {#change-a-ttl}
+
+After `MODIFY TTL`, only the new TTL deletes rows. With `materialize_ttl_after_modify = 0`, existing parts are not rewritten, and nothing is deleted from them until a merge has calculated the new TTL for their rows. To do that at once:
+
+```sql
+ALTER TABLE events MATERIALIZE TTL;
+```
+
+If a mutation changes a column that the TTL uses, the TTL deletes nothing from a part before the mutation has rewritten it. For the TTL of a column and for `GROUP BY` that holds for every mutation. So a mutation that cannot finish keeps expired rows, see `latest_fail_reason` in `system.mutations`.
+
+### Detached parts {#detached-parts-after-an-alter}
+
+A detached part can be attached after `ADD COLUMN` and other changes that rewrite nothing. After an `ALTER` that has rewritten the parts of the table, `ATTACH` refuses it with `METADATA_MISMATCH`, because it has missed that change. So attach the parts first, or detach them after the `ALTER` is done. If you have stopped its mutation with `KILL MUTATION`, run `OPTIMIZE TABLE ... PARTITION ... FINAL` before you detach a part. Afterwards there is no way to attach it to this table again.
+
 ## Copy partitions from another table {#copy-partitions-from-another-table}
 
 ```sql
@@ -82,6 +134,8 @@ ALTER TABLE events REPLACE PARTITION 202612 FROM events_old;
 `ATTACH PARTITION ... FROM` adds a copy of the partition, `REPLACE PARTITION` also removes what was in the partition before. All rows appear, and the old ones go, at the same moment. Both statements copy the source as it was at one moment while they are running. Rows that come into the source at the same time can be missing in the copy, but the source keeps them. `REPLACE PARTITION` removes everything that is in the partition of the target when it is committed. So do not write into this partition of the target, and do not move rows from the source to it, while a `REPLACE PARTITION` is running. Both tables need the same structure, partition key, sorting key and TTL. A copied part keeps the times at which its rows expire, so with another TTL the table would delete rows too early. A partition can have at most 1,000 parts. If it has more, merge them first with `OPTIMIZE TABLE ... PARTITION`.
 
 If `ATTACH PARTITION ... FROM` ends with `UNKNOWN_STATUS_OF_TRANSACTION`, the rows can be in the table already, and to repeat the statement would add them again. On the server that ran the statement, wait until `unresolved_attempts` in `system.shared_merge_tree_epochs` is 0 for this table, and then look at the partition. The other servers show `NULL` there. `REPLACE PARTITION` can be repeated at once.
+
+Only parts that have every `ALTER` of the source behind them are copied or moved. While the mutation of an `ALTER` is not done, these statements end with an error. After `KILL MUTATION`, run `OPTIMIZE TABLE ... PARTITION ... FINAL` first. If a part is older than a column and the two tables have different defaults for it, run `MATERIALIZE COLUMN` in the source first.
 
 The source can be a table of any engine of the `MergeTree` family. The other direction does not work: a table of another engine cannot take partitions from a `SharedMergeTree` table, so use `INSERT ... SELECT` for that.
 
@@ -99,7 +153,7 @@ Both tables have to use a `Shared*` engine and the same ClickHouse Keeper, and n
 
 ### Convert a table of another engine {#convert-a-table-of-another-engine}
 
-This is also the way from `MergeTree` or `ReplicatedMergeTree` to `SharedMergeTree`: create the new table with the same TTL, stop the inserts into the old one, run `SYSTEM SYNC REPLICA` if it is a `ReplicatedMergeTree` table, because the statement copies only the parts that this replica has, wait until its mutations are done (`system.mutations`), also the one of the last `MODIFY TTL`, run `ALTER TABLE events ATTACH PARTITION ALL FROM events_old`, compare the numbers of rows, and rename the tables.
+This is also the way from `MergeTree` or `ReplicatedMergeTree` to `SharedMergeTree`: create the new table with the same TTL, stop the inserts into the old one, run `SYSTEM SYNC REPLICA` if it is a `ReplicatedMergeTree` table, because the statement copies only the parts that this replica has, wait until its mutations are done (`system.mutations`), also the one of the last `MODIFY TTL`, run `ALTER TABLE events ATTACH PARTITION ALL FROM events_old`, compare the numbers of rows, and rename the tables. If the table has a TTL, also run `ALTER TABLE events MATERIALIZE TTL`: nobody knows by which TTL the other engine has calculated the times in the copied parts, so they are not used, and old rows would stay until the next merge of their part.
 
 `ATTACH PARTITION ALL FROM` attaches one partition after the other. If it fails in between, the message names the partitions that are finished. Do not attach these again, or their rows are there twice.
 

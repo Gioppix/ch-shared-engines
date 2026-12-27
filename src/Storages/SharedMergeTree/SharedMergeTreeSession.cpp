@@ -465,7 +465,7 @@ void SharedMergeTreeSession::createOrJoin(
                 std::rethrow_exception(opened.error);
         }
 
-        callbacks.check_table(opened);
+        callbacks.check_table(opened, /*is_create=*/ true);
         if (opened.recovery.state == "starting")
         {
             /// Also if somebody else has created the table, whose server can be gone. What counts is what the next look finds.
@@ -1105,8 +1105,9 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
             return Obstacle{fmt::format(
                 "The name {} was removed from the table at {}. To join again with this name, use SYSTEM RESTORE REPLICA. No data is copied",
                 identity.replica, identity.table_path)};
-        /// The same as `CREATE` does when it finds the table without this name.
-        callbacks.check_table(opened);
+        /// The same as `CREATE` does when it finds the table without this name: after a restart nobody knows which table it was, but the
+        /// definition has to fit. If the table was altered since it was created, the replica can have missed that.
+        callbacks.check_table(opened, /*is_create=*/ opened.metadata_version == 0);
         if (auto problem = findRecoveryProblem(*keeper, *opened.table, opened.marker_czxid))
             return problem;
         Coordination::Stat marker;
@@ -1155,7 +1156,7 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
                 .ends_by_itself = true};
     }
 
-    callbacks.check_table(opened);
+    callbacks.check_table(opened, /*is_create=*/ false);
     /// Before anything is written: if Keeper has lost entries, a closed epoch would hide which inserts are missing.
     bool is_replaced = false;
     auto problem = findRecoveryProblem(*keeper, *opened.table, opened.marker_czxid, &is_replaced);
