@@ -98,6 +98,9 @@ namespace DB
     ONCE(smt_join_throw_before_confirmation) \
     ONCE(smt_join_lose_reply) \
     REGULAR(smt_open_part_fail) \
+    REGULAR(smt_epoch_status_fail) \
+    REGULAR(smt_explain_missing_object_fail) \
+    PAUSEABLE_ONCE(smt_select_pause_before_read) \
     ONCE(smt_write_part_object_twice) \
     ONCE(smt_lose_part_object) \
     REGULAR(smt_keep_unknown_outcome) \
@@ -107,6 +110,7 @@ namespace DB
     PAUSEABLE(smt_updater_pause) \
     PAUSEABLE(smt_updater_task_pause) \
     PAUSEABLE(smt_remove_parts_pause) \
+    REGULAR(smt_load_parts_fail) \
     PAUSEABLE(smt_insert_pause_before_commit) \
     PAUSEABLE_ONCE(smt_insert_pause_before_send) \
     PAUSEABLE(smt_insert_pause_before_resolve) \
