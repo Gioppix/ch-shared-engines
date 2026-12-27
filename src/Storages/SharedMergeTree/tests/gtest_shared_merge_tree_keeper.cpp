@@ -3481,7 +3481,7 @@ TEST_F(SharedMergeTreeRecoverableKeeperTest, NothingIsCommittedAfterReplacement)
     const auto lease = table.takeLease(*zk, joined);
     ASSERT_TRUE(lease);
     const auto hashes = createTokens(1);
-    const auto tokens = table.listTokens(*zk, [](const String &) { return true; });
+    const auto tokens = table.listTokens(*zk, [](const String &) { return false; });
     ASSERT_EQ(tokens.size(), 1);
     const auto entries = countEntries();
     const auto parts = zk->getChildren(table.partsPath());
