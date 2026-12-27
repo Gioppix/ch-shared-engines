@@ -16,8 +16,10 @@
 #include <Storages/StorageProxy.h>
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
+#include <Common/MapWithMemoryTracking.h>
 #include <Common/OptimizedRegularExpression.h>
 #include <Common/likePatternToRegexp.h>
+#include <Common/quoteString.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/getRandomASCIIString.h>
@@ -318,9 +320,10 @@ private:
 
     void setCommitted(Int64 sequence, const String & id, const NewParts & new_parts)
     {
-        storage.updater->acknowledge(sequence, id);
+        /// First of all: whoever still has these parts after an exception discards them, and that may not delete their objects.
         for (const auto & new_part : new_parts)
             new_part.attempt->setCommitted();
+        storage.updater->acknowledge(sequence, id);
     }
 
     StorageSharedMergeTree & storage;
@@ -612,6 +615,30 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     return results;
 }
 
+void StorageSharedMergeTree::checkHasSameTTL(
+    const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata, const String & command)
+{
+    const auto get_definitions = [](const StorageInMemoryMetadata & table)
+    {
+        MapWithMemoryTracking<String, String> res;
+        if (const auto & ast = table.getTableTTLs().definition_ast)
+            res.emplace("the table", ast->formatIgnoringRedundantParentheses());
+        for (const auto & column : table.getColumns())
+            if (column.ttl)
+                res.emplace("the column " + backQuote(column.name), column.ttl->formatIgnoringRedundantParentheses());
+        return res;
+    };
+    auto expected = get_definitions(metadata);
+    auto found = get_definitions(source_metadata);
+    for (const auto & definitions : {expected, found})
+        for (const auto & [owner, _] : definitions)
+            if (expected[owner] != found[owner])
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot execute {}, because {} has the TTL '{}' here and '{}' in {}. A copied part keeps the times at which its rows expire, so "
+                    "this table would delete them by the TTL of the other one. Give both the same TTL, or use INSERT ... SELECT",
+                    command, owner, expected[owner], found[owner], source.getStorageID().getNameForLogs());
+}
+
 struct StorageSharedMergeTree::CopiedPart
 {
     PartitionStatement::NewPart new_part;
@@ -783,6 +810,7 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
         source_table, source_metadata_snapshot, metadata_snapshot, /*allow_different_partition_key=*/ false);
     const auto partition_id = getPartitionIDFromQuery(partition, query_context);
     const String command = fmt::format("{} PARTITION {} FROM", replace ? "REPLACE" : "ATTACH", partition_id);
+    checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, command);
 
     PartitionStatement statement(*this, query_context);
     DataPartsVector source_parts;
