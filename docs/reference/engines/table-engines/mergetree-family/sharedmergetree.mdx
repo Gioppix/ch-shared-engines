@@ -10,7 +10,7 @@ The replicas of a `SharedMergeTree` table share one copy of the data. The data i
 There is one engine for each engine of the `MergeTree` family: `SharedMergeTree`, `SharedReplacingMergeTree`, `SharedSummingMergeTree`, `SharedAggregatingMergeTree`, `SharedCollapsingMergeTree`, `SharedVersionedCollapsingMergeTree`, `SharedCoalescingMergeTree` and `SharedGraphiteMergeTree`.
 
 <Note>
-The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: `UPDATE`, `DELETE` and other mutations, every `ALTER` of the structure, `MOVE`, `FREEZE` and `FETCH` of partitions, `CREATE TABLE ... CLONE AS`, `OPTIMIZE ... DRY RUN`, `BACKUP` and `RESTORE`.
+The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: `UPDATE`, `DELETE` and other mutations, every `ALTER` of the structure, `FREEZE` and `FETCH` of partitions, `MOVE` of a partition to a disk or a volume, `CREATE TABLE ... CLONE AS`, `OPTIMIZE ... DRY RUN`, `BACKUP` and `RESTORE`.
 </Note>
 
 ## Create a table {#create-a-table}
@@ -75,7 +75,19 @@ ALTER TABLE events REPLACE PARTITION 202612 FROM events_old;
 
 If `ATTACH PARTITION ... FROM` ends with `UNKNOWN_STATUS_OF_TRANSACTION`, the rows can be in the table already, and to repeat the statement would add them again. On the server that ran the statement, wait until `unresolved_attempts` in `system.shared_merge_tree_epochs` is 0 for this table, and then look at the partition. The other servers show `NULL` there. `REPLACE PARTITION` can be repeated at once.
 
+The source can be a table of any engine of the `MergeTree` family. The other direction does not work: a table of another engine cannot take partitions from a `SharedMergeTree` table, so use `INSERT ... SELECT` for that.
+
 The data is copied, so it takes time and is stored twice for a while. If both tables are in the same object storage, it makes the copy itself, and the data does not go through the server.
+
+### Move a partition to another table {#move-a-partition-to-another-table}
+
+```sql
+ALTER TABLE events MOVE PARTITION 202612 TO TABLE events_archive;
+```
+
+Both tables have to use a `Shared*` engine and the same ClickHouse Keeper, and need the same structure, keys and TTL. The rows leave the one table and appear in the other one in a single transaction, so none is lost or doubled if a server stops in between. A query that reads both tables at this moment can still see the rows twice or not at all, because it reads the tables one after the other. The data is copied as well, and the old copy is deleted after `old_parts_lifetime`.
+
+`MOVE PARTITION` moves the rows that are in the partition when it begins to commit. Rows that another statement brings into the source while it is running can stay there. So two `MOVE PARTITION` statements in opposite directions at the same time can swap the two partitions.
 
 ### Convert a table of another engine {#convert-a-table-of-another-engine}
 
