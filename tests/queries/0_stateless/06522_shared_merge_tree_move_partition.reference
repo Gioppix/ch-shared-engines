@@ -1,0 +1,140 @@
+=== packed
+-- one entry in the log of each table
+s1	2	1	7	5	1
+s2	2	1	7	5	1
+d1	1	201	20900	208	3
+d2	1	201	20900	208	3
+s	move out	2	0
+d	move in	0	2
+1
+-- the same rows can be inserted again
+s1	1	100	4950	100	1
+s1	2	1	7	5	1
+s2	1	100	4950	100	1
+s2	2	1	7	5	1
+d1	1	201	20900	208	3
+d2	1	201	20900	208	3
+-- there and back
+s1	1	301	25850	308	4
+s1	2	1	7	5	1
+s2	1	301	25850	308	4
+s2	2	1	7	5	1
+-- a merge and an insert in the source while the parts are copied
+s1	2	1	7	5	1
+s2	2	1	7	5	1
+d1	1	302	30850	312	2
+d2	1	302	30850	312	2
+-- a drop in the destination just before the commit
+s1	2	1	7	5	1
+s2	2	1	7	5	1
+d1	1	2	3	2	1
+d2	1	2	3	2	1
+-- a merge in the source just before the commit
+s1	2	1	7	5	1
+s2	2	1	7	5	1
+d1	1	4	10	4	2
+d2	1	4	10	4	2
+merges	2
+-- a drop in the source just before the commit
+s1	2	1	7	5	1
+s2	2	1	7	5	1
+d1	1	4	10	4	2
+d2	1	4	10	4	2
+-- the request is lost
+UNKNOWN_STATUS_OF_TRANSACTION
+1 unknown
+0 unknown
+s1	1	2	13	2	2
+s1	2	1	7	5	1
+s2	1	2	13	2	2
+s2	2	1	7	5	1
+d1	1	4	10	4	2
+d2	1	4	10	4	2
+-- the reply is lost
+UNKNOWN_STATUS_OF_TRANSACTION
+1 unknown
+0 unknown
+s1	2	1	7	5	1
+s2	2	1	7	5	1
+d1	1	6	23	6	4
+d2	1	6	23	6	4
+-- moves in both directions at the same time
+6	23
+6	23
+-- refused, or nothing to do
+BAD_ARGUMENTS
+NOT_IMPLEMENTED
+NOT_IMPLEMENTED
+INCOMPATIBLE_COLUMNS
+NOT_IMPLEMENTED
+2	7	stays
+=== full
+-- one entry in the log of each table
+s1	2	1	7	5	1
+s2	2	1	7	5	1
+d1	1	201	20900	208	3
+d2	1	201	20900	208	3
+s	move out	2	0
+d	move in	0	2
+1
+-- the same rows can be inserted again
+s1	1	100	4950	100	1
+s1	2	1	7	5	1
+s2	1	100	4950	100	1
+s2	2	1	7	5	1
+d1	1	201	20900	208	3
+d2	1	201	20900	208	3
+-- there and back
+s1	1	301	25850	308	4
+s1	2	1	7	5	1
+s2	1	301	25850	308	4
+s2	2	1	7	5	1
+-- a merge and an insert in the source while the parts are copied
+s1	2	1	7	5	1
+s2	2	1	7	5	1
+d1	1	302	30850	312	2
+d2	1	302	30850	312	2
+-- a drop in the destination just before the commit
+s1	2	1	7	5	1
+s2	2	1	7	5	1
+d1	1	2	3	2	1
+d2	1	2	3	2	1
+-- a merge in the source just before the commit
+s1	2	1	7	5	1
+s2	2	1	7	5	1
+d1	1	4	10	4	2
+d2	1	4	10	4	2
+merges	2
+-- a drop in the source just before the commit
+s1	2	1	7	5	1
+s2	2	1	7	5	1
+d1	1	4	10	4	2
+d2	1	4	10	4	2
+-- the request is lost
+UNKNOWN_STATUS_OF_TRANSACTION
+1 unknown
+0 unknown
+s1	1	2	13	2	2
+s1	2	1	7	5	1
+s2	1	2	13	2	2
+s2	2	1	7	5	1
+d1	1	4	10	4	2
+d2	1	4	10	4	2
+-- the reply is lost
+UNKNOWN_STATUS_OF_TRANSACTION
+1 unknown
+0 unknown
+s1	2	1	7	5	1
+s2	2	1	7	5	1
+d1	1	6	23	6	4
+d2	1	6	23	6	4
+-- moves in both directions at the same time
+6	23
+6	23
+-- refused, or nothing to do
+BAD_ARGUMENTS
+NOT_IMPLEMENTED
+NOT_IMPLEMENTED
+INCOMPATIBLE_COLUMNS
+NOT_IMPLEMENTED
+2	7	stays

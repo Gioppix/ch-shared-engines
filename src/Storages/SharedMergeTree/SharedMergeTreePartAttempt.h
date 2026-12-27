@@ -92,8 +92,11 @@ public:
     /// `source` is the record of the part that was mutated. A mutation makes hard links to the files that it does not change, so
     /// before this, `copySharedObjects` has to be called. `min_metadata_version` is the one of the last `ALTER` that the part has
     /// behind it now, also if that `ALTER` had nothing to change in it.
+    ///
+    /// With `is_copy`, the files were copied from a part of another table, so `keepSmallFiles` has seen nothing, and the beginnings of the
+    /// archives are read.
     SharedMergeTree::PartRecord makeRecord(
-        IMergeTreeDataPart & part, const SharedMergeTree::PartRecord * source = nullptr, Int32 min_metadata_version = 0);
+        IMergeTreeDataPart & part, const SharedMergeTree::PartRecord * source = nullptr, Int32 min_metadata_version = 0, bool is_copy = false);
 
     /// The objects of another part are deleted when that part is gone. So this copies every object of the finished part that does not
     /// belong to it, inside the object storage, and lets the part use the copies. Nobody else may use the part yet.

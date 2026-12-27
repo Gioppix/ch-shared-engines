@@ -5,6 +5,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Common/InlinedVectorWithMemoryTracking.h>
 #include <Common/ListWithMemoryTracking.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
@@ -73,8 +74,20 @@ public:
     /// `commit` keeps the floor, so its evidence stays in the log until then.
     struct Unresolved
     {
-        std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, std::unique_ptr<SharedMergeTreeKeeper::Commit>> commit;
-        SharedMergeTreePartAttemptPtr attempt;
+        using Commit = std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, std::unique_ptr<SharedMergeTreeKeeper::Commit>>;
+        /// Most commits have one, which needs no allocation. All are of the same epoch.
+        using Attempts = InlinedVectorWithMemoryTracking<SharedMergeTreePartAttemptPtr, 1>;
+
+        Unresolved() = default;
+        Unresolved(Commit commit_, Attempts attempts_);
+        Unresolved(Commit commit_, SharedMergeTreePartAttemptPtr attempt);
+
+        const String & epoch() const { return attempts.front()->getJoined().epoch.epoch; }
+        /// For messages.
+        String describe() const;
+
+        Commit commit;
+        Attempts attempts;
     };
 
     SharedMergeTreePartsUpdater(StorageSharedMergeTree & storage_, const StorageID & table_id, ContextPtr context_);
@@ -122,6 +135,9 @@ public:
     bool isBusy() const;
     /// The same without the parts. Returns false after the timeout.
     bool waitForHead(const JoinedPtr & joined_, const CheckCancelled & check_cancelled, std::optional<UInt64> timeout_ms = {});
+
+    /// After something else than an entry of the log has let the position go on.
+    void schedule();
 
     /// After a proven commit, before the client gets the answer: queries that start later wait for this entry.
     /// Returns only when a recovery without Keeper would not undo the change, too. Inserts and merges do not wait for that: a recovery
@@ -267,7 +283,6 @@ private:
     };
 
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
-    static void checkSupported(Int64 number, const SharedMergeTree::LogEntry & entry);
     /// With the partitions of the commands that name some. A query that applies mutations while it reads leaves out a command
     /// whose partitions are not known.
     SharedMergeTreeMutations::EntryPtr parseMutation(const SharedMergeTree::Mutation & mutation) const;
@@ -298,6 +313,8 @@ private:
     std::optional<String> compareEntries(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 last_trimmable) const;
     /// False if its epoch is over. Then nobody can ask any more, and `activate` has read whether the part exists.
     bool keepUnresolved(Unresolved & commit);
+    /// The parts of a commit that this server has written. If they appear in the log after all, they are read from their objects.
+    void forgetLocalParts(const Unresolved & commit);
     /// The part of an own insert, if the log has not decided about it yet.
     MergeTreeData::MutableDataPartPtr takeLocalPart(const String & uid);
 

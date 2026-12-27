@@ -1,0 +1,17 @@
+-- ATTACH PARTITION FROM
+FAULT_INJECTED
+replica 1	31	1735	4
+active	4	31
+replica 2	31	1735	4
+active	4	31
+-- REPLACE PARTITION
+FAULT_INJECTED
+replica 1	31	1735	4
+active	4	31
+replica 2	31	1735	4
+active	4	31
+-- INSERT
+replica 1	32	3735	5
+active	5	32
+replica 2	32	3735	5
+active	5	32

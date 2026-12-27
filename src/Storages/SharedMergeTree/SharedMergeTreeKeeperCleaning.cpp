@@ -372,12 +372,13 @@ SharedMergeTreeKeeper::Orphans SharedMergeTreeKeeper::findOrphans(
         return result;
 
     /// Nothing below can be true unless something is damaged. Then each deletion would be one too many.
-    Strings parts = keeper.getChildren(partsPath());
+    Strings parts;
+    for (const auto & directory : {partsPath(), detachedPath()})
+        for (const auto & name : keeper.getChildren(directory))
+            parts.push_back(directory + "/" + name);
     for (size_t start = 0; start < parts.size(); start += records_in_one_read)
     {
-        Strings paths;
-        for (size_t i = start; i < std::min(start + records_in_one_read, parts.size()); ++i)
-            paths.push_back(partsPath() + "/" + parts[i]);
+        const Strings paths(parts.begin() + start, parts.begin() + std::min(start + records_in_one_read, parts.size()));
         auto records = keeper.tryGet(paths);
         for (size_t i = 0; i < paths.size(); ++i)
         {
@@ -387,7 +388,7 @@ SharedMergeTreeKeeper::Orphans SharedMergeTreeKeeper::findOrphans(
             const auto record = parseRecord<PartRecord>(records[i].data);
             if (result.uids.contains(record.uid)
                 || std::ranges::any_of(record.deps, [&](const auto & dep) { return result.uids.contains(dep.uid); }))
-                throw Exception(ErrorCodes::CORRUPTED_DATA, "The live part {} uses objects that seem to belong to nobody", paths[i]);
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "The part {} uses objects that seem to belong to nobody", paths[i]);
         }
     }
     const Strings uids(result.uids.begin(), result.uids.end());
