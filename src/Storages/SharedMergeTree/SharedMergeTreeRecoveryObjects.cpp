@@ -118,7 +118,17 @@ std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const Strin
     const String path = directory + name;
     if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
         return {};
-    return storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), settings, max_object_size).data;
+    try
+    {
+        return storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), settings, max_object_size).data;
+    }
+    catch (...)
+    {
+        /// States and deltas are deleted when a newer state has replaced them, also between these two requests.
+        if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
+            return {};
+        throw;
+    }
 }
 
 String SharedMergeTreeRecoveryObjects::writeContentOnce(const String & name, const String & content) const
@@ -159,7 +169,15 @@ void SharedMergeTreeRecoveryObjects::checkConditionalWrites() const
             throw;
     }
     const auto content = tryReadContent(name);
-    SharedMergeTree::removeObjects(storage, {StoredObject(directory + name)});
+    try
+    {
+        SharedMergeTree::removeObjects(storage, {StoredObject(directory + name)});
+    }
+    catch (...)
+    {
+        /// Deleting can be forbidden, for example while an operator looks for lost data. The object does no harm.
+        tryLogCurrentException(log, fmt::format("Cannot delete {}{}", directory, name));
+    }
 
     if (!error || content != first)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,

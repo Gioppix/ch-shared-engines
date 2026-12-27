@@ -49,8 +49,8 @@ public:
     VectorWithMemoryTracking<String> list() const;
 
     /// Some services that are compatible with S3 ignore the condition of a write, and then two sides could both have decided. Throws if
-    /// this one does. Has to be called before the first object is written that decides something. After an error the object
-    /// `scratch-<id>` can stay behind.
+    /// this one does. It cannot find a service that checks the condition, but not atomically with the write. Has to be called before the
+    /// first object is written that decides something. The object `scratch-<id>` can stay behind.
     void checkConditionalWrites() const;
 
 private:

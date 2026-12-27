@@ -50,9 +50,12 @@ public:
     size_t failing_write = 1;
     std::atomic<size_t> writes = 0;
     bool fail_reads = false;
+    bool fail_removes = false;
     /// Called before each listing, with its number.
     std::function<void(size_t)> on_list;
     mutable size_t lists = 0;
+    /// Called after it was found whether an object exists, before anybody knows the answer.
+    std::function<void(const std::string &)> on_metadata;
 
     std::unique_ptr<WriteBufferFromFileBase> writeObject( /// NOLINT
         const StoredObject & object, WriteMode mode, std::optional<ObjectAttributes> attributes, size_t buf_size, const WriteSettings & settings) override
@@ -84,11 +87,21 @@ public:
         LocalObjectStorage::listObjects(path, children, max_keys);
     }
 
+    void removeObjectsIfExist(const StoredObjects & objects, StoredObjects * successful_objects) override /// NOLINT
+    {
+        if (fail_removes)
+            throw Exception(ErrorCodes::NETWORK_ERROR, "Cannot delete");
+        LocalObjectStorage::removeObjectsIfExist(objects, successful_objects);
+    }
+
     std::optional<ObjectMetadata> tryGetObjectMetadata(const std::string & path, bool with_tags) const override
     {
         if (fail_reads)
             throw Exception(ErrorCodes::NETWORK_ERROR, "Cannot read");
-        return LocalObjectStorage::tryGetObjectMetadata(path, with_tags);
+        auto result = LocalObjectStorage::tryGetObjectMetadata(path, with_tags);
+        if (on_metadata)
+            on_metadata(path);
+        return result;
     }
 };
 
@@ -182,8 +195,13 @@ TEST_F(SharedMergeTreeRecoveryObjectsTest, ConditionalWritesAreProven)
     const std::filesystem::path objects = directory->path() + "/recovery/" + root_a;
     EXPECT_TRUE(!std::filesystem::exists(objects) || std::filesystem::is_empty(objects));
 
+    storage->fail_removes = true;
+    EXPECT_EQ(check(), 0);
+    EXPECT_FALSE(std::filesystem::is_empty(objects));
+
     storage->failure = Failure::IgnoreCondition;
     EXPECT_EQ(check(), ErrorCodes::SUPPORT_IS_DISABLED);
+    storage->fail_removes = false;
 
     /// An error of the second write is no refusal.
     storage->failure = Failure::LostRequest;
@@ -708,6 +726,47 @@ TEST_F(SharedMergeTreeRecoveryChain, ReplacedWhileReading)
             writeDelta(5, 8);
     };
     expectState(8);
+}
+
+TEST_F(SharedMergeTreeRecoveryChain, DeletedBetweenTwoRequests)
+{
+    String victim;
+    std::function<void()> replace;
+    storage->on_metadata = [&](const std::string & path)
+    {
+        if (!victim.empty() && path.ends_with(victim))
+        {
+            victim.clear();
+            replace();
+        }
+    };
+
+    const auto first = writeState(true, 0, 'd');
+    start(first);
+    writeDelta(0, 2);
+    writeDelta(2, 5);
+    victim = first;
+    replace = [&]
+    {
+        writeState(false, 5, 'b');
+        remove(first);
+        remove(getDeltaName(1, 0));
+        remove(getDeltaName(1, 2));
+    };
+    expectState(5);
+    EXPECT_TRUE(victim.empty());
+
+    writeDelta(5, 6);
+    writeDelta(6, 8);
+    victim = getDeltaName(1, 5);
+    replace = [&]
+    {
+        writeState(false, 8, 'c');
+        remove(getDeltaName(1, 5));
+        remove(getDeltaName(1, 6));
+    };
+    expectState(8);
+    EXPECT_TRUE(victim.empty());
 }
 
 TEST_F(SharedMergeTreeRecoveryChain, Damaged)
