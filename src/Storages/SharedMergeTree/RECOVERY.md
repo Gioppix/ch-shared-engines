@@ -343,7 +343,7 @@ The statement is acknowledged only after that. So a table whose drop was acknowl
 
 ## Formats of recovery
 
-The general rules of section 20 apply.
+The general rules of section 20 apply. In `predecessors`, `base`, `first` and `segment` the last line is `end`, without a colon. Their other last lines are repeated ones, so without it an object that was cut at the end of a line would be a valid shorter one. A reader refuses an object without this line, and also one whose size is not the one in its metadata. A delta needs no such line, because its first lines contain the size of everything that follows.
 
 | Object, after the disk prefix | Content |
 |---|---|
