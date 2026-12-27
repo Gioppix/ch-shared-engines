@@ -22,9 +22,14 @@ bool isLowerHex(std::string_view text)
     return text.find_first_not_of("0123456789abcdef") == std::string_view::npos;
 }
 
+void checkHash(std::string_view hash, const char * what)
+{
+    require(hash.size() == 32 && isLowerHex(hash), what);
+}
+
 void checkMetadataHash(std::string_view hash)
 {
-    require(hash.size() == 32 && isLowerHex(hash), "metadata hash");
+    checkHash(hash, "metadata hash");
 }
 
 String decodeHex(std::string_view text)
@@ -261,6 +266,7 @@ template <> struct Codec<PartRecord>
         io.field("bytes", r.bytes);
         io.field("uncompressed bytes", r.uncompressed_bytes);
         io.field("metadata version", r.metadata_version);
+        io.optional("ttl hash", r.ttl_hash);
         partitionField(io, r.partition);
         io.each("minmax", r.minmax, [](auto & row, auto & file)
         {
@@ -298,6 +304,8 @@ template <> struct Codec<PartRecord>
         /// The block numbers in a patch part are its content, so they always count.
         require(!r.invalidated_columns || (!r.invalidated_columns->empty() && !parsePartName(r.name).isPatch()), "invalidated columns");
         checkMetadataHash(r.metadata_hash);
+        if (r.ttl_hash)
+            checkHash(*r.ttl_hash, "ttl hash");
         UnorderedSetWithMemoryTracking<std::string_view> projection_names;
         for (const auto & projection : r.projections)
         {
