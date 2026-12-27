@@ -16,6 +16,7 @@ The claim needs all classes to be met. The sentence with the claim names what wa
 - **One client.** The same machine sends the queries to both sides, in the same region, with TLS, over one connection for each client. The sides alternate for each run. Cloud is behind a balancer and our servers are not. So for the short queries and inserts the time in the server decides, and the time in the client is reported next to it.
 - **The same codec and compatibility version.** Open source and Cloud have different defaults for both.
 - **The same settings.** All settings that change the amount of work are set for both sides. `clickbench_hot` is measured once more with the defaults of each side, for information only.
+- **Parallel loading of marks.** Version 2 sets `load_marks_asynchronously = 1` on both sides. The defaults can differ even with the same `compatibility`. With synchronous loading, each stream can add a round trip to object storage. Results from version 1 cannot be combined with version 2.
 - **The same data.** The number of rows and a hash of all rows must be equal after each load.
 - **Before the comparison** each session measures one side against itself. That shows how large a difference has to be to mean something.
 

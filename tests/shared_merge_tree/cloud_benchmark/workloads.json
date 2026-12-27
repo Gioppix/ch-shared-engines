@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "status": "Frozen when this file is merged. Every result stores the SHA-256 of this file. After a change, both sides are measured again.",
   "sides": {
     "ours": "SharedMergeTree of this repository on EC2 with S3",
@@ -63,6 +63,7 @@
       "use_query_cache": 0,
       "use_query_condition_cache": 0,
       "enable_parallel_replicas": 0,
+      "load_marks_asynchronously": 1,
       "max_threads_min_free_memory_per_thread": 0,
       "log_queries": 1
     },
