@@ -36,15 +36,15 @@ Objects under `<disk prefix>/recovery/<incarnation>/`. None is ever rewritten, e
 | Object | Content | Written |
 |---|---|---|
 | `table` | `T`, `<root>`, `root id`, shards, creation time. This is the marker of section 4 | at `CREATE`, or by a recovery |
-| `delta-<generation>-<from>` | the log entries after `from`, as they are in Keeper, up to the head at that time. **Written once** | every period if there are new entries (`shared_merge_tree_recovery_period_seconds`, 30 by default), and by each statement of the third row above before it returns |
-| `base-<generation>-<position>-<id>` | a later state, always at the last position of a delta: the `id` of the entry there, schema, names of live parts, detached parts, removals not yet cleaned, unfinished mutations, `next` and `altered` of `T/mutations`, tokens, epochs with their marks | when the deltas exceed a tenth of the live parts, or 1,000 objects |
+| `delta-<generation>-<from>` | the log entries after `from`, as they are in Keeper, up to the head at that time, or fewer if they have more than 8 MB. **Written once** | every period if there are new entries (`shared_merge_tree_recovery_period_seconds`, 30 by default), and by each statement of the third row above before it returns |
+| `base-<generation>-<position>-<id>` | a later state, always at the last position of a delta: the `id` of the entry there, schema, names of live parts, detached parts, unfinished mutations, `next` and `altered` of `T/mutations`, tokens, epochs with their marks | when the deltas exceed a tenth of the live parts, or 1,000 objects |
 | `segment-<id>` | records of up to 1,000 parts and the small metadata files of each | with a base. Reused while at least half of its parts live |
 | `predecessors` | all incarnations before this one. **Permanent** | by a recovery, before it copies anything |
 | `generation-<generation>` | how this generation ended: `closed` or `disabled`. **Written once, permanent** | by a recovery, or when recovery is turned off |
 | `attempt-<incarnation>` | the `root id` of the attempt: somebody tried to recover this incarnation as that one. **Permanent** | by a recovery, as its first object |
 | `first-<generation>-<position>-<id>` | a **candidate** for the first state of a generation, with the content of a base. It never counts by itself | when recovery is turned on, or by a recovery |
 | `start-<generation>` | the name of the one candidate that this generation starts with. **Written once, permanent** | when recovery is turned on, or by a recovery |
-| `scratch-<id>` | the object that proves conditional writes. Nobody reads it later. It is deleted at once, and after an error together with the incarnation | before the first object that decides something |
+| `scratch-<id>` | the object that proves conditional writes. Nobody reads it later. It is deleted at once, or together with the incarnation if that fails | before the first object that decides something |
 | `end` | how this incarnation ended. **Written once, permanent** | by `DROP TABLE` or by a recovery |
 
 A log entry describes its change completely (C1). A new base is folded from the last base and the deltas, not read from Keeper, so comparing the two is a real test. Only the first base of a generation is read from Keeper. The fold **removes the tokens inside a void range** when it applies the entry, so a base contains only valid tokens and needs no void ranges. It evicts old tokens **by their number only, in the order of the log**. The time limit of tokens depends on the clocks of hosts and is not used here: restored tokens count as new, so a repeated insert may be suppressed a little longer than usual after a recovery, never shorter.
@@ -61,13 +61,15 @@ Any replica may write a delta. Normally the holder of the cleaning lease does, w
 2. **Look** for `generation-<generation>`. If it says `closed`, somebody is recovering this incarnation: stop the whole table with `T/replaced`, see below.
 3. One multi: check `table-<incarnation>`, and set `T/recovery` to the last position of the delta at the version from step 1.
 
+**A delta ends after 8 MB of entries**, but it always has at least one, and the next one goes on from there, until every waiting statement has its entry. Deltas are written once, so they need a single `PUT` (see "Conditional writes are proven"), and that has a limit of size. After the object storage was away for some time, all entries up to the head can be more. Such a write would be refused each time: the position would stand still, and the statements would wait for good. Bases and segments decide nothing, so they need neither the condition nor a single `PUT`.
+
 **There is only one chain.** What follows a position is decided by one object, like every other question here. But deltas are deleted one day, so the chain needs a floor that is never missing:
 
 - **Which bases count.** The first state of a generation is the candidate that `start-<generation>` names. All other candidates are ignored for good, wherever their position is. A later base counts only at the last position of a delta of this chain. These positions are the same for everybody, because deltas are written once. So no base can lie in the middle of a delta and hide the rest of it. A base is written only after a read of `T/recovery`, in the same generation, has shown its position or a higher one. Otherwise the chain could end for good: a writer stops between its delta from 110 to 120 and the new position. Another process folds this delta into a base at 120 and deletes it. The next writer reads the position 110, and its new `delta-<generation>-110` succeeds, because the old one is gone. It lies below the base, so everybody ignores it, and nobody ever writes a delta from 120. But the position goes on, entries are trimmed and blobs are deleted. With the rule, the position is never below the newest base, so the delta at the position is never one that was deleted.
 - **Where the chain starts.** At the newest base that counts, or at the first state if there is none. Every state contains its position and the `id` of the entry there. An older state or delta is deleted only after a newer base is durable.
-- **How it goes on.** From delta to delta. Each delta contains the `id` of the entry at its beginning, which has to equal the one where the chain has arrived. Deltas that begin below the start of the chain are ignored by everybody, also if a delayed request writes one again after it was deleted.
+- **How it goes on.** From delta to delta. Each delta contains the `id` of the entry at its beginning, which has to equal the one where the chain has arrived. Deltas that begin below the start of the chain are ignored by everybody, also if a delayed request writes one again after it was deleted. Such a delta can end earlier than the deleted one, but also later, if its writer had read the log later. So it says nothing about a base. Its writer cannot do harm with it either: `T/recovery` has another version by then, so step 3 fails and no statement returns because of that delta.
 
-All readers use one function for this: recovery, folding, joining from segments, audits and the system table. None of them chooses a state by its position alone. The function ends with **a second list**: if the chain now begins with another object, it starts again. A base can replace the beginning while it is read, and a delayed writer can then create a deleted delta again, with an earlier end. An incomplete list proves nothing, so it throws.
+All readers use one function for this: recovery, folding, joining from segments, audits and the system table. None of them chooses a state by its position alone. The function ends with **a second list**: if the chain now begins with another object, it starts again. A base can replace the beginning while it is read, and a delayed writer can then create a deleted delta again, with an earlier end. An incomplete list proves nothing, so it throws. A list of several pages does not show one moment. So if a delta seems to be missing between others, one more list has to show the same beginning before this counts as damage.
 
 **The end of the chain is compared with Keeper**, by every process in every new session before it writes a delta, and by every join. `T/recovery` therefore also contains the `id` of the entry at its position. Other writers may make progress during the comparison, and the Keeper node may lag behind. So Keeper is judged only by what it shows **after** the end of the chain was seen:
 
@@ -208,7 +210,7 @@ Otherwise start at the beginning:
 - *Schema.* An `ALTER` waits for its delta, but inserts with the new schema are acknowledged as soon as they are committed. If Keeper is lost in between, the recovered table has the old schema. Such a part is offered with its `metadata version`, which the table has not reached. `ATTACH` refuses it and names the reason, until the operator has repeated the `ALTER` and the columns match. It is never attached with columns that the table does not have.
 - *Completeness.* While recovery is on, an insert that writes **more than one object** also writes a manifest as its last object, in packed storage too, for example with projections. The keys are only numbers, so without it nobody could tell which file an object is, or whether one is missing. A part with one object must have a readable index that covers its whole size. A part with several must have its manifest, and every blob the manifest names with the size it names. This is checked on the copy. An incomplete part is reported, never offered.
 
-**Conditional writes are proven, not assumed.** Some S3-compatible services ignore the condition. So turning recovery on, `CREATE` with recovery on, and this statement before step 2 write a scratch object twice and require that the second request is refused. Otherwise recovery cannot be turned on, or the statement throws. All objects that decide something are small and always written with a single `PUT`, never as a multipart upload, because a service may check the condition for one and not for the other. The proof uses the same kind of request. If the settings of the disk or of the query do not allow a single `PUT` of that size, the write is refused.
+**Conditional writes are proven, not assumed.** Some S3-compatible services ignore the condition. So turning recovery on, `CREATE` with recovery on, and this statement before step 2 write a scratch object twice and require that the second request is refused. Otherwise recovery cannot be turned on, or the statement throws. All objects that decide something are small and always written with a single `PUT`, never as a multipart upload, because a service may check the condition for one and not for the other. The proof uses the same kind of request. If the settings of the disk or of the query do not allow a single `PUT` of that size, the write is refused. **What this does not prove:** a service that checks the condition, but not atomically with the write, passes too, and two writers at the same moment could both succeed there. One proof with several writers would find this only sometimes. So the user documentation names the services that were tested with many writers at the same time (AWS S3 so far), and nobody should use recovery with another one before testing it like this.
 
 **Giving up** is the same at every step, because another worker of the same attempt may have built more than the one that notices the loss:
 
@@ -343,7 +345,7 @@ The statement is acknowledged only after that. So a table whose drop was acknowl
 
 ## Formats of recovery
 
-The general rules of section 20 apply.
+The general rules of section 20 apply. In `predecessors`, `base`, `first` and `segment` the last line is `end`, without a colon. Their other last lines are repeated ones, so without it an object that was cut at the end of a line would be a valid shorter one. A reader refuses an object without this line, and also one whose size is not the one in its metadata. A delta needs no such line, because its first lines contain the size of everything that follows.
 
 | Object, after the disk prefix | Content |
 |---|---|
@@ -355,10 +357,34 @@ The general rules of section 20 apply.
 | `recovery/<incarnation>/scratch-<id>` | anything. `<id>` is random, 32 hex digits, also in the names of `first`, `base` and `segment` |
 | `recovery/<incarnation>/predecessors` | repeated `predecessor`: incarnation, `root id`, shards. The last one is the direct predecessor |
 | `recovery_cross/<root id>/<name>` | `op-<fence id>`, `closed`, `cut`, and `alive` (empty, only its time matters) |
-| `recovery/<incarnation>/delta-<generation>-<from>` | `from id` (the id of the entry at `from`), `to`, then the entries, each with its number |
+| `recovery/<incarnation>/delta-<generation>-<from>` | `from id` (the id of the entry at `from`), `to`, repeated `entry` (number, size in bytes). After an empty line the texts of the entries, one after the other, byte by byte as they are in Keeper |
+| `recovery/<incarnation>/base-<generation>-<position>-<id>` and `first-<generation>-<position>-<id>` | see "The format of a state" |
+| `recovery/<incarnation>/segment-<id>` | repeated `part` (uid). Each is followed by the lines of its record as in `T/parts`, without the version, and by an empty line, like `add` in an entry of the log. `small files` is optional there too |
 | node `T/replaced` | `generation` |
 | `recovery_index/<crc32(T)>/<incarnation>` | `T`. Readers compare the content, since hashes can collide |
 | node `T/recovering-<incarnation>`, and `T/abandoning-<incarnation>` with the same content | `source`, `incarnation`, `root`, `root id`, `shards` |
+
+**The format of a state.** All keys are required unless something else is said. Each repeated key is written in the order of the log or, where the log says nothing, by its first column.
+
+| Key | Content |
+|---|---|
+| `incarnation`, `generation`, `position` | where the state belongs to |
+| `id` | the id of the entry at `position` |
+| `metadata version`, `metadata`, `columns` | the schema, as in the last entry that has one |
+| `next`, `altered` | as in `T/mutations`. `altered` is optional |
+| `token window` | the value of `replicated_deduplication_window` that the writer has used. That setting is not the same on every replica, and whoever repeats the calculation needs it |
+| `mutation` | repeated: id, text. All that are not forgotten |
+| `partition` | repeated: id, the highest block number that any entry has shown: in the name of an added part, in a void range or in a mutation. The version in the name of a patch part counts for its original partition |
+| `segment` | repeated: the `<id>` of an object. Each is used by a part |
+| `part` | repeated: name, uid, segment. A segment is given by its number in the list above, beginning with 0 |
+| `detached` | repeated: uid, name, segment |
+| `token` | repeated: hash, name, uid and block of the inserted part, the oldest one first |
+| `epoch` | repeated: epoch, `open` or `closed`, the mark of the kind `i`. All epochs that have written or closed something. The author of entry 0 is `closed`. An author of a `close epoch` entry that never joined (section 7) is `open`, because the entry does not show that its commit has closed it. It has no inserts, so this decides nothing, and an audit must not compare it with the epochs in Keeper |
+| `committed` | repeated: the uid of a committed insert at or above the mark of its epoch |
+
+If two bases have the same position, either may be read. Everybody takes the one with the smaller `<id>`.
+
+A removal that is not cleaned yet has no key: after a recovery the old incarnation is cleaned as a whole.
 
 **Tokens after a recovery.** The core allows a token only for an inserted part. In a table with the recovery feature there are two more cases, and the feature in `T/format` keeps servers away that do not know them:
 

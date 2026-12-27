@@ -139,3 +139,6 @@ wait_for "SELECT count() = $merges FROM system.parts WHERE database = currentDat
 for i in 1 2; do
     sql "SELECT 'r$i', count() = 10 * $merges, sum(k) = 55 * $merges FROM r$i WHERE p >= 100 SETTINGS select_sequential_consistency = 1"
 done
+
+# The tables stay. A merge in the background would stop at the failpoint of a later test, and that one would wait for its own merge.
+for table in r1 r2; do sql "SYSTEM STOP MERGES $table"; done
