@@ -69,6 +69,4 @@ for i in 1 2; do
     sql "SELECT k FROM r$i ORDER BY k SETTINGS select_sequential_consistency = 1"
 done
 
-for i in 1 2; do
-    sql "DROP TABLE r$i SYNC"
-done
+# The tables stay, so that the audit finds the record of each object.
