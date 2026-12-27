@@ -2,6 +2,7 @@
 
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
 #include <Common/ActionBlocker.h>
 #include <Common/DequeWithMemoryTracking.h>
 #include <Common/Stopwatch.h>
@@ -9,13 +10,16 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 
 
 namespace DB
 {
 
 class StorageSharedMergeTree;
+struct RelativePathWithMetadata;
 
 /// The deduplication tokens that a replica knows, with the nodes that it has seen.
 class SharedMergeTreeKnownTokens
@@ -44,6 +48,8 @@ private:
   * - Old deduplication tokens. Every replica learns the new ones from the log. It reads the others from Keeper once in each epoch, as
   *   soon as there is a new one or `SYSTEM START CLEANUP` asks for it.
   * - Void ranges of blocks that no token has any more.
+  * - Objects that belong to no part: of a server that was killed during an insert, or of an upload that arrived after its attempt was
+  *   given up. Such a sweep lists all objects of the table once in `shared_merge_tree_sweep_period`.
   *
   * A part can go when every open epoch has passed the entry that removed it, no query uses it any more, and the entry is older than
   * `old_parts_lifetime`, or `shared_merge_tree_dropped_parts_lifetime` for `DROP PARTITION` and the like. The last one is only a
@@ -63,7 +69,7 @@ public:
 
     /// For `SYSTEM STOP CLEANUP`. A round that runs already ends before its next batch.
     ActionLock getCleanupLock() { return cleanup_blocker.cancel(); }
-    /// For `SYSTEM START CLEANUP`: a round runs at once, and not only after `cleanup_delay_period`.
+    /// For `SYSTEM START CLEANUP`: a round runs at once, and not only after `cleanup_delay_period`, and so does a sweep.
     void wakeup();
 
     /// For each entry that is applied. Its multi has created the tokens, so they have its `czxid` and `ctime`.
@@ -73,11 +79,12 @@ public:
 
     /// How long ago this replica saw that a round is due, or nothing if none is. For metrics.
     std::optional<UInt64> getSecondsSinceDue() const;
-    /// Only the objects of merged and dropped parts, and only the ones that this replica has deleted.
+    /// Only the ones that this replica has deleted, for merged and dropped parts and in sweeps.
     UInt64 getObjectsDeletedInLastHour() const;
 
 private:
     using Joined = SharedMergeTreeSession::Joined;
+    using JoinedPtr = SharedMergeTreeSession::JoinedPtr;
     using Lease = SharedMergeTreeKeeper::Lease;
     using TokenNodes = SharedMergeTreeKeeper::TokenNodes;
     using Garbage = SharedMergeTreeKeeper::Garbage;
@@ -91,8 +98,8 @@ private:
 
     void run();
     void scheduleNextRun();
-    /// Runs again when the first of the entries that are too young is old enough.
-    void scheduleRunForHeldEntries();
+    /// Runs again when the first of the entries that are too young is old enough, or when the next sweep is due.
+    void scheduleDistantRun();
 
     /// So that a replica that never comes back does not hold back the cleaning for ever. Returns false while there is one.
     bool closeLostEpochs(const Joined & current);
@@ -109,6 +116,8 @@ private:
     };
     Outcome removeGarbage(const Joined & current, HeldLease & held, const Garbage & garbage);
     Outcome deleteObjects(const Joined & current, HeldLease & held, const RemovedParts & parts);
+    /// Not more objects than one request can delete. The list is empty afterwards if all of them are gone.
+    Outcome deleteStep(const Joined & current, HeldLease & held, StoredObjects & step);
     /// Whether the lease is still the own one. Replaces it when it gets old, so that no other replica takes it away and begins the
     /// same entry again.
     bool keepLease(const Joined & current, HeldLease & held);
@@ -117,6 +126,30 @@ private:
     void countDeletedObjects(UInt64 count);
     /// So that the last entry can go, too.
     void appendEmptyEntry(const Joined & current, Int64 newest_entry);
+
+    /// In `SharedMergeTreeCleanerSweep.cpp`. The sweep goes on over several rounds, so that a large table does not hold back the others.
+    struct Sweep;
+    /// Returns false if it goes on in the next round.
+    bool sweep(const JoinedPtr & joined);
+    /// Returns nothing if no sweep is due, or if another replica has the lease.
+    std::shared_ptr<Sweep> beginSweep(const JoinedPtr & joined);
+    /// Returns false when the time of this round is over.
+    bool listCandidates(const Joined & current, Sweep & sweep, const Stopwatch & watch);
+    /// Which of them no record names, and never will. Nothing if Keeper has lost writes. `were_orphans`: this was already proven once.
+    std::optional<SharedMergeTreeKeeper::UIDs> findOrphans(
+        const JoinedPtr & joined, const SharedMergeTreeKeeper::UIDs & candidates, bool were_orphans);
+    /// All objects of the uid. None if one of them is too young.
+    static StoredObjects listOldObjects(const Joined & current, const Sweep & sweep, const String & uid);
+    static bool isOldObject(const Sweep & sweep, const RelativePathWithMetadata & object);
+    /// Nothing for a name that no object of this table can have.
+    static std::optional<String> tryGetUID(const Joined & current, const Sweep & sweep, const String & path);
+    Outcome deleteOrphans(const JoinedPtr & joined, HeldLease & held, Sweep & sweep);
+    void finishSweep(const Sweep & sweep, String error);
+    /// In seconds, 0 if there are no sweeps.
+    Int64 getSweepPeriod() const;
+    /// Nothing if there are no sweeps.
+    std::optional<UInt64> getSweepDelayMs() const;
+    void delaySweep(Int64 seconds);
 
     /// Returns false if old tokens can be left.
     bool removeOldTokens(const Joined & current);
@@ -135,6 +168,21 @@ private:
     bool isStopped() const { return stopped || cleanup_blocker.isCancelled(); }
     void checkStopped() const;
 
+    struct Pace
+    {
+        /// The limit of S3 for one request.
+        size_t objects_in_one_step = 1000;
+        /// The deletion of the objects of one entry can take longer than `max_lease_ms`, so the lease is replaced in between.
+        UInt64 renew_lease_ms = 60 * 1000;
+        /// A holder that keeps the same lease for that long hangs.
+        UInt64 max_lease_ms = 3 * 60 * 1000;
+        UInt64 pause_ms = 0;
+    };
+    static Pace getPace();
+
+    /// So that a time in milliseconds cannot overflow.
+    static constexpr Int64 max_lifetime_seconds = 100LL * 365 * 24 * 3600;
+
     StorageSharedMergeTree & storage;
     const LoggerPtr log;
 
@@ -144,6 +192,7 @@ private:
     bool is_complete = false;
     /// By `wakeup`. Then the tokens are also read if there is no new one.
     bool is_round_requested = false;
+    bool is_sweep_requested = false;
     /// Runs since the last round of this replica without an error, if something has to go since then.
     std::optional<Stopwatch> due;
     /// Counts what makes a round due.
@@ -154,6 +203,8 @@ private:
     bool must_check_ranges = true;
     /// While each of them exists, no void range can go. So the tokens do not have to be read again.
     TokenNodes range_tokens;
+    /// Whether a replica was lost, which can have released the last reference of a part without deleting it.
+    bool must_check_references = false;
 
     /// Of the round that runs just now, for `T/last_cleaning`. The first error is kept.
     bool had_lease = false;
@@ -161,6 +212,8 @@ private:
 
     /// Only for `task`.
     SharedMergeTreeKeeper::Holding holding;
+    /// Since `holding.referenced` was empty.
+    Stopwatch referenced_watch;
 
     /// The objects that this replica has deleted in each minute.
     struct DeletedObjects
@@ -174,7 +227,7 @@ private:
     /// Taken after `mutex`.
     std::mutex schedule_mutex;
     /// The next round is far away, so a new entry has to bring it forward.
-    bool is_waiting_for_age = false;
+    bool is_waiting_for_distant_run = false;
 
     /// The lease of another replica, as long as it is the same one. Used only by the task.
     struct ObservedLease
@@ -194,6 +247,18 @@ private:
     };
     MapWithMemoryTracking<String, ObservedEpoch> observed_epochs;
     bool has_reported_full_list = false;
+
+    /// All used only by the task. The epoch of the last round, and what was seen in it.
+    String last_epoch;
+    std::shared_ptr<Sweep> current_sweep;
+    /// The next sweep, or the next part of this one, begins that long after `sweep_watch` was started.
+    UInt64 sweep_wait_ms = 0;
+    Stopwatch sweep_watch;
+    bool is_sweep_requested_now = false;
+    bool has_sweep_failed = false;
+    /// Then nothing of the table may be deleted any more.
+    bool has_lost_writes = false;
+    std::optional<SharedMergeTreeKeeper::Sweep> round_sweep;
 
     std::atomic<bool> stopped = true;
     ActionBlocker cleanup_blocker;

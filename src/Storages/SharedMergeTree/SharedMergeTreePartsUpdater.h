@@ -91,6 +91,12 @@ public:
     Snapshot getSnapshot() const;
     Snapshot getSnapshot(const NameSet & partition_ids) const;
 
+    /// The records of the detached parts at the same position, by their uid. No query reads such a part, so none of them is open.
+    using DetachedParts = MapWithMemoryTracking<String, std::shared_ptr<const SharedMergeTree::PartRecord>>;
+    DetachedParts getDetachedParts() const;
+    /// Nothing if there is none with this uid.
+    std::shared_ptr<const SharedMergeTree::PartRecord> tryGetDetachedPart(const String & uid) const;
+
     /// Applies the log up to the head in the session of `joined_`, and returns the parts of these partitions. Throws if
     /// `joined_` is not the current one any more.
     Snapshot applyToHead(const JoinedPtr & joined_, const NameSet & partition_ids, const CheckCancelled & check_cancelled);
@@ -122,6 +128,10 @@ public:
     /// Whoever has taken parts must call this before using them. Otherwise the epoch that protects their objects can have been
     /// closed just before: `isAnyPartInUse` sees either the parts that were taken, or this throws.
     void checkReadable() const;
+    /// Returns nothing if other replicas do not keep the objects of the part any more, because this one has joined again since.
+    std::optional<SharedMergeTreeSession::Protector> tryGetProtector(const IMergeTreeDataPart & part) const;
+    /// For a part that belongs to the current state of the table.
+    std::optional<SharedMergeTreeSession::Protector> getProtector() const;
     /// After `stop`: whether a query or an insert of this server still holds a part.
     bool isAnyPartInUse() const;
     /// Before a query takes its snapshot. Throws if this replica has no state that it may show.
@@ -155,6 +165,8 @@ public:
     /// The updater can be stuck, so nobody may take the last known length for the present one then.
     std::optional<UInt64> tryGetLogLength() const;
     UInt64 readLogLength(const Joined & current);
+    /// The number of entries when the log was read for the last time.
+    UInt64 getLogLength() const { return log_length; }
 
     /// The time of the oldest entry that was read and not applied, in milliseconds by the clock of Keeper. 0 if there is none.
     Int64 getOldestUnappliedTime() const { return oldest_unapplied_time; }
@@ -224,6 +236,13 @@ private:
         Int64 position = -1;
         String last_entry_id;
         TrackedParts parts;
+        DetachedParts detached;
+    };
+
+    struct DetachedChange
+    {
+        DetachedParts added;
+        VectorWithMemoryTracking<String> removed;
     };
 
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
@@ -270,7 +289,8 @@ private:
     struct EntryWatch;
     void setNextEntryWatch(EntryWatch watch);
     /// Everything that belongs to one position changes under one lock.
-    void change(TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, EntryID last_entry);
+    void change(
+        TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, DetachedChange detached, EntryID last_entry);
     void writePosition(const Joined & current);
     /// Without this, removed parts would stay in memory although nobody reads them, and all of them would count as used.
     /// A task of its own, because it waits until their directories are deleted, and a slow disk must not hold back the log.
@@ -295,6 +315,7 @@ private:
 
     /// The current state. Guarded by the lock of the parts of the storage, like the parts that are opened.
     TrackedParts parts;
+    DetachedParts detached_parts;
     std::atomic<Int64> position = -1;
     std::atomic<UInt64> unopened_generation = 0;
     std::atomic<size_t> unopened_count = 0;
@@ -335,6 +356,10 @@ private:
     mutable std::mutex state_mutex;
     std::condition_variable state_changed;
     JoinedPtr joined;
+    /// In contrast to `joined`, it stays after the epoch was closed.
+    std::optional<SharedMergeTreeSession::Protector> protector;
+    /// The parts that were gone when the replica joined again, and those that were removed before. Queries can still read them.
+    ListWithMemoryTracking<RemovedParts> parts_of_closed_epochs;
     bool stopped = false;
     bool readable = false;
     /// Whoever needs the head raises `requested`. A run that began later and has reached the head raises `completed`.

@@ -38,4 +38,7 @@ format version: 1\ngeneration: 1\n
 [10,11]
 [10,11]
 (TABLE_IS_READ_ONLY)
+-- a replica whose name was removed does not join it any more
+(TABLE_IS_READ_ONLY)
+1
 -- without a statement, the next period finds it

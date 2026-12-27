@@ -1,0 +1,112 @@
+---
+description: 'Table engines of the MergeTree family whose replicas share one copy of the data in object storage'
+sidebarTitle: 'Shared*'
+title: 'Shared* table engines'
+doc_type: 'reference'
+---
+
+The replicas of a `SharedMergeTree` table share one copy of the data. The data is in object storage, and ClickHouse Keeper holds the list of the data parts. So a replica can be added or removed without copying data, and each insert is written once.
+
+There is one engine for each engine of the `MergeTree` family: `SharedMergeTree`, `SharedReplacingMergeTree`, `SharedSummingMergeTree`, `SharedAggregatingMergeTree`, `SharedCollapsingMergeTree`, `SharedVersionedCollapsingMergeTree`, `SharedCoalescingMergeTree` and `SharedGraphiteMergeTree`.
+
+<Note>
+The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: `UPDATE`, `DELETE` and other mutations, every `ALTER` of the structure, `ATTACH PARTITION ... FROM`, `REPLACE`, `MOVE`, `FREEZE` and `FETCH` of partitions, `CREATE TABLE ... CLONE AS`, `OPTIMIZE ... DRY RUN`, `BACKUP` and `RESTORE`.
+</Note>
+
+## Create a table {#create-a-table}
+
+```sql
+CREATE TABLE events ON CLUSTER my_cluster
+(
+    time DateTime,
+    user_id UInt64,
+    message String
+)
+ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')
+PARTITION BY toYYYYMM(time)
+ORDER BY (user_id, time)
+SETTINGS storage_policy = 's3';
+```
+
+- The arguments are the path in ClickHouse Keeper and the name of the replica, as for [`ReplicatedMergeTree`](/reference/engines/table-engines/mergetree-family/replication). Without them, the defaults of the server are used.
+- The table needs a disk that is backed by object storage. All replicas have to use the same bucket and prefix.
+- The server setting `shared_merge_tree_root_path` has to be the same on all servers that share tables, and must not change while there are any.
+- The database has to be `Atomic` or `Replicated`.
+
+The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` database, or if the statement names the UUID. So to add a replica later, take the UUID of the table from `system.tables` and run the same statement on the new server with `CREATE TABLE events UUID '...'` and without `ON CLUSTER`. With a path that has no `{uuid}`, the same `CREATE` is enough.
+
+## Remove a replica {#remove-a-replica}
+
+`DROP TABLE` on one server removes only this replica. The last replica also drops the table, and its data cannot be read any more. In a `Replicated` database, `DROP TABLE` is executed on all servers, so it always drops the table.
+
+If the wrong table was dropped in an `Atomic` database, [`UNDROP TABLE`](/reference/statements/undrop) brings it back. This works only after a `DROP TABLE` without `SYNC`, and only for the time in the server setting `database_atomic_delay_before_drop_table_sec`, 8 minutes by default. After that there is no way back, and the objects of the table are deleted later, see [How long removed data stays](#how-long-removed-data-stays).
+
+If a server is gone for good, its name stays registered:
+
+```sql
+SYSTEM DROP REPLICA 'name' FROM TABLE events;
+```
+
+For a `Replicated` database, use `SYSTEM DROP DATABASE REPLICA ... WITH TABLES`. As long as the name is registered, a `DROP TABLE` on the other servers does not drop the table. To find such names, compare `total_replicas` with `active_replicas` in `system.replicas`.
+
+## Detach and attach partitions {#detach-and-attach-partitions}
+
+```sql
+ALTER TABLE events DETACH PARTITION 202612;
+ALTER TABLE events ATTACH PARTITION 202612;
+ALTER TABLE events DROP DETACHED PARTITION 202612 SETTINGS allow_drop_detached = 1;
+```
+
+The statements work as for [other engines](/reference/statements/alter/partition), also for a single part with `PART 'name'`, with these differences:
+
+- All replicas share the detached parts too. A part that was detached on one replica can be attached on another one, and `system.detached_parts` shows the same parts on every replica.
+- Nothing is copied. A detached part keeps its objects in the object storage until `DROP DETACHED`, or until the whole table is dropped. There is no `detached` directory, so files cannot be put there by hand.
+- More than 1,000 parts are detached in several steps. If the statement fails in between, some parts are detached and others are not. Run it again to detach the rest.
+- `ATTACH` adds the parts one by one, each with a new block number. A damaged part is refused and stays detached.
+
+## How long removed data stays {#how-long-removed-data-stays}
+
+The objects of a part are deleted some time after the part was removed from the table, and only when no query on any replica uses it any more.
+
+| The part was removed by | Its objects stay for |
+|---|---|
+| a merge, `DROP DETACHED` | `old_parts_lifetime`, 8 minutes by default |
+| `DROP PARTITION`, `DROP PART`, `TRUNCATE` | `shared_merge_tree_dropped_parts_lifetime`, 1 day by default |
+| `DROP TABLE` of the last replica | `shared_merge_tree_dropped_tables_lifetime`, 1 day by default |
+
+The first two are settings of the table. For dropped parts the larger one of the two counts, so with `shared_merge_tree_dropped_parts_lifetime = 0` they still stay for `old_parts_lifetime`. Each replica uses its own values, and any of them can delete the objects, so the replica with the shortest time counts. Change the settings on all replicas:
+
+```sql
+ALTER TABLE events ON CLUSTER my_cluster MODIFY SETTING shared_merge_tree_dropped_parts_lifetime = 0;
+```
+
+`shared_merge_tree_dropped_tables_lifetime` is a server setting. Any server with a table of this family on the same disk can delete the objects of a dropped table, so the shortest time of all servers counts. It begins when the last replica is removed from ClickHouse Keeper, so when `UNDROP TABLE` does not work any more. **This time is no way back.** The list of the parts is gone from ClickHouse Keeper then, and without it nobody can tell which objects belonged to the table at the end.
+
+`system.shared_merge_tree_dropped` shows the dropped tables. A table stays there for some time after all its objects are deleted, because an upload can arrive late: for seven more of these periods, and for at least one day.
+
+## Stop the deletion of objects {#stop-the-deletion-of-objects}
+
+If data was dropped by mistake, or if you suspect that something deletes too much, stop the deletion on all servers first:
+
+1. Deny `DeleteObject` for the prefix of the disk in the policy of the bucket. This works at once and for every server. A refused deletion is repeated later, so nothing is damaged by it.
+2. Run `SYSTEM STOP CLEANUP ON CLUSTER my_cluster`. It ends with a restart of the server.
+3. Set `shared_merge_tree_delete_objects` to `0` in the configuration of every server, and check it with `clusterAllReplicas('my_cluster', system.server_settings)`. One forgotten server is enough to delete.
+
+For the objects of a dropped table, only the first and the third step count.
+
+While the deletion is stopped, the log of each table in ClickHouse Keeper grows with each merge. So do not leave it like that for more than a few days.
+
+## Restore a dropped partition {#restore-a-dropped-partition}
+
+The script `utils/shared-merge-tree/restore_dropped_parts.py` can rebuild the parts that `DROP PARTITION`, `DROP PART` or `TRUNCATE` has removed. It changes nothing in ClickHouse Keeper or in the bucket. It works only if both of these are true:
+
+- The entry of the statement is still in the log of the table. `restore_dropped_parts.py --path <path of the table> --list` shows the entries.
+- The deletion of none of its parts has begun. A replica marks parts in ClickHouse Keeper before it deletes their first object, and the script refuses marked parts, even if all their objects are still there. To stop the deletion later does not remove the mark.
+
+So be quick, and do all three steps of the previous section. The first one alone keeps the objects, but a replica can still mark the parts. The second and the third one prevent that.
+
+1. Stop the deletion, as described above.
+2. Run the script. Its header describes the arguments.
+3. Attach the parts to a `MergeTree` table, for example in `clickhouse-local`, and check the rows.
+4. Insert the rows into the original table. Materialized views of this table see them as new rows.
+5. Allow the deletion again.

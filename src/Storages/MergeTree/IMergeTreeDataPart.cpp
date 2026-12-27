@@ -778,6 +778,7 @@ void SharedPartColumnsHolder::release() noexcept
 }
 
 IMergeTreeDataPart::IndexPtr IMergeTreeDataPart::getIndex() const
+try
 {
     std::scoped_lock lock(index_mutex);
 
@@ -789,6 +790,12 @@ IMergeTreeDataPart::IndexPtr IMergeTreeDataPart::getIndex() const
 
     index = loadIndex();
     return index;
+}
+catch (...)
+{
+    /// Whoever needs the index first loads it, for example the analysis, `FINAL` or `min` of the key. Here the lock is released.
+    storage.explainReadError(weak_from_this().lock());
+    throw;
 }
 
 IMergeTreeDataPart::IndexPtr IMergeTreeDataPart::tryGetIndex() const

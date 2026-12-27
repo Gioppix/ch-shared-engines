@@ -71,9 +71,8 @@ sql "INSERT INTO r1 VALUES (2, 10)"
 show
 voids
 
-echo "-- not yet"
-$CLICKHOUSE_CLIENT -q "ALTER TABLE r1 DETACH PARTITION 1" 2>&1 | grep -o -m1 "NOT_IMPLEMENTED"
-$CLICKHOUSE_CLIENT -q "ALTER TABLE r1 DROP PARTITION 1, DROP DETACHED PARTITION 1" 2>&1 | grep -o -m1 "NOT_IMPLEMENTED\|SUPPORT_IS_DISABLED"
+echo "-- if one command is not allowed, none is executed"
+$CLICKHOUSE_CLIENT -q "ALTER TABLE r1 DROP PARTITION 1, DROP DETACHED PARTITION 1" 2>&1 | grep -o -m1 "SUPPORT_IS_DISABLED"
 show
 
 echo "-- a partition that never existed"

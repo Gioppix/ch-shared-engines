@@ -135,6 +135,8 @@ public:
     String getReplicaGroupName() const { return replica_group_name; }
     String getFullReplicaName() const;
     static String getFullReplicaName(const String & shard, const String & replica);
+    /// Whether DDL queries of other replicas reach this server: its node is in Keeper, belongs to this database, and is not marked as dropped.
+    bool isReplicaRegistered() const;
     static std::pair<String, String> parseFullReplicaName(const String & name);
 
     const String & getZooKeeperName() const { return zookeeper_name; }

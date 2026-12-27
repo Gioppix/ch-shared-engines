@@ -288,6 +288,17 @@ for replica in 1 2; do
 done
 expect TABLE_IS_READ_ONLY "was recovered in another Keeper" "INSERT INTO t_1 VALUES (13)"
 
+echo "-- a replica whose name was removed does not join it any more"
+for replica in 1 2; do
+    create n $replica 10000
+done
+sql "DETACH TABLE n_2"
+sql "SYSTEM DROP REPLICA '2' FROM TABLE n_1"
+sql "ATTACH TABLE n_2"
+close_generation n
+expect TABLE_IS_READ_ONLY "was recovered in another Keeper" "SYSTEM RESTORE REPLICA n_2"
+sql "SELECT name FROM system.zookeeper WHERE path = '$root/n/members' ORDER BY name"
+
 echo "-- without a statement, the next period finds it"
 close_generation b
 # It can already be refused, if the last look was long ago.

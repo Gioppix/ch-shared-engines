@@ -30,6 +30,7 @@ namespace DB
 class SharedMergeTreeRecovery;
 
 class DiskObjectStorage;
+class SharedMergeTreeGarbageReader;
 using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
 struct ZooKeeperRetriesInfo;
 
@@ -73,6 +74,9 @@ public:
     void startup() override;
     void shutdown(bool is_drop) override;
     void drop() override;
+
+    /// `SYSTEM RESTORE REPLICA`: joins again after the name of this replica was removed.
+    void restoreReplica();
 
     void checkTableCanBeRenamed(const StorageID & new_name) const override;
     void rename(const String & new_path_to_table_data, const StorageID & new_table_id) override;
@@ -153,6 +157,11 @@ public:
 
     void getStatus(ReplicatedTableStatus & res, bool with_zk_fields) override;
     bool isTableReadOnly() const override;
+    /// If an object is missing, the reason depends on the epoch under which this server has the part.
+    void explainReadError(const DataPartPtr & data_part) const override;
+    /// With the present exception. The code is `CORRUPTED_DATA` only if nobody was allowed to delete an object of the part.
+    std::exception_ptr explainMissingObject(const IMergeTreeDataPart & part) const;
+    void reportBrokenPart(DataPartPtr data_part) const override;
     time_t getAbsoluteDelay() const override;
     void getReplicaDelays(time_t & out_absolute_delay, time_t & out_relative_delay) override;
     bool waitForProcessingQueue(UInt64 max_wait_milliseconds, SyncReplicaMode sync_mode, std::unordered_set<String> source_replicas) override;
@@ -170,10 +179,14 @@ public:
         size_t unresolved = 0;
         /// Nothing if the epoch was closed in the meantime.
         std::optional<Int64> log_head;
+        std::optional<SharedMergeTree::LastCleaning> last_cleaning;
         /// Why there is nothing from Keeper. Then the only replica is the one of this server, without its state.
         String exception;
     };
     EpochsStatus getEpochsStatus() const;
+
+    /// For `system.shared_merge_tree_garbage`. Throws if the replica is readonly.
+    std::unique_ptr<SharedMergeTreeGarbageReader> getGarbageReader() const;
 
     /// For `system.virtual_parts`.
     using PartsSnapshot = SharedMergeTreePartsUpdater::Snapshot;
@@ -183,6 +196,7 @@ public:
     /// For `system.asynchronous_metrics`.
     size_t getUnopenedPartsCount() const { return updater->getUnopenedCount(); }
     size_t getUnresolvedAttemptsCount() const { return updater->getUnresolvedCount(); }
+    UInt64 getLogLength() const { return updater->getLogLength(); }
 
     struct RunningJobs
     {
@@ -333,10 +347,19 @@ private:
     void dropPart(const String & part_name, bool detach, ContextPtr query_context) override;
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context) override;
     /// These are in `StorageSharedMergeTreePartitions.cpp`. Without an id all partitions, one after the other.
-    void dropPartitions(const std::optional<String> & partition_id, const ContextPtr & query_context);
-    class PartsRemoval;
-    /// Returns false if it has to begin again with a new block number.
-    bool tryDropPartition(const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, PartsRemoval & removal);
+    void dropPartitions(const std::optional<String> & partition_id, bool detach, const ContextPtr & query_context);
+    class PartitionStatement;
+    /// Both return false if they have to begin again with a new block number.
+    bool tryDropPartition(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool detach, PartitionStatement & statement);
+    /// `new_name` stays empty if another statement has taken the detached part.
+    bool tryAttachPart(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
+    /// The detached parts that a statement names, in the order of their blocks. Throws if one is named that does not exist.
+    using DetachedRecords = VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>>;
+    DetachedRecords selectDetachedParts(const ASTPtr & partition, bool part, bool part_like, const ContextPtr & query_context) const;
+    DetachedPartsInfo getDetachedParts() const override;
+    void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr query_context) override;
     PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;
     void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr query_context) override;
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr query_context) override;

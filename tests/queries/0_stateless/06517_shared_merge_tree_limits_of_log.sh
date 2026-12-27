@@ -109,6 +109,19 @@ wait_for "SELECT count() <= 5 FROM system.zookeeper WHERE path = '$root/slow/log
 sql "SYSTEM DISABLE FAILPOINT smt_load_parts_fail"
 wait_for "SELECT count() == 40 FROM slow_2"
 
+echo "-- SYSTEM RESTORE REPLICA does not wait for that"
+sql "SYSTEM ENABLE FAILPOINT smt_load_parts_fail"
+sql "DETACH TABLE slow_2"
+sql "ATTACH TABLE slow_2"
+sql "INSERT INTO slow_1 SELECT 40 + number FROM numbers(20)"
+wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%too far behind the log%' FROM system.replicas WHERE database = currentDatabase() AND table = 'slow_2'"
+# The name is still there, so this is refused.
+sql "SYSTEM RESTORE REPLICA slow_2" | grep -oE "so there is nothing to restore|\((BAD_ARGUMENTS|TABLE_IS_READ_ONLY)\)" | sort -u
+sql "SYSTEM DROP REPLICA '2' FROM TABLE slow_1"
+sql "SYSTEM DISABLE FAILPOINT smt_load_parts_fail"
+sql "SYSTEM RESTORE REPLICA slow_2"
+sql "SELECT count() FROM slow_2 SETTINGS select_sequential_consistency = 1"
+
 echo "-- a replica is gone: inserts are refused until it is back"
 create gone 1 3 "cleanup_delay_period = 1"
 create gone 2 3 "cleanup_delay_period = 1"
