@@ -1,3 +1,7 @@
 longer	5	5	35
 t_rows	1
 shorter	3	3	0
+longer	6	42
+shorter	2	42
+longer	5	1	['d + toIntervalYear(10)']	1	['d + toIntervalYear(10)']	1
+shorter	0

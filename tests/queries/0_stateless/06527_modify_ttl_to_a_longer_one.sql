@@ -32,3 +32,28 @@ SELECT 'shorter', (SELECT count() FROM t_rows), (SELECT count() FROM t_where), (
 DROP TABLE t_rows;
 DROP TABLE t_where;
 DROP TABLE t_column;
+
+-- The other kinds of TTL, as they were.
+DROP TABLE IF EXISTS t_group_by;
+DROP TABLE IF EXISTS t_parts;
+CREATE TABLE t_group_by (d DateTime, k UInt64, v UInt64) ENGINE = MergeTree ORDER BY k TTL d + INTERVAL 1 DAY GROUP BY k SET v = sum(v);
+CREATE TABLE t_parts (d DateTime, k UInt64) ENGINE = MergeTree ORDER BY k TTL d + INTERVAL 1 DAY, d + INTERVAL 1 DAY RECOMPRESS CODEC(ZSTD(3)), d + INTERVAL 1 DAY TO VOLUME 'default'
+SETTINGS ttl_only_drop_parts = 1;
+SYSTEM STOP TTL MERGES t_group_by;
+SYSTEM STOP TTL MERGES t_parts;
+INSERT INTO t_group_by SELECT now() - INTERVAL 10 DAY, number % 2, 7 FROM numbers(6);
+INSERT INTO t_parts SELECT now() - INTERVAL 10 DAY, number FROM numbers(5);
+
+ALTER TABLE t_group_by MODIFY TTL d + INTERVAL 10 YEAR GROUP BY k SET v = sum(v) SETTINGS mutations_sync = 2;
+SELECT 'longer', count(), sum(v) FROM t_group_by;
+ALTER TABLE t_group_by MODIFY TTL d + INTERVAL 5 DAY GROUP BY k SET v = sum(v) SETTINGS mutations_sync = 2;
+SELECT 'shorter', count(), sum(v) FROM t_group_by;
+
+ALTER TABLE t_parts MODIFY TTL d + INTERVAL 10 YEAR, d + INTERVAL 10 YEAR RECOMPRESS CODEC(ZSTD(3)), d + INTERVAL 10 YEAR TO VOLUME 'default' SETTINGS mutations_sync = 2;
+SELECT 'longer', rows, delete_ttl_info_max > now(), recompression_ttl_info.expression, recompression_ttl_info.max[1] > now(), move_ttl_info.expression, move_ttl_info.max[1] > now()
+FROM system.parts WHERE database = currentDatabase() AND table = 't_parts' AND active;
+ALTER TABLE t_parts MODIFY TTL d + INTERVAL 5 DAY SETTINGS mutations_sync = 2;
+SELECT 'shorter', count() FROM t_parts;
+
+DROP TABLE t_group_by;
+DROP TABLE t_parts;
