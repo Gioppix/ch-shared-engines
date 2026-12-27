@@ -17,6 +17,7 @@
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/MemoryTracker.h>
 #include <Common/ProfileEvents.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -387,6 +388,8 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
         Int64 max_block = 0;
         UInt32 max_level = 0;
         Int32 metadata_version = 0;
+        /// The parts that the jobs of that moment make. These merges can have begun before rows expired that have expired by now.
+        UnorderedSetWithMemoryTracking<String> targets;
     };
     std::optional<FirstLook> first;
 
@@ -402,6 +405,11 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
             return std::unexpected(SelectMergeFailure{SelectMergeFailure::Reason::CANNOT_SELECT, std::move(reason)});
         };
 
+        /// They are still those of the last look.
+        is_busy = false;
+        is_done = false;
+        needs_slot = false;
+
         if (options.deduplicate
             && (candidates.metadata_snapshot->getColumns() != options.deduplicate_metadata_snapshot->getColumns()
                 || candidates.metadata_snapshot->getProjections() != options.deduplicate_metadata_snapshot->getProjections()))
@@ -410,6 +418,8 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
         auto snapshot = candidates.snapshot;
         if (options.final)
         {
+            /// Without any insert so far, there is none.
+            const auto * partition = candidates.predicate->tryGetPartition(partition_id);
             if (!first)
             {
                 first.emplace();
@@ -419,6 +429,9 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
                     first->max_block = std::max(first->max_block, part.info.max_block);
                     first->max_level = std::max(first->max_level, part.info.level);
                 }
+                if (partition)
+                    for (const auto & listed : partition->jobs)
+                        first->targets.insert(listed.job.target);
             }
 
             auto old_parts = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>();
@@ -429,16 +442,16 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
             snapshot = old_parts;
 
             /// Only a merge raises the level. So somebody else has merged all of these parts in the meantime, for example the same
-            /// query on another replica. The log does not say whether that was with `DEDUPLICATE` or `CLEANUP`.
+            /// query on another replica. The log does not say whether that was with `DEDUPLICATE` or `CLEANUP`. A merge decides at its
+            /// beginning which rows have expired, so with a TTL it must not have begun before the query.
             is_done = !options.deduplicate && !options.cleanup && snapshot->parts.size() == 1
                 && snapshot->parts.front().info.level > first->max_level
-                && snapshot->parts.front().record->metadata_version >= first->metadata_version;
+                && snapshot->parts.front().record->metadata_version >= first->metadata_version
+                && !(candidates.metadata_snapshot->hasAnyTTL() && first->targets.contains(snapshot->parts.front().record->name));
             if (is_done)
                 return cannot_select(PreformattedMessage::create("Another merge has merged the partition"));
 
             position = snapshot->position;
-            /// A partition without any insert so far has nothing to wait for.
-            const auto * partition = candidates.predicate->tryGetPartition(partition_id);
             is_busy = partition
                 && (std::ranges::any_of(snapshot->parts, [](const auto & part) { return !part.part; })
                     || std::ranges::any_of(partition->committing_blocks, [&](const auto & block) { return block.number <= first->max_block; })

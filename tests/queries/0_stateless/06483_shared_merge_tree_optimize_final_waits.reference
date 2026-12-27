@@ -11,3 +11,6 @@ stopped
 QUERY_WAS_CANCELLED
 3_0_1_1	20
 merges	1
+-- some rows have expired since the other merge began, so there is another one
+4_0_1_2	10
+merges	2
