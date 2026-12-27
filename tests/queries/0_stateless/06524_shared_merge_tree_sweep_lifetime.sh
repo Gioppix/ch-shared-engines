@@ -27,7 +27,7 @@ function wait_for()
     echo "timeout: $1"
 }
 
-# Without new entries of the log, the sweeps end after 7 periods.
+# Without new entries of the log, the sweeps end some time later.
 function keep_sweeping()
 {
     sql "INSERT INTO $1 VALUES (1000)"
