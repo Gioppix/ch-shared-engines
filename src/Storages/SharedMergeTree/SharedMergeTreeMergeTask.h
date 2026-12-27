@@ -13,6 +13,7 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <span>
 
 
 namespace DB
@@ -79,6 +80,8 @@ public:
     void stop() noexcept;
     bool hasInput(const String & uid) const;
     bool hasMutation(const String & id) const;
+    /// Empty for a merge.
+    std::span<const String> getMutationIDs() const;
     bool isCommitted() const { return committed_entry.has_value(); }
     /// Whether it was wrong to select it. A merge that was stopped has not failed.
     bool hasFailed() const { return has_failed; }

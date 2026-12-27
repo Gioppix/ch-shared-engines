@@ -57,6 +57,11 @@ function run()
     sql "ALTER TABLE ${t}1 UPDATE v = rand() WHERE 1" | grep -o -m1 'BAD_ARGUMENTS'
     sql "ALTER TABLE ${t}1 DELETE WHERE k IN (SELECT 1)" | grep -o -m1 'BAD_ARGUMENTS'
 
+    echo "-- affected rows"
+    # Each part is mutated once, and the replica that has done it counts its rows. `DETACH` forgets them.
+    sql "SELECT groupArray(rows) FROM (SELECT sum(affected_rows) AS rows FROM system.mutations
+        WHERE database = currentDatabase() AND table IN ('${t}1', '${t}2') GROUP BY mutation_id, command ORDER BY mutation_id, command)"
+
     echo "-- a new process and a merge read the results"
     sql "INSERT INTO ${t}2 SELECT 1, 1000, 1000, 'new'"
     sql "DETACH TABLE ${t}2"

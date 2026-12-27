@@ -66,6 +66,7 @@ constexpr UInt64 max_log_length_for_small_files = 10'000;
 constexpr size_t max_opening_threads = 32;
 constexpr size_t max_retry_ms = 10'000;
 constexpr time_t position_period_seconds = 10;
+constexpr size_t pinned_position_period_ms = 100;
 /// How often a waiting query looks whether it was cancelled.
 constexpr auto cancellation_period = std::chrono::milliseconds(100);
 
@@ -638,6 +639,7 @@ void SharedMergeTreePartsUpdater::run()
         tryLogCurrentException(log, "Cannot write the position");
         is_published_known = false;
         next_position_write = time(nullptr) + position_period_seconds;
+        awaited_position = -1;
         task->scheduleAfter(1000 * position_period_seconds, /*overwrite=*/ false);
     }
 }
@@ -679,7 +681,7 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
         for (const auto & id : entry.forget_mutations)
             new_mutations->forget(id);
         /// As after an `ALTER`.
-        next_position_write = 0;
+        awaited_position = number;
     }
 
     LOG_TRACE(log, "Applying the log entry {} of the type '{}' from the replica {}: {} parts are added, {} are removed",
@@ -695,7 +697,7 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
         }
         storage.applySchema({*entry.metadata, *entry.columns, *entry.metadata_version}, /*is_new=*/ true);
         /// A statement can wait until all replicas have applied it.
-        next_position_write = 0;
+        awaited_position = number;
     }
     change(std::move(added), removed, std::move(new_mutations), {number, entry.id});
     /// Nothing can fail between these two, so no running merge misses that its sources are gone.
@@ -706,6 +708,7 @@ void SharedMergeTreePartsUpdater::change(
     TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, SharedMergeTreeMutationsPtr new_mutations,
     EntryID last_entry)
 {
+    const bool is_removal = new_mutations || !removed.empty();
     VectorWithMemoryTracking<TrackedPartPtr> unopened;
     /// The parts that this server has written, and the same ones for the storage.
     VectorWithMemoryTracking<TrackedPartPtr> local;
@@ -775,6 +778,8 @@ void SharedMergeTreePartsUpdater::change(
             mutations.swap(new_mutations);
         }
         position = last_entry.number;
+        if (is_removal)
+            last_removal = last_entry.number;
         last_applied_id = std::move(last_entry.id);
     }
 
@@ -898,6 +903,7 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::getSnapshot()
     auto lock = storage.readLockParts();
     std::lock_guard opening_lock(opening_mutex);
     res.position = position;
+    res.last_removal = last_removal;
     res.mutations = getMutations();
     res.parts.reserve(parts.size());
     for (const auto & [info, part] : parts)
@@ -1109,6 +1115,14 @@ void SharedMergeTreePartsUpdater::schedulePositionWrite()
     task->schedule();
 }
 
+void SharedMergeTreePartsUpdater::publishPosition(Int64 entry)
+{
+    Int64 current = awaited_position;
+    while (current < entry && !awaited_position.compare_exchange_weak(current, entry))
+        ;
+    task->schedule();
+}
+
 SharedMergeTreePartsUpdater::Floor SharedMergeTreePartsUpdater::pinFloor()
 {
     std::lock_guard lock(floors->mutex);
@@ -1149,7 +1163,7 @@ void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
 
     /// Before anything else: after each entry, the rest would look at all removed parts that are still in use, which can be thousands.
     const time_t now = time(nullptr);
-    if (now < next_position_write)
+    if (now < next_position_write && published.applied >= awaited_position)
     {
         task->scheduleAfter(1000 * (next_position_write - now), /*overwrite=*/ false);
         return;
@@ -1174,6 +1188,9 @@ void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
     /// Nobody wakes this task when the last query ends that reads a removed part.
     if (has_removed_parts || !removed_parts_in_use.empty())
         task->scheduleAfter(1000 * position_period_seconds, /*overwrite=*/ false);
+    /// A commit of this server can still hold the floor, although its entry was applied already.
+    if (record.applied < awaited_position)
+        task->scheduleAfter(pinned_position_period_ms);
     if (is_published_known && record.applied == published.applied && record.in_use == published.in_use
         && !current.attempts->isWorthPublishing(published.resolved))
         return;
