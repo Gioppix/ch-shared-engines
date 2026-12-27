@@ -100,9 +100,11 @@ def test_only_replica_of_a_shard_restarts_before_reporting():
         wait_for(node1, reports + " LIMIT 1", "s1|1\n")
         node2.query("INSERT INTO two_shards.t VALUES (2)")
         node2.stop_clickhouse(kill=True)
-        assert node1.query(reports) == "s1|1\n"
-        assert not truncate.done()
-        node2.start_clickhouse()
+        try:
+            assert node1.query(reports) == "s1|1\n"
+            assert not truncate.done()
+        finally:
+            node2.start_clickhouse()
         truncate.result()
 
     assert node1.query(reports) == "s1|1\ns2|2\n"
