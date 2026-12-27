@@ -25,4 +25,9 @@ String getReplicatedDatabaseZooKeeperPath(const DatabasePtr & database)
     return assert_cast<const DatabaseReplicated *>(database.get())->getZooKeeperPath();
 }
 
+bool isReplicatedDatabaseReplicaRegistered(const DatabasePtr & database)
+{
+    return assert_cast<const DatabaseReplicated *>(database.get())->isReplicaRegistered();
+}
+
 }

@@ -101,7 +101,9 @@ An open epoch gives a lower bound on token creation. An individual closure gives
 
 A token proves that its insert was committed. Its block must therefore lie in the range of a live part or in a current void range, otherwise the part was lost. This needs no log entry, so it also covers trimmed history. It does not apply if a merge can have left no rows: with a TTL, in a `CollapsingMergeTree`, `VersionedCollapsingMergeTree` or `SummingMergeTree`, with an `is_deleted` column, or with patch partitions. If the audit does not know the engine or a line of the schema, it stops as incomplete, because the check would otherwise be off without a sign. An earlier schema or a mutation can explain it too, so `metadata` and `mutations` must never have been written after the creation of the table. A later merge can span the hole, and then the audit does not see the loss.
 
-A replica removes old tokens under the lease `T/cleaner`, also in an idle table. So tokens and the lease can disappear while the checker reads, and another replica can take the lease. New tokens are a change like any other. If the lease exists at the end, it must be ephemeral and name an open or closed epoch.
+A replica removes old tokens under the lease `T/cleaner`, also in an idle table. So tokens and the lease can disappear while the checker reads, and another replica can take the lease. New tokens are a change like any other. If the lease exists at the end, it must be ephemeral and name an open or closed epoch. Whoever deletes the objects of a dropped table holds `<root>/dropped_tables/<incarnation>/cleaner`. That node must be ephemeral too, and it is the only child that a dropped incarnation can have. The checker does not read its content.
+
+`T/last_cleaning` says how the last round of a cleaner has ended, and with `swept` and `sweep error` the same for the last sweep of objects without an owner. The checker verifies only the format. Whether a sweep has done its work shows in the objects.
 
 ## Scope
 

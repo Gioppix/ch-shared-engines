@@ -203,6 +203,7 @@ private:
 
     /// Counts the codec of every compressed block in the resolved `.bin` (reads the data file).
     Map walkBin(const MergeTreeDataPartPtr & part, const String & filename)
+    try
     {
         auto read_buffer = part->getDataPartStorage().readFile(filename + ".bin", read_settings, std::nullopt);
         std::map<String, UInt64> counts;
@@ -214,6 +215,11 @@ private:
             ++counts[getCodecFamilyChain(codec)];
         }
         return codecCountsToField(counts);
+    }
+    catch (...)
+    {
+        part->storage.explainReadError(part);
+        throw;
     }
 
     SharedHeader header;

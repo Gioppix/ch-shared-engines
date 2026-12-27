@@ -327,6 +327,7 @@ check None 0 'Model checking completed. No error has been found.'
 check OnlyOnTraffic 13 'Temporal property I18 was violated'
 check OneWrite 13 'Temporal property I18 was violated'
 check NoRestart 13 'Temporal property I18 was violated'
+check NoLifetime 13 'Temporal property I18 was violated'
 
 model=Drain
 check None 0 'Model checking completed. No error has been found.'

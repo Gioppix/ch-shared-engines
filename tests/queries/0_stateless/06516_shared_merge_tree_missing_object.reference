@@ -1,0 +1,36 @@
+-- the epoch is open: the data, the primary key, a skip index on its own and with the data, statistics
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+-- others that load the primary key: FINAL, the smallest key, reading in order
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+-- CHECK TABLE reports the part
+1_0_0_1	0
+(CORRUPTED_DATA)
+-- the table functions that read files of the parts
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+-- Keeper does not answer
+(KEEPER_EXCEPTION)
+-- the part is opened, and at first even the explanation fails
+Injected failure while a missing object is explained
+(CORRUPTED_DATA)
+-- the part is neither removed nor called broken: with the object, it can be read again
+499500
+-- the epoch was closed during the query, and the server has not noticed it
+(TABLE_IS_READ_ONLY)
+(ABORTED)
+-- the replica has joined again during the query, and the part was dropped before that
+(TABLE_IS_READ_ONLY)
+1000
+-- CHECK TABLE and a missing object of a projection
+all_0_0_0	0
+(BROKEN_PROJECTION)
+(ABORTED)
+all_0_0_0	1

@@ -69,6 +69,9 @@ public:
     /// Returns nullptr also if nothing was ever inserted into the partition.
     const SharedMergeTreeJobs::PartitionState * tryGetPartition(const String & partition) const;
 
+    /// Whether the part was there when the predicate began to read. A newer one cannot be merged, but the next predicate allows it.
+    bool isKnownFromBefore(const MergeTreePartInfo & info) const { return !before.getContainingPart(info).empty(); }
+
     /// The parts that candidates have to be taken from.
     const ActiveDataPartSet & getLiveParts() const { return now.getLiveParts(); }
 
