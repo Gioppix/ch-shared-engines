@@ -26,17 +26,6 @@ function create()
     sql "INSERT INTO $1 SELECT now() - INTERVAL 10 DAY, number, 'value' FROM numbers(5) SETTINGS optimize_on_insert = 0"
 }
 
-function wait_until_empty()
-{
-    sql "SYSTEM START TTL MERGES $1"
-    for _ in {1..300}
-    do
-        [ "$(sql "SELECT count() FROM $1")" = 0 ] && break
-        sleep 0.2
-    done
-    echo "$1: $(sql "SELECT count() FROM $1")"
-}
-
 echo "-- the rows expire after the change of a column"
 create added "50 YEAR"
 sql "ALTER TABLE added ADD COLUMN n String TTL d + INTERVAL 50 YEAR"
@@ -48,7 +37,14 @@ create without_column "50 YEAR"
 sql "ALTER TABLE without_column DROP COLUMN s"
 create renamed "50 YEAR"
 sql "ALTER TABLE renamed RENAME COLUMN s TO r"
-for table in added modified removed without_column renamed; do wait_until_empty $table; done
+tables="added modified removed without_column renamed"
+for table in $tables; do sql "SYSTEM START TTL MERGES $table"; done
+for _ in {1..300}
+do
+    [ "$(sql "SELECT count() FROM merge(currentDatabase(), '^(${tables// /|})$')")" = 0 ] && break
+    sleep 0.2
+done
+for table in $tables; do echo "$table: $(sql "SELECT count() FROM $table")"; done
 
 echo "-- old times of a column clear nothing, and old times of the rows delete nothing"
 create longer_column "1 DAY"
