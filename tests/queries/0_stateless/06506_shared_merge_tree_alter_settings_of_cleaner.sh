@@ -23,7 +23,7 @@ function tokens()
 
 sql "CREATE TABLE r (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k
     SETTINGS storage_policy = 's3_cache', replicated_deduplication_window = 3, replicated_deduplication_window_seconds = 1000000,
-        cleanup_delay_period = 1000000"
+        cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000"
 for i in {1..5}; do sql "INSERT INTO r VALUES ($i)"; done
 tokens
 

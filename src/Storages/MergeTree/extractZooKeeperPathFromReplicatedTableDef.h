@@ -22,7 +22,9 @@ std::optional<String> extractZooKeeperPathFromReplicatedTableDef(const ASTCreate
 /// Resolves the path, the replica name and the Keeper name of a Replicated*MergeTree table from its `CREATE TABLE`
 /// query the same way creating the storage with strictness `mode` does, without creating it.
 /// Returns std::nullopt if the query doesn't describe a Replicated table; throws if its arguments can't be evaluated.
+/// With `other_replica` the result is the one of another server.
 std::optional<TableZnodeInfo> extractZnodeInfoFromReplicatedTableDef(
-    const ASTCreateQuery & create_query, const StorageID & table_id, LoadingStrictnessLevel mode, const ContextPtr & local_context);
+    const ASTCreateQuery & create_query, const StorageID & table_id, LoadingStrictnessLevel mode, const ContextPtr & local_context,
+    const std::optional<TableZnodeInfo::ReplicaMacros> & other_replica = {});
 
 }
