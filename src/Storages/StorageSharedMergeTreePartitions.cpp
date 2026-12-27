@@ -514,11 +514,10 @@ bool StorageSharedMergeTree::tryAttachPart(
 {
     new_name.clear();
     updater->waitForHead(joined, [&] { statement.checkCancelled(); });
-    const auto detached_parts = updater->getDetachedParts();
-    const auto it = detached_parts.find(detached_uid);
-    if (it == detached_parts.end())
+    const auto detached_record = updater->tryGetDetachedPart(detached_uid);
+    if (!detached_record)
         return true;
-    const auto & detached = *it->second;
+    const auto & detached = *detached_record;
 
     PartitionStatement::NewParts new_parts;
     auto & [attempt, part] = new_parts.emplace_back(statement.startClone(joined), nullptr);
