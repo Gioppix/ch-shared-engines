@@ -69,7 +69,8 @@ for layout in "" "$wide"; do
         sql "ALTER TABLE ${table}_1 $next SETTINGS mutations_sync = 0"
         sql "SELECT 'on the fly', p, count(), sum(c), sum(d) FROM ${table}_1 GROUP BY p ORDER BY p SETTINGS apply_mutations_on_fly = 1"
         for i in 1 2; do sql "SYSTEM START MERGES ${table}_$i"; done
-        sql "ALTER TABLE ${table}_1 DELETE WHERE 0"
+        # Waits for the two before. `WHERE 0` would affect no partition, and then there is nothing to wait for.
+        sql "ALTER TABLE ${table}_1 DELETE WHERE k = 100"
         sql "SELECT 'done', p, count(), sum(c), sum(d) FROM ${table}_2 GROUP BY p ORDER BY p"
     done
 done
@@ -80,7 +81,7 @@ for i in 1 2; do sql "SYSTEM STOP MERGES indexed_$i"; done
 sql "ALTER TABLE indexed_1 CLEAR INDEX i IN PARTITION 1 SETTINGS alter_sync = 0"
 sql "ALTER TABLE indexed_1 MATERIALIZE INDEX i SETTINGS mutations_sync = 0"
 for i in 1 2; do sql "SYSTEM START MERGES indexed_$i"; done
-sql "ALTER TABLE indexed_1 DELETE WHERE 0"
+sql "ALTER TABLE indexed_1 DELETE WHERE k = 100"
 sql "SELECT partition, secondary_indices_uncompressed_bytes > 0 FROM system.parts WHERE database = currentDatabase() AND table = 'indexed_1' AND active ORDER BY partition"
 
 echo "-- an UPDATE of the column is faster"
