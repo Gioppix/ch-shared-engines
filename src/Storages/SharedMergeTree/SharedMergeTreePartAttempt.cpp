@@ -425,10 +425,15 @@ void SharedMergeTreePartAttempt::checkPart(IMergeTreeDataPart & part) const
                 name, part.name, id_string);
     };
     check("columns.txt", files["columns.txt"] == part.getColumns().toString());
-    check("checksums.txt",
-        MergeTreeDataPartChecksums::deserializeFrom(files["checksums.txt"]).getTotalChecksumHex() == part.checksums.getTotalChecksumHex());
-    if (const auto it = files.find(IMergeTreeDataPart::COLUMNS_SUBSTREAMS_FILE_NAME); it != files.end())
-        check(it->first, it->second == part.getColumnsSubstreams().toString());
+    /// With the sizes: a reader compares them with the files. The total checksum does not contain them.
+    check("checksums.txt", files["checksums.txt"] == part.checksums.getSerializedString());
+
+    const auto & substreams = part.getColumnsSubstreams();
+    const auto it = files.find(IMergeTreeDataPart::COLUMNS_SUBSTREAMS_FILE_NAME);
+    /// Then no server can open the part without the file.
+    const bool needs_substreams = !substreams.empty()
+        || (part.getType() == MergeTreeDataPartType::Compact && part.index_granularity_info.mark_type.with_substreams);
+    check(IMergeTreeDataPart::COLUMNS_SUBSTREAMS_FILE_NAME, it == files.end() ? !needs_substreams : it->second == substreams.toString());
 }
 
 void SharedMergeTreePartAttempt::writeManifest(const Manifest & manifest, PartRecord & record)
