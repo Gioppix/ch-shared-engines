@@ -70,9 +70,9 @@ sql "SELECT x = 'path: $root/a' FROM s3('$prefix/recovery_index/*/$incarnation',
 sql "DETACH TABLE a_1; ATTACH TABLE a_1"
 sql "DROP TABLE a_1 SYNC"
 last=$(sql "SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$root/a/log'")
-echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end")"
+echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 sql "DROP TABLE a_2 SYNC"
-echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end")"
+echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 [[ "$last" -gt 0 ]] || echo "the log has no entries"
 read_object "recovery/$incarnation/delta-*" | grep -xF "to: $last" | sed "s/$last/the last entry before the drop/"
 read_object "recovery/$incarnation/end" | grep "decision"
@@ -86,12 +86,12 @@ sql "SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_end"
 sql "DROP TABLE b_1 SYNC" &
 wait_for "SELECT count() FROM system.zookeeper WHERE path = '$root/b' AND name LIKE 'dropping-%'"
 create b 2 | grep -oF "Injected failure before the end of the dropped table" | head -n 1
-echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end")"
+echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/b' AND name LIKE 'dropping-%'"
 sql "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_end"
 create b 2
 wait
-echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end")"
+echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 sql "SELECT count(), sum(is_readonly) FROM system.replicas WHERE database = currentDatabase()"
 sql "DROP TABLE b_2 SYNC"
 
