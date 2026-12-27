@@ -113,8 +113,9 @@ function epochs()
 {
     sql "SELECT count() FROM system.zookeeper WHERE path = '$path/epochs'"
 }
+# One thread writes the archive, so all parts wait for the first file, which is the definition of the table.
 sql "SYSTEM ENABLE FAILPOINT backup_pause_before_writing_file"
-sql "BACKUP TABLE r1 TO $(backup detached)" > "$CLICKHOUSE_TMP/$CLICKHOUSE_TEST_UNIQUE_NAME.log" &
+sql "BACKUP TABLE r1 TO $(backup detached.zip)" > "$CLICKHOUSE_TMP/$CLICKHOUSE_TEST_UNIQUE_NAME.log" &
 sql "SYSTEM WAIT FAILPOINT backup_pause_before_writing_file PAUSE"
 echo "epochs: $(epochs)"
 sql "DETACH TABLE r1"
@@ -125,7 +126,7 @@ wait
 status < "$CLICKHOUSE_TMP/$CLICKHOUSE_TEST_UNIQUE_NAME.log"
 rm "$CLICKHOUSE_TMP/$CLICKHOUSE_TEST_UNIQUE_NAME.log"
 sql "ATTACH TABLE r1"
-sql "RESTORE TABLE r1 AS m5 FROM $(backup detached) SETTINGS allow_different_table_def = 1" | status
+sql "RESTORE TABLE r1 AS m5 FROM $(backup detached.zip) SETTINGS allow_different_table_def = 1" | status
 rows m5
 
 echo "-- the definition does not lead back to the living table"
