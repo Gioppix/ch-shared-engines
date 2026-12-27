@@ -231,6 +231,7 @@ class ZooKeeperMetadataTransaction
     String zookeeper_path;
     bool is_initial_query;
     String task_path;
+    String active_node_path;
     Coordination::Requests ops;
 
     using FinalizerCallback = std::function<void()>;
@@ -243,11 +244,14 @@ class ZooKeeperMetadataTransaction
     bool is_create_or_replace_query = false;
 
 public:
-    ZooKeeperMetadataTransaction(const ZooKeeperPtr & current_zookeeper_, const String & zookeeper_path_, bool is_initial_query_, const String & task_path_)
+    ZooKeeperMetadataTransaction(
+        const ZooKeeperPtr & current_zookeeper_, const String & zookeeper_path_, bool is_initial_query_, const String & task_path_,
+        const String & active_node_path_ = {})
     : current_zookeeper(current_zookeeper_)
     , zookeeper_path(zookeeper_path_)
     , is_initial_query(is_initial_query_)
     , task_path(task_path_)
+    , active_node_path(active_node_path_)
     {
     }
 
@@ -258,6 +262,9 @@ public:
     String getDatabaseZooKeeperPath() const { return zookeeper_path; }
 
     String getTaskZooKeeperPath() const { return task_path; }
+
+    /// As long as this ephemeral node exists, no other replica executes the task. Empty if there is no task.
+    String getActiveNodePath() const { return active_node_path; }
 
     ZooKeeperPtr getZooKeeper() const { return current_zookeeper; }
 

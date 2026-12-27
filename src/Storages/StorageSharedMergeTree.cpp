@@ -18,6 +18,7 @@
 #include <IO/WriteHelpers.h>
 #include <IO/WriteSettings.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DDLTask.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Interpreters/PartLog.h>
@@ -1092,6 +1093,8 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
             .build();
         part->setUniqueName(directory_name);
         part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
+        /// A part that was copied from another table still contains the version of that one, which means nothing here.
+        part->setMetadataVersion(record.metadata_version);
         part->modification_time = record.created;
         part->version->loadAndUpdateMetadata();
 
@@ -1164,10 +1167,17 @@ void StorageSharedMergeTree::checkAlterPartitionIsPossible(
 {
     for (const auto & command : commands)
     {
+        const bool is_move_to_table = command.type == PartitionCommand::MOVE_PARTITION
+            && command.move_destination_type == PartitionCommand::MoveDestinationType::TABLE;
         if (command.type != PartitionCommand::DROP_PARTITION && command.type != PartitionCommand::ATTACH_PARTITION
-            && command.type != PartitionCommand::DROP_DETACHED_PARTITION)
+            && command.type != PartitionCommand::DROP_DETACHED_PARTITION && command.type != PartitionCommand::REPLACE_PARTITION
+            && !is_move_to_table)
             throwNotImplemented(command.typeToString());
     }
+    /// Only one commit can finish the entry of the database. If the server died before it, another replica would execute all commands again.
+    if (commands.size() > 1 && query_context->getZooKeeperMetadataTransaction())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "Several commands for partitions in one ALTER are not supported in a Replicated database. Use one ALTER for each of them");
     MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, query_context);
 }
 
@@ -1321,16 +1331,6 @@ CursorPromotersMap StorageSharedMergeTree::buildPromoters()
 void StorageSharedMergeTree::dropPartsNoWaitNoThrow(const Strings &)
 {
     LOG_ERROR(log, "{} does not support the removal of parts yet, so nothing is removed", getName());
-}
-
-void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr &, const ASTPtr &, bool, ContextPtr)
-{
-    throwNotImplemented("REPLACE PARTITION");
-}
-
-void StorageSharedMergeTree::movePartitionToTable(const StoragePtr &, const ASTPtr &, ContextPtr)
-{
-    throwNotImplemented("MOVE PARTITION");
 }
 
 void StorageSharedMergeTree::attachRestoredParts(MutableDataPartsVector &&, const ContextPtr &, const std::optional<ZooKeeperRetriesInfo> &)

@@ -5,9 +5,11 @@ It works as long as the entry of the statement is in the log of the table and it
 deletion on all servers, see "Stopping and undoing a deletion" in `src/Storages/SharedMergeTree/ARCHITECTURE.md`.
 
 It changes nothing in Keeper or in the object storage. It writes one directory for each part. Move these to `detached` of a new
-`MergeTree` table with the same columns, sorting key and partition key, but without projections, and attach them. The table can be one
-of `clickhouse-local --path DIR`, so that no server is needed. The test `06503_shared_merge_tree_restore_dropped_partition` goes
-through all steps.
+`MergeTree` table with the same columns, sorting key, partition key and TTL, but without projections, and attach them. The table can be one
+of `clickhouse-local --path DIR`, so that no server is needed. Then move the directory of this table to `user_files` of a
+server that has the `SharedMergeTree` table. There, `ATTACH TABLE m FROM 'DIR' (...) ENGINE = MergeTree ...` and
+`ALTER TABLE t ATTACH PARTITION ... FROM m` bring the rows back without writing into the materialized views again. The test
+`06539_shared_merge_tree_restore_with_attach_from` goes through all steps.
 
     restore_dropped_parts.py --path /clickhouse/tables/t --list
     restore_dropped_parts.py --path /clickhouse/tables/t --entry log-0000000042 --output parts \\

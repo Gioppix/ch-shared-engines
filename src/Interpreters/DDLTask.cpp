@@ -864,7 +864,8 @@ ContextMutablePtr DatabaseReplicatedTask::makeQueryContext(ContextPtr from_conte
     if (entry.parent_table_uuid)
         query_context->setParentTable(*entry.parent_table_uuid);
 
-    auto txn = std::make_shared<ZooKeeperMetadataTransaction>(zookeeper, database->zookeeper_path, is_initial_query, entry_path);
+    auto txn = std::make_shared<ZooKeeperMetadataTransaction>(
+        zookeeper, database->zookeeper_path, is_initial_query, entry_path, getActiveNodePath());
     query_context->initZooKeeperMetadataTransaction(txn);
 
     if (is_initial_query)
