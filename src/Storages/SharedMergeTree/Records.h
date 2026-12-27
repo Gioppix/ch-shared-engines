@@ -124,6 +124,13 @@ struct Active
     Extensions extensions;
 };
 
+/// The lease on cleaning.
+struct Cleaner
+{
+    String epoch;
+    Extensions extensions;
+};
+
 struct ClosedEpochs
 {
     VectorWithMemoryTracking<String> epochs;
@@ -169,7 +176,7 @@ struct BlockNumbers
 struct Mutations
 {
     UInt64 next = 0;
-    /// The metadata version of the last `ALTER` that had a mutation. Missing before the first one.
+    /// The metadata version of the last `ALTER` that had a mutation. Missing before the first one, never removed or lowered after it.
     std::optional<Int32> altered{};
     Extensions extensions;
 };

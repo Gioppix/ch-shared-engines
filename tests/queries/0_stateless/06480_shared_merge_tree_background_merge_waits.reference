@@ -2,8 +2,14 @@
 0
 r1	10	55
 r2	10	55
--- there is no session for a long time, so the merge ends without a result. Later the table finds out what has happened
+-- there is no session for a long time, so the merge ends without a result. Its request was lost
 readonly	1
+in the log	0
+r1	10	55
+r2	10	55
+-- the same, but only the reply was lost, and the table finds the new part later
+readonly	1
+in the log	1
 r1	10	55
 r2	10	55
 -- many merges end while there is no session. Half of the threads may wait, and the other merges give up at once

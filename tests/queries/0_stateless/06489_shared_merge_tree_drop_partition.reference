@@ -1,0 +1,42 @@
+-- one partition
+2	1	10
+-- the same rows can be inserted again, but not twice
+1	1	1
+2	1	10
+-- one part
+NO_SUCH_DATA_PART
+1	1	1
+2	1	10
+1	0	1
+2	0	0
+-- not yet
+NOT_IMPLEMENTED
+NOT_IMPLEMENTED
+1	1	1
+2	1	10
+-- a partition that never existed
+0
+-- an insert that has begun before is not lost. It takes a new block number, which is no error of Keeper
+1	1	100
+2	1	10
+-- two drops at the same time
+0
+-- a merge that is committed first
+2	1	10
+-- a very large partition needs several entries
+2	1	10
+2
+2
+1
+1	0	13
+2	0	0
+4	0	4
+-- the session changes while the statement reads the log, and it goes on in the next one
+2	1	10
+-- everything
+5	1	1
+6	1	1
+0
+-- the tables stay, so that the audit finds the record of each object that was dropped
+1	1	600
+5	1	1

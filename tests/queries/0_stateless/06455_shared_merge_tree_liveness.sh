@@ -148,6 +148,8 @@ wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDa
 sql "INSERT INTO t VALUES (1)"
 
 echo "-- also for a new epoch if it did not get the reply that creates it"
+# The failpoints below work for all tables of the server, and the ones of other tests have to join again, too.
+wait_for "SELECT count() = 0 FROM system.replicas WHERE zookeeper_exception LIKE '%for lack of memory%' OR zookeeper_exception LIKE '%has expired%'"
 sql "DETACH TABLE t"
 sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
 sql "SYSTEM ENABLE FAILPOINT smt_join_lose_reply"
@@ -181,11 +183,17 @@ sql "SELECT table, is_readonly, countSubstrings(zookeeper_exception, 'cannot tel
     FROM system.replicas WHERE database = currentDatabase() AND table != 't' ORDER BY table"
 expect TABLE_IS_READ_ONLY "SELECT count() FROM silent"
 for table in drop_silent drop_returned; do sql "DROP TABLE $table SYNC" & done
-# It was connected for a moment. Nothing but the version of the parent node shows it.
+# It was connected for a moment. Nothing but the version of the parent node shows it. The replicas do not look while the node is there,
+# because then they would begin to observe again when it is gone, and tell the reason below only for a moment. A replica that is
+# looking just now can still see it, so it needs a valid value.
+value=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/connected/epochs/$(get_epoch connected)' AND name = 'active'")
+[[ -n $value ]] || echo "there is no value"
+sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
 for table in returned drop_returned; do
     active="$path/$table/epochs/$(get_epoch $table)/active"
-    keeper "create '$active' 'returned'; rm '$active'"
+    keeper "create '$active' '$value'; rm '$active'"
 done
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 
 echo "-- a process that is connected, or was in the meantime, keeps the name"
 wait_for "SELECT count() = 2 FROM system.replicas WHERE database = currentDatabase() AND table IN ('returned', 'connected')

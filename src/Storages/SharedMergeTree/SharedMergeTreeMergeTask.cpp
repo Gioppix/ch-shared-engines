@@ -269,7 +269,7 @@ void SharedMergeTreeMergeTask::keepSmallFiles()
     if (std::exchange(keeps_small_files, true))
         return;
     if (const auto part = mutate_task ? mutate_task->getUnfinishedPart() : merge_task->getUnfinishedPart())
-        selected.attempt->keepSmallFiles(*part, *storage.getSettings());
+        selected.attempt->keepSmallFiles(*part, storage.getMaxBytesOfSmallFiles());
 }
 
 void SharedMergeTreeMergeTask::checkRows() const
@@ -402,7 +402,7 @@ std::optional<Int64> SharedMergeTreeMergeTask::send(const LogEntry & entry)
         && std::ranges::contains(*selected.mutation->commands, MutationCommand::MATERIALIZE_TTL, &MutationCommand::type);
     if (drops_all_rows || materializes_ttl || (*merge_list_entry)->is_removing_expired_values.load())
         metadata_version = selected.metadata_snapshot->getMetadataVersion();
-    const auto result = commit->send(entry, storage.updater->pinFloor(), /*extra=*/ {}, /*tokens=*/ nullptr, metadata_version);
+    const auto result = commit->send(entry, storage.updater->pinFloor(), /*extra=*/ {}, /*tokens=*/ nullptr, /*partitions=*/ nullptr, metadata_version);
     if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
         return committed->sequence;
     if (const auto * refused = std::get_if<SharedMergeTreeKeeper::Refused>(&result))

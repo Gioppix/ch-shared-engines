@@ -15,4 +15,9 @@ String getReplicatedDatabaseReplicaName(const DatabasePtr & database)
     return assert_cast<const DatabaseReplicated *>(database.get())->getReplicaName();
 }
 
+String getReplicatedDatabaseZooKeeperName(const DatabasePtr & database)
+{
+    return assert_cast<const DatabaseReplicated *>(database.get())->getZooKeeperName();
+}
+
 }

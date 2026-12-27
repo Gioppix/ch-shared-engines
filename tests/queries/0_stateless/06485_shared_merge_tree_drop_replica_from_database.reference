@@ -1,0 +1,15 @@
+a	['1','2']
+b	['1','2']
+replicated	['1','2']
+-- the processes of the replicas 2 do not come back, and their epochs were not closed
+-- when the first table has waited for long enough, the other one has too. The table of another engine did not wait
+a	['1','2']
+b	['1','2']
+replicated	['1']
+2
+-- each table is still checked on its own: b gives a sign of life
+(TABLE_WAS_NOT_DROPPED)
+a	['1']
+b	['1','2']
+replicated	['1']
+0

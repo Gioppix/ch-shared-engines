@@ -40,3 +40,5 @@ UNFINISHED
 (UPDATE v = v + 4 WHERE 1)	1
 (UPDATE v = v + 5 WHERE 1)	1
 (UPDATE v = v + 6 WHERE 1)	0
+-- a mutation is finished and forgotten while a query has taken its parts already
+1	2

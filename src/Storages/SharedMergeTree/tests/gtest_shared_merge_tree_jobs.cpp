@@ -7,6 +7,7 @@
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <IO/ReadBufferFromString.h>
 #include <IO/WriteBufferFromString.h>
 #include <Storages/MergeTree/Compaction/PartProperties.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeMutationEntry.h>
@@ -292,6 +293,8 @@ protected:
         mutation_entry.create_time = 1;
         mutation_entry.source_replica = "r1";
         mutation_entry.block_numbers = mutation.blockNumbers();
+        ReadBufferFromOwnString command(String("(DELETE WHERE 1)"));
+        mutation_entry.commands.readText(command, /*with_pure_metadata_commands=*/ false);
         WriteBufferFromOwnString text;
         mutation_entry.writeText(text);
 
@@ -687,7 +690,10 @@ TEST_F(SharedMergeTreeJobsTest, MutationWaitsForAnOpenUpdate)
     const auto second_version = mutate();
     /// The rows of an open insert are not in this part.
     EXPECT_EQ(choose(*readForMutations(), part), second_version);
+#ifndef DEBUG_OR_SANITIZER_BUILD
+    /// A logical error ends the process in the other builds.
     EXPECT_THROW(choose(*read(), part), Exception);
+#endif
 
     zk->set(open->fencePath(), serializeCommittingBlockOpToString(CommittingBlock::Op::Update));
     EXPECT_EQ(choose(*readForMutations(), part), first_version);

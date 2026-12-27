@@ -42,7 +42,7 @@ function create()
 {
     sql "CREATE TABLE $1$2 (k UInt64, s String, PROJECTION p (SELECT s, count() GROUP BY s))
         ENGINE = SharedMergeTree('$path/$1', '$2') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', shared_merge_tree_max_bytes_of_small_files_in_log = 0,
+        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_max_bytes_of_small_files_in_log = 0,
             shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_rows_for_full_part_storage = 0, $settings"
 }
 
@@ -81,7 +81,12 @@ function damage()
     done
     sql "ATTACH TABLE ${table}2"
     sql "SELECT '$table', count() FROM ${table}2"
-    sql "SELECT 'damaged copies in the cache', count() $cached AND file_segment_range_begin <= $position"
+    # Another read can have put a good copy into the cache since then, so the byte itself counts.
+    local damaged=0
+    for file in $(sql "SELECT cache_path $cached AND file_segment_range_begin <= $position"); do
+        [[ $(od -An -tx1 -j "$position" -N 1 "$file" 2>/dev/null) == " ff" ]] && damaged=$((damaged + 1))
+    done
+    printf 'damaged copies in the cache\t%s\n' "$damaged"
     sql "SELECT count(), sum(k), uniqExact(s) FROM ${table}2"
     sql "SELECT count() FROM mergeTreeProjection(currentDatabase(), ${table}2, p)"
 }

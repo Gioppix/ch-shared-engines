@@ -271,6 +271,34 @@ TEST(SharedMergeTreeRecords, EpochLiveness)
     }
 }
 
+TEST(SharedMergeTreeRecords, DamageIsNotAnUnknownVersion)
+{
+    auto code = [](const String & text)
+    {
+        try
+        {
+            parseRecord<Format>(text);
+        }
+        catch (const Exception & e)
+        {
+            return e.code();
+        }
+        return 0;
+    };
+    const String text = "format version: 1\nlayout version: 1\n";
+    EXPECT_EQ(code(text), 0);
+    for (const auto * version : {"0", "2", "18446744073709551615"})
+        EXPECT_EQ(code(String("format version: ") + version + "\nlayout version: 1\n"), ErrorCodes::UNKNOWN_FORMAT_VERSION) << version;
+    for (size_t size = 0; size < text.size(); ++size)
+        EXPECT_EQ(code(text.substr(0, size)), ErrorCodes::CORRUPTED_DATA) << size;
+    for (const auto * damaged : {"x", "\n", "format version: 01\n", "format version: \n", "format version: -2\n", "format version: 2x\n",
+            "format version: 18446744073709551616\n", "format version:2\n", "Format version: 2\n"})
+        EXPECT_EQ(code(damaged), ErrorCodes::CORRUPTED_DATA) << damaged;
+    for (const auto * value : {"\\", "\\N", "\\x61", "\\u", "a\\\\\\"})
+        EXPECT_EQ(code(text + "x-test: " + value + "\n"), ErrorCodes::CORRUPTED_DATA) << value;
+    EXPECT_EQ(code(text + "x-test: \\\\N\n"), 0);
+}
+
 TEST(SharedMergeTreeRecords, UnsupportedRecovery)
 {
     const String data = "format version: 1\ngeneration: 0\nstate: off\nposition: 0\n";
@@ -355,6 +383,7 @@ TEST(SharedMergeTreeRecords, InvalidFieldContext)
         EXPECT_LT(e.message().size(), 512);
     }
     expectInvalidRecord(Mutations{10'000'000'000ULL, {}, {}});
+    expectInvalidRecord(Mutations{1, 0, {}});
     auto create = checkFixture<LogEntry>(create_record);
     create.replica = "a/b";
     try
@@ -379,12 +408,18 @@ TEST(SharedMergeTreeRecords, MembershipAndCleaning)
     };
     check(RootID{}, "root id: " + id + "\n", "root id: bad\n");
     check(Active{}, "server: " + id + "\n", "server: bad\n");
+    check(Cleaner{}, "epoch: " + id + "\n", "epoch: bad\n");
     check(ClosedEpochs{}, "epoch: " + id + "\n", "epoch: bad\n");
     check(ClosedEpoch{}, "created: 1\n", "created: -1\n");
     check(Token{}, "name: all_1_1_0\nuid: " + id + "-i1\nblock: 1\n", "name: all_1_1_0\nuid: " + id + "-f1\nblock: 1\n");
     check(BlockNumbers{}, "base: 100\nvoid: 1\t2\n", "base: 100\nvoid: 2\t1\n");
     check(Mutations{}, "next: 9999999999\n", "next: 10000000000\n");
     check(Mutations{}, "next: 1\naltered: 2\n", "next: 1\naltered: 0\n");
+    check(Mutations{}, "next: 1\n", "next: 1\naltered: -1\n");
+    /// A mutation without an `ALTER` writes the record back as it was, except for the next id.
+    auto mutations = parseRecord<Mutations>(header + "next: 1\naltered: 2\n");
+    ++mutations.next;
+    EXPECT_EQ(serializeRecord(mutations), header + "next: 2\naltered: 2\n");
     check(Cleaning{}, "uid: " + id + "-i0\n", "uid: " + id + "-f0\n");
     check(Attempt{}, "type: insert\ncreated: 1\n", "type: other\ncreated: 1\n");
     const auto job = header + "type: mutate\nuid: " + id;
@@ -682,12 +717,14 @@ TEST(SharedMergeTreeRecords, MetadataHashOfSmallFiles)
     const auto packed = serializeRecord(checkFixture<LogEntry>(insert_record));
     auto change = [](String text, std::string_view from, std::string_view to)
     {
+        /// Otherwise it could change another line, for example the epoch.
+        EXPECT_EQ(text.find(from), text.rfind(from)) << from;
         return text.replace(text.find(from), from.size(), to);
     };
     /// One damaged copy must not stop the log, because the part can be opened without it. But nobody writes such an entry.
     EXPECT_NO_THROW(checkFixture<LogEntry>(insert_record).added.front().checkSmallFiles());
     for (const auto & [from, to] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
-             {"cdef\n", "cdeg\n"}, {"cdef\n", "cde\n"}, {"metadata hash: 4", "metadata hash: 5"}})
+             {"\\0cdef\n", "\\0cdeg\n"}, {"\\0cdef\n", "\\0cde\n"}, {"metadata hash: 4", "metadata hash: 5"}})
     {
         const auto damaged = parseRecord<LogEntry>(change(packed, from, to));
         EXPECT_THROW(damaged.added.front().checkSmallFiles(), Exception);
