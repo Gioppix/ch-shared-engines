@@ -49,7 +49,7 @@ function run()
 {
     local t=$1
     echo "-- $t parts"
-    create "$t" "k UInt64, a UInt64, b String, c UInt64, INDEX i a TYPE minmax GRANULARITY 1, PROJECTION p (SELECT b, sum(c) GROUP BY b)" "$2"
+    create "$t" "k UInt64, a UInt64, b String, c UInt64, INDEX i a TYPE minmax GRANULARITY 1, PROJECTION p (SELECT a, sum(k) GROUP BY a)" "$2"
     sql "INSERT INTO ${t}1 SELECT number, number * 2, toString(number % 5), number FROM numbers(100)"
     sql "INSERT INTO ${t}2 SELECT number + 100, number * 2, toString(number % 5), number FROM numbers(100)"
     sql "ALTER TABLE ${t}1 RENAME COLUMN c TO d"
@@ -96,7 +96,7 @@ function insert_and_alter()
     local key=$1
     shift
     sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_commit"
-    sql "INSERT INTO ins1 SELECT * REPLACE ($key AS k) FROM ins1 WHERE k = 1" > "$out" &
+    sql "INSERT INTO ins1 SELECT * REPLACE ($key AS k) FROM (SELECT * FROM ins1 WHERE k = 1)" > "$out" &
     sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_commit PAUSE"
     for statement in "$@"; do sql "$statement"; done
     sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit"

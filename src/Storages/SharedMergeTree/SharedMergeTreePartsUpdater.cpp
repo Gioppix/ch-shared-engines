@@ -175,7 +175,7 @@ SharedMergeTreePartsUpdater::TrackedPartPtr SharedMergeTreePartsUpdater::track(c
 void SharedMergeTreePartsUpdater::checkSupported(Int64 number, const LogEntry & entry)
 {
     /// The codec has checked that only an `alter` entry has a structure.
-    if ((entry.type == "alter" && entry.mutation) || entry.cross || !entry.detached.empty())
+    if (entry.cross || !entry.detached.empty())
         throw Exception(ErrorCodes::NOT_IMPLEMENTED,
             "The log entry {} of the type '{}' was written by a newer version, and this version cannot apply it", number, entry.type);
 }
