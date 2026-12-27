@@ -17,6 +17,8 @@ function disable_failpoints()
         SYSTEM DISABLE FAILPOINT smt_disconnect_like_crash;
         SYSTEM DISABLE FAILPOINT smt_load_parts_fail;
         SYSTEM DISABLE FAILPOINT smt_updater_pause;
+        SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome;
+        SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_after_op;
     "
 }
 trap disable_failpoints EXIT
@@ -67,9 +69,9 @@ function insert_until_refused()
     done
     grep -oE "\([A-Z_]{4,}\)" <<< "$output" | tail -n 1
     grep -oE "Keeper works, but .*" <<< "$output" | head -n 1 | sed -E 's/(\.|: While executing) .*//; s/[0-9]+ entries/N entries/; s/entry [0-9]+ of [0-9]+/entry N of N/'
-    # If it was the replica itself that did not advance.
+    # If it was the replica itself that did not advance: it is so far behind that it joins again.
     sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
-    sql "SYSTEM SYNC REPLICA $table"
+    wait_for "SELECT count() = $i - 1 FROM $table"
     sql "SELECT count() = $i - 1, count() BETWEEN 3 AND 7 FROM $table"
 }
 
@@ -117,12 +119,36 @@ insert_until_refused gone_1
 sql "ATTACH TABLE gone_2"
 insert_until_accepted gone_1
 
-echo "-- the replica that inserts does not advance: it has seen a short log, and only its own commits tell it more"
+echo "-- the replica that inserts does not advance: the log was short when it has read it"
 create stuck 1 3 "cleanup_delay_period = 1"
 sql "SYSTEM SYNC REPLICA stuck_1"
 sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
 insert_until_refused stuck_1
 insert_until_accepted stuck_1
+
+echo "-- the same if the replies of its commits are lost, and for a replica that has not inserted for some time"
+for replica in 1 2; do
+    create lost $replica 3 "cleanup_delay_period = 1"
+done
+for replica in 1 2; do
+    sql "SYSTEM SYNC REPLICA lost_$replica"
+done
+sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
+sql "SYSTEM ENABLE FAILPOINT smt_keep_unknown_outcome"
+for i in {1..20}; do
+    sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_after_op"
+    output=$(sql "INSERT INTO lost_1 SETTINGS async_insert = 0, insert_keeper_max_retries = 0, insert_keeper_fault_injection_probability = 0 VALUES ($i)")
+    [[ "$output" == *"(UNKNOWN_STATUS_OF_INSERT)"* ]] || break
+done
+grep -oE "nothing was inserted. Keeper works, but the log of the table" <<< "$output" | head -n 1
+sql "SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_after_op"
+sql "INSERT INTO lost_2 VALUES (100)" | grep -oE "nothing was inserted. Keeper works, but the log of the table" | head -n 1
+sql "SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome"
+sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
+for replica in 1 2; do
+    wait_for "SELECT count() = $i - 1 AND count() BETWEEN 3 AND 7 FROM lost_$replica"
+done
+insert_until_accepted lost_2
 
 echo "-- nobody is behind, but nothing is cleaned"
 create kept 1 3 "cleanup_delay_period = 100000, max_cleanup_delay_period = 100001"
