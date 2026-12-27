@@ -101,6 +101,8 @@ A token proves that its insert was committed. Its block must therefore lie in th
 
 A replica removes old tokens under the lease `T/cleaner`, also in an idle table. So tokens and the lease can disappear while the checker reads, and another replica can take the lease. New tokens are a change like any other. If the lease exists at the end, it must be ephemeral and name an open or closed epoch.
 
+The first lightweight update of a table creates `T/lightweight_updates` and its child `in_progress`. Both persist. The checker expects only ephemeral nodes below them: `lock`, and `update-<number>` for each running update. It does not read the columns that these nodes name.
+
 ## Scope
 
 [records.py](records.py) implements the version 1 records needed for the audit independently of the engine. Recovery must be `off` and there are no optional table features. A reference across tables fails the audit. Every assigned blob number counts, even when a file was rewritten and the earlier object no longer occurs in the manifest. Only the exact retired or removed uids listed in `cleaning` may be partly deleted. References and undrained log entries still protect their objects.

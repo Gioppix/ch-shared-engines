@@ -680,10 +680,14 @@ class AuditTest(unittest.TestCase):
                 return None
             if path == "/t" and path not in self.nodes and not any(k.startswith("/t/") for k in self.nodes):
                 return None
-            if (path.endswith("/format") or "/dropping-" in path or "/table-" in path) and path not in self.nodes:
+            optional = path.endswith("/format") or any(
+                s in path for s in ("/dropping-", "/table-", "/lightweight_updates")
+            )
+            if optional and path not in self.nodes:
                 return None
             job = path.startswith("/t/jobs/") and path.count("/") == 4
-            ephemeral_path = path.endswith(("/active", "/cleaner")) or path.startswith("/root/creating/")
+            ephemeral_path = path.endswith(("/active", "/cleaner", "/lock")) or path.startswith("/root/creating/")
+            ephemeral_path |= "/in_progress/update-" in path
             if (ephemeral_path or job) != (path == inverted):
                 return ephemeral
             if path in rewritten_nodes:
@@ -1147,6 +1151,43 @@ class AuditTest(unittest.TestCase):
         for block, expected in ((1, (0, "")), (3, (1, "no part or void for token blocks [3] in /t/p"))):
             self.nodes[token] = f"name: p_{block}_{block}_0\nuid: {UID}\nblock: {block}\n"
             self.assertEqual(self.audit(creation_ids=ids), expected)
+
+    def test_lightweight_updates(self):
+        node = "/t/lightweight_updates"
+        running = f"{node}/in_progress"
+        lock = f"{node}/lock"
+        update = f"{running}/update-0000000003"
+        parents = {node: "", running: ""}
+        for nodes in (
+            parents,
+            {**parents, lock: ""},
+            {**parents, update: "x\n"},
+            {**parents, lock: "", update: "x\n"},
+        ):
+            with self.subTest(nodes=nodes), patch.dict(self.nodes, nodes):
+                self.assertEqual(self.audit(), (0, ""))
+                # The locks go while the audit looks at them.
+                self.assertEqual(self.audit(gone=nodes.keys() - parents.keys()), (0, ""))
+            with self.subTest(arrives=nodes), patch.dict(self.nodes):
+                self.assertEqual(self.audit(meanwhile=lambda nodes=nodes: self.nodes.update(nodes)), (0, ""))
+        for path in (node, running, lock, update):
+            with self.subTest(lifetime=path), patch.dict(self.nodes, {**parents, lock: "", update: ""}):
+                self.assertEqual(
+                    self.audit(inverted=path), (1, f"invalid {node}: wrong Keeper lifetime for {path}")
+                )
+        for nodes, error in (
+            ({node: ""}, f"missing {running}"),
+            ({**parents, f"{node}/locks": ""}, "unexpected nodes ['locks']"),
+            ({**parents, f"{running}/update-3": ""}, "invalid"),
+            ({**parents, f"{running}/lock": ""}, "invalid"),
+        ):
+            with self.subTest(error=error), patch.dict(self.nodes, nodes):
+                status, found = self.audit()
+                self.assertEqual(status, 1)
+                self.assertTrue(found.startswith(f"invalid {node}: {error}"), found)
+                with patch.dict(self.objects):
+                    del self.objects[TABLE]
+                    self.assertIn("missing table marker", self.audit()[1])
 
     def test_last_cleaning(self):
         node = "/t/last_cleaning"

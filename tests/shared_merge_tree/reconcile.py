@@ -166,6 +166,25 @@ class KeeperSnapshot:
             size = len(fields["error"].encode(errors="surrogateescape"))
             require(0 < size <= 1000, f"error of {size} bytes")
 
+    def lightweight_updates(self, path):
+        """Check the locks of lightweight updates. The first one creates the parents, and locks come and go at any time."""
+        running = f"{path}/in_progress"
+        for parent in (path, running):
+            stat = self.client.exists(parent)
+            if stat is None and parent == path:
+                return
+            require(stat is not None, f"missing {parent}")
+            require(stat.ephemeralOwner == 0, f"wrong Keeper lifetime for {parent}")
+        names = set(self.client.get_children(path)) - {"in_progress", "lock"}
+        require(not names, f"unexpected nodes {sorted(names)}")
+        locks = [f"{path}/lock"]
+        for name in self.client.get_children(running):
+            sequence(name, "update")
+            locks.append(f"{running}/{name}")
+        for lock in locks:
+            stat = self.client.exists(lock)
+            require(stat is None or stat.ephemeralOwner != 0, f"wrong Keeper lifetime for {lock}")
+
     def created_after_update(self, path, other):
         created, _, _, _ = self.versions[path]
         _, updated, _, _ = self.versions[other]
@@ -363,7 +382,10 @@ class Audit:
         # These names let `ReplicatedMergeTree` mistake the directory for its own table.
         names = (
             self.k.cleaned_children(
-                path, lambda old, new: old - new <= {"cleaner"} and new - old <= {"cleaner", "last_cleaning"}
+                path,
+                lambda old, new: (
+                    old - new <= {"cleaner"} and new - old <= {"cleaner", "last_cleaning", "lightweight_updates"}
+                ),
             )
             if inc
             else self.k.children(path)
@@ -1246,11 +1268,12 @@ class Audit:
             self.errors.about = inc
             if (holder := self.k.lease(f"{table}/cleaner")) is not None:
                 require(holder in self.epochs[inc], f"unknown cleaner {holder} of {table}")
-            try:
-                self.k.last_cleaning(f"{table}/last_cleaning")
-            except ValueError as error:
-                # Nothing is decided by this node, so everything else that was found stays true.
-                self.errors.append(f"invalid {table}/last_cleaning: {error}")
+            for name in ("last_cleaning", "lightweight_updates"):
+                try:
+                    getattr(self.k, name)(f"{table}/{name}")
+                except ValueError as error:
+                    # These nodes say nothing about parts and objects, so everything else that was found stays true.
+                    self.errors.append(f"invalid {table}/{name}: {error}")
         self.errors.about = None
         found = {without_age(finding) for finding in self.errors}
         for finding in self.kept.values():
