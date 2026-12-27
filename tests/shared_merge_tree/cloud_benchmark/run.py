@@ -229,9 +229,8 @@ class Session:
                 record["invalid"] = record.get("invalid") or "not in the query log"
                 continue
             record["server_ms"], record["counters"] = row["server_ms"], {name: row[name] for name in COUNTERS}
-            remote = row["ReadBufferFromS3Bytes"] + row["CachedReadBufferReadFromSourceBytes"]
-            # Both are results: a side that cannot keep a table in its caches, and one that has a cache which outlives a restart.
-            record["read_from_s3"] = remote
+            # On a filesystem cache miss the cache and the S3 reader can count the same bytes.
+            record["read_from_s3"] = row["ReadBufferFromS3Bytes"]
 
     def timed(self, side, sql, settings):
         side.client.execute("SELECT 1")
@@ -257,7 +256,9 @@ class Session:
                                 self.timed(side, text[index], settings)
                             look = [self.timed(side, text[runs], settings)]
                             self.add_counters(side, look, state)
-                            for _ in range(5 if look[0].get("read_from_s3") else 0):
+                            # A cache miss still warrants warming up even if the source is not S3.
+                            missed = look[0].get("read_from_s3") or look[0].get("counters", {}).get("CachedReadBufferReadFromSourceBytes")
+                            for _ in range(5 if missed else 0):
                                 self.timed(side, text[runs + 1], settings)
                         except ClickHouseError as error:
                             failed[side.name] = f"failed: {error}"[:400]
