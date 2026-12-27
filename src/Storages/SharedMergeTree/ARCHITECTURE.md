@@ -988,7 +988,7 @@ From then on nothing written under that epoch can be committed, and cleaning no 
 
 - The epoch is closed, or the incarnation is gone: `TABLE_IS_READ_ONLY`, the same error as for every query under a closed epoch, with the reason. A client can repeat the query, on this replica after it has joined again or on another one.
 - The epoch is open: an object of a live part is missing. That is damage: `CORRUPTED_DATA`, with the name of the part and the key.
-- Keeper cannot be asked: `KEEPER_EXCEPTION`. The error says that the object is missing and that the reason is not known, because the epoch could not be checked.
+- Keeper cannot be asked: `KEEPER_EXCEPTION`. The error says that the part cannot be read and that the reason is not known, because the epoch could not be checked.
 
 The audit and the checker of histories accept the first error only for a query whose epoch was closed before it ended. No other missing object is ever legal.
 

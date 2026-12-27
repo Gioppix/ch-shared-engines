@@ -71,6 +71,7 @@ public:
 
 protected:
     Chunk generate() override
+    try
     {
         if (part_index >= data_parts.size())
             return {};
@@ -189,6 +190,12 @@ protected:
 
         ++part_index;
         return Chunk(std::move(result_columns), num_rows);
+    }
+    catch (...)
+    {
+        if (part_index < data_parts.size())
+            data_parts[part_index]->storage.explainReadError(data_parts[part_index]);
+        throw;
     }
 
 private:

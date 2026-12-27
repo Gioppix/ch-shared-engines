@@ -104,6 +104,7 @@ namespace FailPoints
 {
     extern const char smt_lose_part_object[];
     extern const char smt_open_part_fail[];
+    extern const char smt_select_pause_before_read[];
     extern const char smt_write_part_object_twice[];
 }
 
@@ -614,6 +615,9 @@ void StorageSharedMergeTree::read(
 
     if (plan)
         query_plan = std::move(*plan);
+
+    /// The query has its parts and has read nothing yet.
+    FailPointInjection::pauseFailPoint(FailPoints::smt_select_pause_before_read);
 }
 
 bool StorageSharedMergeTree::supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const
@@ -657,6 +661,23 @@ std::unique_ptr<MergeTreeSettings> StorageSharedMergeTree::getDefaultSettings() 
 bool StorageSharedMergeTree::isTableReadOnly() const
 {
     return !session->tryGetJoined();
+}
+
+void StorageSharedMergeTree::explainReadError(const DataPartPtr & data_part) const
+{
+    if (!data_part || !isObjectStorageNotFoundException(std::current_exception()))
+        return;
+    const auto & part = data_part->isProjectionPart() ? *data_part->getParentPart() : *data_part;
+    /// Only its writer reads it, and its attempt has an epoch of its own.
+    if (part.is_temp)
+        return;
+    std::rethrow_exception(explainMissingObject(part));
+}
+
+void StorageSharedMergeTree::reportBrokenPart(DataPartPtr data_part) const
+{
+    explainReadError(data_part);
+    MergeTreeData::reportBrokenPart(std::move(data_part));
 }
 
 time_t StorageSharedMergeTree::getAbsoluteDelay() const
@@ -1184,6 +1205,12 @@ IStorage::DataValidationTasksPtr StorageSharedMergeTree::getCheckTaskList(const 
     return std::make_shared<PartValidationTasks>(std::move(parts));
 }
 
+std::exception_ptr StorageSharedMergeTree::explainMissingObject(const IMergeTreeDataPart & part) const
+{
+    return session->explainMissingObject(
+        fmt::format("{} of the table {}", part.name, getStorageID().getNameForLogs()), updater->tryGetProtector(part));
+}
+
 std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationTasksPtr & check_task_list)
 {
     auto & tasks = assert_cast<PartValidationTasks &>(*check_task_list);
@@ -1203,8 +1230,27 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
     {
         if (isRetryableException(std::current_exception()))
             throw;
-        tryLogCurrentException(log, fmt::format("The check of the part {} has failed", part->name));
-        return CheckResult(part->name, false, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+        auto report = [&]
+        {
+            tryLogCurrentException(log, fmt::format("The check of the part {} has failed", part->name));
+            return CheckResult(part->name, false, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+        };
+        /// Asks for every error, because `checkDataPart` puts the one of a projection into another exception.
+        const bool is_missing_object = isObjectStorageNotFoundException(std::current_exception());
+        try
+        {
+            std::rethrow_exception(explainMissingObject(*part));
+        }
+        catch (const Exception & e)
+        {
+            /// If the epoch was closed, the objects of a good part can be gone, and without Keeper nobody knows. So the statement has to
+            /// fail. The interpreter would report other codes as a broken part.
+            if (e.code() != ErrorCodes::CORRUPTED_DATA)
+                throw Exception(ErrorCodes::ABORTED, "The check of the part {} has no result: {}", part->name, e.message());
+            if (is_missing_object)
+                return report();
+        }
+        return report();
     }
 }
 

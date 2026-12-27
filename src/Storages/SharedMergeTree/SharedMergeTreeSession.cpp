@@ -50,6 +50,7 @@ namespace ErrorCodes
     extern const int CANNOT_STAT;
     extern const int CORRUPTED_DATA;
     extern const int FAULT_INJECTED;
+    extern const int KEEPER_EXCEPTION;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int REPLICA_ALREADY_EXISTS;
@@ -64,6 +65,8 @@ namespace FailPoints
     extern const char smt_create_table_throw_before_recovery_starts[];
     extern const char smt_drop_replica_pause_before_removal[];
     extern const char smt_disconnect_like_crash[];
+    extern const char smt_epoch_status_fail[];
+    extern const char smt_explain_missing_object_fail[];
     extern const char smt_join_lose_reply[];
     extern const char smt_join_out_of_memory[];
     extern const char smt_join_throw_before_request[];
@@ -237,6 +240,55 @@ zkutil::ZooKeeperPtr SharedMergeTreeSession::getKeeper() const
 SharedMergeTreeSession::OpenResult SharedMergeTreeSession::open(zkutil::ZooKeeper & keeper) const
 {
     return SharedMergeTreeKeeper::tryOpen(keeper, identity.table_path, identity.root, identity.replica);
+}
+
+std::exception_ptr SharedMergeTreeSession::explainMissingObject(const String & part_name, const std::optional<Protector> & protector)
+{
+    using EpochStatus = SharedMergeTreeKeeper::EpochStatus;
+
+    fiu_do_on(FailPoints::smt_explain_missing_object_fail,
+        { throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while a missing object is explained"); });
+    const auto error = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
+    auto describe_closed = [&](const String & reason)
+    {
+        /// The watch can be late.
+        schedule();
+        return std::make_exception_ptr(Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+            "Cannot read the part {}, because {}. So other replicas do not keep its objects any more. "
+            "The query can be repeated: {}", part_name, reason, error));
+    };
+    if (!protector)
+        return describe_closed("the replica has joined the table again since the query began");
+
+    const auto & epoch = protector->epoch.epoch;
+    auto status = EpochStatus::Open;
+    try
+    {
+        auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::explainMissingObject");
+        fiu_do_on(FailPoints::smt_epoch_status_fail,
+            { throw zkutil::KeeperException::fromMessage(Coordination::Error::ZCONNECTIONLOSS, "Injected failure"); });
+        status = protector->table->getEpochStatus(*getKeeper(), protector->epoch);
+    }
+    catch (const Exception & e)
+    {
+        return std::make_exception_ptr(Exception(ErrorCodes::KEEPER_EXCEPTION,
+            "Cannot read the part {}. It is not known whether an object was deleted because the epoch {} of this replica was closed, "
+            "or whether data is lost, because Keeper cannot be asked ({}): {}", part_name, epoch, e.message(), error));
+    }
+
+    switch (status)
+    {
+        case EpochStatus::Open:
+            return std::make_exception_ptr(Exception(ErrorCodes::CORRUPTED_DATA,
+                "An object of the part {} is missing, although the epoch {} of this replica is open, so nobody was allowed to delete it. "
+                "Data is lost: {}", part_name, epoch, error));
+        case EpochStatus::Closed:
+            return describe_closed(fmt::format("the epoch {} of the replica was closed", epoch));
+        case EpochStatus::Lost:
+            return describe_closed(fmt::format("Keeper has lost the epoch {} of the replica", epoch));
+        case EpochStatus::OtherTable:
+            return describe_closed("the table was dropped");
+    }
 }
 
 AttemptID SharedMergeTreeSession::makeFence(const Joined & current)
