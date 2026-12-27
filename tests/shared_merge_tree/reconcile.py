@@ -145,6 +145,21 @@ class KeeperSnapshot:
         require(stat.ephemeralOwner != 0, f"wrong Keeper lifetime for {path}")
         return record(lines(data), {"epoch": 1})["epoch"]
 
+    def last_cleaning(self, path):
+        """Read how the last round of a cleaner has ended. The node appears after the first round and changes at any time."""
+        try:
+            data, stat = self.client.get(path)
+        except NoNodeError:
+            return
+        require(stat.ephemeralOwner == 0, f"wrong Keeper lifetime for {path}")
+        fields = record(lines(data), {"replica": 1}, optional={"finished": 1, "error": 1})
+        require(fields["replica"], "no replica")
+        if "finished" in fields:
+            number(fields["finished"], 63)
+        if "error" in fields:
+            size = len(fields["error"].encode(errors="surrogateescape"))
+            require(0 < size <= 1000, f"error of {size} bytes")
+
     def created_after_update(self, path, other):
         created, _, _, _ = self.versions[path]
         _, updated, _, _ = self.versions[other]
@@ -174,6 +189,10 @@ class KeeperSnapshot:
 
     def fields(self, path, *args, ephemeral=False, **kwargs):
         return record(lines(self.get(path, ephemeral=ephemeral)), *args, **kwargs)
+
+    def compare(self, paths):
+        for path in paths:
+            self.remember(path, self.client.exists(path))
 
     def verify(self):
         self.client.sync(self.root)
@@ -292,7 +311,9 @@ class Audit:
     def check_reserved_children(self, path, inc=None):
         # These names let `ReplicatedMergeTree` mistake the directory for its own table.
         names = (
-            self.k.cleaned_children(path, lambda old, new: old ^ new <= {"cleaner"})
+            self.k.cleaned_children(
+                path, lambda old, new: old - new <= {"cleaner"} and new - old <= {"cleaner", "last_cleaning"}
+            )
             if inc
             else self.k.children(path)
         )
@@ -730,6 +751,10 @@ class Audit:
 
         positions, in_use, closed, registered = self.positions(inc, table)
         entries, closed_in_log = self.read_entries(inc, table, closed, registered)
+        # A cleaner can trim an entry as soon as a server has written that it does not need it any more. So what is found
+        # below is only true if the positions were still the same when the log was read. The log cannot be read first,
+        # because a position can be above a head that was read before.
+        self.k.compare(positions)
         head = max(entries)
         require(max(positions.values(), default=0) <= head, f"position above head in {table}")
         # A joining replica with applied = -1 starts from its snapshot.
@@ -1068,8 +1093,15 @@ class Audit:
         self.k.verify()
         # The comparison above allows that a lease has come meanwhile.
         for inc, table in self.tables.items():
-            if inc not in self.dropped and (holder := self.k.lease(f"{table}/cleaner")) is not None:
+            if inc in self.dropped:
+                continue
+            if (holder := self.k.lease(f"{table}/cleaner")) is not None:
                 require(holder in self.epochs[inc], f"unknown cleaner {holder} of {table}")
+            try:
+                self.k.last_cleaning(f"{table}/last_cleaning")
+            except ValueError as error:
+                # Nothing is decided by this node, so everything else that was found stays true.
+                self.errors.append(f"invalid {table}/last_cleaning: {error}")
         if self.expect_retained_drops:
             count = total = 0
             for inc, paths in sorted(self.retained.items()):

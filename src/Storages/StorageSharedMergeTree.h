@@ -6,6 +6,7 @@
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMergeHints.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
@@ -209,6 +210,9 @@ private:
     /// server still writes another part to the directory.
     SharedMergeTreePartAttemptPtr tryStartPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
     SharedMergeTreePartAttemptPtr startPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
+    /// For the log entry of a new part, see `SharedMergeTreePartAttempt::keepSmallFiles`. Counts the parts that get none, because the
+    /// log is too long.
+    UInt64 getMaxBytesOfSmallFiles() const;
     /// The name of the directory of a part on this server, and its unique name for caches. The name of a part alone is not unique:
     /// block numbers start again if a table is created again with the same UUID, and also if Keeper has lost writes. And two
     /// replicas can merge the same parts, for example if the first one has lost its job. Then this server can have both results for
@@ -243,21 +247,26 @@ private:
     std::unique_ptr<SharedMergeTreeJobs::Assignment> tryAssign(
         const MergeCandidates & candidates, const String & partition_id, const SharedMergeTree::Job & job) const;
 
-    /// Assigns a merge of all parts of the partition to this replica. The result has no assignment if another job was assigned in
-    /// the partition at the same moment. Then the parts have to be selected again.
-    std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectPartitionMerge(
-        const String & partition_id, const CheckCancelled & check_cancelled);
+    using ChooseParts = std::function<std::expected<MergeSelectorChoices, SelectMergeFailure>(const MergeCandidates & candidates)>;
+    /// Assigns a merge of the chosen parts to this replica. The result has no assignment if another job was assigned in the
+    /// partition at the same moment. Then the parts have to be selected again.
+    std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectMerge(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
+        const CheckCancelled & check_cancelled);
+    /// The partitions in which this replica should look for a merge now, according to what it knows without asking Keeper.
+    Strings getPartitionsToMerge(const MergeSelectorApplier & selector);
     /// A new job for a merge that is finished, but whose commit is proven absent. `joined` can be a later session of its epoch.
     /// Returns false if its inputs are not free.
     bool tryAssignAgain(
         SharedMergeTreeMergeTask::Selected & selected, const SharedMergeTreeSession::JoinedPtr & joined, const CheckCancelled & check_cancelled) const;
 
     /// Both are called while the log is applied, so they only take notes. Merges that cannot be committed any more are stopped.
-    void onApplied(const SharedMergeTreePartsUpdater::AppliedEntry & entry) noexcept;
+    void onApplied(const SharedMergeTree::LogEntry & entry) noexcept;
     void onJoined(const SharedMergeTreeSession::JoinedPtr & joined) noexcept;
     void stopMerges(const std::function<bool(const SharedMergeTreeMergeTask &)> & predicate) noexcept;
-    /// As long as the result exists, the merge can be stopped. The list owns nothing: the last owner of a merge deletes the
-    /// objects of its part, and that must not be the thread that applies the log.
+    /// As long as the result exists, the merge can be stopped. This happens at once if one of its inputs is gone already.
+    /// The list owns nothing: the last owner of a merge deletes the objects of its part, and that must not be the thread that
+    /// applies the log.
     [[nodiscard]] scope_guard registerMerge(SharedMergeTreeMergeTask & merge);
 
     [[noreturn]] void throwNotImplemented(std::string_view what) const;
@@ -270,6 +279,11 @@ private:
     void dropPartsNoWaitNoThrow(const Strings & part_names) override;
     void dropPart(const String & part_name, bool detach, ContextPtr query_context) override;
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context) override;
+    /// These are in `StorageSharedMergeTreePartitions.cpp`. Without an id all partitions, one after the other.
+    void dropPartitions(const std::optional<String> & partition_id, const ContextPtr & query_context);
+    class PartsRemoval;
+    /// Returns false if it has to begin again with a new block number.
+    bool tryDropPartition(const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, PartsRemoval & removal);
     PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;
     void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr query_context) override;
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr query_context) override;
@@ -282,6 +296,7 @@ private:
     std::mutex merges_mutex;
     std::condition_variable merge_ended;
     UnorderedSetWithMemoryTracking<SharedMergeTreeMergeTask *> running_merges;
+    SharedMergeTreeMergeHints merge_hints;
 
     /// Set once in the constructor. Before that `getStoragePolicy` returns the configured policy.
     StoragePolicyPtr overlay_policy;
