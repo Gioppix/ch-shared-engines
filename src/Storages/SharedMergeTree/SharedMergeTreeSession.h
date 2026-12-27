@@ -449,7 +449,7 @@ private:
         /// The same with the time of the next attempt.
         String reason;
         UInt64 pause_ms = 0;
-        Stopwatch since_last;
+        Stopwatch since_last{};
     };
     FailedJoins failed_joins;
     BackgroundSchedulePoolTaskHolder task;
