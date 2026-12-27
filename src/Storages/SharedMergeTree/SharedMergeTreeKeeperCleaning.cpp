@@ -831,26 +831,49 @@ SharedMergeTreeKeeper::VoidRangeCleaning SharedMergeTreeKeeper::removeVoidRanges
 }
 
 void SharedMergeTreeKeeper::writeLastCleaning(
-    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & replica, Int64 now, std::string_view error) const
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & replica, Int64 now, std::string_view error,
+    const std::optional<Sweep> & sweep) const
 {
+    auto shorten = [](std::string_view text)
+    {
+        size_t size = std::min(text.size(), LastCleaning::max_error_size);
+        /// Not in the middle of a character of UTF-8.
+        while (size && size < text.size() && (static_cast<UInt8>(text[size]) & 0xC0) == 0x80)
+            --size;
+        return String(text.substr(0, size));
+    };
+
     const auto path = lastCleaningPath();
     String data;
     Coordination::Stat stat;
     const bool exists = keeper.tryGet(path, data, &stat);
 
     LastCleaning record;
+    if (exists)
+    {
+        try
+        {
+            record = parseRecord<LastCleaning>(data);
+        }
+        catch (const Exception & e)
+        {
+            /// A good round repairs it. The time of the last sweep is lost then, so the next one comes earlier.
+            if (!error.empty() || !isDamagedRecord(e))
+                throw;
+        }
+    }
     record.replica = replica;
+    record.error.reset();
     if (error.empty())
         record.finished = now;
     else
+        record.error = shorten(error);
+    if (sweep)
     {
-        if (exists)
-            record.finished = parseRecord<LastCleaning>(data).finished;
-        size_t size = std::min(error.size(), LastCleaning::max_error_size);
-        /// Not in the middle of a character of UTF-8.
-        while (size && size < error.size() && (static_cast<UInt8>(error[size]) & 0xC0) == 0x80)
-            --size;
-        record.error = String(error.substr(0, size));
+        record.swept = sweep->finished;
+        record.sweep_error.reset();
+        if (!sweep->error.empty())
+            record.sweep_error = shorten(sweep->error);
     }
 
     /// With the marker, because the path can belong to another table by now.
@@ -869,6 +892,39 @@ void SharedMergeTreeKeeper::writeLastCleaning(
         throwDropped(tablePath());
     if (code != Error::ZBADVERSION)
         zkutil::KeeperMultiException::check(code, ops, responses);
+}
+
+SharedMergeTreeKeeper::SweepTimes SharedMergeTreeKeeper::readSweepTimes(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
+{
+    keeper.sync(tablePath());
+    auto lists = keeper.getChildren(Strings{logPath(), tablePath() + "/epochs"});
+    const auto newest = std::ranges::max_element(lists[0].names, {}, parseLogName);
+    if (newest == lists[0].names.end())
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The log of the table {} is empty", tablePath());
+
+    Strings paths{markerPath(), lastCleaningPath(), logPath() + "/" + *newest};
+    const size_t first_position = paths.size();
+    for (const auto & epoch : lists[1].names)
+        paths.push_back(positionPath(epoch));
+    auto reads = keeper.tryGet(paths);
+    checkMarkerRead(reads[0], paths[0], joined.marker_czxid, tablePath());
+
+    SweepTimes result;
+    if (reads[1].error != Error::ZNONODE)
+    {
+        checkRead(reads[1], paths[1]);
+        result.swept = parseRecord<LastCleaning>(reads[1].data).swept;
+    }
+    /// Without entries that wait for cleaning, a replica writes its position only after a discard. An entry or an epoch can be gone
+    /// since the lists were read. Then there is another one that is newer.
+    for (size_t i = first_position - 1; i < paths.size(); ++i)
+    {
+        if (reads[i].error == Error::ZNONODE)
+            continue;
+        checkRead(reads[i], paths[i]);
+        result.last_change = std::max(result.last_change, reads[i].stat.mtime / 1000);
+    }
+    return result;
 }
 
 }

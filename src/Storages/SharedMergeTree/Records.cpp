@@ -334,8 +334,12 @@ template <> struct Codec<LastCleaning>
         io.optional("finished", r.finished);
         io.field("replica", r.replica);
         io.optional("error", r.error);
+        io.optional("swept", r.swept);
+        io.optional("sweep error", r.sweep_error);
         require(!r.replica.empty(), "replica");
-        require(!r.error || (!r.error->empty() && r.error->size() <= LastCleaning::max_error_size), "error");
+        for (const auto & error : {r.error, r.sweep_error})
+            require(!error || (!error->empty() && error->size() <= LastCleaning::max_error_size), "error");
+        require(r.swept || !r.sweep_error, "sweep error");
     }
 };
 

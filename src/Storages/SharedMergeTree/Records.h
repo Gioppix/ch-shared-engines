@@ -221,6 +221,9 @@ struct LastCleaning
     std::optional<Int64> finished;
     String replica;
     std::optional<String> error;
+    /// The end of the last sweep, by the clock of Keeper in seconds, and why it has deleted nothing. Kept until the next sweep.
+    std::optional<Int64> swept;
+    std::optional<String> sweep_error;
     Extensions extensions;
 };
 
