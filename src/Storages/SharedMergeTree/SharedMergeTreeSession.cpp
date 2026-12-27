@@ -444,6 +444,9 @@ void SharedMergeTreeSession::createOrJoin(
                 LOG_INFO(log, "Finishing the drop of the table {} at {} first", opened.table->getMarker().incarnation, identity.table_path);
                 try
                 {
+                    if (!callbacks.finish_recovery(*keeper, opened, check_cancelled))
+                        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                            "The previous table {} was recovered in another place, so its nodes stay here", opened.table->getMarker().incarnation);
                     opened.table->finishDrop(*keeper, check_cancelled);
                 }
                 catch (Exception & e)
@@ -1709,6 +1712,8 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             {
                 throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the nodes of a dropped table are removed");
             });
+            if (!callbacks.finish_recovery(*keeper, opened, check_cancelled))
+                return;
             LOG_INFO(log, "Removing the nodes of the dropped table {} at {}", opened.table->getMarker().incarnation, identity.table_path);
             opened.table->finishDrop(*keeper, check_cancelled);
             return;

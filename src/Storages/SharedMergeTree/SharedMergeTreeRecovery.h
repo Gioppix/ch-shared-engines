@@ -51,6 +51,12 @@ public:
     /// throws may make the caller do the same again. If the table cannot go on, this is `UNKNOWN_STATUS_OF_TRANSACTION`.
     void waitForEntry(Int64 entry, const std::function<void()> & check_cancelled);
 
+    /// After the last replica has left the table, and before anything else is removed from Keeper. Writes the rest of the log, and then that
+    /// the table was dropped, so nobody can recover it any more by itself. Returns false if somebody has recovered the table before. Then its
+    /// nodes and objects belong to the new one, too, and nothing may be removed. This can be called again, also at the same time.
+    bool finishDroppedTable(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 dropping_czxid, const std::function<void()> & check_cancelled) const;
+
     /// After Keeper has refused a commit because of `T/replaced`.
     [[noreturn]] void throwReplaced();
 
@@ -68,6 +74,8 @@ private:
     /// Throws if the generation was closed.
     void look(const Joined & current);
     [[noreturn]] void throwLostEntries(const String & evidence);
+    /// If Keeper has lost the table, the object storage can still tell which tables had this path.
+    void writeIndexEntry(const SharedMergeTreeKeeper & table);
 
     StorageSharedMergeTree & storage;
     const LoggerPtr log;
@@ -93,6 +101,8 @@ private:
     /// one since. Whoever wants to write a base finds that out.
     std::atomic<Int64> base_position = 0;
     std::atomic<size_t> deltas_after_base = 0;
+    /// Of the table that this process has written to the index by path.
+    String indexed_incarnation;
     /// Where the last delta ends that this replica has written.
     std::atomic<Int64> last_written = -1;
 

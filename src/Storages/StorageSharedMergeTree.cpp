@@ -34,6 +34,7 @@
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/PartitionCommands.h>
+#include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeGarbageReader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
@@ -242,6 +243,10 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             {
                 return recovery->check(keeper, table, marker_czxid);
             },
+            .finish_recovery = [this](auto & keeper, const auto & opened, const auto & check_cancelled)
+            {
+                return recovery->finishDroppedTable(keeper, *opened.table, opened.marker_czxid, check_cancelled);
+            },
             .has_recovery_problem = [this] { return recovery->hasProblem(); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
@@ -355,6 +360,13 @@ String StorageSharedMergeTree::getObjectPath(const String & key) const
     return (std::filesystem::path(overlay_disk->getObjectStorage()->getCommonKeyPrefix()) / key).string();
 }
 
+SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryIndex(const String & table_path) const
+{
+    return {
+        overlay_disk->getObjectStorage(), getObjectPath(fmt::format("recovery_index/{}/", getRecoveryIndexName(table_path))),
+        getContext()->getReadSettings(), getContext()->getWriteSettings()};
+}
+
 SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryObjects(const String & incarnation) const
 {
     return {
@@ -416,10 +428,10 @@ SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
     return definition;
 }
 
-void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult & table) const
+void StorageSharedMergeTree::checkObjectStorage(const SharedMergeTreeKeeper & table) const
 {
-    const auto & marker = table.table->getMarker();
-    const auto & registry = table.table->getRegistry();
+    const auto & marker = table.getMarker();
+    const auto & registry = table.getRegistry();
     const auto storage = overlay_disk->getObjectStorage();
 
     if (registry.bucket != storage->getObjectsNamespace() || getObjectPath("") != (std::filesystem::path(registry.prefix) / "").string())
@@ -446,6 +458,11 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
     if (object.incarnation != marker.incarnation || object.table_path != zookeeper_info.path || object.root != marker.root
         || object.root_id != marker.root_id || object.shards != marker.shards)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} describes another table than the one at {}", path, zookeeper_info.path);
+}
+
+void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult & table) const
+{
+    checkObjectStorage(*table.table);
 
     const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
 
@@ -557,9 +574,10 @@ void StorageSharedMergeTree::drop()
     }
     catch (const Exception & e)
     {
-        /// Everything else can pass by itself, for example an error of Keeper.
+        /// Everything else can pass by itself, for example an error of Keeper. The last two are from `checkObjectStorage`.
         if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION
-            && e.code() != ErrorCodes::SUPPORT_IS_DISABLED && e.code() != ErrorCodes::METADATA_MISMATCH)
+            && e.code() != ErrorCodes::SUPPORT_IS_DISABLED && e.code() != ErrorCodes::METADATA_MISMATCH
+            && e.code() != ErrorCodes::BAD_ARGUMENTS && e.code() != ErrorCodes::FILE_DOESNT_EXIST)
             throw;
         throw DropBlockedException(e);
     }

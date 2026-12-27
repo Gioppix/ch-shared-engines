@@ -136,16 +136,27 @@ public:
         /// `T/replaced` exists. Then nothing from this Keeper may get into the object storage any more: another Keeper goes on with the
         /// table, and entries that were committed here afterwards would change what a recovery finds.
         bool is_replaced = false;
+        /// Only for `LogOf::DroppedTable`: somebody else has begun to remove the nodes, so nobody needs the log any more.
+        bool is_removed = false;
         /// Without gaps. The first ones that have not more than `max_bytes` together, but at least one if there is any.
         VectorWithMemoryTracking<SharedMergeTree::Delta::Entry> entries;
+    };
+    enum class LogOf
+    {
+        Table,
+        /// The last replica has left the table, and its nodes are not removed yet. The czxid is the one of `T/dropping-<incarnation>`.
+        /// Without the entry of the drop itself.
+        DroppedTable,
     };
     /// Reads one entry after the other until the limit, or until `last_entry` if it is given. `T/replaced` is read together with the last
     /// ones, so if it did not exist, all of them are from before. `marker_czxid` is the one of the table that was opened.
     RecoveryLog readRecoveryLog(
-        zkutil::ZooKeeper & keeper, Int64 marker_czxid, size_t max_bytes, std::optional<Int64> last_entry = {}) const;
+        zkutil::ZooKeeper & keeper, Int64 marker_czxid, size_t max_bytes, std::optional<Int64> last_entry = {},
+        LogOf log_of = LogOf::Table) const;
     /// After the object storage has got the entries up to `position`. Returns false if somebody else was faster.
     bool advanceRecovery(
-        zkutil::ZooKeeper & keeper, Int64 marker_czxid, const RecoveryLog & read, Int64 position, const String & id) const;
+        zkutil::ZooKeeper & keeper, Int64 marker_czxid, const RecoveryLog & read, Int64 position, const String & id,
+        LogOf log_of = LogOf::Table) const;
     /// After `generation-<generation>` was found `closed`: stops the table for all replicas.
     void setReplaced(zkutil::ZooKeeper & keeper, Int64 marker_czxid, UInt64 generation) const;
 
