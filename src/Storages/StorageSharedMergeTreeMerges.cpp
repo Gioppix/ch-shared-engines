@@ -54,6 +54,7 @@ namespace ErrorCodes
 namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
+    extern const MergeTreeSettingsUInt64 max_number_of_merges_with_ttl_in_pool;
     extern const MergeTreeSettingsBool shared_merge_tree_disable_merges_and_mutations_assignment;
 }
 
@@ -61,6 +62,7 @@ namespace ActionLocks
 {
     extern const StorageActionBlockType Cleanup;
     extern const StorageActionBlockType PartsMerge;
+    extern const StorageActionBlockType PartsTTLMerge;
 }
 
 namespace FailPoints
@@ -105,7 +107,7 @@ std::optional<MergeSelectorApplier> tryMakeMergeSelector(const MergeTreeData & s
     return std::make_optional<MergeSelectorApplier>(
         std::vector<MergeConstraint>{
             {max_bytes, CompactionStatistics::getMaxResultPartRowsCount(storage), CompactionStatistics::getMaxPartsToMergeAtOnceForMemory(storage)}},
-        /*merge_with_ttl_allowed_=*/ false,
+        /*merge_with_ttl_allowed_=*/ storage.getTotalMergesWithTTLInMergeList() < (*storage.getSettings())[MergeTreeSetting::max_number_of_merges_with_ttl_in_pool],
         aggressive,
         /*range_filter_=*/ nullptr,
         storage.getStorageID());
@@ -197,6 +199,11 @@ std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSha
 
     res.future_part = std::make_shared<FutureMergedMutatedPart>();
     res.future_part->merge_type = choices->front().merge_type;
+    if (isTTLMergeType(res.future_part->merge_type))
+    {
+        res.ttl_merge_slot = MergeList::TTLMergeSlot(getContext()->getMergeList());
+        res.ttl_merge_time = [this, partition_id, type = res.future_part->merge_type] { merger_mutator.rollbackTTLMergeTime(partition_id, type); };
+    }
     res.future_part->final = choices->front().merge_coverage == MergeCoverage::FullPartition;
     res.future_part->assign(std::move(parts), /*patch_parts_=*/ {}, /*projection=*/ nullptr);
     res.reserved_space = reserveSpace(bytes);
@@ -328,6 +335,8 @@ ActionLock StorageSharedMergeTree::getActionLock(StorageActionBlockType action_t
 {
     if (action_type == ActionLocks::PartsMerge)
         return merger_mutator.merges_blocker.cancel();
+    if (action_type == ActionLocks::PartsTTLMerge)
+        return merger_mutator.ttl_merges_blocker.cancel();
     if (action_type == ActionLocks::Cleanup)
         return cleaner->getCleanupLock();
     return {};
@@ -335,7 +344,7 @@ ActionLock StorageSharedMergeTree::getActionLock(StorageActionBlockType action_t
 
 void StorageSharedMergeTree::onActionLockRemove(StorageActionBlockType action_type)
 {
-    if (action_type == ActionLocks::PartsMerge)
+    if (action_type == ActionLocks::PartsMerge || action_type == ActionLocks::PartsTTLMerge)
         background_operations_assignee.trigger();
     else if (action_type == ActionLocks::Cleanup)
         cleaner->wakeup();

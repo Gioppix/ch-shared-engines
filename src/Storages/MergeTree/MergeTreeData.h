@@ -1627,6 +1627,9 @@ public:
     /// the on-disk `metadata_version.txt` file. When true, the file is not written for new parts.
     virtual bool storesMetadataVersionInPartAttributes() const { return false; }
 
+    /// Whether the parts store the times of the last TTL merges, see the setting `persist_ttl_merge_times`.
+    virtual bool persistsTTLMergeTimes(const MergeTreeSettings & settings) const;
+
     String getRelativeDataPath() const { return relative_data_path; }
 
     /// Get table path on disk
