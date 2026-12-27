@@ -416,8 +416,9 @@ public:
 
     struct Sweep
     {
-        /// By the clock of Keeper, in seconds.
-        Int64 finished = 0;
+        /// When it began, by the clock of Keeper in seconds. What was written later is the matter of the next one.
+        Int64 started = 0;
+        /// Why it has deleted nothing.
         String error;
     };
 
@@ -433,6 +434,8 @@ public:
         std::optional<Int64> swept;
         /// When somebody has written to the table or discarded something for the last time. Both by the clock of Keeper, in seconds.
         Int64 last_change = 0;
+        /// Then `findOrphans` refuses the table.
+        bool has_features = false;
     };
     SweepTimes readSweepTimes(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 

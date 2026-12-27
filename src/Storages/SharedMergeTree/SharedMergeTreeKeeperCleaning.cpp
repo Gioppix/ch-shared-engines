@@ -279,7 +279,7 @@ SharedMergeTreeKeeper::Orphans SharedMergeTreeKeeper::findOrphans(
     const auto closed_path = tablePath() + "/closed_epochs";
     const Requests requests{
         zkutil::makeGetRequest(markerPath()), zkutil::makeListRequest(epochs_path),
-        zkutil::makeListRequest(closed_path), zkutil::makeGetRequest(closed_path)};
+        zkutil::makeListRequest(closed_path), zkutil::makeGetRequest(closed_path), zkutil::makeGetRequest(tablePath() + "/format")};
     Responses responses;
     keeper.tryMulti(requests, responses);
     for (size_t i = 0; i < requests.size(); ++i)
@@ -294,6 +294,9 @@ SharedMergeTreeKeeper::Orphans SharedMergeTreeKeeper::findOrphans(
     }
     if (dynamic_cast<const Coordination::GetResponse &>(*responses[0]).stat.czxid != joined.marker_czxid)
         throwDropped(tablePath());
+    /// With a feature, for example the recovery, other places can name an object, too.
+    if (!parseRecord<Format>(dynamic_cast<const Coordination::GetResponse &>(*responses[4]).data).features.empty())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot say which objects of the table {} belong to nobody, because it has features", tablePath());
     const auto open = toSet(dynamic_cast<const Coordination::ListResponse &>(*responses[1]).names);
     auto closed = toSet(dynamic_cast<const Coordination::ListResponse &>(*responses[2]).names);
     for (const auto & epoch : parseRecord<ClosedEpochs>(dynamic_cast<const Coordination::GetResponse &>(*responses[3]).data).epochs)
@@ -841,7 +844,7 @@ void SharedMergeTreeKeeper::writeLastCleaning(
         record.error = shorten(error);
     if (sweep)
     {
-        record.swept = sweep->finished;
+        record.swept = sweep->started;
         record.sweep_error.reset();
         if (!sweep->error.empty())
             record.sweep_error = shorten(sweep->error);
@@ -873,7 +876,7 @@ SharedMergeTreeKeeper::SweepTimes SharedMergeTreeKeeper::readSweepTimes(zkutil::
     if (newest == lists[0].names.end())
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The log of the table {} is empty", tablePath());
 
-    Strings paths{markerPath(), lastCleaningPath(), logPath() + "/" + *newest};
+    Strings paths{markerPath(), lastCleaningPath(), tablePath() + "/format", logPath() + "/" + *newest};
     const size_t first_position = paths.size();
     for (const auto & epoch : lists[1].names)
         paths.push_back(positionPath(epoch));
@@ -886,6 +889,8 @@ SharedMergeTreeKeeper::SweepTimes SharedMergeTreeKeeper::readSweepTimes(zkutil::
         checkRead(reads[1], paths[1]);
         result.swept = parseRecord<LastCleaning>(reads[1].data).swept;
     }
+    checkRead(reads[2], paths[2]);
+    result.has_features = !parseRecord<Format>(reads[2].data).features.empty();
     /// Without entries that wait for cleaning, a replica writes its position only after a discard. An entry or an epoch can be gone
     /// since the lists were read. Then there is another one that is newer.
     for (size_t i = first_position - 1; i < paths.size(); ++i)
