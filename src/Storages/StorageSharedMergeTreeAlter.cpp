@@ -285,34 +285,43 @@ void StorageSharedMergeTree::alterSchema(
         entry = commitAlter(joined, schema, check_cancelled);
     }
 
-    if (!local_commands.empty())
+    try
     {
-        /// They can name a new column.
-        if (entry)
-            updater->waitForEntry(*entry, check_cancelled);
-        alterLocally(local_commands, query_context, table_lock_holder);
-    }
-
-    /// `writeDefinition` needs the guard, and other statements do not have to wait for the rest.
-    table_lock_holder.unlock();
-    ddl_guard.reset();
-    if (!entry)
-        return;
-
-    updater->waitForEntry(*entry, check_cancelled);
-    const auto alter_sync = query_settings[Setting::alter_sync].value;
-    if (alter_sync)
-    {
-        std::unique_lock lock(metadata_mutex);
-        const auto generation = schema_generation;
-        while (written_generation < generation)
+        if (!local_commands.empty())
         {
-            check_cancelled();
-            definition_written.wait_for(lock, std::chrono::milliseconds(definition_retry_ms));
+            /// They can name a new column.
+            if (entry)
+                updater->waitForEntry(*entry, check_cancelled);
+            alterLocally(local_commands, query_context, table_lock_holder);
         }
+
+        /// `writeDefinition` needs the guard, and other statements do not have to wait for the rest.
+        table_lock_holder.unlock();
+        ddl_guard.reset();
+        if (!entry)
+            return;
+
+        updater->waitForEntry(*entry, check_cancelled);
+        const auto alter_sync = query_settings[Setting::alter_sync].value;
+        if (alter_sync)
+        {
+            std::unique_lock lock(metadata_mutex);
+            const auto generation = schema_generation;
+            while (written_generation < generation)
+            {
+                check_cancelled();
+                definition_written.wait_for(lock, std::chrono::milliseconds(definition_retry_ms));
+            }
+        }
+        if (alter_sync == 2)
+            waitForActiveReplicas(*entry, check_cancelled);
     }
-    if (alter_sync == 2)
-        waitForActiveReplicas(*entry, check_cancelled);
+    catch (Exception & e)
+    {
+        if (entry)
+            e.addMessage("The structure of the table is changed nevertheless, because the ALTER was committed as the log entry {}", *entry);
+        throw;
+    }
 }
 
 Int64 StorageSharedMergeTree::commitAlter(

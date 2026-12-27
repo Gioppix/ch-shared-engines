@@ -53,6 +53,9 @@ sql "INSERT INTO sorted SELECT 1, 100 - number FROM numbers(100)"
 alter sorted "ADD COLUMN c UInt64, MODIFY ORDER BY (k, c)"
 alter sorted "MODIFY COLUMN c UInt64 DEFAULT v"
 alter sorted "MODIFY COLUMN v UInt64 DEFAULT 3"
+# The primary key reads `c` then, but that does not put it into older parts.
+alter sorted "MODIFY COLUMN k UInt64 DEFAULT c"
+alter sorted "MODIFY COLUMN c UInt64 DEFAULT v"
 sql "INSERT INTO sorted SELECT 1, number, number FROM numbers(3)"
 sql "SELECT groupArray(c) FROM (SELECT c FROM sorted ORDER BY k, c LIMIT 3)"
 

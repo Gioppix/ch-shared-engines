@@ -5211,7 +5211,7 @@ If the data in ClickHouse Keeper was lost or damaged, you can save data by movin
                 "The engine is not finished, so do not keep data in it that matters. There are no mutations yet, so an `ALTER` that has to "
                 "change existing parts is refused, and so is every `ALTER` of the structure in a `Replicated` database. `DROP TABLE` does not "
                 "delete objects from object storage. These statements are refused too: `BACKUP` and `RESTORE`, "
-                "`OPTIMIZE ... DRY RUN`, and `ALTER TABLE` with `FREEZE`, `FETCH`, `DETACH`, `ATTACH`, `REPLACE` or `MOVE` of a partition or a part. Such "
+                "`OPTIMIZE ... DRY RUN`, and `ALTER TABLE` with `FREEZE`, `FETCH`, `ATTACH ... FROM`, `REPLACE` or `MOVE` of a partition or a part. Such "
                 "a table cannot be the source of `ATTACH PARTITION ... FROM`, `REPLACE PARTITION ... FROM` and `CREATE TABLE ... CLONE AS` for another "
                 "table either. To copy data into the table or out of it, use `INSERT ... SELECT`.\n\n"
                 "If a server is copied together with its data directory, the tables of the copy stay readonly as long as the original server is "

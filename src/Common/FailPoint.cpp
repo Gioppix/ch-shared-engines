@@ -109,9 +109,12 @@ namespace DB
     ONCE(smt_position_write_lose_reply) \
     PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \
+    PAUSEABLE_ONCE(smt_attach_pause_before_commit) \
     PAUSEABLE_ONCE(smt_drop_partition_pause_before_commit) \
     REGULAR(smt_drop_partition_in_small_chunks) \
     REGULAR(smt_slow_deletion_of_objects) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
+    ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \
     ONCE(smt_insert_retry_timeout) \
@@ -590,6 +593,10 @@ namespace DB
     REGULAR(smt_merge_resolve_fail) \
     REGULAR(smt_merge_memory_limit) \
     REGULAR(smt_merge_lose_rows) \
+    REGULAR(smt_new_part_differs_from_files) \
+    REGULAR(smt_new_part_has_other_size_in_files) \
+    REGULAR(smt_new_part_loses_columns_substreams) \
+    REGULAR(smt_new_part_loses_stream) \
     ONCE(smt_write_manifest_fail) \
     ONCE(smt_assign_job_conflict) \
     PAUSEABLE_ONCE(smt_metadata_update_pause_before_apply) \

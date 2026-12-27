@@ -296,13 +296,19 @@ void checkAlterOfDerivedData(
     /// is missing in older parts, and all of its values there are the default of the type.
     if (new_metadata.hasSortingKey())
     {
-        ReadColumns sorted(new_metadata.getColumns());
-        sorted.add(*new_metadata.getSortingKey().expression_list_ast);
-        ReadColumns primary(new_metadata.getColumns());
+        /// Every part has the columns that the primary key names, because it never changes. That does not hold for the ones that their `DEFAULT`
+        /// reads.
+        IdentifierNameSet primary;
         if (new_metadata.hasPrimaryKey())
-            primary.add(*new_metadata.getPrimaryKey().expression_list_ast);
-        for (const auto & [name, column] : sorted.get())
-            if (!primary.get().contains(name) && changed.hasOtherExpression(column))
+            new_metadata.getPrimaryKey().expression_list_ast->collectIdentifierNames(primary);
+        IdentifierNameSet sorting;
+        new_metadata.getSortingKey().expression_list_ast->collectIdentifierNames(sorting);
+        ReadColumns added(new_metadata.getColumns());
+        for (const auto & name : sorting)
+            if (!primary.contains(name))
+                added.add(name);
+        for (const auto & [name, column] : added.get())
+            if (changed.hasOtherExpression(column))
                 throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
                     "The expression of the column {} cannot be changed, because the sorting key depends on it. Parts from before the column "
                     "was added would not be sorted any more", backQuote(name));
