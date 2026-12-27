@@ -145,9 +145,10 @@ public:
     bool isLogTooLongForSmallFiles() const;
     /// The newest entry that this server has applied or committed.
     Int64 getNewestEntry() const { return std::max<Int64>(position, acknowledged); }
-    /// The number of entries in the log when this replica has read it for the last time, and what this server has committed since.
-    /// If the updater is stuck, nobody else tells an insert that the log grows. Others can have made it shorter since.
-    UInt64 getLogLength() const { return log_length + static_cast<UInt64>(std::max<Int64>(0, acknowledged - position)); }
+    /// The number of entries in the log, if this server knows it without a request. Others can have made it shorter since.
+    /// Nothing if there is an entry that the updater has not read yet, no matter who has written it and whether its writer knows that.
+    /// The updater can be stuck, so nobody may take the last known length for the present one then.
+    std::optional<UInt64> tryGetLogLength() const;
     UInt64 readLogLength(const Joined & current);
 
     /// The time of the oldest entry that was read and not applied, in milliseconds by the clock of Keeper. 0 if there is none.
@@ -259,6 +260,8 @@ private:
     bool isWatchingNextEntry() const;
     /// Sets the watch and looks in one step, so no entry is missed in between. Returns true if the entry is already there.
     bool watchNextEntry(const Joined & current);
+    struct EntryWatch;
+    void setNextEntryWatch(EntryWatch watch);
     /// Everything that belongs to one position changes under one lock.
     void change(TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, EntryID last_entry);
     void writePosition(const Joined & current);
@@ -303,7 +306,7 @@ private:
     ListWithMemoryTracking<RemovedParts> removed_parts_in_use;
     /// The storage has outdated parts.
     bool has_removed_parts = false;
-    /// The last watch that was set in this session.
+    /// The last watch that was set in this session. Changed only by `setNextEntryWatch`.
     EntryWatch next_entry_watch;
     /// The last content of the position node, and when it can be written again.
     SharedMergeTree::Position published;
@@ -329,7 +332,10 @@ private:
     /// How many more `resolveCommits` has taken out for a moment.
     size_t resolving_commits = 0;
 
+    /// Of the last request that has read it.
     std::atomic<UInt64> log_length = 0;
+    /// `has_fired` of `next_entry_watch`, for those who must not wait for `apply_mutex`. Guarded by `state_mutex`.
+    std::shared_ptr<std::atomic<bool>> has_unread_entry;
     /// Since the last join, there was a moment without an entry left to apply.
     bool has_reached_head = false;
     std::atomic<Int64> acknowledged = -1;

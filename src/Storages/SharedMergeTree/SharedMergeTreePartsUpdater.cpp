@@ -259,7 +259,20 @@ bool SharedMergeTreePartsUpdater::isLogTooLongForSmallFiles() const
 {
     UInt64 max_length = max_log_length_for_small_files;
     fiu_do_on(FailPoints::smt_log_limit_for_small_files_is_three, { max_length = 3; });
-    return getLogLength() > max_length;
+    return log_length > max_length;
+}
+
+std::optional<UInt64> SharedMergeTreePartsUpdater::tryGetLogLength() const
+{
+    std::shared_ptr<std::atomic<bool>> is_outdated;
+    {
+        std::lock_guard lock(state_mutex);
+        is_outdated = has_unread_entry;
+    }
+    const UInt64 length = log_length;
+    if (!is_outdated || *is_outdated)
+        return {};
+    return length;
 }
 
 Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
@@ -384,7 +397,7 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         /// The entries before this position were not applied here, and their tokens are not known.
         storage.cleaner->onNewEpoch();
         /// It belongs to the last session.
-        next_entry_watch = {};
+        setNextEntryWatch({});
         oldest_unapplied_time = 0;
         has_reached_head = false;
         /// The session has written this at the end of the join.
@@ -440,7 +453,7 @@ std::optional<String> SharedMergeTreePartsUpdater::resume(const JoinedPtr & join
     /// The last write can have lost its reply.
     is_published_known = false;
     /// It belongs to the last session.
-    next_entry_watch = {};
+    setNextEntryWatch({});
     state_changed.notify_all();
     task->schedule();
     resolving_task->schedule();
@@ -547,8 +560,15 @@ bool SharedMergeTreePartsUpdater::watchNextEntry(const Joined & current)
     const Int64 entry = position + 1;
     if (current.keeper->existsWatch(current.table->logPath(entry), nullptr, callback))
         return true;
-    next_entry_watch = {entry, std::move(has_fired)};
+    setNextEntryWatch({entry, std::move(has_fired)});
     return false;
+}
+
+void SharedMergeTreePartsUpdater::setNextEntryWatch(EntryWatch watch)
+{
+    next_entry_watch = std::move(watch);
+    std::lock_guard lock(state_mutex);
+    has_unread_entry = next_entry_watch.has_fired;
 }
 
 void SharedMergeTreePartsUpdater::run()

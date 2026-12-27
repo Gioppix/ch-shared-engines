@@ -524,11 +524,12 @@ SharedMergeTreeSession::JoinedPtr SharedMergeTreeSink::tryGetJoined(ZooKeeperRet
 void SharedMergeTreeSink::delayOrThrowIfLogIsTooLong(bool allow_throw) const
 {
     const UInt64 max_entries = storage.getMaxLogEntries();
-    if (storage.updater->getLogLength() <= max_entries)
+    if (const auto known_length = storage.updater->tryGetLogLength(); known_length && *known_length <= max_entries)
         return;
 
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSink::delayOrThrowIfLogIsTooLong");
-    /// Others make the log shorter, and this replica does not notice that before the next entry.
+    /// Others make the log shorter, and this replica does not notice that before the next entry. Or there are entries that it has not
+    /// read yet.
     UInt64 length = 0;
     String reason;
     auto retries = createRetries("SharedMergeTreeSink::delayOrThrowIfLogIsTooLong");
