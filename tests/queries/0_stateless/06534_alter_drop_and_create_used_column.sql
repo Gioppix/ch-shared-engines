@@ -111,6 +111,12 @@ CREATE TABLE t (k UInt64, a UInt64, u UInt64, s String) ENGINE = MergeTree ORDER
 SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0, add_minmax_index_for_numeric_columns = 1, add_minmax_index_for_string_columns = 0;
 INSERT INTO t SELECT number, number, 7, 's' FROM numbers(10);
 ALTER TABLE t DROP COLUMN a, RENAME COLUMN u TO a; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+-- It has the name of its column and does not follow a rename.
+ALTER TABLE t RENAME COLUMN a TO z, RENAME COLUMN u TO a; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+ALTER TABLE t RENAME COLUMN a TO z, ADD COLUMN a UInt64 DEFAULT 8;
+SELECT count() FROM t WHERE a = 8 AND z = 5;
+ALTER TABLE t DROP COLUMN a;
+ALTER TABLE t RENAME COLUMN z TO a;
 ALTER TABLE t DROP COLUMN s, ADD COLUMN s String DEFAULT 'new';
 SELECT count(), sum(a), any(s) FROM t;
 DROP TABLE t;
