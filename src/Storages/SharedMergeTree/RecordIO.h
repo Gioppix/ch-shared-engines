@@ -105,7 +105,8 @@ class Reader
 public:
     static int userInputError() { return ErrorCodes::CORRUPTED_DATA; }
 
-    enum class Kind { Record, Log, Nested, Manifest };
+    /// With `Payload`, an empty line ends the lines, and raw bytes follow.
+    enum class Kind { Record, Log, Segment, Nested, Payload };
     explicit Reader(std::string_view text, Kind kind = Kind::Record);
 
     void field(std::string_view key, auto &... values)

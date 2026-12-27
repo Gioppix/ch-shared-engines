@@ -1,5 +1,6 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <IO/WriteBufferFromFileBase.h>
+#include <Storages/SharedMergeTree/RecoveryChain.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Common/Exception.h>
@@ -49,6 +50,9 @@ public:
     size_t failing_write = 1;
     std::atomic<size_t> writes = 0;
     bool fail_reads = false;
+    /// Called before each listing, with its number.
+    std::function<void(size_t)> on_list;
+    mutable size_t lists = 0;
 
     std::unique_ptr<WriteBufferFromFileBase> writeObject( /// NOLINT
         const StoredObject & object, WriteMode mode, std::optional<ObjectAttributes> attributes, size_t buf_size, const WriteSettings & settings) override
@@ -70,6 +74,14 @@ public:
             throw Exception(ErrorCodes::NETWORK_ERROR, "Lost reply");
         }
         return out;
+    }
+
+    void listObjects(const std::string & path, RelativePathsWithMetadata & children, size_t max_keys) const override
+    {
+        ++lists;
+        if (on_list)
+            on_list(lists);
+        LocalObjectStorage::listObjects(path, children, max_keys);
     }
 
     std::optional<ObjectMetadata> tryGetObjectMetadata(const std::string & path, bool with_tags) const override
@@ -242,6 +254,482 @@ TEST(SharedMergeTreeRecoveryRecords, Names)
         "first-0000000001-99999999999999999999-" + String(32, 'd'),
         "first-0000000001-00000000000000000042-" + String(32, 'D')})
         EXPECT_THROW(StateName::parse(name), Exception) << name;
+}
+
+const String epoch_a(32, 'a');
+const String epoch_b(32, 'b');
+constexpr UInt64 window = 100;
+
+/// Builds the entries of a log in the way of the commits.
+class Log
+{
+public:
+    VectorWithMemoryTracking<LogEntry> entries;
+
+    LogEntry & append(const String & type, const String & id, Resolved resolved = {})
+    {
+        auto & entry = entries.emplace_back();
+        entry.type = type;
+        entry.epoch = AttemptID::parse(id).epoch;
+        entry.id = id;
+        entry.resolved = resolved;
+        entry.replica = "r1";
+        entry.created = 1;
+        return entry;
+    }
+
+    LogEntry & fence(const String & type) { return append(type, epoch_a + "-f" + std::to_string(next_fence++)); }
+
+    LogEntry & schema(const String & type, Int32 version)
+    {
+        auto & entry = fence(type);
+        entry.metadata = "metadata " + std::to_string(version);
+        entry.columns = "columns " + std::to_string(version);
+        entry.metadata_version = version;
+        return entry;
+    }
+
+    LogEntry & insert(const String & epoch, UInt64 counter, const String & name, const Strings & tokens = {}, UInt64 mark = 0)
+    {
+        const auto uid = epoch + "-i" + std::to_string(counter);
+        auto & entry = append("insert", uid, {mark, 0, 0, 0});
+        entry.added.emplace_back(makePart(name, uid), std::nullopt);
+        for (const auto & token : tokens)
+            entry.tokens.emplace_back(token);
+        return entry;
+    }
+
+    static PartRecord makePart(const String & name, const String & uid)
+    {
+        PartRecord record;
+        record.name = name;
+        record.uid = uid;
+        record.rows = 1;
+        record.bytes = 100;
+        record.uncompressed_bytes = 200;
+        record.checksum = String(32, 'A');
+        record.created = 1;
+        record.storage = "packed";
+        record.metadata_end = 8;
+        record.index_end = 16;
+        record.own_blobs = 1;
+        record.own_bytes = 100;
+        record.blobs.emplace_back(AttemptID::parse(uid).blobKey(root_a, 16, 0), 100, "data.packed");
+        return record;
+    }
+
+    static RemovedPart removed(const String & name, const String & uid)
+    {
+        return makePart(name, uid);
+    }
+
+    /// Everything from the first entry on.
+    FoldedState fold(UInt64 token_window = window) const
+    {
+        TableState empty;
+        empty.incarnation = root_a;
+        empty.generation = 1;
+        StateFold result(std::move(empty), token_window);
+        for (size_t i = 0; i < entries.size(); ++i)
+            result.apply(i, entries[i]);
+        return std::move(result).finish();
+    }
+
+private:
+    UInt64 next_fence = 0;
+};
+
+/// As if the records had been written to one segment.
+TableState withSegment(FoldedState && folded)
+{
+    if (!folded.records.empty())
+        folded.state.segments.emplace_back(String(31, '0') + std::to_string(folded.state.segments.size()));
+    for (auto * parts : {&folded.state.parts, &folded.state.detached})
+        for (auto & part : *parts)
+            if (part.segment == TableState::no_segment)
+                part.segment = folded.state.segments.size() - 1;
+    return std::move(folded.state);
+}
+
+std::vector<String> partNames(const auto & parts)
+{
+    std::vector<String> names;
+    for (const auto & part : parts)
+        names.emplace_back(part.name);
+    return names;
+}
+
+std::vector<String> hashes(const TableState & state)
+{
+    std::vector<String> result;
+    for (const auto & token : state.tokens)
+        result.emplace_back(token.hash);
+    return result;
+}
+
+using Names = std::vector<String>;
+
+TEST(SharedMergeTreeRecoveryState, Parts)
+{
+    Log log;
+    log.schema("create", 0);
+    log.insert(epoch_a, 0, "all_0_0_0");
+    log.insert(epoch_a, 1, "all_1_1_0");
+    log.insert(epoch_b, 0, "all_2_2_0");
+    auto & merge = log.append("merge", epoch_b + "-m0");
+    merge.removed = {Log::removed("all_0_0_0", epoch_a + "-i0"), Log::removed("all_1_1_0", epoch_a + "-i1")};
+    merge.added.emplace_back(Log::makePart("all_0_1_1", epoch_b + "-m0"), std::nullopt);
+    auto & detach = log.fence("detach");
+    detach.removed = {Log::removed("all_2_2_0", epoch_b + "-i0")};
+    detach.detached = {Log::makePart("all_2_2_0", epoch_a + "-c0")};
+    detach.void_ranges.emplace_back(BlockRange{0, 5}, "all");
+
+    auto folded = log.fold();
+    EXPECT_EQ(partNames(folded.state.parts), Names{"all_0_1_1"});
+    EXPECT_EQ(partNames(folded.state.detached), Names{"all_2_2_0"});
+    /// Only parts that are still there need a record.
+    EXPECT_EQ(partNames(folded.records), (Names{"all_0_1_1", "all_2_2_0"}));
+    ASSERT_EQ(folded.state.partitions.size(), 1);
+    EXPECT_EQ(folded.state.partitions[0].last_block, 5);
+    EXPECT_EQ(folded.state.position, 5);
+    EXPECT_EQ(folded.state.id, epoch_a + "-f1");
+
+    auto & attach = log.append("attach", epoch_a + "-c1");
+    attach.removed = {Log::removed("all_2_2_0", epoch_a + "-c0")};
+    attach.added.emplace_back(Log::makePart("all_6_6_0", epoch_a + "-c1"), std::nullopt);
+    folded = log.fold();
+    EXPECT_EQ(partNames(folded.state.parts), (Names{"all_0_1_1", "all_6_6_0"}));
+    EXPECT_TRUE(folded.state.detached.empty());
+}
+
+TEST(SharedMergeTreeRecoveryState, Tokens)
+{
+    Log log;
+    log.schema("create", 0);
+    log.insert(epoch_a, 0, "1_0_0_0", {"x", "y"});
+    log.insert(epoch_a, 1, "1_1_1_0", {"z"});
+    log.insert(epoch_a, 2, "2_0_0_0", {"w"});
+    EXPECT_EQ(hashes(log.fold().state), (Names{"x", "y", "z", "w"}));
+
+    /// The oldest ones go first, by their number only.
+    EXPECT_EQ(hashes(log.fold(3).state), (Names{"y", "z", "w"}));
+    EXPECT_EQ(hashes(log.fold(0).state), Names{});
+
+    /// The cleaner had removed the token because of its age, and the same data was inserted again.
+    log.insert(epoch_a, 3, "2_1_1_0", {"y"});
+    auto folded = log.fold();
+    EXPECT_EQ(hashes(folded.state), (Names{"x", "z", "w", "y"}));
+    EXPECT_EQ(folded.state.tokens.back().name, "2_1_1_0");
+
+    /// A drop voids the tokens of its blocks, in its partition only, also if the part was merged before.
+    auto & drop = log.fence("drop");
+    drop.void_ranges.emplace_back(BlockRange{1, 7}, "1");
+    drop.removed = {Log::removed("1_1_1_0", epoch_a + "-i1")};
+    EXPECT_EQ(hashes(log.fold().state), (Names{"x", "w", "y"}));
+    log.fence("drop").void_ranges.emplace_back(BlockRange{0, 0}, "1");
+    EXPECT_EQ(hashes(log.fold().state), (Names{"w", "y"}));
+}
+
+TEST(SharedMergeTreeRecoveryState, Epochs)
+{
+    auto epochs = [](const TableState & state)
+    {
+        Names result;
+        for (const auto & epoch : state.epochs)
+            result.emplace_back(epoch.epoch.substr(0, 1) + " " + epoch.state + " " + std::to_string(epoch.mark));
+        return result;
+    };
+    auto committed = [](const TableState & state) { return Names(state.committed.begin(), state.committed.end()); };
+
+    Log log;
+    log.schema("create", 0);
+    /// The insert 0 is still running.
+    log.insert(epoch_b, 1, "all_1_1_0");
+    log.insert(epoch_b, 2, "all_2_2_0");
+    auto state = log.fold().state;
+    EXPECT_EQ(epochs(state), (Names{"a open 0", "b open 0"}));
+    EXPECT_EQ(committed(state), (Names{epoch_b + "-i1", epoch_b + "-i2"}));
+
+    log.insert(epoch_b, 4, "all_4_4_0", {}, 2);
+    /// Marks can arrive in another order.
+    log.insert(epoch_b, 3, "all_3_3_0", {}, 1);
+    state = log.fold().state;
+    EXPECT_EQ(epochs(state), (Names{"a open 0", "b open 2"}));
+    EXPECT_EQ(committed(state), (Names{epoch_b + "-i2", epoch_b + "-i3", epoch_b + "-i4"}));
+
+    log.fence("close epoch").closed = epoch_b;
+    EXPECT_EQ(epochs(log.fold().state), (Names{"a open 0", "b closed 2"}));
+
+    /// Nothing can be committed under a closed epoch, or below a mark.
+    log.insert(epoch_b, 5, "all_5_5_0");
+    EXPECT_THROW(log.fold(), Exception);
+    log.entries.resize(5);
+    log.insert(epoch_b, 0, "all_0_0_0");
+    EXPECT_THROW(log.fold(), Exception);
+}
+
+TEST(SharedMergeTreeRecoveryState, Schema)
+{
+    auto mutation = [](const String & id, Int64 block)
+    {
+        return Mutation{id, "format version: 1\ncreate time: 2026-12-27 00:00:00\nsource replica: r1\nblock numbers count: 1\nall\t"
+            + std::to_string(block) + "\ncommands: DELETE WHERE 1\nalter version: -1\n"};
+    };
+
+    Log log;
+    log.schema("create", 0);
+    log.schema("alter", 1);
+    log.fence("mutation").mutation = mutation("0000000000", 7);
+    auto state = log.fold().state;
+    EXPECT_EQ(state.metadata, "metadata 1");
+    EXPECT_EQ(state.columns, "columns 1");
+    EXPECT_FALSE(state.altered);
+    EXPECT_EQ(state.next_mutation, 1);
+    EXPECT_EQ(state.partitions.at(0).last_block, 7);
+
+    log.schema("alter", 2).mutation = mutation("0000000001", 9);
+    log.schema("alter", 3);
+    log.fence("forget mutation").forget_mutations = {"0000000000"};
+    state = log.fold().state;
+    EXPECT_EQ(state.metadata_version, 3);
+    EXPECT_EQ(state.altered, 2);
+    EXPECT_EQ(state.next_mutation, 2);
+    ASSERT_EQ(state.mutations.size(), 1);
+    EXPECT_EQ(state.mutations[0].id, "0000000001");
+    EXPECT_EQ(state.partitions.at(0).last_block, 9);
+}
+
+TEST(SharedMergeTreeRecoveryState, UnexpectedEntries)
+{
+    auto check = [](auto add)
+    {
+        Log log;
+        log.schema("create", 0);
+        log.insert(epoch_a, 0, "all_0_0_0");
+        log.fold();
+        add(log);
+        EXPECT_THROW(log.fold(), Exception);
+    };
+    check([](Log & log) { log.schema("create", 1); });
+    check([](Log & log) { log.insert(epoch_a, 0, "all_1_1_0"); });
+    check([](Log & log) { log.insert(epoch_a, 1, "all_0_0_0"); });
+    /// The name fits, but it is another part.
+    check([](Log & log)
+    {
+        auto & drop = log.fence("drop");
+        drop.void_ranges.emplace_back(BlockRange{0, 0}, "all");
+        drop.removed = {Log::removed("all_0_0_0", epoch_a + "-i7")};
+    });
+    check([](Log & log) { log.fence("forget mutation").forget_mutations = {"0000000000"}; });
+
+    StateFold fold({}, window);
+    EXPECT_THROW(fold.apply(1, Log().fence("empty")), Exception);
+}
+
+TEST(SharedMergeTreeRecoveryState, Formats)
+{
+    Log log;
+    log.schema("create", 0);
+    log.insert(epoch_a, 0, "all_0_0_0", {"x"});
+    log.insert(epoch_a, 1, "all_1_1_0", {"y"});
+    auto folded = log.fold();
+
+    Segment segment;
+    for (const auto & record : folded.records)
+        segment.parts.emplace_back(record, std::nullopt);
+    const auto segment_text = serializeRecord(segment);
+    EXPECT_EQ(serializeRecord(parseRecord<Segment>(segment_text)), segment_text);
+    EXPECT_EQ(serializeRecord(parseRecord<Segment>(segment_text).parts.at(1).part), serializeRecord(segment.parts[1].part));
+
+    const auto state = withSegment(std::move(folded));
+    const auto text = serializeRecord(state);
+    EXPECT_EQ(text,
+        "format version: 1\nincarnation: " + root_a + "\ngeneration: 1\nposition: 2\nid: " + epoch_a + "-i1\n"
+        "metadata version: 0\nmetadata: metadata 0\ncolumns: columns 0\nnext: 0\ntoken window: 100\n"
+        "partition: all\t1\nsegment: " + String(32, '0') + "\n"
+        "part: all_0_0_0\t" + epoch_a + "-i0\t0\npart: all_1_1_0\t" + epoch_a + "-i1\t0\n"
+        "token: x\tall_0_0_0\t" + epoch_a + "-i0\t0\ntoken: y\tall_1_1_0\t" + epoch_a + "-i1\t1\n"
+        "epoch: " + epoch_a + "\topen\t0\ncommitted: " + epoch_a + "-i0\ncommitted: " + epoch_a + "-i1\n");
+    EXPECT_EQ(serializeRecord(parseRecord<TableState>(text)), text);
+    auto change = [](String value, const String & from, const String & to) { return value.replace(value.find(from), from.size(), to); };
+    /// A part without a segment, above the last block, and an insert below the mark.
+    EXPECT_THROW(parseRecord<TableState>(change(text, "-i1\t0\n", "-i1\t1\n")), Exception);
+    EXPECT_THROW(parseRecord<TableState>(change(text, "partition: all\t1", "partition: all\t0")), Exception);
+    EXPECT_THROW(parseRecord<TableState>(change(text, "\topen\t0", "\topen\t1")), Exception);
+
+    Delta delta;
+    delta.from_id = epoch_a + "-f0";
+    for (size_t i = 1; i < 3; ++i)
+        delta.entries.emplace_back(i, serializeRecord(log.entries[i]));
+    const auto delta_text = serializeRecord(delta);
+    const auto parsed = parseRecord<Delta>(delta_text);
+    EXPECT_EQ(serializeRecord(parsed), delta_text);
+    EXPECT_EQ(parsed.entries.at(1).text, delta.entries[1].text);
+    /// A cut object, and a gap.
+    EXPECT_THROW(parseRecord<Delta>(delta_text.substr(0, delta_text.size() - 1)), Exception);
+    EXPECT_THROW(parseRecord<Delta>(change(change(delta_text, "to: 2", "to: 3"), "entry: 2", "entry: 3")), Exception);
+}
+
+class SharedMergeTreeRecoveryChain : public SharedMergeTreeRecoveryObjectsTest
+{
+protected:
+    Log log;
+
+    void SetUp() override
+    {
+        SharedMergeTreeRecoveryObjectsTest::SetUp();
+        log.schema("create", 0);
+        for (size_t i = 0; i < 9; ++i)
+            log.insert(epoch_a, i, fmt::format("all_{0}_{0}_0", i), {"token" + std::to_string(i)});
+    }
+
+    /// The state after the entry `position`.
+    TableState stateAt(size_t position) const
+    {
+        Log part = log;
+        part.entries.resize(position + 1);
+        return withSegment(part.fold());
+    }
+
+    String writeState(bool is_first, size_t position, char id) const
+    {
+        const StateName name{is_first, 1, static_cast<Int64>(position), String(32, id)};
+        makeObjects().write(name.toString(), stateAt(position));
+        return name.toString();
+    }
+
+    void writeDelta(Int64 from, Int64 to) const
+    {
+        Delta delta;
+        delta.from_id = log.entries[from].id;
+        for (Int64 i = from + 1; i <= to; ++i)
+            delta.entries.emplace_back(i, serializeRecord(log.entries[i]));
+        makeObjects().writeOnce(getDeltaName(1, from), delta);
+    }
+
+    void start(const String & first) const { makeObjects().writeOnce(getGenerationStartName(1), GenerationStart{first, {}}); }
+
+    void remove(const String & name) const { storage->removeObjectIfExists(StoredObject(directory->path() + "/recovery/" + root_a + "/" + name)); }
+
+    RecoveryChain read() const
+    {
+        auto chain = readRecoveryChain(makeObjects(), 1);
+        EXPECT_TRUE(chain);
+        return std::move(*chain);
+    }
+
+    /// Whoever reads the chain has to come to the state at `position`.
+    void expectState(size_t position) const
+    {
+        auto chain = read();
+        EXPECT_EQ(chain.position, position);
+        EXPECT_EQ(chain.id, log.entries[position].id);
+        auto expected = stateAt(position);
+        auto state = withSegment(std::move(chain).fold(window));
+        /// Only the segments depend on the way.
+        for (auto * current : {&expected, &state})
+        {
+            current->segments = {String(32, '0')};
+            for (auto & part : current->parts)
+                part.segment = 0;
+        }
+        EXPECT_EQ(serializeRecord(state), serializeRecord(expected));
+    }
+};
+
+TEST_F(SharedMergeTreeRecoveryChain, FromDeltaToDelta)
+{
+    EXPECT_FALSE(readRecoveryChain(makeObjects(), 1));
+    writeState(true, 3, 'e');
+    const auto first = writeState(true, 0, 'd');
+    /// Candidates never count by themselves.
+    EXPECT_FALSE(readRecoveryChain(makeObjects(), 1));
+    start(first);
+    expectState(0);
+    writeDelta(0, 2);
+    writeDelta(2, 3);
+    writeDelta(3, 7);
+    expectState(7);
+    EXPECT_EQ(read().beginning, first);
+}
+
+TEST_F(SharedMergeTreeRecoveryChain, NewestBase)
+{
+    const auto first = writeState(true, 0, 'd');
+    start(first);
+    writeDelta(0, 2);
+    writeDelta(2, 5);
+    writeDelta(5, 6);
+    writeState(false, 2, 'a');
+    const auto base = writeState(false, 5, 'b');
+    writeState(false, 5, 'c');
+    EXPECT_EQ(read().beginning, base);
+    expectState(6);
+
+    /// Everything before it can be deleted.
+    remove(first);
+    remove(getDeltaName(1, 0));
+    remove(getDeltaName(1, 2));
+    expectState(6);
+
+    /// A delayed request writes a deleted delta again. Its writer had read the log earlier or later than the one that was faster.
+    writeDelta(2, 4);
+    expectState(6);
+    remove(getDeltaName(1, 2));
+    writeDelta(2, 9);
+    expectState(6);
+}
+
+TEST_F(SharedMergeTreeRecoveryChain, ReplacedWhileReading)
+{
+    const auto first = writeState(true, 0, 'd');
+    start(first);
+    writeDelta(0, 2);
+    writeDelta(2, 5);
+    /// Between the first list and the second one, a base replaces everything, and a deleted delta comes back with an earlier end.
+    storage->on_list = [&](size_t number)
+    {
+        if (number != 1)
+            return;
+        writeState(false, 5, 'b');
+        remove(getDeltaName(1, 0));
+        writeDelta(0, 1);
+    };
+    expectState(5);
+    EXPECT_GE(storage->lists, 2);
+
+    /// The end moves on after it was reached.
+    storage->lists = 0;
+    storage->on_list = [&](size_t number)
+    {
+        if (number == 2)
+            writeDelta(5, 8);
+    };
+    expectState(8);
+}
+
+TEST_F(SharedMergeTreeRecoveryChain, Damaged)
+{
+    const auto first = writeState(true, 0, 'd');
+    start(first);
+    writeDelta(0, 2);
+    writeDelta(2, 5);
+    writeDelta(5, 7);
+
+    remove(getDeltaName(1, 2));
+    EXPECT_THROW(read(), Exception);
+
+    /// It begins where the chain has arrived, but after another entry.
+    std::swap(log.entries[2].id, log.entries[3].id);
+    writeDelta(2, 5);
+    EXPECT_THROW(read(), Exception);
+    std::swap(log.entries[2].id, log.entries[3].id);
+
+    remove(getDeltaName(1, 2));
+    writeDelta(2, 5);
+    expectState(7);
+    remove(first);
+    EXPECT_THROW(read(), Exception);
 }
 
 }

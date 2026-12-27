@@ -23,6 +23,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int FILE_ALREADY_EXISTS;
+    extern const int LOGICAL_ERROR;
     extern const int S3_ERROR;
     extern const int SUPPORT_IS_DISABLED;
 }
@@ -30,7 +31,8 @@ namespace ErrorCodes
 namespace
 {
 
-constexpr size_t max_object_size = 1024 * 1024;
+/// The largest objects are bases with the names of all parts.
+constexpr size_t max_object_size = 1024 * 1024 * 1024;
 
 /// Whether the storage has refused the write because the object exists. Any other error proves nothing.
 bool isRefusedByCondition(std::exception_ptr error)
@@ -80,6 +82,32 @@ void SharedMergeTreeRecoveryObjects::writeIfAbsent(const String & name, const St
     auto out = storage->writeObject(StoredObject(directory + name), WriteMode::Rewrite, /*attributes=*/ {}, DBMS_DEFAULT_BUFFER_SIZE, settings);
     writeString(content, *out);
     out->finalize();
+}
+
+void SharedMergeTreeRecoveryObjects::writeContent(const String & name, const String & content) const
+{
+    auto settings = write_settings;
+    settings.enable_filesystem_cache_on_write_operations = false;
+
+    auto out = storage->writeObject(StoredObject(directory + name), WriteMode::Rewrite, /*attributes=*/ {}, DBMS_DEFAULT_BUFFER_SIZE, settings);
+    writeString(content, *out);
+    out->finalize();
+}
+
+VectorWithMemoryTracking<String> SharedMergeTreeRecoveryObjects::list() const
+{
+    RelativePathsWithMetadata children;
+    storage->listObjects(directory, children, /*max_keys=*/ 0);
+
+    VectorWithMemoryTracking<String> names;
+    names.reserve(children.size());
+    for (const auto & child : children)
+    {
+        if (!child->relative_path.starts_with(directory))
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The listing of {} contains {}", directory, child->relative_path);
+        names.emplace_back(child->relative_path.substr(directory.size()));
+    }
+    return names;
 }
 
 std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const String & name) const

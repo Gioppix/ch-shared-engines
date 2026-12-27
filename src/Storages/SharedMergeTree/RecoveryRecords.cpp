@@ -59,6 +59,12 @@ String StateName::toString() const
     return fmt::format("{}-{}-{:0{}}-{}", is_first ? "first" : "base", checkGeneration(generation), position, position_digits, id);
 }
 
+String getDeltaName(UInt64 generation, Int64 from)
+{
+    require(from >= 0, "position");
+    return fmt::format("delta-{}-{:0{}}", checkGeneration(generation), from, position_digits);
+}
+
 String getGenerationEndName(UInt64 generation)
 {
     return "generation-" + checkGeneration(generation);
