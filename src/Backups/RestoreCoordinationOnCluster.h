@@ -52,6 +52,7 @@ public:
     /// Sets that this replica is going to restore a partition in a replicated table.
     /// The function returns false if this partition is being already restored by another replica.
     bool acquireInsertingDataIntoReplicatedTable(const String & table_zk_path) override;
+    SharedMergeTreeReplica acquireInsertingDataIntoSharedMergeTree(const String & table_zk_path, const SharedMergeTreeReplica & replica) override;
 
     /// Sets that this replica is going to restore a ReplicatedAccessStorage.
     /// The function returns false if this access storage is being already restored by another replica.

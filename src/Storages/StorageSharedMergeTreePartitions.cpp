@@ -21,9 +21,11 @@
 #include <Parsers/ASTColumnDeclaration.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTFunction.h>
+#include <Parsers/ASTIdentifier_fwd.h>
 #include <Parsers/ASTPartition.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskBase.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
+#include <Storages/MergeTree/MergeTreeIndices.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
 #include <Storages/MutationCommands.h>
@@ -35,6 +37,7 @@
 #include <Storages/SharedMergeTree/copyPartWithoutCalculatedFiles.h>
 #include <Storages/StorageProxy.h>
 #include <Common/FailPoint.h>
+#include <Common/FieldVisitorConvertToNumber.h>
 #include <Common/LockMemoryExceptionInThread.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/OptimizedRegularExpression.h>
@@ -109,6 +112,7 @@ namespace Setting
 
 namespace MergeTreeSetting
 {
+    extern const MergeTreeSettingsUInt64 index_granularity;
     extern const MergeTreeSettingsUInt64 max_bytes_to_buffer_for_packed_part;
 }
 
@@ -203,6 +207,15 @@ public:
         needs_empty_table = needs_empty_table_;
     }
 
+    /// Other statements copy their parts again if a commit was lost, but a RESTORE has uploaded them once, which can take hours. So as soon as
+    /// it is proven that the commit is not in the log, its step takes the parts back at its beginning, and sends them with other numbers.
+    void takeBack(CopiedParts & copies)
+    {
+        for (size_t i = 0; i < absent_parts.size(); ++i)
+            copies[i].new_part = std::move(absent_parts[i]);
+        absent_parts.clear();
+    }
+
     void setDatabaseTransaction(const ContextPtr & context, bool finishes_entry_)
     {
         database_transaction = context->getZooKeeperMetadataTransaction();
@@ -260,6 +273,12 @@ public:
                             resolved.source->updater->acknowledge(*source_sequence, resolved.source_id);
                         if (resolved.is_last)
                             return;
+                    }
+                    else if (is_restore)
+                    {
+                        for (const auto & new_part : resolved.new_parts)
+                            storage.updater->removeLocalPart(new_part.attempt->uid());
+                        absent_parts = std::move(resolved.new_parts);
                     }
                     else
                         discard(resolved.new_parts);
@@ -507,6 +526,8 @@ private:
 
     /// The last request, if its outcome is not known.
     std::optional<Sent> sent;
+    /// Only of a RESTORE, see `takeBack`.
+    NewParts absent_parts;
     /// The last commit of the statement, which has an entry above everything that the statement has read. After an earlier one, another
     /// statement can have done the rest.
     bool has_last_commit = false;
@@ -1101,7 +1122,8 @@ std::optional<Refused> StorageSharedMergeTree::PartitionStatement::sendCopies(
         /// Empty if they were sent, and nobody knows yet what has become of them.
         for (size_t i = 0; i < new_parts.size(); ++i)
             copies[i].new_part = std::move(new_parts[i]);
-        if (new_parts.empty())
+        /// A RESTORE needs the records, see `takeBack`.
+        if (new_parts.empty() && !is_restore)
             copies.clear();
     });
     return send(joined, commit, entry, views, std::move(new_parts), /*is_last=*/ true, /*keep_refused_parts=*/ true, source);
@@ -1574,6 +1596,11 @@ StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::uploadPartFromBackup(
         .withPartInfo(info)
         .withPartFormatFromDisk()
         .build();
+    /// Before the marks are read. A part without adaptive granularity takes `index_granularity` from the table, so it cannot show another one.
+    if ((!definition.has_same_granularity && !part->index_granularity_info.mark_type.adaptive) || !canReplacePartition(part))
+        throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+            "The part {} of the backup does not fit the granularity of the table {}: a table without adaptive granularity (`index_granularity_bytes` = 0) "
+            "needs the same `index_granularity` and `index_granularity_bytes` as in the backup", path_in_backup, getStorageID().getNameForLogs());
     part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
 
     /// The definition in a backup need not fit its parts: other engines read it first and collect the parts later. A column that the
@@ -1588,7 +1615,9 @@ StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::uploadPartFromBackup(
             throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
                 "The part {} of the backup has the column {}, which the table {} does not have",
                 path_in_backup, backQuoteIfNeed(column.name), getStorageID().getNameForLogs());
-        if (!expected->type->equals(*column.type))
+        /// Some changes of a type, like another value of an `Enum`, need no mutation. The table of the backup has read this part in the same way.
+        if (definition.has_same_types ? !isRepresentationPreservingConversion(column.type.get(), expected->type.get())
+            : expected->type->getName() != column.type->getName())
             throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
                 "The column {} has the type {} in the part {} of the backup, and the type {} in the table {}",
                 backQuoteIfNeed(column.name), column.type->getName(), path_in_backup, expected->type->getName(), getStorageID().getNameForLogs());
@@ -1675,7 +1704,8 @@ private:
                 commit.setRestore(/*needs_empty_table_=*/ needs_empty_table && !start);
                 commit.run("the RESTORE", [&](const JoinedPtr & current)
                 {
-                    if (!copies.empty() && copies.front().new_part.attempt->getJoined().epoch.epoch != current->epoch.epoch)
+                    commit.takeBack(copies);
+                    if (copies.front().new_part.attempt->getJoined().epoch.epoch != current->epoch.epoch)
                         throw Exception(ErrorCodes::ABORTED, "This replica had to join the table again, so the uploaded parts cannot be used any more");
                     return storage->tryReplacePartition(current, /*partition_id=*/ {}, /*replace=*/ false, copies, commit);
                 });
@@ -1803,7 +1833,7 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
             throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
                 "{} is the inner table of a view that existed before the RESTORE, and the view was not compared with the one in the backup, so nobody "
                 "knows whether the parts have the same keys. Do not use the setting `allow_different_table_def` for it", getStorageID().getNameForLogs());
-        return {.keep_level = merging_params.mode == MergingParams::Ordinary, .keep_calculated_files = false, .calculated_differently = {}};
+        return {.keep_level = merging_params.mode == MergingParams::Ordinary, .has_same_granularity = true};
     }
     const auto * definition = query->as<ASTCreateQuery>() ? query->as<ASTCreateQuery>()->storage : nullptr;
     if (!definition || !definition->engine)
@@ -1819,24 +1849,61 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
                 "The structure of {} was changed by an ALTER since the RESTORE has compared it with the backup. Nothing was restored. Repeat the RESTORE",
                 getStorageID().getNameForLogs());
         /// The rules of `Graphite` are in the config of the server.
-        return {.keep_level = merging_params.mode != MergingParams::Graphite, .keep_calculated_files = true, .calculated_differently = {}};
+        return {.keep_level = merging_params.mode != MergingParams::Graphite, .keep_calculated_files = true, .has_same_granularity = true, .has_same_types = true};
     }
 
-    /// The parts are named by the partition key and sorted by the sorting key.
-    const auto check_key = [&](const char * what, const ASTPtr & in_backup, const KeyDescription & expected)
+    const auto get = [](const IAST * ast) { return ast ? ast->clone() : nullptr; };
+    const auto & columns = metadata_snapshot->getColumns();
+    ColumnsDescription columns_in_backup;
+    if (const auto * list = query->as<ASTCreateQuery>()->columns_list; list && list->columns)
+        columns_in_backup = InterpreterCreateQuery::getColumnsDescription(
+            *list->columns, restorer.getContext(), LoadingStrictnessLevel::ATTACH, /*is_restore_from_backup=*/ true);
+    /// The names of the types, because `equals` takes two time zones for the same type, but keys and defaults can depend on them.
+    for (const auto & column : columns_in_backup.getAllPhysical())
     {
-        const auto key = KeyDescription::getKeyFromAST(in_backup, metadata_snapshot->getColumns(), metadata_snapshot->virtuals, restorer.getContext());
+        const auto expected = columns.tryGetPhysical(column.name);
+        if (!expected)
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "The table in the backup has the column {}, which the table {} does not have",
+                backQuoteIfNeed(column.name), getStorageID().getNameForLogs());
+        if (expected->type->getName() != column.type->getName())
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "The column {} has the type {} in the backup, and the type {} in the table {}",
+                backQuoteIfNeed(column.name), column.type->getName(), expected->type->getName(), getStorageID().getNameForLogs());
+    }
+
+    /// The parts are named by the partition key and sorted by the sorting key, and have an index by the primary key.
+    const auto check_key = [&](const char * what, const KeyDescription & in_backup, const KeyDescription & expected)
+    {
         const auto format = [](const KeyDescription & description)
         {
             return description.expression_list_ast ? description.expression_list_ast->formatWithSecretsOneLine() : String{};
         };
-        if (format(key) != format(expected) || key.reverse_flags != expected.reverse_flags)
+        if (format(in_backup) != format(expected) || in_backup.reverse_flags != expected.reverse_flags)
             throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "The {} key of the table {} is ({}), but in the backup it is ({})",
-                what, getStorageID().getNameForLogs(), format(expected), format(key));
+                what, getStorageID().getNameForLogs(), format(expected), format(in_backup));
     };
-    const auto get = [](const IAST * ast) { return ast ? ast->clone() : nullptr; };
-    check_key("partition", get(definition->partition_by), metadata_snapshot->getPartitionKey());
-    check_key("sorting", get(definition->order_by ? definition->order_by : definition->primary_key), metadata_snapshot->getSortingKey());
+    const auto get_key = [&](const IAST * ast, const NamesAndTypesList & additional_columns = {})
+    {
+        return KeyDescription::getKeyFromAST(get(ast), columns, metadata_snapshot->virtuals, restorer.getContext(), additional_columns);
+    };
+    /// As in `registerStorageMergeTree`: the version, which is the last argument of this engine, also sorts the rows.
+    NamesAndTypesList additional_columns;
+    if (definition->engine->name.ends_with("VersionedCollapsingMergeTree"))
+    {
+        const auto version = definition->engine->arguments && !definition->engine->arguments->children.empty()
+            ? tryGetIdentifierName(definition->engine->arguments->children.back()) : std::nullopt;
+        if (!version)
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "The engine in the backup of {} has no version column", getStorageID().getNameForLogs());
+        additional_columns.push_back(columns.getPhysical(*version));
+    }
+    const auto * order_by = definition->order_by ? definition->order_by : definition->primary_key;
+    const auto sorting_key = get_key(order_by, additional_columns);
+    check_key("partition", get_key(definition->partition_by), metadata_snapshot->getPartitionKey());
+    check_key("sorting", sorting_key, metadata_snapshot->getSortingKey());
+    check_key("primary",
+        definition->primary_key
+            ? KeyDescription::getPrimaryKeyFromAST(get(definition->primary_key), sorting_key, columns, metadata_snapshot->virtuals, restorer.getContext())
+            : get_key(order_by),
+        metadata_snapshot->getPrimaryKey());
 
     /// A part has the bounds of its times, calculated by the TTL in the backup. With another one, a merge would delete rows too early.
     const auto collect_ttls = [](const ASTPtr & table_ttl, const auto & column_ttls)
@@ -1863,6 +1930,11 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
         throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "The TTL of the table {} is ({}), but in the backup it is ({}). Restore the table with "
             "the TTL of the backup, and change it afterwards with ALTER TABLE", getStorageID().getNameForLogs(), expected, in_backup);
 
+    /// A part without adaptive granularity does not say how many rows a mark has.
+    const Field * granularity_in_backup = definition->settings ? definition->settings->changes.tryGet("index_granularity") : nullptr;
+    const bool has_same_granularity = granularity_in_backup
+        && applyVisitor(FieldVisitorConvertToNumber<UInt64>(), *granularity_in_backup) == (*getSettings())[MergeTreeSetting::index_granularity];
+
     /// A part that is older than a column has no values for it. The default can read any `ALIAS` or `EPHEMERAL` column.
     const auto get_definition = [](const ColumnDescription & column)
     {
@@ -1871,15 +1943,12 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
             res += " " + toString(column.default_desc.kind) + " " + column.default_desc.expression->formatIgnoringRedundantParentheses();
         return res;
     };
-    DefinitionInBackup result{.keep_level = merging_params.mode == MergingParams::Ordinary, .keep_calculated_files = false, .calculated_differently = {}};
+    DefinitionInBackup result{
+        .keep_level = merging_params.mode == MergingParams::Ordinary, .has_same_granularity = has_same_granularity, .has_same_types = true};
     String different_base;
-    ColumnsDescription columns_in_backup;
-    if (const auto * columns = query->as<ASTCreateQuery>()->columns_list; columns && columns->columns)
-        columns_in_backup = InterpreterCreateQuery::getColumnsDescription(
-            *columns->columns, restorer.getContext(), LoadingStrictnessLevel::ATTACH, /*is_restore_from_backup=*/ true);
     for (const auto & column : columns_in_backup)
     {
-        const auto * other = metadata_snapshot->getColumns().tryGet(column.name);
+        const auto * other = columns.tryGet(column.name);
         if (!other || get_definition(column) == get_definition(*other))
             continue;
         const auto reason = fmt::format("{} is '{}' there and '{}' in the backup", backQuoteIfNeed(column.name), get_definition(*other), get_definition(column));
@@ -1890,8 +1959,7 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
     }
     if (!different_base.empty())
         for (const auto & column : columns_in_backup.getAllPhysical())
-            if (metadata_snapshot->getColumns().has(column.name))
-                result.calculated_differently.emplace(column.name, different_base);
+            result.calculated_differently.emplace(column.name, different_base);
 
     /// `FINAL` takes a part with a level as merged by the rules of this table. An index, a projection or a statistic of the same name can
     /// have another expression, and nothing in the part shows that. Queries would leave out rows.
@@ -1907,11 +1975,24 @@ void StorageSharedMergeTree::restoreDataFromBackup(
         return;
     if (restorer.getRestoreSettings().restore_broken_parts_as_detached)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{} does not support RESTORE with the setting `restore_broken_parts_as_detached`", getName());
-    /// The other replicas get the parts from the log.
-    if (!restorer.getRestoreCoordination()->acquireInsertingDataIntoReplicatedTable(zookeeper_info.full_path))
+    const auto context = restorer.getContext();
+    std::optional<std::unordered_set<String>> partition_ids;
+    String partitions_as_text;
+    if (partitions)
+    {
+        partition_ids = getPartitionIDsFromQuery(*partitions, context);
+        partitions_as_text = fmt::format("{}", fmt::join(SetWithMemoryTracking<String>(partition_ids->begin(), partition_ids->end()), ","));
+    }
+    /// The other replicas get the parts from the log. They would lack rows if this replica restores only its own partitions.
+    const auto restoring = restorer.getRestoreCoordination()->acquireInsertingDataIntoSharedMergeTree(
+        zookeeper_info.full_path, {.replica_name = zookeeper_info.replica_name, .partitions = partitions_as_text});
+    if (restoring.partitions != partitions_as_text)
+        throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+            "The replicas {} and {} of the table {} are in one RESTORE with different partitions. Name all partitions for one of them, and leave "
+            "out the other one, which gets the same data", restoring.replica_name, zookeeper_info.replica_name, getStorageID().getNameForLogs());
+    if (restoring.replica_name != zookeeper_info.replica_name)
         return;
 
-    const auto context = restorer.getContext();
     PartitionStatement statement(*this, context);
     const auto joined = session->getJoined();
     updater->waitForHead(joined, [&] { statement.checkCancelled(); });
@@ -1933,9 +2014,6 @@ void StorageSharedMergeTree::restoreDataFromBackup(
     const auto metadata_snapshot = getInMemoryMetadataPtr(context, /*bypass_metadata_cache=*/ true);
     const auto definition = checkDefinitionFromBackup(restorer, data_path_in_backup, metadata_snapshot);
 
-    std::optional<std::unordered_set<String>> partition_ids;
-    if (partitions)
-        partition_ids = getPartitionIDsFromQuery(*partitions, context);
     VectorWithMemoryTracking<std::pair<MergeTreePartInfo, String>> selected;
     bool has_mutations = false;
     const String mutations_name = "mutations";

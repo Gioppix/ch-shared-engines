@@ -34,6 +34,16 @@ public:
     /// The function returns false if this partition is being already restored by another replica.
     virtual bool acquireInsertingDataIntoReplicatedTable(const String & table_zk_path) = 0;
 
+    struct SharedMergeTreeReplica
+    {
+        String replica_name;
+        /// The sorted ids of the partitions to restore, separated by commas. Empty if it is the whole table.
+        String partitions;
+    };
+
+    /// The same for a `SharedMergeTree` table. Returns the replica that restores the data, which is the first one that has called this.
+    virtual SharedMergeTreeReplica acquireInsertingDataIntoSharedMergeTree(const String & table_zk_path, const SharedMergeTreeReplica & replica) = 0;
+
     /// Sets that this replica is going to restore a ReplicatedAccessStorage.
     /// The function returns false if this access storage is being already restored by another replica.
     virtual bool acquireReplicatedAccessStorage(const String & access_storage_zk_path) = 0;

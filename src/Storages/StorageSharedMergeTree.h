@@ -536,6 +536,10 @@ private:
         bool keep_level = false;
         /// Skip indexes, projections and statistics.
         bool keep_calculated_files = false;
+        /// Whether the backup and the table have the same `index_granularity`.
+        bool has_same_granularity = false;
+        /// Whether every column has the same type in both definitions. Then a part can have an older type that needed no mutation.
+        bool has_same_types = false;
         /// Columns that the table calculates in another way than the one in the backup, with the reason. Each part needs values for them.
         MapWithMemoryTracking<String, String> calculated_differently;
     };

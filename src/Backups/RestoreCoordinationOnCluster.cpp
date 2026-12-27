@@ -6,6 +6,9 @@
 #include <Parsers/ASTCreateQuery.h>
 #include <Interpreters/CreateQueryUUIDs.h>
 #include <Functions/UserDefined/UserDefinedSQLObjectType.h>
+#include <IO/Operators.h>
+#include <IO/ReadBufferFromString.h>
+#include <IO/WriteBufferFromString.h>
 #include <Common/Scheduler/Workload/IWorkloadEntityStorage.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/escapeForFileName.h>
@@ -195,6 +198,30 @@ bool RestoreCoordinationOnCluster::acquireInsertingDataIntoReplicatedTable(const
             result = claimNode(zk, path, toString(current_host_index));
         });
     return result;
+}
+
+IRestoreCoordination::SharedMergeTreeReplica RestoreCoordinationOnCluster::acquireInsertingDataIntoSharedMergeTree(
+    const String & table_zk_path, const SharedMergeTreeReplica & replica)
+{
+    auto component_guard = Coordination::setCurrentComponent("RestoreCoordinationOnCluster::acquireInsertingDataIntoSharedMergeTree");
+    const String path = zookeeper_path + "/repl_tables_data_acquired/" + escapeForFileName(table_zk_path);
+    WriteBufferFromOwnString out;
+    out << "replica: " << escape << replica.replica_name << "\npartitions: " << escape << replica.partitions << "\n";
+    const String value = out.str();
+
+    /// By the name of the replica and not of the host, because one host can have two replicas.
+    SharedMergeTreeReplica res;
+    with_retries.retryLoop("acquireInsertingDataIntoSharedMergeTree",
+        [&](const WithRetries::FaultyKeeper & zk)
+        {
+            const auto code = zk->tryCreate(path, value, zkutil::CreateMode::Persistent);
+            if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
+                throw zkutil::KeeperException::fromPath(code, path);
+            const String found = code == Coordination::Error::ZOK ? value : zk->get(path);
+            ReadBufferFromString in(found);
+            in >> "replica: " >> escape >> res.replica_name >> "\npartitions: " >> escape >> res.partitions >> "\n";
+        });
+    return res;
 }
 
 bool RestoreCoordinationOnCluster::acquireReplicatedAccessStorage(const String & access_storage_zk_path)

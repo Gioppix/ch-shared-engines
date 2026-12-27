@@ -26,3 +26,7 @@ replica 2	30	735	9	3
 RESTORED
 replica 1	30	735	9	3
 replica 2	30	735	9	3
+-- the request is lost, and the RESTORE sends its parts again
+RESTORED
+replica 1	30	735	9	3
+replica 2	30	735	9	3

@@ -40,6 +40,7 @@ public:
     /// Sets that this replica is going to restore a partition in a replicated table.
     /// The function returns false if this partition is being already restored by another replica.
     bool acquireInsertingDataIntoReplicatedTable(const String & table_zk_path) override;
+    SharedMergeTreeReplica acquireInsertingDataIntoSharedMergeTree(const String & table_zk_path, const SharedMergeTreeReplica & replica) override;
 
     /// Sets that this replica is going to restore a ReplicatedAccessStorage.
     /// The function returns false if this access storage is being already restored by another replica.
@@ -87,6 +88,7 @@ private:
 
     std::set<std::pair<String /* database_zk_path */, String /* table_name */>> acquired_tables_in_replicated_databases TSA_GUARDED_BY(mutex);
     std::unordered_set<String /* table_zk_path */> acquired_data_in_replicated_tables TSA_GUARDED_BY(mutex);
+    std::unordered_map<String /* table_zk_path */, SharedMergeTreeReplica> acquired_data_in_shared_merge_trees TSA_GUARDED_BY(mutex);
     std::unordered_map<String, CreateQueryUUIDs> create_query_uuids TSA_GUARDED_BY(mutex);
     std::unordered_set<String /* root_zk_path */> acquired_data_in_keeper_map_tables TSA_GUARDED_BY(mutex);
     /// For each rocksdb_dir shared by several tables, keeps the highest election_id seen. The table whose

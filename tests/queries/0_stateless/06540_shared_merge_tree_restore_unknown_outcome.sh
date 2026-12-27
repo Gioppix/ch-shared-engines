@@ -84,3 +84,8 @@ sql "TRUNCATE TABLE r1"
 sql "SYSTEM ENABLE FAILPOINT smt_commit_partition_zk_fail_after_op"
 restore 10
 show
+echo "-- the request is lost, and the RESTORE sends its parts again"
+sql "TRUNCATE TABLE r1"
+sql "SYSTEM ENABLE FAILPOINT smt_commit_partition_zk_fail_before_op"
+restore 10
+show
