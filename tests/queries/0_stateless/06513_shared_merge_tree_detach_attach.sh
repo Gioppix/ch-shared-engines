@@ -30,12 +30,13 @@ function expect()
     sql "$2" | grep -o -m1 "$1" || echo "no $1: $2"
 }
 
+# Reads the objects themselves, not the filesystem cache.
 function show()
 {
     sql "SYSTEM SYNC REPLICA $1_1"
     sql "SELECT p, count(), sum(k), sum(length(v)), uniqExact(_part), countIf(_block_number != toUInt64(splitByChar('_', _part)[2]))
-        FROM $1_2 GROUP BY p ORDER BY p"
-    sql "SELECT p, count() FROM $1_1 GROUP BY p ORDER BY p SETTINGS optimize_use_projections = 1, force_optimize_projection = 1"
+        FROM $1_2 GROUP BY p ORDER BY p SETTINGS enable_filesystem_cache = 0"
+    sql "SELECT p, count() FROM $1_1 GROUP BY p ORDER BY p SETTINGS enable_filesystem_cache = 0, optimize_use_projections = 1, force_optimize_projection = 1"
     sql "SELECT 'detached', partition_id, name, reason, min_block_number, max_block_number, level, bytes_on_disk > 0,
             modification_time BETWEEN now() - 300 AND now() + 1, path
         FROM system.detached_parts WHERE database = currentDatabase() AND table = '$1_1' ORDER BY name"
@@ -92,8 +93,6 @@ for storage in packed full; do
     sql "ALTER TABLE ${storage}_2 ATTACH PART '1_0_1_1' FORMAT TSV" | cut -f 1-4
     sql "ALTER TABLE ${storage}_2 ATTACH PARTITION ALL FORMAT TSV" | cut -f 1-4
     show $storage
-    sql "SYSTEM DROP FILESYSTEM CACHE"
-    sql "SYSTEM DROP MARK CACHE"
     sql "CHECK TABLE ${storage}_1 SETTINGS check_query_single_value_result = 1"
 
     echo "-- the next owner of the same objects"
