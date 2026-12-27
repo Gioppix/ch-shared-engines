@@ -19,7 +19,6 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
-    extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
 }
 
@@ -65,14 +64,7 @@ void checkMarkerRead(const auto & read, const String & path, Int64 czxid, const 
         throwDropped(table);
 }
 
-void checkDependencies(const RemovedPart & part)
-{
-    /// The references have to go together with the record. Leave both until that is supported.
-    if (!part.deps.empty())
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot clean the part {}, because it uses objects of other parts", part.uid);
-}
-
-UnorderedSetWithMemoryTracking<String> toSet(const VectorWithMemoryTracking<String> & uids)
+UnorderedSetWithMemoryTracking<String> toSet(const auto & uids)
 {
     return {uids.begin(), uids.end()};
 }
@@ -216,11 +208,20 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
     }
 
     /// These parts have waited already before their entry has gone.
-    const auto & retired = lists[1].names;
-    result.is_finished = retired.empty() && sequences.size() == result.held + is_newest_empty && !(holding.holds_all && result.held);
+    auto & retired = lists[1].names;
+    result.is_finished = sequences.size() == result.held + is_newest_empty && !(holding.holds_all && result.held + retired.size());
     if (holding.holds_all)
+    {
         result.held += retired.size();
-    for (size_t start = holding.holds_all ? retired.size() : 0; start < retired.size(); start += records_in_one_read)
+        retired.clear();
+    }
+    else
+    {
+        const auto existing = toSet(retired);
+        std::erase_if(holding.referenced, [&](const auto & uid) { return !existing.contains(uid); });
+        std::erase_if(retired, [&](const auto & uid) { return holding.referenced.contains(uid); });
+    }
+    for (size_t start = 0; start < retired.size(); start += records_in_one_read)
     {
         Strings records;
         Strings references;
@@ -235,8 +236,13 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
         {
             if (referrers[i].error != Error::ZNONODE)
                 checkRead(referrers[i], references[i]);
-            if (responses[i].error == Error::ZNONODE || (referrers[i].error == Error::ZOK && !referrers[i].names.empty()))
+            if (responses[i].error == Error::ZNONODE)
                 continue;
+            if (referrers[i].error == Error::ZOK && !referrers[i].names.empty())
+            {
+                holding.referenced.insert(retired[start + i]);
+                continue;
+            }
             checkRead(responses[i], records[i]);
             const auto record = parseRecord<Retired>(responses[i].data);
             if (record.uid != retired[start + i])
@@ -245,11 +251,11 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
         }
     }
 
-    for (const auto & garbage : result.garbage)
-        for (const auto & part : garbage.parts)
-            checkDependencies(part);
     if (being_deleted.size() > max_uids_in_list)
-        std::erase_if(result.garbage, [&](const auto & garbage) { return !is_begun(garbage); });
+    {
+        if (std::erase_if(result.garbage, [&](const auto & garbage) { return !is_begun(garbage); }))
+            result.is_finished = false;
+    }
     else
         std::ranges::stable_partition(result.garbage, is_begun);
     return result;
@@ -266,7 +272,7 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
     const auto record_path = garbage.sequence ? logPath(*garbage.sequence) : retiredPath(garbage.parts.at(0).uid);
     while (true)
     {
-        CleaningPlan result{.garbage = garbage, .unreferenced = {}, .referenced = {}, .list = {}, .list_version = 0, .has_changed_list = false};
+        CleaningPlan result{.garbage = garbage, .unreferenced = {}, .referenced = {}, .list = {}, .list_version = 0, .has_changed_list = false, .empty_references = {}};
         Coordination::Stat stat;
         result.list = parseRecord<Cleaning>(keeper.get(cleaningPath(), &stat));
         result.list_version = stat.version;
@@ -275,23 +281,40 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
         /// Nobody can add a reference to a part that is in no table, so what has none now never gets one. The marker is read
         /// together with them: after a drop, missing references would prove nothing.
         Strings paths;
+        Strings own_references;
         for (const auto & part : garbage.parts)
+        {
             paths.push_back(referencesPath(part.uid));
+            for (const auto & dep : part.deps)
+                own_references.push_back(referencePath(dep.uid, part.uid));
+        }
         paths.push_back(markerPath());
         auto references = keeper.tryGetChildren(paths);
         checkMarkerRead(references[garbage.parts.size()], paths.back(), joined.marker_czxid, tablePath());
+
+        /// They go together with the record of their part. Without one of them, somebody could have deleted objects that were in use.
+        auto existing_references = keeper.exists(own_references);
+        for (size_t i = 0; i < own_references.size(); ++i)
+        {
+            if (existing_references[i].error == Error::ZOK)
+                continue;
+            if (!keeper.exists(record_path))
+                return {};
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing reference {} of a part that {} removes", own_references[i], record_path);
+        }
 
         const size_t listed = result.list.uids.size();
         for (size_t i = 0; i < garbage.parts.size(); ++i)
         {
             const auto & part = garbage.parts[i];
-            checkDependencies(part);
             if (references[i].error != Error::ZNONODE)
                 checkRead(references[i], paths[i]);
             const bool is_listed = being_deleted.contains(part.uid);
             if (references[i].error == Error::ZNONODE || references[i].names.empty())
             {
                 result.unreferenced.push_back(part);
+                if (references[i].error == Error::ZOK)
+                    result.empty_references.push_back(paths[i]);
                 if (!is_listed)
                     result.list.uids.push_back(part.uid);
                 continue;
@@ -348,6 +371,12 @@ bool SharedMergeTreeKeeper::finishCleaning(zkutil::ZooKeeper & keeper, const Joi
         std::erase_if(list.uids, [&](const auto & uid) { return deleted.contains(uid); });
         ops.emplace_back(zkutil::makeSetRequest(cleaningPath(), serializeRecord(list), plan.list_version));
     }
+    /// The objects of these parts are gone, so they do not use the ones of others any more. Afterwards the owners can go, too.
+    for (const auto & part : plan.unreferenced)
+        for (const auto & dep : part.deps)
+            ops.emplace_back(zkutil::makeRemoveRequest(referencePath(dep.uid, part.uid), -1));
+    for (const auto & path : plan.empty_references)
+        ops.emplace_back(zkutil::makeRemoveRequest(path, -1));
 
     Responses responses;
     const auto code = tryWrite(keeper, ops, responses);

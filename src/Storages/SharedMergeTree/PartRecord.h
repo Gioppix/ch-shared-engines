@@ -98,6 +98,10 @@ struct PartRecord : RemovedPart
     /// for all owners and the location check below. After that the hash proves that the contents are still the same.
     void checkManifest(const Manifest & contents) const;
 
+    /// For a record that gets a new manifest: removes the owners from `deps` that have no object in `contents`. For example, the
+    /// only object of a part that was attached is its manifest.
+    void removeUnusedOwners(const Manifest & contents);
+
     /// Validate the location of our own objects against the table identity.
     /// Referenced objects can be in another incarnation with a different shard count.
     void checkOwnKeys(std::string_view incarnation, UInt64 shards, const Manifest * contents = nullptr) const;
