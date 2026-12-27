@@ -587,7 +587,8 @@ void StorageSharedMergeTree::explainReadError(const DataPartPtr & data_part) con
     /// Only its writer reads it, and its attempt has an epoch of its own.
     if (part.is_temp)
         return;
-    std::rethrow_exception(session->explainMissingObject(part.name, updater->tryGetProtector(part)));
+    std::rethrow_exception(session->explainMissingObject(
+        fmt::format("{} of the table {}", part.name, getStorageID().getNameForLogs()), updater->tryGetProtector(part)));
 }
 
 void StorageSharedMergeTree::reportBrokenPart(DataPartPtr data_part) const
@@ -1096,8 +1097,23 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
     {
         if (isRetryableException(std::current_exception()))
             throw;
-        tryLogCurrentException(log, fmt::format("The check of the part {} has failed", part->name));
-        return CheckResult(part->name, false, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+        auto report = [&]
+        {
+            tryLogCurrentException(log, fmt::format("The check of the part {} has failed", part->name));
+            return CheckResult(part->name, false, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+        };
+        try
+        {
+            explainReadError(part);
+        }
+        catch (const Exception & e)
+        {
+            /// If the epoch was closed, the objects of a good part can be gone, and without Keeper nobody knows. Then the statement fails.
+            if (e.code() != ErrorCodes::CORRUPTED_DATA)
+                throw;
+            return report();
+        }
+        return report();
     }
 }
 

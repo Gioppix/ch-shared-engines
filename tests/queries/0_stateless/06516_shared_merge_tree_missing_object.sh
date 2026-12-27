@@ -66,7 +66,7 @@ function close_epoch()
 for replica in 1 2; do
     # Each part is one object.
     sql "CREATE TABLE r$replica (p UInt8, k UInt64, v UInt64 STATISTICS(minmax), s String MATERIALIZED toString(v),
-            INDEX i v TYPE minmax, INDEX t s TYPE text(tokenizer = 'splitByNonAlpha')) ENGINE = SharedMergeTree('$path', '$replica')
+            INDEX i v TYPE minmax, INDEX t s TYPE text(tokenizer = 'splitByNonAlpha')) ENGINE = SharedReplacingMergeTree('$path', '$replica')
         PARTITION BY p ORDER BY k
         SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, index_granularity = 100,
             min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0, min_bytes_for_wide_part = 0"
@@ -116,6 +116,18 @@ check "$(query "EXPLAIN indexes = 1 SELECT sum(v) FROM r2 WHERE p = 1 AND k < 50
 check "$(query "EXPLAIN indexes = 1 SELECT sum(k) FROM r2 WHERE p = 1 AND v < 500")" "$open"
 check "$(query "SELECT sum(k) FROM r2 WHERE p = 1 AND v < 500" 0 1)" "$open"
 check "$(query "EXPLAIN SELECT sum(k) FROM r2 WHERE p = 1 AND v < 500 AND k != 7" 1)" "$open"
+
+echo "-- others that load the primary key: FINAL, the smallest key, reading in order"
+check "$(query "SELECT sum(v) FROM r2 FINAL")" "$open"
+check "$(query "SELECT min(k), max(k) FROM r2")" "$open"
+check "$(query "SELECT v FROM r2 WHERE p = 1 ORDER BY k LIMIT 1")" "$open"
+
+echo "-- CHECK TABLE reports the part"
+# It reads through the cache.
+sql "SYSTEM DROP FILESYSTEM CACHE"
+output=$(sql "CHECK TABLE r2 PARTITION 1 SETTINGS check_query_single_value_result = 0")
+cut -f 1,2 <<< "$output"
+check "$output" "$open"
 
 echo "-- the table functions that read files of the parts"
 check "$(query "SELECT sum(k) FROM mergeTreeIndex(currentDatabase(), r2)")" "$open"
@@ -172,6 +184,9 @@ sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
 close_epoch 2
 delete_object
 finish_paused_query "of the replica was closed"
+# The part can be good, so it is not reported as broken.
+sql "SYSTEM DROP FILESYSTEM CACHE"
+check "$(sql "CHECK TABLE r2 PARTITION 1 SETTINGS check_query_single_value_result = 0")" "of the replica was closed"
 restore_object
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 wait_for "SELECT count() == 1000 FROM r2 WHERE p = 1"

@@ -4,6 +4,13 @@
 (CORRUPTED_DATA)
 (CORRUPTED_DATA)
 (CORRUPTED_DATA)
+-- others that load the primary key: FINAL, the smallest key, reading in order
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+-- CHECK TABLE reports the part
+1_0_0_0	0
+(CORRUPTED_DATA)
 -- the table functions that read files of the parts
 (CORRUPTED_DATA)
 (CORRUPTED_DATA)
@@ -17,6 +24,7 @@ Injected failure while a missing object is explained
 -- the part is neither removed nor called broken: with the object, it can be read again
 499500
 -- the epoch was closed during the query, and the server has not noticed it
+(TABLE_IS_READ_ONLY)
 (TABLE_IS_READ_ONLY)
 -- the replica has joined again during the query, and the part was dropped before that
 (TABLE_IS_READ_ONLY)

@@ -837,7 +837,8 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
         {
             tryLogCurrentException(log, fmt::format("Cannot open the part {}", part->record->name));
             if (isObjectStorageNotFoundException(error))
-                error = storage.session->explainMissingObject(part->record->name, getProtector());
+                error = storage.session->explainMissingObject(
+                    fmt::format("{} of the table {}", part->record->name, storage.getStorageID().getNameForLogs()), getProtector());
         }
         catch (...)
         {
