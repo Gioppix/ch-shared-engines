@@ -10,6 +10,7 @@
 #include <Storages/MergeTree/MergeTreeMarksLoader.h>
 #include <Storages/MergeTree/StatisticsCache.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMemoryTracker.h>
 #include <Common/CurrentMetrics.h>
@@ -331,7 +332,7 @@ void SharedMergeTreeMergeTask::commit()
 
         /// The commit is proven. This is not in the block above, because after an exception nothing may be deleted any more.
         injectMemoryLimit();
-        storage.updater->acknowledge(*committed_entry, entry.id);
+        storage.updater->acknowledge(*committed_entry, entry.id, SharedMergeTreePartsUpdater::Durability::Keeper);
         selected.attempt->setCommitted();
         selected.ttl_merge_time.release();
         LOG_DEBUG(storage.log, "Merged {} parts into {} ({}) with the log entry {}{}",
@@ -373,6 +374,8 @@ std::optional<Int64> SharedMergeTreeMergeTask::send(const LogEntry & entry)
         /// The job has gone with its session, and nothing was sent.
         if (refused->code == Coordination::Error::ZSESSIONEXPIRED)
             return {};
+        if (refused->reason == SharedMergeTreeKeeper::Refused::Reason::Replaced)
+            storage.recovery->throwReplaced();
         throw Exception(ErrorCodes::ABORTED, "The merge into {} was not committed, because Keeper has refused it at the path {}: {}",
             selected.job.target, refused->path, Coordination::errorMessage(refused->code));
     }

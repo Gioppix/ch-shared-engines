@@ -27,6 +27,8 @@
 namespace DB
 {
 
+class SharedMergeTreeRecovery;
+
 class DiskObjectStorage;
 class SharedMergeTreeGarbageReader;
 using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
@@ -223,6 +225,7 @@ private:
     friend class SharedMergeTreeCleaner;
     friend class SharedMergeTreeMergeTask;
     friend class SharedMergeTreePartsUpdater;
+    friend class SharedMergeTreeRecovery;
     friend class SharedMergeTreeSink;
 
     void initializeOverlay(const String & relative_data_path_);
@@ -231,11 +234,17 @@ private:
     SharedMergeTreeSession::Definition getDefinition() const;
     /// Throws if this server would read another place than the other replicas, or with another structure.
     void checkTable(const SharedMergeTreeKeeper::OpenResult & table) const;
+    /// The first part of this: throws if the disk of this table is not the place where that table has its objects.
+    void checkObjectStorage(const SharedMergeTreeKeeper & table) const;
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
+    /// One object for each table with recovery that has ever had this path in Keeper, and maybe for others.
+    SharedMergeTreeRecoveryObjects getRecoveryIndex(const String & table_path) const;
     /// With 0, a replica could never have an entry that it has not applied yet.
     UInt64 getMaxLogEntries() const;
+    /// After the commit of a statement: returns when the object storage has the entry, if the table can be recovered from it.
+    void waitForRecovery(Int64 entry) const;
 
     /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`. `tryStartPart` returns nothing if this
     /// server still writes another part to the directory.
@@ -361,7 +370,15 @@ private:
     using CopiedParts = VectorWithMemoryTracking<CopiedPart>;
     CopiedPart copyPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const DataPartPtr & source, const MergeTreePartInfo & info, Int32 metadata_version,
-        bool keep_calculated_files, const PartitionStatement & statement, const ContextPtr & query_context);
+        bool keep_calculated_files, size_t max_threads, const PartitionStatement & statement, const ContextPtr & query_context);
+    struct PartToCopy;
+    using PartsToCopy = VectorWithMemoryTracking<PartToCopy>;
+    /// Copies those that are not in `copies` yet, several at once. After that, the first copies are the ones of `parts`, in the same order.
+    /// Returns false if there was nothing to copy. If it throws, `copies` has all that were finished.
+    bool copyParts(
+        const SharedMergeTreeSession::JoinedPtr & joined, const PartsToCopy & parts, const MergeTreeData & source,
+        const StorageMetadataPtr & metadata_snapshot, bool keep_calculated_files, CopiedParts & copies, const PartitionStatement & statement,
+        const ContextPtr & query_context);
     void checkCanCopy(const DataPartsVector & parts, const String & command) const;
     /// One commit adds all of these parts and, with `replace`, removes all others of the partition. Keeps `copies` if it returns false.
     bool tryReplacePartition(
@@ -405,6 +422,7 @@ private:
 
     /// Declared first: the updater tells it about new deduplication tokens.
     std::unique_ptr<SharedMergeTreeCleaner> cleaner;
+    std::unique_ptr<SharedMergeTreeRecovery> recovery;
     std::unique_ptr<SharedMergeTreePartsUpdater> updater;
     /// Declared last: its task calls the updater and `checkTable`.
     std::unique_ptr<SharedMergeTreeSession> session;

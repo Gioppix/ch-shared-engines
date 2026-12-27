@@ -1,6 +1,10 @@
 #pragma once
 
+#include <Storages/SharedMergeTree/Records.h>
+#include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/RecoveryState.h>
+
+#include <functional>
 
 
 namespace DB
@@ -31,5 +35,32 @@ struct RecoveryChain
 /// "There is only one chain" in `RECOVERY.md`. Returns nothing if the generation has not started. Throws if something is missing or
 /// does not fit.
 std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation);
+
+/// What Keeper has to show to prove that it has not lost anything that the object storage contains.
+struct RecoveryChainEnd
+{
+    /// The position of the first or newest state, and how many deltas follow it.
+    Int64 beginning = 0;
+    size_t deltas = 0;
+    /// Of the entry at `position`. Empty if no object of the chain ends there, for example because it begins later.
+    String id;
+    /// All entries of the chain after `position`.
+    VectorWithMemoryTracking<Delta::Entry> entries;
+};
+
+/// The same as `readRecoveryChain`, but it reads only what is needed from `position` on. If nothing is wrong, this is one object.
+std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, Int64 position);
+
+/// Writes the state at the end of the chain as a new base, so that nobody needs the objects before it any more. `recovery` is `T/recovery`,
+/// and has to be read after the chain. The base has all records in segments of its own. If it used one of an older base, somebody else could
+/// delete that one before this base is written, and nobody would notice it. Returns nothing if somebody else has just written a newer base.
+std::optional<StateName> writeRecoveryBase(
+    const SharedMergeTreeRecoveryObjects & objects, RecoveryChain && chain, const Recovery & recovery, UInt64 token_window);
+
+/// Deletes all states, segments and deltas below the newest base. They do not count any more, also if one of them arrives later. Nothing at
+/// the same position is deleted: of two bases there, the one with the smaller id counts, and it can be the later one. `look` is called
+/// before the deletion, and throws if somebody has begun to recover the table. Whoever begins later finds the new base.
+void removeReplacedRecoveryObjects(
+    const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, const std::function<void()> & look);
 
 }

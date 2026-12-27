@@ -29,7 +29,7 @@ function wait_for()
 
 function show_last_sweep()
 {
-    sql "SELECT replaceRegexpOne(extract(value, 'sweep error: (.*)'), 'One of them is .*', '') FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"
+    sql "SELECT DISTINCT replaceRegexpOne(last_sweep_error, 'One of them is .*', '') FROM system.shared_merge_tree_epochs WHERE database = currentDatabase()"
 }
 
 function count_late_objects()

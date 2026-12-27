@@ -775,7 +775,8 @@ SharedMergeTreeKeeper::TableState SharedMergeTreeKeeper::readTableAt(
     if (reads[4].error == Error::ZOK)
     {
         auto recovery = parseRecord<Recovery>(reads[4].data);
-        if (recovery.state != "off" && !format.has(Format::recovery))
+        /// It cannot be turned off, so this is damage in both cases. With the feature, a statement would not wait for the object storage.
+        if ((recovery.state != "off") != format.has(Format::recovery))
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected SharedMergeTree recovery state {} at {}", recovery.state, paths[4]);
         if (result)
         {

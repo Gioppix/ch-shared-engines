@@ -49,6 +49,14 @@ SYSTEM DROP REPLICA 'name' FROM TABLE events;
 
 For a `Replicated` database, use `SYSTEM DROP DATABASE REPLICA ... WITH TABLES`. As long as the name is registered, a `DROP TABLE` on the other servers does not drop the table. To find such names, compare `total_replicas` with `active_replicas` in `system.replicas`.
 
+If the name of a server that still runs was removed, its table becomes readonly. On this server, let it join again under the same name:
+
+```sql
+SYSTEM RESTORE REPLICA events;
+```
+
+No data is copied. If the table is readonly for another reason, the statement fails and says why.
+
 ## Detach and attach partitions {#detach-and-attach-partitions}
 
 ```sql
@@ -77,7 +85,7 @@ If `ATTACH PARTITION ... FROM` ends with `UNKNOWN_STATUS_OF_TRANSACTION`, the ro
 
 The source can be a table of any engine of the `MergeTree` family. The other direction does not work: a table of another engine cannot take partitions from a `SharedMergeTree` table, so use `INSERT ... SELECT` for that.
 
-The data is copied, so it takes time and is stored twice for a while. If both tables are in the same object storage, it makes the copy itself, and the data does not go through the server.
+The data is copied, so it takes time and is stored twice for a while. The setting `max_threads` says how many parts are copied at once, at most 16. From another engine, packed parts are kept in memory while they are copied, up to 1 GiB together or one larger part. The setting `max_bytes_to_buffer_for_packed_part` of the table limits this for each part. If both tables are in the same object storage, it makes the copy itself, and the data does not go through the server.
 
 ### Move a partition to another table {#move-a-partition-to-another-table}
 
@@ -91,7 +99,9 @@ Both tables have to use a `Shared*` engine and the same ClickHouse Keeper, and n
 
 ### Convert a table of another engine {#convert-a-table-of-another-engine}
 
-This is also the way from `MergeTree` or `ReplicatedMergeTree` to `SharedMergeTree`: create the new table with the same TTL, stop the inserts into the old one, run `SYSTEM SYNC REPLICA` if it is a `ReplicatedMergeTree` table, because the statement copies only the parts that this replica has, wait until its mutations are done (`system.mutations`), also the one of the last `MODIFY TTL`, run `ATTACH PARTITION ... FROM` for each partition, compare the numbers of rows, and rename the tables.
+This is also the way from `MergeTree` or `ReplicatedMergeTree` to `SharedMergeTree`: create the new table with the same TTL, stop the inserts into the old one, run `SYSTEM SYNC REPLICA` if it is a `ReplicatedMergeTree` table, because the statement copies only the parts that this replica has, wait until its mutations are done (`system.mutations`), also the one of the last `MODIFY TTL`, run `ALTER TABLE events ATTACH PARTITION ALL FROM events_old`, compare the numbers of rows, and rename the tables.
+
+`ATTACH PARTITION ALL FROM` attaches one partition after the other. If it fails in between, the message names the partitions that are finished. Do not attach these again, or their rows are there twice.
 
 Skip indexes, statistics and projections of the other engine are not copied, because they can be older than the columns they belong to. The queries give the right results without them, but can be slower at first. The next merge of a part builds its skip indexes and statistics again.
 
@@ -122,6 +132,17 @@ ALTER TABLE events ON CLUSTER my_cluster MODIFY SETTING shared_merge_tree_droppe
 `shared_merge_tree_dropped_tables_lifetime` is a server setting. Any server with a table of this family on the same disk can delete the objects of a dropped table, so the shortest time of all servers counts. It begins when the last replica is removed from ClickHouse Keeper, so when `UNDROP TABLE` does not work any more. **This time is no way back.** The list of the parts is gone from ClickHouse Keeper then, and without it nobody can tell which objects belonged to the table at the end.
 
 `system.shared_merge_tree_dropped` shows the dropped tables. A table stays there for some time after all its objects are deleted, because an upload can arrive late: for seven more of these periods, and for at least one day.
+
+To find out why the objects of removed parts are still there, look at `state` and `waits_for` in `system.shared_merge_tree_garbage`:
+
+```sql
+SELECT state, waits_for, count(), formatReadableSize(sum(own_bytes))
+FROM system.shared_merge_tree_garbage
+WHERE table = 'events'
+GROUP BY ALL;
+```
+
+If nothing is deleted at all, the columns `last_cleaning_error` and `last_sweep_error` in `system.shared_merge_tree_epochs` show the error.
 
 ## Stop the deletion of objects {#stop-the-deletion-of-objects}
 

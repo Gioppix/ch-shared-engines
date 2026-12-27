@@ -1,8 +1,10 @@
 """Small offline regression cases for the audit. No Keeper or S3 service is used."""
 
+import re
 import struct
 import threading
 import unittest
+import zlib
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO
@@ -47,6 +49,17 @@ def pack(files, version=0):
         index += bytes([len(name)]) + name.encode() + struct.pack("<QQ", offset, len(content)) + bytes(8 * version)
         offset += len(content)
     return index + b"".join(files.values())
+
+
+def pack_insert(tokens):
+    """The first two files are not the one with the tokens, although they contain its text or its name."""
+    return pack(
+        {
+            "data.bin": encode("token: p_9\n") + b"insert_tokens.txt",
+            "partition.dat": encode(""),
+            "insert_tokens.txt": encode(tokens),
+        }
+    )
 
 
 class RecordTest(unittest.TestCase):
@@ -693,7 +706,9 @@ class AuditTest(unittest.TestCase):
                 return None
             if path == "/t" and path not in self.nodes and not any(k.startswith("/t/") for k in self.nodes):
                 return None
-            if (path.endswith(("/format", "/replaced")) or "/dropping-" in path or "/table-" in path) and path not in self.nodes:
+            if (
+                path.endswith(("/format", "/replaced")) or "/dropping-" in path or "/table-" in path
+            ) and path not in self.nodes:
                 return None
             job = path.startswith("/t/jobs/") and path.count("/") == 4
             ephemeral_path = path.endswith(("/active", "/cleaner")) or path.startswith("/root/creating/")
@@ -876,6 +891,7 @@ class AuditTest(unittest.TestCase):
         self.add_second_table()
         for inc, table in ((INC, "/t"), ("e" * 32, "/u")):
             self.nodes[f"/root/dropped_tables/{inc}"] = self.nodes.pop(f"/root/tables/{inc}")
+            self.put_end(inc)
             for path in [path for path in self.nodes if path.startswith(table + "/")]:
                 del self.nodes[path]
         for key in [key for key in self.objects if not key.startswith("recovery/")]:
@@ -2146,10 +2162,12 @@ class AuditTest(unittest.TestCase):
         registry = f"/root/tables/{INC}"
         self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(registry).replace("shards: 1", "shards: 256")
         self.remove_table()
+        end = self.put_end()
         self.objects.pop(BLOB)
         self.objects[TABLE] = self.objects[TABLE].replace(b"shards: 1", b"shards: 256")
         self.assertEqual(self.audit(), (0, ""))
         self.nodes.pop(f"/root/dropped_tables/{INC}")
+        self.objects.pop(end)
         self.assertEqual(self.audit(), (0, ""))
 
     def test_unregistered(self):
@@ -2179,12 +2197,19 @@ class AuditTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.audit()
 
+    def put_end(self, inc=INC, text=f"decision: dropped\nroot id: {EPOCH}\n"):
+        """The drop of a table says in the object storage that it has decided."""
+        path = f"recovery/{inc}/end"
+        self.objects[path] = encode(text)
+        return path
+
     def remove_table(self):
         self.nodes = {path: value for path, value in self.nodes.items() if not path.startswith("/t/")}
 
     def test_drop_path_reuse(self):
         dropped = f"/root/dropped_tables/{INC}"
         self.nodes[dropped] = self.nodes.pop(f"/root/tables/{INC}")
+        self.put_end()
         self.nodes.pop(f"/t/table-{INC}")
         self.objects.pop(BLOB)
         for retain in (True, False):
@@ -2234,12 +2259,14 @@ class AuditTest(unittest.TestCase):
     def test_dropped_age(self):
         self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(f"/root/tables/{INC}")
         self.remove_table()
+        # It was created without recovery, so nobody can recover it, and it needs no end.
         self.assertEqual(self.audit(object_age=3600, gc_seconds=60), (0, ""))
         self.assertIn("orphan", self.audit(age=120, object_age=3600, gc_seconds=60)[1])
         self.assertEqual(self.audit(age=120, gc_seconds=60), (0, ""))
 
     def test_dropped_with_live_marker(self):
         self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(f"/root/tables/{INC}")
+        self.put_end()
         self.objects.pop(BLOB)
         self.assertIn("live marker", self.audit()[1])
         self.nodes[f"/t/table-{EPOCH}"] = self.nodes.pop(f"/t/table-{INC}")
@@ -2254,7 +2281,7 @@ class AuditTest(unittest.TestCase):
             self.nodes[f"/root/dropped_tables/{inc}"] = self.nodes[f"/root/tables/{INC}"].replace(INC, inc)
             marker = TABLE.replace(INC, inc)
             self.objects[marker] = self.objects[TABLE].replace(INC.encode(), inc.encode())
-            retained.append((inc, marker))
+            retained += [(inc, marker), (inc, self.put_end(inc))]
         data = f"00/{inc}/{CREATOR}/i9/0"
         self.objects[data] = b"old"
         retained.append((inc, data))
@@ -2266,8 +2293,8 @@ class AuditTest(unittest.TestCase):
             self.output.getvalue().splitlines(),
             [f"not deleted {owner} {key} bytes={len(self.objects[key])}" for owner, key in sorted(retained)]
             + [
-                f"retained incarnations=2 objects=3 bytes={total}",
-                "tables=3 parts=1 refs=0 objects=5 uploads=0 errors=0",
+                f"retained incarnations=2 objects=5 bytes={total}",
+                "tables=3 parts=1 refs=0 objects=7 uploads=0 errors=0",
             ],
         )
         for extra in (
@@ -2395,14 +2422,7 @@ class AuditTest(unittest.TestCase):
 
     def turn_recovery_on(self):
         """The table was created with recovery, and has one insert with a token. Returns the name of its first state."""
-        # The first two files are not the one with the tokens, although they contain its text or its name.
-        archive = pack(
-            {
-                "data.bin": encode("token: p_9\n") + b"insert_tokens.txt",
-                "partition.dat": encode(""),
-                "insert_tokens.txt": encode("token: p_7\n"),
-            }
-        )
+        archive = pack_insert("token: p_7\n")
         part = PART.replace("own bytes: 4", f"own bytes: {len(archive)}").replace("\t4\t", f"\t{len(archive)}\t")
         part = part.replace(HASH, siphash128(archive[:1]))
         entry = self.nodes["/t/log/log-0000000001"].replace(PART, part)
@@ -2419,6 +2439,7 @@ class AuditTest(unittest.TestCase):
         schema = SCHEMA.decode().replace("\n", "\\n")
         self.objects |= {
             BLOB: archive,
+            f"recovery_index/{zlib.crc32(b'/t'):08x}/{INC}": encode("path: /t\nend\n"),
             f"recovery/{INC}/start-0000000001": encode(f"first: {first}\n"),
             f"recovery/{INC}/{first}": encode(
                 f"incarnation: {INC}\ngeneration: 1\nposition: 0\nid: {CREATOR}-f0\nmetadata version: 0\n"
@@ -2439,13 +2460,17 @@ class AuditTest(unittest.TestCase):
 
         # The state of a server that was slower, and a proof that was interrupted.
         for name in (first.replace("7" * 32, "8" * 32), f"scratch-{'8' * 32}"):
-            with self.subTest(name=name), patch.dict(self.objects, {directory + name: self.objects[directory + first]}):
+            with (
+                self.subTest(name=name),
+                patch.dict(self.objects, {directory + name: self.objects[directory + first]}),
+            ):
                 self.assertEqual(self.audit()[0], 0)
         for name in (
             "start-0000000002",
             "first-0000000001-00000000000000000001-" + "8" * 32,
             "scratch-x",
-            "delta-0000000001-00000000000000000000",
+            "delta-0000000002-00000000000000000000",
+            "generation-0000000002",
             "unknown",
         ):
             with self.subTest(name=name), patch.dict(self.objects, {directory + name: b"x"}):
@@ -2475,13 +2500,18 @@ class AuditTest(unittest.TestCase):
             ("closed\t0", "closed\t1", "epoch"),
             ("next: 0", "next: 1", "next"),
             ("next: 0\n", f"next: 0\ncommitted: {UID}\n", "committed"),
-            ("next: 0\n", f"next: 0\nsegment: {INC}\npart: p_1_1_1\t{UID}\t0\n", "part"),
+            ("next: 0\n", f"next: 0\nsegments: 1\npart: p_1_1_1\t{UID}\t0\n", "part"),
         ):
             changed = state.replace(before, after)
             self.assertNotEqual(state, changed)
             with self.subTest(after=after), patch.dict(self.objects, {directory + first: changed.encode()}):
-                self.assertIn(f"wrong {key} in the first state", self.audit()[1])
-        for key, data in ((start, encode("first: base\n")), (directory + first, state.replace("columns", "x").encode())):
+                is_schema = key in ("columns", "metadata")
+                expected = f"other {key} of {INC} in Keeper" if is_schema else f"wrong {key} in the first state"
+                self.assertIn(expected, self.audit()[1])
+        for key, data in (
+            (start, encode("first: base\n")),
+            (directory + first, state.replace("columns", "x").encode()),
+        ):
             with self.subTest(data=data), patch.dict(self.objects, {key: data}), self.assertRaises(ValueError):
                 self.audit()
 
@@ -2498,12 +2528,18 @@ class AuditTest(unittest.TestCase):
             self.recovery_off,
             node.replace("state: on", "state: stopping"),
             node.replace("generation: 1", "generation: 2"),
-            node.replace("position: 0", "position: 1"),
+            node.replace("position: 0", "position: 01"),
             node.split("id:")[0],
         ):
-            with self.subTest(data=data), patch.dict(self.nodes, {"/t/recovery": data}), self.assertRaises(ValueError):
+            with (
+                self.subTest(data=data),
+                patch.dict(self.nodes, {"/t/recovery": data}),
+                self.assertRaises(ValueError),
+            ):
                 self.audit()
-        with patch.dict(self.nodes, {"/t/replaced": "generation: 1\n"}), self.assertRaises(ValueError):
+        with patch.dict(self.nodes, {"/t/recovery": node.replace("position: 0", "position: 1")}):
+            self.assertIn(f"recovery of {INC} is at 1, but its chain has the ends [0]", self.audit()[1])
+        with patch.dict(self.nodes, {"/t/replaced": "generation: 2\n"}), self.assertRaises(ValueError):
             self.audit()
 
     def test_recovery_holds_the_log(self):
@@ -2530,7 +2566,7 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(gc_seconds=10, age=20, object_age=20), (0, ""))
         # Without recovery all of this is allowed.
         off = {"/t/format": "layout version: 1\n", "/t/recovery": self.recovery_off}
-        others = {key for key in self.objects if key.startswith("recovery/") and key != TABLE}
+        others = {key for key in self.objects if key.startswith("recovery") and key != TABLE}
         with patch.dict(self.nodes, off), patch.dict(self.objects):
             for key in others:
                 self.objects.pop(key)
@@ -2539,6 +2575,443 @@ class AuditTest(unittest.TestCase):
                 self.assertEqual(self.audit(), (0, ""))
             self.nodes.pop(one)
             self.assertEqual(self.audit(), (0, ""))
+
+    def write_deltas(self):
+        """Entry 1 inserts, 2 drops, 3 inserts again. One delta has the first entry, the other one the rest."""
+        self.turn_recovery_on()
+        log = "/t/log/log-000000000"
+        size = len(self.objects[BLOB])
+        uid = UID.replace("-i0", "-i1")
+        blob = BLOB.replace("/i0/", "/i1/")
+        part = (
+            self.nodes.pop("/t/parts/p_1_1_1").replace("p_1_1_1", "p_2_2_1").replace(UID, uid).replace(BLOB, blob)
+        )
+        self.nodes.pop("/t/deduplication_hashes/p_7")
+        common = "resolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
+        self.nodes |= {
+            f"{log}2": f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f2\n{common}remove: p_1_1_1\t{UID}\t1\t{size}\nvoid: p\t0\t1\n",
+            f"{log}3": f"type: insert\nepoch: {EPOCH}\nid: {uid}\n{common}add: p_2_2_1\n{part}\n",
+            "/t/parts/p_2_2_1": part,
+            f"/t/epochs/{EPOCH}/position": "writes: 1\napplied: 3\nresolved: 2\t0\t0\t0\n",
+            "/t/recovery": f"generation: 1\nstate: on\nposition: 3\nid: {uid}\n",
+        }
+        self.nodes["/t/block_numbers/p"] += "void: 0\t1\n"
+        self.objects[blob] = pack_insert("")
+        # The archive is shorter without its token.
+        shorter = len(self.objects[blob])
+        for path in (f"{log}3", "/t/parts/p_2_2_1"):
+            text = self.nodes[path].replace(f"own bytes: {size}", f"own bytes: {shorter}")
+            self.nodes[path] = text.replace(f"\t{size}\tdata", f"\t{shorter}\tdata")
+        texts = {seq: encode(self.nodes[f"{log}{seq}"]) for seq in (1, 2, 3)}
+        self.put_delta(f"{CREATOR}-f0", {1: texts[1]})
+        self.put_delta(UID, {2: texts[2], 3: texts[3]})
+        return texts
+
+    def put_delta(self, from_id, texts):
+        sizes = "".join(f"entry: {seq}\t{len(text)}\n" for seq, text in texts.items())
+        path = f"recovery/{INC}/delta-0000000001-{min(texts) - 1:020d}"
+        self.objects[path] = (
+            encode(f"from id: {from_id}\nto: {max(texts)}\n{sizes}") + b"\n" + b"".join(texts.values())
+        )
+        return path
+
+    def test_recovery_chain(self):
+        texts = self.write_deltas()
+        recovery = self.nodes["/t/recovery"]
+        logs = [f"/t/log/log-000000000{seq}" for seq in range(4)]
+        first, second = (f"recovery/{INC}/delta-0000000001-{start:020d}" for start in (0, 1))
+        self.assertEqual(self.audit(), (0, ""))
+        # The log can be trimmed up to the position, and the deltas still have to lead to the same parts.
+        with patch.dict(self.nodes), patch.dict(self.objects):
+            self.nodes.pop(logs[1])
+            self.assertEqual(self.audit(), (0, ""))
+            self.nodes.pop(logs[2])
+            self.objects.pop(BLOB)
+            self.assertEqual(self.audit(), (0, ""))
+            changed = texts[2].split(b"remove: ")[0] + b"void: p\t0\t1\n"
+            self.put_delta(UID, {2: changed, 3: texts[3]})
+            self.assertEqual(
+                self.audit(), (1, f"{UID} of {INC} is missing in Keeper, compared with the chain of its recovery")
+            )
+            self.put_delta(
+                UID, {2: texts[2].replace(UID.encode(), UID.replace("-i0", "-i5").encode()), 3: texts[3]}
+            )
+            self.assertIn("removes", self.audit()[1])
+
+            # Entry 3 takes a part that entry 2 has attached as if it were detached.
+            def attach(number):
+                clone = f"{EPOCH}-c{number}"
+                text = texts[1].replace(b"type: insert", b"type: attach").replace(b"token: p_7\n", b"")
+                text = text.replace(UID.encode(), clone.encode()).replace(b"/i0/", f"/c{number}/".encode())
+                return text.replace(b"p_1_1_1", f"p_{number + 5}_{number + 5}_1".encode())
+
+            size = texts[2].split(b"\t1\t")[1].split(b"\n")[0].decode()
+            taken = attach(1) + f"remove: p_5_5_1\t{EPOCH}-c0\t1\t{size}\n".encode()
+            self.put_delta(UID, {2: attach(0), 3: taken})
+            self.assertIn(
+                f"entry 3 removes {EPOCH}-c0, which the chain of {INC} does not have there", self.audit()[1]
+            )
+            close = (
+                texts[2].replace(b"type: drop", b"type: close epoch").split(b"remove: ")[0]
+                + b"closed: "
+                + b"d" * 32
+                + b"\n"
+            )
+            self.put_delta(UID, {2: close, 3: texts[3]})
+            self.assertIn(f"epochs ['{'d' * 32}'] of {INC} are closed only in the chain", self.audit()[1])
+            other = texts[3].replace(b"rows: 1", b"rows: 2")
+            self.put_delta(UID, {2: texts[2], 3: other})
+            self.assertIn("is not the one in the log", self.audit()[1])
+            self.assertIn("is different, compared", self.audit()[1])
+        # A writer has stopped before it moved the position.
+        behind = f"generation: 1\nstate: on\nposition: 1\nid: {UID}\n"
+        with patch.dict(self.nodes, {"/t/recovery": behind}):
+            self.assertEqual(self.audit(), (0, ""))
+            self.nodes.pop(logs[2])
+            self.assertIn(f"entries [2] of {INC} are in a delta, but not in the log", self.audit()[1])
+        for text, message in (
+            (
+                f"generation: 1\nstate: on\nposition: 0\nid: {CREATOR}-f0\n",
+                "is at 0, but its chain has the ends [1, 3]",
+            ),
+            (recovery.replace("position: 3", "position: 2"), "is at 2, but its chain has the ends [1, 3]"),
+            (recovery.replace("-i1", "-i2"), f"is at {EPOCH}-i2, but its chain has {EPOCH}-i1 there"),
+            (recovery.replace("state: on", "state: starting"), "before recovery is on"),
+        ):
+            with self.subTest(message=message), patch.dict(self.nodes, {"/t/recovery": text}):
+                self.assertIn(message, self.audit()[1])
+        with patch.dict(self.nodes, {"/t/closed_epochs": f"epoch: {'d' * 32}\n"}):
+            self.assertIn(f"begins with {CREATOR}-f0, which has not created the table", self.audit()[1])
+
+    def put_base(self, position, last_id, parts, ident="5" * 32, segments=None, change=lambda text: text):
+        """Parts are pairs of a kind and a record. Without `segments` all of them are in one."""
+        name = f"0000000001-{position:020d}-{ident}"
+        rows, records = "", {}
+        for (kind, text), segment in zip(parts, segments or [0] * len(parts), strict=True):
+            fields = dict(
+                line.split(": ", 1) for line in text.splitlines() if line.startswith(("uid: ", "name: "))
+            )
+            pair = (fields["name"], fields["uid"]) if kind == "part" else (fields["uid"], fields["name"])
+            rows += f"{kind}: {pair[0]}\t{pair[1]}\t{segment}\n"
+            records[segment] = records.get(segment, "") + f"part: {fields['uid']}\n{text}\n"
+        for segment, text in records.items():
+            self.objects[f"recovery/{INC}/segment-{name}-{segment}"] = encode(text + "end\n")
+        schema = SCHEMA.decode().replace("\n", "\\n")
+        path = f"recovery/{INC}/base-{name}"
+        self.objects[path] = encode(
+            change(
+                f"incarnation: {INC}\ngeneration: 1\nposition: {position}\nid: {last_id}\nmetadata version: 0\n"
+                f"metadata: {schema}\ncolumns: a UInt64\nnext: 0\ntoken window: 10000\n"
+                + (f"segments: {len(records)}\n" if records else "")
+                + f"partition: p\t2\n{rows}epoch: {CREATOR}\tclosed\t0\nepoch: {EPOCH}\topen\t1\nend\n"
+            )
+        )
+        return path
+
+    def test_recovery_bases(self):
+        texts = self.write_deltas()
+        directory = f"recovery/{INC}/"
+        first = next(path for path in self.objects if path.startswith(f"{directory}first-"))
+        deltas = [f"{directory}delta-0000000001-{start:020d}" for start in (0, 1)]
+        old = texts[1].decode().split("add: p_1_1_1\n")[1].split("\n\n")[0] + "\n"
+        new = self.nodes["/t/parts/p_2_2_1"].removeprefix("format version: 1\n")
+        last_id = UID.replace("-i0", "-i1")
+
+        with patch.dict(self.objects):
+            self.put_base(1, UID, [("part", old)])
+            self.assertEqual(self.audit(), (0, ""))
+            for path in (first, deltas[0]):
+                self.objects.pop(path)
+                self.assertEqual(self.audit(), (0, ""))
+            # The rest of the chain is still needed.
+            with patch.dict(self.objects):
+                self.objects.pop(deltas[1])
+                self.assertIn("is at 3, but its chain has the ends [1]", self.audit()[1])
+            # All of this is below the next base. A slow server has written the delta again, with an earlier end.
+            self.put_base(3, last_id, [("part", new)])
+            self.objects.pop(f"{directory}segment-0000000001-{1:020d}-{'5' * 32}-0")
+            self.objects[f"{directory}segment-0000000001-{2:020d}-{'8' * 32}-7"] = b"cut"
+            self.put_delta(UID, {2: texts[2]})
+            self.assertEqual(self.audit(), (0, ""))
+            with patch.dict(self.nodes, {"/t/recovery": f"generation: 1\nstate: on\nposition: 1\nid: {UID}\n"}):
+                self.assertIn("is at 1, but its chain has the ends [3]", self.audit()[1])
+            # The log below the base can be gone.
+            with patch.dict(self.nodes), patch.dict(self.objects):
+                for seq in (1, 2):
+                    self.nodes.pop(f"/t/log/log-000000000{seq}")
+                self.objects.pop(BLOB)
+                self.assertEqual(self.audit(), (0, ""))
+
+        with patch.dict(self.objects):
+            self.objects.pop(deltas[1])
+            self.objects.pop(first)
+            good = self.put_base(3, last_id, [("part", new)])
+            segment = good.replace("base-", "segment-") + "-0"
+            self.assertEqual(self.audit(), (0, ""))
+            # A slow server has written its segments and not its base yet, or its base with another window for tokens.
+            for ident in ("4" * 32, "6" * 32):
+                with self.subTest(ident=ident), patch.dict(self.objects):
+                    self.objects[segment.replace("5" * 32, ident)] = self.objects[segment]
+                    self.assertEqual(self.audit(), (0, ""))
+                    window = lambda text: text.replace("token window: 10000", "token window: 5")
+                    self.put_base(3, last_id, [("part", new)], ident, change=window)
+                    self.assertEqual(self.audit(), (0, ""))
+                    self.put_base(3, last_id, [("part", new.replace("rows: 1", "rows: 2"))], ident)
+                    answer = self.audit()[1]
+                    self.assertIn("have different parts", answer)
+                    # Only the one with the smaller id counts.
+                    self.assertEqual("is different, compared with the chain" in answer, ident < "5")
+                    self.put_base(3, last_id + "1", [("part", new)], ident)
+                    self.assertIn("have a different id", self.audit()[1])
+            with patch.dict(self.objects, {segment.replace(f"{3:020d}", f"{4:020d}"): b"cut"}):
+                self.assertIn("is not at an end of the chain", self.audit()[1])
+            for changes, message in (
+                ({segment: None}, f"missing {segment.removeprefix(directory)}"),
+                ({segment[:-1] + "1": self.objects[segment]}, "does not know"),
+            ):
+                with self.subTest(message=message), patch.dict(self.objects):
+                    self.objects |= changes
+                    if self.objects[segment] is None:
+                        self.objects.pop(segment)
+                    self.assertIn(message, self.audit()[1])
+
+            clone = new.replace("p_2_2_1", "p_9_9_1").replace("-i1", "-c9").replace("/i1/", "/c9/")
+            both = [("part", new), ("detached", clone)]
+            row = f"part: p_2_2_1\t{last_id}\t0\n"
+            for parts, segments, change, message in (
+                ([], None, None, f"{last_id} of {INC} is only in Keeper"),
+                (both, None, None, f"{EPOCH}-c9 of {INC} is missing in Keeper"),
+                (both, [0, 1], lambda text: text.replace(row, row.replace("\t0", "\t1")), "is not in its segment"),
+                (
+                    both[:1],
+                    None,
+                    lambda text: text.replace(row, row.replace("p_2_2_1", "p_2_2_0")),
+                    "is not in its segment",
+                ),
+                (both[:1], None, lambda text: text.replace(row, ""), "but not in the base"),
+                (
+                    both[:1],
+                    None,
+                    lambda text: text.replace("partition: p\t2", "partition: p\t1"),
+                    "has no block number",
+                ),
+                (both[:1], None, lambda text: text.replace("partition: p\t2\n", ""), "has no block number"),
+                (both[:1], None, lambda text: text.replace("position: 3", "position: 2"), "wrong position in"),
+                (
+                    both[:1],
+                    None,
+                    lambda text: text.replace("generation: 1", "generation: 2"),
+                    "wrong generation in",
+                ),
+                (both[:1], None, lambda text: text.replace(INC, "9" * 32), "wrong incarnation in"),
+                (both[:1], None, lambda text: text.replace("a UInt64", "a UInt32"), "other columns of"),
+                (
+                    both[:1],
+                    None,
+                    lambda text: text.replace(f"{EPOCH}\topen", f"{EPOCH}\tclosed"),
+                    "are closed only in the chain",
+                ),
+            ):
+                with self.subTest(message=message), patch.dict(self.objects):
+                    self.put_base(3, last_id, parts, segments=segments, change=change or (lambda text: text))
+                    self.assertIn(message, self.audit()[1])
+            data, records = self.objects[good], self.objects[segment]
+            for path, changed in (
+                (good, data[:-4]),
+                (good, data[:-1]),
+                (segment, records[:-4]),
+                (segment, encode("end\n")),
+                (segment, records.replace(b"part: ", b"add: ", 1)),
+                (segment, records.replace(b"part: " + last_id.encode(), b"part: " + UID.encode(), 1)),
+                (segment, records[:-4] + records.removeprefix(b"format version: 1\n")),
+            ):
+                with self.subTest(size=len(changed)), patch.dict(self.objects, {path: changed}):
+                    with self.assertRaises(ValueError):
+                        self.audit()
+
+    def test_recovery_of_dropped_tables(self):
+        """What the chain says about a dropped table has to be the whole table, and its blobs have to be there."""
+        texts = self.write_deltas()
+        index, end = f"recovery_index/{zlib.crc32(b'/t'):08x}/{INC}", f"recovery/{INC}/end"
+        last = BLOB.replace("/i0/", "/i1/")
+        with patch.dict(self.objects):
+            self.put_end()
+            self.assertIn(f"{INC} is still there, but {end} says dropped", self.audit()[1])
+        with patch.dict(self.objects):
+            self.objects.pop(index)
+            self.assertIn(f"missing entry of {INC} in the index by path", self.audit()[1])
+
+        self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(f"/root/tables/{INC}")
+        self.remove_table()
+        self.assertEqual(
+            self.audit(expect_retained_drops=True), (1, f"missing end of the recovery of {INC}, which was dropped")
+        )
+        # Any other object of the recovery is enough to know that the table had it.
+        others = [index] + [p for p in self.objects if p.startswith(f"recovery/{INC}/") and not p.endswith("/table")]
+        self.assertGreater(len(others), 2)
+        for kept in others:
+            with self.subTest(kept=kept), patch.dict(self.objects):
+                for path in others:
+                    if path != kept:
+                        self.objects.pop(path)
+                self.assertIn("missing end of the recovery", self.audit()[1])
+        self.put_end()
+        self.assertEqual(self.audit(expect_retained_drops=True), (0, ""))
+        self.assertNotIn("not in the chain", self.output.getvalue())
+        for path in (index, end):
+            self.assertIn(f"not deleted {INC} {path} ", self.output.getvalue())
+
+        old = texts[1].decode().split("add: p_1_1_1\n")[1].split("\n\n")[0] + "\n"
+        new = texts[3].decode().split("add: p_2_2_1\n")[1].split("\n\n")[0] + "\n"
+        uid = UID.replace("-i0", "-i1")
+        delta = f"recovery/{INC}/delta-0000000001-{1:020d}"
+        start = f"recovery/{INC}/start-0000000001"
+        at_drop = f"p_2_2_1 was in parts of {INC} at its drop, but {uid} has"
+        other = "9" * 32
+        for changes, message in (
+            ({last: None}, f"{at_drop} 0 of 1 blobs"),
+            ({last: self.objects[last] + b"x"}, f"{at_drop} wrong total bytes"),
+            ({last[:-1] + "1": b"x"}, f"{at_drop} 2 of 1 blobs"),
+            ({last: None, last[:-1] + "1": self.objects[last]}, f"{at_drop} 1 of 1 blobs"),
+            ({start: None}, f"missing start of the recovery of {INC}"),
+            ({index: None}, f"missing entry of {INC} in the index by path"),
+            ({path: None for path in self.objects if re.match(f"recovery/{INC}/[^te]", path)}, "missing start"),
+            ({index: encode("path: /u\nend\n")}, "is for /u, but the table is /t"),
+            (
+                {index: None, f"recovery_index/00000000/{INC}": self.objects[index]},
+                "is for /t, but the table is /t",
+            ),
+            ({f"recovery_index/{zlib.crc32(b'/t'):08x}/{other}": self.objects[index]}, "orphan recovery_index/"),
+            (
+                {end: encode(f"decision: successor\nroot id: {EPOCH}\nsuccessor: {other}\n")},
+                "was dropped, but",
+            ),
+            ({end: encode(f"decision: dropped\nroot id: {other}\n")}, "was written for another root"),
+        ):
+            with self.subTest(message=message), patch.dict(self.objects, changes):
+                for path in [path for path, data in self.objects.items() if data is None]:
+                    self.objects.pop(path)
+                self.assertIn(message, self.audit(expect_retained_drops=True)[1])
+        # The blobs of what was removed before are of no interest. Those that the chain does not know may be of a failed insert.
+        for path, line in ((BLOB, ""), (delta, f"not in the chain of dropped {INC}: {uid}")):
+            with self.subTest(path=path), patch.dict(self.objects):
+                self.objects.pop(path)
+                self.assertEqual(self.audit(expect_retained_drops=True), (0, ""))
+                self.assertIn(line, self.output.getvalue())
+        # The same with a base, and with a part that uses blobs of another one that is not there any more.
+        clone = new.replace("p_2_2_1", "p_9_9_1").replace(uid, f"{EPOCH}-c9")
+        clone = "".join(
+            "own blobs: 0\n"
+            if line.startswith("own blobs: ")
+            else "own bytes: 0\n"
+            if line.startswith("own bytes: ")
+            else line
+            for line in clone.splitlines(keepends=True)
+        )
+        size = len(self.objects[last])
+        clone += f"dep: {uid}\t{INC}\t1\t{size}\ndep: {EPOCH}-i7\t{other}\t1\t4\n"
+        with patch.dict(self.objects):
+            self.objects.pop(delta)
+            self.put_base(3, uid, [("detached", clone)])
+            self.assertEqual(self.audit(expect_retained_drops=True), (0, ""))
+            self.objects.pop(last)
+            self.assertIn(
+                f"p_9_9_1 was in detached of {INC} at its drop, but {uid} has 0 of 1",
+                self.audit(expect_retained_drops=True)[1],
+            )
+        with patch.dict(self.objects):
+            self.put_base(1, UID, [("part", old)])
+            self.objects.pop(BLOB)
+            self.assertEqual(self.audit(expect_retained_drops=True), (0, ""))
+            self.objects.pop(delta)
+            self.assertIn(
+                f"p_1_1_1 was in parts of {INC} at its drop, but {UID} has 0 of 1",
+                self.audit(expect_retained_drops=True)[1],
+            )
+
+        data = self.objects[index]
+        for path, changed in (
+            (index, data[:-4]),
+            (index, data[:-1]),
+            (index, encode("end\n")),
+            (index, encode("path: /t\nxxx\n")),
+            (end, encode(f"decision: closed\nroot id: {EPOCH}\n")),
+            (end, encode(f"decision: dropped\nroot id: {EPOCH}\nsuccessor: {other}\n")),
+            (end, encode(f"decision: successor\nroot id: {EPOCH}\n")),
+            (end, encode("decision: dropped\nroot id: x\n")),
+            (end, encode("decision: dropped\n")),
+        ):
+            with self.subTest(path=path, size=len(changed)), patch.dict(self.objects, {path: changed}):
+                with self.assertRaises(ValueError):
+                    self.audit(expect_retained_drops=True)
+
+    def test_recovery_deltas(self):
+        self.write_deltas()
+        first, second = (f"recovery/{INC}/delta-0000000001-{start:020d}" for start in (0, 1))
+        data = self.objects[second]
+        for path, changed, message in (
+            (
+                second,
+                data.replace(b"from id: " + UID.encode(), b"from id: " + UID.encode() + b"1"),
+                "but the chain has",
+            ),
+            (
+                second,
+                data.replace(b"replica: r\ncreated: 2\nremove", b"replica: s\ncreated: 2\nremove"),
+                f"entry 2 of {second} is not the one in the log",
+            ),
+            (second[:-1] + "5", data, "is not in the chain, which ends at 3"),
+        ):
+            with self.subTest(message=message), patch.dict(self.objects, {path: changed}):
+                self.assertNotEqual((path, changed), (second, data))
+                self.assertIn(message, self.audit()[1])
+        for changed in (
+            data[:-1],
+            data + b"x",
+            data.replace(b"to: 3", b"to: 4"),
+            data.replace(b"entry: 3", b"entry: 4").replace(b"to: 3", b"to: 4"),
+            data.replace(b"entry: 2", b"entry: 1"),
+            encode(f"from id: {UID}\nto: 1\n") + b"\n",
+            self.objects[first],
+        ):
+            with self.subTest(size=len(changed)), patch.dict(self.objects, {second: changed}):
+                self.assertNotEqual(changed, data)
+                with self.assertRaises(ValueError):
+                    self.audit()
+        with patch.dict(self.objects):
+            self.objects.pop(first)
+            self.assertIn(f"{second} is not in the chain, which ends at 0", self.audit()[1])
+
+    def test_recovery_replaced(self):
+        """The generation was closed. The table stands still, and only a join can close the earlier epoch of its replica."""
+        texts = self.write_deltas()
+        node, log = "/t/replaced", "/t/log/log-0000000004"
+        decision = f"recovery/{INC}/generation-0000000001"
+        closed = "d" * 32
+        self.nodes["/t/closed_epochs"] += f"epoch: {closed}\n"
+        with patch.dict(self.objects, {decision: encode("decision: closed\n")}):
+            # Nobody on this side has noticed it yet.
+            self.assertEqual(self.audit(), (0, ""))
+        self.nodes[node] = "generation: 1\n"
+        self.assertIn("its generation is not closed", self.audit()[1])
+        with patch.dict(self.objects, {decision: encode("decision: disabled\n")}), self.assertRaises(ValueError):
+            self.audit()
+        self.objects[decision] = encode("decision: closed\n")
+        self.assertEqual(self.audit(), (0, ""))
+        common = f"epoch: {EPOCH}\nid: {EPOCH}-f4\nresolved: 2\t0\t0\t0\nreplica: r\ncreated: 3\n"
+        ids = {node: 3, log: 4}
+        self.nodes[log] = f"type: close epoch\n{common}closed: {closed}\n"
+        self.assertEqual(self.audit(creation_ids=ids), (0, ""))
+        # It was committed before the table was replaced.
+        with patch.dict(self.nodes, {log: f"type: empty\n{common}"}):
+            self.assertEqual(self.audit(creation_ids={node: 5, log: 4}), (0, ""))
+            self.assertIn("commit 4 after /t was replaced", self.audit(creation_ids=ids)[1])
+        self.put_delta(UID, {2: texts[2], 3: texts[3], 4: encode(self.nodes[log])})
+        self.nodes["/t/recovery"] = f"generation: 1\nstate: on\nposition: 4\nid: {EPOCH}-f4\n"
+        self.assertEqual(self.audit(creation_ids={node: 5, log: 4}), (0, ""))
+        self.assertIn(
+            f"entries [4] of {INC} are in a delta, but were committed after", self.audit(creation_ids=ids)[1]
+        )
 
     def test_recovery_of_inserts(self):
         self.turn_recovery_on()
@@ -2568,7 +3041,10 @@ class AuditTest(unittest.TestCase):
             + f"projection: p\t2\t{siphash128(b'12')}\n"
             + f"own blobs: 3\nown bytes: {len(archive) + 3 + len(contents)}\n{blobs}"
         )
-        nodes = {"/t/parts/p_1_1_1": several, "/t/log/log-0000000001": self.nodes["/t/log/log-0000000001"].replace(part, several)}
+        nodes = {
+            "/t/parts/p_1_1_1": several,
+            "/t/log/log-0000000001": self.nodes["/t/log/log-0000000001"].replace(part, several),
+        }
         with patch.dict(self.nodes, nodes), patch.dict(self.objects, {projection: b"123", manifest: contents}):
             self.assertEqual(self.audit(), (0, ""))
             for changed, message in (
