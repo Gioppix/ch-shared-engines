@@ -50,6 +50,7 @@ public:
     size_t failing_write = 1;
     std::atomic<size_t> writes = 0;
     bool fail_reads = false;
+    bool fail_removes = false;
     /// Called before each listing, with its number.
     std::function<void(size_t)> on_list;
     mutable size_t lists = 0;
@@ -84,6 +85,13 @@ public:
         if (on_list)
             on_list(lists);
         LocalObjectStorage::listObjects(path, children, max_keys);
+    }
+
+    void removeObjectsIfExist(const StoredObjects & objects) override
+    {
+        if (fail_removes)
+            throw Exception(ErrorCodes::NETWORK_ERROR, "Cannot delete");
+        LocalObjectStorage::removeObjectsIfExist(objects);
     }
 
     std::optional<ObjectMetadata> tryGetObjectMetadata(const std::string & path, bool with_tags) const override
@@ -187,8 +195,13 @@ TEST_F(SharedMergeTreeRecoveryObjectsTest, ConditionalWritesAreProven)
     const std::filesystem::path objects = directory->path() + "/recovery/" + root_a;
     EXPECT_TRUE(!std::filesystem::exists(objects) || std::filesystem::is_empty(objects));
 
+    storage->fail_removes = true;
+    EXPECT_EQ(check(), 0);
+    EXPECT_FALSE(std::filesystem::is_empty(objects));
+
     storage->failure = Failure::IgnoreCondition;
     EXPECT_EQ(check(), ErrorCodes::SUPPORT_IS_DISABLED);
+    storage->fail_removes = false;
 
     /// An error of the second write is no refusal.
     storage->failure = Failure::LostRequest;

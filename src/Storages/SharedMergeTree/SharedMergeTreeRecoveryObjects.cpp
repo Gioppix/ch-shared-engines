@@ -169,7 +169,15 @@ void SharedMergeTreeRecoveryObjects::checkConditionalWrites() const
             throw;
     }
     const auto content = tryReadContent(name);
-    SharedMergeTree::removeObjects(storage, {StoredObject(directory + name)});
+    try
+    {
+        SharedMergeTree::removeObjects(storage, {StoredObject(directory + name)});
+    }
+    catch (...)
+    {
+        /// Deleting can be forbidden, for example while an operator looks for lost data. The object does no harm.
+        tryLogCurrentException(log, fmt::format("Cannot delete {}{}", directory, name));
+    }
 
     if (!error || content != first)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
