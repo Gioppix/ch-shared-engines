@@ -8,7 +8,7 @@
 The environment has CLICKHOUSE_CLOUD_API_KEY, CLICKHOUSE_CLOUD_API_SECRET, CLICKHOUSE_CLOUD_ORGANIZATION_ID and CLICKHOUSE_CLOUD_SERVICE_ID.
 
 `open` first writes how the service was, and starts a process of its own that calls `close` when the time is over, also if everything else is
-gone. Only then it lets `--address` in and nobody else, sets a new password, the size, and starts the service. `close` can be repeated. It stops
+gone. Only then it lets `--address` in and nobody else, starts the service if it is stopped, and sets a new password and the size. `close` can be repeated. It stops
 the service, gives back its list of addresses and its size, and sets a password that nobody knows. It never deletes the service. The caller drops
 the database before, because only `--address` can send queries.
 """
@@ -91,7 +91,8 @@ def close(path):
             errors.append(str(error))
 
     # First, so that nobody can send a query and the money stops, even if the rest fails.
-    step(lambda: set_password(secrets.token_urlsafe(32)))
+    # A stopped service refuses a new password. Then the last one stays, which only this machine has had.
+    step(lambda: call("GET")["state"] == "stopped" or set_password(secrets.token_urlsafe(32)))
     step(lambda: call("GET")["state"] in ("stopped", "stopping") or call("PATCH", "/state", {"command": "stop"}))
     step(lambda: set_addresses(before["ipAccessList"]))
     step(lambda: call("PATCH", "/replicaScaling", {name: before[name] for name in SCALING if before.get(name) is not None}))
@@ -118,12 +119,13 @@ def open_service(args):
         password = secrets.token_urlsafe(24) + "aA1-"
         with open(os.open(args.password_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as file:
             file.write(password)
-        set_password(password)
-        call("PATCH", "/replicaScaling", {"minReplicaMemoryGb": args.memory, "maxReplicaMemoryGb": args.memory, "numReplicas": args.replicas,
-                                          "idleScaling": True, "idleTimeoutMinutes": 5})
+        # A stopped service refuses a new password. Only `--address` gets in from here on.
         if call("GET")["state"] in ("stopped", "stopping"):
             wait_for(["stopped"])
             call("PATCH", "/state", {"command": "start"})
+        set_password(password)
+        call("PATCH", "/replicaScaling", {"minReplicaMemoryGb": args.memory, "maxReplicaMemoryGb": args.memory, "numReplicas": args.replicas,
+                                          "idleScaling": True, "idleTimeoutMinutes": 5})
         wait_for(["running", "idle"])
     except BaseException as error:
         print(f"closing again: {error}", file=sys.stderr)

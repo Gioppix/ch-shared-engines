@@ -30,7 +30,6 @@ CACHES = ["FILESYSTEM CACHE", "PAGE CACHE", "MARK CACHE", "PRIMARY INDEX CACHE",
 COUNTERS = ["ReadBufferFromS3Bytes", "CachedReadBufferReadFromSourceBytes", "DiskS3GetObject", "DiskS3PutObject", "ZooKeeperTransactions",
             "OSCPUVirtualTimeMicroseconds", "SelectedParts"]
 NO_MERGES = {"max_bytes_to_merge_at_max_space_in_pool": 1, "max_bytes_to_merge_at_min_space_in_pool": 1}
-MANY_PARTS = {"parts_to_delay_insert": 1000000, "parts_to_throw_insert": 1000000}
 
 
 def percentile(values, level):
@@ -107,10 +106,14 @@ class Session:
         self.seed = args.session
         versions = {name: side.client.value("SELECT version()") for name, side in self.sides.items()}
         older = min((tuple(map(int, version.split(".")[:2])) for version in versions.values()))
-        self.settings = {**self.list["settings"]["all"], "max_threads": self.rig["cpus"], "log_queries_min_type": "QUERY_FINISH",
+        self.settings = {**self.list["settings"]["all"], "max_threads": self.rig["cpus"],
                          "max_memory_usage": int(self.rig["memory_gib"] * 0.8 * 2**30), "compatibility": f"{older[0]}.{older[1]}"}
         self.merges_run, self.one_address = args.merges_cannot_be_stopped, args.replicas_cannot_be_asked
+        # Cloud allows at most 3000.
+        limit = 3000 if self.merges_run else 1000000
+        self.many_parts_allowed = {"parts_to_delay_insert": limit, "parts_to_throw_insert": limit}
         self.hits_source, self.rehearsal_files = args.hits_source, args.rehearsal_files
+        self.reuse_tables = args.rehearsal and args.reuse_tables
         if not args.rehearsal:
             if not all(config.get("secure") for config in (side.config for side in self.sides.values())):
                 raise ValueError("both sides must be reached with TLS")
@@ -196,7 +199,12 @@ class Session:
         for cache in [*CACHES, *side.config.get("other_caches", [])]:
             side.system(f"DROP {cache}")
         side.system("UNLOAD PRIMARY KEY", f"{side.config['database']}.{table}")
-        return self.why_not_cold(side, table)
+        # A server writes its own logs through this cache at any time, so the last drop comes right before the look.
+        for _ in range(10):
+            if not (reason := self.why_not_cold(side, table)):
+                return None
+            side.system("DROP FILESYSTEM CACHE")
+        return reason
 
     def why_not_cold(self, side, table):
         if any(row["value"] for row in side.everywhere("value", "system.metrics", "metric = 'FilesystemCacheSize'")):
@@ -303,7 +311,7 @@ class Session:
 
     def lookup_table(self, side, table, rows, parts=None, settings=None, merges_run=False):
         side.drop(table)
-        side.create(table, self.list["data"]["lookup"]["columns"], {**({**NO_MERGES, **MANY_PARTS} if parts and not merges_run else {}), **(settings or {})})
+        side.create(table, self.list["data"]["lookup"]["columns"], {**({**NO_MERGES, **self.many_parts_allowed} if parts and not merges_run else {}), **(settings or {})})
         self.fill_lookup(side, table, rows, rows // parts if parts else None)
         if parts and not merges_run and side.parts(table) != parts:
             raise RuntimeError(f"{side.name}: {side.parts(table)} parts in {table}, expected {parts}")
@@ -329,7 +337,15 @@ class Session:
         together([lambda index=index: insert(index) for index in range(replicas) if groups[index]])
 
     def freeze(self, side, table):
-        side.client.execute(f"OPTIMIZE TABLE {table} FINAL", {"alter_sync": 2, "optimize_throw_if_noop": 0})
+        end = time.monotonic() + 3600
+        while True:
+            try:
+                side.client.execute(f"OPTIMIZE TABLE {table} FINAL", {"alter_sync": 2, "optimize_throw_if_noop": 0})
+                break
+            except ClickHouseError as error:
+                # Cloud gives up after 30 s if merges that it has started by itself still run.
+                if "TIMEOUT_EXCEEDED" not in str(error) or time.monotonic() > end:
+                    raise
         if not self.merges_run:
             side.system("STOP MERGES", f"{side.config['database']}.{table}")
             return
@@ -345,7 +361,9 @@ class Session:
         def measure(rng):
             results = {}
             for name, side in self.sides.items():
-                load(side)
+                found = f"SELECT sum(total_rows) FROM system.tables WHERE database = currentDatabase() AND name = '{table}'"
+                if not (self.reuse_tables and side.client.value(found)):
+                    load(side)
                 self.freeze(side, table)
                 results[name] = [{"value": 0, "parts": side.parts(table), **side.fingerprint(table)}]
             if len({(rows[0]["rows"], rows[0]["hash"]) for rows in results.values()}) != 1:
@@ -401,7 +419,7 @@ class Session:
 
     def defaults(self):
         """clickbench_hot with the defaults of each side, because that is what a user sees. It does not count."""
-        settings, self.settings = self.settings, {"log_queries": 1, "log_queries_min_type": "QUERY_FINISH"}
+        settings, self.settings = self.settings, {"log_queries": 1}
         try:
             self.prepare_hits()
             queries = {f"Q{number}": line.replace(" hits", " {table}", 1) for number, line in enumerate(self.clickbench_queries())}
@@ -658,7 +676,7 @@ class Session:
             def measure(rng):
                 def one(side):
                     side.drop("mixed")
-                    side.create("mixed", self.list["data"]["lookup"]["columns"], MANY_PARTS)
+                    side.create("mixed", self.list["data"]["lookup"]["columns"], self.many_parts_allowed)
                     self.fill_lookup(side, "mixed", rows)
                     side.sync("mixed")
                     stop, first, lock, failed = threading.Event(), [rows], threading.Lock(), []
@@ -735,6 +753,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--rehearsal", action="store_true")
     parser.add_argument("--rehearsal-files", type=int, default=1, help="how many of the 100 files of ClickBench a rehearsal loads")
+    parser.add_argument("--reuse-tables", action="store_true", help="only for a rehearsal: a table for reads that is there already is not loaded again")
     parser.add_argument("--only", help="classes, separated by commas")
     parser.add_argument("--cold-step", choices=["drop", "restart", "fresh_replicas"], default="drop")
     parser.add_argument("--hits-source", help="address of the 100 files in the region, with {0..99}")
