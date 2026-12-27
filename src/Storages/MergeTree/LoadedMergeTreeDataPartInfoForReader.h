@@ -10,11 +10,13 @@ namespace DB
 class LoadedMergeTreeDataPartInfoForReader final : public IMergeTreeDataPartInfoForReader
 {
 public:
+    /// `loaded_index_` is the primary index if the caller already has it. Then it is not looked up in the part or the cache.
     LoadedMergeTreeDataPartInfoForReader(
-        MergeTreeData::DataPartPtr data_part_, AlterConversionsPtr alter_conversions_)
+        MergeTreeData::DataPartPtr data_part_, AlterConversionsPtr alter_conversions_, IndexPtr loaded_index_ = nullptr)
         : IMergeTreeDataPartInfoForReader(data_part_->storage.getContext())
         , data_part(std::move(data_part_))
         , alter_conversions(std::move(alter_conversions_))
+        , loaded_index(std::move(loaded_index_))
     {
     }
 
@@ -46,7 +48,7 @@ public:
             : data_part->info.getDataVersion();
     }
 
-    [[nodiscard]] IndexPtr getIndexPtr() const override { return data_part->getIndex(); }
+    [[nodiscard]] IndexPtr getIndexPtr() const override { return loaded_index ? loaded_index : data_part->getIndex(); }
 
     [[nodiscard]] MergeTreePartMinMaxIndexPtr getMinMaxIndex() const override { return data_part->getMinMaxIndex(); }
 
@@ -133,6 +135,7 @@ public:
 private:
     MergeTreeData::DataPartPtr data_part;
     AlterConversionsPtr alter_conversions;
+    IndexPtr loaded_index;
 };
 
 }

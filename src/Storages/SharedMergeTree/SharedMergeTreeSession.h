@@ -99,6 +99,8 @@ public:
         std::function<void(bool can_read)> deactivate;
         /// `DROP TABLE` would drop the table on all servers. For the advice in an error message, so true if it is not known.
         std::function<bool()> is_in_replicated_database;
+        /// Called for each join, because it can change. Nothing if the database is not `Replicated`. Throws if it is not known.
+        std::function<std::optional<SharedMergeTree::DatabaseReplica>()> get_database_replica;
     };
 
     SharedMergeTreeSession(ContextPtr context_, const StorageID & table_id, Identity identity_, Callbacks callbacks_);
@@ -141,6 +143,8 @@ public:
         JoinedPtr joined;
         std::shared_ptr<const SharedMergeTreeKeeper> table;
         std::optional<String> epoch;
+        /// If this is set, a name with another owner does not exist for the statement.
+        std::optional<SharedMergeTree::DatabaseReplica> database_replica;
         /// Of the replica. A name can belong to another table with the same path.
         String table_uuid;
         /// A node that exists while the server of the replica is alive. Checked in the request that removes the name.
@@ -166,6 +170,8 @@ public:
     static bool removeMember(
         const Location & location, const String & replica, MemberObservation & member, const std::function<void()> & check_cancelled,
         const LoggerPtr & log);
+    /// The names in this table that belong to `database_replica` of the observation. Nothing also if there is no table.
+    static Strings findMembers(const Location & location, MemberObservation & member);
 
     /// The id of a new fence of this epoch. All fences take their numbers from here, so no two of them are the same.
     SharedMergeTree::AttemptID makeFence(const Joined & current);
@@ -184,6 +190,10 @@ public:
     const Identity & getIdentity() const { return identity; }
 
 private:
+    /// For a statement about other replicas. Returns nothing if there is no table that this server has not joined.
+    static std::optional<SharedMergeTreeKeeper::OpenResult> openForStatement(
+        const Location & location, const String & replica, MemberObservation & member);
+
     using OpenResult = SharedMergeTreeKeeper::OpenResult;
     using JoinMode = SharedMergeTreeKeeper::JoinMode;
 

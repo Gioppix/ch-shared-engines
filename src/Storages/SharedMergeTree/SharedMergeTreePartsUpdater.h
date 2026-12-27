@@ -45,6 +45,8 @@ public:
         std::shared_ptr<const SharedMergeTree::PartRecord> record;
         /// Null while the part is not opened.
         MergeTreeData::DataPartPtr part;
+        /// Why the last attempt to open it has failed. It is made again and again.
+        std::exception_ptr error;
     };
 
     /// The structure of the table as it is written in Keeper. The definition on each server is a copy.
@@ -145,6 +147,15 @@ public:
     Int64 getPosition() const { return position; }
     /// Whether a new entry has to do without small files.
     bool isLogTooLongForSmallFiles() const;
+
+    /// The time of the oldest entry that was read and not applied, in milliseconds by the clock of Keeper. 0 if there is none.
+    Int64 getOldestUnappliedTime() const { return oldest_unapplied_time; }
+    /// When the set of parts has changed for the last time.
+    time_t getLastUpdateTime() const { return last_update_time; }
+    /// Why the position does not move. Empty if the last run has succeeded.
+    String getLastFailure() const;
+    /// The commits of the current epoch whose outcome is unknown.
+    size_t getUnresolvedCount() const;
 
     /// A part that this server has written. It is used as it is when an entry adds its uid.
     void addLocalPart(const String & uid, MergeTreeData::MutableDataPartPtr part);
@@ -273,6 +284,8 @@ private:
     Int64 last_removal = -1;
     std::atomic<UInt64> unopened_generation = 0;
     std::atomic<size_t> unopened_count = 0;
+    std::atomic<Int64> oldest_unapplied_time = 0;
+    std::atomic<time_t> last_update_time = 0;
     /// Replaced under the lock of the parts too, so with this lock it fits to them. Taken last.
     mutable std::mutex mutations_mutex;
     SharedMergeTreeMutationsPtr mutations = std::make_shared<const SharedMergeTreeMutations>();
@@ -317,6 +330,8 @@ private:
     std::exception_ptr failure;
     UnorderedMapWithMemoryTracking<String, MergeTreeData::MutableDataPartPtr> local_parts;
     VectorWithMemoryTracking<Unresolved> unresolved;
+    /// How many more `resolveCommits` has taken out for a moment.
+    size_t resolving_commits = 0;
 
     /// The number of entries in the log when it was read for the last time.
     std::atomic<UInt64> log_length = 0;
