@@ -2224,8 +2224,7 @@ class AuditTest(unittest.TestCase):
     def test_dropped_age(self):
         self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(f"/root/tables/{INC}")
         self.remove_table()
-        self.assertIn("missing end of the recovery", self.audit(object_age=3600, gc_seconds=60)[1])
-        self.put_end()
+        # It was created without recovery, so nobody can recover it, and it needs no end.
         self.assertEqual(self.audit(object_age=3600, gc_seconds=60), (0, ""))
         self.assertIn("orphan", self.audit(age=120, object_age=3600, gc_seconds=60)[1])
         self.assertEqual(self.audit(age=120, gc_seconds=60), (0, ""))
@@ -2812,6 +2811,15 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(
             self.audit(expect_retained_drops=True), (1, f"missing end of the recovery of {INC}, which was dropped")
         )
+        # Any other object of the recovery is enough to know that the table had it.
+        others = [index] + [p for p in self.objects if p.startswith(f"recovery/{INC}/") and not p.endswith("/table")]
+        self.assertGreater(len(others), 2)
+        for kept in others:
+            with self.subTest(kept=kept), patch.dict(self.objects):
+                for path in others:
+                    if path != kept:
+                        self.objects.pop(path)
+                self.assertIn("missing end of the recovery", self.audit()[1])
         self.put_end()
         self.assertEqual(self.audit(expect_retained_drops=True), (0, ""))
         self.assertNotIn("not in the chain", self.output.getvalue())

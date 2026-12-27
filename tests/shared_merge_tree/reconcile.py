@@ -1042,9 +1042,12 @@ class Audit:
             self.errors.about = inc
             table = self.recovery.get(inc)
             objects = dict(self.recovery_objects[inc])
-            self.check_end(inc, objects.pop("end", None))
-            if not table and not objects and inc not in self.path_index:
-                # Recovery was off.
+            end = objects.pop("end", None)
+            # Each server writes the index by path before its first commit, and `start` is older than that and is never deleted.
+            had_recovery = table or objects or inc in self.path_index
+            if end or had_recovery:
+                self.check_end(inc, end)
+            if not had_recovery:
                 continue
             deltas = {
                 number(name[-20:].lstrip("0") or "0", 63): name for name in objects if name.startswith("delta-")
