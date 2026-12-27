@@ -239,7 +239,8 @@ Int64 StorageSharedMergeTree::commitMutation(
                     /// The new structure has to be known here before the commands can be checked again. An `ALTER` changes the node
                     /// together with the log. If the log has nothing new, every further try would be refused too.
                     updater->waitForHead(joined, check_cancelled);
-                    if (getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true)->getMetadataVersion() == checked_version)
+                    if (const auto metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+                        metadata->getMetadataVersion() == checked_version)
                         throw Exception(ErrorCodes::KEEPER_EXCEPTION,
                             "The mutation was not created, because Keeper has refused it at the path {}, but the log has no newer structure than "
                             "the version {}", refused.path, checked_version);
