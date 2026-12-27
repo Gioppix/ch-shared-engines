@@ -23,7 +23,7 @@ t1	77
 t2	50
 -- a replica that was detached meanwhile, and a new one
 7	35
-METADATA_MISMATCH
+INCOMPATIBLE_COLUMNS
 7
 t1	k UInt64 , d DateTime , a UInt64 k * 10, b String \'x\', c UInt64 , e UInt8 , f UInt64 5, g UInt64 
 k, c	k	d + toIntervalYear(1)
