@@ -13,7 +13,7 @@ RETAINED = {
     "test_replicated_database": (1, 3),
     "test_drop_replica_of_a_database": (6, 12),
     "test_deletion_is_switched_off": (7, 14),
-    "test_sweep_deletes_only_what_nobody_can_own": (8, 15),
+    "test_sweep_deletes_only_what_nobody_can_own": (8, 16),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -311,13 +311,10 @@ def test_sweep_deletes_only_what_nobody_can_own():
         assert len(list_objects()) == 2
         wait_for_sweep(node2)
         assert len(list_objects()) == 2
-        cluster.pause_container("node1")
-        try:
+        with cluster.pause_container("node1"):
             wait_for(node2, count_closed(epoch), 1)
             wait_for_sweep(node2)
             assert list_objects() == live
-        finally:
-            cluster.unpause_container("node1")
         node1.query("SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit")
         _, error = insert.result()
         expected = "1\t0" if error else "2\t1"
