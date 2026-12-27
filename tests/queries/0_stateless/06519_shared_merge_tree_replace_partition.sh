@@ -99,7 +99,7 @@ for storage in packed full; do
     echo "-- a drop of the partition just before the commit"
     sql "SYSTEM ENABLE FAILPOINT smt_replace_partition_pause_before_commit"
     sql "ALTER TABLE ${storage}_1 REPLACE PARTITION 2 FROM ${storage}_replacing" &
-    sql "SYSTEM WAIT FAILPOINT smt_replace_partition_pause_before_commit PAUSE"
+    timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_replace_partition_pause_before_commit PAUSE" || echo "timeout"
     # A drop on another replica takes the block numbers away. Then the statement takes new ones and does not copy again.
     sql "ALTER TABLE ${storage}_2 DROP PARTITION 2"
     sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_commit"
@@ -122,3 +122,5 @@ for storage in packed full; do
     # The audit after the tests expects only objects of `SharedMergeTree` in the bucket.
     sql "DROP TABLE ${storage}_replacing SYNC"
 done
+# `SYNC` does not wait until the objects are deleted, and the audit would find them.
+sql "SYSTEM WAIT BLOBS CLEANUP 's3_cache'"
