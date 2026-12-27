@@ -690,6 +690,15 @@ std::shared_ptr<QueryIdHolder> ReadFromMergeTree::AnalysisResult::checkLimits(
     return nullptr;
 }
 
+static MergeTreeReaderSettings createReaderSettings(
+    const ContextPtr & context, const MergeTreeSettings & data_settings, const SelectQueryInfo & query_info,
+    const MergeTreeData & data, const StorageInMemoryMetadata & metadata)
+{
+    auto result = MergeTreeReaderSettings::createForQuery(context, data_settings, query_info);
+    boost::hash_combine(result.query_condition_cache_salt, data.getQueryConditionCacheSalt(metadata));
+    return result;
+}
+
 ReadFromMergeTree::ReadFromMergeTree(
     RangesInDataPartsPtr parts_,
     MergeTreeData::MutationsSnapshotPtr mutations_,
@@ -713,7 +722,7 @@ ReadFromMergeTree::ReadFromMergeTree(
         query_info_.row_level_filter,
         query_info_.prewhere_info)), all_column_names_, query_info_, storage_snapshot_, context_)
     , data_settings(std::move(data_settings_))
-    , reader_settings(MergeTreeReaderSettings::createForQuery(context_, *data_settings, query_info_))
+    , reader_settings(createReaderSettings(context_, *data_settings, query_info_, data_, *storage_snapshot_->metadata))
     , prepared_parts(std::move(parts_))
     , mutations_snapshot(std::move(mutations_))
     , all_column_names(std::move(all_column_names_))
@@ -4736,7 +4745,7 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
     bool has_projections = metadata_snapshot->hasProjections() || projection_parts_exist || find_exact_ranges;
     bool support_projection_optimization = settings[Setting::parallel_replicas_support_projection] && (has_projections || find_exact_ranges);
 
-    auto reader_settings = MergeTreeReaderSettings::createForQuery(context_, *data_settings_, query_info_);
+    auto reader_settings = createReaderSettings(context_, *data_settings_, query_info_, data, *metadata_snapshot);
     if (!allow_query_condition_cache_)
         reader_settings.use_query_condition_cache = false;
 
@@ -4806,6 +4815,7 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
                 result.sampling.use_sampling,
                 mutations_snapshot,
                 *indexes,
+                reader_settings.query_condition_cache_salt,
                 context_,
                 log);
         };
@@ -5022,7 +5032,7 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
 
                 if (hash)
                 {
-                    *hash = queryConditionCacheHash(*hash, reader_settings.query_condition_cache_settings_salt);
+                    *hash = queryConditionCacheHash(*hash, reader_settings.query_condition_cache_salt);
                     if (top_k_filter_info)
                         boost::hash_combine(*hash, top_k_filter_info->condition_hash);
                     condition_hash = hash;
@@ -6926,7 +6936,7 @@ void ReadFromMergeTree::initializePipeline(QueryPipelineBuilder & pipeline, [[ma
 
     if (reader_settings.use_query_condition_cache && !top_k_filter_info)
         reader_settings.query_condition_cache_key_for_runtime_filtered_prewhere
-            = getQueryConditionCacheKeyForRuntimeFilteredPrewhere(*this, reader_settings.query_condition_cache_settings_salt);
+            = getQueryConditionCacheKeyForRuntimeFilteredPrewhere(*this, reader_settings.query_condition_cache_salt);
 
     /// Push down substring search conditions from PREWHERE into the column scan: the readers check
     /// every value of the corresponding String columns and read non-matching values as empty strings.

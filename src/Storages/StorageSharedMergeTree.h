@@ -101,6 +101,7 @@ public:
 
     bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata) const override;
     bool isTTLHeldBack(const MergeTreePartInfo & info, const StorageInMemoryMetadata & metadata) const override;
+    UInt64 getQueryConditionCacheSalt(const StorageInMemoryMetadata & metadata) const override { return metadata.getMetadataVersion(); }
     bool keepsDerivedDataExact() const override { return true; }
 
     /// `ttl hash` of a part that has bounds of the TTLs in `metadata`. Empty if there are none that delete or change something.
