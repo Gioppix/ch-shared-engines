@@ -437,6 +437,8 @@ class LogEntry(NamedTuple):
     from_detached: set[str]
     tokens: set[str]
     voids: list[tuple[str, int, int]]
+    # For each kind of part, the author has finished every attempt with a lower number.
+    resolved: dict[str, int]
 
 
 def check_ranges(kind, additions, removals, voids):
@@ -520,8 +522,7 @@ def read_log(data, sequence):
         match(FENCE, fields["id"])
     number(fields["id"][34:])
     number(fields["created"], 63)
-    for value in fields["resolved"]:
-        number(value)
+    resolved = {kind: number(value) for kind, value in zip("iumc", fields["resolved"], strict=True)}
     if "metadata version" in fields:
         number(fields["metadata version"])
     if "cross" in fields:
@@ -557,5 +558,13 @@ def read_log(data, sequence):
             part.check_live()
     tokens = {token for (token,) in fields["token"]}
     return LogEntry(
-        additions, detached, removals, fields["epoch"], fields.get("closed"), from_detached, tokens, voids
+        additions,
+        detached,
+        removals,
+        fields["epoch"],
+        fields.get("closed"),
+        from_detached,
+        tokens,
+        voids,
+        resolved,
     )
