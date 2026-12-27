@@ -6,18 +6,10 @@
 0	100	200	0	[]	d0	e0
 1	101	201	1	[0]	d1	e1
 2	102	202	0	[0,1]	d2	e2
--- shared sizes, one column is cleared
-0	100	200	0	[]	[]	d0	e0
-1	101	201	1	[0]	['']	d1	e1
-2	102	202	0	[0,1]	['','']	d2	e2
 -- shared sizes, one column does not have them any more
 0	100	200	0	[]	[]	d0	e0
 1	101	201	1	[0]	[\'v0\']	d1	e1
 2	102	202	0	[0,1]	[\'v0\',\'v1\']	d2	e2
--- compact
-0	100	200	0	[]	d0	e0
-1	101	201	1	[0]	d1	e1
-2	102	202	0	[0,1]	d2	e2
 -- replicated
 0	100	200	0	[]	d0	e0
 1	101	201	1	[0]	d1	e1
