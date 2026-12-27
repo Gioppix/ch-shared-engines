@@ -37,7 +37,7 @@ function expect()
 for replica in 1 2; do
     # Each part is one object, because the merge gate compares the number of objects.
     sql "CREATE TABLE r$replica (k UInt64) ENGINE = SharedMergeTree('$path', '$replica') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
 done
 
 sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"

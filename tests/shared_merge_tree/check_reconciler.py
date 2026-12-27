@@ -569,6 +569,7 @@ class AuditTest(unittest.TestCase):
         late_join=None,
         inverted=None,
         rewritten=None,
+        rewritten_during_log=None,
         creation_ids=None,
         gone=(),
         meanwhile=None,
@@ -582,6 +583,7 @@ class AuditTest(unittest.TestCase):
 
         # These nodes go after their parent was listed. `meanwhile` changes the nodes before the final check.
         gone = set(gone)
+        rewritten_nodes = {rewritten}
 
         def exists(path):
             if path in gone:
@@ -594,7 +596,7 @@ class AuditTest(unittest.TestCase):
             ephemeral_path = path.endswith(("/active", "/cleaner")) or path.startswith("/root/creating/")
             if (ephemeral_path or job) != (path == inverted):
                 return ephemeral
-            if path == rewritten:
+            if path in rewritten_nodes:
                 return SimpleNamespace(**(vars(stat) | {"mzxid": 2}))
             if creation_ids and path in creation_ids:
                 zxid = creation_ids[path]
@@ -608,6 +610,8 @@ class AuditTest(unittest.TestCase):
         def get(path):
             if path in gone or path not in self.nodes:
                 raise NoNodeError
+            if path.startswith("/t/log/"):
+                rewritten_nodes.add(rewritten_during_log)
             data = self.nodes[path]
             return data if isinstance(data, bytes) else encode(data), exists(path)
 
@@ -634,6 +638,7 @@ class AuditTest(unittest.TestCase):
         audit = Audit(
             KeeperSnapshot(client, ROOT), bucket, {"test"}, "", gc_seconds, allow_waiting, expect_retained_drops
         )
+        self.found = audit.errors
         self.output = StringIO()
         with redirect_stdout(self.output), patch("reconcile.time.time", return_value=now.timestamp()):
             status = audit.run()
@@ -660,6 +665,17 @@ class AuditTest(unittest.TestCase):
         self.nodes["/t/closed_epochs"] = f"epoch: {CREATOR}\n"
         with self.assertRaisesRegex(ValueError, "duplicate closure"):
             self.audit()
+
+    def test_position_changes_while_log_is_read(self):
+        """A server does not need an entry any more and writes this, and then a cleaner removes the entry. All is well."""
+        position = f"/t/epochs/{EPOCH}/position"
+        self.nodes[position] += "in use: 0\n"
+        missing = "missing in-use log entries {0} in /t"
+        self.assertEqual(self.audit(), (1, missing))
+        self.assertEqual(self.found, [missing])
+        with self.assertRaisesRegex(ValueError, f"changed node {position}"):
+            self.audit(rewritten_during_log=position)
+        self.assertEqual(self.found, [])
 
     def test_tokens(self):
         log = "/t/log/log-0000000001"
@@ -759,6 +775,45 @@ class AuditTest(unittest.TestCase):
         for block, expected in ((1, (0, "")), (3, (1, "no part or void for token blocks [3] in /t/p"))):
             self.nodes[token] = f"name: p_{block}_{block}_0\nuid: {UID}\nblock: {block}\n"
             self.assertEqual(self.audit(creation_ids=ids), expected)
+
+    def test_last_cleaning(self):
+        node = "/t/last_cleaning"
+        longest = "\\n" + "e" * 999
+        valid = ("", "finished: 1\n", f"error: {longest}\n", "finished: 1\nerror: Keeper\\tis away\n")
+        for fields in valid:
+            text = "replica: r\n" + fields
+            with self.subTest(fields=fields[:40]), patch.dict(self.nodes, {node: text}):
+                self.assertEqual(self.audit(), (0, ""))
+            # The first round ends during the audit, or a later one writes the node again.
+            with self.subTest(arrives=fields[:40]), patch.dict(self.nodes):
+                self.assertEqual(self.audit(meanwhile=lambda text=text: self.nodes.update({node: text})), (0, ""))
+        # It is a finding of its own, and nothing else that was found gets lost.
+        for invalid, error in (
+            ("", "missing"),
+            ("finished: 1\n", "missing"),
+            ("replica: \n", "no replica"),
+            ("replica: r\nreplica: r\n", "duplicate"),
+            ("replica: r\nfinished: -1\n", "invalid '-1'"),
+            ("replica: r\nfinished: 01\n", "invalid '01'"),
+            (f"replica: r\nfinished: {1 << 63}\n", "out of range"),
+            ("replica: r\nerror: \n", "error of 0 bytes"),
+            (f"replica: r\nerror: {longest}e\n", "error of 1001 bytes"),
+            (f"replica: r\nerror: {'ä' * 501}\n", "error of 1002 bytes"),
+            ("replica: r\nrounds: 1\n", "unknown key"),
+            (b"replica: r\n", "invalid header"),
+        ):
+            with self.subTest(invalid=invalid[:40]), patch.dict(self.nodes, {node: invalid}):
+                status, found = self.audit()
+                self.assertEqual(status, 1)
+                self.assertRegex(found, f"^invalid {node}: .*{error}")
+                del self.objects[TABLE]
+                self.assertIn("missing table marker", self.audit()[1])
+                self.objects[TABLE] = encode(IDENTITY + "root: /root\nT: /t\ncreated: 1\n")
+        # It stays as long as the table, and it does not belong to a session.
+        self.nodes[node] = "replica: r\n"
+        self.assertRegex(self.audit(inverted=node)[1], "wrong Keeper lifetime")
+        with self.assertRaisesRegex(ValueError, "changed children"):
+            self.audit(meanwhile=lambda: self.nodes.pop(node))
 
     def test_lease(self):
         lease = "/t/cleaner"

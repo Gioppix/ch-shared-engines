@@ -57,10 +57,17 @@ private:
     /// Returns the number of the log entry. If the rows of some tokens are already in the table, it inserts nothing and returns
     /// these tokens. Then the part is gone, and the other rows need a new one.
     std::variant<Int64, Strings> commit(NewPart & new_part);
-    /// Sends the part once, with a new block number, and returns the number of its log entry. Returns nothing if Keeper has refused
-    /// it because of a token. This proves no duplicate. Throws if it was not inserted for another reason, and also if nobody knows.
-    /// In that case `insert` has to be resolved before anything else is sent.
-    std::optional<Int64> send(
+    enum class Refusal
+    {
+        /// This proves no duplicate.
+        Token,
+        /// `DROP PARTITION` has taken the block number away. With the next one, the part comes after the drop.
+        BlockNumber,
+    };
+    /// Sends the part once, with a new block number, and returns the number of its log entry, or why it can be sent again. Throws if
+    /// it was not inserted for another reason, and also if nobody knows. In that case `insert` has to be resolved before anything
+    /// else is sent.
+    std::variant<Int64, Refusal> send(
         NewPart & new_part, const SharedMergeTreeSession::Joined & joined, SharedMergeTree::PartRecord & record,
         const std::optional<String> & small_files, const TokenHashes & tokens, const TokenView & view,
         std::unique_ptr<SharedMergeTreeKeeper::Insert> & insert);

@@ -9,8 +9,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_log_limit_for_small_files_is_three"' EXIT
 
-# The entries of a long log stay in Keeper for a long time, so new ones have no small files. With the failpoint, a log with more than
-# 3 entries is long.
+# The entries of a long log stay in Keeper for a long time, so new ones have no small files. This holds for inserts and for merges. With
+# the failpoint, a log with more than 3 entries is long.
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
 
@@ -30,15 +30,19 @@ function insert()
 for replica in 1 2; do
     sql "CREATE TABLE r$replica (k UInt64) ENGINE = SharedMergeTree('$path', '$replica') ORDER BY k
         SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
-            min_bytes_for_wide_part = '1T', min_rows_for_wide_part = 0, max_bytes_to_buffer_for_packed_part = 0"
+            min_bytes_for_wide_part = '1T', min_rows_for_wide_part = 0, max_bytes_to_buffer_for_packed_part = 0,
+            shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
 
 sql "SYSTEM ENABLE FAILPOINT smt_log_limit_for_small_files_is_three"
 for k in {1..5}; do insert "$k"; done
 sql "SYSTEM DISABLE FAILPOINT smt_log_limit_for_small_files_is_three"
 insert 6
+sql "SYSTEM SYNC REPLICA r1"
+sql "SYSTEM ENABLE FAILPOINT smt_log_limit_for_small_files_is_three"
+sql "OPTIMIZE TABLE r1 SETTINGS optimize_throw_if_noop = 1"
 
-# The first entry creates the table.
+# The first entry creates the table, and the last one is the merge.
 sql "SELECT toUInt32(substring(name, 5)) AS entry, value LIKE '%\nsmall files: %' FROM system.zookeeper WHERE path = '$path/log' ORDER BY entry"
 sql "SYSTEM SYNC REPLICA r2"
 sql "SELECT count(), sum(k) FROM r2"

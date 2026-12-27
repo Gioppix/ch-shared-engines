@@ -29,7 +29,7 @@ function sql()
 }
 
 sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t', '1') ORDER BY k
-    SETTINGS storage_policy = 's3_cache', prewarm_mark_cache = 1"
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, prewarm_mark_cache = 1"
 
 # After the commit, the insert exceeds a memory limit.
 sql "SYSTEM ENABLE FAILPOINT smt_insert_memory_limit_after_commit"

@@ -179,7 +179,7 @@ public:
     JoinedPtr tryGetJoined() const;
     /// Throws an exception with the reason if the replica is readonly.
     JoinedPtr getJoined() const;
-    /// For an insert, which can wait. Returns nothing if the replica is readonly only until something ends by itself, for example
+    /// For an insert or a finished merge, which can wait. Returns nothing if the replica is readonly only until something ends by itself, for example
     /// because its session was lost. Throws an exception with the reason if somebody has to act first.
     JoinedPtr tryGetJoinedForInsert() const;
 

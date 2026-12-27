@@ -36,7 +36,6 @@ namespace ProfileEvents
     extern const Event DuplicatedInsertedBlocks;
     extern const Event DuplicationElapsedMicroseconds;
     extern const Event SelfDuplicatedAsyncInserts;
-    extern const Event SharedMergeTreeSmallFilesLeftOutOfLongLog;
 }
 
 namespace DB
@@ -55,7 +54,6 @@ namespace ErrorCodes
 namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
-    extern const MergeTreeSettingsUInt64 shared_merge_tree_max_bytes_of_small_files_in_log;
 }
 
 namespace FailPoints
@@ -85,9 +83,6 @@ namespace
 /// An insert is successful as soon as its entry is in the log. It waits a moment, so that statements that do not wait for the
 /// log, such as reads from `system.parts`, see its part.
 constexpr UInt64 max_wait_for_own_entry_ms = 1000;
-/// For one log entry, whatever the setting allows for a part. An entry of an insert adds one part. Every replica reads it.
-/// The bytes are counted before they are escaped, which doubles them at most.
-constexpr UInt64 max_bytes_of_small_files_in_entry = 256 * 1024;
 
 /// For work that comes after the commit and that the insert does not depend on. With an exception, the client would insert the
 /// rows again.
@@ -275,12 +270,7 @@ void SharedMergeTreeSink::finishDelayedParts()
         Stopwatch watch;
         {
             ProfileEventsScope counters_scope(&new_part.counters);
-            UInt64 max_bytes = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log];
-            if (max_bytes != 0 && storage.updater->isLogTooLongForSmallFiles())
-            {
-                ProfileEvents::increment(ProfileEvents::SharedMergeTreeSmallFilesLeftOutOfLongLog);
-                max_bytes = 0;
-            }
+            const UInt64 max_bytes = storage.getMaxBytesOfSmallFiles();
 
             /// Each time the rows of at least one token are removed.
             while (true)
@@ -288,7 +278,7 @@ void SharedMergeTreeSink::finishDelayedParts()
                 if (query_status)
                     query_status->checkTimeLimit();
 
-                SharedMergeTreePartAttempt::keepSmallFiles(*new_part.temp_part->part, std::min(max_bytes, max_bytes_of_small_files_in_entry));
+                new_part.attempt->keepSmallFiles(*new_part.temp_part->part, max_bytes);
                 new_part.temp_part->finalize();
                 new_part.temp_part->part->getDataPartStorage().commitTransaction();
 
@@ -526,7 +516,7 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
     const auto tokens = getTokens(new_part);
 
     auto record = attempt.makeRecord(*part);
-    const auto small_files = SharedMergeTreePartAttempt::takeSmallFiles(*part, record);
+    const auto small_files = attempt.takeSmallFiles(*part, record);
 
     FailPointInjection::pauseFailPoint(FailPoints::smt_insert_pause_before_commit);
 
@@ -589,9 +579,18 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
                 }
             }
 
-            sequence = send(new_part, *joined, record, small_files, tokens, view, insert);
-            if (sequence)
+            const auto result = send(new_part, *joined, record, small_files, tokens, view, insert);
+            if (const auto * committed = std::get_if<Int64>(&result))
+            {
+                sequence = *committed;
                 return;
+            }
+            /// Not an error of Keeper, so it does not count. Each time, another statement has made progress.
+            if (std::get<Refusal>(result) == Refusal::BlockNumber)
+            {
+                retries.unconditional_retry = true;
+                return;
+            }
             /// The first time, look at once. If it happens again, others create and remove these tokens all the time.
             if (!std::exchange(has_token_conflict, true))
                 retries.unconditional_retry = true;
@@ -648,7 +647,7 @@ std::optional<Int64> SharedMergeTreeSink::resolve(SharedMergeTreeKeeper::Insert 
     return insert.resolve(keeper);
 }
 
-std::optional<Int64> SharedMergeTreeSink::send(
+std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
     NewPart & new_part, const SharedMergeTreeSession::Joined & joined, PartRecord & record, const std::optional<String> & small_files,
     const TokenHashes & tokens, const TokenView & view, std::unique_ptr<SharedMergeTreeKeeper::Insert> & insert)
 {
@@ -672,7 +671,7 @@ std::optional<Int64> SharedMergeTreeSink::send(
         fault_injection->setKeeper(joined.keeper);
         auto allocated = joined.table->allocateInsert(fault_injection, joined.epoch, part->info.getPartitionId(), absent_tokens);
         if (std::holds_alternative<SharedMergeTreeKeeper::ExistingToken>(allocated))
-            return {};
+            return Refusal::Token;
         insert = std::get<std::unique_ptr<SharedMergeTreeKeeper::Insert>>(std::move(allocated));
     }
     catch (const zkutil::KeeperMultiException & e)
@@ -731,9 +730,15 @@ std::optional<Int64> SharedMergeTreeSink::send(
     {
         /// Merges do not have to wait for this block number while the tokens are read.
         insert.reset();
-        return {};
+        return Refusal::Token;
     }
-    /// The fence is gone together with the session that has created it, so the next one gets a new fence.
+    if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Fence && !joined.keeper->expired())
+    {
+        LOG_DEBUG(storage.log, "The block number of the part {} was taken away by a drop of its partition, so it gets a new one", part->name);
+        insert.reset();
+        return Refusal::BlockNumber;
+    }
+    /// The fence is gone together with the session that has created it, so the next session gets a new one.
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Fence)
         throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED, "The block number at {} is not reserved any more", refused.path);
     throw Coordination::Exception(refused.code, "Keeper has refused it at the path {}", refused.path);

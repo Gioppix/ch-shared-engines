@@ -1,20 +1,22 @@
 #pragma once
 
 #include <Storages/MergeTree/Compaction/PartsCollectors/IPartsCollector.h>
-#include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
+
+#include <functional>
 
 
 namespace DB
 {
 
-/// Candidates for a merge from the same state that the predicate has seen, and not from the parts at a later moment.
-/// A part that is not opened yet is no candidate, and no range goes over it.
+/// Candidates for a merge from one state, which is the one that the predicate has seen, and not from the parts at a later moment.
+/// A part that is not opened yet is no candidate, and no range goes over it. The same is true for a part that cannot be used.
 class SharedMergeTreePartsCollector final : public IPartsCollector
 {
 public:
-    SharedMergeTreePartsCollector(
-        std::shared_ptr<const SharedMergeTreePartsUpdater::Snapshot> snapshot_, std::shared_ptr<const SharedMergeTreeMergePredicate> predicate_);
+    using CanUsePart = std::function<std::expected<void, PreformattedMessage>(const String & name, const MergeTreePartInfo & info)>;
+
+    SharedMergeTreePartsCollector(std::shared_ptr<const SharedMergeTreePartsUpdater::Snapshot> snapshot_, CanUsePart can_use_part_);
 
     CollectedPartsRanges grabAllPossibleRanges(
         const StorageMetadataPtr & metadata_snapshot,
@@ -31,7 +33,7 @@ public:
 
 private:
     const std::shared_ptr<const SharedMergeTreePartsUpdater::Snapshot> snapshot;
-    const std::shared_ptr<const SharedMergeTreeMergePredicate> predicate;
+    const CanUsePart can_use_part;
 };
 
 }
