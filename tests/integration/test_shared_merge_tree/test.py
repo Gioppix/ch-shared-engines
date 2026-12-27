@@ -8,10 +8,10 @@ from helpers.cluster import ClickHouseCluster
 # What the tests of this file leave behind, all of them up to this one: dropped tables, and their objects. That is one marker for
 # each dropped table, one object for each part that was written, nothing else. The audit after each test compares these numbers.
 RETAINED = {
-    "test_backup_of_replicas_at_different_positions": (2, 7),
-    "test_replicated_database": (3, 10),
-    "test_drop_replica_of_a_database": (8, 19),
-    "test_deletion_is_switched_off": (9, 21),
+    "test_backup_of_replicas_at_different_positions": (2, 8),
+    "test_replicated_database": (3, 11),
+    "test_drop_replica_of_a_database": (8, 20),
+    "test_deletion_is_switched_off": (9, 22),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -85,13 +85,11 @@ def test_server_dies_before_the_commit_of_its_merge():
 def test_backup_of_replicas_at_different_positions():
     """Both replicas take part in the BACKUP, but one of them has applied less of the log. The backup has the parts of one position:
     the sources of a merge together with its result would be the same rows twice."""
-    # The default form of a path, which the audit expects of a dropped table.
-    path = "/clickhouse/tables/0d9c4b7e-6a15-4f3c-8b2d-1e7f5a9c3b20/s1"
-    for node in (node1, node2):
-        node.query(
-            f"CREATE TABLE b (k UInt64) ENGINE = SharedMergeTree('{path}', '{{replica}}') "
-            "ORDER BY k SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
-        )
+    # With the default path. The restored table has another UUID, and so another path.
+    node1.query(
+        "CREATE TABLE b ON CLUSTER both (k UInt64) ENGINE = SharedMergeTree "
+        "ORDER BY k SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    )
     for k in (1, 2):
         node1.query(f"INSERT INTO b VALUES ({k})")
     node2.query("SYSTEM SYNC REPLICA b")
