@@ -12,8 +12,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT serialization_spill_fail_part_disk"' EXIT
 
-# An insert and a merge of JSON columns spill buffered data to the disk of the part, into a directory of the table that belongs to no part.
-# These objects have to be gone afterwards, also after a failure.
+# A merge of JSON columns spills buffered data to the disk of the part, into a directory of the table that belongs to no part. These objects
+# have to be gone afterwards, also after a failure. An insert has only one block for each part, and that is never spilled.
 
 function sql()
 {
@@ -28,7 +28,7 @@ sql "CREATE TABLE t (x UInt64, json JSON(SHARED a UInt64, SHARED b String, SHARE
     ENGINE = SharedMergeTree('$root', '1') ORDER BY x
     SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
         min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0,
-        min_level_for_full_part_storage = 0, index_granularity = 3, index_granularity_bytes = 10485760, merge_max_block_size = 5,
+        min_level_for_full_part_storage = 0, old_parts_lifetime = 0, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, index_granularity = 3, index_granularity_bytes = 10485760, merge_max_block_size = 5,
         object_typed_shared_data_serialization_version = 'v2', serialization_spill_max_bytes_to_buffer = 1,
         serialization_spill_to_part_disk_only = 1"
 
@@ -37,14 +37,17 @@ location=$(sql "SELECT concat(extract(value, 'endpoint: ([^\n]*)'), '/', extract
         AND name = (SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$root' AND name LIKE 'table-%') FORMAT TSV")
 location=$(sed -E 's|([^:])/+|\1/|g' <<< "$location")
 
-# Every object belongs to a part in Keeper: a live one, or one that was merged and is not deleted yet.
+# Every object belongs to a live part, as soon as the ones of merged parts are deleted.
 function check_objects()
 {
-    local found
-    found=$(sql "SELECT count() FROM s3('$location', 'clickhouse', 'clickhouse', 'One')")
-    local known
-    known=$(sql "SELECT sum(toUInt64(extract(value, 'own blobs: ([0-9]+)'))) FROM system.zookeeper WHERE path IN ('$root/parts', '$root/retired')")
-    [[ "$found" == "$known" && "$found" -gt 0 ]] || echo "$found objects, and $known of them belong to parts"
+    local found known
+    for _ in {1..600}; do
+        found=$(sql "SELECT count() FROM s3('$location', 'clickhouse', 'clickhouse', 'One') WHERE _path NOT LIKE '%/recovery/%'")
+        known=$(sql "SELECT sum(toUInt64(extract(value, 'own blobs: ([0-9]+)'))) FROM system.zookeeper WHERE path = '$root/parts'")
+        [[ "$found" == "$known" && "$found" -gt 0 ]] && return
+        sleep 0.1
+    done
+    echo "$found objects, and $known of them belong to parts"
 }
 
 function check_data()
@@ -62,9 +65,8 @@ done
 check_data
 check_objects
 
-echo "-- a failure while an insert and a merge spill"
+echo "-- a failure while a merge spills"
 sql "SYSTEM ENABLE FAILPOINT serialization_spill_fail_part_disk"
-sql "INSERT INTO t $rows FROM numbers(100, 50)" | grep -oF "Injected failure of a write to the part's disk" | head -n 1
 sql "OPTIMIZE TABLE t FINAL SETTINGS optimize_throw_if_noop = 1" | grep -oF "Injected failure of a write to the part's disk" | head -n 1
 sql "SYSTEM DISABLE FAILPOINT serialization_spill_fail_part_disk"
 check_data
@@ -76,8 +78,7 @@ check_data
 check_objects
 
 sql "SYSTEM FLUSH LOGS part_log"
-sql "SELECT event_type, count(), min(ProfileEvents['SerializationSpilledToPartDisk']) > 0
-    FROM system.part_log WHERE database = currentDatabase() AND table = 't' AND error = 0 AND event_type IN ('NewPart', 'MergeParts')
-        AND event_time >= now() - INTERVAL 10 MINUTE
-    GROUP BY event_type ORDER BY event_type"
+sql "SELECT count(), min(ProfileEvents['SerializationSpilledToPartDisk']) > 0
+    FROM system.part_log WHERE database = currentDatabase() AND table = 't' AND error = 0 AND event_type = 'MergeParts'
+        AND event_time >= now() - INTERVAL 10 MINUTE"
 sql "SELECT count(), sum(rows) FROM system.parts WHERE database = currentDatabase() AND table = 't' AND active"

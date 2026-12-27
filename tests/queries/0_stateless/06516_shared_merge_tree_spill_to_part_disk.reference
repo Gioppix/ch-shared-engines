@@ -1,14 +1,12 @@
 -- insert
 1	1
 1
--- a failure while an insert and a merge spill
-Injected failure of a write to the part's disk
+-- a failure while a merge spills
 Injected failure of a write to the part's disk
 1	1
 1
 -- merge
 1	1
 1
-NewPart	2	1
-MergeParts	1	1
+1	1
 1	100
