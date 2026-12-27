@@ -26,7 +26,8 @@ CREATE TABLE t
     INDEX i_alias aliased TYPE minmax GRANULARITY 1
 )
 ENGINE = MergeTree ORDER BY k TTL expires + INTERVAL 1 DAY
-SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, add_minmax_index_for_numeric_columns = 0, add_minmax_index_for_temporal_columns = 0;
+SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0,
+    add_minmax_index_for_numeric_columns = 0, add_minmax_index_for_temporal_columns = 0;
 
 SYSTEM STOP TTL MERGES t;
 INSERT INTO t (k, unused, expires, expires_v, projected, indexed, `tuple`, `n.x`, `n.y`, v, own, d, u)
@@ -73,7 +74,7 @@ DROP TABLE t;
 
 -- The TTL uses a part of a column, and the new column has the name of the part, or the other way around.
 CREATE TABLE t (k UInt64, a Tuple(x DateTime), `b.x` DateTime, y DateTime) ENGINE = MergeTree ORDER BY k TTL a.x + INTERVAL 1 DAY, `b.x` + INTERVAL 1 DAY DELETE WHERE k > 5
-SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, add_minmax_index_for_temporal_columns = 0;
+SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0, add_minmax_index_for_temporal_columns = 0;
 SYSTEM STOP TTL MERGES t;
 INSERT INTO t SELECT number, tuple(now() - INTERVAL 30 DAY), now() - INTERVAL 30 DAY, now() + INTERVAL 1 YEAR FROM numbers(10);
 ALTER TABLE t DROP COLUMN a, ADD COLUMN `a.x` DateTime DEFAULT y; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
@@ -92,7 +93,7 @@ DROP TABLE t;
 
 -- An index that the setting creates.
 CREATE TABLE t (k UInt64, a UInt64, u UInt64, s String) ENGINE = MergeTree ORDER BY k
-SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, add_minmax_index_for_numeric_columns = 1, add_minmax_index_for_string_columns = 0;
+SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0, add_minmax_index_for_numeric_columns = 1, add_minmax_index_for_string_columns = 0;
 INSERT INTO t SELECT number, number, 7, 's' FROM numbers(10);
 ALTER TABLE t DROP COLUMN a, RENAME COLUMN u TO a; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 ALTER TABLE t DROP COLUMN s, ADD COLUMN s String DEFAULT 'new';
