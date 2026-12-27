@@ -80,9 +80,11 @@ echo "-- a column is cleared in a partition"
 create cleared "a UInt64"
 sql "INSERT INTO cleared SELECT 1 + number % 3, number, number + 1 FROM numbers(9)"
 sql "SYSTEM STOP MERGES cleared"
-for p in 1 2 3; do sql "ALTER TABLE cleared CLEAR COLUMN a IN PARTITION $p SETTINGS alter_sync = 0"; done
+sql "ALTER TABLE cleared CLEAR COLUMN a IN PARTITION 1 SETTINGS alter_sync = 0"
 create not_cleared "a UInt64"
-copy cleared not_cleared "waiting"
+for alter in "not_cleared ATTACH PARTITION 1 FROM cleared" "not_cleared REPLACE PARTITION 1 FROM cleared" "cleared MOVE PARTITION 1 TO TABLE not_cleared"; do
+    sql "ALTER TABLE $alter" | get_error
+done
 sql "SYSTEM START MERGES cleared"
 
 echo "-- an ALTER comes while the parts are copied"
@@ -92,7 +94,8 @@ sql "INSERT INTO source SELECT 1 + number % 3, number, number FROM numbers(9)"
 sql "SYSTEM ENABLE FAILPOINT smt_replace_partition_pause_before_commit"
 sql "ALTER TABLE target REPLACE PARTITION 1 FROM source" | get_error &
 sql "SYSTEM WAIT FAILPOINT smt_replace_partition_pause_before_commit PAUSE"
-sql "ALTER TABLE target RENAME COLUMN a TO b"
+# Its mutation waits for the block numbers of the other statement.
+sql "ALTER TABLE target RENAME COLUMN a TO b SETTINGS alter_sync = 0"
 sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_commit"
 wait
 sql "ALTER TABLE target RENAME COLUMN b TO a"
