@@ -70,6 +70,11 @@ for storage in packed full; do
         sql "OPTIMIZE TABLE ${name}_1 PARTITION 1 FINAL"
         show ${name}_2
         sql "SELECT count(), sum(skp_idx_v), countIf(v = 'word3') FROM ${name}_2"
+        echo "-- the projection only with a setting"
+        sql "ALTER TABLE ${name}_1 MODIFY SETTING materialize_projections_on_merge = 1"
+        sql "OPTIMIZE TABLE ${name}_1 PARTITION 1 FINAL"
+        show ${name}_2
+        sql "SELECT v, count() FROM ${name}_2 GROUP BY v ORDER BY v LIMIT 1 SETTINGS optimize_use_projections = 1, force_optimize_projection = 1"
         # The audit after the tests knows only `SharedMergeTree`.
         sql "DROP TABLE ${name}_local SYNC"
     done
