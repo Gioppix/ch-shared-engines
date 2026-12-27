@@ -246,7 +246,7 @@ def read_part(source, nested=False):
             1,
         )
         | {"head": 2},
-        {"partition": 1, "manifest": 2, "invalidated columns": 1}
+        {"partition": 1, "manifest": 2, "invalidated columns": 1, "ttl hash": 1}
         | ({"small files": 1} if nested == "add" else {}),
         {"minmax": 2, "projection": 3, "blob": 3, "dep": 4},
         nested=nested,
@@ -255,6 +255,9 @@ def read_part(source, nested=False):
         number(fields[key])
     number(fields["created"], 63)
     match(r"[0-9A-F]{32}", fields["checksum"])
+    # With which TTL the bounds in the part were calculated.
+    if "ttl hash" in fields:
+        match(r"[0-9a-f]{32}", fields["ttl hash"])
     for _, size, _ in fields["projection"]:
         require(number(size) > 0, "empty head of a projection")
     if "partition" in fields:

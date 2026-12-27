@@ -1801,6 +1801,34 @@ class AuditTest(unittest.TestCase):
                 self.nodes["/t/parts/p_1_1_1"] = PART.replace(field, change)
                 self.assertIn("unexplained", self.audit()[1])
 
+    def test_ttl_hash(self):
+        path = "/t/parts/p_1_1_1"
+        log = "/t/log/log-0000000001"
+
+        def check(line, expected):
+            part = PART + line
+            nodes = {path: part, log: self.nodes[log].replace(PART, part)}
+            with self.subTest(line=line), patch.dict(self.nodes, nodes):
+                if expected is None:
+                    self.assertEqual(self.audit(), (0, ""))
+                else:
+                    with self.assertRaisesRegex(ValueError, expected):
+                        self.audit()
+
+        good = "ttl hash: 0123456789abcdef0123456789abcdef\n"
+        check(good, None)
+        for bad in (
+            good.upper().replace("TTL HASH", "ttl hash"),
+            good.replace("0", ""),
+            good.replace("\n", "0\n"),
+            "ttl hash: \n",
+        ):
+            check(bad, "")
+        check(good + good, "")
+        # The log says that the part has no such key.
+        with patch.dict(self.nodes, {path: PART + good}):
+            self.assertIn("unexplained parts addition", self.audit()[1])
+
     def test_metadata_hash(self):
         path = "/t/parts/p_1_1_1"
         log = "/t/log/log-0000000001"
