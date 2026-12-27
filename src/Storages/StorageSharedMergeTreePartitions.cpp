@@ -7,10 +7,13 @@
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Parsers/ASTPartition.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskBase.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Storages/SharedMergeTree/copyPartWithoutCalculatedFiles.h>
 #include <Storages/StorageProxy.h>
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
@@ -57,6 +60,11 @@ namespace Setting
     extern const SettingsUInt64 keeper_retry_initial_backoff_ms;
     extern const SettingsUInt64 keeper_retry_max_backoff_ms;
     extern const SettingsSeconds lock_acquire_timeout;
+}
+
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsUInt64 max_bytes_to_buffer_for_packed_part;
 }
 
 using SharedMergeTree::LogEntry;
@@ -581,11 +589,10 @@ bool StorageSharedMergeTree::tryAttachPart(
 {
     new_name.clear();
     updater->waitForHead(joined, [&] { statement.checkCancelled(); });
-    const auto detached_parts = updater->getDetachedParts();
-    const auto it = detached_parts.find(detached_uid);
-    if (it == detached_parts.end())
+    const auto detached_record = updater->tryGetDetachedPart(detached_uid);
+    if (!detached_record)
         return true;
-    const auto & detached = *it->second;
+    const auto & detached = *detached_record;
 
     PartitionStatement::NewParts new_parts;
     auto & [attempt, part] = new_parts.emplace_back(statement.startClone(joined), nullptr);
@@ -661,22 +668,42 @@ void StorageSharedMergeTree::checkCanCopy(const DataPartsVector & parts, const S
 }
 
 StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::copyPart(
-    const JoinedPtr & joined, const DataPartPtr & source, const MergeTreePartInfo & info, Int32 metadata_version, const ContextPtr & query_context)
+    const JoinedPtr & joined, const DataPartPtr & source, const MergeTreePartInfo & info, Int32 metadata_version,
+    bool keep_calculated_files, const PartitionStatement & statement, const ContextPtr & query_context)
 {
     const auto directory = "tmp_replace_from_" + getRandomASCIIString(32);
     CopiedPart result;
     auto & [attempt, part] = result.new_part;
     attempt = startPart(joined, 'c', directory);
 
-    IDataPartStorage::ClonePartParams params;
-    /// Otherwise the archive of a packed part would be written again, and all of its data would go through this server. The version in
-    /// the record is the one that counts. For the same reason `copy_instead_of_hardlink` is not set. Nothing is ever linked here.
-    params.keep_metadata_version = true;
-    params.invalidated_columns_to_write = IMergeTreeDataPart::getSystemColumnsToInvalidate(source->info);
-    params.invalidated_columns_to_write.insert(source->invalidated_system_columns.begin(), source->invalidated_system_columns.end());
-    const auto storage = source->getDataPartStorage().freezeRemote(
-        relative_data_path, directory, overlay_disk, query_context->getReadSettings(), query_context->getWriteSettings(),
-        /*save_metadata_callback=*/ {}, params);
+    auto invalidated_columns = IMergeTreeDataPart::getSystemColumnsToInvalidate(source->info);
+    invalidated_columns.insert(source->invalidated_system_columns.begin(), source->invalidated_system_columns.end());
+    MutableDataPartStoragePtr storage;
+    if (keep_calculated_files)
+    {
+        IDataPartStorage::ClonePartParams params;
+        /// Otherwise the archive of a packed part would be written again, and all of its data would go through this server. The version in
+        /// the record is the one that counts. For the same reason `copy_instead_of_hardlink` is not set. Nothing is ever linked here.
+        params.keep_metadata_version = true;
+        params.invalidated_columns_to_write = std::move(invalidated_columns);
+        storage = source->getDataPartStorage().freezeRemote(
+            relative_data_path, directory, overlay_disk, query_context->getReadSettings(), query_context->getWriteSettings(),
+            /*save_metadata_callback=*/ {}, params);
+    }
+    else
+    {
+        const SharedMergeTree::CopyPartSettings copy_settings
+        {
+            .read_settings = query_context->getReadSettings(),
+            .write_settings = query_context->getWriteSettings(),
+            .temporary_data = query_context->getTempDataOnDisk(),
+            .max_bytes_to_buffer_for_packed_part = (*getSettings())[MergeTreeSetting::max_bytes_to_buffer_for_packed_part],
+            .check_cancelled = [&] { statement.checkCancelled(); },
+        };
+        storage = SharedMergeTree::copyPartWithoutCalculatedFiles(
+            dynamic_cast<const DataPartStorageOnDiskBase &>(source->getDataPartStorage()), source->checksums, overlay_disk, relative_data_path,
+            directory, invalidated_columns, copy_settings);
+    }
 
     part = MergeTreeDataPartBuilder(*this, info.getPartNameAndCheckFormat(format_version), storage, getReadSettings(), PartDirIntent::OpenExisting)
         .withPartInfo(info)
@@ -696,8 +723,7 @@ void StorageSharedMergeTree::PartitionStatement::addCopies(const SharedMergeTree
     {
         auto & [new_part, record, _] = copies[i];
         auto & part = *new_part.part;
-        part.info.min_block = part.info.max_block = commit.blockNumbers()[i];
-        part.setName(part.getNewName(part.info));
+        storage.setBlockNumber(part, commit.blockNumbers()[i]);
         storage.moveToFinalDirectory(part, new_part.attempt->uid());
         record.name = part.name;
         /// Without its small files. The entry can have a thousand parts, and every replica reads all of it.
@@ -801,7 +827,9 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     PartitionStatement statement(*this, query_context);
     DataPartsVector source_parts;
     DataPartsVector source_patches;
-    if (const auto shared_source = castStorage<StorageSharedMergeTree>(source_table, DeferredTable::Load))
+    const auto shared_source = castStorage<StorageSharedMergeTree>(source_table, DeferredTable::Load);
+    const bool is_same_engine = shared_source != nullptr;
+    if (shared_source)
     {
         /// All parts that were acknowledged on any replica. As long as they are held here, nobody deletes their objects.
         const auto check_cancelled = [&] { statement.checkCancelled(); };
@@ -848,7 +876,7 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
             const auto & part = source_parts[copies.size()];
             /// The block number is only a placeholder. If both tables merge in different ways, the part counts as not merged yet.
             const MergeTreePartInfo info(partition_id, 0, 0, getLevelForAdoptedPart(source, part->info.level));
-            copies.push_back(copyPart(joined, part, info, metadata_snapshot->getMetadataVersion(), query_context));
+            copies.push_back(copyPart(joined, part, info, metadata_snapshot->getMetadataVersion(), is_same_engine, statement, query_context));
         }
         return tryReplacePartition(joined, partition_id, replace, copies, statement);
     });
@@ -902,7 +930,8 @@ bool StorageSharedMergeTree::tryMovePartition(
             {
                 check_cancelled();
                 const MergeTreePartInfo info(partition_id, 0, 0, getLevelForAdoptedPart(source, parts[i].info.level));
-                auto new_copy = copyPart(joined, parts[i].part, info, metadata_snapshot->getMetadataVersion(), query_context);
+                auto new_copy = copyPart(
+                    joined, parts[i].part, info, metadata_snapshot->getMetadataVersion(), /*keep_calculated_files=*/ true, statement, query_context);
                 new_copy.source_uid = uid;
                 copies.push_back(std::move(new_copy));
                 copy = std::prev(copies.end());

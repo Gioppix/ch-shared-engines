@@ -33,6 +33,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_cleaner_pause_after_entry[];
     extern const char smt_slow_deletion_of_objects[];
 }
 
@@ -176,6 +177,7 @@ void SharedMergeTreeCleaner::onEntry(const SharedMergeTree::LogEntry & entry, In
         std::lock_guard lock(mutex);
         setDue();
         must_check_ranges |= !entry.void_ranges.empty();
+        must_check_references |= entry.closed.has_value();
         /// If memory is short, the next round reads them from Keeper.
         const bool was_complete = std::exchange(is_complete, false);
         for (const auto & hash : entry.tokens)
@@ -424,7 +426,12 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
     holding.max_ctime = lease->ctime - 1000 * lifetime;
     holding.max_ctime_of_dropped = lease->ctime - 1000 * std::max(lifetime, dropped_lifetime);
 
-    if (referenced_watch.elapsedMilliseconds() >= max_referenced_age_ms)
+    bool must_check = false;
+    {
+        std::lock_guard lock(mutex);
+        must_check = std::exchange(must_check_references, false);
+    }
+    if (must_check || referenced_watch.elapsedMilliseconds() >= max_referenced_age_ms)
     {
         holding.referenced.clear();
         referenced_watch.restart();
@@ -487,6 +494,7 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
             }
             ++removed_entries;
             removed_parts += garbage.parts.size();
+            FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_after_entry);
         }
         checkStopped();
         if (has_failed || watch.elapsedMilliseconds() >= max_round_ms)

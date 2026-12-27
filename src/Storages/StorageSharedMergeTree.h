@@ -223,6 +223,8 @@ private:
     /// replicas can merge the same parts, for example if the first one has lost its job. Then this server can have both results for
     /// a moment.
     static String getPartDirectory(const String & part_name, const String & uid);
+    /// Gives a part of a single block, whose commit is about to be sent, its number and its name.
+    static void setBlockNumber(IMergeTreeDataPart & part, Int64 block_number);
     /// Gives a part that this server has written its final directory.
     static void moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid);
     /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
@@ -323,7 +325,7 @@ private:
     using CopiedParts = VectorWithMemoryTracking<CopiedPart>;
     CopiedPart copyPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const DataPartPtr & source, const MergeTreePartInfo & info, Int32 metadata_version,
-        const ContextPtr & query_context);
+        bool keep_calculated_files, const PartitionStatement & statement, const ContextPtr & query_context);
     void checkCanCopy(const DataPartsVector & parts, const String & command) const;
     /// One commit adds all of these parts and, with `replace`, removes all others of the partition. Keeps `copies` if it returns false.
     bool tryReplacePartition(

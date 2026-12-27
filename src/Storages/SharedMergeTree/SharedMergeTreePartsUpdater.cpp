@@ -889,6 +889,13 @@ SharedMergeTreePartsUpdater::DetachedParts SharedMergeTreePartsUpdater::getDetac
     return detached_parts;
 }
 
+std::shared_ptr<const SharedMergeTree::PartRecord> SharedMergeTreePartsUpdater::tryGetDetachedPart(const String & uid) const
+{
+    auto lock = storage.readLockParts();
+    const auto it = detached_parts.find(uid);
+    return it == detached_parts.end() ? nullptr : it->second;
+}
+
 SharedMergeTreePartsUpdater::Totals SharedMergeTreePartsUpdater::getTotals() const
 {
     /// From the records, so it does not matter which parts are open.
