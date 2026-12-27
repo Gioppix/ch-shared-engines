@@ -45,7 +45,7 @@ function lose()
 {
     sql "SYSTEM ENABLE FAILPOINT smt_keep_unknown_outcome"
     sql "SYSTEM ENABLE FAILPOINT smt_commit_partition_zk_fail_$1_op"
-    expect "UNKNOWN_STATUS_OF_TRANSACTION" "$2 SETTINGS keeper_max_retries = 0"
+    expect "${3:-The statement can be repeated}" "$2 SETTINGS keeper_max_retries = 0"
     echo "$(count_unresolved) unknown"
     sql "SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome"
     for _ in {1..600}; do
@@ -82,5 +82,10 @@ echo "-- nothing is left over from them"
 sql "ALTER TABLE r1 ATTACH PARTITION ID 'all'"
 sql "ALTER TABLE r1 REPLACE PARTITION ID 'all' FROM source"
 show
+
+echo "-- to repeat ATTACH PARTITION FROM would add the rows again if only its reply was lost"
+lose before "ALTER TABLE r1 ATTACH PARTITION ID 'all' FROM source" "look at the partition first"
+lose after "ALTER TABLE r1 ATTACH PARTITION ID 'all' FROM source" "look at the partition first"
+
 # The audit after the tests expects only objects of `SharedMergeTree` in the bucket.
 sql "DROP TABLE source SYNC"

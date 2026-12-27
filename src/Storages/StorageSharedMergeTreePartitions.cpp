@@ -31,8 +31,10 @@
 #include <Common/setThreadName.h>
 #include <Common/threadPoolCallbackRunner.h>
 #include <base/scope_guard.h>
+#include <base/unit.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 
 
@@ -101,6 +103,8 @@ constexpr size_t max_parts_of_detach = 1000;
 constexpr size_t max_parts_of_replace = 1000;
 /// All threads that copy files for one statement.
 constexpr size_t max_copy_threads = 16;
+/// A packed part of another engine is kept in memory until it is written. Several of them together need no more than one large part does.
+constexpr size_t max_bytes_of_copies_in_memory = 1_GiB;
 
 /// A statement with several commits calls it before the first of them, because only the last one contains the operations of the database.
 void checkKeeperOfDatabase(const ZooKeeperMetadataTransactionPtr & database_transaction, const SharedMergeTreeSession::Joined & joined)
@@ -144,6 +148,9 @@ public:
     {
     }
 
+    /// At least once, also if the statement fails after that.
+    bool hasCommitted() const { return has_committed; }
+
     void checkCancelled() const
     {
         if (query_status)
@@ -152,12 +159,21 @@ public:
             throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     }
 
-    /// The last commit of this statement also finishes its entry in the log of a `Replicated` database. Otherwise a server that dies
-    /// between the two would leave an entry that another replica executes again.
-    void finishInDatabase(const ContextPtr & context) { database_transaction = context->getZooKeeperMetadataTransaction(); }
+    /// For a statement from the log of a `Replicated` database. Its last commit also finishes the entry of the database. Otherwise a server
+    /// that dies between the two would leave an entry that another replica executes again. Each commit before that checks that this
+    /// replica still executes the entry: after the end of a session, another one can have finished it, and new rows would be removed.
+    void setDatabaseTransaction(const ContextPtr & context, bool finishes_entry_)
+    {
+        database_transaction = context->getZooKeeperMetadataTransaction();
+        finishes_entry = finishes_entry_;
+        if (database_transaction && !database_transaction->isExecuted())
+            active_node_path = database_transaction->getActiveNodePath();
+    }
 
     /// Calls `step` until it returns true, also in a new session.
-    void run(const String & what, const std::function<bool(const JoinedPtr &)> & step)
+    /// `after_unknown_outcome` tells the user what to do if nobody knows whether it was committed.
+    void run(const String & what, const std::function<bool(const JoinedPtr &)> & step,
+        const String & after_unknown_outcome = "The statement can be repeated")
     {
         ZooKeeperRetriesControl retries("StorageSharedMergeTree::PartitionStatement", storage.log.load(), {
             settings[Setting::keeper_max_retries],
@@ -183,14 +199,13 @@ public:
                     sent.reset();
                     if (sequence)
                     {
+                        if (resolved.is_last)
+                            database_ops.clear();
                         setCommitted(*sequence, resolved.id, std::move(resolved.new_parts));
                         if (const auto source_sequence = resolved.commit->getSourceSequence())
                             resolved.source->updater->acknowledge(*source_sequence, resolved.source_id);
                         if (resolved.is_last)
-                        {
-                            database_ops.clear();
                             return;
-                        }
                     }
                     else
                         discard(resolved.new_parts);
@@ -225,7 +240,7 @@ public:
                 storage.updater->addUnresolved({std::move(sent->commit), std::move(attempts)});
             }
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
-                "Unknown whether {} was finished, because the reply of Keeper was lost: {}. The statement can be repeated", what, e.message());
+                "Unknown whether {} was finished, because the reply of Keeper was lost: {}. {}", what, e.message(), after_unknown_outcome);
         }
         /// Keeper has refused the last commit, and then nothing was left to do. The database does the same for a statement without a commit.
         if (!database_ops.empty())
@@ -264,11 +279,13 @@ public:
             try
             {
                 auto extra = source ? source->checks : Coordination::Requests{};
-                if (is_last)
+                if (is_last && finishes_entry)
                 {
                     takeDatabaseOperations(joined);
                     extra.insert(extra.end(), database_ops.begin(), database_ops.end());
                 }
+                else if (!active_node_path.empty())
+                    extra.push_back(zkutil::makeCheckRequest(active_node_path, -1));
                 /// The entry can be applied before the reply arrives.
                 for (const auto & [attempt, part] : new_parts)
                 {
@@ -378,6 +395,7 @@ private:
     /// Takes the parts over, so that no caller can discard them after an exception: they are parts of the table now.
     void setCommitted(Int64 sequence, const String & id, NewParts new_parts)
     {
+        has_committed = true;
         for (const auto & new_part : new_parts)
             new_part.attempt->setCommitted();
         storage.updater->acknowledge(sequence, id);
@@ -391,7 +409,11 @@ private:
     const Settings & settings;
     const QueryStatusPtr query_status;
 
+    bool has_committed = false;
+
     ZooKeeperMetadataTransactionPtr database_transaction;
+    bool finishes_entry = false;
+    String active_node_path;
     Coordination::Requests database_ops;
 
     /// The last request, if its outcome is not known.
@@ -492,8 +514,7 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
         PartitionStatement statement(*this, query_context);
         /// If the server dies before that, another replica begins again. This removes also what was inserted since, but until then
         /// nobody was told that the statement is finished.
-        if (id == partition_ids.back())
-            statement.finishInDatabase(query_context);
+        statement.setDatabaseTransaction(query_context, /*finishes_entry=*/ id == partition_ids.back());
         statement.run(fmt::format("the {} of the partition {}", detach ? "detach" : "drop", id),
             [&](const JoinedPtr & joined) { return tryDropPartition(joined, id, detach, statement); });
     }
@@ -797,16 +818,32 @@ bool StorageSharedMergeTree::copyParts(
         const size_t num_threads_per_part = max_copy_threads / num_threads;
         const auto metadata_version = metadata_snapshot->getMetadataVersion();
         std::mutex mutex;
+        std::condition_variable copy_finished;
+        size_t bytes_in_memory = 0;
         std::atomic_bool has_failed = false;
         ThreadPool pool(
             CurrentMetrics::IDiskCopierThreads, CurrentMetrics::IDiskCopierThreadsActive, CurrentMetrics::IDiskCopierThreadsScheduled, num_threads);
         /// The last of all variables that the jobs use, because it waits for them.
         ThreadPoolCallbackRunnerLocal<void> runner(pool, ThreadName::ASYNC_COPY);
         for (const auto & part : missing)
-            runner.enqueueAndKeepTrack(
-                [this, &joined, &source, &copies, &statement, &query_context, &mutex, &has_failed, metadata_version, keep_calculated_files,
-                 num_threads_per_part, part]
+        {
+            const bool is_in_memory = !keep_calculated_files && part.part->getDataPartStorage().getType() == MergeTreeDataPartStorageType::Packed;
+            const size_t bytes = is_in_memory ? part.part->getBytesOnDisk() : 0;
+            if (bytes)
             {
+                std::unique_lock lock(mutex);
+                copy_finished.wait(lock, [&] { return !bytes_in_memory || bytes_in_memory + bytes <= max_bytes_of_copies_in_memory; });
+                bytes_in_memory += bytes;
+            }
+            runner.enqueueAndKeepTrack(
+                [this, &joined, &source, &copies, &statement, &query_context, &mutex, &copy_finished, &bytes_in_memory, &has_failed,
+                 metadata_version, keep_calculated_files, num_threads_per_part, part, bytes]
+            {
+                SCOPE_EXIT({
+                    std::lock_guard lock(mutex);
+                    bytes_in_memory -= bytes;
+                    copy_finished.notify_all();
+                });
                 /// The copies can take hours, so nobody waits for the others after an error.
                 if (has_failed)
                     return;
@@ -826,6 +863,7 @@ bool StorageSharedMergeTree::copyParts(
                     throw;
                 }
             });
+        }
         runner.waitForAllToFinishAndRethrowFirstError();
     }
 
@@ -1022,12 +1060,18 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
                     statement.discardCopies(copies);
                 copyParts(joined, parts_to_copy, source, metadata_snapshot, /*keep_calculated_files=*/ is_same_engine, copies, statement, query_context);
                 return tryReplacePartition(joined, partition_id, replace, copies, statement);
-            });
+            },
+            replace ? "The statement can be repeated" : fmt::format(
+                "If it was, the rows are in the partition {} already, and to repeat the statement would add them again. Wait until "
+                "`unresolved_attempts` in `system.shared_merge_tree_epochs` is 0 and look at the partition first", partition_id));
         }
         catch (Exception & e)
         {
+            /// Something can fail after the commit.
+            if (statement.hasCommitted())
+                attached.push_back(partition_id);
             /// Whoever repeats the whole statement would have their rows twice.
-            if (!attached.empty())
+            if (!replace && !attached.empty())
                 e.addMessage("These partitions were attached before the error, do not attach them again: {}", fmt::join(attached, ", "));
             throw;
         }
@@ -1183,7 +1227,7 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
     checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, command);
 
     PartitionStatement statement(*this, query_context);
-    statement.finishInDatabase(query_context);
+    statement.setDatabaseTransaction(query_context, /*finishes_entry=*/ true);
     CopiedParts copies;
     SCOPE_EXIT_MEMORY_SAFE({ statement.discardCopies(copies); });
     statement.run(command, [&](const JoinedPtr & joined)

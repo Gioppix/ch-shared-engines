@@ -71,7 +71,9 @@ ALTER TABLE events REPLACE PARTITION 202612 FROM events_old;
 
 `ATTACH PARTITION ... FROM` adds a copy of the partition, `REPLACE PARTITION` also removes what was in the partition before. All rows appear, and the old ones go, at the same moment. `REPLACE PARTITION` takes the source as it is when the statement begins, and removes everything that is in the partition of the target when it is committed. So do not write into this partition of the target, and do not move rows from the source to it, while a `REPLACE PARTITION` is running. Both tables need the same structure, partition key, sorting key and TTL. A copied part keeps the times at which its rows expire, so with another TTL the table would delete rows too early. A partition can have at most 1,000 parts. If it has more, merge them first with `OPTIMIZE TABLE ... PARTITION`.
 
-The data is copied, so it takes time and is stored twice for a while. The setting `max_threads` says how many parts are copied at once, at most 16. If both tables are in the same object storage, it makes the copy itself, and the data does not go through the server.
+If `ATTACH PARTITION ... FROM` ends with `UNKNOWN_STATUS_OF_TRANSACTION`, the rows can be in the table already, and to repeat the statement would add them again. Wait until `unresolved_attempts` in `system.shared_merge_tree_epochs` is 0 for this table, and then look at the partition. `REPLACE PARTITION` can be repeated at once.
+
+The data is copied, so it takes time and is stored twice for a while. The setting `max_threads` says how many parts are copied at once, at most 16. From another engine, packed parts are kept in memory while they are copied, up to 1 GiB together or one larger part. The setting `max_bytes_to_buffer_for_packed_part` of the table limits this for each part. If both tables are in the same object storage, it makes the copy itself, and the data does not go through the server.
 
 ### Move a partition to another table {#move-a-partition-to-another-table}
 
@@ -83,7 +85,7 @@ Both tables have to use a `Shared*` engine and the same ClickHouse Keeper, and n
 
 ### Convert a table of another engine {#convert-a-table-of-another-engine}
 
-This is also the way from `MergeTree` or `ReplicatedMergeTree` to `SharedMergeTree`: create the new table with the same TTL, stop the inserts into the old one, wait until its mutations are done (`system.mutations`), also the one of the last `MODIFY TTL`, run `ALTER TABLE events ATTACH PARTITION ALL FROM events_old`, compare the numbers of rows, and rename the tables.
+This is also the way from `MergeTree` or `ReplicatedMergeTree` to `SharedMergeTree`: create the new table with the same TTL, stop the inserts into the old one, run `SYSTEM SYNC REPLICA` if it is a `ReplicatedMergeTree` table, because the statement copies only the parts that this replica has, wait until its mutations are done (`system.mutations`), also the one of the last `MODIFY TTL`, run `ALTER TABLE events ATTACH PARTITION ALL FROM events_old`, compare the numbers of rows, and rename the tables.
 
 `ATTACH PARTITION ALL FROM` attaches one partition after the other. If it fails in between, the message names the partitions that are finished. Do not attach these again, or their rows are there twice.
 

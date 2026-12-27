@@ -63,6 +63,14 @@ sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_commit"
 wait
 sql "SELECT p, uniqExact(_part) FROM t GROUP BY p ORDER BY p"
 
+echo "-- an error after the commit of the first partition"
+sql "ALTER TABLE t DROP PARTITION ALL"
+sql "SYSTEM ENABLE FAILPOINT smt_partition_fail_after_acknowledge"
+sql "ALTER TABLE t ATTACH PARTITION ALL FROM source" |
+    grep -oE "FAULT_INJECTED|These partitions were attached before the error, do not attach them again: [0-9]*" | sort -u
+sql "SYSTEM DISABLE FAILPOINT smt_partition_fail_after_acknowledge"
+sql "SELECT p, uniqExact(_part) FROM t GROUP BY p ORDER BY p"
+
 echo "-- nothing to attach, and refused"
 sql "TRUNCATE TABLE source"
 sql "ALTER TABLE t ATTACH PARTITION ALL FROM source"

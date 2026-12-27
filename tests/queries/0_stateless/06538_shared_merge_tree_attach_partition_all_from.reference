@@ -19,5 +19,9 @@
 QUERY_WAS_CANCELLED
 These partitions were attached before the error, do not attach them again: 1
 1	12
+-- an error after the commit of the first partition
+FAULT_INJECTED
+These partitions were attached before the error, do not attach them again: 1
+1	12
 -- nothing to attach, and refused
 SUPPORT_IS_DISABLED
