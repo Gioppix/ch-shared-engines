@@ -294,6 +294,8 @@ void StateFold::applyEpochs(const LogEntry & entry)
     if (entry.type == "create")
         author.closed = true;
 
+    /// Its committed uids stay for ever, also if nothing can be added to them any more. A recovery offers all inserts at or above the mark
+    /// that are not among them, so without them, it would offer parts that are in the table.
     if (entry.closed)
     {
         auto & closed = epochs[*entry.closed].closed;

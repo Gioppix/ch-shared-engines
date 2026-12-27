@@ -3190,9 +3190,10 @@ service like this before you rely on it.
 A table keeps this property for its whole life: it cannot be turned on or off later. So a table that has to survive the loss of Keeper
 must be created with it.
 
-This is not finished. The state is written only once, when the table is created, and there is no statement yet that recovers a table.
-Parts and log entries that are not needed any more are never deleted, because the state in the object storage does not contain what
-came after them.
+Statements like `DROP PARTITION` return only after the object storage has got them, so a recovery does not undo them. Inserts do not
+wait. If Keeper has lost entries that the object storage has, the table is readonly, because it has to be recovered.
+
+This is not finished. There is no statement yet that recovers a table, and the objects for the recovery are never deleted.
 )", 0, \
         {"27.1", 0, 0, "New setting"}) \
     \

@@ -514,6 +514,8 @@ void SharedMergeTreeSession::createTable(
     unfinished.reset();
 }
 
+/// `start-1` is written before any epoch can exist, so before the first part, and it is never deleted. Whoever cleans up dropped tables
+/// relies on that: `T/format` is gone by then, and only a table that has nothing but the object `table` is one without recovery.
 void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened) const
 {
     const auto & table = *opened.table;
