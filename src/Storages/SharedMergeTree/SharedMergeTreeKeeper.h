@@ -425,8 +425,9 @@ public:
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const std::function<void()> & check_cancelled = {}) const;
 
     /// Writes how a round of cleaning has ended, with an empty `error` if it had none.
-    /// Why the log is long, for the operator: which replica, or what else, needs the entries up to `newest_entry`.
-    String explainLongLog(zkutil::ZooKeeper & keeper, Int64 newest_entry, UInt64 max_log_entries) const;
+    /// Why the log is long, for the operator: which replica, or what else, needs the entries up to `newest_entry`. For a replica
+    /// that has applied all of them. Its own position can be written later.
+    String explainLongLog(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, Int64 newest_entry, UInt64 max_log_entries) const;
     void writeLastCleaning(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & replica, Int64 now, std::string_view error) const;
 

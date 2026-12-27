@@ -537,7 +537,7 @@ void SharedMergeTreeSink::delayOrThrowIfLogIsTooLong(bool allow_throw) const
             return;
         length = storage.updater->readLogLength(*joined);
         if (allow_throw && length / 2 >= max_entries)
-            reason = joined->table->explainLongLog(*joined->keeper, storage.updater->getPosition(), max_entries);
+            reason = joined->table->explainLongLog(*joined->keeper, joined->epoch, storage.updater->getPosition(), max_entries);
     });
     if (length <= max_entries)
         return;

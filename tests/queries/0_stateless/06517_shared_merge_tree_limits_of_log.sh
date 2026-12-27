@@ -66,7 +66,7 @@ function insert_until_refused()
         [[ -n "$output" ]] && break
     done
     grep -oE "\([A-Z_]{4,}\)" <<< "$output" | tail -n 1
-    grep -oE "Keeper works, but .*" <<< "$output" | head -n 1 | sed -E 's/ \([A-Z_]+\).*//; s/[0-9]+ entries/N entries/; s/entry [0-9]+ of [0-9]+/entry N of N/'
+    grep -oE "Keeper works, but .*" <<< "$output" | head -n 1 | sed -E 's/(\.|: While executing) .*//; s/[0-9]+ entries/N entries/; s/entry [0-9]+ of [0-9]+/entry N of N/'
     sql "SELECT count() = $i - 1, count() BETWEEN 3 AND 7 FROM $table"
 }
 
@@ -110,7 +110,7 @@ done
 sql "SELECT count() FROM gone_1 WHERE k = 100"
 
 echo "-- nobody is behind, but nothing is cleaned"
-create kept 1 3 "cleanup_delay_period = 100000"
+create kept 1 3 "cleanup_delay_period = 100000, max_cleanup_delay_period = 100001"
 insert_until_refused kept_1
 
 echo "-- the state in the object storage is behind"

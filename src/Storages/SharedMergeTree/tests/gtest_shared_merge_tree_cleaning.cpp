@@ -1090,13 +1090,14 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, EpochsAndRangesStayAfterReplaceme
     const auto inactive = table.findInactiveEpochs(*zk, first.joined, 100);
     ASSERT_EQ(inactive.size(), 1);
     const auto entries = zk->getChildren(table.logPath()).size();
+    const auto closed = zk->getChildren(proofs).size();
 
     zk->create(table.replacedPath(), "", zkutil::CreateMode::Persistent);
     EXPECT_THROW(table.closeInactiveEpoch(*zk, first.joined, inactive.front(), makeClose(second)), Coordination::Exception);
     EXPECT_THROW(table.compactClosedEpochs(*zk, first.joined), Coordination::Exception);
     EXPECT_THROW(table.removeVoidRanges(*zk, first.joined), Coordination::Exception);
     EXPECT_EQ(table.getEpochStatus(*zk, second.joined), SharedMergeTreeKeeper::EpochStatus::Open);
-    EXPECT_EQ(zk->getChildren(proofs).size(), 150);
+    EXPECT_EQ(zk->getChildren(proofs).size(), closed);
     EXPECT_EQ(zk->get(table.blockNumbersPath("all")), numbers);
     EXPECT_EQ(zk->getChildren(table.logPath()).size(), entries);
 }

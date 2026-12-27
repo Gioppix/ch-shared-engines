@@ -668,7 +668,8 @@ SharedMergeTreeKeeper::VoidRangeCleaning SharedMergeTreeKeeper::removeVoidRanges
     return result;
 }
 
-String SharedMergeTreeKeeper::explainLongLog(zkutil::ZooKeeper & keeper, Int64 newest_entry, UInt64 max_log_entries) const
+String SharedMergeTreeKeeper::explainLongLog(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, Int64 newest_entry, UInt64 max_log_entries) const
 {
     auto is_late = [&](Int64 position)
     {
@@ -679,6 +680,8 @@ String SharedMergeTreeKeeper::explainLongLog(zkutil::ZooKeeper & keeper, Int64 n
     Strings paths;
     for (const auto & epoch : epochs)
     {
+        if (epoch == joined.epoch)
+            continue;
         paths.push_back(epochPath(epoch));
         paths.push_back(positionPath(epoch));
     }
