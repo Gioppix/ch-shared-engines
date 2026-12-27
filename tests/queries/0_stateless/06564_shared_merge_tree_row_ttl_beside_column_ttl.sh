@@ -44,11 +44,11 @@ create modified "50 YEAR"
 sql "ALTER TABLE modified MODIFY COLUMN s String TTL d + INTERVAL 60 YEAR SETTINGS materialize_ttl_after_modify = 0"
 create removed "50 YEAR"
 sql "ALTER TABLE removed MODIFY COLUMN s REMOVE TTL"
-create dropped "50 YEAR"
-sql "ALTER TABLE dropped DROP COLUMN s"
+create without_column "50 YEAR"
+sql "ALTER TABLE without_column DROP COLUMN s"
 create renamed "50 YEAR"
 sql "ALTER TABLE renamed RENAME COLUMN s TO r"
-for table in added modified removed dropped renamed; do wait_until_empty $table; done
+for table in added modified removed without_column renamed; do wait_until_empty $table; done
 
 echo "-- old times of a column clear nothing, and old times of the rows delete nothing"
 create longer_column "1 DAY"

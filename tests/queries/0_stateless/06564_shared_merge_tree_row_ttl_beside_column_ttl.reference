@@ -2,7 +2,7 @@
 added: 0
 modified: 0
 removed: 0
-dropped: 0
+without_column: 0
 renamed: 0
 -- old times of a column clear nothing, and old times of the rows delete nothing
 longer_column: 5	5
