@@ -25,6 +25,7 @@
 1
 0
 -- the outcome of a commit is unknown: Keeper is asked only after it was compared with the object storage
+(UNKNOWN_STATUS_OF_INSERT)
 2
 -- somebody recovers the table in another Keeper: nothing is deleted any more
 -- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop
