@@ -1,0 +1,12 @@
+-- the range of a part whose token is still there stays
+2	2
+-- so the row can be inserted again, but not twice. The token has a new block then, and the range goes
+1	1
+2	1
+3	1
+-- the token of the first part is gone already, so its range goes at once
+1	1
+2	1
+3	1
+-- the last round had no error
+1	1	0

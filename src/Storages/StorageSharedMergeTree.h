@@ -61,6 +61,10 @@ public:
 
     std::string getName() const override { return "Shared" + merging_params.getModeName() + "MergeTree"; }
 
+    /// For the asynchronous metrics.
+    UInt64 getObjectsDeletedInLastHour() const;
+    UInt64 getSecondsSinceCleaningIsDue() const;
+
     bool supportsReplication() const override { return true; }
     bool supportsDeduplication() const override { return true; }
     bool isSharedStorage() const override { return true; }
@@ -318,7 +322,8 @@ private:
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
     static void forgetPart(MutableDataPartPtr part);
     /// The same for all parts that were removed from the table and are not used any more. The setting `old_parts_lifetime` has no
-    /// meaning here, because a part never comes back. Returns whether there are removed parts that are still used.
+    /// meaning here, because a part never comes back. It only delays the deletion of the objects, see `SharedMergeTreeCleaner`.
+    /// Returns whether there are removed parts that are still used.
     bool removeUnusedParts();
 
 
