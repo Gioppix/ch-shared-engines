@@ -586,7 +586,7 @@ struct StorageSharedMergeTree::CopiedPart
 
 StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::copyPart(
     const JoinedPtr & joined, const DataPartPtr & source, const MergeTreePartInfo & info, Int32 metadata_version,
-    const PartitionStatement & statement, const ContextPtr & query_context)
+    bool keep_calculated_files, const PartitionStatement & statement, const ContextPtr & query_context)
 {
     const auto directory = "tmp_replace_from_" + getRandomASCIIString(32);
     CopiedPart result;
@@ -596,7 +596,7 @@ StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::copyPart(
     auto invalidated_columns = IMergeTreeDataPart::getSystemColumnsToInvalidate(source->info);
     invalidated_columns.insert(source->invalidated_system_columns.begin(), source->invalidated_system_columns.end());
     MutableDataPartStoragePtr storage;
-    if (dynamic_cast<const StorageSharedMergeTree *>(&source->storage))
+    if (keep_calculated_files)
     {
         IDataPartStorage::ClonePartParams params;
         /// Otherwise the archive of a packed part would be written again, and all of its data would go through this server. The version in
@@ -722,7 +722,9 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     PartitionStatement statement(*this, query_context);
     DataPartsVector source_parts;
     DataPartsVector source_patches;
-    if (const auto shared_source = castStorage<StorageSharedMergeTree>(source_table, DeferredTable::Load))
+    const auto shared_source = castStorage<StorageSharedMergeTree>(source_table, DeferredTable::Load);
+    const bool is_same_engine = shared_source != nullptr;
+    if (shared_source)
     {
         /// All parts that were acknowledged on any replica. As long as they are held here, nobody deletes their objects.
         const auto check_cancelled = [&] { statement.checkCancelled(); };
@@ -780,7 +782,7 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
             const auto & part = source_parts[copies.size()];
             /// The block number is only a placeholder. If both tables merge in different ways, the part counts as not merged yet.
             const MergeTreePartInfo info(partition_id, 0, 0, getLevelForAdoptedPart(source, part->info.level));
-            copies.push_back(copyPart(joined, part, info, metadata_snapshot->getMetadataVersion(), statement, query_context));
+            copies.push_back(copyPart(joined, part, info, metadata_snapshot->getMetadataVersion(), is_same_engine, statement, query_context));
         }
         return tryReplacePartition(joined, partition_id, replace, copies, statement);
     });
