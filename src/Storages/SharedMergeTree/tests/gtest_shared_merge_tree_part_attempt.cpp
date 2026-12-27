@@ -1,4 +1,7 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
+#include <Common/Exception.h>
 
 #include <gtest/gtest.h>
 
@@ -71,6 +74,31 @@ TEST_F(SharedMergeTreePartDirectoriesTest, MergeOfNewEpochWaitsForStoppedOne)
     directories.createKey("store/table/tmp_merge_1_0_1_1/data.bin");
     EXPECT_EQ(getNumberOfKeys(second), 1);
     EXPECT_EQ(getNumberOfKeys(third), 0);
+}
+
+TEST_F(SharedMergeTreePartDirectoriesTest, FailedAttemptReleasesDirectory)
+{
+    const auto table_directories = std::make_shared<SharedMergeTreePartDirectories>("store/table/", "prefix/");
+    const SharedMergeTree::TableMarker marker{String(32, 'b'), "/smt", String(32, 'c'), 16, {}};
+    const SharedMergeTree::RegistryEntry registry{
+        "/t", marker.incarnation, marker.root_id, "s3", "https://example.com", "test", "data/", marker.shards, {}};
+    const auto table = std::make_shared<const SharedMergeTreeKeeper>(marker, registry);
+    const auto attempts = std::make_shared<SharedMergeTreeAttempts>();
+
+    auto start = [&](const String & epoch)
+    {
+        auto joined = std::make_shared<const SharedMergeTreeSession::Joined>(
+            SharedMergeTreeSession::Joined{.keeper = nullptr, .table = table, .epoch = {epoch, 0, 0}, .attempts = attempts});
+        return SharedMergeTreePartAttempt::tryStart(
+            table_directories, /*disk=*/ nullptr, std::move(joined), 'm', "tmp_merge_1_0_1_1", /*on_discard=*/ [] {}, /*log=*/ nullptr);
+    };
+
+    /// The constructor finds out that this is not an epoch. The directory is taken by then.
+    EXPECT_THROW(start("not an epoch"), Exception);
+
+    const auto attempt = start(String(32, 'a'));
+    EXPECT_TRUE(attempt);
+    EXPECT_FALSE(start(String(32, 'a')));
 }
 
 }
