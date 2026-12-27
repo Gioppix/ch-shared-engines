@@ -10,6 +10,7 @@ SYSTEM RESTORE REPLICA
 -- another table has the name
 (REPLICA_ALREADY_EXISTS)
 belongs to another table
+5	15
 -- the table was dropped, and then another one was created with the same definition
 (NOT_IMPLEMENTED)
 is not supported yet
@@ -22,6 +23,6 @@ another one was created at the same path
 -- a Replicated database
 (TABLE_IS_READ_ONLY)
 SYSTEM RESTORE DATABASE REPLICA
-1
+0
 1
 0

@@ -41,7 +41,7 @@ function wait_until_readonly()
     echo "timeout: $1 $2"
 }
 
-# What SYSTEM DROP REPLICA does on another server while this one has no session. The nodes are written by hand.
+# What SYSTEM DROP REPLICA does on another server while this one has no session. The nodes are written by hand. The replica is 2.
 function remove_name_of_running_replica()
 {
     local epoch value
@@ -49,7 +49,7 @@ function remove_name_of_running_replica()
     value=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/closed_epochs' LIMIT 1")
     [[ $epoch =~ ^[0-9a-f]{32}$ ]] || exit 1
     $CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/members/2'; create '$path/closed_epochs/$epoch' '$value'; rmr '$path/epochs/$epoch'"
-    wait_until_readonly r2 "was removed from the table"
+    wait_until_readonly "$1" "was removed from the table"
 }
 
 function check()
@@ -75,7 +75,7 @@ sql "OPTIMIZE TABLE r2 FINAL"
 check r1
 
 echo "-- the name was removed while the table was in use"
-remove_name_of_running_replica
+remove_name_of_running_replica r2
 sql "INSERT INTO r1 VALUES (4)"
 restore r2
 check r2
@@ -83,33 +83,39 @@ sql "INSERT INTO r2 VALUES (5)"
 check r1
 
 echo "-- another table has the name"
-remove_name_of_running_replica
+remove_name_of_running_replica r2
 create r3 2
 restore r2 "belongs to another table"
 sql "DROP TABLE r3 SYNC"
+restore r2
+check r2
 
+# The tables above stay, so that the audit after the test finds the record of each object. The ones that are dropped have no rows.
 echo "-- the table was dropped, and then another one was created with the same definition"
-sql "DROP TABLE r1 SYNC"
-restore r2 "is not supported yet"
-create r1 1
-restore r2 "another one was created at the same path"
+path="${path}2"
+create r5 1
+create r6 2
+remove_name_of_running_replica r6
+sql "DROP TABLE r5 SYNC"
+restore r6 "is not supported yet"
+create r5 1
+restore r6 "another one was created at the same path"
 sql "SELECT name FROM system.zookeeper WHERE path = '$path/members'"
-sql "DROP TABLE r1 SYNC"
+sql "DROP TABLE r5 SYNC"
 
 echo "-- after a restart nobody knows which table it was, but the definition has to fit"
-create r1 1 ", other UInt8"
-sql "DETACH TABLE r2"
-sql "ATTACH TABLE r2"
-restore r2
+create r5 1 ", other UInt8"
+sql "DETACH TABLE r6"
+sql "ATTACH TABLE r6"
+restore r6
 sql "SELECT name FROM system.zookeeper WHERE path = '$path/members'"
-sql "DROP TABLE r1 SYNC"
-sql "DROP TABLE r2 SYNC"
+sql "DROP TABLE r5 SYNC"
+sql "DROP TABLE r6 SYNC"
 
 echo "-- a Replicated database"
 sql "CREATE DATABASE $db ENGINE = Replicated('$db_path', 's1', 'r1')"
 sql "SET distributed_ddl_output_mode = 'none';
     CREATE TABLE $db.r4 (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3_cache'"
-sql "INSERT INTO $db.r4 VALUES (1)"
 path4=$(sql "SELECT zookeeper_path FROM system.replicas WHERE database = '$db'")
 replica4=$(sql "SELECT replica_name FROM system.replicas WHERE database = '$db'")
 sql "SET distributed_ddl_output_mode = 'none'; DETACH TABLE $db.r4 PERMANENTLY"
