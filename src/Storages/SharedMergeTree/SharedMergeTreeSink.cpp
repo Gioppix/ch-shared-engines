@@ -8,6 +8,7 @@
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMemoryTracker.h>
 #include <Common/CurrentMetrics.h>
@@ -701,7 +702,7 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
     }
 
     may_be_committed = true;
-    storage.updater->acknowledge(*sequence, uid);
+    storage.updater->acknowledge(*sequence, uid, SharedMergeTreePartsUpdater::Durability::Keeper);
     attempt.setCommitted();
     LOG_DEBUG(storage.log, "Inserted the part {} ({}) with the log entry {}", part->name, uid, *sequence);
     return *sequence;
@@ -795,6 +796,8 @@ std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
     const auto & refused = std::get<SharedMergeTreeKeeper::Refused>(result);
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Epoch)
         throwEpochClosed(joined, part->name);
+    if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Replaced)
+        storage.recovery->throwReplaced();
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Token)
     {
         /// Merges do not have to wait for this block number while the tokens are read.

@@ -1,0 +1,88 @@
+#pragma once
+
+#include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Core/BackgroundSchedulePoolTaskHolder.h>
+#include <Common/Logger_fwd.h>
+#include <Common/Stopwatch.h>
+
+#include <atomic>
+#include <functional>
+#include <mutex>
+
+
+namespace DB
+{
+
+class StorageSharedMergeTree;
+
+/** Everything that a table with the feature `recovery` does while it is in use, see `RECOVERY.md`:
+  * - It writes the entries of the log into the object storage as deltas, in each period, and at once if a statement waits for them.
+  * - It looks whether somebody has begun to recover the table in another Keeper. Then nothing may be committed or deleted here any more.
+  * - In each new session it compares the log with the deltas. So a Keeper that has lost entries is noticed, even if no process
+  *   remembers anything.
+  *
+  * For other tables, all functions return at once.
+  */
+class SharedMergeTreeRecovery
+{
+public:
+    using Joined = SharedMergeTreeSession::Joined;
+    using Problem = SharedMergeTreeSession::RecoveryProblem;
+
+    SharedMergeTreeRecovery(StorageSharedMergeTree & storage_, const StorageID & table_id, const ContextPtr & context);
+    ~SharedMergeTreeRecovery();
+
+    void start();
+    void stop();
+
+    /// Before anything is committed in a new session. Returns why nothing may be committed, if that is so.
+    std::optional<Problem> check(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid);
+    /// Something was found in the current session that `check` has to look at.
+    bool hasProblem() const { return has_problem; }
+
+    /// Before each commit. A recovery waits for ten periods before it looks for the last inserts, so nobody commits for longer than that
+    /// without a look. Usually it is not longer ago, and then this costs nothing.
+    void lookBeforeCommit();
+    /// After the last read that decides which objects can go, and before they are deleted.
+    void lookBeforeDeletion(const Joined & current);
+
+    /// Returns when the object storage has this entry, so that a recovery does not undo it.
+    void waitForEntry(Int64 entry, const std::function<void()> & check_cancelled);
+
+    /// After Keeper has refused a commit because of `T/replaced`.
+    [[noreturn]] void throwReplaced();
+
+private:
+    void run();
+    UInt64 getPeriodMs() const;
+
+    /// With `write_mutex`. Writes the next entries of the log, and moves the position. Returns false if there are none. If another
+    /// replica was faster, its delta counts.
+    bool writeDelta(const Joined & current);
+    /// Throws if the generation was closed.
+    void look(const Joined & current);
+    [[noreturn]] void throwLostEntries(const String & evidence);
+
+    StorageSharedMergeTree & storage;
+    const LoggerPtr log;
+
+    /// Of the table that was checked last. The generation is 0 before that, and for a table without recovery.
+    std::atomic<UInt64> generation = 0;
+    /// The object storage has all entries up to this one, and Keeper knows that.
+    std::atomic<Int64> position = -1;
+    /// The start of the last look that has found nothing, by the monotonic clock.
+    std::atomic<UInt64> last_look_ns = 0;
+    std::atomic<bool> has_problem = false;
+
+    /// One delta of this process at a time. A statement that waits here often finds its entry in the delta of another one.
+    std::timed_mutex write_mutex;
+
+    /// Only for `run`: which version of `T/recovery` was seen last, and since when.
+    std::optional<Int32> seen_version;
+    Stopwatch since_seen;
+
+    std::atomic<bool> stopped = false;
+    BackgroundSchedulePoolTaskHolder task;
+};
+
+}

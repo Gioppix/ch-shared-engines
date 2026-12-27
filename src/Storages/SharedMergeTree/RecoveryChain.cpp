@@ -49,16 +49,67 @@ void append(RecoveryChain & chain, Delta && delta)
     chain.deltas.emplace_back(std::move(delta));
 }
 
-}
-
-std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation)
+std::optional<StateName> tryReadFirst(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation)
 {
     const auto start = objects.tryRead<GenerationStart>(getGenerationStartName(generation));
     if (!start)
         return {};
-    const auto first = StateName::parse(start->first);
+    auto first = StateName::parse(start->first);
     if (first.generation != generation)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "Generation {} cannot start with {}", generation, start->first);
+    return first;
+}
+
+enum class Step
+{
+    /// The chain ends here.
+    End,
+    /// Another delta has been written meanwhile.
+    GoOn,
+    /// Meanwhile a new base has replaced the beginning. Then objects that were read can be too old, and others can be missing.
+    StartAgain,
+};
+
+/// After the last delta was read that begins where the one before ends. Replaces `names` by a new listing.
+Step findNextStep(
+    const SharedMergeTreeRecoveryObjects & objects, const StateName & first, const StateName & beginning, Int64 position, Names & names)
+{
+    names = objects.list();
+    if (findBeginning(names, first) != beginning)
+        return Step::StartAgain;
+
+    const auto next = getDeltaName(first.generation, position);
+    const auto prefix = next.substr(0, next.rfind('-') + 1);
+    if (std::ranges::contains(names, next))
+        return Step::GoOn;
+    const auto later = std::ranges::find_if(names, [&](const auto & name) { return name.starts_with(prefix) && name > next; });
+    if (later == names.end())
+        return Step::End;
+
+    /// A listing with several pages does not show one moment. If the delta was deleted meanwhile, there is a newer base now.
+    const auto existing = *later;
+    names = objects.list();
+    if (findBeginning(names, first) != beginning)
+        return Step::StartAgain;
+    throw Exception(ErrorCodes::CORRUPTED_DATA, "{} is missing, but {} exists", next, existing);
+}
+
+TableState checkState(TableState state, const StateName & name)
+{
+    if (state.generation != name.generation || state.position != name.position)
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "{} contains position {} of generation {}", name.toString(), state.position, state.generation);
+    return state;
+}
+
+}
+
+std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation)
+{
+    const auto read_first = tryReadFirst(objects, generation);
+    if (!read_first)
+        return {};
+    const auto & first = *read_first;
 
     auto names = objects.list();
     while (true)
@@ -68,41 +119,97 @@ std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObje
         chain.beginning = beginning.toString();
         if (auto state = objects.tryRead<TableState>(chain.beginning))
         {
-            if (state->generation != generation || state->position != beginning.position)
-                throw Exception(ErrorCodes::CORRUPTED_DATA, "{} contains position {} of generation {}", chain.beginning, state->position, state->generation);
-            chain.position = state->position;
-            chain.id = state->id;
-            chain.state = std::move(*state);
+            chain.state = checkState(std::move(*state), beginning);
+            chain.position = chain.state.position;
+            chain.id = chain.state.id;
         }
-
-        while (true)
+        else
         {
-            if (!chain.id.empty())
-                while (auto delta = objects.tryRead<Delta>(getDeltaName(generation, chain.position)))
-                    append(chain, std::move(*delta));
-
-            /// Meanwhile a new base can have replaced the beginning. Then objects that were read can be too old, and others can be missing.
             names = objects.list();
-            if (findBeginning(names, first) != beginning)
-                break;
-            if (chain.id.empty())
+            if (findBeginning(names, first) == beginning)
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "{} is missing, but the recovery chain begins with it", chain.beginning);
-
-            const auto next = getDeltaName(generation, chain.position);
-            const auto prefix = next.substr(0, next.rfind('-') + 1);
-            if (std::ranges::contains(names, next))
-                continue;
-            const auto later = std::ranges::find_if(names, [&](const auto & name) { return name.starts_with(prefix) && name > next; });
-            if (later == names.end())
-                return chain;
-
-            /// A listing with several pages does not show one moment. If the delta was deleted meanwhile, there is a newer base now.
-            const auto existing = *later;
-            names = objects.list();
-            if (findBeginning(names, first) != beginning)
-                break;
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "{} is missing, but {} exists", next, existing);
+            continue;
         }
+
+        auto step = Step::GoOn;
+        while (step == Step::GoOn)
+        {
+            while (auto delta = objects.tryRead<Delta>(getDeltaName(generation, chain.position)))
+                append(chain, std::move(*delta));
+            step = findNextStep(objects, first, beginning, chain.position, names);
+        }
+        if (step == Step::End)
+            return chain;
+    }
+}
+
+std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, Int64 position)
+{
+    const auto first = tryReadFirst(objects, generation);
+    if (!first)
+        return {};
+
+    auto names = objects.list();
+    while (true)
+    {
+        const auto beginning = findBeginning(names, *first);
+        if (beginning.position > position)
+            return RecoveryChainEnd{};
+
+        /// The positions in the names have a fixed length, so the order of the names is the one of the positions.
+        const auto next = getDeltaName(generation, position);
+        const auto from = getDeltaName(generation, beginning.position);
+        String last;
+        for (const auto & name : names)
+            if (name >= from && name < next && name > last)
+                last = name;
+
+        std::optional<Int64> end;
+        RecoveryChainEnd result;
+        if (!last.empty())
+        {
+            if (const auto delta = objects.tryRead<Delta>(last))
+            {
+                end = delta->entries.back().number;
+                result.id = parseRecord<LogEntry>(delta->entries.back().text).id;
+            }
+        }
+        else if (const auto state = objects.tryRead<TableState>(beginning.toString()))
+        {
+            const auto checked = checkState(*state, beginning);
+            end = checked.position;
+            result.id = checked.id;
+        }
+        if (!end)
+        {
+            names = objects.list();
+            if (findBeginning(names, *first) == beginning)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "{} is missing, but no base has replaced it",
+                    last.empty() ? beginning.toString() : last);
+            continue;
+        }
+        if (*end != position)
+            return RecoveryChainEnd{};
+
+        String last_id = result.id;
+        Int64 last_position = position;
+        auto step = Step::GoOn;
+        while (step == Step::GoOn)
+        {
+            while (auto delta = objects.tryRead<Delta>(getDeltaName(generation, last_position)))
+            {
+                if (delta->entries.front().number != last_position + 1 || delta->from_id != last_id)
+                    throw Exception(ErrorCodes::CORRUPTED_DATA, "{} does not begin after the entry {}",
+                        getDeltaName(generation, last_position), last_id);
+                last_position = delta->entries.back().number;
+                last_id = parseRecord<LogEntry>(delta->entries.back().text).id;
+                for (auto & entry : delta->entries)
+                    result.entries.push_back(std::move(entry));
+            }
+            step = findNextStep(objects, *first, beginning, last_position, names);
+        }
+        if (step == Step::End)
+            return result;
     }
 }
 

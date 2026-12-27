@@ -1,0 +1,30 @@
+-- inserts do not wait, a statement does
+0
+0
+1
+-- a delta contains the entries as they are in Keeper
+1	0
+-- a writer stops after its delta: the next one goes on from there
+1
+-- several statements on two replicas at the same time
+5
+10
+11
+-- in the background, and then the cleaning goes on
+0
+1
+1
+-- Keeper has lost the last entry, and no process remembers it
+(TABLE_IS_READ_ONLY)
+3
+5
+-- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop
+(TABLE_IS_READ_ONLY)
+format version: 1\ngeneration: 1\n
+(TABLE_IS_READ_ONLY)
+(TABLE_IS_READ_ONLY)
+-- also after a restart, and the rows can still be read
+[10,11]
+[10,11]
+(TABLE_IS_READ_ONLY)
+-- without a statement, the next period finds it

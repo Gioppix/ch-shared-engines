@@ -98,7 +98,14 @@ public:
     bool waitForHead(const JoinedPtr & joined_, const CheckCancelled & check_cancelled, std::optional<UInt64> timeout_ms = {});
 
     /// After a proven commit, before the client gets the answer: queries that start later wait for this entry.
-    void acknowledge(Int64 entry, const String & id);
+    /// Returns only when a recovery without Keeper would not undo the change, too. Inserts and merges do not wait for that: a recovery
+    /// offers the parts of the inserts, and merges can run again.
+    enum class Durability
+    {
+        ObjectStorage,
+        Keeper,
+    };
+    void acknowledge(Int64 entry, const String & id, Durability durability = Durability::ObjectStorage);
     void waitForEntry(Int64 entry, const CheckCancelled & check_cancelled);
     /// Returns false after the timeout, or if the replica is readonly.
     bool tryWaitForEntry(Int64 entry, UInt64 timeout_ms);

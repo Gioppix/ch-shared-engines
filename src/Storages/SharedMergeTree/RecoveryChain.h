@@ -32,4 +32,16 @@ struct RecoveryChain
 /// does not fit.
 std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation);
 
+/// What Keeper has to show to prove that it has not lost anything that the object storage contains.
+struct RecoveryChainEnd
+{
+    /// Of the entry at `position`. Empty if no object of the chain ends there, for example because it begins later.
+    String id;
+    /// All entries of the chain after `position`.
+    VectorWithMemoryTracking<Delta::Entry> entries;
+};
+
+/// The same as `readRecoveryChain`, but it reads only what is needed from `position` on. If nothing is wrong, this is one object.
+std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, Int64 position);
+
 }

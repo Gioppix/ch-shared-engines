@@ -7,6 +7,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Common/FailPoint.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
@@ -168,6 +169,8 @@ public:
             case Refused::Reason::Epoch:
                 storage.updater->handleClosedEpoch(joined);
                 break;
+            case Refused::Reason::Replaced:
+                storage.recovery->throwReplaced();
             default:
                 break;
         }

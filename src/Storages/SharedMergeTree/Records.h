@@ -112,6 +112,13 @@ struct Recovery
     Extensions extensions;
 };
 
+/// `T/replaced`: somebody has recovered this generation of the table in another Keeper.
+struct Replaced
+{
+    UInt64 generation = 0;
+    Extensions extensions;
+};
+
 struct Epoch
 {
     String replica;

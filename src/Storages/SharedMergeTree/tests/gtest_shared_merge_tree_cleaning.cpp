@@ -1102,6 +1102,69 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, EpochsAndRangesStayAfterReplaceme
     EXPECT_EQ(zk->getChildren(table.logPath()).size(), entries);
 }
 
+TEST_F(SharedMergeTreeRecoverableCleaningTest, RecoveryLog)
+{
+    for (size_t i = 1; i <= 10; ++i)
+        insert(i);
+    setRecovery(0);
+    const auto czxid = first.joined.marker_czxid;
+    const auto last = static_cast<Int64>(zk->getChildren(table.logPath()).size()) - 1;
+    auto get_size = [&](Int64 number) { return zk->get(table.logPath(number)).size(); };
+
+    const auto read = table.readRecoveryLog(*zk, czxid, 1 << 20);
+    ASSERT_EQ(read.entries.size(), last);
+    for (Int64 i = 0; i < last; ++i)
+    {
+        EXPECT_EQ(read.entries[i].number, i + 1);
+        EXPECT_EQ(read.entries[i].text, zk->get(table.logPath(i + 1)));
+    }
+
+    /// At least one, also if it is larger than the limit.
+    EXPECT_EQ(table.readRecoveryLog(*zk, czxid, 1).entries.size(), 1);
+    EXPECT_EQ(table.readRecoveryLog(*zk, czxid, get_size(1) + get_size(2)).entries.size(), 2);
+    EXPECT_EQ(table.readRecoveryLog(*zk, czxid, get_size(1) + get_size(2) + get_size(3) - 1).entries.size(), 2);
+    EXPECT_EQ(table.readRecoveryLog(*zk, czxid, 1, /*last_entry=*/ 7).entries.size(), 7);
+    EXPECT_EQ(table.readRecoveryLog(*zk, czxid, 1, /*last_entry=*/ last + 5).entries.size(), last);
+    EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid + 1, 1); }), ErrorCodes::TABLE_IS_READ_ONLY);
+
+    const auto id = parseRecord<LogEntry>(read.entries[2].text).id;
+    EXPECT_TRUE(table.advanceRecovery(*zk, czxid, read, 3, id));
+    /// Another replica with the same delta is too late.
+    EXPECT_FALSE(table.advanceRecovery(*zk, czxid, read, 3, id));
+    EXPECT_EQ(errorOf([&] { table.advanceRecovery(*zk, czxid, read, 0, id); }), ErrorCodes::CORRUPTED_DATA);
+    const auto next = table.readRecoveryLog(*zk, czxid, 1);
+    EXPECT_EQ(next.recovery.position, 3);
+    EXPECT_EQ(next.recovery.id, id);
+    ASSERT_EQ(next.entries.size(), 1);
+    EXPECT_EQ(next.entries[0].number, 4);
+
+    zk->remove(table.logPath(5));
+    EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid, 1 << 20); }), ErrorCodes::CORRUPTED_DATA);
+}
+
+TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingIsWrittenAfterReplacement)
+{
+    insert(1);
+    setRecovery(0);
+    const auto czxid = first.joined.marker_czxid;
+    const auto read = table.readRecoveryLog(*zk, czxid, 1 << 20);
+    ASSERT_FALSE(read.is_replaced);
+    ASSERT_FALSE(read.entries.empty());
+
+    /// A request that comes late must not stop another generation.
+    table.setReplaced(*zk, czxid, 2);
+    EXPECT_FALSE(zk->exists(table.replacedPath()));
+    table.setReplaced(*zk, czxid, 1);
+    table.setReplaced(*zk, czxid, 1);
+    EXPECT_EQ(parseRecord<Replaced>(zk->get(table.replacedPath())).generation, 1);
+
+    const auto after = table.readRecoveryLog(*zk, czxid, 1 << 20);
+    EXPECT_TRUE(after.is_replaced);
+    EXPECT_TRUE(after.entries.empty());
+    EXPECT_THROW(table.advanceRecovery(*zk, czxid, read, 1, read.entries.front().number == 1 ? String(32, '8') + "-f0" : ""), Coordination::Exception);
+    EXPECT_EQ(after.recovery.position, 0);
+}
+
 /// The node appears after the last look, and before the write.
 TEST_F(SharedMergeTreeRecoverableCleaningTest, ReplacementBeforeAnnouncement)
 {

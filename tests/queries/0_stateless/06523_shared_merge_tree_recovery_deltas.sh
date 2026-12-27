@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-parallel
+# no-fasttest: needs S3
+# no-parallel: a failpoint
+
+# The client also prints log messages of the server, and one of them can name another error than the statement.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"' EXIT
+
+# A table with recovery writes its log to the object storage. Statements wait for that, inserts do not. If somebody recovers the table in
+# another Keeper, or if Keeper has lost entries, nothing is committed any more.
+
+root="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
+
+function sql()
+{
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
+}
+
+function expect()
+{
+    local error=$1 text=$2 output
+    output=$(sql "$3")
+    [[ "$output" == *"$text"* ]] || echo "no '$text' in: $output"
+    grep -oE "\([A-Z_]{4,}\)" <<< "$output" | tail -n 1 | grep -xF "($error)" || echo "expected $error, got: $output"
+}
+
+function wait_for()
+{
+    for _ in {1..600}; do
+        [[ $(sql "$1") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: $1"
+}
+
+function create()
+{
+    sql "CREATE TABLE $1_$2 (k UInt64) ENGINE = SharedMergeTree('$root/$1', '$2') PARTITION BY k ORDER BY k
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, old_parts_lifetime = 0,
+            cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, shared_merge_tree_recovery_period_seconds = $3"
+}
+
+function get_position()
+{
+    sql "SELECT extract(value, 'position: ([0-9]+)') FROM system.zookeeper WHERE path = '$root/$1' AND name = 'recovery'"
+}
+
+function get_last_entry()
+{
+    sql "SELECT max(toUInt64(substring(name, 5))) FROM system.zookeeper WHERE path = '$root/$1/log' $2"
+}
+
+function get_directory()
+{
+    local location
+    location=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/recovery/', name)
+        FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables'
+            AND name = (SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$root/$1' AND name LIKE 'table-%') FORMAT TSV")
+    sed -E 's|([^:])/+|\1/|g' <<< "$location"
+}
+
+function count_deltas()
+{
+    sql "SELECT count() FROM s3('$(get_directory "$1")/delta-*', 'clickhouse', 'clickhouse', 'One')"
+}
+
+function close_generation()
+{
+    sql "INSERT INTO FUNCTION s3('$(get_directory "$1")/generation-0000000001', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
+        SELECT 'format version: 1\ndecision: closed\n'"
+}
+
+echo "-- inserts do not wait, a statement does"
+# The period is long, so only the statements write.
+create t 1 10000
+create t 2 10000
+sql "INSERT INTO t_1 SELECT number FROM numbers(6)"
+get_position t
+count_deltas t
+sql "ALTER TABLE t_1 DROP PARTITION 0"
+[[ $(get_position t) -ge $(get_last_entry t "AND value LIKE '%type: drop%'") ]] || echo "the statement has not waited"
+count_deltas t
+
+echo "-- a delta contains the entries as they are in Keeper"
+sql "SELECT count() > 5, countIf(position((SELECT x FROM s3('$(get_directory t)/delta-0000000001-00000000000000000000', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')), value) = 0)
+    FROM system.zookeeper WHERE path = '$root/t/log' AND toUInt64(substring(name, 5)) BETWEEN 1 AND $(get_position t)"
+
+echo "-- a writer stops after its delta: the next one goes on from there"
+before=$(get_position t)
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
+sql "ALTER TABLE t_1 DROP PARTITION 1" &
+for _ in {1..300}; do
+    [[ $(count_deltas t) == 2 ]] && break
+    sleep 0.1
+done
+[[ $(get_position t) == "$before" ]] || echo "the position has moved"
+sql "INSERT INTO t_2 VALUES (10)"
+jobs -r | wc -l
+sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+sql "ALTER TABLE t_2 DROP PARTITION 2"
+wait
+[[ $(get_position t) -ge $(get_last_entry t "AND value LIKE '%type: drop%'") ]] || echo "the statement has not waited"
+
+echo "-- several statements on two replicas at the same time"
+for k in 3 4; do
+    for replica in 1 2; do
+        sql "ALTER TABLE t_$replica DROP PARTITION $k" &
+    done
+done
+wait
+[[ $(get_position t) -ge $(get_last_entry t "AND value LIKE '%type: drop%'") ]] || echo "the statements have not waited"
+# A new session compares the whole log with the deltas.
+sql "DETACH TABLE t_1; ATTACH TABLE t_1; INSERT INTO t_1 VALUES (11); SELECT k FROM t_1 ORDER BY k"
+
+echo "-- in the background, and then the cleaning goes on"
+create b 1 1
+sql "INSERT INTO b_1 VALUES (1); INSERT INTO b_1 SELECT 1 SETTINGS deduplicate_insert = 'disable'"
+sql "OPTIMIZE TABLE b_1 PARTITION 1 FINAL"
+merge=$(get_last_entry b)
+wait_for "SELECT count() > 0 AND min(toUInt64(substring(name, 5))) > $merge FROM system.zookeeper WHERE path = '$root/b/log'"
+[[ $(get_position b) -ge $merge ]] || echo "entries were removed before they were written"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$root/b/retired'"
+sql "SELECT k FROM b_1"
+
+echo "-- Keeper has lost the last entry, and no process remembers it"
+create old 1 10000
+sql "INSERT INTO old_1 VALUES (1), (2), (3)"
+sql "ALTER TABLE old_1 DROP PARTITION 1"
+recovery_before=$(sql "SELECT value FROM system.zookeeper WHERE path = '$root/old' AND name = 'recovery' FORMAT TSVRaw")
+sql "ALTER TABLE old_1 DROP PARTITION 2"
+recovery=$(sql "SELECT value FROM system.zookeeper WHERE path = '$root/old' AND name = 'recovery' FORMAT TSVRaw")
+sql "DETACH TABLE old_1"
+last=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$root/old/log' AND value LIKE '%type: drop%'")
+later=$(sql "SELECT name FROM system.zookeeper WHERE path = '$root/old/log' AND name > '$last'")
+entry=$(sql "SELECT value FROM system.zookeeper WHERE path = '$root/old/log' AND name = '$last' FORMAT TSVRaw")
+[[ $(wc -w <<< "$later") == 1 ]] || echo "unexpected entries: $later"
+close=$(sql "SELECT value FROM system.zookeeper WHERE path = '$root/old/log' AND name = '$later' FORMAT TSVRaw")
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$root/old/recovery' '$recovery_before
+'; rm '$root/old/log/$later'; rm '$root/old/log/$last'"
+sql "ATTACH TABLE old_1"
+wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%The object storage has the log entry%but Keeper does not have it%has to be recovered%'
+    FROM system.replicas WHERE database = currentDatabase() AND table = 'old_1'"
+expect TABLE_IS_READ_ONLY "has to be recovered" "INSERT INTO old_1 VALUES (4)"
+# With the entry, everything is as before.
+$CLICKHOUSE_KEEPER_CLIENT -q "create '$root/old/log/$last' '$entry
+'; create '$root/old/log/$later' '$close
+'; set '$root/old/recovery' '$recovery
+'"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'old_1'"
+sql "INSERT INTO old_1 VALUES (5); SELECT k FROM old_1 ORDER BY k"
+
+echo "-- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop"
+close_generation t
+expect TABLE_IS_READ_ONLY "was recovered in another Keeper" "ALTER TABLE t_1 DROP PARTITION 5"
+sql "SELECT value FROM system.zookeeper WHERE path = '$root/t' AND name = 'replaced'"
+wait_for "SELECT countIf(is_readonly AND zookeeper_exception LIKE '%recovered in another Keeper%') = 2
+    FROM system.replicas WHERE database = currentDatabase() AND table LIKE 't\_%'"
+expect TABLE_IS_READ_ONLY "was recovered in another Keeper" "INSERT INTO t_2 VALUES (12)"
+expect TABLE_IS_READ_ONLY "was recovered in another Keeper" "CREATE TABLE t_3 AS t_1 ENGINE = SharedMergeTree('$root/t', '3') PARTITION BY k ORDER BY k SETTINGS storage_policy = 's3_cache'"
+echo "-- also after a restart, and the rows can still be read"
+sql "DETACH TABLE t_1; ATTACH TABLE t_1"
+wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%recovered in another Keeper%' FROM system.replicas WHERE database = currentDatabase() AND table = 't_1'"
+for replica in 1 2; do
+    sql "SELECT groupArray(k) FROM (SELECT k FROM t_$replica ORDER BY k)"
+done
+expect TABLE_IS_READ_ONLY "was recovered in another Keeper" "INSERT INTO t_1 VALUES (13)"
+
+echo "-- without a statement, the next period finds it"
+close_generation b
+sql "INSERT INTO b_1 VALUES (2)"
+wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%recovered in another Keeper%' FROM system.replicas WHERE database = currentDatabase() AND table = 'b_1'"
+
+# The tables stay, so that the audit finds the record of each object.

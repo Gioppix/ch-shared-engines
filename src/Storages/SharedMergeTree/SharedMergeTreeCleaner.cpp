@@ -6,6 +6,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/Exception.h>
@@ -576,6 +577,7 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(const Join
     const auto pace = getPace();
     const auto & marker = current.table->getMarker();
     const auto object_storage = storage.overlay_disk->getObjectStorage();
+    storage.recovery->lookBeforeDeletion(current);
     StoredObjects objects;
     /// The object with the highest number can be the manifest, which names all others of its part. So it goes when they are gone.
     StoredObjects last_objects;

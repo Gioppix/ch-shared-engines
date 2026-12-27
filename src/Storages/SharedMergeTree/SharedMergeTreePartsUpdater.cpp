@@ -3,6 +3,7 @@
 #include <Core/BackgroundSchedulePool.h>
 #include <Interpreters/Context.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
@@ -952,7 +953,7 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::applyToHead(
     return getSnapshot(partition_ids);
 }
 
-void SharedMergeTreePartsUpdater::acknowledge(Int64 entry, const String & id)
+void SharedMergeTreePartsUpdater::acknowledge(Int64 entry, const String & id, Durability durability)
 {
     {
         std::lock_guard lock(state_mutex);
@@ -962,6 +963,8 @@ void SharedMergeTreePartsUpdater::acknowledge(Int64 entry, const String & id)
     }
     /// The watch does the same, but it needs a round trip.
     task->schedule();
+    if (durability == Durability::ObjectStorage)
+        storage.waitForRecovery(entry);
 }
 
 void SharedMergeTreePartsUpdater::waitForEntry(Int64 entry, const CheckCancelled & check_cancelled)
@@ -1083,6 +1086,9 @@ void SharedMergeTreePartsUpdater::schedulePositionWrite()
 
 SharedMergeTreePartsUpdater::Floor SharedMergeTreePartsUpdater::pinFloor()
 {
+    /// Every commit comes through here just before it is sent.
+    storage.recovery->lookBeforeCommit();
+
     std::lock_guard lock(floors->mutex);
     Floor res{position, {}};
     const auto it = floors->positions.insert(res.position);
