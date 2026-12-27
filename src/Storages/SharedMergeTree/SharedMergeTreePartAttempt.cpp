@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 
+#include <Core/SettingsEnums.h>
 #include <DataTypes/IDataType.h>
 #include <DataTypes/Serializations/ISerialization.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
