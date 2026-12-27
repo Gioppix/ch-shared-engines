@@ -54,6 +54,8 @@ Reads with empty caches matter most when the storage is separate, so they are le
 
 `run.py --rehearsal` uses a hundredth of the data and few runs. It works with any two servers, for example two databases on one test cluster, and `report.py` never makes a decision from it. Other than in a real session, TLS and a copy of the ClickBench files in the region are not needed.
 
+At the start of each run, `run.py` records the commit, compiler version, CPU target, optimization flags and enabled libraries of each of our replicas in `facts.ours.build_options`. It warns if the embedded compiler or Vectorscan is missing. For example, without the embedded compiler, enabling `compile_regular_expressions` has no effect on Q28. The runner does not query `system.build_options` on Cloud.
+
 `run.py` compares the rows after each load, the values of each lookup and the number of rows after inserts. The class `answers` compares the results of the 43 queries on both sides.
 
 ## Data
