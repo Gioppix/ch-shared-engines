@@ -33,7 +33,7 @@ function copy()
         "$([[ $1 == ordinary* ]] || sql "ALTER TABLE $1 MOVE PARTITION ${5:-3} TO TABLE $2" | get_error)"
 }
 
-rows="SELECT 1 + number % 3, number, toDateTime('2026-01-01 00:00:00', 'UTC') + number * 3600 FROM numbers(72)"
+rows="SELECT 1 + intDiv(number, 24), number, toDateTime('2026-01-01 00:00:00', 'UTC') + number * 3600 FROM numbers(72)"
 
 echo "-- a sorting key"
 for source in hours ordinary_hours; do
