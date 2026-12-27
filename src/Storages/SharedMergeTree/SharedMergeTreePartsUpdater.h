@@ -151,6 +151,8 @@ public:
     /// The updater can be stuck, so nobody may take the last known length for the present one then.
     std::optional<UInt64> tryGetLogLength() const;
     UInt64 readLogLength(const Joined & current);
+    /// The number of entries when the log was read for the last time.
+    UInt64 getLogLength() const { return log_length; }
 
     /// The time of the oldest entry that was read and not applied, in milliseconds by the clock of Keeper. 0 if there is none.
     Int64 getOldestUnappliedTime() const { return oldest_unapplied_time; }
