@@ -91,11 +91,12 @@ function find_object()
     key=$(sql "SELECT substring(_path, position(_path, '/') + 1) FROM s3('$bucket/$prefix/**', 'clickhouse', 'clickhouse', 'One')
         WHERE position(_path, '/${uid/-//}/') > 0")
     object="s3('$bucket/$key', 'clickhouse', 'clickhouse', 'RawBLOB', 'data String')"
+    # Now, because the failpoint stops this read as well.
+    content=$(sql "SELECT base64Encode(data) FROM $object")
 }
 
 function delete_object()
 {
-    content=$(sql "SELECT base64Encode(data) FROM $object")
     curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$bucket/$key"
 }
 
