@@ -2366,7 +2366,7 @@ The [query cache](#drop-query-cache), the [filesystem cache](#drop-filesystem-ca
 
 For a `SharedMergeTree` table, the statement joins the table again after the name of the replica was removed, for example by `SYSTEM DROP REPLICA`. No data is copied, and the caches are kept. It does nothing else: it fails if the table is not readonly, or if it is readonly for another reason, and says why. In particular, it cannot bring back a table that ClickHouse Keeper has lost.
 
-If the path in ClickHouse Keeper was written by hand, another table with the same definition can have been created there after the old one was dropped. After a restart the server cannot tell the two apart, and the statement joins the new one. Compare the number of rows afterwards. The server log shows which table the replica has joined, when it was created, and its number of parts and rows.
+If the path in ClickHouse Keeper was written by hand, another table with the same definition can have been created there after the old one was dropped. After a restart, or after `DETACH TABLE` and `ATTACH TABLE`, the server cannot tell the two apart, and the statement joins the new one. Compare the number of rows afterwards. The server log shows which table the replica has joined, when it was created, and its number of parts and rows.
 
 If the database is `Replicated` and this server is not registered there any more, use [`SYSTEM RESTORE DATABASE REPLICA`](#restore-database-replica) first.
 
