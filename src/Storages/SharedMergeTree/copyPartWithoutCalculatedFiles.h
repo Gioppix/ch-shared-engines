@@ -1,7 +1,11 @@
 #pragma once
 
 #include <Core/Names.h>
+#include <IO/ReadSettings.h>
+#include <IO/WriteSettings.h>
 #include <Storages/MergeTree/IDataPartStorage.h>
+
+#include <functional>
 
 
 namespace DB
