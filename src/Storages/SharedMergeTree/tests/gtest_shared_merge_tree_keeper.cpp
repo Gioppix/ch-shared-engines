@@ -3794,9 +3794,10 @@ TEST_F(SharedMergeTreeKeeperTest, UpdateReleasesItsBlockNumbers)
     /// The commit was refused, but the reply was lost.
     auto update = allocateUpdate({"all"});
     table.allocatePatches(*update, {patch, patch});
+    auto view = readPartition();
     keeper->fail_after_multi = true;
     keeper->expected_result = Coordination::Error::ZBADVERSION;
-    ASSERT_TRUE(std::holds_alternative<Unknown>(update->send(updateEntry(*update), pin(0), readPartition(), 1)));
+    ASSERT_TRUE(std::holds_alternative<Unknown>(update->send(updateEntry(*update), pin(0), view, 1)));
     EXPECT_FALSE(update->resolve(*zk));
     EXPECT_EQ(countBlocks("all"), 1);
     EXPECT_EQ(countBlocks(patch), 2);
@@ -3808,7 +3809,7 @@ TEST_F(SharedMergeTreeKeeperTest, UpdateReleasesItsBlockNumbers)
     keeper->expected_result = Coordination::Error::ZOK;
     update = allocateUpdate({"all"}, 2);
     table.allocatePatches(*update, {patch});
-    const auto view = readPartition();
+    view = readPartition();
     const auto change = updateEntry(*update, 2);
     keeper->fail_after_multi = true;
     ASSERT_TRUE(std::holds_alternative<Unknown>(update->send(change, pin(0), view, 0)));
