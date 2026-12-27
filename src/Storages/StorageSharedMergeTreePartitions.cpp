@@ -8,6 +8,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Common/FailPoint.h>
 #include <Common/OptimizedRegularExpression.h>
@@ -89,8 +90,19 @@ public:
             throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     }
 
-    /// Calls `step` until it returns true, also in a new session.
+    /// `repeat` for a statement, which returns when the object storage has its entry, if the table can be recovered from it.
     void run(const String & what, const std::function<bool(const JoinedPtr &)> & step)
+    {
+        has_committed = false;
+        repeat(what, step);
+        /// A statement that is repeated can find nothing to do, because the first one was committed. But that one was not confirmed, so the
+        /// object storage may not have its entry yet. Whoever has committed something has waited for that already.
+        if (!has_committed)
+            storage.waitForRecovery(storage.updater->getPosition());
+    }
+
+    /// Calls `step` until it returns true, also in a new session.
+    void repeat(const String & what, const std::function<bool(const JoinedPtr &)> & step)
     {
         ZooKeeperRetriesControl retries("StorageSharedMergeTree::PartitionStatement", storage.log.load(), {
             settings[Setting::keeper_max_retries],
@@ -116,6 +128,7 @@ public:
                     sent.reset();
                     if (sequence)
                     {
+                        has_committed = resolved.is_last;
                         setCommitted(*sequence, resolved.id, resolved.new_parts);
                         if (resolved.is_last)
                             return;
@@ -199,6 +212,7 @@ public:
         }();
         if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
         {
+            has_committed = is_last;
             setCommitted(committed->sequence, entry.id, new_parts);
             LOG_INFO(storage.log, "The log entry {} of the type '{}' removes {} parts, detaches {} and adds {}",
                 committed->sequence, entry.type, entry.removed.size(), entry.detached.size(), entry.added.size());
@@ -231,6 +245,8 @@ public:
             case Refused::Reason::Epoch:
                 storage.updater->handleClosedEpoch(joined);
                 break;
+            case Refused::Reason::Replaced:
+                storage.recovery->throwReplaced();
             default:
                 break;
         }
@@ -248,9 +264,10 @@ private:
 
     void setCommitted(Int64 sequence, const String & id, const NewParts & new_parts)
     {
-        storage.updater->acknowledge(sequence, id);
+        /// First, because it can throw while it waits for the object storage. The parts belong to the table already.
         for (const auto & new_part : new_parts)
             new_part.attempt->setCommitted();
+        storage.updater->acknowledge(sequence, id);
     }
 
     void discard(NewParts & new_parts)
@@ -272,6 +289,9 @@ private:
 
     /// The last request, if its outcome is not known.
     std::optional<Sent> sent;
+    /// The last commit of the statement, which has an entry above everything that the statement has read. After an earlier one, another
+    /// statement can have done the rest.
+    bool has_committed = false;
 
     std::optional<Int32> refused_metadata_version;
 };
@@ -356,7 +376,7 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
     if (partition_id)
         partition_ids.push_back(*partition_id);
     else
-        PartitionStatement(*this, query_context).run("the search for all partitions", [&](const JoinedPtr & joined)
+        PartitionStatement(*this, query_context).repeat("the search for all partitions", [&](const JoinedPtr & joined)
         {
             partition_ids.clear();
             for (const auto & [id, view] : joined->table->readAllPartitions(*joined->keeper, joined->epoch))
@@ -546,7 +566,7 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::attachPartition");
     DetachedRecords records;
     PartitionStatement search(*this, query_context);
-    search.run("the search for detached parts", [&](const JoinedPtr & joined)
+    search.repeat("the search for detached parts", [&](const JoinedPtr & joined)
     {
         updater->waitForHead(joined, [&] { search.checkCancelled(); });
         records = selectDetachedParts(command.partition, command.part, /*part_like=*/ false, query_context);
@@ -555,6 +575,9 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
             checkHasMutationsOfAlters(*record);
         return true;
     });
+    /// An earlier statement can have attached them without being confirmed, as in `run`.
+    if (records.empty())
+        waitForRecovery(updater->getPosition());
 
     /// One commit for each part, as in the other engines of the family.
     PartitionCommandsResultInfo results;

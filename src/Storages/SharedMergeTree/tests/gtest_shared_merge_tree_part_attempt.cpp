@@ -82,7 +82,7 @@ TEST_F(SharedMergeTreePartDirectoriesTest, FailedAttemptReleasesDirectory)
     const SharedMergeTree::TableMarker marker{String(32, 'b'), "/smt", String(32, 'c'), 16, {}};
     const SharedMergeTree::RegistryEntry registry{
         "/t", marker.incarnation, marker.root_id, "s3", "https://example.com", "test", "data/", marker.shards, {}};
-    const auto table = std::make_shared<const SharedMergeTreeKeeper>(marker, registry);
+    const auto table = std::make_shared<const SharedMergeTreeKeeper>(marker, registry, /*has_recovery_=*/ false);
     const auto attempts = std::make_shared<SharedMergeTreeAttempts>();
 
     auto start = [&](const String & epoch)

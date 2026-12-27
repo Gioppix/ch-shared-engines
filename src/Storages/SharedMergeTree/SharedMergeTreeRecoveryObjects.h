@@ -48,6 +48,10 @@ public:
     /// The names of all objects, in no particular order. More than one request can be needed, and what changes meanwhile can be missing.
     VectorWithMemoryTracking<String> list() const;
 
+    /// For objects that decide nothing any more. Throws if one of them can still be there. While the deletion of objects is switched off,
+    /// nothing happens, and it returns false.
+    bool remove(const VectorWithMemoryTracking<String> & names) const;
+
     /// Some services that are compatible with S3 ignore the condition of a write, and then two sides could both have decided. Throws if
     /// this one does. It cannot find a service that checks the condition, but not atomically with the write. Has to be called before the
     /// first object is written that decides something. The object `scratch-<id>` can stay behind.

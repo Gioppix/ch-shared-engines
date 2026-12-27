@@ -30,6 +30,8 @@
 namespace DB
 {
 
+class SharedMergeTreeRecovery;
+
 class DiskObjectStorage;
 class SharedMergeTreeGarbageReader;
 using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
@@ -239,6 +241,7 @@ private:
     friend class SharedMergeTreeCleaner;
     friend class SharedMergeTreeMergeTask;
     friend class SharedMergeTreePartsUpdater;
+    friend class SharedMergeTreeRecovery;
     friend class SharedMergeTreeSink;
 
     void initializeOverlay(const String & relative_data_path_);
@@ -247,6 +250,8 @@ private:
     SharedMergeTreeSession::Definition getDefinition() const;
     /// Throws if this server would read another place than the other replicas, or if a new replica has another structure.
     void checkTable(const SharedMergeTreeKeeper::OpenResult & table, bool is_create) const;
+    /// The first part of this: throws if the disk of this table is not the place where that table has its objects.
+    void checkObjectStorage(const SharedMergeTreeKeeper & table) const;
 
     using CheckCancelled = SharedMergeTreePartsUpdater::CheckCancelled;
     using Schema = SharedMergeTreePartsUpdater::Schema;
@@ -347,8 +352,12 @@ private:
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
+    /// One object for each table with recovery that has ever had this path in Keeper, and maybe for others.
+    SharedMergeTreeRecoveryObjects getRecoveryIndex(const String & table_path) const;
     /// With 0, a replica could never have an entry that it has not applied yet.
     UInt64 getMaxLogEntries() const;
+    /// After the commit of a statement: returns when the object storage has the entry, if the table can be recovered from it.
+    void waitForRecovery(Int64 entry) const;
 
     /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`. `tryStartPart` returns nothing if this
     /// server still writes another part to the directory.
@@ -528,6 +537,7 @@ private:
 
     /// Declared first: the updater tells it about new deduplication tokens.
     std::unique_ptr<SharedMergeTreeCleaner> cleaner;
+    std::unique_ptr<SharedMergeTreeRecovery> recovery;
     std::unique_ptr<SharedMergeTreePartsUpdater> updater;
     /// Declared last: its task calls the updater and `checkTable`.
     std::unique_ptr<SharedMergeTreeSession> session;

@@ -121,7 +121,16 @@ public:
     bool waitForHead(const JoinedPtr & joined_, const CheckCancelled & check_cancelled, std::optional<UInt64> timeout_ms = {});
 
     /// After a proven commit, before the client gets the answer: queries that start later wait for this entry.
-    void acknowledge(Int64 entry, const String & id);
+    /// Returns only when a recovery without Keeper would not undo the change, too. Inserts and merges do not wait for that: a recovery
+    /// offers the parts of the inserts, and merges can run again.
+    /// This can throw after the commit, for example if the query is cancelled while it waits. So the caller has to note before that its
+    /// attempts are committed. Otherwise it would delete the objects of parts that are in the table.
+    enum class Durability
+    {
+        ObjectStorage,
+        Keeper,
+    };
+    void acknowledge(Int64 entry, const String & id, Durability durability = Durability::ObjectStorage);
     void waitForEntry(Int64 entry, const CheckCancelled & check_cancelled);
     /// Returns false after the timeout, or if the replica is readonly.
     bool tryWaitForEntry(Int64 entry, UInt64 timeout_ms);
@@ -156,6 +165,7 @@ public:
     };
     /// Of all parts, opened or not.
     Totals getTotals() const;
+    size_t getPartsCount() const;
 
     /// As long as the pin exists, no entry after the position is trimmed from the log. Taken before a commit is sent.
     Floor pinFloor();

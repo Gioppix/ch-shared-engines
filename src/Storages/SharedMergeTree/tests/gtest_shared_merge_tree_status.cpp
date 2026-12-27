@@ -47,7 +47,7 @@ protected:
     SharedMergeTreeKeeper::Creation creation = SharedMergeTreeKeeper::reserveIncarnation(*zk, "/smt", root.root_id);
     TableMarker marker{creation.incarnation(), "/smt", root.root_id, 16, {}};
     RegistryEntry registry{"/t", marker.incarnation, marker.root_id, "s3", "https://example.com", "test", "data/", 16, {}};
-    SharedMergeTreeKeeper table{marker, registry};
+    SharedMergeTreeKeeper table{marker, registry, /*has_recovery_=*/ false};
     SharedMergeTreeKeeper::JoinedEpoch joined{};
 
     static String epochOf(size_t number) { return String(32, static_cast<char>('0' + number)); }

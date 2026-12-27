@@ -1,0 +1,7 @@
+-- detached parts
+41	1
+-- a statement is cancelled after its commit, before the object storage has the entry: its new part stays
+QUERY_WAS_CANCELLED
+but the object storage does not have it yet
+10	345
+10	345
