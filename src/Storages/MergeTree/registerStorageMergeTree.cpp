@@ -5208,9 +5208,9 @@ If the data in ClickHouse Keeper was lost or damaged, you can save data by movin
             .description = fmt::format(
                 "Version of the `{}` engine whose replicas share one copy of the data in object storage. ClickHouse Keeper holds the list of data parts, "
                 "so a replica can be added or removed without copying data. The table needs a disk that is backed by object storage.\n\n"
-                "The engine is not finished, so do not keep data in it that matters. There are no mutations yet, so an `ALTER` that has to "
-                "change existing parts is refused, and so is every `ALTER` of the structure in a `Replicated` database. `DROP TABLE` does not "
-                "delete objects from object storage. These statements are refused too: `BACKUP` and `RESTORE`, "
+                "The engine is not finished, so do not keep data in it that matters. An `ALTER` of the structure that has to change existing "
+                "parts is refused, and so are lightweight updates, and in a `Replicated` database every mutation and every `ALTER` of the "
+                "structure. `DROP TABLE` does not delete objects from object storage. These statements are refused too: `BACKUP` and `RESTORE`, "
                 "`OPTIMIZE ... DRY RUN`, and `ALTER TABLE` with `FREEZE`, `FETCH`, `DETACH`, `ATTACH`, `REPLACE` or `MOVE` of a partition or a part. Such "
                 "a table cannot be the source of `ATTACH PARTITION ... FROM`, `REPLACE PARTITION ... FROM` and `CREATE TABLE ... CLONE AS` for another "
                 "table either. To copy data into the table or out of it, use `INSERT ... SELECT`.\n\n"
