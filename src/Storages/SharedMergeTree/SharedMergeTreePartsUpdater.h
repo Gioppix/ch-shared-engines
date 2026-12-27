@@ -76,6 +76,9 @@ public:
     {
         Int64 position = -1;
         VectorWithMemoryTracking<std::shared_ptr<TrackedPart>> parts;
+        SharedMergeTreeMutationsPtr mutations;
+        /// How many log entries stay because of parts that somebody holds. Updated with the position of the replica.
+        std::shared_ptr<const std::atomic<size_t>> removing_entries;
     };
 
     /// A commit whose reply was lost. Nothing of it can be deleted until `resolveCommits` has found out what has become of it.
@@ -252,6 +255,8 @@ private:
         VectorWithMemoryTracking<std::weak_ptr<const IMergeTreeDataPart>> parts;
 
         bool isInUse() const;
+        /// Not by a query.
+        bool isHeld() const;
     };
 
     /// One state of the table that is not visible yet.
@@ -352,6 +357,8 @@ private:
     Int64 last_removal = -1;
     std::atomic<UInt64> unopened_generation = 0;
     std::atomic<size_t> unopened_count = 0;
+    /// A backup can still use it when the table is gone.
+    const std::shared_ptr<std::atomic<size_t>> removing_entries = std::make_shared<std::atomic<size_t>>(0);
     std::atomic<Int64> oldest_unapplied_time = 0;
     std::atomic<time_t> last_update_time = 0;
     /// Replaced under the lock of the parts too, so with this lock it fits to them. Taken last.

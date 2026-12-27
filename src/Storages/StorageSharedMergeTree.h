@@ -162,6 +162,7 @@ public:
 
     void truncate(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context, TableExclusiveLockHolder & table_lock) override;
 
+    void applyMetadataChangesToCreateQueryForBackup(const ASTPtr & create_query) const override;
     void backupData(BackupEntriesCollector & backup_entries_collector, const String & data_path_in_backup, const std::optional<ASTs> & partitions) override;
     void restoreDataFromBackup(RestorerFromBackup & restorer, const String & data_path_in_backup, const std::optional<ASTs> & partitions) override;
 
@@ -453,6 +454,12 @@ private:
     /// For the BACKUP that these replicas take part in: whether this one writes the data, for all `data_paths`. Throws if the
     /// definitions in the backup may not fit the data.
     bool isWriterOfBackup(const std::vector<IBackupCoordination::SharedMergeTreeReplica> & replicas, const Strings & data_paths) const;
+    /// The parts of one position of the log and their structure. Waits until no accepted mutation is missing in them, because a backup does
+    /// not contain mutations. Throws after a while, or at once if there is nothing to wait for.
+    std::pair<SharedMergeTreePartsUpdater::HeldParts, StorageMetadataPtr> holdCompleteParts(
+        const std::optional<NameSet> & partition_ids, const CheckCancelled & check_cancelled);
+    /// Throws if the definition that the backup has stored is not the one of the parts.
+    void checkDefinitionInBackup(const BackupEntriesCollector & backup_entries_collector, const StorageInMemoryMetadata & metadata_snapshot) const;
 
     [[noreturn]] void throwNotImplemented(std::string_view what) const;
 

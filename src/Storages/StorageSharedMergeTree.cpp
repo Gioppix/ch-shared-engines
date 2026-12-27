@@ -1,9 +1,5 @@
 #include <Storages/StorageSharedMergeTree.h>
 
-#include <Backups/BackupEntriesCollector.h>
-#include <Backups/BackupEntryWrappedWith.h>
-#include <Backups/BackupPathUtils.h>
-#include <Backups/BackupSettings.h>
 #include <Backups/RestorerFromBackup.h>
 #include <Core/BackgroundSchedulePool.h>
 #include <Core/ServerSettings.h>
@@ -110,7 +106,6 @@ namespace MergeTreeSetting
 
 namespace FailPoints
 {
-    extern const char smt_backup_pause_before_open[];
     extern const char smt_lose_part_object[];
     extern const char smt_open_part_fail[];
     extern const char smt_select_pause_before_read[];
@@ -1253,107 +1248,6 @@ std::expected<void, PreformattedMessage> StorageSharedMergeTree::supportsLightwe
 QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &, ContextPtr)
 {
     throwNotImplemented("lightweight updates");
-}
-
-void StorageSharedMergeTree::backupData(
-    BackupEntriesCollector & backup_entries_collector, const String & data_path_in_backup, const std::optional<ASTs> & partitions)
-{
-    const auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::backupData");
-    const auto & backup_settings = backup_entries_collector.getBackupSettings();
-    /// It would store only the keys of the objects, and nothing would protect them.
-    if (backup_settings.experimental_lightweight_snapshot)
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-            "{} does not support BACKUP with the setting `experimental_lightweight_snapshot`", getName());
-
-    const auto local_context = backup_entries_collector.getContext();
-    const auto check_cancelled = [query_status = local_context->getProcessListElementSafe()]
-    {
-        if (query_status)
-            query_status->checkTimeLimit(OverflowMode::THROW);
-    };
-    std::optional<NameSet> partition_ids;
-    if (partitions)
-    {
-        const auto ids = getPartitionIDsFromQuery(*partitions, local_context);
-        partition_ids.emplace(ids.begin(), ids.end());
-    }
-
-    /// Everything that was acknowledged before the BACKUP has begun is in it.
-    updater->waitForHead(session->getJoined(), check_cancelled);
-    auto held_parts = updater->holdParts(partition_ids);
-    updater->checkReadable();
-    const auto metadata_snapshot = getInMemoryMetadataPtr(local_context, false);
-
-    const auto coordination = backup_entries_collector.getBackupCoordination();
-    coordination->addReplicatedDataPath(zookeeper_info.full_path, data_path_in_backup);
-    coordination->addSharedMergeTreeReplica(zookeeper_info.full_path, {
-        .replica_name = zookeeper_info.replica_name,
-        .position = held_parts.position,
-        .metadata_version = metadata_snapshot->metadata_version,
-        .data_path_in_backup = data_path_in_backup});
-
-    /// By now all replicas have added themselves. The collector keeps the storage for longer than its tasks.
-    backup_entries_collector.addPostTask([this, held = std::move(held_parts), coordination, check_cancelled, &backup_entries_collector]() mutable
-    {
-        const auto task_component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::backupData");
-        /// Released at the end of this task by whoever does not write them.
-        auto parts = std::exchange(held.parts, {});
-        const auto data_paths = coordination->getReplicatedDataPaths(zookeeper_info.full_path);
-        if (!isWriterOfBackup(coordination->getSharedMergeTreeReplicas(zookeeper_info.full_path), data_paths))
-            return;
-
-        LOG_INFO(log, "Backing up {} parts of the table after the log entry {}", parts.size(), held.position);
-        FailPointInjection::pauseFailPoint(FailPoints::smt_backup_pause_before_open);
-        /// They are copied in this order, and each one is released after that. Small parts are merged first, and then hold back an
-        /// entry of the log.
-        std::ranges::stable_sort(parts, {}, [](const auto & tracked) { return tracked->record->bytes; });
-        for (const auto & tracked : parts)
-        {
-            const auto part = updater->openHeldPart(tracked, check_cancelled);
-            for (auto & part_entries : backupParts({part}, "", backup_entries_collector.getBackupSettings(), backup_entries_collector.getContext()))
-            {
-                /// The name of the directory has the uid too. In a backup it is the name of the part, as with the other engines.
-                const auto directory = part->getDataPartStorage().getPartDirectory() + "/";
-                for (auto & [path_in_table, entry] : part_entries.backup_entries)
-                {
-                    /// The files of projections are below the name of the part already.
-                    const auto path = path_in_table.starts_with(directory)
-                        ? joinBackupPath(part->name, path_in_table.substr(directory.size()))
-                        : path_in_table;
-                    if (!path.starts_with(part->name + "/"))
-                        throw Exception(ErrorCodes::LOGICAL_ERROR, "The path {} in the backup is outside of the part {}", path, part->name);
-                    /// The entry holds only the part. If that was opened after its removal, only `tracked` keeps its objects.
-                    const auto holding_entry = wrapBackupEntryWith(std::move(entry), tracked);
-                    for (const auto & data_path : data_paths)
-                        backup_entries_collector.addBackupEntry(joinBackupPath(data_path, path), holding_entry);
-                }
-            }
-        }
-        /// Else another replica may have deleted objects of these parts already.
-        updater->checkReadable();
-    });
-}
-
-bool StorageSharedMergeTree::isWriterOfBackup(const std::vector<IBackupCoordination::SharedMergeTreeReplica> & replicas, const Strings & data_paths) const
-{
-    /// RESTORE takes the first definition that it finds, which need not be the one of the replica that has written the data.
-    for (const auto & replica : replicas)
-        if (replica.metadata_version != replicas.front().metadata_version)
-            throw Exception(ErrorCodes::INCONSISTENT_METADATA_FOR_BACKUP,
-                "The table {} was altered during the BACKUP: the replica {} has the version {} of its structure, and the replica {} the version {}. "
-                "Repeat the BACKUP", getStorageID().getNameForLogs(), replicas.front().replica_name, replicas.front().metadata_version,
-                replica.replica_name, replica.metadata_version);
-
-    /// A host on which the table does not exist yet has stored a definition too, and nobody there can compare it.
-    for (const auto & data_path : data_paths)
-        if (std::ranges::none_of(replicas, [&](const auto & replica) { return replica.data_path_in_backup == data_path; }))
-            throw Exception(ErrorCodes::INCONSISTENT_METADATA_FOR_BACKUP,
-                "The table {} does not exist yet on a host that takes part in the BACKUP. Repeat the BACKUP", getStorageID().getNameForLogs());
-
-    const auto elected = std::ranges::max_element(replicas, {}, [](const auto & replica) { return std::tie(replica.position, replica.replica_name); });
-    if (elected == replicas.end())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "No replica of the table {} takes part in its BACKUP", getStorageID().getNameForLogs());
-    return elected->replica_name == zookeeper_info.replica_name;
 }
 
 void StorageSharedMergeTree::restoreDataFromBackup(RestorerFromBackup &, const String &, const std::optional<ASTs> &)

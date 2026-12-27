@@ -119,6 +119,8 @@ namespace DB
     PAUSEABLE_ONCE(smt_drop_partition_pause_before_commit) \
     REGULAR(smt_drop_partition_in_small_chunks) \
     PAUSEABLE_ONCE(smt_backup_pause_before_open) \
+    PAUSEABLE_ONCE(smt_backup_pause_before_parts) \
+    REGULAR(smt_backup_may_hold_no_entry) \
     REGULAR(smt_slow_deletion_of_objects) \
     PAUSEABLE_ONCE(smt_sweep_pause_after_list) \
     PAUSEABLE_ONCE(smt_sweep_pause_before_delete) \

@@ -909,6 +909,12 @@ void BackupEntriesCollector::makeBackupEntriesForTablesDefs()
     }
 }
 
+ASTPtr BackupEntriesCollector::tryGetCreateTableQuery(const QualifiedTableName & table_name) const
+{
+    const auto it = table_infos.find(table_name);
+    return it == table_infos.end() ? nullptr : it->second.create_table_query;
+}
+
 void BackupEntriesCollector::makeBackupEntriesForTablesData()
 {
     /// No early return for `structure_only` here: the export of the named collections through the

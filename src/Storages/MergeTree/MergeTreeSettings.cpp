@@ -2412,6 +2412,14 @@ time in which a connected replica gives a sign of life counts as that time.
 )", 0, \
         {"27.1", 0, 600, "Closing an epoch too early costs a replica a complete join, and a lost replica delays only the cleaning"}, \
         {"26.6", 0, 0, "New setting which controls for how long an inactive replica is taken into account by the background cleanup (0 means two ZooKeeper session timeouts)"}) \
+    DECLARE(Seconds, shared_merge_tree_backup_mutations_timeout, 10 * 60, R"(
+For `SharedMergeTree` only. How many seconds a `BACKUP` waits for mutations that have not
+reached all parts yet. A backup does not contain mutations, so without the wait the restored
+table would have rows that were deleted, or values from before an `UPDATE`. After that time
+the `BACKUP` fails with the name of the mutation. Mutations that only calculate indexes,
+projections, statistics or TTLs do not matter.
+)", 0, \
+        {"27.1", 10 * 60, 10 * 60, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_log_entries, 100000, R"(
 The number of entries that the log of a `SharedMergeTree` table in Keeper should not exceed. The slowest replica holds back the log.
 

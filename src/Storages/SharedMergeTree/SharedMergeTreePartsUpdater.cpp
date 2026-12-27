@@ -1137,9 +1137,11 @@ std::shared_ptr<const SharedMergeTree::PartRecord> SharedMergeTreePartsUpdater::
 SharedMergeTreePartsUpdater::HeldParts SharedMergeTreePartsUpdater::holdParts(const std::optional<NameSet> & partition_ids)
 {
     HeldParts res;
+    res.removing_entries = removing_entries;
     auto lock = storage.readLockParts();
     std::lock_guard opening_lock(opening_mutex);
     res.position = position;
+    res.mutations = getMutations();
     for (const auto & [info, part] : parts)
     {
         if (partition_ids && !partition_ids->contains(info.getPartitionId()))
@@ -1431,8 +1433,12 @@ SharedMergeTreePartsUpdater::Floor SharedMergeTreePartsUpdater::pinFloor()
 
 bool SharedMergeTreePartsUpdater::RemovedParts::isInUse() const
 {
-    auto is_used = [](const auto & part) { return !part.expired(); };
-    return std::ranges::any_of(tracked_parts, is_used) || std::ranges::any_of(parts, is_used);
+    return isHeld() || std::ranges::any_of(parts, [](const auto & part) { return !part.expired(); });
+}
+
+bool SharedMergeTreePartsUpdater::RemovedParts::isHeld() const
+{
+    return std::ranges::any_of(tracked_parts, [](const auto & part) { return !part.expired(); });
 }
 
 void SharedMergeTreePartsUpdater::forgetRemovedParts() noexcept
@@ -1507,6 +1513,7 @@ void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
     removed_parts_in_use.remove_if([](const auto & entry) { return !entry.isInUse(); });
     for (const auto & entry : removed_parts_in_use)
         record.in_use.push_back(entry.entry);
+    *removing_entries = std::ranges::count_if(removed_parts_in_use, &RemovedParts::isHeld);
     {
         std::lock_guard lock(floors->mutex);
         record.applied = position;
