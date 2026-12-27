@@ -146,9 +146,7 @@ private:
     };
     using ReplicasByPath = VectorWithMemoryTracking<ReplicaByPath>;
 
-    /// `table_uuid` is Nil if it is not known.
-    ReplicaByPath observeReplicaByPath(
-        const String & table_name, const String & zookeeper_name, const String & table_path, const String & replica, const UUID & table_uuid);
+    ReplicaByPath makeReplicaByPath(const String & table_name, const String & zookeeper_name, const String & table_path, const String & replica);
     /// Takes the tables of a `Replicated` database from its metadata in Keeper, so it also finds the ones of another shard.
     void observeReplicasOfDatabase(
         const String & zookeeper_name, const String & zookeeper_path, const String & full_replica_name, ReplicasByPath & replicas);
@@ -296,7 +294,8 @@ void DropReplicaCommands::dropReplica(ASTSystemQuery & query)
         if (zookeeper->exists(query.replica_zk_path + "/format"))
         {
             ReplicasByPath replicas;
-            replicas.push_back(observeReplicaByPath(query.replica_zk_path, query.zk_name, query.replica_zk_path, query.replica, UUIDHelpers::Nil));
+            auto & replica = replicas.emplace_back(makeReplicaByPath(query.replica_zk_path, query.zk_name, query.replica_zk_path, query.replica));
+            replica.exists = SharedMergeTreeSession::observeMember(replica.location, replica.replica, replica.observed, log).has_value();
             dropReplicasByPath(std::move(replicas));
             return;
         }
@@ -366,27 +365,14 @@ void DropReplicaCommands::dropObservedReplicas(const String & query_replica, Obs
     }
 }
 
-DropReplicaCommands::ReplicaByPath DropReplicaCommands::observeReplicaByPath(
-    const String & table_name, const String & zookeeper_name, const String & table_path, const String & replica, const UUID & table_uuid)
+DropReplicaCommands::ReplicaByPath DropReplicaCommands::makeReplicaByPath(
+    const String & table_name, const String & zookeeper_name, const String & table_path, const String & replica)
 {
-    if (auto query_status = getContext()->getProcessListElementSafe())
-        query_status->checkTimeLimit();
-
     ReplicaByPath result;
     result.table_name = table_name;
     result.replica = replica;
     result.location = {.table_path = table_path, .root = getContext()->getServerSettings()[ServerSetting::shared_merge_tree_root_path]};
     result.observed.keeper = getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_name);
-    result.exists = SharedMergeTreeSession::observeMember(result.location, replica, result.observed, log).has_value();
-
-    /// A macro that has another value on that server can lead to the path of another table.
-    if (result.exists && table_uuid != UUIDHelpers::Nil && result.observed.table_uuid != getHexUIntLowercase(table_uuid.toUnderType()))
-    {
-        LOG_WARNING(log, "The replica {} at {} does not belong to the table {}, but to one with the UUID {}, so it stays. "
-            "If this is an old table that was at the same path, check the path and remove the replica with SYSTEM DROP REPLICA ... FROM ZKPATH",
-            replica, table_path, table_name, result.observed.table_uuid);
-        result.exists = false;
-    }
     return result;
 }
 
@@ -417,7 +403,9 @@ void DropReplicaCommands::observeReplicasOfDatabase(
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "Cannot find the replica {} of the table {}, because its path can contain the shard. Add FROM SHARD to the query",
             full_replica_name, tables.front().first);
-    const TableZnodeInfo::ReplicaMacros macros{.shard = full_replica_name.substr(0, separator), .replica = full_replica_name.substr(separator + 1)};
+    const SharedMergeTree::DatabaseReplica database_replica{
+        .path = zookeeper_path, .shard = full_replica_name.substr(0, separator), .replica = full_replica_name.substr(separator + 1)};
+    const TableZnodeInfo::ReplicaMacros macros{.shard = database_replica.shard, .replica = database_replica.replica};
 
     /// The server can be alive although a table is detached there and does not use its name now.
     const String active_path = zkutil::joinZooKeeperPath(zookeeper_path, "replicas", full_replica_name) + "/active";
@@ -434,11 +422,43 @@ void DropReplicaCommands::observeReplicasOfDatabase(
         create.attach = true;
         const auto znode_info = extractZnodeInfoFromReplicatedTableDef(
             create, StorageID{"", table_name, create.uuid}, LoadingStrictnessLevel::ATTACH, getContext(), macros);
-        replicas.push_back(observeReplicaByPath(
-            table_name, znode_info->zookeeper_name, znode_info->path, znode_info->replica_name, create.uuid));
-        replicas.back().check_inactive = check_inactive;
+
+        /// The path can contain the shard. But the name can come from a macro in the config of the server that is gone, so it is not
+        /// the one in `znode_info`.
+        auto table = makeReplicaByPath(table_name, znode_info->zookeeper_name, znode_info->path, /*replica=*/ {});
+        table.check_inactive = check_inactive;
+        table.observed.database_replica = database_replica;
         if (znode_info->zookeeper_name == zookeeper_name)
-            replicas.back().observed.must_not_exist = active_path;
+            table.observed.must_not_exist = active_path;
+
+        bool found = false;
+        for (const auto & name : SharedMergeTreeSession::findMembers(table.location, table.observed))
+        {
+            if (auto query_status = getContext()->getProcessListElementSafe())
+                query_status->checkTimeLimit();
+            auto replica = table;
+            replica.replica = name;
+            replica.exists = SharedMergeTreeSession::observeMember(replica.location, name, replica.observed, log).has_value();
+            if (!replica.exists)
+                continue;
+            /// A macro that has another value on that server can lead to the path of another table.
+            if (replica.observed.table_uuid != getHexUIntLowercase(create.uuid.toUnderType()))
+            {
+                LOG_WARNING(log, "The replica {} at {} does not belong to the table {}, but to one with the UUID {}, so it stays. "
+                    "If this is an old table that was at the same path, check the path and remove the replica with SYSTEM DROP REPLICA ... FROM ZKPATH",
+                    name, znode_info->path, table_name, replica.observed.table_uuid);
+                continue;
+            }
+            found = true;
+            replicas.push_back(std::move(replica));
+        }
+        if (!found)
+        {
+            LOG_WARNING(log, "The replica {} of the database at {} has no name in the table {} at {}. If its server had another value for a "
+                "macro in the path, remove the name with SYSTEM DROP REPLICA ... FROM ZKPATH",
+                full_replica_name, zookeeper_path, table_name, znode_info->path);
+            replicas.push_back(std::move(table));
+        }
     }
 }
 
@@ -461,10 +481,10 @@ void DropReplicaCommands::dropReplicasByPath(ReplicasByPath replicas)
         const auto description = fmt::format("{} (replica {} at {})", table_name, replica, location.table_path);
         if (dropped)
             LOG_INFO(log, "Dropped the replica of the table {}", description);
-        else
+        else if (!replica.empty())
             not_found.push_back(description);
         if (observed.table && observed.table->hasNoMembers(*observed.keeper))
-            without_replicas.push_back(description);
+            without_replicas.push_back(fmt::format("{} (at {})", table_name, location.table_path));
     }
 
     if (!not_found.empty())

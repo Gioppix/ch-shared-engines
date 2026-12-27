@@ -425,6 +425,12 @@ void WriteBufferFromS3::writeMultipartUpload()
 
 void WriteBufferFromS3::createMultipartUpload()
 {
+    if (write_settings.object_storage_write_in_one_request)
+        throw S3Exception(
+            Aws::S3::S3Errors::UNKNOWN,
+            "The object {} has to be written by a single request, but it is larger than max_single_part_upload_size = {}",
+            key, request_settings[S3RequestSetting::max_single_part_upload_size].value);
+
     LOG_TEST(limited_log, "Create multipart upload. {}", getShortLogDetails());
 
     S3::CreateMultipartUploadRequest req;

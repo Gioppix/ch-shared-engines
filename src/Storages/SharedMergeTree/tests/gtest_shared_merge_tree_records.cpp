@@ -179,7 +179,7 @@ TEST(SharedMergeTreeRecords, AttemptIDs)
 
 TEST(SharedMergeTreeRecords, LastOwnerOfReplicaName)
 {
-    Replica owner{epoch, incarnation, String(32, 'a'), {}};
+    Replica owner{epoch, incarnation, String(32, 'a'), {}, {}};
     auto text = serializeRecord(owner);
     auto parsed = parseRecord<Replica>(text);
     EXPECT_EQ(parsed.epoch, owner.epoch);
@@ -188,6 +188,15 @@ TEST(SharedMergeTreeRecords, LastOwnerOfReplicaName)
     EXPECT_THROW(parseRecord<Replica>(text.substr(0, text.find("table uuid:"))), Exception);
     EXPECT_THROW(parseRecord<Replica>(text.substr(0, text.find("server:"))), Exception);
     EXPECT_THROW(parseRecord<Replica>("format version: 1\n"), Exception);
+
+    EXPECT_FALSE(parsed.database_replica);
+    owner.database_replica = {"/databases/d", "s\t1", "r"};
+    const auto with_database = serializeRecord(owner);
+    EXPECT_EQ(with_database, text + "database replica: /databases/d\ts\\t1\tr\n");
+    EXPECT_EQ(parseRecord<Replica>(with_database).database_replica, owner.database_replica);
+    for (const auto * value : {"", "/databases/d", "/databases/d\ts", "/databases/d\t\tr", "/databases/d\ts\t", "databases/d\ts\tr", "/databases/d\ts\tr\tr"})
+        EXPECT_THROW(parseRecord<Replica>(fmt::format("{}database replica: {}\n", text, value)), Exception) << value;
+    owner.database_replica.reset();
 
     text.replace(text.find(owner.table_uuid), owner.table_uuid.size(), String(32, '0'));
     EXPECT_THROW(parseRecord<Replica>(text), Exception);
@@ -382,7 +391,8 @@ TEST(SharedMergeTreeRecords, InvalidFieldContext)
         EXPECT_TRUE(e.message().contains("123bad"));
         EXPECT_LT(e.message().size(), 512);
     }
-    expectInvalidRecord(Mutations{10'000'000'000ULL, {}});
+    expectInvalidRecord(Mutations{10'000'000'000ULL, {}, {}});
+    expectInvalidRecord(Mutations{1, 0, {}});
     auto create = checkFixture<LogEntry>(create_record);
     create.replica = "a/b";
     try
@@ -413,6 +423,12 @@ TEST(SharedMergeTreeRecords, MembershipAndCleaning)
     check(Token{}, "name: all_1_1_0\nuid: " + id + "-i1\nblock: 1\n", "name: all_1_1_0\nuid: " + id + "-f1\nblock: 1\n");
     check(BlockNumbers{}, "base: 100\nvoid: 1\t2\n", "base: 100\nvoid: 2\t1\n");
     check(Mutations{}, "next: 9999999999\n", "next: 10000000000\n");
+    check(Mutations{}, "next: 1\naltered: 2\n", "next: 1\naltered: 0\n");
+    check(Mutations{}, "next: 1\n", "next: 1\naltered: -1\n");
+    /// A mutation without an `ALTER` writes the record back as it was, except for the next id.
+    auto mutations = parseRecord<Mutations>(header + "next: 1\naltered: 2\n");
+    ++mutations.next;
+    EXPECT_EQ(serializeRecord(mutations), header + "next: 2\naltered: 2\n");
     check(Cleaning{}, "uid: " + id + "-i0\n", "uid: " + id + "-f0\n");
     check(Attempt{}, "type: insert\ncreated: 1\n", "type: other\ncreated: 1\n");
     const auto job = header + "type: mutate\nuid: " + id;

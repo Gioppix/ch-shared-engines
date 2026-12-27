@@ -1,0 +1,5 @@
+(UNKNOWN_STATUS_OF_INSERT)
+-- the replica has applied the merge, and does not say so. The first two inserts are finished, the third one is not
+1	1	2
+-- as soon as the outcome is known, it does
+200	199

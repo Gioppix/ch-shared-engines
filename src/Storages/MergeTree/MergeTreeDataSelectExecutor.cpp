@@ -18,6 +18,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/GenericExclusionSearch.h>
 #include <Storages/MergeTree/KeyCondition.h>
+#include <Storages/MergeTree/PartsReadAhead.h>
 #include <Storages/MergeTree/StorageFromMergeTreeDataPart.h>
 #include <Storages/MergeTree/MergeTreeSelectProcessor.h>
 #include <Storages/MergeTree/MergeTreeIndexGranularity.h>
@@ -54,6 +55,7 @@
 #include <Columns/FilterDescription.h>
 #include <Common/SipHash.h>
 #include <Core/Settings.h>
+#include <IO/SharedThreadPools.h>
 #include <Core/UUID.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeDate.h>
@@ -119,6 +121,7 @@ namespace Setting
     extern const SettingsBool force_index_by_date;
     extern const SettingsUInt64 max_rows_to_read;
     extern const SettingsMaxThreads max_threads;
+    extern const SettingsBool load_primary_index_asynchronously;
     extern const SettingsUInt64 max_threads_for_indexes;
     extern const SettingsNonZeroUInt64 max_parallel_replicas;
     extern const SettingsUInt64 merge_tree_coarse_index_granularity;
@@ -376,6 +379,55 @@ size_t MergeTreeDataSelectExecutor::getApproximateTotalRowsToRead(
 }
 
 
+/// Loads the primary indexes of the parts on remote disks ahead of their analysis. Returns nullptr if it cannot help.
+/// `is_index_needed` is only asked for the parts whose index is not in memory. The result refers to `parts`.
+template <typename IsIndexNeeded>
+static std::unique_ptr<PartsReadAhead> loadPrimaryIndexesAhead(
+    const RangesInDataParts & parts, const Settings & settings, const IsIndexNeeded & is_index_needed)
+{
+    if (!settings[Setting::load_primary_index_asynchronously])
+        return nullptr;
+
+    VectorWithMemoryTracking<PartsReadAhead::Part> to_load(parts.size());
+    size_t num_to_load = 0;
+    for (size_t part_index = 0; part_index < parts.size(); ++part_index)
+    {
+        const auto & part = *parts[part_index].data_part;
+        if (!part.isStoredOnRemoteDisk() || part.isIndexInMemory())
+            continue;
+
+        /// Zero for a table without a primary key.
+        const size_t bytes = part.getIndexSizeFromFile().data_uncompressed;
+        if (!bytes || !is_index_needed(parts[part_index]))
+            continue;
+
+        to_load[part_index] = {.needs_loading = true, .bytes = bytes};
+        ++num_to_load;
+    }
+
+    if (num_to_load <= 1)
+        return nullptr;
+
+    /// With `use_primary_key_cache` the indexes in the window are kept in addition to the cache, so their size is limited.
+    static constexpr size_t max_bytes_ahead = 256 * 1024 * 1024;
+    auto & pool = getMergeTreePrimaryIndexLoadingThreadPool().get();
+    return std::make_unique<PartsReadAhead>(
+        pool,
+        std::move(to_load),
+        PartsReadAhead::Window{.max_parts = pool.getMaxThreads(), .max_bytes = max_bytes_ahead},
+        [&parts](size_t part_index) -> std::shared_ptr<const void> { return parts[part_index].data_part->getIndex(); });
+}
+
+
+/// Waits for the primary index of the part. Returns nullptr if it is not loaded ahead, then the analysis gets it from the part.
+static IMergeTreeDataPart::IndexPtr getIndexLoadedAhead(PartsReadAhead * read_ahead, size_t part_index)
+{
+    if (!read_ahead)
+        return nullptr;
+    return std::static_pointer_cast<const IMergeTreeDataPart::Index>(read_ahead->start(part_index));
+}
+
+
 size_t MergeTreeDataSelectExecutor::getMinMarksToLoadStatistics(size_t min_marks_per_part, size_t parts_to_load_statistics)
 {
     if (parts_to_load_statistics && min_marks_per_part > std::numeric_limits<size_t>::max() / parts_to_load_statistics)
@@ -418,6 +470,22 @@ bool MergeTreeDataSelectExecutor::hasFewerMarksToReadThan(
     probe_settings[Setting::merge_tree_generic_exclusion_search_max_steps]
         = user_max_steps ? std::min(user_max_steps, max_steps_per_part) : max_steps_per_part;
 
+    auto find_in_probe_cache = [&](const RangesInDataPart & part, const String & cache_key) -> std::optional<size_t>
+    {
+        std::lock_guard lock(probe_cache->mutex);
+        auto it = probe_cache->marks.find(cache_key);
+        if (it != probe_cache->marks.end() && it->second.key_condition_transformations == key_condition_transformations
+            && std::ranges::equal(it->second.ranges, part.ranges))
+            return it->second.marks;
+        return {};
+    };
+
+    /// If the analysis stops early, the read itself still needs the indexes that are already being loaded.
+    const auto read_ahead = loadPrimaryIndexesAhead(parts, settings, [&](const RangesInDataPart & part)
+    {
+        return !probe_cache || !find_in_probe_cache(part, SkipIndexOrderCache::makeKey(*part.data_part));
+    });
+
     auto probe_part = [&](const RangesInDataPart & part) -> size_t
     {
         std::optional<size_t> part_marks;
@@ -425,18 +493,22 @@ bool MergeTreeDataSelectExecutor::hasFewerMarksToReadThan(
         if (probe_cache)
         {
             cache_key = SkipIndexOrderCache::makeKey(*part.data_part);
-            std::lock_guard lock(probe_cache->mutex);
-            auto it = probe_cache->marks.find(cache_key);
-            if (it != probe_cache->marks.end() && it->second.key_condition_transformations == key_condition_transformations
-                && std::ranges::equal(it->second.ranges, part.ranges))
-                part_marks = it->second.marks;
+            part_marks = find_in_probe_cache(part, cache_key);
         }
 
         if (!part_marks)
         {
+            const size_t part_index = &part - parts.data();
+            const LoadedMergeTreeDataPartInfoForReader part_info(
+                part.data_part, /*alter_conversions_=*/ nullptr, getIndexLoadedAhead(read_ahead.get(), part_index));
+
             part_marks = markRangesFromPKRange(
-                part, metadata_snapshot, key_condition->generateForPart(part.data_part), nullptr, nullptr,
+                part_info, part.ranges, part.part_starting_offset_in_query,
+                metadata_snapshot, key_condition->generateForPart(part.data_part), nullptr, nullptr,
                 /*exact_ranges=*/nullptr, pk_to_minmax_slot_ptr, probe_settings, log).getNumberOfMarks();
+
+            if (read_ahead)
+                read_ahead->finish(part_index);
 
             if (probe_cache)
             {
@@ -1917,6 +1989,13 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
         };
         const size_t num_indexes = skip_indexes.useful_indices.size();
 
+        /// Without a condition for the primary key or the offset in the part the index is not used, see `markRangesFromPKRange`.
+        const bool uses_primary_index = use_primary_key
+            && !(is_useless(key_condition) && is_useless(part_offset_condition) && is_useless(total_offset_condition));
+        const auto read_ahead = uses_primary_index
+            ? loadPrimaryIndexesAhead(parts_with_ranges, settings, [](const RangesInDataPart &) { return true; })
+            : nullptr;
+
         auto process_part = [&](size_t part_index)
         {
             fiu_do_on(FailPoints::slowdown_index_analysis_per_part, { sleepForMilliseconds(3000); });
@@ -1925,7 +2004,8 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
                 query_status->checkTimeLimit();
 
             auto & ranges = parts_with_ranges[part_index];
-            const LoadedMergeTreeDataPartInfoForReader part_info(ranges.data_part, /*alter_conversions_=*/ nullptr);
+            const LoadedMergeTreeDataPartInfoForReader part_info(
+                ranges.data_part, /*alter_conversions_=*/ nullptr, getIndexLoadedAhead(read_ahead.get(), part_index));
             /// Two references fit the inline buffer of `std::function`, so there is no allocation per part.
             auto get_part_for_skip_indexes = [&data_part = ranges.data_part, &filter_context]() -> MergeTreeDataPartInfoForReaderPtr
             {
@@ -1948,6 +2028,9 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
                     stats,
                     std::span(stats.skip_indexes).subspan(stats_offset, num_indexes)))
                 skip_index_used_in_part[part_index] = 1; /// thread-safe
+
+            if (read_ahead)
+                read_ahead->finish(part_index);
 
             /// Optimize ORDER BY <col> LIMIT n - if <col> is scalar numeric / date / datetime and has a minmax index
             if (perform_top_k_optimization
