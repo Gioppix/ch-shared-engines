@@ -86,6 +86,10 @@ sql "SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_end"
 sql "DROP TABLE b_1 SYNC" &
 wait_for "SELECT count() FROM system.zookeeper WHERE path = '$root/b' AND name LIKE 'dropping-%'"
 create b 2 | grep -oF "Injected failure before the end of the dropped table" | head -n 1
+# Not on another disk: the end has to be where the objects are.
+sql "CREATE TABLE b_3 (k UInt64) ENGINE = SharedMergeTree('$root/b', '3') ORDER BY k
+    SETTINGS shared_merge_tree_recovery_period_seconds = 0, disk = disk(type = 'local_blob_storage', path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}/')" |
+    grep -oE "while finishing the drop of the previous table|has its data in the bucket|\([A-Z_]{4,}\)" | sort -u
 echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/b' AND name LIKE 'dropping-%'"
 sql "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_end"

@@ -401,10 +401,10 @@ SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
     return definition;
 }
 
-void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult & table) const
+void StorageSharedMergeTree::checkObjectStorage(const SharedMergeTreeKeeper & table) const
 {
-    const auto & marker = table.table->getMarker();
-    const auto & registry = table.table->getRegistry();
+    const auto & marker = table.getMarker();
+    const auto & registry = table.getRegistry();
     const auto storage = overlay_disk->getObjectStorage();
 
     if (registry.bucket != storage->getObjectsNamespace() || getObjectPath("") != (std::filesystem::path(registry.prefix) / "").string())
@@ -431,6 +431,11 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
     if (object.incarnation != marker.incarnation || object.table_path != zookeeper_info.path || object.root != marker.root
         || object.root_id != marker.root_id || object.shards != marker.shards)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} describes another table than the one at {}", path, zookeeper_info.path);
+}
+
+void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult & table) const
+{
+    checkObjectStorage(*table.table);
 
     const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
 

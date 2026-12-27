@@ -218,6 +218,8 @@ bool SharedMergeTreeRecovery::finishDroppedTable(
 {
     if (!table.hasRecovery())
         return true;
+    /// A `CREATE` that finishes the drop can have another disk, and nobody would find the end there.
+    storage.checkObjectStorage(table);
 
     using LogOf = SharedMergeTreeKeeper::LogOf;
     const auto & incarnation = table.getMarker().incarnation;

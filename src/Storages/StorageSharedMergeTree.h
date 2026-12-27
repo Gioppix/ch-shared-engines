@@ -220,6 +220,8 @@ private:
     SharedMergeTreeSession::Definition getDefinition() const;
     /// Throws if this server would read another place than the other replicas, or with another structure.
     void checkTable(const SharedMergeTreeKeeper::OpenResult & table) const;
+    /// The first part of this: throws if the disk of this table is not the place where that table has its objects.
+    void checkObjectStorage(const SharedMergeTreeKeeper & table) const;
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;

@@ -7,6 +7,9 @@ decision: dropped
 0
 -- a drop that was interrupted is finished by the next CREATE, which writes the end first
 Injected failure before the end of the dropped table
+(BAD_ARGUMENTS)
+has its data in the bucket
+while finishing the drop of the previous table
 1 0
 1
 1 1
