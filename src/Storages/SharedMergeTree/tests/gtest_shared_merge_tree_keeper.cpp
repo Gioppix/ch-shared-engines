@@ -1988,19 +1988,25 @@ TEST_F(SharedMergeTreeKeeperTest, ReferenceNeedsARemovedPart)
     auto merge = prepareMerge();
     auto job = acquireJob(merge);
     auto & part = merge.added.front().part;
-    const auto source = merge.removed.front();
-    part.blobs.front().key = AttemptID::parse(source.uid).blobKey(marker.incarnation, marker.shards, 0);
+    const auto & source = merge.removed.front();
+    /// The cleaner may have decided already to delete the objects of a part that is not in the table.
+    const AttemptID owner_id{owner.epoch, 'i', 77};
+    part.blobs.front().key = owner_id.blobKey(marker.incarnation, marker.shards, 0);
     part.own_bytes = 0;
     part.own_blobs = 0;
-    /// The number of the objects is not the one of the owner.
-    part.deps.push_back({source.uid, marker.incarnation, source.own_blobs + 1, source.own_bytes});
-    EXPECT_ANY_THROW(job->send(merge, pin(2)));
-    /// The owner stays in the table, or it was removed before. Then the cleaner may have decided already.
-    part.deps.front().own_blobs = source.own_blobs;
-    merge.removed.erase(merge.removed.begin());
-    EXPECT_ANY_THROW(job->send(merge, pin(2)));
+    part.deps.push_back({owner_id.toString(), marker.incarnation, source.own_blobs, source.own_bytes});
+    ASSERT_NO_THROW(serializeRecord(merge));
+    try
+    {
+        job->send(merge, pin(2));
+        FAIL() << "Committed without protecting the owner";
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::BAD_ARGUMENTS);
+    }
     EXPECT_FALSE(job->mayBeCommitted());
-    EXPECT_FALSE(zk->exists(table.referencesPath(source.uid)));
+    EXPECT_FALSE(zk->exists(table.referencesPath(owner_id.toString())));
     EXPECT_FALSE(zk->exists(table.logPath(3)));
 }
 
