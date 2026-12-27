@@ -695,7 +695,8 @@ static MergeTreeReaderSettings createReaderSettings(
     const MergeTreeData & data, const StorageInMemoryMetadata & metadata)
 {
     auto result = MergeTreeReaderSettings::createForQuery(context, data_settings, query_info);
-    boost::hash_combine(result.query_condition_cache_salt, data.getQueryConditionCacheSalt(metadata));
+    if (const auto salt = data.getQueryConditionCacheSalt(metadata))
+        boost::hash_combine(result.query_condition_cache_salt, salt);
     return result;
 }
 
