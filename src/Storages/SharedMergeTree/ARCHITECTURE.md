@@ -306,6 +306,17 @@ A `uid` has one life. `DETACH` and `ATTACH` create a new uid that refers to the 
 - Until `T/mutations` is used, the commit checks that `metadata` still has the version of the part. Later it is `altered` ("Parts that were not written in this table at this version" below).
 - Each replica keeps the detached records in memory, from the join and the log. `ATTACH` and `DROP DETACHED` apply the log to the head and look there. The asynchronous metrics ask every table for its detached parts, so a read from Keeper would stop all of these metrics while Keeper is away.
 
+**`REPLACE PARTITION` and `ATTACH PARTITION FROM` in detail:**
+
+- Everything is one commit: the new parts, the removal of all parts below its first block number, and the void range of these. At most 1,000 parts can come and 10,000 can go. More is refused with `LIMIT_EXCEEDED` instead of being divided, because then a query could see half of it.
+- **First the copies, then the block numbers.** Merges do not go across a block number that is given out, so the commit asks for all of them when the copies are finished. If a drop of the partition takes them away, the statement gets new ones and keeps its copies.
+- The fence is a node in `attempts`, as for every commit with several block numbers (section 6). The block numbers are removed by the same commit, or one by one if it is given up.
+- The source can be any engine of the family. The files are copied by the object storage if both tables use the same one, otherwise through the server. The small files of a part with full storage go into its new manifest. The beginning of a packed archive is read once, because the record needs its hash.
+- **A copied archive is not changed**, or all of its data would go through the server. So the file `metadata_version.txt` in it still has the version of the other table. Only the version in the record counts, and a part gets it from there when it is opened.
+- A source in `SharedMergeTree` is read at the head of its log. Its parts are held while they are copied, so their objects stay.
+- Within one table the parts are copied as well. Clones with references are due with `MOVE`.
+- If the outcome of the commit stays unknown, the objects of the new parts are kept, and the sweep decides about them once the epoch is closed.
+
 The layout already allows sharing between tables: references are global and carry the incarnation. The rules for it in this document stay, are used within one table, and are checked everywhere. Sharing itself would be a feature in `T/format`, added only if copying is measured to be too slow.
 
 **References must stay worth their space.** The blobs of a uid live and die together. So a mutation that keeps one small file of an old part would keep all of the old part. A mutation therefore refers to another uid only if the new part uses at least half of the bytes of that uid (`own bytes`). Otherwise it copies the files it needs inside the object storage. So a part never holds more than about twice its own size. The extra bytes are shown in `system.shared_merge_tree_garbage`, and `OPTIMIZE ... FINAL` on the partition removes them.
