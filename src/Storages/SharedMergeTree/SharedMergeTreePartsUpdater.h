@@ -114,6 +114,9 @@ public:
     /// The same without the parts. Returns false after the timeout.
     bool waitForHead(const JoinedPtr & joined_, const CheckCancelled & check_cancelled, std::optional<UInt64> timeout_ms = {});
 
+    /// After something else than an entry of the log has let the position go on.
+    void schedule() { task->schedule(); }
+
     /// After a proven commit, before the client gets the answer: queries that start later wait for this entry.
     void acknowledge(Int64 entry, const String & id);
     void waitForEntry(Int64 entry, const CheckCancelled & check_cancelled);
