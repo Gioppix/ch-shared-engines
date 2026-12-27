@@ -1,0 +1,27 @@
+-- refused: a key contains an expression with the column
+zone: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+8	8	1
+zone_reverse: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+8	8	1
+zone_nested: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+8	8	1
+zone_partition: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+48	48	4
+bool: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+96	96	1
+array: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+96	96	1
+-- refused: another partition ID
+day: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+64	64	3
+-- possible: the key contains the column itself, or only another column depends on it
+zone_column: ok
+2	2	1
+zone_column_partition: ok
+64	64	3
+enum: ok
+96	96	2
+other_part_of_tuple: ok
+8	8	1
+materialized: ok
+8	8	1

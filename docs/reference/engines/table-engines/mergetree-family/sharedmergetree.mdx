@@ -112,6 +112,8 @@ The same is needed for an index in two cases: if the `DEFAULT`, `MATERIALIZED` o
 
 The `DEFAULT`, `MATERIALIZED` or `ALIAS` expression of a column in the sorting key can only be changed if the primary key contains the column too.
 
+The time zone of a `DateTime` cannot be changed if the sorting key or the partition key contains an expression with the column, such as `toHour(time)` or `toDate(time)`: the existing parts are sorted and partitioned by the old time zone. The same holds for `Bool` and `UInt8`. Create a new table and use `INSERT ... SELECT`.
+
 ### Change a TTL {#change-a-ttl}
 
 After `MODIFY TTL`, only the new TTL deletes rows. With `materialize_ttl_after_modify = 0`, existing parts are not rewritten, and nothing is deleted from them until a merge has calculated the new TTL for their rows. To do that at once:

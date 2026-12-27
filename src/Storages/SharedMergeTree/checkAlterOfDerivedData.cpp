@@ -5,6 +5,7 @@
 #include <Parsers/ASTIndexDeclaration.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/IndicesDescription.h>
+#include <Storages/KeyDescription.h>
 #include <Storages/SharedMergeTree/ReadColumns.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Common/Exception.h>
@@ -201,6 +202,39 @@ private:
     SetWithMemoryTracking<String> has_type_without_mutation;
 };
 
+/// The parts are sorted, and belong to partitions, by the results that the key gave for the old type. Without a mutation nobody changes them.
+void checkTypesOfKey(
+    const KeyDescription & key, std::string_view key_name, bool is_partition_key, const ChangedColumns & changed,
+    const StorageInMemoryMetadata & old_metadata, const StorageInMemoryMetadata & new_metadata)
+{
+    if (!key.expression_list_ast)
+        return;
+    for (const auto & expression : key.expression_list_ast->children)
+    {
+        IdentifierNameSet names;
+        expression->collectIdentifierNames(names);
+        for (const auto & name : names)
+        {
+            /// Only the columns that the key names. It reads a `MATERIALIZED` column from the parts and never calculates it.
+            const auto old_column = old_metadata.getColumns().tryGetColumnOrSubcolumn(GetColumnsOptions::AllPhysical, name);
+            const auto new_column = new_metadata.getColumns().tryGetColumnOrSubcolumn(GetColumnsOptions::AllPhysical, name);
+            if (!old_column || !new_column || !changed.hasTypeWithoutMutation(old_column->getNameInStorage())
+                || old_column->type->getName() == new_column->type->getName())
+                continue;
+            /// The values of the column itself stay the same, and so does their order. But the ID of a partition also depends on the type: a
+            /// `Date` is written as `20261227` and a `UInt16` as a number of days.
+            const bool is_column = expression->as<ASTIdentifier>();
+            if (is_column && (!is_partition_key || old_column->type->getTypeId() == new_column->type->getTypeId() || isEnum(old_column->type)))
+                continue;
+            throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
+                "The type of the column {} cannot be changed from {} to {}, because the {} contains {}. The parts are not written again for this "
+                "change, and queries would not find their rows any more. Create a new table and use INSERT ... SELECT",
+                backQuote(old_column->getNameInStorage()), old_column->type->getName(), new_column->type->getName(), key_name,
+                expression->formatForErrorMessage());
+        }
+    }
+}
+
 /// All columns on which the data of the projection depends. With `SELECT *` these are all columns of the table.
 ReadColumns getReadColumns(const ProjectionDescription & projection, const ColumnsDescription & columns)
 {
@@ -291,6 +325,9 @@ void checkAlterOfDerivedData(
                         backQuote(name), column.type->getName(), backQuote(index.name), way_out);
         }
     }
+
+    checkTypesOfKey(old_metadata.getPartitionKey(), "partition key", /*is_partition_key=*/ true, changed, old_metadata, new_metadata);
+    checkTypesOfKey(old_metadata.getSortingKey(), "sorting key", /*is_partition_key=*/ false, changed, old_metadata, new_metadata);
 
     /// The rows of a part are sorted by the values that the columns had when it was written. A column that was added to the sorting key later
     /// is missing in older parts, and all of its values there are the default of the type.
