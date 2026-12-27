@@ -177,7 +177,7 @@ void SharedMergeTreeCleaner::onEntry(const SharedMergeTree::LogEntry & entry, In
         std::lock_guard lock(mutex);
         setDue();
         must_check_ranges |= !entry.void_ranges.empty();
-        must_check_references |= !entry.closed.empty();
+        must_check_references |= entry.closed.has_value();
         /// If memory is short, the next round reads them from Keeper.
         const bool was_complete = std::exchange(is_complete, false);
         for (const auto & hash : entry.tokens)
