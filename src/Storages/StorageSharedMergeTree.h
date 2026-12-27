@@ -222,6 +222,8 @@ private:
     /// server still writes another part to the directory.
     SharedMergeTreePartAttemptPtr tryStartPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
     SharedMergeTreePartAttemptPtr startPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
+    /// Gives the directory an attempt of its own, which is never committed.
+    scope_guard claimTemporaryDataDirectory(const DiskPtr & disk, const String & directory) const override;
     /// For the log entry of a new part, see `SharedMergeTreePartAttempt::keepSmallFiles`. Counts the parts that get none, because the
     /// log is too long.
     UInt64 getMaxBytesOfSmallFiles() const;
@@ -230,6 +232,8 @@ private:
     /// replicas can merge the same parts, for example if the first one has lost its job. Then this server can have both results for
     /// a moment.
     static String getPartDirectory(const String & part_name, const String & uid);
+    /// Gives a part of a single block, whose commit is about to be sent, its number and its name.
+    static void setBlockNumber(IMergeTreeDataPart & part, Int64 block_number);
     /// Gives a part that this server has written its final directory.
     static void moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid);
     /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
@@ -250,7 +254,8 @@ private:
     using CheckCancelled = SharedMergeTreePartsUpdater::CheckCancelled;
 
     /// What a merge in one partition can be selected from. All of it was read in the session of `joined`, see section 9 of
-    /// `ARCHITECTURE.md` for the order.
+    /// `ARCHITECTURE.md` for the order. `in_schedule_pool` says that this is a task of the background schedule pool, which must not wait
+    /// for another task.
     struct MergeCandidates
     {
         SharedMergeTreeSession::JoinedPtr joined;
@@ -259,7 +264,8 @@ private:
         StorageMetadataPtr metadata_snapshot;
     };
     MergeCandidates readMergeCandidates(
-        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled) const;
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
+        bool in_schedule_pool) const;
     /// Returns nothing if the partition has changed after the candidates were read.
     std::unique_ptr<SharedMergeTreeJobs::Assignment> tryAssign(
         const MergeCandidates & candidates, const String & partition_id, const SharedMergeTree::Job & job) const;
@@ -269,7 +275,7 @@ private:
     /// partition at the same moment. Then the parts have to be selected again.
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectMerge(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
-        const CheckCancelled & check_cancelled);
+        const CheckCancelled & check_cancelled, bool in_schedule_pool);
     /// What `OPTIMIZE` asks for.
     struct OptimizeOptions
     {
