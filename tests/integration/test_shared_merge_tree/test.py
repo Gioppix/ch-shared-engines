@@ -407,7 +407,9 @@ def test_objects_of_dropped_tables_are_deleted():
         assert node.query(query).strip() == expected
 
     def write_config(node, seconds):
-        node.exec_in_container(["bash", "-c", f"echo '<clickhouse><{setting}>{seconds}</{setting}></clickhouse>' > {config}"])
+        # The other setting counts after a restart, for the table that the server was dropping.
+        delay = "<database_atomic_delay_before_drop_table_sec>0</database_atomic_delay_before_drop_table_sec>"
+        node.exec_in_container(["bash", "-c", f"echo '<clickhouse><{setting}>{seconds}</{setting}>{delay}</clickhouse>' > {config}"])
 
     def reload_config(node, seconds):
         node.query("SYSTEM RELOAD CONFIG")
