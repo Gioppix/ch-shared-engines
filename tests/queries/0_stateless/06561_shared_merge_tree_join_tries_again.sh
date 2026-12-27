@@ -103,7 +103,8 @@ wait_for_failures 3
 epoch=$(get_epoch)
 sign="SELECT version FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'alive'"
 last_sign=$(sql "$sign")
-wait_for "SELECT ($sign) > $last_sign"
+# Without the node, the epoch was closed.
+wait_for "SELECT ifNull(($sign) > $last_sign, 1)"
 [[ $(get_epoch) == "$epoch" ]] || echo "it has joined again"
 sql "SYSTEM DISABLE FAILPOINT smt_load_parts_fail"
 wait_for_join
