@@ -7,8 +7,8 @@
 #include <IO/WriteHelpers.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/Exception.h>
+#include <Common/Hex.h>
 #include <Common/logger_useful.h>
-#include <base/hex.h>
 
 #include "config.h"
 
