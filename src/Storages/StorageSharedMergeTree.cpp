@@ -516,7 +516,8 @@ void StorageSharedMergeTree::restoreReplica()
     if (const auto table = session->restore(getCheckCancelled()))
         LOG_INFO(log, "SYSTEM RESTORE REPLICA has joined the table {} at {}, created at {}, with {} parts and {} rows",
             table->incarnation, zookeeper_info.path, DateLUT::serverTimezoneInstance().timeToString(table->created_ms / 1000),
-            getActivePartsCount(), getTotalActiveSizeInRows());
+            /// Also the ones that are not opened yet, which is all of them now.
+            updater->getSnapshot().parts.size(), updater->getTotals().rows);
 }
 
 void StorageSharedMergeTree::checkTableCanBeRenamed(const StorageID & new_name) const
