@@ -303,6 +303,15 @@ template <> struct Codec<ClosedEpoch>
     }
 };
 
+template <> struct Codec<Replaced>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.field("generation", r.generation);
+        require(r.generation != 0, "generation");
+    }
+};
+
 template <> struct Codec<Position>
 {
     void operator()(auto & io, auto & r) const
@@ -411,6 +420,7 @@ INSTANTIATE_SHARED_MERGE_TREE_RECORD(RegistryEntry);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(TableObject);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Format);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Recovery);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(Replaced);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Epoch);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Replica);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Active);

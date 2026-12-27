@@ -29,6 +29,16 @@ struct GenerationStart
     bool operator==(const GenerationStart &) const = default;
 };
 
+/// In `recovery_index`, the name is the incarnation.
+struct RecoveryIndexEntry
+{
+    /// In Keeper.
+    String table_path;
+    Extensions extensions;
+
+    bool operator==(const RecoveryIndexEntry &) const = default;
+};
+
 /// `end`: how an incarnation ended.
 struct IncarnationEnd
 {
@@ -75,6 +85,11 @@ struct StateName
     bool operator==(const StateName &) const = default;
 };
 
+/// Of the directory in `recovery_index` that has an object for each table that has ever had this path in Keeper.
+String getRecoveryIndexName(const String & table_path);
+/// The object has the records of the parts with this segment in the state. The name says which state it belongs to, so nobody has to know
+/// the state to see that the segment is not needed any more.
+String getSegmentName(const StateName & state, UInt64 number);
 /// The entries of the log after `from`.
 String getDeltaName(UInt64 generation, Int64 from);
 String getGenerationEndName(UInt64 generation);

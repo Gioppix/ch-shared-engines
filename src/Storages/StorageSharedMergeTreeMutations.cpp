@@ -14,6 +14,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/ReadColumns.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Common/Exception.h>
 #include <Common/ErrorCodes.h>
 #include <Common/FailPoint.h>
@@ -384,6 +385,8 @@ Int64 StorageSharedMergeTree::commitMutation(
                             "The mutation was not created, because Keeper has refused it at the path {}, but the log has no newer structure than "
                             "the version {}", refused.path, checked_version);
                     break;
+                case Refused::Reason::Replaced:
+                    recovery->throwReplaced();
                 case Refused::Reason::Epoch:
                     updater->handleClosedEpoch(*joined);
                     throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
@@ -395,7 +398,7 @@ Int64 StorageSharedMergeTree::commitMutation(
         }
         if (sequence)
         {
-            updater->acknowledge(*sequence, entry.id);
+            updater->acknowledge(*sequence, entry.id, SharedMergeTreePartsUpdater::Durability::Keeper);
             LOG_INFO(log, "Created the mutation {} with the log entry {}, block numbers: {}",
                 mutation.znode_name, *sequence, mutation.getBlockNumbersForLogs());
             return *sequence;
@@ -429,6 +432,7 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
 
     const auto entry = commitMutation(mutation, /*schema=*/ nullptr, /*only_version=*/ {}, /*wait_for_mutations=*/ {}, query_context, check_cancelled);
     updater->waitForEntry(entry, check_cancelled);
+    waitForRecovery(entry);
     waitForDoneMutation(mutation.znode_name, query_context->getSettingsRef()[Setting::mutations_sync], check_cancelled);
 }
 
@@ -860,6 +864,8 @@ bool StorageSharedMergeTree::forgetMutations(const Strings & ids, const CheckCan
             /// Another replica was faster.
             if (refused.extra_index && refused.code == Coordination::Error::ZNONODE)
                 return false;
+            if (refused.reason == Refused::Reason::Replaced)
+                recovery->throwReplaced();
             if (refused.reason == Refused::Reason::Epoch)
                 updater->handleClosedEpoch(*joined);
             throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The mutations {} were not removed, because Keeper has refused it at the path {}: {}",
@@ -869,7 +875,7 @@ bool StorageSharedMergeTree::forgetMutations(const Strings & ids, const CheckCan
             continue;
 
         /// When it is applied, every replica stops its running jobs of these mutations.
-        updater->acknowledge(*sequence, entry.id);
+        updater->acknowledge(*sequence, entry.id, SharedMergeTreePartsUpdater::Durability::Keeper);
         updater->waitForEntry(*sequence, check_cancelled);
         LOG_INFO(log, "Removed the mutations {} with the log entry {}", fmt::join(ids, ", "), *sequence);
         return true;
@@ -896,7 +902,10 @@ CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id
                     "The mutation {} belongs to an ALTER and has not reached the part {} yet. Without it, the values of dropped or renamed "
                     "columns of the part would be lost or come back. Wait until it is done, or detach the part with DETACH PART if the mutation fails each time",
                     mutation_id, part.record->name);
-    return forgetMutations({mutation_id}, check_cancelled) ? CancellationCode::CancelSent : CancellationCode::NotFound;
+    const bool was_there = forgetMutations({mutation_id}, check_cancelled);
+    /// Also if it was gone, because an earlier statement can have removed it without being confirmed.
+    waitForRecovery(updater->getPosition());
+    return was_there ? CancellationCode::CancelSent : CancellationCode::NotFound;
 }
 
 bool StorageSharedMergeTree::forgetDoneMutations()

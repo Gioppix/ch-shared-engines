@@ -1,0 +1,19 @@
+-- two tables cannot be recovered to the same moment, so no partition moves
+one of them can be recovered from the object storage
+one of them can be recovered from the object storage
+one of them can be recovered from the object storage
+50	0	20
+-- copies from another table
+60	20
+-- detached parts
+51	1
+-- a statement is cancelled after its commit, before the object storage has the entry: its new parts stay
+QUERY_WAS_CANCELLED
+but the object storage does not have it yet
+QUERY_WAS_CANCELLED
+but the object storage does not have it yet
+QUERY_WAS_CANCELLED
+but the object storage does not have it yet
+do not attach them again: 11
+25	1700
+25	1700

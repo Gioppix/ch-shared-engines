@@ -6,6 +6,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/Exception.h>
@@ -384,6 +385,7 @@ bool SharedMergeTreeCleaner::closeLostEpochs(const Joined & current)
         close.replica = storage.zookeeper_info.replica_name;
         close.created = time(nullptr);
         close.closed = epoch.epoch;
+        storage.recovery->lookBeforeCommit();
         bool is_closed = false;
         if (!tryWrite(current, [&]
             {
@@ -656,6 +658,7 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(const Join
 {
     const auto pace = getPace();
     const auto & marker = current.table->getMarker();
+    storage.recovery->lookBeforeDeletion(current);
     StoredObjects objects;
     /// The object with the highest number can be the manifest, which names all others of its part. So it goes when they are gone.
     StoredObjects last_objects;
@@ -697,6 +700,7 @@ void SharedMergeTreeCleaner::appendEmptyEntry(const Joined & current, Int64 newe
     entry.resolved = current.attempts->getResolved();
     entry.replica = storage.zookeeper_info.replica_name;
     entry.created = time(nullptr);
+    storage.recovery->lookBeforeCommit();
     tryWrite(current, [&]
     {
         current.table->appendEmptyEntry(*current.keeper, current.epoch, entry, newest_entry);

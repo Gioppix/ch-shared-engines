@@ -27,7 +27,7 @@ struct Delta
     Extensions extensions;
 };
 
-/// `segment-<id>`: the records of parts. They are all that is left of them after a loss of Keeper.
+/// `segment-<generation>-<position>-<id>-<number>`, with the generation, the position and the id of the state that it belongs to: the records of parts. They are all that is left of them after a loss of Keeper.
 struct Segment
 {
     VectorWithMemoryTracking<AddedPart> parts;
@@ -52,7 +52,7 @@ struct TableState
     {
         String name;
         String uid;
-        /// The index in `segments`.
+        /// The number in the name of the segment.
         UInt64 segment = no_segment;
     };
 
@@ -91,7 +91,8 @@ struct TableState
 
     VectorWithMemoryTracking<Mutation> mutations;
     VectorWithMemoryTracking<Partition> partitions;
-    VectorWithMemoryTracking<String> segments;
+    /// How many there are. No other state uses them.
+    UInt64 segments = 0;
     VectorWithMemoryTracking<Part> parts;
     VectorWithMemoryTracking<Part> detached;
     /// In the order of the log.

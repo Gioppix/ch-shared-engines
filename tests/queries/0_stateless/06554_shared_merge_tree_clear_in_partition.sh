@@ -22,7 +22,7 @@ function create()
 {
     for i in 1 2; do
         sql "CREATE TABLE $1_$i (p UInt64, k UInt64, c UInt64 DEFAULT 7, d UInt64, INDEX i c TYPE minmax) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/$1', '$i')
-            PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
+            PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'${2:-}"
     done
     sql "INSERT INTO $1_1 (p, k, c) SELECT 1 + number % 2, number, number + 1 FROM numbers(10)"
 }
@@ -57,18 +57,21 @@ sql "OPTIMIZE TABLE killed_1 FINAL"
 sql "SELECT p, count(), sum(c) FROM killed_2 GROUP BY p ORDER BY p"
 
 number=0
-for next in "UPDATE c = c + 100 WHERE 1" "UPDATE d = c WHERE c < 100" "DELETE WHERE c = 7"; do
-    echo "-- $next"
-    table="next_$((++number))"
-    create "$table"
-    for i in 1 2; do sql "SYSTEM STOP MERGES ${table}_$i"; done
-    sql "ALTER TABLE ${table}_1 CLEAR COLUMN c IN PARTITION 1 SETTINGS alter_sync = 0"
-    sql "SELECT 'cleared', p, count(), sum(c), countIf(c = 7) FROM ${table}_1 WHERE c IN (3, 7, 8) GROUP BY p ORDER BY p"
-    sql "ALTER TABLE ${table}_1 $next SETTINGS mutations_sync = 0"
-    sql "SELECT 'on the fly', p, count(), sum(c), sum(d) FROM ${table}_1 GROUP BY p ORDER BY p SETTINGS apply_mutations_on_fly = 1"
-    for i in 1 2; do sql "SYSTEM START MERGES ${table}_$i"; done
-    sql "ALTER TABLE ${table}_1 DELETE WHERE 0"
-    sql "SELECT 'done', p, count(), sum(c), sum(d) FROM ${table}_2 GROUP BY p ORDER BY p"
+wide=", min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0"
+for layout in "" "$wide"; do
+    for next in "UPDATE c = c + 100 WHERE 1" "UPDATE d = c WHERE c < 100" "DELETE WHERE c = 7"; do
+        echo "-- $next"
+        table="next_$((++number))"
+        create "$table" "$layout"
+        for i in 1 2; do sql "SYSTEM STOP MERGES ${table}_$i"; done
+        sql "ALTER TABLE ${table}_1 CLEAR COLUMN c IN PARTITION 1 SETTINGS alter_sync = 0"
+        sql "SELECT 'cleared', p, count(), sum(c), countIf(c = 7) FROM ${table}_1 WHERE c IN (3, 7, 8) GROUP BY p ORDER BY p"
+        sql "ALTER TABLE ${table}_1 $next SETTINGS mutations_sync = 0"
+        sql "SELECT 'on the fly', p, count(), sum(c), sum(d) FROM ${table}_1 GROUP BY p ORDER BY p SETTINGS apply_mutations_on_fly = 1"
+        for i in 1 2; do sql "SYSTEM START MERGES ${table}_$i"; done
+        sql "ALTER TABLE ${table}_1 DELETE WHERE 0"
+        sql "SELECT 'done', p, count(), sum(c), sum(d) FROM ${table}_2 GROUP BY p ORDER BY p"
+    done
 done
 
 echo "-- MATERIALIZE INDEX i"
