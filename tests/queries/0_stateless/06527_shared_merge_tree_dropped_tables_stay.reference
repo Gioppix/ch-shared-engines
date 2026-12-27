@@ -1,0 +1,13 @@
+1	1
+-- too early
+1	1
+deleting objects	
+-- another server has the lease of this table, and another table was in another bucket
+1
+1	1
+1
+0
+1	deleting objects	
+-- the other server has gone
+0	0
+0
