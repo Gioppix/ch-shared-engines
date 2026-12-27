@@ -121,7 +121,6 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsLightweightMutationProjectionMode lightweight_mutation_projection_mode;
     extern const MergeTreeSettingsUInt64 packed_skip_index_max_bytes;
     extern const MergeTreeSettingsBool materialize_ttl_recalculate_only;
-    extern const MergeTreeSettingsBool persist_ttl_merge_times;
     extern const MergeTreeSettingsBool compute_exact_num_defaults_for_sparse_columns;
     extern const MergeTreeSettingsFloat ratio_of_defaults_for_sparse_serialization;
     extern const MergeTreeSettingsBool ttl_only_drop_parts;
@@ -5965,7 +5964,7 @@ bool MutateTask::prepare()
 
     /// As a merge does, drop the stored TTL applied times without the setting, but only if `ttl.txt` is written again.
     /// A hardlinked `ttl.txt` keeps them, so the part in memory must keep them too.
-    if (!(*data_settings)[MergeTreeSetting::persist_ttl_merge_times] && (rewrites_all_columns || ctx->execute_ttl_type != ExecuteTTLType::NONE))
+    if (!ctx->data->persistsTTLMergeTimes(*data_settings) && (rewrites_all_columns || ctx->execute_ttl_type != ExecuteTTLType::NONE))
     {
         ctx->new_data_part->ttl_infos.delete_ttl_applied_at = 0;
         ctx->new_data_part->ttl_infos.group_by_ttl_applied_at = 0;

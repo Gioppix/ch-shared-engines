@@ -1,0 +1,70 @@
+#pragma once
+
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
+#include <IO/ReadSettings.h>
+#include <IO/WriteSettings.h>
+#include <Storages/SharedMergeTree/Records.h>
+#include <Common/Logger_fwd.h>
+
+#include <optional>
+
+
+namespace DB
+{
+
+/// The objects of one incarnation below `recovery/<incarnation>/`, or of one root below `recovery_cross/<root id>/`, that are written once.
+///
+/// Every question that two sides could answer differently is decided by one such object. Whoever writes it first has decided, and nobody
+/// takes that back. So the answer is always what the object contains, never whether the own request has succeeded: its reply can be
+/// lost, or another process has written the same.
+class SharedMergeTreeRecoveryObjects
+{
+public:
+    /// `directory` is a complete key prefix that ends with a slash.
+    SharedMergeTreeRecoveryObjects(ObjectStoragePtr storage_, String directory_, const ReadSettings & read_settings_, const WriteSettings & write_settings_);
+
+    /// Returns what the object contains from now on: the own record, or the one of whoever was faster. After an exception nothing is
+    /// known, also not that the object will never appear. The same call can be repeated.
+    template <typename T>
+    T writeOnce(const String & name, const T & record) const
+    {
+        return SharedMergeTree::parseRecord<T>(writeContentOnce(name, SharedMergeTree::serializeRecord(record)));
+    }
+
+    /// For an object that decides nothing by itself, because nobody else can have its name.
+    template <typename T>
+    void write(const String & name, const T & record) const
+    {
+        writeContent(name, SharedMergeTree::serializeRecord(record));
+    }
+
+    template <typename T>
+    std::optional<T> tryRead(const String & name) const
+    {
+        const auto content = tryReadContent(name);
+        return content ? std::make_optional(SharedMergeTree::parseRecord<T>(*content)) : std::nullopt;
+    }
+
+    /// The names of all objects, in no particular order. More than one request can be needed, and what changes meanwhile can be missing.
+    VectorWithMemoryTracking<String> list() const;
+
+    /// Some services that are compatible with S3 ignore the condition of a write, and then two sides could both have decided. Throws if
+    /// this one does. It cannot find a service that checks the condition, but not atomically with the write. Has to be called before the
+    /// first object is written that decides something. The object `scratch-<id>` can stay behind.
+    void checkConditionalWrites() const;
+
+private:
+    void writeContent(const String & name, const String & content) const;
+    String writeContentOnce(const String & name, const String & content) const;
+    std::optional<String> tryReadContent(const String & name) const;
+    /// Throws if the object exists, but also after any other error.
+    void writeIfAbsent(const String & name, const String & content) const;
+
+    const ObjectStoragePtr storage;
+    const String directory;
+    const ReadSettings read_settings;
+    const WriteSettings write_settings;
+    const LoggerPtr log;
+};
+
+}
