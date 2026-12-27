@@ -718,7 +718,7 @@ The replica becomes readonly, but still answers ordinary queries from its last p
 **A closed epoch.** A replica watches its own `epochs/<e>`. When the node is gone, or when it applies a `close epoch` entry for itself, it stops answering queries at once and discards its state. What follows depends on `members/<replica>`:
 
 - It still names the own epoch: a cleaner closed it. The replica joins again.
-- It names another epoch, or does not exist: the name was taken or removed. The replica stays readonly, reports which server has the name, and does **not** join by itself. Otherwise two servers with one name would close each other forever.
+- It names another epoch, or does not exist: the name was taken or removed. The replica stays readonly, reports which server has the name, and does **not** join by itself. Otherwise two servers with one name would close each other forever. If the name was removed, an operator can let it join again with `SYSTEM RESTORE REPLICA`.
 
 **Before it knows.** Between the closing of its epoch and the moment in which the replica learns of it, an ordinary query can still be answered from the last position. That is allowed, as for any replica that lags behind: the result is a state that the table once had, it contains all inserts that this replica has acknowledged, and it is complete or an exception, because a blob that was deleted meanwhile gives a 404 and never a wrong row (section 10). Three rules limit it:
 
