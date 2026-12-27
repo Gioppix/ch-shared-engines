@@ -188,6 +188,19 @@ SharedMergeTreeKeeper::ReplicaStatuses SharedMergeTreeKeeper::readReplicas(zkuti
     return result;
 }
 
+std::optional<LastCleaning> SharedMergeTreeKeeper::readLastCleaning(zkutil::ZooKeeper & keeper) const
+{
+    const auto path = lastCleaningPath();
+    String data;
+    if (!keeper.tryGet(path, data))
+        return {};
+    String exception;
+    auto record = tryParseRecord<LastCleaning>(data, path, exception);
+    if (!record)
+        record.emplace().error = std::move(exception);
+    return record;
+}
+
 std::optional<Int64> SharedMergeTreeKeeper::findLogHead(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, Int64 position) const
 {
     /// Usually the first request is the only one, because the replica has applied everything.

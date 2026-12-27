@@ -31,6 +31,7 @@
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/PartitionCommands.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeGarbageReader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/CurrentThread.h>
@@ -84,6 +85,8 @@ namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsBool allow_remote_fs_zero_copy_replication;
     extern const MergeTreeSettingsBool leader_election;
+    extern const MergeTreeSettingsSeconds old_parts_lifetime;
+    extern const MergeTreeSettingsSeconds shared_merge_tree_dropped_parts_lifetime;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_bytes_of_small_files_in_log;
     extern const MergeTreeSettingsBool table_disk;
     extern const MergeTreeSettingsBool table_readonly;
@@ -607,6 +610,7 @@ StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() c
         /// The head comes last, so no position is above it.
         const Int64 position = updater->getPosition();
         res.replicas = joined->table->readReplicas(*joined->keeper, joined->epoch);
+        res.last_cleaning = joined->table->readLastCleaning(*joined->keeper);
         res.log_head = joined->table->findLogHead(*joined->keeper, joined->epoch, position);
     }
     catch (const Coordination::Exception & e)
@@ -629,6 +633,16 @@ StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() c
         status.epoch = res.local_epoch;
     }
     return res;
+}
+
+std::unique_ptr<SharedMergeTreeGarbageReader> StorageSharedMergeTree::getGarbageReader() const
+{
+    const auto settings = getSettings();
+    /// The same limit as in the cleaner, so that no sum overflows.
+    auto to_milliseconds = [](const auto & seconds) { return 1000 * std::min<Int64>(seconds.totalSeconds(), 100LL * 365 * 24 * 3600); };
+    return std::make_unique<SharedMergeTreeGarbageReader>(session->getJoined(), SharedMergeTreeGarbageReader::Lifetimes{
+        .parts = to_milliseconds((*settings)[MergeTreeSetting::old_parts_lifetime]),
+        .dropped_parts = to_milliseconds((*settings)[MergeTreeSetting::shared_merge_tree_dropped_parts_lifetime])});
 }
 
 StorageSharedMergeTree::RunningJobs StorageSharedMergeTree::getRunningJobs(const Strings & partition_ids) const
