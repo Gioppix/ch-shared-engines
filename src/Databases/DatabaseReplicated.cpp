@@ -852,6 +852,17 @@ void DatabaseReplicated::tryConnectToZooKeeperAndInitDatabase(LoadingStrictnessL
     }
 }
 
+bool DatabaseReplicated::isReplicaRegistered() const
+{
+    /// Then the queue of DDL queries was not started, whatever is in Keeper now.
+    if (is_probably_dropped)
+        return false;
+    String host_id;
+    if (!getZooKeeper()->tryGet(replica_path, host_id) || host_id == DROPPED_MARK)
+        return false;
+    return std::get<2>(parseHostID(host_id)) == db_uuid;
+}
+
 void DatabaseReplicated::initDatabaseReplica(const ZooKeeperPtr & current_zookeeper, LoadingStrictnessLevel mode)
 {
     bool is_create_query = mode == LoadingStrictnessLevel::CREATE || mode == LoadingStrictnessLevel::RESTORE;
