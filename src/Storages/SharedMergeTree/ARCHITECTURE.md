@@ -769,7 +769,7 @@ This works while at least one process remembers. If all servers were restarted t
 
 ### Who waits for whom
 
-**No task on a shared pool waits without a time limit for another task of the same pool.** Otherwise the pool stands still for ever as soon as as many tasks wait as it has threads (512 for the common schedule pool, much less on small servers), for example after a restart with many tables, and with it the background work of all engines (found by verify and impl-b, 2026-12-27).
+**No task on a shared pool waits without a time limit for another task of the same pool.** Otherwise the pool can stand still for ever, and with it the background work of all engines, for example after a restart with many tables (found by verify and impl-b, 2026-12-27). One type of task alone cannot do that in a pool of normal size: `background_schedule_pool_max_parallel_tasks_per_type_ratio` gives each type at most 80 % of the threads (409 of 512), so the others still apply the log. impl-b has measured this with 40 tables on 8 threads, without a standstill. **But two types that wait are enough at every size**, and a very small pool may need only one. The guard counts types and knows nothing about who waits for whom, so it does not replace the rule.
 
 So there are three levels, and waiting goes only downwards:
 
@@ -780,6 +780,7 @@ So there are three levels, and waiting goes only downwards:
 | Who waits | For what | Level | Limit |
 |---|---|---|---|
 | selection of merges and mutations, finished mutations | the head of the log | 2 for 1 | it applies the log in its own thread, and gives up after some seconds if somebody else holds the lock |
+| the task that deletes the directories of old parts | the threads that delete them | 2 for 2, other pool | none, and nobody waits for it on a thread |
 | sweep of orphans | the head of the log | 2 for 1 | one minute, then the sweep begins again later |
 | a merge or mutation that has lost its session | the session | 2 for 1 | as long as it ran itself, at most the cutoff, and at most half of the threads (section 9) |
 | an insert or a query of a view, a `Buffer` or a consumer | session, head or an entry, opened parts | 2 for 1 | the limits of the query. A query without `max_execution_time` has none, which is allowed only because level 1 never waits upwards |
