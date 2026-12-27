@@ -1057,6 +1057,19 @@ TEST_F(SharedMergeTreeCleaningTest, OrphanIsOnlyWhatNobodyCanOwn)
     }), ErrorCodes::TABLE_IS_READ_ONLY);
 }
 
+TEST_F(SharedMergeTreeCleaningTest, MergeWithoutRowsOwnsNothing)
+{
+    const auto part = insert(1);
+    /// No row was left, for example after a TTL. If the server is killed before it deletes what it has written for the new part, only
+    /// the `id` of the entry names the uid.
+    auto entry = makeEntry("merge", 'm');
+    entry.removed = {part};
+    append(entry);
+    closeEpoch(first);
+    const auto found = table.findOrphans(*zk, second.joined, {part.uid, entry.id}, [] { return SharedMergeTreeKeeper::UIDs{}; });
+    EXPECT_EQ(found.uids, SharedMergeTreeKeeper::UIDs{entry.id});
+}
+
 TEST_F(SharedMergeTreeCleaningTest, FeatureStopsSweep)
 {
     const auto uid = insert(1).uid;
