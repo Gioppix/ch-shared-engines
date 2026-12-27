@@ -133,6 +133,11 @@ bool SharedMergeTreeMergeTask::hasMutation(const String & id) const
     return selected.mutation && std::ranges::contains(selected.mutation->ids, id);
 }
 
+std::span<const String> SharedMergeTreeMergeTask::getMutationIDs() const
+{
+    return selected.mutation ? std::span<const String>(selected.mutation->ids) : std::span<const String>();
+}
+
 String SharedMergeTreeMergeTask::describe() const
 {
     return (selected.mutation ? "mutation into " : "merge into ") + selected.job.target;
@@ -325,6 +330,7 @@ void SharedMergeTreeMergeTask::commit()
     const auto entry = makeEntry();
     checkEntry(entry);
     FailPointInjection::pauseFailPoint(FailPoints::smt_merge_pause_before_commit);
+    auto uncount_affected_rows = mutate_task ? storage.countAffectedRows(mutate_task->getAffectedRows()) : scope_guard();
     max_wait_ms = std::clamp(watch.elapsedMilliseconds(), min_wait_limit_ms, max_wait_limit_ms);
     commit_watch.restart();
 
@@ -366,6 +372,7 @@ void SharedMergeTreeMergeTask::commit()
         storage.updater->acknowledge(*committed_entry, entry.id);
         selected.attempt->setCommitted();
         selected.ttl_merge_time.release();
+        uncount_affected_rows.release();
         if (selected.mutation)
             storage.onPartMutated(selected.mutation->ids, selected.job.inputs.front());
         LOG_DEBUG(storage.log, "{} {} parts into {} ({}) with the log entry {}{}", selected.mutation ? "Mutated" : "Merged",

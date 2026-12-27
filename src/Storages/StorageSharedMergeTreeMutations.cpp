@@ -2,6 +2,7 @@
 
 #include <Core/BackgroundSchedulePool.h>
 #include <Core/Settings.h>
+#include <IO/ReadHelpers.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/MutationsInterpreter.h>
 #include <Interpreters/ProcessList.h>
@@ -40,6 +41,7 @@ namespace FailPoints
 
 namespace MergeTreeSetting
 {
+    extern const MergeTreeSettingsBool count_affected_rows_in_mutations;
     extern const MergeTreeSettingsUInt64 finished_mutations_to_keep;
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
     extern const MergeTreeSettingsUInt64 replicated_max_mutations_in_one_entry;
@@ -409,12 +411,18 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
     if (!source)
         return {};
 
+    const bool count_affected_rows = (*settings)[MergeTreeSetting::count_affected_rows_in_mutations];
     auto commands = std::make_shared<MutationCommands>();
     res.mutation.emplace();
     for (const auto & entry : candidates.predicate->getMutations().getEntriesFor(source->info, *version))
     {
         res.mutation->ids.push_back(entry->znode_name);
-        commands->insert(commands->end(), entry->commands.begin(), entry->commands.end());
+        for (size_t i = 0; i < entry->commands.size(); ++i)
+        {
+            auto & command = commands->emplace_back(entry->commands[i]);
+            if (count_affected_rows)
+                command.command_identifier = MutationCommandIdentifier{parse<UInt64>(entry->znode_name), i};
+        }
         if (entry->isAlterMutation())
             res.mutation->alter_version = entry->alter_version;
     }
@@ -503,6 +511,34 @@ void StorageSharedMergeTree::onPartMutated(const Strings & ids, const String & p
         it->second.latest_fail_reason.clear();
         it->second.latest_fail_error_code_name.clear();
     }
+}
+
+scope_guard StorageSharedMergeTree::countAffectedRows(const AffectedRowsByMutationCommandsMap & affected_rows)
+{
+    if (affected_rows.empty())
+        return {};
+
+    const auto mutations = updater->getMutations();
+    std::lock_guard lock(mutation_statuses_mutex);
+    for (const auto & [id, entry] : mutations->getEntries())
+    {
+        const auto number = parse<UInt64>(id);
+        for (auto it = affected_rows.lower_bound({number, 0}); it != affected_rows.end() && it->first.mutation_number == number; ++it)
+        {
+            auto & counts = mutation_statuses[id].affected_rows_by_command;
+            counts.resize(entry->commands.size());
+            counts.at(it->first.command_index) += it->second;
+        }
+    }
+
+    return [this, affected_rows]
+    {
+        std::lock_guard uncount_lock(mutation_statuses_mutex);
+        for (auto & [id, status] : mutation_statuses)
+            for (size_t i = 0; i < status.affected_rows_by_command.size(); ++i)
+                if (const auto it = affected_rows.find({parse<UInt64>(id), i}); it != affected_rows.end())
+                    status.affected_rows_by_command[i] -= std::min(status.affected_rows_by_command[i], it->second);
+    };
 }
 
 bool StorageSharedMergeTree::forgetMutations(const Strings & ids, const CheckCancelled & check_cancelled)
@@ -604,11 +640,20 @@ bool StorageSharedMergeTree::forgetDoneMutations()
 std::vector<MergeTreeMutationStatus> StorageSharedMergeTree::getMutationsStatus() const
 {
     const auto snapshot = updater->getSnapshot();
+    MapWithMemoryTracking<String, Names> parts_in_progress;
+    {
+        std::lock_guard lock(merges_mutex);
+        for (const auto * merge : running_merges)
+            for (const auto & id : merge->getMutationIDs())
+                parts_in_progress[id].push_back(merge->getJob().inputs.front());
+    }
+
     std::vector<MergeTreeMutationStatus> result;
     std::lock_guard lock(mutation_statuses_mutex);
     for (const auto & [id, entry] : snapshot.mutations->getEntries())
     {
         MergeTreeMutationStatus status;
+        VectorWithMemoryTracking<UInt64> affected_rows(entry->commands.size());
         status.id = id;
         status.create_time = entry->create_time;
         status.block_numbers = entry->block_numbers;
@@ -620,16 +665,21 @@ std::vector<MergeTreeMutationStatus> StorageSharedMergeTree::getMutationsStatus(
             status.latest_fail_time = it->second.latest_fail_time;
             status.latest_fail_reason = it->second.latest_fail_reason;
             status.latest_fail_error_code_name = it->second.latest_fail_error_code_name;
+            std::ranges::copy(it->second.affected_rows_by_command, affected_rows.begin());
         }
+        /// Only the ones of this server. A part that was mutated already can still be in the list for a moment.
+        if (!status.is_done && parts_in_progress.contains(id))
+            status.parts_in_progress_names = parts_in_progress.at(id);
         if (!status.is_done)
             for (const auto & part : snapshot.parts)
                 if (const auto it = entry->block_numbers.find(part.info.getPartitionId());
                     it != entry->block_numbers.end() && part.info.getDataVersion() < it->second)
                     status.parts_to_do_names.push_back(part.record->name);
 
-        for (const auto & command : entry->commands)
+        for (size_t i = 0; i < entry->commands.size(); ++i)
         {
-            status.command = command.ast_text;
+            status.command = entry->commands[i].ast_text;
+            status.affected_rows = affected_rows[i];
             result.push_back(status);
         }
     }

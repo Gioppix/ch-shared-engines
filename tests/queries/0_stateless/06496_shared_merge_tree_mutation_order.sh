@@ -105,6 +105,9 @@ sql "INSERT INTO killed1 SELECT 1, 1, 1"
 sql "SYSTEM ENABLE FAILPOINT mt_mutate_task_pause_in_prepare"
 sql "ALTER TABLE killed1 UPDATE v = 5 WHERE 1 SETTINGS mutations_sync = 0"
 sql "SYSTEM WAIT FAILPOINT mt_mutate_task_pause_in_prepare PAUSE"
+# One of the replicas does it.
+sql "SELECT parts_in_progress_names FROM system.mutations
+    WHERE database = currentDatabase() AND startsWith(table, 'killed') AND notEmpty(parts_in_progress_names)"
 sql "KILL MUTATION WHERE database = currentDatabase() AND table = 'killed1' FORMAT Null"
 sql "SYSTEM DISABLE FAILPOINT mt_mutate_task_pause_in_prepare"
 sql "ALTER TABLE killed2 UPDATE v = v + 1 WHERE 1 SETTINGS mutations_sync = 2"

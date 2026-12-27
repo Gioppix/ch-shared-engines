@@ -212,6 +212,8 @@ private:
         time_t latest_fail_time = 0;
         String latest_fail_reason;
         String latest_fail_error_code_name;
+        /// Only in the parts that this server has mutated. Each part is mutated once, so the sum over the replicas is right.
+        VectorWithMemoryTracking<UInt64> affected_rows_by_command;
     };
     /// The partitions in which the commands can change something. The others of `view` get no block number.
     Strings getPartitionsToMutate(
@@ -237,6 +239,9 @@ private:
     /// For `system.mutations` and for the statements that wait. Called with an active exception.
     void onPartMutationFailed(const Strings & ids, const String & part_name) noexcept;
     void onPartMutated(const Strings & ids, const String & part_name) noexcept;
+    /// Counts the rows for `system.mutations` until the result is destroyed. Release it when the part is committed. A statement that
+    /// waits for the mutation can go on as soon as the log entry is applied, so the rows are counted before the commit.
+    [[nodiscard]] scope_guard countAffectedRows(const AffectedRowsByMutationCommandsMap & affected_rows);
 
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
@@ -354,7 +359,7 @@ private:
     MergeTreeDataWriter writer;
     MergeTreeDataMergerMutator merger_mutator;
 
-    std::mutex merges_mutex;
+    mutable std::mutex merges_mutex;
     std::condition_variable merge_ended;
     UnorderedSetWithMemoryTracking<SharedMergeTreeMergeTask *> running_merges;
     SharedMergeTreeMergeHints merge_hints;
