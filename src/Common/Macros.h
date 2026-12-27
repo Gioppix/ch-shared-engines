@@ -41,6 +41,8 @@ public:
         bool expand_for_database = false;
         std::optional<String> shard = {};
         std::optional<String> replica = {};
+        /// Otherwise macros with these names in the config are preferred to `shard` and `replica`.
+        bool prefer_given_shard_and_replica = false;
 
         /// Information about macro expansion
         size_t level = 0;

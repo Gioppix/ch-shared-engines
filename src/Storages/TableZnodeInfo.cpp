@@ -193,10 +193,11 @@ std::optional<String> recoverPrefixMintedFromDefaultReplicaPath(
 TableZnodeInfo TableZnodeInfo::resolve(
     const String & requested_path, const String & requested_replica_name,
     const StorageID & table_id, const ASTCreateQuery & query, LoadingStrictnessLevel mode,
-    const ContextPtr & context, bool validate_substitutions)
+    const ContextPtr & context, bool validate_substitutions, const std::optional<ReplicaMacros> & other_replica)
 {
     bool is_on_cluster = context->isDDLOrOnClusterInternal();
-    bool is_replicated_database = context->isDDLOrOnClusterInternal() &&
+    /// This server does not have to have the database of `other_replica`.
+    bool is_replicated_database = !other_replica && context->isDDLOrOnClusterInternal() &&
         DatabaseCatalog::instance().getDatabase(table_id.database_name)->getEngineName() == "Replicated";
 
     /// Allow implicit {uuid} macros only for zookeeper_path in ON CLUSTER queries
@@ -256,11 +257,21 @@ TableZnodeInfo TableZnodeInfo::resolve(
     /// to make possible copying metadata files between replicas.
     Macros::MacroExpansionInfo info;
     info.table_id = table_id;
-    if (is_replicated_database)
+    if (other_replica)
     {
-        auto database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
-        info.shard = getReplicatedDatabaseShardName(database);
-        info.replica = getReplicatedDatabaseReplicaName(database);
+        info.shard = other_replica->shard;
+        info.replica = other_replica->replica;
+        info.prefer_given_shard_and_replica = true;
+    }
+    else if (is_replicated_database || (expectsExistingState(mode) && table_id.hasDatabase()))
+    {
+        /// Also when the table is loaded. Otherwise a server without these macros in its config can create it, but not load it again.
+        auto database = DatabaseCatalog::instance().tryGetDatabase(table_id.database_name);
+        if (database && database->getEngineName() == "Replicated")
+        {
+            info.shard = getReplicatedDatabaseShardName(database);
+            info.replica = getReplicatedDatabaseReplicaName(database);
+        }
     }
     if (!allow_uuid_macro)
         info.table_id.uuid = UUIDHelpers::Nil;
