@@ -56,6 +56,10 @@ The column s has the type String
 0
 The sorting key of the table
 0
+The TTL of the table
+0
+The TTL of the table
+0
 RESTORED
 5
 1	10

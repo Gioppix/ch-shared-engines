@@ -112,12 +112,14 @@ function restore_as()
 {
     sql "CREATE TABLE $1 UUID '$(sql "SELECT generateUUIDv4()")' ($2) ENGINE = SharedMergeTree PARTITION BY k % 2 ORDER BY $3 SETTINGS storage_policy = 's3_cache', $merges"
     sql "RESTORE TABLE t_packed AS $1 FROM $(backup packed) SETTINGS allow_different_table_def = 1" |
-        grep -oE "RESTORED|has the column s, which the table|The column s has the type String|The sorting key of the table" | head -1
+        grep -oE "RESTORED|has the column s, which the table|The column s has the type String|The sorting key of the table|The TTL of the table" | head -1
     sql "SELECT count() FROM $1"
 }
 restore_as d_missing "k UInt64" k
 restore_as d_type "k UInt64, s LowCardinality(String)" k
 restore_as d_order "k UInt64, s String" "(k, s)"
+restore_as d_ttl "k UInt64, s String" "k TTL toDateTime(k) + INTERVAL 1 DAY"
+restore_as d_column_ttl "k UInt64, s String TTL toDateTime(k) + INTERVAL 1 DAY" k
 restore_as d_more "k UInt64, s String, n UInt64 DEFAULT k * 10" k
 sql "SELECT k, n FROM d_more ORDER BY k"
 # The index and the projection have the same names, but other expressions. With the files of the backup the rows would be wrong.

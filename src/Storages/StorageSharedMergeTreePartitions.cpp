@@ -15,6 +15,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
+#include <Parsers/ASTColumnDeclaration.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTPartition.h>
@@ -1109,6 +1110,32 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
     const auto get = [](const IAST * ast) { return ast ? ast->clone() : nullptr; };
     check_key("partition", get(definition->partition_by), metadata_snapshot->getPartitionKey());
     check_key("sorting", get(definition->order_by ? definition->order_by : definition->primary_key), metadata_snapshot->getSortingKey());
+
+    /// A part has the bounds of its times, calculated by the TTL in the backup. With another one, a merge would delete rows too early.
+    const auto collect_ttls = [](const ASTPtr & table_ttl, const auto & column_ttls)
+    {
+        Strings res;
+        if (table_ttl)
+            res.push_back("TTL " + table_ttl->formatWithSecretsOneLine());
+        for (const auto & [name, ttl] : column_ttls)
+            res.push_back(fmt::format("{} TTL {}", backQuoteIfNeed(name), ttl->formatWithSecretsOneLine()));
+        return fmt::format("{}", fmt::join(res, ", "));
+    };
+    MapWithMemoryTracking<String, ASTPtr> ttls_in_backup;
+    if (const auto * columns = query->as<ASTCreateQuery>()->columns_list; columns && columns->columns)
+        for (const auto & child : columns->columns->children)
+            if (const auto * column = child->as<ASTColumnDeclaration>(); column && column->getTTL())
+                ttls_in_backup.emplace(column->name, column->getTTL());
+    MapWithMemoryTracking<String, ASTPtr> ttls;
+    for (const auto & column : metadata_snapshot->getColumns())
+        if (column.ttl)
+            ttls.emplace(column.name, column.ttl);
+    const auto in_backup = collect_ttls(get(definition->ttl_table), ttls_in_backup);
+    const auto expected = collect_ttls(metadata_snapshot->getTableTTLs().definition_ast, ttls);
+    if (in_backup != expected)
+        throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "The TTL of the table {} is ({}), but in the backup it is ({}). Restore the table with "
+            "the TTL of the backup, and change it afterwards with ALTER TABLE", getStorageID().getNameForLogs(), expected, in_backup);
+
     /// `FINAL` takes a part with a level as merged by the rules of this table. An index, a projection or a statistic of the same name can
     /// have another expression, and nothing in the part shows that. Queries would leave out rows.
     return {.keep_level = merging_params.mode == MergingParams::Ordinary, .keep_calculated_files = false};

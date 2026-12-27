@@ -547,6 +547,8 @@ Copies inside one object storage service need no data to go through the server. 
 
 **A backup of another engine can have unfinished mutations.** These engines store the mutations that some part has not applied yet, but no `RESTORE` runs them, not even their own. An acknowledged `DELETE` would be lost, and so would the values of a renamed column. So `RESTORE` refuses every such mutation before it writes anything, except `MATERIALIZE INDEX`, `PROJECTION`, `STATISTICS` and `TTL`, the matching `DROP` commands and `REWRITE PARTS`, which change no values. The message has the text of all others in their order. The way out is to restore into a `MergeTree` table, run these statements there again, wait until they are done, and use `ATTACH PARTITION FROM`.
 
+**With another TTL, a part cannot be restored.** `ttl.txt` has the bounds that were calculated by the TTL in the backup, and a merge would delete rows by them (found by the orchestrator). So `RESTORE` compares the TTL of the table and of each column if the definitions differ, and refuses. When a part of our engine can say by which TTL its bounds were calculated (`ttl hash`), it can be restored without one instead.
+
 **A `RESTORE` that is killed** leaves the objects of every part that it has uploaded and not attached. If these are more than `shared_merge_tree_max_orphaned_parts_in_sweep`, the sweep deletes none of them and names that setting (section 10). The documentation of `RESTORE` says so.
 
 **`FREEZE`** is rejected at first. Later it creates `refs` whose referrer is the frozen copy. These references must not carry the incarnation of the table, or `DROP TABLE` would release them and delete the frozen copy.
