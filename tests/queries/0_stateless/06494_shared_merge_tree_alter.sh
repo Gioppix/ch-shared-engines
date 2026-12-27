@@ -124,3 +124,6 @@ sql "SELECT groupArray(toUInt32(extract(value, 'metadata version: (\\d+)'))) FRO
 sql "SELECT version FROM system.zookeeper WHERE path = '$path/i' AND name = 'metadata'"
 sql "CHECK TABLE t2 SETTINGS check_query_single_value_result = 1"
 sql "CHECK TABLE i2 SETTINGS check_query_single_value_result = 1"
+
+# The tables stay. A merge or a mutation in the background would stop at the failpoint of a later test.
+for table in $(sql "SELECT name FROM system.tables WHERE database = currentDatabase()"); do sql "SYSTEM STOP MERGES $table"; done

@@ -158,3 +158,6 @@ wait_for "SELECT count() = 0 $(mutations_of query1)"
 sql "SYSTEM DISABLE FAILPOINT smt_snapshot_pause_after_parts"
 wait
 cat "$out"
+
+# The tables stay. A merge or a mutation in the background would stop at the failpoint of a later test.
+for table in $(sql "SELECT name FROM system.tables WHERE database = currentDatabase()"); do sql "SYSTEM STOP MERGES $table"; done
