@@ -415,9 +415,32 @@ public:
     VoidRangeCleaning removeVoidRanges(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const std::function<void()> & check_cancelled = {}) const;
 
-    /// Writes how a round of cleaning has ended, with an empty `error` if it had none.
+    struct Sweep
+    {
+        /// When it began, by the clock of Keeper in seconds. What was written later is the matter of the next one.
+        Int64 started = 0;
+        /// Why it has deleted nothing.
+        String error;
+    };
+
+    /// Writes how a round of cleaning has ended, with an empty `error` if it had none. Keeps the result of the last sweep if there
+    /// is no new one.
     void writeLastCleaning(
-        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & replica, Int64 now, std::string_view error) const;
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & replica, Int64 now, std::string_view error,
+        const std::optional<Sweep> & sweep = {}) const;
+
+    struct SweepTimes
+    {
+        /// Of the last sweep, if there was one.
+        std::optional<Int64> swept;
+        /// It has found too much and deleted nothing.
+        bool has_error = false;
+        /// When somebody has written to the table or discarded something for the last time. Both by the clock of Keeper, in seconds.
+        Int64 last_change = 0;
+        /// Then `findOrphans` refuses the table.
+        bool has_features = false;
+    };
+    SweepTimes readSweepTimes(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
     /// What a statement needs to know that takes rows out of a partition.
     struct PartitionView
@@ -575,6 +598,23 @@ public:
     /// Moves the proofs that epochs were closed from their own nodes into one list, if there are many. No proof is ever lost.
     /// A write that grows.
     CompactResult compactClosedEpochs(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
+    using UIDs = UnorderedSetWithMemoryTracking<String>;
+
+    struct Orphans
+    {
+        /// No record names them, and none ever will. Only the session that has found them may delete their objects.
+        UIDs uids;
+        /// Keeper has neither the epoch of these uids nor the proof that it was closed, so it has lost writes. Nobody may delete them.
+        UIDs unknown;
+        Int64 session_id = 0;
+    };
+
+    /// Which of the uids belong to nobody. Their objects must have been listed before the call. `get_live` applies the log to its
+    /// head in the same session and returns the uids of all live parts. Throws if anything contradicts the result, for example
+    /// a reference to a part without a record.
+    Orphans findOrphans(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const UIDs & candidates, const std::function<UIDs()> & get_live) const;
 
     /// What Keeper shows about one replica.
     struct ReplicaStatus
