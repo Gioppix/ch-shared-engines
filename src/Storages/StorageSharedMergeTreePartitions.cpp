@@ -816,7 +816,8 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
 
 bool StorageSharedMergeTree::tryMovePartition(
     const JoinedPtr & joined, StorageSharedMergeTree & source, const JoinedPtr & source_joined, const String & partition_id,
-    Int32 metadata_version, const String & command, CopiedParts & copies, PartitionStatement & statement, const ContextPtr & query_context)
+    const StorageMetadataPtr & metadata_snapshot, const StorageMetadataPtr & source_metadata_snapshot, const String & command,
+    CopiedParts & copies, PartitionStatement & statement, const ContextPtr & query_context)
 {
     const auto client = std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper);
     const auto & table = *joined->table;
@@ -849,7 +850,6 @@ bool StorageSharedMergeTree::tryMovePartition(
         for (const auto & part : parts)
             data_parts.push_back(part.part);
         source.assertNoPatchesForParts(data_parts, /*patches=*/ {}, command);
-        const auto source_metadata_snapshot = source.getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
         source.assertNoUnappliedMetadataMutationsForParts(data_parts, source_metadata_snapshot, command);
         checkCanCopy(data_parts, command);
 
@@ -862,7 +862,7 @@ bool StorageSharedMergeTree::tryMovePartition(
             {
                 check_cancelled();
                 const MergeTreePartInfo info(partition_id, 0, 0, getLevelForAdoptedPart(source, parts[i].info.level));
-                auto new_copy = copyPart(joined, parts[i].part, info, metadata_version, query_context);
+                auto new_copy = copyPart(joined, parts[i].part, info, metadata_snapshot->getMetadataVersion(), query_context);
                 new_copy.source_uid = uid;
                 copies.push_back(std::move(new_copy));
                 copy = std::prev(copies.end());
@@ -909,14 +909,16 @@ bool StorageSharedMergeTree::tryMovePartition(
         statement.addCopies(*commit, copies, in);
         FailPointInjection::pauseFailPoint(FailPoints::smt_move_partition_pause_before_commit);
 
-        PartitionStatement::Source other{source, *source_joined, {std::move(drop), std::move(out), source.pinFloorForMove(), views}, checks};
+        PartitionStatement::Source other{
+            source, *source_joined,
+            {std::move(drop), std::move(out), source.pinFloorForMove(), views, source_metadata_snapshot->getMetadataVersion()}, checks};
         const auto refused = statement.sendCopies(*joined, commit, in, /*views=*/ {}, copies, &other);
         if (!refused)
             return true;
         drop = std::move(other.commit.commit);
         /// After a merge in the source, or if a drop in this table has taken the new block numbers away.
         const auto expected = refused->is_in_source ? Refused::Reason::MissingInput : Refused::Reason::Fence;
-        if (refused->reason != expected || refused->code == Coordination::Error::ZSESSIONEXPIRED)
+        if (refused->reason != expected)
             return false;
     }
 }
@@ -985,7 +987,7 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
         try
         {
             return tryMovePartition(
-                joined, source, source_joined, partition_id, metadata_snapshot->getMetadataVersion(), command, copies, statement, query_context);
+                joined, source, source_joined, partition_id, metadata_snapshot, source_metadata_snapshot, command, copies, statement, query_context);
         }
         catch (const Exception & e)
         {

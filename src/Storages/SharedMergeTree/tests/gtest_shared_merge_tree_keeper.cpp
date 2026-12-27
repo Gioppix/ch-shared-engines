@@ -2171,7 +2171,7 @@ protected:
 
     auto send()
     {
-        Commit::MoveSource source{std::move(drop), out, pin(2), view};
+        Commit::MoveSource source{std::move(drop), out, pin(2), view, 0};
         auto result = commit->send(in, pin(0), other.checkNoRecovery(*zk, table), nullptr, nullptr, &source);
         drop = std::move(source.commit);
         return result;
@@ -2254,6 +2254,17 @@ TEST_F(SharedMergeTreeKeeperMoveTest, RefusalNamesTheTable)
     ASSERT_TRUE(std::holds_alternative<Committed>(send()));
     expectMoved(true);
     expectNoFences();
+}
+
+TEST_F(SharedMergeTreeKeeperMoveTest, NoPartWithNewerSchema)
+{
+    /// The parts of the source can have columns now that the other table does not have.
+    zk->set(table.metadataPath(), "new schema");
+    const auto result = send();
+    ASSERT_TRUE(std::holds_alternative<Refused>(result));
+    EXPECT_EQ(std::get<Refused>(result).reason, Refused::Reason::Metadata);
+    EXPECT_TRUE(std::get<Refused>(result).is_in_source);
+    expectMoved(false);
 }
 
 TEST_F(SharedMergeTreeKeeperMoveTest, NoTableWithRecovery)

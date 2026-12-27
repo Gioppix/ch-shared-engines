@@ -2000,7 +2000,8 @@ void SharedMergeTreeKeeper::Commit::check(const LogEntry & entry, const Floor & 
 }
 
 SharedMergeTreeKeeper::Commit::Layout SharedMergeTreeKeeper::Commit::append(
-    Requests & ops, const LogEntry & entry, const Requests & extra, const TokenView * tokens, const PartitionViews * partitions) const
+    Requests & ops, const LogEntry & entry, const Requests & extra, const TokenView * tokens, const PartitionViews * partitions,
+    std::optional<Int32> metadata_version) const
 {
     Layout layout;
     layout.epoch = ops.size();
@@ -2014,7 +2015,9 @@ SharedMergeTreeKeeper::Commit::Layout SharedMergeTreeKeeper::Commit::append(
         ops.emplace_back(makeRemoveRequest(path, -1));
     layout.metadata = ops.size();
     if (kind == Kind::Block || (kind == Kind::Replace && !entry.added.empty()))
-        ops.emplace_back(makeCheckRequest(table + "/metadata", entry.added.front().part.metadata_version));
+        metadata_version = entry.added.front().part.metadata_version;
+    if (metadata_version)
+        ops.emplace_back(makeCheckRequest(table + "/metadata", *metadata_version));
 
     layout.first_input = ops.size();
     for (const auto & part : entry.removed)
@@ -2151,7 +2154,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
             || out.cross->fence != entry.id || out.cross->incarnation != incarnation
             || entry.cross->fence != out.id || entry.cross->incarnation != other.incarnation)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "The two sides of the move with the fence {} do not belong together", fence);
-        source_layout = other.append(ops, out, /*extra=*/ {}, /*tokens=*/ nullptr, &move_source->partitions);
+        source_layout = other.append(ops, out, /*extra=*/ {}, /*tokens=*/ nullptr, &move_source->partitions, move_source->metadata_version);
     }
     const auto layout = append(ops, entry, extra, tokens, partitions);
 

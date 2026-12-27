@@ -675,6 +675,8 @@ public:
             SharedMergeTree::LogEntry entry;
             Floor floor;
             const PartitionViews & partitions;
+            /// Of the schema that was compared with the one of the other table. A part with a newer one must not leave this table.
+            Int32 metadata_version;
         };
 
         /// One send per fence, except that a drop can be sent again after a refusal, with another `id`. Its block number still holds
@@ -760,7 +762,7 @@ public:
         void check(const SharedMergeTree::LogEntry & entry, const Floor & floor_) const;
         Layout append(
             Coordination::Requests & ops, const SharedMergeTree::LogEntry & entry, const Coordination::Requests & extra,
-            const TokenView * tokens, const PartitionViews * partitions) const;
+            const TokenView * tokens, const PartitionViews * partitions, std::optional<Int32> metadata_version = {}) const;
         static Refused getRefusal(const Layout & layout, size_t index, Coordination::Error code, const String & path);
         std::optional<Int64> resolveOwn(zkutil::ZooKeeper & live_session);
 
