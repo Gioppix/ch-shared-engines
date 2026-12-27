@@ -849,7 +849,7 @@ So there are three levels, and waiting goes only downwards:
 | the start of a table | the first attempt of the session | 3 for 1 | none, the attempt itself has an end |
 | `ALTER` | the written definition, finished mutations | 3 for 2 | `max_execution_time`, and `lock_acquire_timeout` for earlier mutations |
 | `SYSTEM SYNC REPLICA`, `OPTIMIZE`, statements on partitions | the head | 3 for 1 | `max_execution_time` |
-| a statement on partitions, `ALTER`, a mutation or `KILL MUTATION`, with recovery | its entry in the object storage. `ALTER` holds no lock of the table any more. It writes the log itself, and waits only for whoever is writing already, another statement or the task | 3 for 3, 3 for 2 | the limits of the query, it looks at them every 100 ms while it waits for the other writer. The task never waits for a statement: if somebody is writing, it ends |
+| a statement on partitions, `ALTER`, a mutation or `KILL MUTATION`, with recovery | its entry in the object storage (`ALTER` waits after it has released its locks). The statement writes the log itself, and waits only for whoever is writing already, another statement or the task | 3 for 3, 3 for 2 | the limits of the query, it looks at them every 100 ms while it waits for the other writer. The task never waits for a statement: if somebody is writing, it ends |
 | `DROP`, `DETACH`, shutdown | merges and the opening of parts of this table | 3 for 2 | none, both are cancelled first |
 
 **A background task applies the log itself, a query never does.** An exception by the memory limit or `KILL QUERY` in the middle of an entry would leave the state of the table half changed.
