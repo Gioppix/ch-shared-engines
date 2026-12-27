@@ -48,6 +48,7 @@ namespace FailPoints
     extern const char smt_log_limit_for_small_files_is_three[];
     extern const char smt_position_write_lose_reply[];
     extern const char smt_updater_pause[];
+    extern const char smt_updater_task_pause[];
 }
 
 using namespace SharedMergeTree;
@@ -119,7 +120,11 @@ SharedMergeTreePartsUpdater::SharedMergeTreePartsUpdater(StorageSharedMergeTree 
     opening_task->deactivate();
     resolving_task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater, resolving)", [this] { resolveCommits(); });
     resolving_task->deactivate();
-    task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater)", [this] { run(); });
+    task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater)", [this]
+    {
+        FailPointInjection::pauseFailPoint(FailPoints::smt_updater_task_pause);
+        run();
+    });
     task->deactivate();
 }
 
