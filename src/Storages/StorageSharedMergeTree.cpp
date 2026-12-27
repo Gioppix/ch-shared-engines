@@ -842,6 +842,27 @@ Manifest StorageSharedMergeTree::readManifest(const PartRecord & record) const
     return parseRecord<Manifest>(readMetadata(record, path, record.manifest->size, record.metadata_hash)->getData());
 }
 
+void StorageSharedMergeTree::setBlockNumber(IMergeTreeDataPart & part, Int64 block_number)
+{
+    part.info.min_block = block_number;
+    part.info.max_block = block_number;
+    part.setName(part.getNewName(part.info));
+
+    /// With `part_minmax_index_columns = 'with_block_number_offset'`, parts are skipped by the range of `_block_number`. So the index
+    /// may never be older than the block number, or queries would leave out the rows of the part.
+    const auto metadata_snapshot = part.getMetadataSnapshot();
+    const auto columns = getMinMaxColumns(*metadata_snapshot, part.storage.getSettings());
+    if (std::ranges::none_of(columns, [&](const auto & column) { return metadata_snapshot->isVirtualColumn(column.name); }))
+        return;
+    auto index = std::make_shared<IMergeTreeDataPart::MinMaxIndex>(*part.getMinMaxIndex());
+    if (!index->initialized)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The part {} has no min-max index before its commit", part.name);
+    while (index->hyperrectangle.size() < columns.size())
+        index->hyperrectangle.push_back(Range::createWholeUniverse());
+    index->setComputedBlockColumns(part, part.rows_count, metadata_snapshot);
+    part.setMinMaxIndex(std::move(index));
+}
+
 void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid)
 {
     const auto directory_name = getPartDirectory(part.name, uid);
