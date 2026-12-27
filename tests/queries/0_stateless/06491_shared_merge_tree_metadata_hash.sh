@@ -29,7 +29,7 @@ function create()
 {
     sql "CREATE TABLE $1$2 (k UInt64, s String, PROJECTION p (SELECT s, count() GROUP BY s))
         ENGINE = SharedMergeTree('$path/$1', '$2') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_rows_for_full_part_storage = 0,
+        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_rows_for_full_part_storage = 0,
             min_rows_for_wide_part = 0, $3"
 }
 
@@ -68,5 +68,6 @@ sql "SYSTEM SYNC REPLICA copy2"
 sql "SELECT count(), sum(k), uniqExact(s) FROM copy2"
 create copy 3 "$packed, min_bytes_for_wide_part = '1T'"
 sql "SELECT count(), sum(k), uniqExact(s) FROM copy3"
-for replica in 1 2 3; do sql "DROP TABLE copy$replica SYNC"; done
-sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'copy'"
+# The merge gate compares this entry too.
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$path/copy/log/$entry' '$record'"
+[[ $(sql "SELECT value FROM system.zookeeper WHERE path = '$path/copy/log' AND name = '$entry'") == "$record" ]] || echo "the entry is not as it was"

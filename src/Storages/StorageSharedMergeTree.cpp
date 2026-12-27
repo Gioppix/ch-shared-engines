@@ -5,6 +5,7 @@
 #include <Core/ServerSettings.h>
 #include <Core/ServerUUID.h>
 #include <Core/Settings.h>
+#include <Databases/IDatabase.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Memory/MetadataStorageFromMemory.h>
@@ -216,6 +217,11 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             .resume = [this](const auto & joined) { return updater->resume(joined); },
             .find_lost_entries = [this](auto & keeper, const auto & table) { return updater->findLostEntries(keeper, table); },
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
+            .is_in_replicated_database = [this]
+            {
+                const auto database = DatabaseCatalog::instance().tryGetDatabase(getStorageID().database_name);
+                return !database || database->getEngineName() == "Replicated";
+            },
         });
 
     /// Before the definition is written on this server: `ATTACH` never takes a name that it does not find.
@@ -466,6 +472,13 @@ void StorageSharedMergeTree::drop()
             && e.code() != ErrorCodes::SUPPORT_IS_DISABLED && e.code() != ErrorCodes::METADATA_MISMATCH)
             throw;
         throw DropBlockedException(e);
+    }
+
+    /// The default path has the UUID of the table in a parent of its node. Only empty nodes are removed, so not as long as the table
+    /// has another replica or another shard.
+    {
+        auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::drop");
+        zookeeper_info.dropAncestorZnodesIfNeeded(getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_info.zookeeper_name));
     }
 
     /// Only the files in memory. The records of all blobs are marked as shared, so nothing is deleted in object storage.
