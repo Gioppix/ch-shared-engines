@@ -1590,6 +1590,31 @@ TEST_F(WBS3Test, GCSMultipartConditionalCreateIsRefused)
     EXPECT_EQ(client->counters.multiUploadComplete, 0u);
 }
 
+TEST_F(WBS3Test, MultipartIsRefusedIfOneRequestIsRequired)
+{
+    getSettings()[Setting::s3_max_single_part_upload_size] = 1;
+    getSettings()[Setting::s3_min_upload_part_size] = 1;
+
+    auto write_settings = conditionalCreateWriteSettings();
+    write_settings.object_storage_write_in_one_request = true;
+
+    auto write = [&](const String & content)
+    {
+        auto buffer = getWriteBuffer("one_request", write_settings);
+        buffer->write(content.data(), content.size());
+        getAsyncPolicy().setAutoExecute(true);
+        buffer->finalize();
+    };
+
+    EXPECT_THROW(write("AB"), DB::S3Exception);
+    EXPECT_EQ(client->counters.multiUploadCreate, 0u);
+    EXPECT_EQ(client->counters.putObject, 0u);
+
+    write("A");
+    EXPECT_EQ(client->counters.multiUploadCreate, 0u);
+    EXPECT_EQ(client->counters.putObject, 1u);
+}
+
 TEST_F(WBS3Test, GCSMultipartBestEffortCreateIsUnconditional)
 {
     client = MockS3::Client::CreateClient(bucket, /* is_s3express_bucket */ false, MockS3::Client::gcs_endpoint);

@@ -48,6 +48,9 @@ struct WriteSettings
     std::string object_storage_write_if_match;
     /// `object_storage_write_if_none_match` may be dropped where the storage cannot express it (a multipart upload to GCS).
     bool object_storage_write_if_none_match_best_effort = false;
+    /// The object has to be written by a single request. A service may check the condition of such a request, but ignore the one of a
+    /// multipart upload. If the object is too large for the limits in the settings, the write is refused.
+    bool object_storage_write_in_one_request = false;
 
     /// A reader must never see a partially written object: it has to see either the previous version or the new one.
     /// Object storages like S3 and Azure always publish an object at once; a local object storage writes to a
