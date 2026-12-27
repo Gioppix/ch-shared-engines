@@ -12,7 +12,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 function disable_failpoints()
 {
     $CLICKHOUSE_CLIENT -q "
-        SYSTEM DISABLE FAILPOINT remote_fs_gather_pause_in_read;
+        SYSTEM DISABLE FAILPOINT smt_select_pause_before_read;
         SYSTEM DISABLE FAILPOINT smt_epoch_status_fail;
         SYSTEM DISABLE FAILPOINT smt_session_pause;
     "
@@ -91,7 +91,6 @@ function find_object()
     key=$(sql "SELECT substring(_path, position(_path, '/') + 1) FROM s3('$bucket/$prefix/**', 'clickhouse', 'clickhouse', 'One')
         WHERE position(_path, '/${uid/-//}/') > 0")
     object="s3('$bucket/$key', 'clickhouse', 'clickhouse', 'RawBLOB', 'data String')"
-    # Now, because the failpoint stops this read as well.
     content=$(sql "SELECT base64Encode(data) FROM $object")
 }
 
@@ -106,7 +105,6 @@ function restore_object()
 }
 
 find_object 1
-query "SELECT sum(v) FROM r2 WHERE p = 1"
 delete_object
 
 echo "-- the epoch is open: the data, the primary key, a skip index on its own and with the data, statistics"
@@ -134,15 +132,14 @@ query "SELECT sum(v) FROM r2 WHERE p = 1"
 
 function start_paused_query()
 {
-    query "SELECT sum(v) FROM r2 WHERE p = $1"
-    sql "SYSTEM ENABLE FAILPOINT remote_fs_gather_pause_in_read"
+    sql "SYSTEM ENABLE FAILPOINT smt_select_pause_before_read"
     query "SELECT sum(v) FROM r2 WHERE p = $1" > "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE.out" &
-    sql "SYSTEM WAIT FAILPOINT remote_fs_gather_pause_in_read PAUSE"
+    sql "SYSTEM WAIT FAILPOINT smt_select_pause_before_read PAUSE"
 }
 
 function finish_paused_query()
 {
-    sql "SYSTEM DISABLE FAILPOINT remote_fs_gather_pause_in_read"
+    sql "SYSTEM DISABLE FAILPOINT smt_select_pause_before_read"
     wait
     check "$(cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE.out")" "$1"
     rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE.out"

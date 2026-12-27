@@ -1,4 +1,3 @@
-499500
 -- the epoch is open: the data, the primary key, a skip index on its own and with the data, statistics
 (CORRUPTED_DATA)
 (CORRUPTED_DATA)
@@ -12,9 +11,7 @@
 -- the part is neither removed nor called broken: with the object, it can be read again
 499500
 -- the epoch was closed during the query, and the server has not noticed it
-499500
 (TABLE_IS_READ_ONLY)
 -- the replica has joined again during the query, and the part was dropped before that
-499500
 (TABLE_IS_READ_ONLY)
 1000

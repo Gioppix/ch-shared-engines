@@ -94,6 +94,7 @@ namespace FailPoints
 {
     extern const char smt_lose_part_object[];
     extern const char smt_open_part_fail[];
+    extern const char smt_select_pause_before_read[];
     extern const char smt_write_part_object_twice[];
 }
 
@@ -533,6 +534,9 @@ void StorageSharedMergeTree::read(
 
     if (plan)
         query_plan = std::move(*plan);
+
+    /// The query has its parts and has read nothing yet.
+    FailPointInjection::pauseFailPoint(FailPoints::smt_select_pause_before_read);
 }
 
 bool StorageSharedMergeTree::supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const
