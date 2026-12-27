@@ -3489,7 +3489,7 @@ TEST_F(SharedMergeTreeRecoverableKeeperTest, NothingIsCommittedAfterReplacement)
     replace();
     expect_refused(insert->send(insertWithTokens(*insert, 7, {"all_x"}), pin(0)));
     expect_refused(job->send(merge, pin(0)));
-    expect_refused(drop->send(dropEntry({}, {0, 5}), pin(0), {}, nullptr, &view));
+    expect_refused(drop->send(dropEntry({}, {0, 2}), pin(0), {}, nullptr, &view));
     EXPECT_THROW(table.appendEmptyEntry(*zk, joined, entry("empty", 'f', 8), entries - 1), Coordination::Exception);
     EXPECT_THROW(table.removeTokens(*zk, joined, *lease, tokens), Coordination::Exception);
     EXPECT_THROW(table.closeOwnEpoch(*zk, joined, closeEntry()), Coordination::Exception);

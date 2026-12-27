@@ -1897,7 +1897,7 @@ class AuditTest(unittest.TestCase):
             f"recovery/{INC}/start-0000000001": encode(f"first: {first}\n"),
             f"recovery/{INC}/{first}": encode(
                 f"incarnation: {INC}\ngeneration: 1\nposition: 0\nid: {CREATOR}-f0\nmetadata version: 0\n"
-                f"metadata: {schema}\ncolumns: a UInt64\nnext: 0\ntoken window: 10000\nepoch: {CREATOR}\tclosed\t0\n"
+                f"metadata: {schema}\ncolumns: a UInt64\nnext: 0\ntoken window: 10000\nepoch: {CREATOR}\tclosed\t0\nend\n"
             ),
         }
         return first
@@ -1932,6 +1932,14 @@ class AuditTest(unittest.TestCase):
                 self.assertIn(message, self.audit()[1])
 
         state = self.objects[directory + first].decode()
+        # Without the last line, a cut state would look like the one of a smaller table.
+        for size in (len(state) - 1, len(state) - len("end\n"), state.index("epoch: ")):
+            with (
+                self.subTest(size=size),
+                patch.dict(self.objects, {directory + first: state[:size].encode()}),
+                self.assertRaises(ValueError),
+            ):
+                self.audit()
         for before, after, key in (
             (f"incarnation: {INC}", f"incarnation: {EPOCH}", "incarnation"),
             ("position: 0", "position: 1", "position"),

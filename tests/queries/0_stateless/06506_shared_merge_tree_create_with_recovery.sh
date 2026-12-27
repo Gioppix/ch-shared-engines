@@ -95,9 +95,10 @@ done
 
 echo "-- such a table can also be dropped"
 sql "SYSTEM ENABLE FAILPOINT smt_create_table_throw_before_recovery_starts"
-expect FAULT_INJECTED create dropped dropped 1 "$recovery"
-create dropped dropped 1 "$recovery"
-sql "DROP TABLE dropped SYNC; SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'dropped'"
+expect FAULT_INJECTED create short_lived short_lived 1 "$recovery"
+create short_lived short_lived 1 "$recovery"
+sql "DROP TABLE short_lived SYNC"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'short_lived'"
 
 echo "-- tokens and manifests of inserted parts: full storage, packed storage, not deduplicated"
 create full full 1 "$recovery, min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0,
@@ -120,4 +121,5 @@ for table in packed packed_without; do
     sql "SELECT '$table', groupArray(extract(value, 'own blobs: ([0-9]+)')), sum(value LIKE '%\nmanifest: %')
         FROM system.zookeeper WHERE path = '$path/$table/parts'"
 done
-sql "CHECK TABLE packed; CHECK TABLE full"
+sql "CHECK TABLE packed SETTINGS check_query_single_value_result = 1"
+sql "CHECK TABLE full SETTINGS check_query_single_value_result = 1"

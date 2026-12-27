@@ -285,8 +285,10 @@ def read_start(data):
 
 def read_state(data):
     """An object `first-...` or `base-...`, see "The format of a state" in `RECOVERY.md`."""
+    end = b"end\n"
+    require(data.endswith(b"\n" + end), "a recovery state that was cut")
     fields = record(
-        lines(data),
+        lines(data[: -len(end)]),
         dict.fromkeys(
             (
                 "incarnation",
