@@ -258,7 +258,7 @@ bool SharedMergeTreePartsUpdater::isLogTooLongForSmallFiles() const
 {
     UInt64 max_length = max_log_length_for_small_files;
     fiu_do_on(FailPoints::smt_log_limit_for_small_files_is_three, { max_length = 3; });
-    return log_length > max_length;
+    return getLogLength() > max_length;
 }
 
 Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)

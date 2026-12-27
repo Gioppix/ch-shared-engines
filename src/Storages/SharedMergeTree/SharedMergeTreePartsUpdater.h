@@ -133,8 +133,11 @@ public:
     Int64 getPosition() const { return position; }
     /// Whether a new entry has to do without small files.
     bool isLogTooLongForSmallFiles() const;
-    /// The number of entries in the log when this replica has read it for the last time. Others can have made it shorter since.
-    UInt64 getLogLength() const { return log_length; }
+    /// The newest entry that this server has applied or committed.
+    Int64 getNewestEntry() const { return std::max<Int64>(position, acknowledged); }
+    /// The number of entries in the log when this replica has read it for the last time, and what this server has committed since.
+    /// If the updater is stuck, nobody else tells an insert that the log grows. Others can have made it shorter since.
+    UInt64 getLogLength() const { return log_length + static_cast<UInt64>(std::max<Int64>(0, acknowledged - position)); }
     UInt64 readLogLength(const Joined & current);
 
     /// The time of the oldest entry that was read and not applied, in milliseconds by the clock of Keeper. 0 if there is none.
