@@ -980,15 +980,16 @@ TEST_F(SharedMergeTreeCleaningTest, OwnerGoesAfterTheLastPartThatUsesIt)
     const auto last = AttemptID{String(32, 'e'), 'm', 1}.toString();
     addReference(a, b.uid);
     addReference(a, last);
-    merge({a}, "all_1_1_0_3");
-    merge({b}, "all_2_2_0_4");
+    merge({a}, "all_1_1_1");
+    merge({b}, "all_2_2_1");
     insert(5);
     setPositions(5);
 
     auto clean_all = [&]
     {
         size_t count = 0;
-        const auto found = find();
+        /// Unlike `find`, it does not forget what was seen before.
+        const auto found = table.findGarbage(*zk, first.joined, 1000, holding);
         for (const auto & garbage : found.garbage)
         {
             const auto cleaning = begin(garbage);
@@ -1018,7 +1019,7 @@ TEST_F(SharedMergeTreeCleaningTest, MissingReferenceStopsCleaning)
     const auto a = insert(1);
     auto b = insert(2);
     b.deps.push_back({a.uid, marker.incarnation, a.own_blobs, a.own_bytes});
-    const auto sequence = merge({b}, "all_2_2_0_3");
+    const auto sequence = merge({b}, "all_2_2_1");
     insert(4);
     setPositions(sequence + 1);
 
