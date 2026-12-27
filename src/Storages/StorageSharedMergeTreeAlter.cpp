@@ -12,6 +12,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/checkAlterOfDerivedData.h>
 #include <Storages/Statistics/Statistics.h>
 #include <base/sleep.h>
 #include <Common/Exception.h>
@@ -117,6 +118,15 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands
         new_settings->applyChanges(changes->as<const ASTSetQuery &>().changes, query_context, /*is_loading_from_existing_metadata=*/ true);
 
     checkDefinition(new_metadata, *new_settings);
+    SharedMergeTree::checkAlterOfDerivedData(commands, *old_metadata, new_metadata, query_context);
+
+    /// Parts store when their rows expire, but not to which TTL these times belong. After a change, a merge would still delete rows by the
+    /// old one. A TTL that is new does no harm, because nobody has calculated anything for it. So this has to be refused until merges know
+    /// the difference, and `REMOVE TTL` too, since the next TTL would find the old times.
+    const auto old_ttls = getTTLs(*old_metadata);
+    const auto new_ttls = getTTLs(new_metadata);
+    if (!std::ranges::includes(new_ttls, old_ttls))
+        throwNotImplemented("ALTER that changes or removes a TTL");
 
     /// The disk is a part of the table: all replicas have to use the same object storage.
     if ((*new_settings)[MergeTreeSetting::storage_policy].value != (*old_settings)[MergeTreeSetting::storage_policy].value

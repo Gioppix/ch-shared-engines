@@ -53,7 +53,7 @@ sql "ALTER TABLE t1 ADD COLUMN a UInt64 DEFAULT k * 10, ADD COLUMN b String"
 sql "INSERT INTO t2 (k, d, b) SELECT number, now(), 'new' FROM numbers(3, 3)"
 sql "SELECT k, a, b FROM t1 ORDER BY k"
 sql "ALTER TABLE t2 ADD COLUMN c UInt64, MODIFY ORDER BY (k, c)"
-sql "ALTER TABLE t1 ADD INDEX i a TYPE minmax, ADD PROJECTION p (SELECT b, count() GROUP BY b), ADD CONSTRAINT positive CHECK k < 100"
+sql "ALTER TABLE t1 ADD INDEX i a TYPE minmax, ADD PROJECTION p (SELECT a, count() GROUP BY a), ADD CONSTRAINT positive CHECK k < 100"
 sql "ALTER TABLE t2 MODIFY COLUMN b DEFAULT 'x', MODIFY TTL d + INTERVAL 1 YEAR"
 sql "SELECT count(), sum(a) FROM t2"
 show_structure t1 t2
