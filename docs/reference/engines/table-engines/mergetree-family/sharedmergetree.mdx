@@ -135,7 +135,7 @@ ALTER TABLE events REPLACE PARTITION 202612 FROM events_old;
 
 If `ATTACH PARTITION ... FROM` ends with `UNKNOWN_STATUS_OF_TRANSACTION`, the rows can be in the table already, and to repeat the statement would add them again. On the server that ran the statement, wait until `unresolved_attempts` in `system.shared_merge_tree_epochs` is 0 for this table, and then look at the partition. The other servers show `NULL` there. `REPLACE PARTITION` can be repeated at once.
 
-Only parts that have every `ALTER` of the source behind them are copied or moved. While the mutation of an `ALTER` is not done, these statements end with an error. After `KILL MUTATION`, run `OPTIMIZE TABLE ... PARTITION ... FINAL` first. If a part is older than a column and the two tables have different defaults for it, run `MATERIALIZE COLUMN` in the source first.
+Only parts that have every `ALTER` of the source behind them are copied or moved. While the mutation of an `ALTER` is not done, these statements end with an error. After `KILL MUTATION`, run `OPTIMIZE TABLE ... PARTITION ... FINAL` first. If a part is older than a column and the two tables have different defaults for it, run `MATERIALIZE COLUMN` in the source first. If an index or a projection uses an `ALIAS` column, both tables need the same definition of this column.
 
 The source can be a table of any engine of the `MergeTree` family. The other direction does not work: a table of another engine cannot take partitions from a `SharedMergeTree` table, so use `INSERT ... SELECT` for that.
 
