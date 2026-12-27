@@ -3639,7 +3639,7 @@ TEST_F(SharedMergeTreeKeeperTest, Mutation)
         createPartition(partition);
     /// Another base, as after a recovery, and an unknown field, as of a later version.
     zk->set(table.blockNumbersPath("other"), serializeRecord(BlockNumbers{100, {}, {}}));
-    SharedMergeTreeKeeper fresh(marker, registry);
+    SharedMergeTreeKeeper fresh(marker, registry, /*has_recovery_=*/ false);
     auto insert = allocate();
     ASSERT_EQ(insert->blockNumber(), 1);
 
