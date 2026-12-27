@@ -123,7 +123,7 @@ protected:
     static Member makeMember(const String & name, char digit)
     {
         Member result;
-        result.owner = {String(32, digit), String(32, digit), String(32, digit), {}};
+        result.owner = {String(32, digit), String(32, digit), String(32, digit), {}, {}};
         result.record = {name, result.owner.server, "localhost", 1, {}, 1, 30000, {}, {}};
         return result;
     }
@@ -161,6 +161,7 @@ protected:
         part.storage = "packed";
         part.metadata_end = 10;
         part.index_end = 20;
+        part.metadata_hash = String(32, '0');
         part.own_blobs = 1;
         part.own_bytes = 100;
         part.blobs.push_back({AttemptID::parse(entry.id).blobKey(marker.incarnation, marker.shards, 0), 100, "data.packed"});

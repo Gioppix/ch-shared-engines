@@ -258,7 +258,7 @@ private:
     Strings ranges;
 };
 
-/// The caller gets the bytes that are at the beginning of the archive, and never a part of a file.
+/// The caller gets the first bytes that were written, wherever they come from.
 TEST(PackedFilesWriter, Head)
 {
     static constexpr auto version = PackedFilesIO::VERSION_WITHOUT_UNCOMPRESSED_SIZE;
@@ -284,25 +284,12 @@ TEST(PackedFilesWriter, Head)
         writer.finalize(out, plan);
         const std::string_view archive = out.str();
 
-        size_t last_size = 0;
-        for (size_t max_size = 0; max_size <= archive.size() + 1; ++max_size)
+        for (size_t head_size = 0; head_size <= archive.size() + 1; ++head_size)
         {
-            size_t expected_size = PackedFilesWriter::getSerializedIndexSize(plan.ordered_file_names, version);
-            if (expected_size > max_size)
-                expected_size = 0;
-            else
-                for (const auto & name : plan.ordered_file_names)
-                {
-                    const auto & location = plan.index.at(name);
-                    if (location.offset + location.size > max_size || (spill && name == "c.bin"))
-                        break;
-                    expected_size = location.offset + location.size;
-                }
-
-            ASSERT_EQ(writer.getHead(plan, max_size), archive.substr(0, expected_size)) << max_size;
-            last_size = expected_size;
+            WriteBufferFromOwnString again;
+            ASSERT_EQ(writer.finalize(again, plan, head_size), archive.substr(0, head_size)) << head_size;
+            ASSERT_EQ(again.stringView(), archive) << head_size;
         }
-        EXPECT_EQ(last_size, spill ? plan.index.at("c.bin").offset : archive.size());
     }
 }
 

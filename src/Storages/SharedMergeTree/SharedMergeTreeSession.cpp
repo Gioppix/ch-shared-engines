@@ -577,7 +577,7 @@ std::optional<UInt64> SharedMergeTreeSession::join(
 
     const auto epoch = table->newEpoch(*keeper);
 
-    const Replica owner{epoch, identity.server, identity.table_uuid, {}};
+    const Replica owner{epoch, identity.server, identity.table_uuid, callbacks.get_database_replica(), {}};
     Epoch record;
     record.replica = identity.replica;
     record.server = identity.server;
@@ -1149,19 +1149,11 @@ std::optional<UInt64> SharedMergeTreeSession::observeMember(const String & repli
     return observeMember({identity.table_path, identity.root}, replica, member, log);
 }
 
-std::optional<UInt64> SharedMergeTreeSession::observeMember(
-    const Location & location, const String & replica, MemberObservation & member, const LoggerPtr & log)
+std::optional<SharedMergeTreeKeeper::OpenResult> SharedMergeTreeSession::openForStatement(
+    const Location & location, const String & replica, MemberObservation & member)
 {
-    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::observeMember");
     using OpenState = SharedMergeTreeKeeper::OpenState;
-    auto & keeper = *member.keeper;
-
-    auto throw_active = [&]
-    {
-        throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED, "Cannot drop the replica {} of the table at {}, because it is active", replica, location.table_path);
-    };
-
-    const auto opened = SharedMergeTreeKeeper::tryOpen(keeper, location.table_path, location.root, replica);
+    auto opened = SharedMergeTreeKeeper::tryOpen(*member.keeper, location.table_path, location.root, replica);
     if (opened.state == OpenState::Damaged)
         std::rethrow_exception(opened.error);
     if (!member.joined && (opened.state == OpenState::Missing || opened.state == OpenState::Empty || opened.state == OpenState::Dropping))
@@ -1173,13 +1165,39 @@ std::optional<UInt64> SharedMergeTreeSession::observeMember(
         member.table = std::make_shared<const SharedMergeTreeKeeper>(opened.table->getMarker(), opened.table->getRegistry());
     else if (opened.table->getMarker().incarnation != member.table->getMarker().incarnation)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table at {} was dropped and created again in the meantime", location.table_path);
-    if (!opened.member)
+    return opened;
+}
+
+Strings SharedMergeTreeSession::findMembers(const Location & location, MemberObservation & member)
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::findMembers");
+    if (!openForStatement(location, /*replica=*/ {}, member))
         return {};
+    return member.table->findMembers(*member.keeper, *member.database_replica);
+}
+
+std::optional<UInt64> SharedMergeTreeSession::observeMember(
+    const Location & location, const String & replica, MemberObservation & member, const LoggerPtr & log)
+{
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::observeMember");
+    auto & keeper = *member.keeper;
+
+    auto throw_active = [&]
+    {
+        throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED, "Cannot drop the replica {} of the table at {}, because it is active", replica, location.table_path);
+    };
+
+    const auto found = openForStatement(location, replica, member);
+    if (!found || !found->member)
+        return {};
+    const auto & opened = *found;
 
     /// The epoch is a part of the request, so if somebody takes the name now, nothing happens to the new owner. The
     /// statement was not about that one, so it does not go on with it either.
     if (!member.epoch)
     {
+        if (member.database_replica && opened.member->database_replica != member.database_replica)
+            return {};
         member.epoch = opened.member->epoch;
         member.table_uuid = opened.member->table_uuid;
     }
@@ -1313,7 +1331,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
         const auto ownership = findOwner(*keeper, opened);
 
         const auto & epoch = opened.member->epoch;
-        const Replica owner{epoch, identity.server, identity.table_uuid, {}};
+        const Replica owner{epoch, identity.server, identity.table_uuid, {}, {}};
         DropResult result;
         switch (ownership.owner)
         {

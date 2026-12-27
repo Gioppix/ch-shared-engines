@@ -13,6 +13,7 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
+#include <Common/scope_guard_safe.h>
 #include <Common/setThreadName.h>
 #include <Common/thread_local_rng.h>
 
@@ -79,12 +80,26 @@ size_t getRetryDelay(size_t failures)
 {
     try
     {
-        std::rethrow_exception(copyMutableException(exception));
+        std::rethrow_exception(exception);
     }
-    catch (Exception & e)
+    catch (const Coordination::Exception & e)
     {
-        e.addMessage(message);
-        throw;
+        /// `copyMutableException` would make a `DB::Exception` of it, and then nobody would try again after a lost session.
+        auto copy = e;
+        copy.addMessage(message);
+        throw copy;
+    }
+    catch (...)
+    {
+        try
+        {
+            std::rethrow_exception(copyMutableException(std::current_exception()));
+        }
+        catch (Exception & e)
+        {
+            e.addMessage(message);
+            throw;
+        }
     }
 }
 
@@ -149,13 +164,11 @@ void SharedMergeTreePartsUpdater::stop()
     opening_pool.wait();
 }
 
-SharedMergeTreePartsUpdater::TrackedPartPtr SharedMergeTreePartsUpdater::track(
-    const PartRecord & record, std::optional<String> small_files) const
+SharedMergeTreePartsUpdater::TrackedPartPtr SharedMergeTreePartsUpdater::track(const PartRecord & record) const
 {
     auto res = std::make_shared<TrackedPart>();
     res->info = MergeTreePartInfo::fromPartName(record.name, storage.format_version);
     res->record = std::make_shared<const PartRecord>(record);
-    res->small_files = std::move(small_files);
     return res;
 }
 
@@ -183,6 +196,9 @@ std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdat
     if (responses[1].error != Error::ZOK)
         throw Coordination::Exception::fromPath(responses[1].error, paths[1]);
     log_length = responses[1].stat.numChildren;
+    /// Before the entry is parsed, because it can be one that this server cannot read.
+    if (responses[first_entry].error == Error::ZOK)
+        oldest_unapplied_time = responses[first_entry].stat.ctime;
 
     LogEntries entries;
     for (size_t i = first_entry; i < paths.size(); ++i)
@@ -329,6 +345,7 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         storage.cleaner->onNewEpoch();
         /// It belongs to the last session.
         next_entry_watch = {};
+        oldest_unapplied_time = 0;
         /// The session has written this at the end of the join.
         published = {};
         published.writes = 1;
@@ -529,10 +546,12 @@ void SharedMergeTreePartsUpdater::run()
             }
             for (auto & [number, entry, czxid, ctime] : *entries)
             {
+                oldest_unapplied_time = ctime;
                 FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
                 storage.cleaner->onEntry(entry.tokens, czxid, ctime);
             }
+            oldest_unapplied_time = 0;
 
             if (entries->size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))
                 break;
@@ -581,7 +600,9 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
     TrackedParts added;
     for (auto & record : entry.added)
     {
-        auto part = track(record.part, std::move(record.small_files));
+        auto part = track(record.part);
+        part->small_files = std::move(record.small_files);
+        part->small_files_entry = number;
         const auto info = part->info;
         added.emplace(info, std::move(part));
     }
@@ -677,6 +698,7 @@ void SharedMergeTreePartsUpdater::change(
         position = last_entry.number;
         last_applied_id = std::move(last_entry.id);
     }
+    last_update_time = time(nullptr);
 
     {
         std::lock_guard lock(state_mutex);
@@ -744,6 +766,13 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
     bool is_added = false;
     try
     {
+        /// This is only a copy, so the part does not need it. But it can come from a defect of the writer.
+        if (part->small_files && !part->record->isMetadata(*part->small_files))
+        {
+            LOG_WARNING(log, "The small files of the part {} ({}) in the log entry {} are damaged. They are read from the object storage",
+                part->record->name, part->record->uid, part->small_files_entry);
+            part->small_files.reset();
+        }
         opened = storage.openPart(*part->record, part->small_files);
         chassert(opened->getNameForCacheKey() == StorageSharedMergeTree::getPartDirectory(part->record->name, part->record->uid));
         part->small_files.reset();
@@ -793,7 +822,7 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::getSnapshot()
     res.position = position;
     res.parts.reserve(parts.size());
     for (const auto & [info, part] : parts)
-        res.parts.push_back({info, part->record, part->part});
+        res.parts.push_back({info, part->record, part->part, part->part ? nullptr : part->error});
     return res;
 }
 
@@ -1105,6 +1134,18 @@ void SharedMergeTreePartsUpdater::removeLocalPart(const String & uid)
     local_parts.erase(uid);
 }
 
+String SharedMergeTreePartsUpdater::getLastFailure() const
+{
+    std::lock_guard lock(state_mutex);
+    return failures_in_a_row ? getExceptionMessage(failure, /*with_stacktrace=*/ false) : "";
+}
+
+size_t SharedMergeTreePartsUpdater::getUnresolvedCount() const
+{
+    std::lock_guard lock(state_mutex);
+    return unresolved.size() + resolving_commits;
+}
+
 void SharedMergeTreePartsUpdater::addUnresolved(Unresolved commit)
 {
     if (keepUnresolved(commit))
@@ -1169,6 +1210,7 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
             return;
         current = joined;
         commits.swap(unresolved);
+        resolving_commits = commits.size();
     }
 
     const Stopwatch watch;
@@ -1176,6 +1218,10 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
     bool has_failed = false;
     for (auto & commit : commits)
     {
+        SCOPE_EXIT({
+            std::lock_guard lock(state_mutex);
+            --resolving_commits;
+        });
         if (!current->keeper->expired() && may_go_on()
             && current->epoch.epoch == commit.attempt->getJoined().epoch.epoch)
         {
