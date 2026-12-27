@@ -1,0 +1,21 @@
+s	0	5	20
+s	1	5	25
+-- move
+d	1	5	25
+s	0	5	20
+move in	1
+move out	1
+-- move nothing
+move in	0
+-- truncate, and the reply is lost
+s	0	5	20
+drop	1
+-- truncate, and the request is lost
+s	0	5	20
+drop	1
+-- truncate an empty table
+drop	1
+-- every entry of the database is finished once
+1	0
+-- refused
+SUPPORT_IS_DISABLED
