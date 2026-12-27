@@ -7324,7 +7324,7 @@ void checkUsedColumnsAreNotReplaced(
                 continue;
 
             /// An index is not read for a part that does not have its column, so a new stored column may have the name of a dropped one.
-            if (kind != User::Definition && used_name == old_name && new_name == name_now && !has_old_column(new_name)
+            if (kind != User::Definition && new_name == (kind == User::ImplicitIndex ? used_name : state.name) && !has_old_column(new_name)
                 && old_columns.hasPhysical(old_name) && new_columns.hasPhysical(new_name))
                 continue;
 
