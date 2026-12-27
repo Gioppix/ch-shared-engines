@@ -37,6 +37,7 @@ namespace ErrorCodes
     extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
     extern const int BAD_DATA_PART_NAME;
+    extern const int FAULT_INJECTED;
     extern const int LIMIT_EXCEEDED;
     extern const int NO_SUCH_DATA_PART;
     extern const int NOT_IMPLEMENTED;
@@ -51,6 +52,7 @@ namespace FailPoints
     extern const char smt_drop_partition_in_small_chunks[];
     extern const char smt_move_partition_pause_after_copy[];
     extern const char smt_move_partition_pause_before_commit[];
+    extern const char smt_partition_fail_after_acknowledge[];
     extern const char smt_replace_partition_pause_before_commit[];
 }
 
@@ -147,7 +149,7 @@ public:
                     sent.reset();
                     if (sequence)
                     {
-                        setCommitted(*sequence, resolved.id, resolved.new_parts);
+                        setCommitted(*sequence, resolved.id, std::move(resolved.new_parts));
                         if (const auto source_sequence = resolved.commit->getSourceSequence())
                             resolved.source->updater->acknowledge(*source_sequence, resolved.source_id);
                         if (resolved.is_last)
@@ -241,11 +243,9 @@ public:
         }();
         if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
         {
-            setCommitted(committed->sequence, entry.id, new_parts);
+            setCommitted(committed->sequence, entry.id, std::exchange(new_parts, {}));
             if (source)
                 source->storage.updater->acknowledge(committed->source_sequence.value(), source_id);
-            /// So that no caller can discard them.
-            new_parts.clear();
             LOG_INFO(storage.log, "The log entry {} of the type '{}' removes {} parts, detaches {} and adds {}",
                 committed->sequence, entry.type, entry.removed.size(), entry.detached.size(), entry.added.size());
             return {};
@@ -318,12 +318,16 @@ private:
         String source_id;
     };
 
-    void setCommitted(Int64 sequence, const String & id, const NewParts & new_parts)
+    /// Takes the parts over, so that no caller can discard them after an exception: they are parts of the table now.
+    void setCommitted(Int64 sequence, const String & id, NewParts new_parts)
     {
-        /// First of all: whoever still has these parts after an exception discards them, and that may not delete their objects.
         for (const auto & new_part : new_parts)
             new_part.attempt->setCommitted();
         storage.updater->acknowledge(sequence, id);
+        fiu_do_on(FailPoints::smt_partition_fail_after_acknowledge,
+        {
+            throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure after the log entry {} was committed", sequence);
+        });
     }
 
     StorageSharedMergeTree & storage;
