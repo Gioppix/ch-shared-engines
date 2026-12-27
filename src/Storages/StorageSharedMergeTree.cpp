@@ -1108,10 +1108,11 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
         }
         catch (const Exception & e)
         {
-            /// If the epoch was closed, the objects of a good part can be gone, and without Keeper nobody knows. Then the statement fails.
-            if (e.code() != ErrorCodes::CORRUPTED_DATA)
-                throw;
-            return report();
+            if (e.code() == ErrorCodes::CORRUPTED_DATA)
+                return report();
+            /// If the epoch was closed, the objects of a good part can be gone, and without Keeper nobody knows. So the statement has to
+            /// fail. The interpreter would report other codes as a broken part.
+            throw Exception(ErrorCodes::ABORTED, "The check of the part {} has no result: {}", part->name, e.message());
         }
         return report();
     }
