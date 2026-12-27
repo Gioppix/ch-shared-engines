@@ -27,12 +27,19 @@ trap clean_up EXIT
 
 function sql()
 {
-    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --mutations_sync 0 --alter_sync 1 -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --mutations_sync 0 --alter_sync 0 -q "$1" 2>&1 < /dev/null
 }
 
 function backup()
 {
     echo "Disk('backups', '${CLICKHOUSE_TEST_UNIQUE_NAME}_$1')"
+}
+
+function restore()
+{
+    sql "CREATE TABLE restored_$1 $(definition "$2" MergeTree)"
+    sql "RESTORE TABLE $1 AS restored_$1 FROM $(backup "$1") SETTINGS allow_different_table_def = 1" | result
+    sql "SELECT k, v, toTypeName(v) FROM restored_$1 ORDER BY k"
 }
 
 # The status, or the reason of the refusal without the names of mutations and parts.
@@ -51,11 +58,16 @@ function wait_for()
     echo "timeout: $1"
 }
 
+function definition()
+{
+    echo "(k UInt64, v $1 DEFAULT 7, m UInt32 MATERIALIZED k + 1, t DateTime DEFAULT now(), INDEX i v TYPE minmax)
+        ENGINE = $2 PARTITION BY k % 2 ORDER BY k TTL t + INTERVAL 10 YEAR"
+}
+
 # Nothing is mutated or merged until the setting is changed.
 function create()
 {
-    sql "CREATE TABLE $1 (k UInt64, v UInt32 DEFAULT 7, m UInt32 MATERIALIZED k + 1, t DateTime DEFAULT now(), INDEX i v TYPE minmax)
-        ENGINE = SharedMergeTree('$path/$1', '1') PARTITION BY k % 2 ORDER BY k TTL t + INTERVAL 10 YEAR
+    sql "CREATE TABLE $1 $(definition UInt32 "SharedMergeTree('$path/$1', '1')")
         SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, shared_merge_tree_backup_mutations_timeout = $2"
     sql "INSERT INTO $1 (k, v) VALUES (1, 10), (2, 20)"
 }
@@ -90,8 +102,7 @@ wait_for "SELECT count() FROM system.processes WHERE current_database = currentD
 sql "ALTER TABLE w MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0"
 wait
 result < "$log"
-sql "RESTORE TABLE w AS restored_w FROM $(backup w) SETTINGS allow_different_table_def = 1" | result
-sql "SELECT k, v FROM restored_w"
+restore w UInt32
 
 echo "-- after a KILL there is nothing to wait for"
 create killed 600
@@ -101,8 +112,7 @@ sql "BACKUP TABLE killed TO $(backup killed)" | result
 sql "ALTER TABLE killed MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0"
 sql "OPTIMIZE TABLE killed FINAL"
 sql "BACKUP TABLE killed TO $(backup killed)" | result
-sql "RESTORE TABLE killed AS restored_killed FROM $(backup killed) SETTINGS allow_different_table_def = 1" | result
-sql "SELECT k, v, toTypeName(v) FROM restored_killed ORDER BY k"
+restore killed UInt64
 
 echo "-- an ALTER between the definition and the parts"
 create altered 0
@@ -132,15 +142,18 @@ sql "SYSTEM DISABLE FAILPOINT smt_backup_may_hold_no_entry"
 echo "-- the definition is compared as text, so it must not depend on who has written it"
 sql "CREATE DATABASE $database ENGINE = Replicated('$path/database', 's1', 'r1')"
 for name in full "$database.full"; do
+    # In a `Replicated` database, the default path has the UUID.
+    [[ $name == full ]] && arguments="'$path/full', '1', d" || arguments="d"
     sql "CREATE TABLE $name (\`a b\` UInt64 CODEC(Delta, LZ4) COMMENT 'it''s', s LowCardinality(String) DEFAULT concat('x', toString(\`a b\`)),
-            d DateTime('UTC') TTL d + INTERVAL 1 YEAR, n Nested(x UInt8, y String), e String EPHEMERAL, l UInt64 ALIAS \`a b\` * 2,
+            d DateTime('UTC'), o String TTL d + INTERVAL 1 YEAR, n Nested(x UInt8, y String), e String EPHEMERAL, l UInt64 ALIAS \`a b\` * 2,
             st UInt32 STATISTICS(tdigest), INDEX i (\`a b\`, s) TYPE set(100) GRANULARITY 2, PROJECTION p (SELECT s, sum(\`a b\`) GROUP BY s),
             CONSTRAINT c CHECK \`a b\` < 1000)
-        ENGINE = SharedReplacingMergeTree(d) PARTITION BY toYYYYMM(d) PRIMARY KEY (\`a b\`) ORDER BY (\`a b\`, -st) SAMPLE BY \`a b\`
+        ENGINE = SharedReplacingMergeTree($arguments) PARTITION BY toYYYYMM(d) PRIMARY KEY (\`a b\`) ORDER BY (\`a b\`, -st) SAMPLE BY \`a b\`
         TTL d + INTERVAL 5 YEAR DELETE WHERE st = 1 SETTINGS storage_policy = 's3_cache', shared_merge_tree_backup_mutations_timeout = 0,
-            deduplicate_merge_projection_mode = 'rebuild', allow_suspicious_low_cardinality_types = 1 COMMENT 'full'" | grep -v "^r1"
+            deduplicate_merge_projection_mode = 'rebuild', allow_suspicious_low_cardinality_types = 1 COMMENT 'full'" | grep -v "^s1"
     sql "BACKUP TABLE $name TO $(backup "$name")" | result
-    sql "ALTER TABLE $name ADD COLUMN z Array(String) DEFAULT ['1'] AFTER s, MODIFY COLUMN s COMMENT 'new', ADD INDEX j z TYPE bloom_filter" | grep -v "^r1"
+    sql "ALTER TABLE $name ADD COLUMN z Array(String) DEFAULT ['1'] AFTER s, ADD INDEX j z TYPE bloom_filter" | grep -v "^s1"
+    sql "ALTER TABLE $name MODIFY COLUMN s COMMENT 'new'" | grep -v "^s1"
     sql "BACKUP TABLE $name TO $(backup "$name.2")" | result
 done
 sql "DROP DATABASE $database SYNC"

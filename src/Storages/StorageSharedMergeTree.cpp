@@ -82,7 +82,6 @@ namespace ErrorCodes
     extern const int FAULT_INJECTED;
     extern const int FILE_DOESNT_EXIST;
     extern const int INCOMPATIBLE_COLUMNS;
-    extern const int INCONSISTENT_METADATA_FOR_BACKUP;
     extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
     extern const int NOT_IMPLEMENTED;
