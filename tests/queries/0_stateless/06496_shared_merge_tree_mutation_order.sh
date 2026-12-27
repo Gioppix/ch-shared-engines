@@ -20,7 +20,7 @@ function sql()
 
 function disable_failpoints()
 {
-    for name in smt_mutation_pause_before_commit smt_insert_pause_before_commit mt_mutate_task_pause_in_prepare \
+    for name in smt_mutation_pause_before_commit smt_insert_pause_before_send mt_mutate_task_pause_in_prepare \
         smt_commit_merge_mutate_zk_fail_after_op smt_commit_merge_mutate_zk_fail_before_op \
         smt_forget_done_mutations_early smt_snapshot_pause_after_parts; do
         sql "SYSTEM DISABLE FAILPOINT $name"
@@ -74,14 +74,15 @@ done
 echo "-- an insert that has begun before the mutation"
 create open
 sql "INSERT INTO open1 SELECT 1, 1, 1"
-sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_commit"
+sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_send"
+# It has its block number already.
 sql "INSERT INTO open1 SELECT 1, 2, 2" > "$out" &
-sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_commit PAUSE"
+sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_send PAUSE"
 sql "ALTER TABLE open2 UPDATE v = v + 100 WHERE 1 SETTINGS mutations_sync = 0"
 wait_for "SELECT sum(v) = 101 FROM open2"
 # Its part is still missing, so the mutation is not done.
 sql "SELECT is_done, parts_to_do $(mutations_of open2)"
-sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit"
+sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_send"
 wait
 cat "$out"
 wait_for "SELECT is_done $(mutations_of open2)"

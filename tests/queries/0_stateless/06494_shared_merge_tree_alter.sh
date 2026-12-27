@@ -89,7 +89,7 @@ echo "-- an insert that has begun before the ALTER"
 function insert_and_alter()
 {
     sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_commit"
-    sql "INSERT INTO $1 SETTINGS log_comment = '$1' $2" > "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-insert" &
+    sql "INSERT INTO $1 $2" > "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-insert" &
     sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_commit PAUSE"
     sql "$3"
     sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit"
