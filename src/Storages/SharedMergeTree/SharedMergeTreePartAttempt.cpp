@@ -249,10 +249,11 @@ bool SharedMergeTreePartDirectories::tryAdd(const String & directory, const Writ
     return writers.emplace(directory, writer).second;
 }
 
-void SharedMergeTreePartDirectories::remove(const String & directory)
+void SharedMergeTreePartDirectories::remove(const String & directory, const WriterPtr & writer)
 {
     std::lock_guard lock(mutex);
-    writers.erase(directory);
+    if (auto it = writers.find(directory); it != writers.end() && it->second == writer)
+        writers.erase(it);
 }
 
 VectorWithMemoryTracking<String> SharedMergeTreePartDirectories::getKeys(const Writer & writer) const
@@ -269,11 +270,10 @@ std::unique_ptr<SharedMergeTreePartAttempt> SharedMergeTreePartAttempt::tryStart
     if (!directories->tryAdd(directory, writer))
         return nullptr;
 
-    scope_guard remove_directory([&] { directories->remove(directory); });
-    std::unique_ptr<SharedMergeTreePartAttempt> res(new SharedMergeTreePartAttempt(
-        directories, std::move(disk), std::move(joined), kind, directory, std::move(on_discard), std::move(log), std::move(writer)));
-    remove_directory.release();
-    return res;
+    /// If the entry stayed, this server could not merge the same parts again. So the guard allocates nothing, and `writer` is copied below.
+    SCOPE_FAIL({ directories->remove(directory, writer); });
+    return std::unique_ptr<SharedMergeTreePartAttempt>(new SharedMergeTreePartAttempt(
+        directories, std::move(disk), std::move(joined), kind, directory, std::move(on_discard), std::move(log), writer));
 }
 
 SharedMergeTreePartAttempt::SharedMergeTreePartAttempt(
@@ -310,7 +310,7 @@ SharedMergeTreePartAttempt::~SharedMergeTreePartAttempt()
     if (state == State::Writing)
         discard();
     /// If the outcome of the commit stayed unknown, only the objects are kept.
-    directories->remove(writing_directory);
+    directories->remove(writing_directory, writer);
 }
 
 PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
@@ -489,7 +489,7 @@ void SharedMergeTreePartAttempt::setCommitted()
             tryLogCurrentException(log, "Cannot delete the objects of an empty merged part");
         }
     }
-    directories->remove(writing_directory);
+    directories->remove(writing_directory, writer);
     joined->attempts->commit(writer->id.kind, writer->id.counter);
 }
 
@@ -512,7 +512,7 @@ void SharedMergeTreePartAttempt::discard() noexcept
     try
     {
         LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
-        directories->remove(writing_directory);
+        directories->remove(writing_directory, writer);
         joined->attempts->discard(writer->id.kind, writer->id.counter);
         on_discard();
         deleteObjects();
