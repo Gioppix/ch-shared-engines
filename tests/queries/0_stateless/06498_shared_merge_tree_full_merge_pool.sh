@@ -47,7 +47,7 @@ slots=$(sql "SELECT value FROM system.metrics WHERE metric = 'BackgroundMergesAn
 
 # Of all tables, because each merge takes a slot, and those of ordinary tables would stop at the failpoint too. Tables that are created
 # later are not stopped, so the tables of all system logs have to exist before.
-sql "SYSTEM FLUSH LOGS"
+sql "SYSTEM FLUSH LOGS /* all tables */"
 sql "SYSTEM STOP MERGES"
 sql "CREATE TABLE r1 (p UInt16, k UInt64) ENGINE = SharedMergeTree('$path', '1') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
 sql "SYSTEM STOP MERGES r1"
