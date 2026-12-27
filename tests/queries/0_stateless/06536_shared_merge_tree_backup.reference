@@ -3,6 +3,7 @@ BACKUP_CREATED
 RESTORED
 m1	4	[1,2,4,6]
 m2	4	[1,2,4,6]
+13
 -- one partition
 BACKUP_CREATED
 RESTORED

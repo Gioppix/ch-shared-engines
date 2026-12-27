@@ -44,12 +44,12 @@ function rows()
 }
 
 for i in 1 2; do
-    sql "CREATE TABLE r$i (k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY k % 2 ORDER BY k
+    sql "CREATE TABLE r$i (k UInt64, PROJECTION p (SELECT sum(k))) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY k % 2 ORDER BY k
         SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
             old_parts_lifetime = 0, shared_merge_tree_dropped_parts_lifetime = 0"
 done
 for i in 1 2 3 4; do
-    sql "CREATE TABLE m$i (k UInt64) ENGINE = MergeTree PARTITION BY k % 2 ORDER BY k"
+    sql "CREATE TABLE m$i (k UInt64, PROJECTION p (SELECT sum(k))) ENGINE = MergeTree PARTITION BY k % 2 ORDER BY k"
 done
 
 echo "-- two replicas in one backup: each path has all rows once"
@@ -60,6 +60,7 @@ sql "BACKUP TABLE r1, TABLE r2 TO $s3_backup" | status
 sql "RESTORE TABLE r1 AS m1, TABLE r2 AS m2 FROM $s3_backup SETTINGS allow_different_table_def = 1" | status
 rows m1
 rows m2
+sql "SELECT sum(k) FROM m1 SETTINGS force_optimize_projection = 1"
 
 echo "-- one partition"
 sql "BACKUP TABLE r2 PARTITION '1' TO $(backup partition)" | status

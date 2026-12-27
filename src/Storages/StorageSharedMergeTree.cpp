@@ -1070,8 +1070,16 @@ void StorageSharedMergeTree::backupData(
             const auto part = updater->openHeldPart(tracked, check_cancelled);
             for (auto & part_entries : backupParts({part}, "", backup_entries_collector.getBackupSettings(), backup_entries_collector.getContext()))
             {
-                for (auto & [path, entry] : part_entries.backup_entries)
+                /// The name of the directory has the uid too. In a backup it is the name of the part, as with the other engines.
+                const auto directory = part->getDataPartStorage().getPartDirectory() + "/";
+                for (auto & [path_in_table, entry] : part_entries.backup_entries)
                 {
+                    /// The files of projections are below the name of the part already.
+                    const auto path = path_in_table.starts_with(directory)
+                        ? joinBackupPath(part->name, path_in_table.substr(directory.size()))
+                        : path_in_table;
+                    if (!path.starts_with(part->name + "/"))
+                        throw Exception(ErrorCodes::LOGICAL_ERROR, "The path {} in the backup is outside of the part {}", path, part->name);
                     /// The entry holds only the part. If that was opened after its removal, only `tracked` keeps its objects.
                     const auto holding_entry = wrapBackupEntryWith(std::move(entry), tracked);
                     for (const auto & data_path : data_paths)
