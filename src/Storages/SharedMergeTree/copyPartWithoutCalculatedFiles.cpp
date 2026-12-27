@@ -33,7 +33,6 @@ namespace
 {
 
 constexpr auto checksums_file = "checksums.txt";
-constexpr size_t max_copy_threads = 16;
 
 /// They belong to the place of the part, not to its data.
 bool isStateOfPart(const String & name)
@@ -142,7 +141,7 @@ MutableDataPartStoragePtr copyPartWithoutCalculatedFiles(
         const fs::path source_path = source.getRelativePath();
         ThreadPool pool(
             CurrentMetrics::IDiskCopierThreads, CurrentMetrics::IDiskCopierThreadsActive, CurrentMetrics::IDiskCopierThreadsScheduled,
-            std::min(max_copy_threads, std::max<size_t>(names.size(), 1)));
+            std::clamp<size_t>(settings.max_threads, 1, std::max<size_t>(names.size(), 1)));
         /// The last of all variables that the jobs use, because it waits for them.
         ThreadPoolCallbackRunnerLocal<void> runner(pool, ThreadName::ASYNC_COPY);
         for (const auto & name : names)
