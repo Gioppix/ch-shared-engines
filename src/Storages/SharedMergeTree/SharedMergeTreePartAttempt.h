@@ -85,7 +85,9 @@ public:
     /// because the record has a hash of them.
     void keepSmallFiles(IMergeTreeDataPart & part, UInt64 max_bytes);
 
-    /// The record of the finished part under its final name, with the hash of the TTLs that was set in the part. For a part with full storage, this writes the manifest.
+    /// The record of the finished part under its final name, with the hash of the TTLs that was set in the part. For a part with full storage, this
+    /// writes the manifest. An inserted part with packed storage gets one too if it has more than one object and the table can be recovered
+    /// without Keeper.
     ///
     /// `source` is the record of the part that was mutated. A mutation makes hard links to the files that it does not change, so
     /// before this, `copySharedObjects` has to be called. `min_metadata_version` is the one of the last `ALTER` that the part has
@@ -127,7 +129,8 @@ private:
         SharedMergeTreeSession::JoinedPtr joined_, char kind, const Strings & writing_directories_, std::function<void()> on_discard_, LoggerPtr log_,
         SharedMergeTreePartDirectories::WriterPtr writer_);
 
-    void writeManifest(const SharedMergeTree::Manifest & manifest, SharedMergeTree::PartRecord & record);
+    /// Returns the bytes of the object.
+    String writeManifest(const SharedMergeTree::Manifest & manifest, SharedMergeTree::PartRecord & record);
     void deleteObjects();
 
     enum class State

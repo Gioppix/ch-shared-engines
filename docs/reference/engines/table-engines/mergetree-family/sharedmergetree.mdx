@@ -16,7 +16,7 @@ The engine is not finished. Do not keep data in it that you cannot load again. T
 ## Create a table {#create-a-table}
 
 ```sql
-CREATE TABLE events
+CREATE TABLE events ON CLUSTER my_cluster
 (
     time DateTime,
     user_id UInt64,
@@ -33,11 +33,13 @@ SETTINGS storage_policy = 's3';
 - The server setting `shared_merge_tree_root_path` has to be the same on all servers that share tables, and must not change while there are any.
 - The database has to be `Atomic` or `Replicated`.
 
-To add a replica, run the same `CREATE` on another server.
+The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` database, or if the statement names the UUID. So to add a replica later, take the UUID of the table from `system.tables` and run the same statement on the new server with `CREATE TABLE events UUID '...'` and without `ON CLUSTER`. With a path that has no `{uuid}`, the same `CREATE` is enough.
 
 ## Remove a replica {#remove-a-replica}
 
-`DROP TABLE` on one server removes only this replica. The last replica also drops the table with its data. In a `Replicated` database, `DROP TABLE` is executed on all servers, so it always drops the table with its data.
+`DROP TABLE` on one server removes only this replica. The last replica also drops the table, and its data cannot be read any more. In a `Replicated` database, `DROP TABLE` is executed on all servers, so it always drops the table.
+
+For now, `DROP TABLE` does not delete the objects of the table from the object storage.
 
 If a server is gone for good, its name stays registered:
 
@@ -45,7 +47,7 @@ If a server is gone for good, its name stays registered:
 SYSTEM DROP REPLICA 'name' FROM TABLE events;
 ```
 
-For a `Replicated` database, use `SYSTEM DROP DATABASE REPLICA ... WITH TABLES`. As long as the name is registered, a `DROP TABLE` on the other servers does not drop the table, and the data stays in the object storage. To find such names, compare `total_replicas` with `active_replicas` in `system.replicas`.
+For a `Replicated` database, use `SYSTEM DROP DATABASE REPLICA ... WITH TABLES`. As long as the name is registered, a `DROP TABLE` on the other servers does not drop the table. To find such names, compare `total_replicas` with `active_replicas` in `system.replicas`.
 
 ## Detach and attach partitions {#detach-and-attach-partitions}
 
@@ -68,7 +70,7 @@ The statements work as for [other engines](/reference/statements/alter/partition
 
 ### What an ALTER waits for {#what-an-alter-waits-for}
 
-An `ALTER` that rewrites parts waits until all earlier mutations of the table are done, also an `UPDATE` or `DELETE`. It waits for at most `lock_acquire_timeout`, 120 seconds by default, and then ends with `CANNOT_ASSIGN_ALTER` and changes nothing. So a long `UPDATE` holds it up, and with a steady stream of them it can fail:
+An `ALTER` that rewrites parts waits until all earlier mutations of the table are done, also an `UPDATE` or `DELETE`. It waits for at most `lock_acquire_timeout`, 120 seconds by default, and then ends with `CANNOT_ASSIGN_ALTER` and changes nothing. So a long `UPDATE` holds it up, and with a steady stream of them it can fail. Meanwhile, other `ALTER` statements of the structure on the same server wait too, and can end with `TIMEOUT_EXCEEDED`:
 
 ```sql
 ALTER TABLE events RENAME COLUMN message TO text SETTINGS lock_acquire_timeout = 3600;
@@ -123,7 +125,7 @@ The objects of a part are deleted some time after the part was removed from the 
 | a merge | `old_parts_lifetime`, 8 minutes by default |
 | `DROP PARTITION`, `DROP PART`, `TRUNCATE` | `shared_merge_tree_dropped_parts_lifetime`, 1 day by default |
 
-Both are settings of the table. Each replica uses its own value, and the smallest one counts. So change them on all replicas:
+Both are settings of the table. For dropped parts the larger one of the two counts, so with `shared_merge_tree_dropped_parts_lifetime = 0` they still stay for `old_parts_lifetime`. Each replica uses its own values, and any of them can delete the objects, so the replica with the shortest time counts. Change the settings on all replicas:
 
 ```sql
 ALTER TABLE events ON CLUSTER my_cluster MODIFY SETTING shared_merge_tree_dropped_parts_lifetime = 0;
@@ -141,7 +143,12 @@ While the deletion is stopped, the log of each table in ClickHouse Keeper grows 
 
 ## Restore a dropped partition {#restore-a-dropped-partition}
 
-As long as the objects are there, the script `utils/shared-merge-tree/restore_dropped_parts.py` can rebuild the parts that `DROP PARTITION`, `DROP PART` or `TRUNCATE` has removed. It changes nothing in ClickHouse Keeper or in the bucket.
+The script `utils/shared-merge-tree/restore_dropped_parts.py` can rebuild the parts that `DROP PARTITION`, `DROP PART` or `TRUNCATE` has removed. It changes nothing in ClickHouse Keeper or in the bucket. It works only if both of these are true:
+
+- The entry of the statement is still in the log of the table. `restore_dropped_parts.py --path <path of the table> --list` shows the entries.
+- The deletion of none of its parts has begun. A replica marks parts in ClickHouse Keeper before it deletes their first object, and the script refuses marked parts, even if all their objects are still there. To stop the deletion later does not remove the mark.
+
+So be quick, and do all three steps of the previous section. The first one alone keeps the objects, but a replica can still mark the parts. The second and the third one prevent that.
 
 1. Stop the deletion, as described above.
 2. Run the script. Its header describes the arguments.

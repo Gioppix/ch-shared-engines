@@ -296,12 +296,12 @@ Strings StorageSharedMergeTree::getPartitionsToMutate(
 }
 
 Int64 StorageSharedMergeTree::commitMutation(
-    ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, const WaitForMutations & wait_for_mutations,
+    ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, std::optional<Int32> only_version, const WaitForMutations & wait_for_mutations,
     const ContextPtr & query_context, const CheckCancelled & check_cancelled)
 {
     /// The interpreter has checked the commands against this one.
     const auto checked_metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ false);
-    Int32 checked_version = schema ? schema->version - 1 : checked_metadata->getMetadataVersion();
+    Int32 checked_version = only_version.value_or(checked_metadata->getMetadataVersion());
     while (true)
     {
         check_cancelled();
@@ -309,7 +309,7 @@ Int64 StorageSharedMergeTree::commitMutation(
         const auto & table = *joined->table;
 
         const auto metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
-        if (!schema && metadata->getMetadataVersion() != checked_version)
+        if (!only_version && metadata->getMetadataVersion() != checked_version)
         {
             /// Otherwise a mutation could name a column that was dropped in the meantime, and would never end.
             auto validation_context = Context::createCopy(query_context);
@@ -375,7 +375,7 @@ Int64 StorageSharedMergeTree::commitMutation(
                 case Refused::Reason::Fence:
                     break;
                 case Refused::Reason::Metadata:
-                    if (schema)
+                    if (only_version)
                         throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER, "Another ALTER of the table was faster. Repeat the query");
                     /// The new structure has to be known here before the commands can be checked again. An `ALTER` changes the node
                     /// together with the log. If the log has nothing new, every further try would be refused too.
@@ -429,7 +429,7 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
     /// So every replica, and every retry here, understands the same partitions.
     resolvePartitionIdsOfScopedCommands(mutation.commands, query_context);
 
-    const auto entry = commitMutation(mutation, /*schema=*/ nullptr, /*wait_for_mutations=*/ {}, query_context, check_cancelled);
+    const auto entry = commitMutation(mutation, /*schema=*/ nullptr, /*only_version=*/ {}, /*wait_for_mutations=*/ {}, query_context, check_cancelled);
     updater->waitForEntry(entry, check_cancelled);
     waitForDoneMutation(mutation.znode_name, query_context->getSettingsRef()[Setting::mutations_sync], check_cancelled);
 }
@@ -897,7 +897,7 @@ CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id
             if (part.record->metadata_version < it->second->alter_version)
                 throw Exception(ErrorCodes::CANNOT_KILL,
                     "The mutation {} belongs to an ALTER and has not reached the part {} yet. Without it, the values of dropped or renamed "
-                    "columns of the part would be lost or come back. Wait until it is done, or drop the part if the mutation fails each time",
+                    "columns of the part would be lost or come back. Wait until it is done, or detach the part with DETACH PART if the mutation fails each time",
                     mutation_id, part.record->name);
     return forgetMutations({mutation_id}, check_cancelled) ? CancellationCode::CancelSent : CancellationCode::NotFound;
 }

@@ -1,0 +1,20 @@
+-- CLEAR COLUMN c
+1	5	35
+2	5	30
+1	5	35
+2	5	30
+1	0
+-- CLEAR INDEX i
+1	5	25
+2	5	30
+1	5	25
+2	5	30
+1	0
+-- with a change of the structure
+BAD_ARGUMENTS
+0
+-- it can be killed
+0	1
+0
+1	5	25
+2	5	30

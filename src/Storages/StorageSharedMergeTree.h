@@ -77,6 +77,9 @@ public:
     void shutdown(bool is_drop) override;
     void drop() override;
 
+    /// `SYSTEM RESTORE REPLICA`: joins again after the name of this replica was removed.
+    void restoreReplica();
+
     void checkTableCanBeRenamed(const StorageID & new_name) const override;
     void rename(const String & new_path_to_table_data, const StorageID & new_table_id) override;
 
@@ -227,6 +230,8 @@ public:
     bool dropReplica(const String & replica, SharedMergeTreeSession::MemberObservation & observed, const QueryStatusPtr & query_status);
 
 private:
+    static inline const String recovery_setting_name = "shared_merge_tree_recovery_period_seconds";
+
     friend class SharedMergeTreeCleaner;
     friend class SharedMergeTreeMergeTask;
     friend class SharedMergeTreePartsUpdater;
@@ -300,8 +305,9 @@ private:
     using WaitForMutations = std::function<bool()>;
     /// Commits the mutation and returns the number of its log entry. With `schema`, it is the mutation of an `ALTER`, and the same entry
     /// changes the structure. `wait_for_mutations` is needed only then: no other mutation may be unfinished at this moment.
+    /// With `only_version`, the commit is refused if the structure has another metadata version, otherwise the commands are checked again.
     Int64 commitMutation(
-        ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, const WaitForMutations & wait_for_mutations,
+        ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, std::optional<Int32> only_version, const WaitForMutations & wait_for_mutations,
         const ContextPtr & query_context, const CheckCancelled & check_cancelled);
     /// For `mutations_sync`. Throws if the mutation was killed, or if a part of it has failed on this server.
     void waitForDoneMutation(const String & id, UInt64 mutations_sync, const CheckCancelled & check_cancelled);
@@ -335,6 +341,7 @@ private:
 
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
+    SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
 
     /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`. `tryStartPart` returns nothing if this
     /// server still writes another part to the directory.
@@ -461,6 +468,8 @@ private:
     /// Both return false if they have to begin again with a new block number.
     bool tryDropPartition(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool detach, PartitionStatement & statement);
+    /// Throws if the detached part has missed a mutation that changed the structure of all others.
+    void checkHasMutationsOfAlters(const SharedMergeTree::PartRecord & detached) const;
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);

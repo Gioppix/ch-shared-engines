@@ -397,7 +397,10 @@ scope_guard StorageSharedMergeTree::registerMerge(SharedMergeTreeMergeTask & mer
     size_t live_inputs = 0;
     for (const auto & part : updater->getSnapshot({merge.getPartitionId()}).parts)
         live_inputs += merge.hasInput(part.record->uid);
-    if (shutdown_called || !joined || !merge.isOf(*joined) || live_inputs != merge.getJob().inputs.size())
+    /// One of them can have been killed.
+    const auto mutations = updater->getMutations();
+    const bool has_all_mutations = std::ranges::all_of(merge.getMutationIDs(), [&](const auto & id) { return mutations->getEntries().contains(id); });
+    if (shutdown_called || !joined || !merge.isOf(*joined) || live_inputs != merge.getJob().inputs.size() || !has_all_mutations)
         merge.stop();
     return res;
 }

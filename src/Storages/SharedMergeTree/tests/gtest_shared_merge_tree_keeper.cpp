@@ -130,6 +130,8 @@ public:
 class SharedMergeTreeKeeperTest : public ::testing::Test
 {
 protected:
+    explicit SharedMergeTreeKeeperTest(bool has_recovery = false) : table(marker, registry, has_recovery) { }
+
     zkutil::ZooKeeper::Ptr makeKeeper()
     {
         auto impl = std::make_unique<InterleavedKeeper>(zkutil::ZooKeeperArgs{});
@@ -143,7 +145,7 @@ protected:
     SharedMergeTreeKeeper::Creation creation = SharedMergeTreeKeeper::reserveIncarnation(*zk, "/smt", root.root_id);
     TableMarker marker{creation.incarnation(), "/smt", root.root_id, 16, {}};
     RegistryEntry registry{"/t", marker.incarnation, marker.root_id, "s3", "https://example.com", "test", "data/", 16, {}};
-    SharedMergeTreeKeeper table{marker, registry};
+    SharedMergeTreeKeeper table;
     Replica owner{String(32, 'c'), String(32, 'd'), String(32, 'e'), {}, {}};
     Epoch record{"r1", owner.server, "localhost", 1, {}, 1, zk->getNegotiatedSessionTimeoutMS(), String(32, 'b'), {}};
     SharedMergeTreeKeeper::JoinedEpoch joined{};
@@ -3769,6 +3771,103 @@ TEST_F(SharedMergeTreeKeeperTest, DropTableWithMutations)
     zk->create(table.mutationsPath() + "/foreign", "", zkutil::CreateMode::Persistent);
     EXPECT_THROW(table.finishDrop(*zk), Exception);
     zk->remove(table.mutationsPath() + "/foreign");
+    table.finishDrop(*zk);
+    EXPECT_FALSE(zk->exists("/t"));
+}
+
+/// The table was created with recovery on. At this level nobody checks the state before a join.
+class SharedMergeTreeRecoverableKeeperTest : public SharedMergeTreeKeeperTest
+{
+protected:
+    SharedMergeTreeRecoverableKeeperTest() : SharedMergeTreeKeeperTest(/*has_recovery=*/ true) { }
+
+    auto open() const { return SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root, "r1"); }
+
+    Recovery getRecovery() const { return parseRecord<Recovery>(zk->get(table.recoveryPath())); }
+
+    void replace() const { zk->create(table.replacedPath(), "", zkutil::CreateMode::Persistent); }
+
+    size_t countEntries() const { return zk->getChildren(table.logPath()).size(); }
+};
+
+TEST_F(SharedMergeTreeRecoverableKeeperTest, TurnOnOnce)
+{
+    const auto opened = open();
+    ASSERT_EQ(opened.state, OpenState::Table);
+    EXPECT_TRUE(opened.table->hasRecovery());
+    EXPECT_EQ(opened.recovery.state, "starting");
+    EXPECT_EQ(opened.recovery.generation, 1);
+    EXPECT_EQ(opened.recovery.position, 0);
+    EXPECT_EQ(opened.recovery.id, createEntry().id);
+
+    /// The table was dropped and created again. The version of the new record is the same.
+    const auto data = zk->get(table.markerPath());
+    zk->remove(table.markerPath());
+    zk->create(table.markerPath(), data, zkutil::CreateMode::Persistent);
+    table.setRecoveryOn(*zk, opened, 0, createEntry().id);
+    EXPECT_EQ(getRecovery().state, "starting");
+
+    const auto again = open();
+    table.setRecoveryOn(*zk, again, 0, createEntry().id);
+    EXPECT_EQ(getRecovery().state, "on");
+    EXPECT_EQ(getRecovery().id, createEntry().id);
+
+    /// Another replica was faster, and the position has moved since.
+    auto recovery = getRecovery();
+    recovery.position = 5;
+    zk->set(table.recoveryPath(), serializeRecord(recovery));
+    table.setRecoveryOn(*zk, again, 0, createEntry().id);
+    EXPECT_EQ(getRecovery().position, 5);
+    EXPECT_EQ(open().recovery.state, "on");
+
+    /// The feature keeps older servers away, so the state needs it.
+    zk->set("/t/format", serializeRecord(Format{}));
+    EXPECT_EQ(open().state, OpenState::Damaged);
+}
+
+TEST_F(SharedMergeTreeRecoverableKeeperTest, NothingIsCommittedAfterReplacement)
+{
+    auto expect_refused = [&](const SharedMergeTreeKeeper::CommitResult & result)
+    {
+        ASSERT_TRUE(std::holds_alternative<Refused>(result));
+        EXPECT_EQ(std::get<Refused>(result).reason, Refused::Reason::Replaced);
+        EXPECT_EQ(std::get<Refused>(result).path, table.replacedPath());
+    };
+
+    const auto merge = prepareMerge();
+    auto job = acquireJob(merge);
+    auto insert = allocate();
+    auto mutation = allocateMutation(table.readMutations(*zk));
+    auto view = readPartition();
+    auto drop = table.allocateDrop(client, joined, "all", view.at("all"));
+    const auto lease = table.takeLease(*zk, joined);
+    ASSERT_TRUE(lease);
+    const auto hashes = createTokens(1);
+    const auto tokens = table.listTokens(*zk, [](const String &) { return false; });
+    ASSERT_EQ(tokens.size(), 1);
+    const auto entries = countEntries();
+    const auto parts = zk->getChildren(table.partsPath());
+
+    replace();
+    expect_refused(insert->send(insertWithTokens(*insert, 7, {"all_x"}), pin(0)));
+    expect_refused(job->send(merge, pin(0)));
+    expect_refused(mutation->send(mutationEntry(*mutation), pin(0), 0));
+    expect_refused(drop->send(dropEntry({}, {0, 3}), pin(0), {}, nullptr, &view));
+    EXPECT_THROW(table.appendEmptyEntry(*zk, joined, entry("empty", 'f', 8), entries - 1), Coordination::Exception);
+    EXPECT_THROW(table.removeTokens(*zk, joined, *lease, tokens), Coordination::Exception);
+    EXPECT_THROW(table.closeOwnEpoch(*zk, joined, closeEntry()), Coordination::Exception);
+    zk->remove(table.activePath(owner.epoch));
+    EXPECT_THROW(
+        table.removeMember(*zk, "r1", owner.epoch, closeEntry(table.newEpoch(*zk)), nullptr, observe()), Coordination::Exception);
+
+    EXPECT_EQ(countEntries(), entries);
+    EXPECT_EQ(zk->getChildren(table.partsPath()), parts);
+    EXPECT_TRUE(zk->exists(table.tokenPath(hashes[0])));
+    EXPECT_TRUE(zk->exists(table.epochPath(owner.epoch)));
+    EXPECT_TRUE(zk->exists(table.replicaPath("r1")));
+
+    /// The old side can still be removed.
+    EXPECT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
     table.finishDrop(*zk);
     EXPECT_FALSE(zk->exists("/t"));
 }
