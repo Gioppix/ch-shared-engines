@@ -94,6 +94,11 @@ public:
     /// Applies the log up to the head in the session of `joined_`, and returns the parts of these partitions. Throws if
     /// `joined_` is not the current one any more.
     Snapshot applyToHead(const JoinedPtr & joined_, const NameSet & partition_ids, const CheckCancelled & check_cancelled);
+    /// The same for a task of the background schedule pool. It must not wait for `task`, which needs a thread of the same pool: if the
+    /// tasks that wait take all threads, nobody ever reads the log. The pool runs only a part of its threads for one type of tasks, but
+    /// that does not help if it is small or if several types wait. So this thread applies the log itself, and throws if another one does
+    /// that for too long. Not for queries, because the memory limit of a query, or its end, could stop it in the middle.
+    Snapshot applyToHeadInBackground(const JoinedPtr & joined_, const NameSet & partition_ids);
     /// The same without the parts. Returns false after the timeout.
     bool waitForHead(const JoinedPtr & joined_, const CheckCancelled & check_cancelled, std::optional<UInt64> timeout_ms = {});
 
@@ -231,6 +236,8 @@ private:
     MergeTreeData::MutableDataPartPtr takeLocalPart(const String & uid);
 
     void run();
+    /// Needs `apply_mutex`.
+    void applyLog();
     /// Takes the small files out of the entry.
     void applyEntry(Int64 number, SharedMergeTree::LogEntry & entry);
     /// Whether a watch on the next entry is set and has not fired. Then there is no newer entry that this server was told about.
@@ -241,7 +248,10 @@ private:
     void change(TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, EntryID last_entry);
     void writePosition(const Joined & current);
     /// Without this, removed parts would stay in memory although nobody reads them, and all of them would count as used.
+    /// A task of its own, because it waits until their directories are deleted, and a slow disk must not hold back the log.
     void forgetRemovedParts() noexcept;
+    /// Returns false as long as the position should wait for `forgetRemovedParts`. Without that, each merge would need two writes.
+    bool tryForgetRemovedParts(time_t now);
 
     void scheduleOpening(const TrackedPartPtr & part);
     void scheduleAllOpenings();
@@ -272,15 +282,23 @@ private:
         std::shared_ptr<std::atomic<bool>> has_fired;
     };
 
-    /// Held while entries are applied, so by the task or by `activate`. Taken before the lock of the parts.
-    mutable std::mutex apply_mutex;
+    /// Held while entries are applied, so by the task, by `applyToHeadInBackground` or by `activate`. Taken before the lock of the parts.
+    mutable std::timed_mutex apply_mutex;
     LoadedState loaded;
     /// The `id` of the entry `position`. Both change together, because another pair looks as if Keeper had lost writes.
     String last_applied_id;
     /// In the order of the entries.
     ListWithMemoryTracking<RemovedParts> removed_parts_in_use;
     /// The storage has outdated parts.
-    bool has_removed_parts = false;
+    std::atomic<bool> has_removed_parts = false;
+    enum class Forgetting : uint8_t
+    {
+        No,
+        Running,
+        Done, /// and the position was not written since.
+    };
+    std::atomic<Forgetting> forgetting = Forgetting::No;
+    time_t forgetting_since = 0;
     /// The last watch that was set in this session.
     EntryWatch next_entry_watch;
     /// The last content of the position node, and when it can be written again.
@@ -328,6 +346,7 @@ private:
 
     BackgroundSchedulePoolTaskHolder opening_task;
     BackgroundSchedulePoolTaskHolder resolving_task;
+    BackgroundSchedulePoolTaskHolder forgetting_task;
     BackgroundSchedulePoolTaskHolder task;
 };
 

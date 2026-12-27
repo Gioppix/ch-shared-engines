@@ -770,6 +770,23 @@ SharedMergeTreePartAttemptPtr StorageSharedMergeTree::startPart(
     return attempt;
 }
 
+scope_guard StorageSharedMergeTree::claimTemporaryDataDirectory(const DiskPtr & disk, const String & directory) const
+{
+    const auto joined = session->tryGetJoined();
+    if (!joined)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Cannot write temporary data of a new part, because the table has no session with Keeper");
+
+    auto claim = std::make_shared<scope_guard>(MergeTreeData::claimTemporaryDataDirectory(disk, directory));
+    /// Its objects are deleted with the guard. If the server dies before that, they belong to a part that was never committed. The kind
+    /// is the one of a merge also for an insert, because after a loss of Keeper, objects of an unknown insert are kept and offered.
+    auto attempt = std::shared_ptr<SharedMergeTreePartAttempt>(startPart(joined, 'm', directory));
+    return [owned_claim = std::move(claim), owned_attempt = std::move(attempt)]() mutable
+    {
+        owned_attempt.reset();
+        owned_claim.reset();
+    };
+}
+
 UInt64 StorageSharedMergeTree::getMaxBytesOfSmallFiles() const
 {
     const UInt64 max_bytes = (*getSettings())[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log];
@@ -854,6 +871,31 @@ Manifest StorageSharedMergeTree::readManifest(const PartRecord & record) const
     SCOPE_EXIT_MEMORY_SAFE({ overlay_disk->removeRecursive(directory); });
 
     return parseRecord<Manifest>(readMetadata(record, path, record.manifest->size, record.metadata_hash)->getData());
+}
+
+void StorageSharedMergeTree::setBlockNumber(IMergeTreeDataPart & part, Int64 block_number)
+{
+    part.info.min_block = block_number;
+    part.info.max_block = block_number;
+    part.setName(part.getNewName(part.info));
+
+    /// With `part_minmax_index_columns = 'with_block_number_offset'`, parts are skipped by the range of `_block_number`. So the index
+    /// may never be older than the block number, or queries would leave out the rows of the part.
+    const auto metadata_snapshot = part.getMetadataSnapshot();
+    const auto settings = part.storage.getSettings();
+    const auto columns = getMinMaxColumns(*metadata_snapshot, settings);
+    const auto num_key_columns = getMinMaxColumns(*metadata_snapshot, settings, MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY).size();
+    const auto old_index = part.getMinMaxIndex();
+    if (columns.size() == num_key_columns && old_index->hyperrectangle.size() <= num_key_columns)
+        return;
+    auto index = std::make_shared<IMergeTreeDataPart::MinMaxIndex>(*old_index);
+    if (!index->initialized)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The part {} has no min-max index before its commit", part.name);
+    /// The ranges of an earlier request go in any case: the setting can change between two requests. An unknown range skips nothing.
+    index->hyperrectangle.erase(index->hyperrectangle.begin() + num_key_columns, index->hyperrectangle.end());
+    index->hyperrectangle.resize(columns.size(), Range::createWholeUniverse());
+    index->setComputedBlockColumns(part, part.rows_count, metadata_snapshot);
+    part.setMinMaxIndex(std::move(index));
 }
 
 void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid)

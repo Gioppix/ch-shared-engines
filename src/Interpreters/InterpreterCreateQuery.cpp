@@ -1758,6 +1758,9 @@ InterpreterCreateQuery::TableProperties InterpreterCreateQuery::getTableProperti
         {
             if (!endsWith(as_storage->getName(), "MergeTree"))
                 throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Only support CLONE AS from tables of the MergeTree family");
+            /// Such a table cannot give or take parts of other tables yet. Without this check, an empty table would stay.
+            if (as_storage->isSharedStorage() || (create.storage && startsWith(create.storage->engine->name, "Shared")))
+                throw Exception(ErrorCodes::NOT_IMPLEMENTED, "SharedMergeTree does not support CLONE AS yet. Use INSERT ... SELECT");
 
             if (create.storage)
             {
