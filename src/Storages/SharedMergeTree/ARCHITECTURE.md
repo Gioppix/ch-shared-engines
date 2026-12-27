@@ -903,7 +903,7 @@ Orphans are blobs that no record names: of failed attempts, and of a `PUT` that 
 
 If no attempt is open, the mark is the next counter that will be given out.
 
-An epoch is **closed** if `closed_epochs/<e>` exists or the list in `closed_epochs` contains it. Both are read in one multi-read. The cleaner moves old nodes into the list, in one multi that sets the list at the version it read and removes the nodes. So the proof is kept for the life of the table, at 40 bytes for each start of a replica instead of one node: 10 replicas that restart every week need 21 KB a year. The list holds at most 10,000 epochs (400 KB), far below the limit of a request. If it is full, further proofs stay as nodes, and an alert points to replicas that restart too often. A proof is never dropped.
+An epoch is **closed** if `closed_epochs/<e>` exists or the list in `closed_epochs` contains it. Both are read in one multi-read. When there are at least 100 nodes, a cleaner moves up to 100 of them into the list, in one multi that sets the list at the version it read and removes the nodes. That is rare on purpose, because a join that runs at the same time has to begin again. So the proof is kept for the life of the table, at 40 bytes for each start of a replica instead of one node: 10 replicas that restart every week need 21 KB a year. The list holds at most 10,000 epochs (400 KB), far below the limit of a request. If it is full, further proofs stay as nodes, and an alert points to replicas that restart too often. A proof is never dropped.
 
 A uid is **final** if its epoch is closed or its counter is below the mark of its epoch and kind. No commit of a final uid can still succeed. The order of a sweep matters: **candidates first, owners afterwards.**
 
