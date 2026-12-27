@@ -140,6 +140,12 @@ done
 sql "SYSTEM RECONNECT ZOOKEEPER"
 sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
 wait
+# The other replica has lost its session too, and it can need more time to join again.
+end=$((SECONDS + 60))
+until sql "SYSTEM SYNC REPLICA r2" 2>/dev/null; do
+    ((SECONDS < end)) || { echo "timeout"; break; }
+    sleep 0.1
+done
 show
 
 echo "-- everything"

@@ -17,6 +17,7 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int CANNOT_READ_ALL_DATA;
     extern const int LOGICAL_ERROR;
 }
 
@@ -34,6 +35,13 @@ PackedFilesHead::PackedFilesHead(std::string_view data_)
 
 PackedFilesHeadPtr PackedFilesHead::read(const DiskPtr & disk, const String & data_file_name, const ReadSettings & settings, size_t size)
 {
+    if (auto head = tryRead(disk, data_file_name, settings, size))
+        return head;
+    throw Exception(ErrorCodes::CANNOT_READ_ALL_DATA, "The file {} has less than {} bytes", data_file_name, size);
+}
+
+PackedFilesHeadPtr PackedFilesHead::tryRead(const DiskPtr & disk, const String & data_file_name, const ReadSettings & settings, size_t size)
+{
     auto head_settings = PackedFilesReader::disableDirectIOAndMmap(settings).adjustBufferSize(size);
     head_settings.remote_fs_settings.large_buffer_size = std::min(std::max<size_t>(1, size), head_settings.remote_fs_settings.large_buffer_size);
 
@@ -45,7 +53,8 @@ PackedFilesHeadPtr PackedFilesHead::read(const DiskPtr & disk, const String & da
     ReadBufferFromFileView in(pipeline.build(), data_file_name, 0, size, /*bound_cache_reads=*/ true);
 
     auto head = makeServerOwned<PackedFilesHead>(size);
-    in.readStrict(head->data.data(), size);
+    if (in.read(head->data.data(), size) != size)
+        return nullptr;
     return head;
 }
 

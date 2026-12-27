@@ -30,6 +30,8 @@ public:
     /// Reads the first `size` bytes with one request. The filesystem cache does not extend the request to its alignment.
     /// Throws if the file is shorter.
     static PackedFilesHeadPtr read(const DiskPtr & disk, const String & data_file_name, const ReadSettings & settings, size_t size);
+    /// The same, but returns nothing if the file is shorter.
+    static PackedFilesHeadPtr tryRead(const DiskPtr & disk, const String & data_file_name, const ReadSettings & settings, size_t size);
 
     /// Memory that belongs to the server, see `ServerOwnedMemoryScope`.
     static PackedFilesHeadPtr create(std::string_view data);
