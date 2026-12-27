@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-parallel
+# no-fasttest: needs S3
+# no-parallel: a failpoint
+
+# The client also prints log messages of the server, and one of them can name another error than the statement.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_end"' EXIT
+
+# When the last replica of a table with recovery is dropped, the object storage gets the rest of the log and the end of the table, before
+# anything is removed from Keeper.
+
+root="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
+
+function sql()
+{
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
+}
+
+function wait_for()
+{
+    for _ in {1..600}; do
+        [[ $(sql "$1") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: $1"
+}
+
+# With such a long period, no delta is written by itself.
+function create()
+{
+    sql "CREATE TABLE $1_$2 (k UInt64) ENGINE = SharedMergeTree('$root/$1', '$2') ORDER BY k
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
+            shared_merge_tree_recovery_period_seconds = 10000"
+}
+
+function get_prefix()
+{
+    local location
+    location=$(sql "SELECT concat(extract(value, 'endpoint: ([^\n]*)'), '/', extract(value, 'bucket: ([^\n]*)'), '/', extract(value, 'prefix: ([^\n]*)'))
+        FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND name = '$1' FORMAT TSV")
+    sed -E 's|([^:])/+|\1/|g' <<< "$location"
+}
+
+function get_incarnation()
+{
+    sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$root/$1' AND name LIKE 'table-%'"
+}
+
+function read_object()
+{
+    sql "SELECT * FROM s3('$prefix/$1', 'clickhouse', 'clickhouse', 'LineAsString', 'x String')"
+}
+
+function count_objects()
+{
+    sql "SELECT count() FROM s3('$prefix/$1', 'clickhouse', 'clickhouse', 'One')"
+}
+
+echo "-- the last replica writes the entries of the log"
+create a 1
+create a 2
+incarnation=$(get_incarnation a)
+prefix=$(get_prefix "$incarnation")
+sql "SELECT x = 'path: $root/a' FROM s3('$prefix/recovery_index/*/$incarnation', 'clickhouse', 'clickhouse', 'LineAsString', 'x String') WHERE x LIKE 'path: %'"
+sql "DETACH TABLE a_1; ATTACH TABLE a_1"
+sql "DROP TABLE a_1 SYNC"
+last=$(sql "SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$root/a/log'")
+echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end")"
+sql "DROP TABLE a_2 SYNC"
+echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end")"
+[[ "$last" -gt 0 ]] || echo "the log has no entries"
+read_object "recovery/$incarnation/delta-*" | grep -xF "to: $last" | sed "s/$last/the last entry before the drop/"
+read_object "recovery/$incarnation/end" | grep "decision"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$root' AND name = 'a'"
+
+echo "-- a drop that was interrupted is finished by the next CREATE, which writes the end first"
+create b 1
+incarnation=$(get_incarnation b)
+sql "DETACH TABLE b_1; ATTACH TABLE b_1"
+sql "SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_end"
+sql "DROP TABLE b_1 SYNC" &
+wait_for "SELECT count() FROM system.zookeeper WHERE path = '$root/b' AND name LIKE 'dropping-%'"
+create b 2 | grep -oF "Injected failure before the end of the dropped table" | head -n 1
+echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end")"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$root/b' AND name LIKE 'dropping-%'"
+sql "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_end"
+create b 2
+wait
+echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end")"
+sql "SELECT count(), sum(is_readonly) FROM system.replicas WHERE database = currentDatabase()"
+sql "DROP TABLE b_2 SYNC"
+
+echo "-- the table was recovered in another place, so its nodes and objects stay"
+create c 1
+incarnation=$(get_incarnation c)
+sql "INSERT INTO FUNCTION s3('$prefix/recovery/$incarnation/end', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
+    SELECT 'format version: 1\ndecision: successor\nroot id: $(printf 'a%.0s' {1..32})\nsuccessor: $(printf 'b%.0s' {1..32})\n'"
+sql "DROP TABLE c_1 SYNC"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$root/c' AND (name LIKE 'dropping-%' OR name IN ('log', 'recovery'))"
+create c 2 | grep -oE "was recovered in another place, so its nodes stay here|\([A-Z_]{4,}\)" | sort -u
+sql "SELECT count() FROM system.tables WHERE database = currentDatabase()"
+# The audit does not know such a table yet.
+curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$prefix/recovery/$incarnation/end"
+create c 2
+sql "DROP TABLE c_2 SYNC"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$root'"

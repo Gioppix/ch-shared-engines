@@ -104,6 +104,9 @@ public:
         std::function<SharedMergeTreeRecoveryObjects(const String & incarnation)> get_recovery_objects;
         /// In each new session, before anything is committed in it.
         std::function<std::optional<RecoveryProblem>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &, Int64 marker_czxid)> check_recovery;
+        /// After the last replica has left a table, and before its nodes are removed. Returns false if they have to stay.
+        std::function<bool(zkutil::ZooKeeper &, const SharedMergeTreeKeeper::OpenResult &, const std::function<void()> & check_cancelled)>
+            finish_recovery;
         /// Whether `check_recovery` has to look again.
         std::function<bool()> has_recovery_problem;
         /// Reads the parts in the new epoch. Returns the number of the last entry of the log that they contain.

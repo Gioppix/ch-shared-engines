@@ -32,6 +32,7 @@
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/PartitionCommands.h>
+#include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
@@ -222,6 +223,10 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             {
                 return recovery->check(keeper, table, marker_czxid);
             },
+            .finish_recovery = [this](auto & keeper, const auto & opened, const auto & check_cancelled)
+            {
+                return recovery->finishDroppedTable(keeper, *opened.table, opened.marker_czxid, check_cancelled);
+            },
             .has_recovery_problem = [this] { return recovery->hasProblem(); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
@@ -326,6 +331,13 @@ StoragePolicyPtr StorageSharedMergeTree::getStoragePolicy() const
 String StorageSharedMergeTree::getObjectPath(const String & key) const
 {
     return (std::filesystem::path(overlay_disk->getObjectStorage()->getCommonKeyPrefix()) / key).string();
+}
+
+SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryIndex(const String & table_path) const
+{
+    return {
+        overlay_disk->getObjectStorage(), getObjectPath(fmt::format("recovery_index/{}/", getRecoveryIndexName(table_path))),
+        getContext()->getReadSettings(), getContext()->getWriteSettings()};
 }
 
 SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryObjects(const String & incarnation) const

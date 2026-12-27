@@ -44,13 +44,15 @@ void checkRead(const auto & read, const String & path)
 }
 
 SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
-    zkutil::ZooKeeper & keeper, Int64 marker_czxid, size_t max_bytes, std::optional<Int64> last_entry) const
+    zkutil::ZooKeeper & keeper, Int64 marker_czxid, size_t max_bytes, std::optional<Int64> last_entry, LogOf log_of) const
 {
+    const bool is_dropped = log_of == LogOf::DroppedTable;
+    const auto marker_path = is_dropped ? tablePath() + "/dropping-" + marker.incarnation : markerPath();
     std::optional<RecoveryLog> result;
     size_t bytes = 0;
     while (true)
     {
-        Strings paths{markerPath(), recoveryPath(), replacedPath()};
+        Strings paths{marker_path, recoveryPath(), replacedPath()};
         const size_t first_entry = paths.size();
         if (result)
         {
@@ -69,8 +71,20 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
         /// One request shows one state.
         auto reads = keeper.tryGet(paths);
         if (reads[0].error == Error::ZNONODE || (reads[0].error == Error::ZOK && reads[0].stat.czxid != marker_czxid))
-            throwDropped(tablePath());
+        {
+            if (!is_dropped)
+                throwDropped(tablePath());
+            result.emplace();
+            result->is_removed = true;
+            return std::move(*result);
+        }
         checkRead(reads[0], paths[0]);
+        if (is_dropped && reads[1].error == Error::ZNONODE)
+        {
+            result.emplace();
+            result->is_removed = true;
+            return std::move(*result);
+        }
         checkRead(reads[1], paths[1]);
         if (reads[2].error != Error::ZNONODE)
             checkRead(reads[2], paths[2]);
@@ -102,6 +116,8 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
                 return std::move(*result);
             }
             checkRead(reads[i], paths[i]);
+            if (is_dropped && reads[i].stat.czxid == marker_czxid)
+                return std::move(*result);
             const size_t size = reads[i].data.size();
             if (!last_entry && !result->entries.empty() && bytes + size > max_bytes)
                 return std::move(*result);
@@ -116,7 +132,7 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
 }
 
 bool SharedMergeTreeKeeper::advanceRecovery(
-    zkutil::ZooKeeper & keeper, Int64 marker_czxid, const RecoveryLog & read, Int64 position, const String & id) const
+    zkutil::ZooKeeper & keeper, Int64 marker_czxid, const RecoveryLog & read, Int64 position, const String & id, LogOf log_of) const
 {
     if (position <= read.recovery.position)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The recovery position of the table {} cannot go from {} to {}",
@@ -126,7 +142,7 @@ bool SharedMergeTreeKeeper::advanceRecovery(
     recovery.position = position;
     recovery.id = id;
     Requests ops{
-        checkIdentity(markerPath(), marker_czxid),
+        checkIdentity(log_of == LogOf::DroppedTable ? tablePath() + "/dropping-" + marker.incarnation : markerPath(), marker_czxid),
         zkutil::makeSetRequest(recoveryPath(), serializeRecord(recovery), read.version)};
     checkNotReplaced(ops);
     Responses responses;

@@ -1,4 +1,5 @@
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
+#include <IO/Deflate/Checksums.h>
 #include <Storages/SharedMergeTree/RecordIO.h>
 
 
@@ -75,6 +76,11 @@ String getGenerationStartName(UInt64 generation)
     return "start-" + checkGeneration(generation);
 }
 
+String getRecoveryIndexName(const String & table_path)
+{
+    return fmt::format("{:08x}", Deflate::crc32(0, table_path.data(), table_path.size()));
+}
+
 String getSegmentName(const StateName & state, UInt64 number)
 {
     const auto name = state.toString();
@@ -103,6 +109,13 @@ template <> struct Codec<GenerationStart>
         io.field("first", r.first);
         require(StateName::parse(r.first).is_first, "first");
     }
+};
+
+template <> struct Codec<RecoveryIndexEntry>
+{
+    static constexpr bool has_end_mark = true;
+
+    void operator()(auto & io, auto & r) const { io.field("path", r.table_path); }
 };
 
 template <> struct Codec<IncarnationEnd>
@@ -144,5 +157,6 @@ INSTANTIATE_SHARED_MERGE_TREE_RECORD(GenerationEnd);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(GenerationStart);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(IncarnationEnd);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Predecessors);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(RecoveryIndexEntry);
 
 }

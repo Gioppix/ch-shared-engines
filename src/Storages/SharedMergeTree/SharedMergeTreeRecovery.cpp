@@ -31,6 +31,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_drop_table_throw_before_end[];
     extern const char smt_recovery_throw_before_position[];
     extern const char smt_recovery_write_base_always[];
 }
@@ -167,6 +168,9 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
                     "Keeper does not have everything that it has confirmed before, for example because it was restored from an older "
                     "snapshot. {}. The table has to be recovered from the object storage", describeEntry(chain->entries, found.entries))};
 
+            /// The table exists, and this replica has not committed anything yet.
+            writeIndexEntry(table);
+
             last_look_ns = now_ns;
             base_position = chain->beginning;
             deltas_after_base = chain->deltas;
@@ -197,6 +201,61 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
     if (!result && generation)
         task->schedule();
     return result;
+}
+
+void SharedMergeTreeRecovery::writeIndexEntry(const SharedMergeTreeKeeper & table)
+{
+    const auto & incarnation = table.getMarker().incarnation;
+    if (indexed_incarnation == incarnation)
+        return;
+    storage.getRecoveryIndex(table.tablePath()).write(incarnation, RecoveryIndexEntry{table.tablePath(), {}});
+    indexed_incarnation = incarnation;
+}
+
+bool SharedMergeTreeRecovery::finishDroppedTable(
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 dropping_czxid, const std::function<void()> & check_cancelled) const
+{
+    if (!table.hasRecovery())
+        return true;
+
+    using LogOf = SharedMergeTreeKeeper::LogOf;
+    const auto & incarnation = table.getMarker().incarnation;
+    const auto objects = storage.getRecoveryObjects(incarnation);
+    while (true)
+    {
+        check_cancelled();
+        auto read = table.readRecoveryLog(keeper, dropping_czxid, max_bytes_in_delta, /*last_entry=*/ {}, LogOf::DroppedTable);
+        if (read.is_removed)
+            return true;
+        if (read.entries.empty())
+            break;
+
+        const Delta own{*read.recovery.id, std::move(read.entries), {}};
+        const auto delta = objects.writeOnce(getDeltaName(read.recovery.generation, read.recovery.position), own);
+        if (delta.from_id != own.from_id || (!startsWith(own.entries, delta.entries) && !startsWith(delta.entries, own.entries)))
+        {
+            /// The user wants to have the table removed, so this does not stop them.
+            LOG_WARNING(log, "The log of the dropped table {} in Keeper is not the one in the object storage, so its last entries are not written there",
+                incarnation);
+            break;
+        }
+        const auto last = delta.entries.back().number;
+        /// If somebody else was faster, the next read shows it.
+        table.advanceRecovery(keeper, dropping_czxid, read, last, parseRecord<LogEntry>(delta.entries.back().text).id, LogOf::DroppedTable);
+    }
+
+    fiu_do_on(FailPoints::smt_drop_table_throw_before_end,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the end of the dropped table {} is written", incarnation);
+    });
+
+    const auto end = objects.writeOnce(
+        incarnation_end_name, IncarnationEnd{.decision = "dropped", .root_id = table.getMarker().root_id, .successor = {}, .extensions = {}});
+    if (!end.successor)
+        return true;
+    LOG_WARNING(log, "The dropped table {} was recovered as {}, so its nodes at {} and its objects stay",
+        incarnation, *end.successor, table.tablePath());
+    return false;
 }
 
 void SharedMergeTreeRecovery::throwReplaced()

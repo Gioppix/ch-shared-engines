@@ -342,9 +342,10 @@ A joining replica may read `segment` objects instead of single parts: list the n
 
 1. Settle earlier moves to and from other tables, as described above.
 2. While recovery is on, write the last delta from what the log still has, up to the entry before the first multi of the drop. The first multi closes the last epoch, so no entry can follow.
+   If the object storage has another entry at one of these positions, Keeper had lost something. Then nothing more is written, but the drop goes on: the user wants to have the table removed.
 3. Write `end` with `dropped`. If the object exists and names a successor, a recovery has taken over the table: stop for good, release no reference and delete nothing.
 
-Step 2 is for a `DROP TABLE` by mistake. The keys of the objects do not say which parts were live, and the records are deleted with the tree. With the last delta, the chain describes the whole table at the moment of the drop, also the inserts of the last seconds. As long as the objects are kept, their rows can be brought back into a new table. If the object storage does not answer, the drop waits, as for `end`.
+Step 2 is for a `DROP TABLE` by mistake. The keys of the objects do not say which parts were live, and the records are deleted with the tree. With the last delta, the chain describes the whole table at the moment of the drop, also the inserts of the last seconds. As long as the objects are kept, their rows can be brought back into a new table. If the object storage does not answer, the drop waits, as for `end`. Whoever finishes a drop that was interrupted, also a `CREATE` at the same path, does these steps first. All of them can be repeated, also by two processes at the same time.
 
 The statement is acknowledged only after that. So a table whose drop was acknowledged can never be recovered, and a table that was recovered can never be dropped by the old side.
 
@@ -352,7 +353,7 @@ The statement is acknowledged only after that. So a table whose drop was acknowl
 
 ## Formats of recovery
 
-The general rules of section 20 apply. In `predecessors`, `base`, `first` and `segment` the last line is `end`, without a colon. Their other last lines are repeated ones, so without it an object that was cut at the end of a line would be a valid shorter one. A reader refuses an object without this line, and also one whose size is not the one in its metadata. A delta needs no such line, because its first lines contain the size of everything that follows.
+The general rules of section 20 apply. In `predecessors`, `base`, `first`, `segment` and in the index by path the last line is `end`, without a colon. Their other last lines are repeated ones, so without it an object that was cut at the end of a line would be a valid shorter one. A reader refuses an object without this line, and also one whose size is not the one in its metadata. A delta needs no such line, because its first lines contain the size of everything that follows.
 
 | Object, after the disk prefix | Content |
 |---|---|
@@ -370,7 +371,7 @@ The general rules of section 20 apply. In `predecessors`, `base`, `first` and `s
 | `recovery/<incarnation>/base-<generation>-<position>-<id>` and `first-<generation>-<position>-<id>` | see "The format of a state" |
 | `recovery/<incarnation>/segment-<generation>-<position>-<id>-<number>` | the first three as in the name of its state, then a number beginning with 0. Repeated `part` (uid). Each is followed by the lines of its record as in `T/parts`, without the version, and by an empty line, like `add` in an entry of the log. `small files` is optional there too |
 | node `T/replaced` | `generation` |
-| `recovery_index/<crc32(T)>/<incarnation>` | `T`. Readers compare the content, since hashes can collide |
+| `recovery_index/<crc32(T)>/<incarnation>` | `path` (`T`), then the line `end`. The hash has 8 hex digits. Readers compare the content, since hashes can collide |
 | node `T/recovering-<incarnation>`, and `T/abandoning-<incarnation>` with the same content | `source`, `incarnation`, `root`, `root id`, `shards` |
 
 **The format of a state.** All keys are required unless something else is said. Each repeated key is written in the order of the log or, where the log says nothing, by its first column.
