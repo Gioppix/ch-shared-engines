@@ -78,6 +78,25 @@ public:
     /// the freshest shared data) or dump its own snapshot (an all-read_only group has no common live view).
     [[nodiscard]] virtual String getRocksDBDataOwnerElectionId(const String & rocksdb_dir) const = 0;
 
+    /// A replica of a `SharedMergeTree` table that takes part in the backup.
+    struct SharedMergeTreeReplica
+    {
+        String replica_name;
+        /// The last entry of the log of the table that the parts of this replica contain.
+        Int64 position = -1;
+        /// The version of the schema at this position.
+        Int32 metadata_version = 0;
+        String data_path_in_backup;
+    };
+
+    /// Every replica of a `SharedMergeTree` table can read all parts, so only one of them writes the data, from one position of its
+    /// log. Joining the lists of several replicas, as for `ReplicatedMergeTree`, can give rows twice: neither the old nor the new
+    /// parts of a `REPLACE PARTITION` cover the others.
+    virtual void addSharedMergeTreeReplica(const String & table_zk_path, const SharedMergeTreeReplica & replica) = 0;
+
+    /// Returns all replicas that were added. Only for post tasks, because before them other hosts can still add theirs.
+    [[nodiscard]] virtual std::vector<SharedMergeTreeReplica> getSharedMergeTreeReplicas(const String & table_zk_path) const = 0;
+
     /// Adds a data path in backup for a replicated table.
     /// Multiple replicas of the replicated table call this function and then all the added paths can be returned by call of the function
     /// getReplicatedDataPaths().

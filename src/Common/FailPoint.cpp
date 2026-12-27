@@ -109,6 +109,7 @@ namespace DB
     REGULAR(smt_drop_table_throw_before_cleanup) \
     PAUSEABLE_ONCE(smt_drop_partition_pause_before_commit) \
     REGULAR(smt_drop_partition_in_small_chunks) \
+    PAUSEABLE_ONCE(smt_backup_pause_before_open) \
     REGULAR(smt_slow_deletion_of_objects) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \

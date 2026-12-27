@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Backups/IBackupCoordination.h>
 #include <IO/PackedFilesHead.h>
 #include <Storages/MergeTree/IReplicatedMergeTree.h>
 #include <Storages/MergeTree/MergeTreeData.h>
@@ -298,6 +299,10 @@ private:
     /// The list owns nothing: the last owner of a merge deletes the objects of its part, and that must not be the thread that
     /// applies the log.
     [[nodiscard]] scope_guard registerMerge(SharedMergeTreeMergeTask & merge);
+
+    /// For the BACKUP that these replicas take part in: whether this one writes the data, for all `data_paths`. Throws if the
+    /// definitions in the backup may not fit the data.
+    bool isWriterOfBackup(const std::vector<IBackupCoordination::SharedMergeTreeReplica> & replicas, const Strings & data_paths) const;
 
     [[noreturn]] void throwNotImplemented(std::string_view what) const;
 

@@ -57,6 +57,15 @@ public:
 
     using Floor = SharedMergeTreeKeeper::Floor;
 
+    struct TrackedPart;
+    /// The parts of the table after the entry `position`, for a backup. Each one stays readable after it was merged or dropped until
+    /// its pointer is gone: the entry that has removed it is in `in_use` for so long. They need not be open.
+    struct HeldParts
+    {
+        Int64 position = -1;
+        VectorWithMemoryTracking<std::shared_ptr<TrackedPart>> parts;
+    };
+
     /// A commit whose reply was lost. Nothing of it can be deleted until `resolveCommits` has found out what has become of it.
     /// `commit` keeps the floor, so its evidence stays in the log until then.
     struct Unresolved
@@ -115,6 +124,10 @@ public:
     /// All parts at one position, opened. With a partition only its parts, so that an unreadable part of another one does not
     /// matter.
     MergeTreeData::DataPartsVector getOpenedParts(const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {});
+    /// Without partitions all parts.
+    HeldParts holdParts(const std::optional<NameSet> & partition_ids);
+    /// Opens the part if necessary, also if it was removed in the meantime.
+    MergeTreeData::DataPartPtr openHeldPart(const std::shared_ptr<TrackedPart> & part, const CheckCancelled & check_cancelled);
     /// Changes with each part that is added without being opened.
     UInt64 getUnopenedGeneration() const { return unopened_generation; }
     size_t getUnopenedCount() const { return unopened_count; }
@@ -153,7 +166,7 @@ public:
     /// For new marks of the attempts.
     void schedulePositionWrite();
 
-private:
+    /// Only for this class. Others just keep pointers to it.
     struct TrackedPart
     {
         MergeTreePartInfo info;
@@ -166,9 +179,14 @@ private:
         MergeTreeData::DataPartPtr part;
         bool is_opening = false;
         bool is_removed = false;
+        /// A backup has asked for it. Then it keeps `part` after it was removed, and can still be opened: another object for the
+        /// same part would need the same directory. Never goes back, since without a holder nothing keeps a removed part.
+        bool is_held = false;
         size_t failures = 0;
         std::exception_ptr error;
     };
+
+private:
     using TrackedPartPtr = std::shared_ptr<TrackedPart>;
     using TrackedParts = MapWithMemoryTracking<MergeTreePartInfo, TrackedPartPtr>;
 

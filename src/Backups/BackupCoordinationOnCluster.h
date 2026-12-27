@@ -93,6 +93,9 @@ public:
     String getRocksDBDataPath(const String & rocksdb_dir) const override;
     String getRocksDBDataOwnerElectionId(const String & rocksdb_dir) const override;
 
+    void addSharedMergeTreeReplica(const String & table_zk_path, const SharedMergeTreeReplica & replica) override;
+    std::vector<SharedMergeTreeReplica> getSharedMergeTreeReplicas(const String & table_zk_path) const override;
+
     void addFileInfos(BackupFileInfos && file_infos) override;
     const BackupFileInfos & getFileInfos() const override;
     void forEachFileInfoForAllHosts(const std::function<void(const BackupFileInfo &)> & callback) const override;
