@@ -14,6 +14,11 @@ while finishing the drop of the previous table
 1
 1 1
 1	0
+-- the object that identifies the table is missing: the drop ends with the reason, and goes on when the object is there
+(FILE_DOESNT_EXIST)
+/table of the table at
+0 0
+1
 -- the table was recovered in another place, so its nodes and objects stay
 3
 (TABLE_IS_READ_ONLY)

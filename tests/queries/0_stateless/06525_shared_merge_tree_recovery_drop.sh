@@ -99,6 +99,17 @@ echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery
 sql "SELECT count(), sum(is_readonly) FROM system.replicas WHERE database = currentDatabase()"
 sql "DROP TABLE b_2 SYNC"
 
+echo "-- the object that identifies the table is missing: the drop ends with the reason, and goes on when the object is there"
+create d 1
+incarnation=$(get_incarnation d)
+content=$(sql "SELECT base64Encode(x) FROM s3('$prefix/recovery/$incarnation/table', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')")
+curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$prefix/recovery/$incarnation/table"
+sql "DROP TABLE d_1 SYNC" | grep -oE "/table of the table at|\([A-Z_]{4,}\)" | sort -u
+echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
+sql "INSERT INTO FUNCTION s3('$prefix/recovery/$incarnation/table', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT base64Decode('$content')"
+wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$root' AND name = 'd'"
+echo "$(count_objects "recovery/$incarnation/end*")"
+
 echo "-- the table was recovered in another place, so its nodes and objects stay"
 create c 1
 incarnation=$(get_incarnation c)
