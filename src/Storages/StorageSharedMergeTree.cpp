@@ -16,6 +16,7 @@
 #include <IO/WriteHelpers.h>
 #include <IO/WriteSettings.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DDLTask.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Interpreters/PartLog.h>
@@ -995,6 +996,10 @@ void StorageSharedMergeTree::checkAlterPartitionIsPossible(
             && !is_move_to_table)
             throwNotImplemented(command.typeToString());
     }
+    /// Only one commit can finish the entry of the database. If the server died before it, another replica would execute all commands again.
+    if (commands.size() > 1 && query_context->getZooKeeperMetadataTransaction())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "Several commands for partitions in one ALTER are not supported in a Replicated database. Use one ALTER for each of them");
     MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, query_context);
 }
 

@@ -3,6 +3,7 @@
 #include <Core/Settings.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DDLTask.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Parsers/ASTPartition.h>
@@ -110,6 +111,10 @@ public:
             throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     }
 
+    /// The last commit of this statement also finishes its entry in the log of a `Replicated` database. Otherwise a server that dies
+    /// between the two would leave an entry that another replica executes again.
+    void finishInDatabase(const ContextPtr & context) { database_transaction = context->getZooKeeperMetadataTransaction(); }
+
     /// Calls `step` until it returns true, also in a new session.
     void run(const String & what, const std::function<bool(const JoinedPtr &)> & step)
     {
@@ -141,7 +146,10 @@ public:
                             resolved.source->updater->acknowledge(*source_sequence, resolved.source_id);
                         setCommitted(*sequence, resolved.id, resolved.new_parts);
                         if (resolved.is_last)
+                        {
+                            database_ops.clear();
                             return;
+                        }
                     }
                     else
                         discard(resolved.new_parts);
@@ -178,6 +186,9 @@ public:
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
                 "Unknown whether {} was finished, because the reply of Keeper was lost: {}. The statement can be repeated", what, e.message());
         }
+        /// Keeper has refused the last commit, and then nothing was left to do. The database does the same for a statement without a commit.
+        if (!database_ops.empty())
+            database_transaction->getZooKeeper()->multi(std::exchange(database_ops, {}));
     }
 
     /// Without `id` it gets the one of a new fence.
@@ -211,6 +222,12 @@ public:
         {
             try
             {
+                auto extra = source ? source->checks : Coordination::Requests{};
+                if (is_last)
+                {
+                    takeDatabaseOperations(joined);
+                    extra.insert(extra.end(), database_ops.begin(), database_ops.end());
+                }
                 /// The entry can be applied before the reply arrives.
                 for (const auto & [attempt, part] : new_parts)
                 {
@@ -219,7 +236,7 @@ public:
                     attempt->setSent();
                 }
                 return commit->send(
-                    entry, storage.updater->pinFloor(), source ? source->checks : Coordination::Requests{}, /*tokens=*/ nullptr, &views,
+                    entry, storage.updater->pinFloor(), extra, /*tokens=*/ nullptr, &views,
                     source ? &source->commit : nullptr);
             }
             catch (...)
@@ -236,6 +253,8 @@ public:
             setCommitted(committed->sequence, entry.id, new_parts);
             /// So that no caller can discard them.
             new_parts.clear();
+            if (is_last)
+                database_ops.clear();
             LOG_INFO(storage.log, "The log entry {} of the type '{}' removes {} parts, detaches {} and adds {}",
                 committed->sequence, entry.type, entry.removed.size(), entry.detached.size(), entry.added.size());
             return {};
@@ -308,6 +327,20 @@ private:
         String source_id;
     };
 
+    /// They stay here until they are committed, because a request that was refused is sent again with them.
+    void takeDatabaseOperations(const SharedMergeTreeSession::Joined & joined)
+    {
+        if (!database_transaction || database_transaction->isExecuted())
+            return;
+        const auto & database_cluster = database_transaction->getZooKeeper()->getArgs().zookeeper_name;
+        const auto & table_cluster = joined.keeper->getArgs().zookeeper_name;
+        if (database_cluster != table_cluster)
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                "The table is in the Keeper cluster '{}', but its Replicated database is in '{}', so the statement cannot be one transaction",
+                table_cluster, database_cluster);
+        database_transaction->moveOpsTo(database_ops);
+    }
+
     void setCommitted(Int64 sequence, const String & id, const NewParts & new_parts)
     {
         storage.updater->acknowledge(sequence, id);
@@ -318,6 +351,9 @@ private:
     StorageSharedMergeTree & storage;
     const Settings & settings;
     const QueryStatusPtr query_status;
+
+    ZooKeeperMetadataTransactionPtr database_transaction;
+    Coordination::Requests database_ops;
 
     /// The last request, if its outcome is not known.
     std::optional<Sent> sent;
@@ -414,6 +450,10 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
     for (const auto & id : partition_ids)
     {
         PartitionStatement statement(*this, query_context);
+        /// If the server dies before that, another replica begins again. This removes also what was inserted since, but until then
+        /// nobody was told that the statement is finished.
+        if (id == partition_ids.back())
+            statement.finishInDatabase(query_context);
         statement.run(fmt::format("the {} of the partition {}", detach ? "detach" : "drop", id),
             [&](const JoinedPtr & joined) { return tryDropPartition(joined, id, detach, statement); });
     }
@@ -968,6 +1008,7 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
     const String command = fmt::format("MOVE PARTITION {} TO TABLE", partition_id);
 
     PartitionStatement statement(*this, query_context);
+    statement.finishInDatabase(query_context);
     CopiedParts copies;
     SCOPE_EXIT_MEMORY_SAFE({ statement.discardCopies(copies); });
     statement.run(command, [&](const JoinedPtr & joined)
