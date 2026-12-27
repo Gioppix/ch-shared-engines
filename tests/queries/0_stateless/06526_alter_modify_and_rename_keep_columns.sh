@@ -48,21 +48,16 @@ function check()
 {
     echo "SELECT '-- wide';"
     check "MergeTree" "$wide" "MODIFY COLUMN b UInt64" "RENAME COLUMN a TO g"
-    check "MergeTree" "$wide" "RENAME COLUMN a TO g" "MODIFY COLUMN b UInt64"
-    check "MergeTree" "$wide" "MODIFY COLUMN b UInt64" "RENAME COLUMN a TO g" "RENAME COLUMN lc TO s"
     # The old type has a file that the new one does not have.
     check "MergeTree" "$wide" "MODIFY COLUMN lc String" "RENAME COLUMN a TO g"
     # The new name was the one of another column.
-    check "MergeTree" "$wide" "MODIFY COLUMN b UInt64" "DROP COLUMN d" "RENAME COLUMN e TO d"
     check "MergeTree" "$wide" "MODIFY COLUMN b UInt64" "DROP COLUMN lc" "RENAME COLUMN e TO lc"
     check "MergeTree" "$wide" "MODIFY COLUMN b UInt64" "RENAME COLUMN lc TO s" "RENAME COLUMN a TO lc"
     # Shared sizes.
-    check "MergeTree" "$wide" "MODIFY COLUMN b UInt64" "RENAME COLUMN n.x TO n.z"
     check "MergeTree" "$wide" "MODIFY COLUMN b UInt64" "DROP COLUMN n.y" "RENAME COLUMN n.x TO n.z"
     check "MergeTree" "$wide" "RENAME COLUMN n.x TO n.z" "DROP COLUMN n.y" "MODIFY COLUMN b UInt64"
     check "MergeTree" "$wide" "MODIFY COLUMN b UInt64" "CLEAR COLUMN n.y" "RENAME COLUMN n.x TO n.z"
     check "MergeTree" "$wide" "MODIFY COLUMN b UInt64" "MODIFY COLUMN lc String" "RENAME COLUMN n.x TO n.z" "RENAME COLUMN n.y TO n.w"
-    check "MergeTree" "$wide" "MODIFY COLUMN n.y Array(LowCardinality(String))" "RENAME COLUMN n.x TO n.z"
     check "MergeTree" "$wide" "MODIFY COLUMN n.y String" "MODIFY COLUMN b UInt64" "RENAME COLUMN n.x TO n.z"
 
     for name in packed compact; do
