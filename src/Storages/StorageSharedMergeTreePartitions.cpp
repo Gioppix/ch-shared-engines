@@ -69,6 +69,7 @@ namespace FailPoints
     extern const char smt_move_partition_pause_after_copy[];
     extern const char smt_move_partition_pause_before_commit[];
     extern const char smt_partition_fail_after_acknowledge[];
+    extern const char smt_replace_partition_pause_before_block_numbers[];
     extern const char smt_replace_partition_pause_before_commit[];
 }
 
@@ -931,6 +932,7 @@ bool StorageSharedMergeTree::tryReplacePartition(
         table.createPartition(joined->keeper, joined->epoch, partition_id);
         views = table.readPartitions(*joined->keeper, joined->epoch, {partition_id});
     }
+    FailPointInjection::pauseFailPoint(FailPoints::smt_replace_partition_pause_before_block_numbers);
     const auto view = views.find(partition_id);
     auto entry = statement.makeEntry(*joined, "replace");
     auto commit = table.allocateReplace(
