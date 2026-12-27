@@ -8,6 +8,11 @@
 #include <algorithm>
 
 
+namespace DB::ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+}
+
 namespace DB::SharedMergeTree
 {
 
