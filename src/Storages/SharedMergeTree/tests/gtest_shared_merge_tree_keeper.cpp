@@ -2258,7 +2258,11 @@ TEST_F(SharedMergeTreeKeeperMoveTest, RefusalNamesTheTable)
 
 TEST_F(SharedMergeTreeKeeperMoveTest, NoTableWithRecovery)
 {
-    zk->set(other.tablePath() + "/recovery", serializeRecord(SharedMergeTree::Recovery{1, "on", 0, {}}));
+    /// Written by a newer version.
+    const auto path = other.tablePath() + "/recovery";
+    auto data = zk->get(path);
+    data.replace(data.find("off"), 3, "on");
+    zk->set(path, data);
     EXPECT_THROW(send(), Exception);
     expectMoved(false);
 }
