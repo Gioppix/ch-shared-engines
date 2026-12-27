@@ -298,6 +298,16 @@ private:
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
+    /// Copies of parts of another table, or of this one, that only wait for their block numbers.
+    struct CopiedPart;
+    using CopiedParts = VectorWithMemoryTracking<CopiedPart>;
+    CopiedPart copyPart(
+        const SharedMergeTreeSession::JoinedPtr & joined, const DataPartPtr & source, const MergeTreePartInfo & info, Int32 metadata_version,
+        const ContextPtr & query_context);
+    /// One commit adds all of these parts and, with `replace`, removes all others of the partition. Keeps `copies` if it returns false.
+    bool tryReplacePartition(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool replace, CopiedParts & copies,
+        PartitionStatement & statement);
     /// The detached parts that a statement names, in the order of their blocks. Throws if one is named that does not exist.
     using DetachedRecords = VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>>;
     DetachedRecords selectDetachedParts(const ASTPtr & partition, bool part, bool part_like, const ContextPtr & query_context) const;

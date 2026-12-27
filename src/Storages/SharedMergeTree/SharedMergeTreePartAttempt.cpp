@@ -133,10 +133,22 @@ PackedFilesIO::Index getArchiveIndex(const IMergeTreeDataPart & part)
 
 /// The bytes at the beginning of the archive that are read to open the part, and the end of its index. The bytes are those that were
 /// written. They are not read again, because then the hash would fit whatever has changed them on the way.
-std::pair<String, UInt64> takeHead(IMergeTreeDataPart & part)
+std::pair<String, UInt64> takeHead(IMergeTreeDataPart & part, bool is_copy)
 {
     const auto [metadata_end, index_end] = getEndsOfHead(getArchiveIndex(part));
-    auto metadata = assert_cast<DataPartStorageOnDiskPacked &>(part.getDataPartStorage()).takeWrittenHead();
+    auto & storage = assert_cast<DataPartStorageOnDiskPacked &>(part.getDataPartStorage());
+    String metadata;
+    if (is_copy)
+    {
+        /// The object storage has copied the archive, so its bytes were never here.
+        auto in = storage.getVolume()->getDisk()->readFile(
+            std::filesystem::path(storage.getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME, getReadSettings(), metadata_end);
+        in->setReadUntilPosition(metadata_end);
+        metadata.resize(metadata_end);
+        in->readStrict(metadata.data(), metadata_end);
+    }
+    else
+        metadata = storage.takeWrittenHead();
     if (metadata.size() != metadata_end)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Kept {} bytes of the archive of the new part {} instead of {}",
             metadata.size(), part.name, metadata_end);
@@ -310,7 +322,7 @@ SharedMergeTreePartAttempt::~SharedMergeTreePartAttempt()
     directories->remove(writing_directory);
 }
 
-PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
+PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part, bool is_copy)
 {
     const bool is_packed = part.getDataPartStorage().getType() == MergeTreeDataPartStorageType::Packed;
 
@@ -326,12 +338,12 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
     record.storage = is_packed ? "packed" : "full";
     if (is_packed)
     {
-        std::tie(small_files, record.index_end) = takeHead(part);
+        std::tie(small_files, record.index_end) = takeHead(part, is_copy);
         record.metadata_end = small_files.size();
         record.metadata_hash = sipHash128String(small_files);
         for (const auto & [name, projection] : part.getProjectionParts())
         {
-            const auto [metadata, _] = takeHead(*projection);
+            const auto [metadata, _] = takeHead(*projection, is_copy);
             record.projections.push_back({name, metadata.size(), sipHash128String(metadata)});
         }
     }

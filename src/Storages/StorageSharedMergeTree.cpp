@@ -917,6 +917,8 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
             .build();
         part->setUniqueName(directory_name);
         part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
+        /// A part that was copied from another table still contains the version of that one, which means nothing here.
+        part->setMetadataVersion(record.metadata_version);
         part->modification_time = record.created;
         part->version->loadAndUpdateMetadata();
 
@@ -1000,7 +1002,7 @@ void StorageSharedMergeTree::checkAlterPartitionIsPossible(
     for (const auto & command : commands)
     {
         if (command.type != PartitionCommand::DROP_PARTITION && command.type != PartitionCommand::ATTACH_PARTITION
-            && command.type != PartitionCommand::DROP_DETACHED_PARTITION)
+            && command.type != PartitionCommand::DROP_DETACHED_PARTITION && command.type != PartitionCommand::REPLACE_PARTITION)
             throwNotImplemented(command.typeToString());
     }
     MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, query_context);
@@ -1130,11 +1132,6 @@ CursorPromotersMap StorageSharedMergeTree::buildPromoters()
 void StorageSharedMergeTree::dropPartsNoWaitNoThrow(const Strings &)
 {
     LOG_ERROR(log, "{} does not support the removal of parts yet, so nothing is removed", getName());
-}
-
-void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr &, const ASTPtr &, bool, ContextPtr)
-{
-    throwNotImplemented("REPLACE PARTITION");
 }
 
 void StorageSharedMergeTree::movePartitionToTable(const StoragePtr &, const ASTPtr &, ContextPtr)

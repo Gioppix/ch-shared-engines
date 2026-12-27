@@ -81,8 +81,9 @@ public:
     /// because the record has a hash of them.
     void keepSmallFiles(IMergeTreeDataPart & part, UInt64 max_bytes);
 
-    /// The record of the finished part under its final name. For a part with full storage, this writes the manifest.
-    SharedMergeTree::PartRecord makeRecord(IMergeTreeDataPart & part);
+    /// The record of the finished part under its final name. For a part with full storage, this writes the manifest. With `is_copy`,
+    /// the files were copied from another part, so `keepSmallFiles` has seen nothing, and the beginnings of the archives are read.
+    SharedMergeTree::PartRecord makeRecord(IMergeTreeDataPart & part, bool is_copy = false);
 
     /// The record of a part, live or detached, that has the rows of `source` and uses its objects. It has none of its own.
     SharedMergeTree::PartRecord makeClone(const SharedMergeTree::PartRecord & source) const;
