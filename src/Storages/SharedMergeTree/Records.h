@@ -214,6 +214,18 @@ struct Cleaning
     Extensions extensions;
 };
 
+/// The last round of cleaning. Only for people and metrics: no decision depends on it.
+struct LastCleaning
+{
+    static constexpr size_t max_error_size = 1000;
+
+    /// The end of the last round without an error. Nothing if there was none yet.
+    std::optional<Int64> finished;
+    String replica;
+    std::optional<String> error;
+    Extensions extensions;
+};
+
 /// The record type is determined by the Keeper path or object key. Both directions
 /// enforce the same constraints, including on records supplied by a local writer.
 template <typename T> T parseRecord(std::string_view text);

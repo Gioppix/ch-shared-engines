@@ -224,6 +224,7 @@ model=VoidRange
 check None 0 'Model checking completed. No error has been found.'
 check LastBlock 12 'Invariant I14 is violated'
 check EarlyClean 12 'Invariant I19 is violated'
+check TokensFirst 12 'Invariant I19 is violated'
 
 model=OpenSweep
 check None 0 'Model checking completed. No error has been found.'
