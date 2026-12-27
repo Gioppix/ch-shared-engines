@@ -1221,7 +1221,7 @@ A part never changes its name, and every rewrite gets a new uid, so the kind als
 | `rows`, `bytes`, `uncompressed bytes` | integers |
 | `metadata version` | the version of the schema of **this table** that the part has. For an insert and a merge the one it was written with, for a copy from another table the one at its commit, for a mutation the one that section 7 names, which differs for a rewrite and a clone |
 | `partition` | the bytes of `partition.dat`, as hex |
-| `minmax` | repeated: name of a `minmax_*.idx` file, its bytes as hex. A part of a single block has none for `_block_number` and `_block_offset` (`part_minmax_index_columns`), because its files are written before the block number is known. Its name says it |
+| `minmax` | repeated: name of a `minmax_*.idx` file, its bytes as hex. Only for the columns of the partition key, also if `part_minmax_index_columns` has `_block_number` and `_block_offset`: a part of a single block is written before its number is known, and a part that gets another number keeps its files |
 | `checksum` | exactly the string of `getTotalChecksumHex`: 32 **upper-case** hex digits. To readers it is only a string to compare |
 | `invalidated columns` | optional, only for `packed`: the content of `invalidated_system_columns.txt`, as one escaped string that is not empty |
 | `created` | Unix time, only for information |
