@@ -271,6 +271,8 @@ private:
         }
         /// Nothing is left. The object `table` goes first: without the registration nobody would look for it any more.
         checkDeletionIsEnabled();
+        /// A table without parts had no batch that has proven it, and a living one needs this object for each join.
+        table.checkIsDropped(keeper);
         checkHasNoRecovery(incarnation, /*has_objects=*/ false);
         remove({StoredObject(fmt::format("{}recovery/{}/table", prefix, incarnation))});
         is_removed = table.remove(keeper, held.lease);
@@ -320,6 +322,7 @@ private:
 
         for (UInt64 shard = 0; shard < registry.shards; ++shard)
         {
+            checkStopped();
             for (auto it = object_storage->iterate(
                      fmt::format("{}{:02x}/{}/", prefix, shard, registry.incarnation), /*max_keys=*/ 0, /*with_tags=*/ false, /*start_after=*/ {});
                  it->isValid(); it->next())

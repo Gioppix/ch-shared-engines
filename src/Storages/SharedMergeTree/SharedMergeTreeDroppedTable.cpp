@@ -75,35 +75,29 @@ void SharedMergeTreeDroppedTable::finishDrop(zkutil::ZooKeeper & keeper, const s
 {
     /// It proves again what it finds, and stops if the path belongs to another table by now.
     SharedMergeTreeKeeper({registry.incarnation, root, registry.root_id, registry.shards, {}}, registry).finishDrop(keeper, check_cancelled);
-    if (!keeper.exists(registry.table_path))
-        removeEmptyParents(keeper, registry.table_path);
 }
 
-void SharedMergeTreeDroppedTable::removeEmptyParents(zkutil::ZooKeeper & keeper, const String & table_path)
+void SharedMergeTreeDroppedTable::removeEmptyParents(zkutil::ZooKeeper & keeper, const String & table_path, const String & owned)
 {
-    auto parent_of = [](const String & path) { return path.substr(0, path.rfind('/')); };
-    auto is_uuid = [](const String & path)
-    {
-        UUID uuid;
-        const auto name = path.substr(path.rfind('/') + 1);
-        return name.size() == 36 && tryParse(uuid, name) && toString(uuid) == name;
-    };
-
-    String last = parent_of(table_path);
-    while (!last.empty() && !is_uuid(last))
-        last = parent_of(last);
-    if (last.empty())
+    if (owned.empty() || !table_path.starts_with(owned + "/"))
         return;
-
-    for (String path = parent_of(table_path);; path = parent_of(path))
+    for (String path = table_path; path.size() > owned.size();)
     {
+        path.resize(path.rfind('/'));
+        String data;
+        Coordination::Stat stat;
+        /// An earlier try can have ended here.
+        if (!keeper.tryGet(path, data, &stat))
+            continue;
+        if (!data.empty())
+            return;
         /// A `CREATE` checks the parents of its path in its request, so it is refused and reads them again.
-        const auto code = keeper.tryRemove(path);
-        if (code == Error::ZNOTEMPTY || code == Error::ZNONODE)
+        const Requests ops{checkIdentity(path, stat.czxid), zkutil::makeRemoveRequest(path, stat.version)};
+        Responses responses;
+        const auto code = keeper.tryMulti(ops, responses);
+        if (code == Error::ZNOTEMPTY || code == Error::ZNONODE || code == Error::ZBADVERSION)
             return;
-        checkRead(code, path);
-        if (path == last)
-            return;
+        zkutil::KeeperMultiException::check(code, ops, responses);
     }
 }
 
@@ -148,6 +142,8 @@ void SharedMergeTreeDroppedTable::removeLease(zkutil::ZooKeeper & keeper, const 
 
 void SharedMergeTreeDroppedTable::checkIsDropped(zkutil::ZooKeeper & keeper) const
 {
+    const auto session_id = keeper.getClientID();
+    keeper.sync(root);
     const Strings paths{
         path(), root + "/id", root + "/tables/" + registry.incarnation, registry.table_path + "/dropping-" + registry.incarnation,
         registry.table_path + "/table-" + registry.incarnation};
@@ -166,12 +162,13 @@ void SharedMergeTreeDroppedTable::checkIsDropped(zkutil::ZooKeeper & keeper) con
         if (reads[i].error != Error::ZNONODE)
             checkRead(reads[i].error, paths[i]);
     }
+    if (keeper.getClientID() != session_id)
+        throw Coordination::Exception(Error::ZSESSIONEXPIRED, "The dropped table {} was checked in several sessions", registry.incarnation);
 }
 
 SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(zkutil::ZooKeeper & keeper, const UIDs & uids) const
 {
     const auto session_id = keeper.getClientID();
-    keeper.sync(root);
     checkIsDropped(keeper);
 
     UIDs result;
@@ -256,7 +253,6 @@ SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(zkutil::ZooK
 
 bool SharedMergeTreeDroppedTable::remove(zkutil::ZooKeeper & keeper, const Lease & lease) const
 {
-    keeper.sync(root);
     checkIsDropped(keeper);
     const Requests ops{
         checkNode(), checkIdentity(leasePath(), lease.czxid), zkutil::makeRemoveRequest(leasePath(), -1), zkutil::makeRemoveRequest(path(), -1)};

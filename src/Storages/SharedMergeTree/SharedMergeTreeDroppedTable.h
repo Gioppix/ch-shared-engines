@@ -32,11 +32,11 @@ public:
     /// Whether `T/dropping-<incarnation>` is still there. Then whoever has dropped the table has not finished, and its records can still
     /// hold references to other tables.
     bool isRecordLeft(zkutil::ZooKeeper & keeper) const;
-    /// Removes the rest of `T` and then its empty parents, see `removeEmptyParents`.
+    /// Removes the rest of `T`. Its parents stay, because only the server that has the table knows whom they belong to.
     void finishDrop(zkutil::ZooKeeper & keeper, const std::function<void()> & check_cancelled) const;
-    /// The default path of a table has its UUID in a parent. Removes the empty parents of `table_path` up to and including the nearest
-    /// one that is a UUID, and none if there is no such parent.
-    static void removeEmptyParents(zkutil::ZooKeeper & keeper, const String & table_path);
+    /// The default path of a table has its UUID in a parent. Removes the parents of `table_path` up to and including `owned`, which is
+    /// `TableZnodeInfo::path_prefix_for_drop`, as long as they are empty. None if `owned` is the table itself.
+    static void removeEmptyParents(zkutil::ZooKeeper & keeper, const String & table_path, const String & owned);
 
     /// The ephemeral child `cleaner`. As for a table, it only saves double work, and its `ctime` is the time of Keeper.
     /// Returns nothing if it has just disappeared.
@@ -49,6 +49,10 @@ public:
     /// that the dropped table held itself. Throws if the table is not completely dropped.
     UIDs findUnused(zkutil::ZooKeeper & keeper, const UIDs & uids) const;
 
+    /// Before anything is deleted that a living table needs. Throws if the table is not completely dropped or anything is not the one
+    /// that was registered.
+    void checkIsDropped(zkutil::ZooKeeper & keeper) const;
+
     /// When no object is left. Returns false if the lease is not the own one any more.
     bool remove(zkutil::ZooKeeper & keeper, const Lease & lease) const;
 
@@ -56,8 +60,6 @@ private:
     String leasePath() const { return path() + "/cleaner"; }
     String referencesPath(const String & uid) const { return root + "/refs/" + uid; }
     Coordination::RequestPtr checkNode() const;
-    /// In the session of the caller.
-    void checkIsDropped(zkutil::ZooKeeper & keeper) const;
 
     const String root;
     const SharedMergeTree::RegistryEntry registry;

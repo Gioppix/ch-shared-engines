@@ -492,11 +492,11 @@ void StorageSharedMergeTree::drop()
     }
 
     /// The default path has the UUID of the table in a parent of its node. Only empty nodes are removed, so not as long as the table
-    /// has another replica or another shard.
+    /// has another replica or another shard, and only the ones that were made from the macro `{uuid}`.
     {
         auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::drop");
         SharedMergeTreeDroppedTable::removeEmptyParents(
-            *getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_info.zookeeper_name), zookeeper_info.path);
+            *getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_info.zookeeper_name), zookeeper_info.path, zookeeper_info.path_prefix_for_drop);
     }
     SharedMergeTreeDroppedTablesCleaner::instance().wakeup();
 

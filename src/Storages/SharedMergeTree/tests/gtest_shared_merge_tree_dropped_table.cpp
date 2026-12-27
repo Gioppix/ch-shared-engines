@@ -227,31 +227,38 @@ TEST_F(SharedMergeTreeDroppedTableTest, LeaseAndEnd)
     EXPECT_TRUE(SharedMergeTreeDroppedTable::list(*zk, "/smt").empty());
 }
 
-TEST_F(SharedMergeTreeDroppedTableTest, EmptyParentsUpToTheUUID)
+TEST_F(SharedMergeTreeDroppedTableTest, EmptyParentsOfTheOwnPath)
 {
-    const String uuid = "5f3a7c1e-2b64-4d09-9e1a-7c0d2b8f6a11";
-    auto remove = [&](const String & path) { SharedMergeTreeDroppedTable::removeEmptyParents(*zk, path); };
+    auto remove = [&](const String & path, const String & owned) { SharedMergeTreeDroppedTable::removeEmptyParents(*zk, path, owned); };
 
-    zk->createAncestors("/a/" + uuid + "/b/s1");
-    remove("/a/" + uuid + "/b/s1");
-    EXPECT_FALSE(zk->exists("/a/" + uuid));
+    zk->createAncestors("/a/u/b/s1");
+    remove("/a/u/b/s1", "/a/u");
+    EXPECT_FALSE(zk->exists("/a/u"));
     EXPECT_TRUE(zk->exists("/a"));
 
+    /// An earlier try has ended after the first one.
+    zk->createAncestors("/a/u/b");
+    remove("/a/u/b/s1", "/a/u");
+    EXPECT_FALSE(zk->exists("/a/u"));
+
     /// Another shard is still there.
-    zk->createAncestors("/a/" + uuid + "/s2/x");
-    remove("/a/" + uuid + "/s1");
-    EXPECT_TRUE(zk->exists("/a/" + uuid + "/s2"));
+    zk->createAncestors("/a/u/s2/x");
+    remove("/a/u/s1", "/a/u");
+    EXPECT_TRUE(zk->exists("/a/u/s2"));
 
-    /// Nobody knows whom an empty parent without a UUID belongs to. The table itself does not count.
-    zk->createAncestors("/c/d/s1");
-    remove("/c/d/s1");
-    EXPECT_TRUE(zk->exists("/c/d"));
-    zk->createAncestors("/c/e/" + uuid);
-    remove("/c/e/" + uuid);
-    EXPECT_TRUE(zk->exists("/c/e"));
-    zk->createAncestors("/c/5F3A7C1E-2B64-4D09-9E1A-7C0D2B8F6A11/s1");
-    remove("/c/5F3A7C1E-2B64-4D09-9E1A-7C0D2B8F6A11/s1");
-    EXPECT_TRUE(zk->exists("/c/5F3A7C1E-2B64-4D09-9E1A-7C0D2B8F6A11"));
+    /// The path was written by hand, so nobody knows whom the parent belongs to.
+    zk->createAncestors("/c/5f3a7c1e-2b64-4d09-9e1a-7c0d2b8f6a11/s1");
+    remove("/c/5f3a7c1e-2b64-4d09-9e1a-7c0d2b8f6a11/s1", "/c/5f3a7c1e-2b64-4d09-9e1a-7c0d2b8f6a11/s1");
+    remove("/c/5f3a7c1e-2b64-4d09-9e1a-7c0d2b8f6a11/s1", "/c/5f3a");
+    remove("/c/5f3a7c1e-2b64-4d09-9e1a-7c0d2b8f6a11/s1", "");
+    EXPECT_TRUE(zk->exists("/c/5f3a7c1e-2b64-4d09-9e1a-7c0d2b8f6a11"));
 
-    remove("/gone/" + uuid + "/s1");
+    /// Somebody keeps a value there.
+    zk->createAncestors("/d/u/b/s1");
+    zk->set("/d/u", "theirs");
+    remove("/d/u/b/s1", "/d/u");
+    EXPECT_FALSE(zk->exists("/d/u/b"));
+    EXPECT_EQ(zk->get("/d/u"), "theirs");
+
+    remove("/gone/u/s1", "/gone/u");
 }
