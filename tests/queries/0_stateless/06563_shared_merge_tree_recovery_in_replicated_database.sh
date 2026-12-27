@@ -81,18 +81,21 @@ function get_error()
 
 sql "CREATE DATABASE $db ENGINE = Replicated('$db_path', 's1', 'r1')"
 sql "CREATE TABLE $db.t (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{shard}/t', '{replica}') ORDER BY k
-    SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
+    SETTINGS storage_policy = 's3_cache', index_granularity = 8192, index_granularity_bytes = 10485760,
+        shared_merge_tree_disable_merges_and_mutations_assignment = 1,
         shared_merge_tree_recovery_period_seconds = 10000"
 # A server macro can override the shard name of the database.
 table_path=$(sql "SELECT zookeeper_path FROM system.replicas WHERE database = '$db' AND table = 't'")
 sql "CREATE TABLE $db.other (k UInt64) ENGINE = MergeTree ORDER BY k"
 sql "CREATE TABLE $db.alias ENGINE = Alias('$db', 't')"
 sql "CREATE MATERIALIZED VIEW $db.view ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{shard}/view', '{replica}') ORDER BY k
-    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000 AS SELECT k FROM $db.other"
+    SETTINGS storage_policy = 's3_cache', index_granularity = 8192, index_granularity_bytes = 10485760,
+        shared_merge_tree_recovery_period_seconds = 10000 AS SELECT k FROM $db.other"
 # Keep a replica of both tables outside the database. After DROP we can still check their rows and the objects of the old parts.
 for table in t view; do
     sql "CREATE TABLE ${table}_replica (k UInt64) ENGINE = SharedMergeTree('${table_path%/*}/$table', 'observer') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
+        SETTINGS storage_policy = 's3_cache', index_granularity = 8192, index_granularity_bytes = 10485760,
+            shared_merge_tree_disable_merges_and_mutations_assignment = 1,
             shared_merge_tree_recovery_period_seconds = 10000"
 done
 sql "CREATE TABLE $db.reuse (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{shard}/reuse', '{replica}') ORDER BY k
