@@ -656,8 +656,7 @@ void StorageSharedMergeTree::PartitionStatement::addCopies(const SharedMergeTree
     {
         auto & [new_part, record, _] = copies[i];
         auto & part = *new_part.part;
-        part.info.min_block = part.info.max_block = commit.blockNumbers()[i];
-        part.setName(part.getNewName(part.info));
+        storage.setBlockNumber(part, commit.blockNumbers()[i]);
         storage.moveToFinalDirectory(part, new_part.attempt->uid());
         record.name = part.name;
         /// Without its small files. The entry can have a thousand parts, and every replica reads all of it.
