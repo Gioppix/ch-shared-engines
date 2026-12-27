@@ -150,6 +150,46 @@ public:
     /// The bytes of the values stay the same, but functions can give other results for them, such as `toHour` with another time zone.
     bool hasTypeWithoutMutation(const String & name) const { return has_type_without_mutation.contains(name); }
 
+    /// The order, the partition and the primary index of existing parts still reflect the old key expressions.
+    void checkTypesOfKey(
+        const KeyDescription & key, std::string_view key_name, const ColumnsDescription & new_columns, bool is_partition_key = false) const
+    {
+        if (has_type_without_mutation.empty() || !key.expression_list_ast)
+            return;
+
+        for (const auto & expression : key.expression_list_ast->children)
+        {
+            const bool is_column = expression->as<ASTIdentifier>();
+            if (is_column && !is_partition_key)
+                continue;
+
+            /// A key reads a stored column directly, even if it has a MATERIALIZED expression.
+            IdentifierNameSet names;
+            expression->collectIdentifierNames(names);
+            for (const auto & name : names)
+            {
+                const auto old_column = old_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::AllPhysical, name);
+                if (!old_column || !hasTypeWithoutMutation(old_column->getNameInStorage()))
+                    continue;
+
+                /// The type of a sibling subcolumn can change independently.
+                const auto new_column = new_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::AllPhysical, name);
+                if (!new_column || old_column->type->getName() == new_column->type->getName())
+                    continue;
+
+                /// Even for a bare column, MergeTreePartition::getID prints a Date as YYYYMMDD and a UInt16 as a day number.
+                if (is_column && isDate(old_column->type) == isDate(new_column->type))
+                    continue;
+
+                throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
+                    "Cannot change the type of column {} from {} to {} because the {} contains {}. "
+                    "Existing parts would keep the old key values. Create a new table and use INSERT ... SELECT",
+                    backQuote(old_column->getNameInStorage()), old_column->type->getName(), new_column->type->getName(), key_name,
+                    expression->formatForErrorMessage());
+            }
+        }
+    }
+
     /// A column of the old structure.
     bool isDropped(const String & name) const { return dropped.contains(name); }
 
@@ -201,39 +241,6 @@ private:
     SetWithMemoryTracking<String> dropped;
     SetWithMemoryTracking<String> has_type_without_mutation;
 };
-
-/// The parts are sorted, and belong to partitions, by the results that the key gave for the old type. Without a mutation nobody changes them.
-void checkTypesOfKey(
-    const KeyDescription & key, std::string_view key_name, bool is_partition_key, const ChangedColumns & changed,
-    const StorageInMemoryMetadata & old_metadata, const StorageInMemoryMetadata & new_metadata)
-{
-    if (!key.expression_list_ast)
-        return;
-    for (const auto & expression : key.expression_list_ast->children)
-    {
-        IdentifierNameSet names;
-        expression->collectIdentifierNames(names);
-        for (const auto & name : names)
-        {
-            /// Only the columns that the key names. It reads a `MATERIALIZED` column from the parts and never calculates it.
-            const auto old_column = old_metadata.getColumns().tryGetColumnOrSubcolumn(GetColumnsOptions::AllPhysical, name);
-            const auto new_column = new_metadata.getColumns().tryGetColumnOrSubcolumn(GetColumnsOptions::AllPhysical, name);
-            if (!old_column || !new_column || !changed.hasTypeWithoutMutation(old_column->getNameInStorage())
-                || old_column->type->getName() == new_column->type->getName())
-                continue;
-            /// The values of the column itself stay the same, and so does their order. But the ID of a partition also depends on the type: a
-            /// `Date` is written as `20261227` and a `UInt16` as a number of days.
-            const bool is_column = expression->as<ASTIdentifier>();
-            if (is_column && (!is_partition_key || old_column->type->getTypeId() == new_column->type->getTypeId() || isEnum(old_column->type)))
-                continue;
-            throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
-                "The type of the column {} cannot be changed from {} to {}, because the {} contains {}. The parts are not written again for this "
-                "change, and queries would not find their rows any more. Create a new table and use INSERT ... SELECT",
-                backQuote(old_column->getNameInStorage()), old_column->type->getName(), new_column->type->getName(), key_name,
-                expression->formatForErrorMessage());
-        }
-    }
-}
 
 /// All columns on which the data of the projection depends. With `SELECT *` these are all columns of the table.
 ReadColumns getReadColumns(const ProjectionDescription & projection, const ColumnsDescription & columns)
@@ -326,8 +333,12 @@ void checkAlterOfDerivedData(
         }
     }
 
-    checkTypesOfKey(old_metadata.getPartitionKey(), "partition key", /*is_partition_key=*/ true, changed, old_metadata, new_metadata);
-    checkTypesOfKey(old_metadata.getSortingKey(), "sorting key", /*is_partition_key=*/ false, changed, old_metadata, new_metadata);
+    const auto & new_columns = new_metadata.getColumns();
+    changed.checkTypesOfKey(old_metadata.getPartitionKey(), "partition key", new_columns, /*is_partition_key=*/ true);
+    changed.checkTypesOfKey(old_metadata.getSortingKey(), "sorting key", new_columns);
+    if (old_metadata.isPrimaryKeyDefined())
+        changed.checkTypesOfKey(old_metadata.getPrimaryKey(), "primary key", new_columns);
+    changed.checkTypesOfKey(old_metadata.getSamplingKey(), "sampling key", new_columns);
 
     /// The rows of a part are sorted by the values that the columns had when it was written. A column that was added to the sorting key later
     /// is missing in older parts, and all of its values there are the default of the type.

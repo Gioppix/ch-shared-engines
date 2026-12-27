@@ -7,6 +7,10 @@ zone_nested: (ALTER_OF_COLUMN_IS_FORBIDDEN)
 8	8	1
 zone_partition: (ALTER_OF_COLUMN_IS_FORBIDDEN)
 48	48	4
+zone_primary: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+8	8	1
+zone_sample: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+8	8	1
 bool: (ALTER_OF_COLUMN_IS_FORBIDDEN)
 96	96	1
 array: (ALTER_OF_COLUMN_IS_FORBIDDEN)
@@ -14,6 +18,11 @@ array: (ALTER_OF_COLUMN_IS_FORBIDDEN)
 -- refused: another partition ID
 day: (ALTER_OF_COLUMN_IS_FORBIDDEN)
 64	64	3
+-- refused: a TTL depends on the column
+row_ttl: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+8	8	1
+column_ttl: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+8	8	1
 -- possible: the key contains the column itself, or only another column depends on it
 zone_column: ok
 2	2	1

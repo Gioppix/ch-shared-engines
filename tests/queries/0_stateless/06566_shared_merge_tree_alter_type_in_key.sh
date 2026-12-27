@@ -7,6 +7,7 @@ CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
+set -e
 
 # Some changes of a type rewrite nothing, such as another time zone. If a key contains the result of an expression with the column, the old
 # parts are in the wrong order or partition afterwards, and queries do not find their rows.
@@ -14,20 +15,23 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 function sql()
 {
-    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --select_sequential_consistency 1 --alter_sync 2 --mutations_sync 2 --allow_experimental_reverse_key 1 -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --select_sequential_consistency 1 --alter_sync 2 --mutations_sync 2 -q "$1" 2>&1
 }
 
-function get_error() { grep -oE '\([A-Z_]{8,}\)' | tail -n 1 | grep . || echo ok; }
-
-# Arguments: name, columns after `k`, partition key, sorting key, values of the columns for the row `number`, change of the type, condition.
+# Arguments: name, columns after `k`, partition key, sorting key and optional clauses, values for row `number`, change of type, condition.
 # The condition is asked with the indexes and without them.
 function check()
 {
     sql "CREATE TABLE $1 (k UInt64, $2) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/$1', '1') PARTITION BY $3 ORDER BY $4
-        SETTINGS storage_policy = 's3_cache', index_granularity = 2, allow_experimental_reverse_key = 1"
+        SETTINGS storage_policy = 's3_cache', index_granularity = 2${8:-}"
     sql "SYSTEM STOP MERGES $1"
     sql "INSERT INTO $1 (k, ${2%% *}) SELECT number, $5 FROM numbers(96)"
-    echo "$1: $(sql "ALTER TABLE $1 MODIFY COLUMN $6" | get_error)"
+    local result
+    if result=$(sql "ALTER TABLE $1 MODIFY COLUMN $6"); then
+        echo "$1: ok"
+    else
+        echo "$1: $(grep -oE '\([A-Z_]{8,}\)' <<< "$result" | tail -n 1)"
+    fi
     sql "INSERT INTO $1 (k, ${2%% *}) SELECT number, $5 FROM numbers(96)"
     sql "SELECT (SELECT count() FROM $1 WHERE $7), countIf($7), uniqExact(_partition_id) FROM $1"
 }
@@ -39,11 +43,17 @@ check zone "d DateTime('UTC')" "tuple()" "(toHour(d), k)" "$hours" "d DateTime('
 check zone_reverse "d DateTime('UTC')" "tuple()" "(toHour(d) DESC, k)" "$hours" "d DateTime('Asia/Tokyo')" "toHour(d) = 5"
 check zone_nested "t Tuple(d DateTime('UTC'), x UInt8)" "tuple()" "(toHour(t.d), k)" "($hours, 1)" "t Tuple(d DateTime('Asia/Tokyo'), x UInt8)" "toHour(t.d) = 5"
 check zone_partition "d DateTime('UTC')" "toDate(d)" "k" "$hours" "d DateTime('Asia/Tokyo')" "toDate(d) = '2026-01-02'"
+check zone_primary "d DateTime('UTC')" "tuple()" "(toHour(d), k) PRIMARY KEY toHour(d)" "$hours" "d DateTime('Asia/Tokyo')" "toHour(d) = 5"
+check zone_sample "d DateTime('UTC')" "tuple()" "k SAMPLE BY toHour(d)" "$hours" "d DateTime('Asia/Tokyo')" "toHour(d) = 5" ", compatibility_allow_sampling_expression_not_in_primary_key = 1"
 check bool "b UInt8" "tuple()" "(toString(b), k)" "number % 2" "b Bool" "toString(b) = '1'"
 check array "c Array(UInt8)" "tuple()" "(toString(c[1]), k)" "[number % 2]" "c Array(Bool)" "toString(c[1]) = '1'"
 
 echo "-- refused: another partition ID"
 check day "d Date" "d" "k" "toDate('2026-01-01') + number % 3" "d UInt16" "d = toDate('2026-01-02')"
+
+echo "-- refused: a TTL depends on the column"
+check row_ttl "d DateTime('UTC')" "tuple()" "k TTL toDate(d) + INTERVAL 100 YEAR" "$hours" "d DateTime('Asia/Tokyo')" "toHour(d) = 5"
+check column_ttl "d DateTime('UTC'), v UInt8 TTL toDate(d) + INTERVAL 100 YEAR" "tuple()" "k" "$hours" "d DateTime('Asia/Tokyo')" "toHour(d) = 5"
 
 echo "-- possible: the key contains the column itself, or only another column depends on it"
 check zone_column "d DateTime('UTC')" "tuple()" "(d, k)" "$hours" "d DateTime('Asia/Tokyo')" "d = toDateTime('2026-01-01 05:00:00', 'UTC')"
