@@ -79,12 +79,26 @@ size_t getRetryDelay(size_t failures)
 {
     try
     {
-        std::rethrow_exception(copyMutableException(exception));
+        std::rethrow_exception(exception);
     }
-    catch (Exception & e)
+    catch (const Coordination::Exception & e)
     {
-        e.addMessage(message);
-        throw;
+        /// `copyMutableException` would make a `DB::Exception` of it, and then nobody would try again after a lost session.
+        auto copy = e;
+        copy.addMessage(message);
+        throw copy;
+    }
+    catch (...)
+    {
+        try
+        {
+            std::rethrow_exception(copyMutableException(std::current_exception()));
+        }
+        catch (Exception & e)
+        {
+            e.addMessage(message);
+            throw;
+        }
     }
 }
 

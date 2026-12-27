@@ -10,9 +10,11 @@ import time
 import zlib
 from bisect import bisect_right
 from collections import defaultdict
+from contextlib import redirect_stdout
 from dataclasses import replace
 from graphlib import TopologicalSorter
 from heapq import heappop, heappush
+from io import StringIO
 
 import boto3
 from botocore import UNSIGNED
@@ -96,6 +98,7 @@ class KeeperSnapshot:
         self.client = client
         self.root = root
         self.versions = {}
+        self.data_versions = {}
         self.created = {}
         self.absent = set()
         self.cleaned = {}
@@ -186,6 +189,7 @@ class KeeperSnapshot:
         self.remember(path, stat)
         require((stat.ephemeralOwner != 0) == ephemeral, f"wrong Keeper lifetime for {path}")
         self.created[path] = stat.ctime / 1000
+        self.data_versions[path] = stat.version
         return data
 
     def fields(self, path, *args, ephemeral=False, **kwargs):
@@ -195,16 +199,33 @@ class KeeperSnapshot:
         for path in paths:
             self.remember(path, self.client.exists(path))
 
-    def verify(self):
+    def changes(self):
+        """Compare all nodes with what was read. Return each path that is different now, with the reason."""
         self.client.sync(self.root)
-        for path in self.versions:
+        for path in list(self.versions):
             stat = self.client.exists(path)
             if stat is not None or path not in self.removable:
-                self.remember(path, stat)
-        for path, (names, allowed) in self.cleaned.items():
-            require(allowed(names, set(self.client.get_children(path))), f"changed children of {path}")
+                try:
+                    self.remember(path, stat)
+                except ValueError as error:
+                    yield path, str(error)
+        for path, listed in self.cleaned.items():
+            if listed is None:
+                continue
+            names, allowed = listed
+            try:
+                same = allowed(names, set(self.client.get_children(path)))
+            except NoNodeError:
+                same = False
+            if not same:
+                yield path, f"changed children of {path}"
         for path in self.absent:
-            require(self.client.exists(path) is None, f"node appeared {path}")
+            if self.client.exists(path) is not None:
+                yield path, f"node appeared {path}"
+
+    def verify(self):
+        for _, reason in self.changes():
+            raise ValueError(reason)
 
 
 class Bucket:
@@ -275,6 +296,26 @@ def validate_path(path):
         )
 
 
+SEVERAL_TABLES = "several tables"
+
+
+class Findings(list):
+    """What the audit has found, and which table each finding is about: an incarnation, `SEVERAL_TABLES` or None."""
+
+    def __init__(self):
+        super().__init__()
+        self.owners = []
+        self.about = None
+
+    def append(self, finding):
+        super().append(finding)
+        self.owners.append(self.about)
+
+
+def without_age(finding):
+    return re.sub(r" age=-?[0-9.]+s$", "", finding)
+
+
 class Audit:
     def __init__(
         self, keeper, bucket, endpoints, prefix, gc_seconds, allow_waiting=False, expect_retained_drops=False
@@ -300,7 +341,14 @@ class Audit:
         self.refs = {}
         self.epochs = {}
         self.root_ids = {}
-        self.errors = []
+        self.errors = Findings()
+        self.inventory = None
+        # The objects of a running merge are in no record yet.
+        self.running = {}
+        # The tables that have changed since they were read, with the reason. None stands for anything else.
+        self.changed = {}
+        # Findings of earlier readings that nothing has made doubtful.
+        self.kept = {}
 
     def identity(self, inc, fields):
         require(
@@ -417,6 +465,7 @@ class Audit:
                 require(fields["type"] in {"merge", "mutate"}, f"invalid job type in {path}")
                 (counter,) = match(rf"{fence[:32]}-m({NUMBER})", fields["uid"])
                 number(counter)
+                self.running[fields["uid"]] = path
                 number(fields["created"], 63)
                 target = part_name(fields["target"])
                 require(target.partition == partition, f"wrong job partition in {path}")
@@ -716,6 +765,15 @@ class Audit:
         for (uid,) in cleaning["uid"]:
             match(UID, uid)
             self.cleaning.add((inc, uid))
+        mutations = self.k.fields(f"{table}/mutations", {"next": 1}, optional={"altered": 1})
+        number(mutations["next"])
+        # Read last, so that an `ALTER` meanwhile can only raise it.
+        self.k.get(f"{table}/metadata")
+        if "altered" in mutations:
+            altered, version = number(mutations["altered"]), self.k.data_versions[f"{table}/metadata"]
+            require(altered, f"mutations of {table} with altered 0")
+            if altered > version:
+                self.errors.append(f"altered {altered} of {table} above metadata version {version}")
         ranges = defaultdict(list)
         for kind in ("parts", "detached", "retired"):
             for name in self.k.children(f"{table}/{kind}"):
@@ -844,6 +902,8 @@ class Audit:
     def references(self):
         expected = {}
         graph = TopologicalSorter()
+        # The nodes of both tables and the references are not read at the same time.
+        self.errors.about = SEVERAL_TABLES
         for uid, (inc, kind, part) in self.parts.items():
             graph.add(uid, *part.deps)
             for owner, (source, count, size) in part.deps.items():
@@ -995,6 +1055,7 @@ class Audit:
         for path, (size, modified, _) in self.objects.items():
             key = path.removeprefix(self.prefix)
             timestamp = modified.timestamp()
+            self.errors.about = self.owner_of_key(key)
             if path.startswith(self.prefix):
                 if re.fullmatch(rf"recovery/{HEX}/table", key):
                     continue
@@ -1017,11 +1078,14 @@ class Audit:
                             timestamp = max(timestamp, self.dropped[inc])
                         if inc in self.unregistered:
                             continue
+                        if self.belongs_to_job(inc, uid):
+                            continue
                         if uid in self.parts and self.parts[uid][0] == inc and index < self.parts[uid][2].count:
                             present[inc, uid].add(index)
                             sizes[inc, uid] += size
                             continue
             self.orphan(path, timestamp)
+        self.errors.about = None
         for inc in sorted(self.unregistered):
             if inc not in other_objects and self.root_ids[inc] == self.root_id:
                 print(f"unfinished CREATE {inc}")
@@ -1030,12 +1094,17 @@ class Audit:
                 if not self.allow_waiting:
                     self.errors.append(f"unexpected waiting incarnation {inc}")
         for inc in self.dropped:
+            self.errors.about = inc
             if inc in data and f"{self.prefix}recovery/{inc}/table" not in self.objects:
                 self.errors.append(f"early table marker removal for {inc}")
         for (key, upload), initiated in uploads.items():
+            inc = self.errors.about = self.owner_of_key(key.removeprefix(self.prefix))
+            if inc and self.belongs_to_job(inc, owner_of(key.removeprefix(self.prefix))[1]):
+                continue
             self.orphan(f"multipart {key} {upload}", initiated.timestamp())
 
         for uid, (inc, kind, part) in self.parts.items():
+            self.errors.about = inc
             if self.gc_seconds and uid in self.reclaimable and uid not in refs and present[inc, uid]:
                 age = time.time() - self.reclaimable[uid]
                 if age > self.gc_seconds or age < 0:
@@ -1079,9 +1148,11 @@ class Audit:
         for table, dropped in paths.items():
             exists = not self.k.missing(table)
             children = set(self.k.children(table, allow_ephemeral=True)) if exists else set()
+            self.errors.about = dropped[0]
             if table not in live:
                 self.check_reused_path(table, children)
             for inc in dropped:
+                self.errors.about = inc
                 require(f"dropping-{inc}" not in children, f"unfinished table drop {table}/dropping-{inc}")
                 if f"table-{inc}" in children:
                     self.errors.append(f"live marker for dropped incarnation {inc} in {table}")
@@ -1099,26 +1170,61 @@ class Audit:
                     else:
                         self.errors.append(f"missing table marker {key}")
 
+    def belongs_to_job(self, inc, uid):
+        if uid not in self.running or uid in self.parts or self.gc_seconds:
+            return False
+        self.changed[inc] = f"running job {self.running[uid]}"
+        return True
+
+    def owner_of_key(self, key):
+        found = re.fullmatch(rf"recovery/({HEX})/table", key)
+        inc = found[1] if found else owner_of(key)[0] if re.fullmatch(KEY, key) else None
+        return inc if inc in self.tables else None
+
+    def find_changes(self):
+        """Fill and return `changed`. What was seen once stays there, because a node can come and go."""
+        if self.inventory is not None:
+            objects, uploads = self.bucket.inventory()
+            keys = [path for path, _ in self.inventory[0].items() ^ objects.items()]
+            keys += [path for (path, _), _ in self.inventory[1].items() ^ uploads.items()]
+            for path in keys:
+                owner = self.owner_of_key(path.removeprefix(self.prefix))
+                self.changed.setdefault(owner, "object inventory changed during audit")
+        owners = defaultdict(list)
+        for inc, table in self.tables.items():
+            owners[table].append(inc)
+        for path, reason in self.k.changes():
+            while path and path not in owners:
+                path = path.rpartition("/")[0]
+            # The list of the tables and the references concern every table.
+            for owner in owners[path] if path else [None, *self.tables]:
+                self.changed.setdefault(owner, reason)
+        return self.changed
+
     def run(self):
-        self.objects, uploads = self.bucket.inventory()
+        self.inventory = self.bucket.inventory()
+        self.objects, uploads = self.inventory
         self.k.client.sync(self.k.root)
         self.registry()
         self.read_markers()
         self.check_dropped_paths()
         for inc, table in self.tables.items():
             if inc not in self.dropped:
+                self.errors.about = inc
                 self.read_table(inc, table)
                 key = f"{self.prefix}recovery/{inc}/table"
                 if key not in self.objects:
                     self.errors.append(f"missing table marker {key}")
         self.references()
         self.check_keys(uploads)
-        require((self.objects, uploads) == self.bucket.inventory(), "object inventory changed during audit")
-        self.k.verify()
+        self.errors.about = SEVERAL_TABLES
+        for reason in self.find_changes().values():
+            raise ValueError(reason)
         # The comparison above allows that a lease has come meanwhile.
         for inc, table in self.tables.items():
             if inc in self.dropped:
                 continue
+            self.errors.about = inc
             if (holder := self.k.lease(f"{table}/cleaner")) is not None:
                 require(holder in self.epochs[inc], f"unknown cleaner {holder} of {table}")
             try:
@@ -1126,6 +1232,11 @@ class Audit:
             except ValueError as error:
                 # Nothing is decided by this node, so everything else that was found stays true.
                 self.errors.append(f"invalid {table}/last_cleaning: {error}")
+        self.errors.about = None
+        found = {without_age(finding) for finding in self.errors}
+        for finding in self.kept.values():
+            if without_age(finding) not in found:
+                self.errors.append(finding)
         if self.expect_retained_drops:
             count = total = 0
             for inc, paths in sorted(self.retained.items()):
@@ -1144,6 +1255,52 @@ class Audit:
         return int(bool(self.errors))
 
 
+def repeat_audit(make, seconds):
+    """Audit until nothing has changed from the beginning of a reading to its end. Return the last audit and its status.
+
+    Servers clean and merge also when nobody uses the tables, and what was read before and after a change does not belong
+    together. So a finding about a table that has changed meanwhile can be false, and the next reading decides. A finding
+    about any other table is true. It stays, also if a server has repaired the state before the next reading. If the audit
+    cannot go on because of such a table, it ends.
+    """
+    end = time.monotonic() + seconds
+    kept = {}
+    while True:
+        audit = make()
+        audit.kept = kept
+        output = StringIO()
+        try:
+            with redirect_stdout(output):
+                status = audit.run()
+        except Exception as error:
+            # The reading ends at this table. If it has not changed, its state itself cannot be read.
+            about = audit.errors.about
+            reason = " ".join(str(error).split()) or type(error).__name__
+            changed = {}
+            try:
+                if time.monotonic() < end:
+                    changed = audit.find_changes()
+            finally:
+                again = changed and (about in changed or about == SEVERAL_TABLES)
+                if not again:
+                    for finding in sorted([*audit.errors, *kept.values()]):
+                        print("found by the incomplete audit:", finding, file=sys.stderr)
+            if not again:
+                raise
+        else:
+            print(output.getvalue(), end="")
+            return audit, status
+        if reason not in changed.values():
+            print("not counted:", reason, file=sys.stderr)
+        for finding, owner in zip(audit.errors, audit.errors.owners):
+            if owner in changed or owner == SEVERAL_TABLES:
+                print("not counted:", finding, file=sys.stderr)
+            else:
+                kept[without_age(finding)] = finding
+        print("audit starts again:", next(iter(changed.values())), file=sys.stderr, flush=True)
+        time.sleep(2)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default="/clickhouse/shared_merge_tree")
@@ -1157,6 +1314,12 @@ def main():
         action="store_true",
         help="expect dropped tables to retain their markers and data",
     )
+    parser.add_argument(
+        "--repeat-seconds",
+        type=int,
+        default=60,
+        help="how long to begin again if something has changed during the audit",
+    )
     args = parser.parse_args()
     require(args.gc_seconds >= 0, "negative GC interval")
     validate_path(args.root)
@@ -1169,18 +1332,21 @@ def main():
     try:
         client.start(timeout=10)
         threading.Thread(target=keep_session, args=(client, stop), daemon=True).start()
-        keeper = KeeperSnapshot(client, args.root)
         bucket = Bucket(endpoint, os.environ["SMT_BUCKET"])
-        audit = Audit(
-            keeper, bucket, endpoints, prefix, args.gc_seconds, args.allow_waiting, args.expect_retained_drops
-        )
-        try:
-            return audit.run()
-        except Exception:
-            # Whoever repeats an incomplete audit must see them, because a server can repair the state meanwhile.
-            for finding in sorted(audit.errors):
-                print("found by the incomplete audit:", finding, file=sys.stderr)
-            raise
+
+        def make():
+            keeper = KeeperSnapshot(client, args.root)
+            return Audit(
+                keeper,
+                bucket,
+                endpoints,
+                prefix,
+                args.gc_seconds,
+                args.allow_waiting,
+                args.expect_retained_drops,
+            )
+
+        return repeat_audit(make, args.repeat_seconds)[1]
     finally:
         stop.set()
         client.stop()
