@@ -61,7 +61,7 @@ SELECT count() FROM system.replicas WHERE engine LIKE 'Shared%' AND (is_readonly
 ## Add, remove and replace a server
 
 - **Add:** create the table on the new server with the same UUID, see "Create a table" on the page for users. No data is copied. Queries are slower until the cache is filled.
-- **Remove a server that still runs:** `DROP TABLE` on this server. **Not on the last replica:** that drops the table with its data. Look at `total_replicas` in `system.replicas` first. **Not in a `Replicated` database:** there, `DROP TABLE` drops the table on all servers. Stop the server instead, and treat it like one that is gone for good.
+- **Remove a server that still runs:** `DROP TABLE` on this server. **Not on the last replica:** that drops the table with its data. So look at `active_replicas` in `system.replicas` first, directly before each `DROP`: it has to be above 1. `total_replicas` is no help here, because the name of a dropped replica stays for 8 minutes (`database_atomic_delay_before_drop_table_sec`), so after the first of two servers it still shows 2. **Not in a `Replicated` database:** there, `DROP TABLE` drops the table on all servers. Stop the server instead, and treat it like one that is gone for good.
 - **A server that is gone for good:** on another server, first look, then remove it from all tables at once. Otherwise a `DROP TABLE` on the other servers never frees the storage:
 
 ```sql
@@ -71,7 +71,7 @@ SYSTEM DROP REPLICA 'name_of_the_replica';
 
   In a `Replicated` database use `SYSTEM DROP DATABASE REPLICA ... WITH TABLES`. Both statements are refused as long as the server is alive.
 - **Replace a server** by a new one with the same name: remove the old name first as above, then create the tables. Otherwise each table waits up to 40 seconds for the old one.
-- **The name of a living server was removed by mistake:** `SYSTEM RESTORE REPLICA` on that server.
+- **The name of a living server was removed by mistake:** `SYSTEM RESTORE REPLICA db.events` on that server, once for each table that is readonly there.
 - **The local disk is lost:** no data is lost. Treat it like a server that is gone for good, and replace it.
 
 ## A table is readonly
@@ -83,11 +83,11 @@ SELECT database, table, readonly_start_time, zookeeper_exception FROM system.rep
 | `zookeeper_exception` says | What to do |
 |---|---|
 | that the session has expired, or that Keeper cannot be reached | see "Keeper is away". The table comes back by itself |
-| that the name of the replica was removed | `SYSTEM RESTORE REPLICA` |
+| that the name of the replica was removed | `SYSTEM RESTORE REPLICA db.events`, once for each such table |
 | that the table was dropped, or that there is another one at the path | this replica is a leftover. Drop it here, after you have made sure that nobody needs it |
 | an unknown format or an unknown feature | the server is older than the table. Update the server. Do not drop the table |
 | damaged data (`CORRUPTED_DATA`) | stop the deletion ("Too much is deleted", step 1) and ask somebody who knows the engine. Do not drop anything |
-| another error, for example of the object storage | remove its cause. If the table stays readonly after that, run `DETACH TABLE` and `ATTACH TABLE`, or restart the server. The version of 2026-12-27 does not try again by itself after such an error |
+| another error, for example of the object storage | remove its cause. The table tries again by itself, with pauses that grow up to 15 minutes. `zookeeper_exception` shows when the next attempt is. `DETACH TABLE` and `ATTACH TABLE` try at once |
 
 ## A replica is behind
 
@@ -178,12 +178,14 @@ If data was dropped by mistake, or if you do not know why objects disappear. **F
 SELECT hostName(), value FROM clusterAllReplicas('my_cluster', system.server_settings) WHERE name = 'shared_merge_tree_delete_objects';
 ```
 
+   Every row has to show `0`, **and there have to be as many rows as servers**. A server that does not answer is missing, and one that still deletes is enough.
+
 After that:
 
-- **`DROP TABLE` by mistake:** `UNDROP TABLE`, within 8 minutes, in an `Atomic` database and only after a `DROP TABLE` without `SYNC`. Do this before the three steps. Later there is no way back.
+- **`DROP TABLE` by mistake:** `UNDROP TABLE db.events` on each server on which the table was dropped, within 8 minutes, in an `Atomic` database and only after a `DROP TABLE` without `SYNC`. Do this before the three steps. Later there is no way back.
 - **`DROP PARTITION` or `TRUNCATE` by mistake:** "Restore a dropped partition" on the page for users, within one day.
 - **`DROP DETACHED` by mistake:** the objects stay for 8 minutes, and after that as long as the deletion is stopped, but no tool brings the parts back yet. Ask somebody who knows the engine.
-- **Switch the deletion on again** in the order 3, 2, 1, and look at `last_cleaning_error` after some minutes. While it is off, the log grows with each merge. It can stay off for some days, but not for ever.
+- **Switch the deletion on again** in the order 3, 2, 1, and look at `last_cleaning_error` after some minutes. **While it is off, every merge leaves an entry in the log of its table.** Inserts are delayed at 100,000 entries and refused at 200,000. With one merge per second in a table, the first limit is reached after a bit more than one day. So watch `SharedMergeTreeMaxLogEntries` as long as the deletion is off.
 
 ## Disk and memory of a server
 
