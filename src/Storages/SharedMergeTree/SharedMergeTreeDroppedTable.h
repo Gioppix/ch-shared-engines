@@ -22,7 +22,7 @@ public:
         const String & root, const String & incarnation, const SharedMergeTree::RegistryEntry & registry_, const Coordination::Stat & node);
 
     static String listPath(const String & root);
-    static Strings list(zkutil::ZooKeeper & keeper, const String & root) { return keeper.getChildren(listPath(root)); }
+    static Strings list(zkutil::ZooKeeper & keeper, const String & root);
 
     const SharedMergeTree::RegistryEntry & getRegistry() const { return registry; }
     /// By the clock of Keeper, in milliseconds.

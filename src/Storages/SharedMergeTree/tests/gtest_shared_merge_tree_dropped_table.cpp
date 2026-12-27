@@ -1,0 +1,200 @@
+#include <gtest/gtest.h>
+
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
+#include <Common/Exception.h>
+#include <Common/ZooKeeper/TestKeeper.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+
+#include <functional>
+#include <set>
+
+
+namespace DB::ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+    extern const int METADATA_MISMATCH;
+}
+
+using namespace DB;
+using namespace DB::SharedMergeTree;
+
+namespace
+{
+
+/// The nodes are written directly, as the last multi of a drop leaves them.
+class SharedMergeTreeDroppedTableTest : public ::testing::Test
+{
+protected:
+    using UIDs = SharedMergeTreeKeeper::UIDs;
+
+    zkutil::ZooKeeper::Ptr zk = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(
+        std::unique_ptr<Coordination::IKeeper>(std::make_unique<Coordination::TestKeeper>(zkutil::ZooKeeperArgs{})));
+    RootID root = SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", String(32, 'b'));
+    const String incarnation = String(32, 'a');
+    const String holder = String(32, 'c');
+    RegistryEntry registry{"/tables/5f3a7c1e-2b64-4d09-9e1a-7c0d2b8f6a11/s1", incarnation, root.root_id, "s3", "https://example.com", "test", "data/", 16, {}};
+
+    void SetUp() override { zk->create(node(), serializeRecord(registry), zkutil::CreateMode::Persistent); }
+
+    String node() const { return "/smt/dropped_tables/" + incarnation; }
+
+    SharedMergeTreeDroppedTable open() const
+    {
+        Coordination::Stat stat;
+        const auto data = zk->get(node(), &stat);
+        return SharedMergeTreeDroppedTable("/smt", incarnation, parseRecord<RegistryEntry>(data), stat);
+    }
+
+    static String uid(char digit, UInt64 counter) { return AttemptID{String(32, digit), 'i', counter}.toString(); }
+
+    void addReference(const String & owner, const String & referrer, const String & content) const
+    {
+        zk->createIfNotExists("/smt/refs/" + owner, "");
+        zk->create("/smt/refs/" + owner + "/" + referrer, content, zkutil::CreateMode::Persistent);
+    }
+
+    static String referenceOf(const String & referrer_incarnation)
+    {
+        return serializeRecord(Reference{referrer_incarnation, "/t", 1, 100, {}});
+    }
+
+    std::set<String> findUnused(const UIDs & uids) const
+    {
+        const auto found = open().findUnused(*zk, uids);
+        return {found.begin(), found.end()};
+    }
+
+    static int errorOf(const std::function<void()> & call)
+    {
+        try
+        {
+            call();
+        }
+        catch (const Exception & e)
+        {
+            return e.code();
+        }
+        return 0;
+    }
+};
+
+}
+
+TEST_F(SharedMergeTreeDroppedTableTest, OnlyACompletelyDroppedTable)
+{
+    const UIDs uids{uid('1', 0)};
+    EXPECT_EQ(findUnused(uids), (std::set<String>{uid('1', 0)}));
+
+    /// The drop has stopped in the middle, or the table lives: its records can still need the objects of others and the own ones.
+    for (const auto & path : {registry.table_path + "/dropping-" + incarnation, registry.table_path + "/table-" + incarnation, "/smt/tables/" + incarnation})
+    {
+        zk->createAncestors(path);
+        zk->create(path, "", zkutil::CreateMode::Persistent);
+        EXPECT_EQ(errorOf([&] { findUnused(uids); }), ErrorCodes::CORRUPTED_DATA) << path;
+        const auto table = open();
+        const auto lease = table.takeLease(*zk, holder);
+        ASSERT_TRUE(lease && lease->is_own);
+        EXPECT_EQ(errorOf([&] { table.remove(*zk, *lease); }), ErrorCodes::CORRUPTED_DATA) << path;
+        table.removeLease(*zk, *lease);
+        zk->remove(path);
+    }
+
+    /// Another Keeper with the same bucket.
+    zk->set("/smt/id", serializeRecord(RootID{String(32, 'd'), {}}));
+    EXPECT_EQ(errorOf([&] { findUnused(uids); }), ErrorCodes::METADATA_MISMATCH);
+    zk->set("/smt/id", serializeRecord(root));
+
+    /// The node was removed, and another one is there.
+    const auto table = open();
+    zk->remove(node());
+    zk->create(node(), serializeRecord(registry), zkutil::CreateMode::Persistent);
+    EXPECT_EQ(errorOf([&] { table.findUnused(*zk, uids); }), ErrorCodes::METADATA_MISMATCH);
+
+    auto wrong = registry;
+    wrong.incarnation = String(32, 'e');
+    zk->set(node(), serializeRecord(wrong));
+    EXPECT_EQ(errorOf([&] { open(); }), ErrorCodes::METADATA_MISMATCH);
+}
+
+TEST_F(SharedMergeTreeDroppedTableTest, ReferencesOfOthersKeepObjects)
+{
+    const auto free = uid('1', 0);
+    const auto own = uid('1', 1);
+    const auto shared = uid('1', 2);
+    const auto both = uid('1', 3);
+    const auto damaged = uid('1', 4);
+    const auto empty = uid('1', 5);
+    const String other(32, 'f');
+    addReference(own, uid('1', 6), referenceOf(incarnation));
+    addReference(shared, uid('2', 0), referenceOf(other));
+    addReference(both, uid('1', 7), referenceOf(incarnation));
+    addReference(both, uid('2', 1), referenceOf(other));
+    addReference(damaged, uid('1', 8), "x");
+    zk->create("/smt/refs/" + empty, "", zkutil::CreateMode::Persistent);
+
+    const UIDs uids{free, own, shared, both, damaged, empty};
+    EXPECT_EQ(findUnused(uids), (std::set<String>{free, own, empty}));
+    /// The own references are released, all others stay.
+    EXPECT_FALSE(zk->exists("/smt/refs/" + own));
+    EXPECT_FALSE(zk->exists("/smt/refs/" + empty));
+    EXPECT_EQ(zk->getChildren("/smt/refs/" + shared), Strings{uid('2', 0)});
+    EXPECT_EQ(zk->getChildren("/smt/refs/" + both), Strings{uid('2', 1)});
+    EXPECT_EQ(zk->getChildren("/smt/refs/" + damaged), Strings{uid('1', 8)});
+
+    /// The other table does not need it any more.
+    zk->remove("/smt/refs/" + shared + "/" + uid('2', 0));
+    EXPECT_EQ(findUnused(uids), (std::set<String>{free, own, shared, empty}));
+}
+
+TEST_F(SharedMergeTreeDroppedTableTest, LeaseAndEnd)
+{
+    const auto table = open();
+    const auto lease = table.takeLease(*zk, holder);
+    ASSERT_TRUE(lease && lease->is_own);
+    const auto other = table.takeLease(*zk, String(32, 'd'));
+    ASSERT_TRUE(other);
+    EXPECT_FALSE(other->is_own);
+    EXPECT_EQ(other->czxid, lease->czxid);
+
+    const auto renewed = table.renewLease(*zk, holder, *lease);
+    ASSERT_TRUE(renewed && renewed->is_own);
+    EXPECT_NE(renewed->czxid, lease->czxid);
+    EXPECT_FALSE(table.renewLease(*zk, holder, *lease));
+    table.removeLease(*zk, *lease);
+    EXPECT_TRUE(zk->exists(node() + "/cleaner"));
+
+    EXPECT_FALSE(table.remove(*zk, *lease));
+    EXPECT_TRUE(zk->exists(node()));
+    EXPECT_TRUE(table.remove(*zk, *renewed));
+    EXPECT_FALSE(zk->exists(node()));
+    EXPECT_TRUE(SharedMergeTreeDroppedTable::list(*zk, "/smt").empty());
+}
+
+TEST_F(SharedMergeTreeDroppedTableTest, EmptyParentsUpToTheUUID)
+{
+    const String uuid = "5f3a7c1e-2b64-4d09-9e1a-7c0d2b8f6a11";
+    auto remove = [&](const String & path) { SharedMergeTreeDroppedTable::removeEmptyParents(*zk, path); };
+
+    zk->createAncestors("/a/" + uuid + "/b/s1");
+    remove("/a/" + uuid + "/b/s1");
+    EXPECT_FALSE(zk->exists("/a/" + uuid));
+    EXPECT_TRUE(zk->exists("/a"));
+
+    /// Another shard is still there.
+    zk->createAncestors("/a/" + uuid + "/s2/x");
+    remove("/a/" + uuid + "/s1");
+    EXPECT_TRUE(zk->exists("/a/" + uuid + "/s2"));
+
+    /// Nobody knows whom an empty parent without a UUID belongs to. The table itself does not count.
+    zk->createAncestors("/c/d/s1");
+    remove("/c/d/s1");
+    EXPECT_TRUE(zk->exists("/c/d"));
+    zk->createAncestors("/c/e/" + uuid);
+    remove("/c/e/" + uuid);
+    EXPECT_TRUE(zk->exists("/c/e"));
+    zk->createAncestors("/c/5F3A7C1E-2B64-4D09-9E1A-7C0D2B8F6A11/s1");
+    remove("/c/5F3A7C1E-2B64-4D09-9E1A-7C0D2B8F6A11/s1");
+    EXPECT_TRUE(zk->exists("/c/5F3A7C1E-2B64-4D09-9E1A-7C0D2B8F6A11"));
+
+    remove("/gone/" + uuid + "/s1");
+}

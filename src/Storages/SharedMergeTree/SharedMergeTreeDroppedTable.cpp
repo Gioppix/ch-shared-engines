@@ -5,6 +5,7 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Core/UUID.h>
 #include <IO/ReadHelpers.h>
+#include <IO/WriteHelpers.h>
 
 #include <algorithm>
 
@@ -47,6 +48,11 @@ SharedMergeTreeDroppedTable::SharedMergeTreeDroppedTable(
 String SharedMergeTreeDroppedTable::listPath(const String & root)
 {
     return root + "/dropped_tables";
+}
+
+Strings SharedMergeTreeDroppedTable::list(zkutil::ZooKeeper & keeper, const String & root)
+{
+    return keeper.getChildren(listPath(root));
 }
 
 String SharedMergeTreeDroppedTable::path() const
@@ -146,7 +152,7 @@ void SharedMergeTreeDroppedTable::checkIsDropped(zkutil::ZooKeeper & keeper) con
         path(), root + "/id", root + "/tables/" + registry.incarnation, registry.table_path + "/dropping-" + registry.incarnation,
         registry.table_path + "/table-" + registry.incarnation};
     /// One request, so all of it is from one moment.
-    const auto reads = keeper.tryGet(paths);
+    auto reads = keeper.tryGet(paths);
     checkRead(reads[0].error, paths[0]);
     checkRead(reads[1].error, paths[1]);
     if (reads[0].stat.czxid != czxid)
@@ -176,7 +182,7 @@ SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(zkutil::ZooK
         Strings owners;
         for (size_t i = start; i < start + count; ++i)
             owners.push_back(referencesPath(all[i]));
-        const auto referrers = keeper.tryGetChildren(owners);
+        auto referrers = keeper.tryGetChildren(owners);
 
         Strings references;
         for (size_t i = 0; i < count; ++i)
@@ -190,7 +196,7 @@ SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(zkutil::ZooK
         /// A reference counts as the own one only if it says so itself. One that cannot be read stays, and so does the uid.
         UnorderedSetWithMemoryTracking<String> used;
         Strings own;
-        const auto contents = keeper.tryGet(references);
+        auto contents = keeper.tryGet(references);
         for (size_t i = 0; i < references.size(); ++i)
         {
             if (contents[i].error == Error::ZNONODE)
