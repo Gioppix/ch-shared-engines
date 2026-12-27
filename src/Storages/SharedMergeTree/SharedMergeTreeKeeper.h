@@ -414,9 +414,27 @@ public:
     VoidRangeCleaning removeVoidRanges(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const std::function<void()> & check_cancelled = {}) const;
 
-    /// Writes how a round of cleaning has ended, with an empty `error` if it had none.
+    struct Sweep
+    {
+        /// By the clock of Keeper, in seconds.
+        Int64 finished = 0;
+        String error;
+    };
+
+    /// Writes how a round of cleaning has ended, with an empty `error` if it had none. Keeps the result of the last sweep if there
+    /// is no new one.
     void writeLastCleaning(
-        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & replica, Int64 now, std::string_view error) const;
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & replica, Int64 now, std::string_view error,
+        const std::optional<Sweep> & sweep = {}) const;
+
+    struct SweepTimes
+    {
+        /// Of the last sweep, if there was one.
+        std::optional<Int64> swept;
+        /// When somebody has written to the table or discarded something for the last time. Both by the clock of Keeper, in seconds.
+        Int64 last_change = 0;
+    };
+    SweepTimes readSweepTimes(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
     /// What a statement needs to know that takes rows out of a partition.
     struct PartitionView
