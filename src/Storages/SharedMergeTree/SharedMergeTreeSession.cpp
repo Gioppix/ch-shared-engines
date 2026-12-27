@@ -878,7 +878,7 @@ void SharedMergeTreeSession::answerRestore(const RestoreRequestPtr & request, st
     restore_answered.notify_all();
 }
 
-void SharedMergeTreeSession::restore(const std::function<void()> & check_cancelled)
+std::optional<SharedMergeTreeSession::RestoredTable> SharedMergeTreeSession::restore(const std::function<void()> & check_cancelled)
 {
     const auto request = std::make_shared<RestoreRequest>();
     {
@@ -914,9 +914,10 @@ void SharedMergeTreeSession::restore(const std::function<void()> & check_cancell
     }
     if (request->error)
         std::rethrow_exception(request->error);
+    return request->table;
 }
 
-std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(const zkutil::ZooKeeperPtr & keeper, bool join_again)
+std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(const zkutil::ZooKeeperPtr & keeper, const RestoreRequestPtr & restore_for)
 {
     auto opened = open(*keeper);
     switch (opened.state)
@@ -947,12 +948,15 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
     {
         if (isOtherTable(*keeper, *opened.table))
             return Obstacle{describeOtherTable(identity.table_path)};
-        if (!join_again)
+        if (!restore_for)
             return Obstacle{fmt::format(
                 "The name {} was removed from the table at {}. To join again with this name, use SYSTEM RESTORE REPLICA. No data is copied",
                 identity.replica, identity.table_path)};
         /// The same as `CREATE` does when it finds the table without this name.
         callbacks.check_table(opened);
+        Coordination::Stat marker;
+        keeper->get(opened.table->markerPath(), &marker);
+        restore_for->table = RestoredTable{opened.table->getMarker().incarnation, marker.ctime};
         if (const auto pause_ms = join(keeper, std::move(opened), JoinMode::Create, {}))
             return describePause(*pause_ms);
         return {};
@@ -1104,7 +1108,7 @@ void SharedMergeTreeSession::run()
         if (held && is_held_loaded)
             obstacle = reconnect(keeper);
         if (!obstacle && !tryGetJoined())
-            obstacle = attach(keeper, canJoinAgain(*keeper, request));
+            obstacle = attach(keeper, canJoinAgain(*keeper, request) ? request : nullptr);
 
         /// A statement waits longer only for what ends by itself.
         if (!obstacle)

@@ -2,6 +2,7 @@
 is not readonly
 -- the name was removed while the table was detached
 SYSTEM RESTORE REPLICA
+with 2 parts and 2 rows
 2	3
 3	6
 -- the name was removed while the table was in use

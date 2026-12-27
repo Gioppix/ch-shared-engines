@@ -43,6 +43,7 @@
 #include <Common/Stopwatch.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/DateLUTImpl.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/formatReadable.h>
@@ -511,7 +512,11 @@ void StorageSharedMergeTree::drop()
 
 void StorageSharedMergeTree::restoreReplica()
 {
-    session->restore(getCheckCancelled());
+    /// After a restart, nothing but the definition tells whether this is the table that the replica had before. The operator can see it here.
+    if (const auto table = session->restore(getCheckCancelled()))
+        LOG_INFO(log, "SYSTEM RESTORE REPLICA has joined the table {} at {}, created at {}, with {} parts and {} rows",
+            table->incarnation, zookeeper_info.path, DateLUT::serverTimezoneInstance().timeToString(table->created_ms / 1000),
+            getActivePartsCount(), getTotalActiveSizeInRows());
 }
 
 void StorageSharedMergeTree::checkTableCanBeRenamed(const StorageID & new_name) const

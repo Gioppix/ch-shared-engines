@@ -116,9 +116,16 @@ public:
     /// Looks at the epoch as soon as possible, without waiting for its watch.
     void schedule();
 
+    /// The table that `SYSTEM RESTORE REPLICA` has joined.
+    struct RestoredTable
+    {
+        String incarnation;
+        Int64 created_ms;
+    };
+
     /// For `SYSTEM RESTORE REPLICA`, if the name of this replica was removed: joins again as `CREATE` does. Returns after the join, and
-    /// throws with the reason if this is not what the table needs.
-    void restore(const std::function<void()> & check_cancelled);
+    /// throws with the reason if this is not what the table needs. Returns nothing if the replica has connected again by itself meanwhile.
+    std::optional<RestoredTable> restore(const std::function<void()> & check_cancelled);
 
     /// Stops the background task. The replica is readonly and does not join again. Can be called repeatedly, also before `start`.
     void stop();
@@ -269,8 +276,6 @@ private:
     /// Goes on with the epoch `held` in a new session. Returns nothing if the replica is connected again, or if the epoch was
     /// closed. Then `held` is empty.
     std::optional<Obstacle> reconnect(const zkutil::ZooKeeperPtr & keeper);
-    /// Joins with a new epoch. Returns nothing if the replica has joined. With `join_again`, also if its name was removed.
-    std::optional<Obstacle> attach(const zkutil::ZooKeeperPtr & keeper, bool join_again);
 
     /// The two cases of `SYSTEM RESTORE REPLICA`.
     enum class RestoreMethod
@@ -285,10 +290,14 @@ private:
     /// A statement that waits for `task` to join again.
     struct RestoreRequest
     {
+        /// Only `task` uses it before the answer, and only the statement after it.
+        std::optional<RestoredTable> table;
         bool is_answered = false;
         std::exception_ptr error = {};
     };
     using RestoreRequestPtr = std::shared_ptr<RestoreRequest>;
+    /// Joins with a new epoch. Returns nothing if the replica has joined. If its name was removed, only for `restore_for`.
+    std::optional<Obstacle> attach(const zkutil::ZooKeeperPtr & keeper, const RestoreRequestPtr & restore_for);
     /// Whether the replica may join although its name is missing. If the statement needs something else, it gets the reason.
     bool canJoinAgain(zkutil::ZooKeeper & keeper, const RestoreRequestPtr & request);
     /// Only the first answer counts. Nothing happens if no statement waits.

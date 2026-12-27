@@ -68,7 +68,7 @@ sql "SYSTEM DROP REPLICA '2' FROM TABLE r1"
 sql "INSERT INTO r1 VALUES (2)"
 sql "ATTACH TABLE r2"
 sql "SELECT extract(zookeeper_exception, 'use (SYSTEM RESTORE REPLICA)') FROM system.replicas WHERE database = currentDatabase() AND table = 'r2'"
-restore r2
+sql "SET send_logs_level = 'information'; SYSTEM RESTORE REPLICA r2" | grep -oE "with [0-9]+ parts and [0-9]+ rows"
 check r2
 sql "INSERT INTO r2 VALUES (3)"
 sql "OPTIMIZE TABLE r2 FINAL"
