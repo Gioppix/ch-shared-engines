@@ -43,20 +43,30 @@ check nullable "a Nullable(UInt64), INDEX i a.null TYPE minmax" "SELECT number, 
 check materialized "b UInt64, a Tuple(x UInt64) MATERIALIZED tuple(b), INDEX i a.x TYPE minmax" "SELECT number, number" "UPDATE b = k + 100 WHERE 1" "a.x = 105"
 check several "a Tuple(x UInt64), INDEX i a.x TYPE minmax" "SELECT number, tuple(number)" "MATERIALIZE INDEX i" "a.x = 105" "DELETE WHERE k = 3" "UPDATE a = tuple(k + 100) WHERE 1"
 
-# One time gets later, although all rows have expired by the old one, and the other one gets earlier.
+# The TTL of the column `v` in $2, or the one of the rows in $5, reads `a.y.z`, whose times are changed from $3 to $4 for the rows below 10, and to a later one for the others.
 function check_ttl()
 {
-    sql "CREATE TABLE $1 (k UInt64, a Tuple(x DateTime)) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/$1', '1') ORDER BY k
-        TTL a.x + INTERVAL 1 DAY SETTINGS storage_policy = 's3_cache', merge_with_ttl_timeout = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1;
-        INSERT INTO $1 SELECT number, tuple($2) FROM numbers(20);
-        ALTER TABLE $1 UPDATE a = tuple($3) WHERE k < 10 SETTINGS mutations_sync = 0;
-        ALTER TABLE $1 UPDATE a = tuple(now() + INTERVAL 10 DAY) WHERE k >= 10 SETTINGS mutations_sync = 0;
-        ALTER TABLE $1 MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0;
-        ALTER TABLE $1 DELETE WHERE 0;
-        OPTIMIZE TABLE $1 FINAL;
-        SELECT '$1', count(), min(k) FROM $1;"
+    local part min_bytes table
+    for part in wide compact; do
+        table="$1_$part"
+        [[ $part == wide ]] && min_bytes=0 || min_bytes=1000000000
+        sql "CREATE TABLE $table (k UInt64, a Tuple(x UInt8, y Tuple(z DateTime)), v UInt64 $2) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/$table', '1') ORDER BY k $5
+                SETTINGS storage_policy = 's3_cache', merge_with_ttl_timeout = 0,
+                min_bytes_for_wide_part = $min_bytes, shared_merge_tree_disable_merges_and_mutations_assignment = 1;
+            INSERT INTO $table SELECT number, (1, tuple($3)), 1 FROM numbers(20);
+            ALTER TABLE $table UPDATE a = (1, tuple($4)) WHERE k < 10 SETTINGS mutations_sync = 0;
+            ALTER TABLE $table UPDATE a = (1, tuple(now() + INTERVAL 10 DAY)) WHERE k >= 10 SETTINGS mutations_sync = 0;
+            ALTER TABLE $table MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0;
+            ALTER TABLE $table DELETE WHERE 0;
+            OPTIMIZE TABLE $table FINAL;
+            SELECT '$1 $part', count(), min(k), sum(v) FROM $table;"
+    done
 }
-check_ttl later "now() - INTERVAL 10 DAY" "now() + INTERVAL 10 DAY"
-check_ttl earlier "now() + INTERVAL 10 DAY" "now() - INTERVAL 10 DAY"
+past="now() - INTERVAL 10 DAY"
+future="now() + INTERVAL 10 DAY"
+check_ttl rows_later "" "$past" "$future" "TTL a.y.z + INTERVAL 1 DAY"
+check_ttl rows_earlier "" "$future" "$past" "TTL a.y.z + INTERVAL 1 DAY"
+check_ttl values_later "TTL a.y.z + INTERVAL 1 DAY" "$past" "$future" ""
+check_ttl values_earlier "TTL a.y.z + INTERVAL 1 DAY" "$future" "$past" ""
 
 for table in $(sql "SELECT name FROM system.tables WHERE database = currentDatabase()"); do sql "SYSTEM STOP MERGES $table"; done

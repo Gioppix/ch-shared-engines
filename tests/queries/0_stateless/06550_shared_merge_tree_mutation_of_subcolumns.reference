@@ -8,5 +8,11 @@ materialized wide: 1 1 1
 materialized compact: 1 1 1 
 several wide: 1 1 1 
 several compact: 1 1 1 
-later	20	0
-earlier	10	10
+rows_later wide	20	0	20
+rows_later compact	20	0	20
+rows_earlier wide	10	10	10
+rows_earlier compact	10	10	10
+values_later wide	20	0	20
+values_later compact	20	0	20
+values_earlier wide	20	0	10
+values_earlier compact	20	0	10
