@@ -1638,6 +1638,9 @@ public:
     /// Whether the parts store the times of the last TTL merges, see the setting `persist_ttl_merge_times`.
     virtual bool persistsTTLMergeTimes(const MergeTreeSettings & settings) const;
 
+    /// Otherwise a mutation always shares the files that stay the same with its source, whatever `always_use_copy_instead_of_hardlinks` says.
+    virtual bool supportsCopyInsteadOfHardlinks() const { return true; }
+
     String getRelativeDataPath() const { return relative_data_path; }
 
     /// Get table path on disk

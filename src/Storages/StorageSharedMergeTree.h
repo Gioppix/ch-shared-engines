@@ -89,6 +89,9 @@ public:
         size_t max_block_size,
         size_t num_streams) override;
 
+    /// The parts share objects in the object storage, and a record in Keeper says who uses them. No file system limits the number of links.
+    bool supportsCopyInsteadOfHardlinks() const override { return false; }
+
     /// Waits for the inserts that were acknowledged on this replica and for the parts that are not open yet.
     std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr, SharedMergeTreeMutationsPtr> getPartsForStorageSnapshot(ContextPtr local_context) const override;
 

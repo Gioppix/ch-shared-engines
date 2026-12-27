@@ -632,6 +632,11 @@ static UInt64 getExistingRowsCount(const Block & block)
     return existing_count;
 }
 
+static bool copiesFilesOfSource(const MergeTreeData & data, const MergeTreeSettings & settings)
+{
+    return settings[MergeTreeSetting::always_use_copy_instead_of_hardlinks] && data.supportsCopyInsteadOfHardlinks();
+}
+
 static NameSet getRemovedStatistics(const StorageMetadataPtr & metadata_snapshot, const MutationCommand & command)
 {
     if (command.type != MutationCommand::Type::DROP_STATISTICS)
@@ -4463,7 +4468,7 @@ private:
 
             if (it->isFile())
             {
-                if ((*settings)[MergeTreeSetting::always_use_copy_instead_of_hardlinks])
+                if (MutationHelpers::copiesFilesOfSource(*ctx->data, *settings))
                 {
                     ctx->new_data_part->getDataPartStorage().copyFileFrom(
                         ctx->source_part->getDataPartStorage(), it->name(), destination);
@@ -4486,7 +4491,7 @@ private:
 
                 for (auto p_it = projection_data_part_storage_src->iterate(); p_it->isValid(); p_it->next())
                 {
-                    if ((*settings)[MergeTreeSetting::always_use_copy_instead_of_hardlinks])
+                    if (MutationHelpers::copiesFilesOfSource(*ctx->data, *settings))
                     {
                         projection_data_part_storage_dst->copyFileFrom(
                             *projection_data_part_storage_src, p_it->name(), p_it->name());
@@ -5675,7 +5680,7 @@ bool MutateTask::prepare()
         IDataPartStorage::ClonePartParams clone_params
         {
             .txn = ctx->txn, .hardlinked_files = &ctx->hardlinked_files,
-            .copy_instead_of_hardlink = (*settings_ptr)[MergeTreeSetting::always_use_copy_instead_of_hardlinks],
+            .copy_instead_of_hardlink = MutationHelpers::copiesFilesOfSource(*ctx->data, *settings_ptr),
             .files_to_copy_instead_of_hardlinks = std::move(files_to_copy_instead_of_hardlinks),
             .keep_metadata_version = true,
             .temporary_data = ctx->context->getTempDataOnDisk(),
