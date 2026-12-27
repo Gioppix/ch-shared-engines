@@ -19,18 +19,18 @@ function show()
 {
     for i in 1 2; do
         table="${storage}_d$i"
-        sql "SELECT DISTINCT 'd$i', part_name, minmax__block_number, minmax__block_offset
-            FROM mergeTreeIndex(currentDatabase(), '$table', with_minmax = 1) ORDER BY part_name"
-        # What the parts really have.
-        sql "SELECT 'wrong', part, number, numbers, offset, offsets FROM
+        # The second query compares the ranges with what the parts really have, the third one finds the rows of the last block by its range.
+        sql "
+            SELECT DISTINCT 'd$i', part_name, minmax__block_number, minmax__block_offset
+                FROM mergeTreeIndex(currentDatabase(), '$table', with_minmax = 1) ORDER BY part_name;
+            SELECT 'wrong', part, number, numbers, offset, offsets FROM
                 (SELECT DISTINCT part_name AS part, minmax__block_number AS number, minmax__block_offset AS offset
                     FROM mergeTreeIndex(currentDatabase(), '$table', with_minmax = 1)) AS ranges
             JOIN
                 (SELECT _part AS part, (min(_block_number), max(_block_number)) AS numbers, (min(_block_offset), max(_block_offset)) AS offsets
                     FROM $table GROUP BY part) AS rows
-            USING (part) WHERE number.1 > numbers.1 OR number.2 < numbers.2 OR offset.1 > offsets.1 OR offset.2 < offsets.2"
-        last=$(sql "SELECT max(_block_number) FROM $table")
-        sql "SELECT count() FROM $table WHERE _block_number = $last"
+            USING (part) WHERE number.1 > numbers.1 OR number.2 < numbers.2 OR offset.1 > offsets.1 OR offset.2 < offsets.2;
+            SELECT count() FROM $table WHERE _block_number = (SELECT max(_block_number) FROM $table)"
     done
 }
 

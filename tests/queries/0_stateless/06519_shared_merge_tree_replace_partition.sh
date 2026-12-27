@@ -4,6 +4,9 @@
 # no-parallel: failpoints
 # long: many statements for two kinds of storage
 
+# Otherwise the output of a statement has the warnings of the server.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
