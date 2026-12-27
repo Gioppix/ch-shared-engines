@@ -325,7 +325,15 @@ private:
     using CopiedParts = VectorWithMemoryTracking<CopiedPart>;
     CopiedPart copyPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const DataPartPtr & source, const MergeTreePartInfo & info, Int32 metadata_version,
-        bool keep_calculated_files, const PartitionStatement & statement, const ContextPtr & query_context);
+        bool keep_calculated_files, size_t max_threads, const PartitionStatement & statement, const ContextPtr & query_context);
+    struct PartToCopy;
+    using PartsToCopy = VectorWithMemoryTracking<PartToCopy>;
+    /// Copies those that are not in `copies` yet, several at once. After that, the first copies are the ones of `parts`, in the same order.
+    /// Returns false if there was nothing to copy. If it throws, `copies` has all that were finished.
+    bool copyParts(
+        const SharedMergeTreeSession::JoinedPtr & joined, const PartsToCopy & parts, const MergeTreeData & source,
+        const StorageMetadataPtr & metadata_snapshot, bool keep_calculated_files, CopiedParts & copies, const PartitionStatement & statement,
+        const ContextPtr & query_context);
     void checkCanCopy(const DataPartsVector & parts, const String & command) const;
     /// One commit adds all of these parts and, with `replace`, removes all others of the partition. Keeps `copies` if it returns false.
     bool tryReplacePartition(

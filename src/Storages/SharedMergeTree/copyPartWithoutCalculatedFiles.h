@@ -29,6 +29,8 @@ struct CopyPartSettings
     /// See `IDataPartStorage::setTemporaryDataForTransaction`.
     TemporaryDataOnDiskScopePtr temporary_data;
     size_t max_bytes_to_buffer_for_packed_part = 0;
+    /// For the files of full storage.
+    size_t max_threads = 1;
     std::function<void()> check_cancelled;
 };
 
