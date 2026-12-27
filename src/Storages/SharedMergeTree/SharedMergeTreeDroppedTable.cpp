@@ -1,0 +1,256 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
+
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeperRequests.h>
+#include <Common/Exception.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+#include <Core/UUID.h>
+#include <IO/ReadHelpers.h>
+
+#include <algorithm>
+
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+    extern const int METADATA_MISMATCH;
+}
+
+using namespace SharedMergeTree;
+using Coordination::Error;
+using Coordination::Requests;
+using Coordination::Responses;
+
+namespace
+{
+
+constexpr size_t uids_in_one_read = 100;
+
+void checkRead(Error error, const String & path)
+{
+    if (error != Error::ZOK)
+        throw Coordination::Exception::fromPath(error, path);
+}
+
+}
+
+SharedMergeTreeDroppedTable::SharedMergeTreeDroppedTable(
+    const String & root_, const String & incarnation, const RegistryEntry & registry_, const Coordination::Stat & node)
+    : root(root_), registry(registry_), czxid(node.czxid), ctime(node.ctime)
+{
+    if (registry.incarnation != incarnation)
+        throw Exception(ErrorCodes::METADATA_MISMATCH, "The node {} describes the incarnation {}", path(), registry.incarnation);
+}
+
+String SharedMergeTreeDroppedTable::listPath(const String & root)
+{
+    return root + "/dropped_tables";
+}
+
+String SharedMergeTreeDroppedTable::path() const
+{
+    return listPath(root) + "/" + registry.incarnation;
+}
+
+Coordination::RequestPtr SharedMergeTreeDroppedTable::checkNode() const
+{
+    return checkIdentity(path(), czxid);
+}
+
+bool SharedMergeTreeDroppedTable::isRecordLeft(zkutil::ZooKeeper & keeper) const
+{
+    keeper.sync(registry.table_path);
+    return keeper.exists(registry.table_path + "/dropping-" + registry.incarnation);
+}
+
+void SharedMergeTreeDroppedTable::finishDrop(zkutil::ZooKeeper & keeper, const std::function<void()> & check_cancelled) const
+{
+    /// It proves again what it finds, and stops if the path belongs to another table by now.
+    SharedMergeTreeKeeper({registry.incarnation, root, registry.root_id, registry.shards, {}}, registry).finishDrop(keeper, check_cancelled);
+    if (!keeper.exists(registry.table_path))
+        removeEmptyParents(keeper, registry.table_path);
+}
+
+void SharedMergeTreeDroppedTable::removeEmptyParents(zkutil::ZooKeeper & keeper, const String & table_path)
+{
+    auto parent_of = [](const String & path) { return path.substr(0, path.rfind('/')); };
+    auto is_uuid = [](const String & path)
+    {
+        UUID uuid;
+        const auto name = path.substr(path.rfind('/') + 1);
+        return name.size() == 36 && tryParse(uuid, name) && toString(uuid) == name;
+    };
+
+    String last = parent_of(table_path);
+    while (!last.empty() && !is_uuid(last))
+        last = parent_of(last);
+    if (last.empty())
+        return;
+
+    for (String path = parent_of(table_path);; path = parent_of(path))
+    {
+        /// A `CREATE` checks the parents of its path in its request, so it is refused and reads them again.
+        const auto code = keeper.tryRemove(path);
+        if (code == Error::ZNOTEMPTY || code == Error::ZNONODE)
+            return;
+        checkRead(code, path);
+        if (path == last)
+            return;
+    }
+}
+
+std::optional<SharedMergeTreeKeeper::Lease> SharedMergeTreeDroppedTable::takeLease(zkutil::ZooKeeper & keeper, const String & holder) const
+{
+    const auto data = serializeRecord(Cleaner{holder, {}});
+    Responses responses;
+    const Requests ops{checkNode(), zkutil::makeCreateRequest(leasePath(), data, zkutil::CreateMode::Ephemeral)};
+    const auto code = tryWrite(keeper, ops, responses);
+    if (code != Error::ZOK && code != Error::ZNODEEXISTS)
+        zkutil::KeeperMultiException::check(code, ops, responses);
+
+    String found;
+    Coordination::Stat stat;
+    if (!keeper.tryGet(leasePath(), found, &stat))
+        return {};
+    return Lease{stat.czxid, stat.ctime, found == data && stat.ephemeralOwner == keeper.getClientID()};
+}
+
+std::optional<SharedMergeTreeKeeper::Lease> SharedMergeTreeDroppedTable::renewLease(
+    zkutil::ZooKeeper & keeper, const String & holder, const Lease & lease) const
+{
+    const Requests ops{
+        checkNode(), checkIdentity(leasePath(), lease.czxid), zkutil::makeRemoveRequest(leasePath(), -1),
+        zkutil::makeCreateRequest(leasePath(), serializeRecord(Cleaner{holder, {}}), zkutil::CreateMode::Ephemeral)};
+    Responses responses;
+    const auto code = tryWrite(keeper, ops, responses);
+    if ((code == Error::ZNONODE || code == Error::ZBADVERSION) && zkutil::getFailedOpIndex(code, responses) == 1)
+        return {};
+    zkutil::KeeperMultiException::check(code, ops, responses);
+    return takeLease(keeper, holder);
+}
+
+void SharedMergeTreeDroppedTable::removeLease(zkutil::ZooKeeper & keeper, const Lease & lease) const
+{
+    const Requests ops{checkIdentity(leasePath(), lease.czxid), zkutil::makeRemoveRequest(leasePath(), -1)};
+    Responses responses;
+    const auto code = keeper.tryMulti(ops, responses);
+    if (code != Error::ZNONODE && code != Error::ZBADVERSION)
+        zkutil::KeeperMultiException::check(code, ops, responses);
+}
+
+void SharedMergeTreeDroppedTable::checkIsDropped(zkutil::ZooKeeper & keeper) const
+{
+    const Strings paths{
+        path(), root + "/id", root + "/tables/" + registry.incarnation, registry.table_path + "/dropping-" + registry.incarnation,
+        registry.table_path + "/table-" + registry.incarnation};
+    /// One request, so all of it is from one moment.
+    const auto reads = keeper.tryGet(paths);
+    checkRead(reads[0].error, paths[0]);
+    checkRead(reads[1].error, paths[1]);
+    if (reads[0].stat.czxid != czxid)
+        throw Exception(ErrorCodes::METADATA_MISMATCH, "The node {} was replaced", paths[0]);
+    if (parseRecord<RootID>(reads[1].data).root_id != registry.root_id)
+        throw Exception(ErrorCodes::METADATA_MISMATCH, "The dropped table {} belongs to another root than {}", registry.incarnation, root);
+    for (size_t i = 2; i < paths.size(); ++i)
+    {
+        if (reads[i].error == Error::ZOK)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The table {} is registered as dropped, but {} exists", registry.incarnation, paths[i]);
+        if (reads[i].error != Error::ZNONODE)
+            checkRead(reads[i].error, paths[i]);
+    }
+}
+
+SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(zkutil::ZooKeeper & keeper, const UIDs & uids) const
+{
+    const auto session_id = keeper.getClientID();
+    keeper.sync(root);
+    checkIsDropped(keeper);
+
+    UIDs result;
+    const Strings all(uids.begin(), uids.end());
+    for (size_t start = 0; start < all.size(); start += uids_in_one_read)
+    {
+        const size_t count = std::min(uids_in_one_read, all.size() - start);
+        Strings owners;
+        for (size_t i = start; i < start + count; ++i)
+            owners.push_back(referencesPath(all[i]));
+        const auto referrers = keeper.tryGetChildren(owners);
+
+        Strings references;
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (referrers[i].error == Error::ZNONODE)
+                continue;
+            checkRead(referrers[i].error, owners[i]);
+            for (const auto & name : referrers[i].names)
+                references.push_back(owners[i] + "/" + name);
+        }
+        /// A reference counts as the own one only if it says so itself. One that cannot be read stays, and so does the uid.
+        UnorderedSetWithMemoryTracking<String> used;
+        Strings own;
+        const auto contents = keeper.tryGet(references);
+        for (size_t i = 0; i < references.size(); ++i)
+        {
+            if (contents[i].error == Error::ZNONODE)
+                continue;
+            checkRead(contents[i].error, references[i]);
+            bool is_own = false;
+            try
+            {
+                is_own = parseRecord<Reference>(contents[i].data).incarnation == registry.incarnation;
+            }
+            catch (const Exception & e)
+            {
+                if (!isDamagedRecord(e))
+                    throw;
+            }
+            if (is_own)
+                own.push_back(references[i]);
+            else
+                used.insert(references[i].substr(0, references[i].rfind('/')));
+        }
+
+        for (size_t i = 0; i < own.size(); i += zkutil::MULTI_BATCH_SIZE)
+        {
+            Requests ops{checkNode()};
+            for (size_t j = i; j < std::min(i + zkutil::MULTI_BATCH_SIZE, own.size()); ++j)
+                ops.push_back(zkutil::makeRemoveRequest(own[j], -1));
+            Responses responses;
+            /// If another server has released one of them meanwhile, the next round goes on.
+            zkutil::KeeperMultiException::check(keeper.tryMulti(ops, responses), ops, responses);
+        }
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (used.contains(owners[i]))
+                continue;
+            if (referrers[i].error == Error::ZOK)
+            {
+                const auto code = keeper.tryRemove(owners[i]);
+                if (code != Error::ZNONODE)
+                    checkRead(code, owners[i]);
+            }
+            result.insert(all[start + i]);
+        }
+    }
+    if (keeper.getClientID() != session_id)
+        throw Coordination::Exception(Error::ZSESSIONEXPIRED, "The references to the dropped table {} were read in several sessions", registry.incarnation);
+    return result;
+}
+
+bool SharedMergeTreeDroppedTable::remove(zkutil::ZooKeeper & keeper, const Lease & lease) const
+{
+    keeper.sync(root);
+    checkIsDropped(keeper);
+    const Requests ops{
+        checkNode(), checkIdentity(leasePath(), lease.czxid), zkutil::makeRemoveRequest(leasePath(), -1), zkutil::makeRemoveRequest(path(), -1)};
+    Responses responses;
+    const auto code = keeper.tryMulti(ops, responses);
+    if ((code == Error::ZNONODE || code == Error::ZBADVERSION) && zkutil::getFailedOpIndex(code, responses) <= 1)
+        return false;
+    zkutil::KeeperMultiException::check(code, ops, responses);
+    return true;
+}
+
+}
