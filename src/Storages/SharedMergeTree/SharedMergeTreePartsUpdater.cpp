@@ -2,6 +2,7 @@
 
 #include <Core/BackgroundSchedulePool.h>
 #include <Interpreters/Context.h>
+#include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMetrics.h>
@@ -339,8 +340,13 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
             loaded.parts.size(), loaded.position, added.size(), removed.size());
 
         change(std::move(added), removed, {loaded.position, loaded.last_entry_id});
-        /// These belong to the earlier epoch, and that one does not protect anything any more.
-        removed_parts_in_use.clear();
+        {
+            /// These belong to the earlier epoch, and that one does not protect anything any more.
+            std::lock_guard lock(state_mutex);
+            parts_of_closed_epochs.splice(parts_of_closed_epochs.end(), removed_parts_in_use);
+            parts_of_closed_epochs.remove_if([](const auto & entry) { return !entry.isInUse(); });
+            protector = joined_;
+        }
         /// The entries before this position were not applied here, and their tokens are not known.
         storage.cleaner->onNewEpoch();
         /// It belongs to the last session.
@@ -471,6 +477,21 @@ void SharedMergeTreePartsUpdater::deactivate(bool can_read)
             readable = false;
     }
     state_changed.notify_all();
+}
+
+SharedMergeTreePartsUpdater::JoinedPtr SharedMergeTreePartsUpdater::tryGetProtector(const IMergeTreeDataPart & part) const
+{
+    std::lock_guard lock(state_mutex);
+    for (const auto & entry : parts_of_closed_epochs)
+        if (std::ranges::any_of(entry.parts, [&](const auto & removed) { return removed.lock().get() == &part; }))
+            return nullptr;
+    return protector;
+}
+
+SharedMergeTreePartsUpdater::JoinedPtr SharedMergeTreePartsUpdater::getProtector() const
+{
+    std::lock_guard lock(state_mutex);
+    return protector;
 }
 
 void SharedMergeTreePartsUpdater::handleClosedEpoch(const Joined & joined_)
@@ -795,6 +816,8 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
     {
         error = std::current_exception();
         tryLogCurrentException(log, fmt::format("Cannot open the part {}", part->record->name));
+        if (isObjectStorageNotFoundException(error))
+            error = storage.session->explainMissingObject(part->record->name, getProtector());
     }
 
     if (opened && !is_added)
@@ -1072,6 +1095,10 @@ void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
 
     if (has_removed_parts)
         forgetRemovedParts();
+    {
+        std::lock_guard lock(state_mutex);
+        parts_of_closed_epochs.remove_if([](const auto & entry) { return !entry.isInUse(); });
+    }
 
     /// The marks come first: with older marks than the position, only less is final.
     Position record;

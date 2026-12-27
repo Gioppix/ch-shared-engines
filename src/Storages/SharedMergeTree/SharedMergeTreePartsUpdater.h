@@ -108,6 +108,11 @@ public:
     /// Whoever has taken parts must call this before using them. Otherwise the epoch that protects their objects can have been
     /// closed just before: `isAnyPartInUse` sees either the parts that were taken, or this throws.
     void checkReadable() const;
+    /// Other replicas keep the objects of a part as long as this epoch is open. It can be closed already, and also belong to an
+    /// earlier session. Returns nothing if it is known that nobody keeps them, because the replica has joined again since.
+    JoinedPtr tryGetProtector(const IMergeTreeDataPart & part) const;
+    /// The same for a part that was not opened.
+    JoinedPtr getProtector() const;
     /// After `stop`: whether a query or an insert of this server still holds a part.
     bool isAnyPartInUse() const;
     /// Before a query takes its snapshot. Throws if this replica has no state that it may show.
@@ -290,6 +295,10 @@ private:
     mutable std::mutex state_mutex;
     std::condition_variable state_changed;
     JoinedPtr joined;
+    /// The last epoch that was activated. In contrast to `joined`, it stays after it was closed.
+    JoinedPtr protector;
+    /// The parts that were gone when the replica joined again, and those that were removed before. Queries can still read them.
+    ListWithMemoryTracking<RemovedParts> parts_of_closed_epochs;
     bool stopped = false;
     bool readable = false;
     /// Whoever needs the head raises `requested`. A run that began later and has reached the head raises `completed`.

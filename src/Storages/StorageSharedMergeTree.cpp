@@ -578,6 +578,23 @@ bool StorageSharedMergeTree::isTableReadOnly() const
     return !session->tryGetJoined();
 }
 
+void StorageSharedMergeTree::explainReadError(const DataPartPtr & data_part) const
+{
+    if (!data_part || !isObjectStorageNotFoundException(std::current_exception()))
+        return;
+    const auto & part = data_part->isProjectionPart() ? *data_part->getParentPart() : *data_part;
+    /// Only its writer reads it, and its attempt has an epoch of its own.
+    if (part.is_temp)
+        return;
+    std::rethrow_exception(session->explainMissingObject(part.name, updater->tryGetProtector(part)));
+}
+
+void StorageSharedMergeTree::reportBrokenPart(DataPartPtr data_part) const
+{
+    explainReadError(data_part);
+    MergeTreeData::reportBrokenPart(std::move(data_part));
+}
+
 time_t StorageSharedMergeTree::getAbsoluteDelay() const
 {
     /// A readonly replica does not learn about new parts.

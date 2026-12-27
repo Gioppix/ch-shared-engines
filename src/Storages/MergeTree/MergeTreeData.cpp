@@ -1423,7 +1423,16 @@ ConditionSelectivityEstimatorPtr MergeTreeData::getConditionSelectivityEstimator
         [&](size_t part_index)
         {
             ProfileEvents::increment(ProfileEvents::LoadedStatistics);
-            parts_statistics[part_index] = parts[part_index].data_part->loadStatistics(required_columns_set, statistics_cache.get());
+            const auto & data_part = parts[part_index].data_part;
+            try
+            {
+                parts_statistics[part_index] = data_part->loadStatistics(required_columns_set, statistics_cache.get());
+            }
+            catch (...)
+            {
+                explainReadError(data_part);
+                throw;
+            }
         },
         [&](size_t part_index)
         {

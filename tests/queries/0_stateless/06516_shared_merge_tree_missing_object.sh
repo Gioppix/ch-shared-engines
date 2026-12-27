@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-parallel
+# no-fasttest: needs S3
+# no-parallel: failpoints
+
+# The client also prints log messages of the server, and one of them can name another error than the statement.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+function disable_failpoints()
+{
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT remote_fs_gather_pause_in_read;
+        SYSTEM DISABLE FAILPOINT smt_epoch_status_fail;
+        SYSTEM DISABLE FAILPOINT smt_session_pause;
+    "
+}
+trap disable_failpoints EXIT
+
+# A query that finds an object missing says why: either nobody had to keep it for this replica any more, or data is lost.
+
+path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
+
+function sql()
+{
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 -q "$1" 2>&1
+}
+
+function wait_for()
+{
+    for _ in {1..300}; do
+        [[ $(sql "$1") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: $1"
+}
+
+# Reads from the object storage and not from a cache.
+function query()
+{
+    sql "SYSTEM DROP MARK CACHE; SYSTEM DROP PRIMARY INDEX CACHE; SYSTEM DROP INDEX MARK CACHE; SYSTEM DROP STATISTICS CACHE"
+    sql "$1 SETTINGS enable_filesystem_cache = 0, use_query_condition_cache = 0, use_statistics = ${2:-0}, use_skip_indexes_on_data_read = ${3:-0}"
+}
+
+# The error, if the message contains the reason, the part and its object.
+function check()
+{
+    local output=$1 text
+    for text in "$2" "$part" "$key"; do
+        [[ "$output" == *"$text"* ]] || { echo "no '$text' in: $output"; return; }
+    done
+    grep -oE "\([A-Z_]{4,}\)" <<< "$output" | tail -n 1
+}
+
+function close_epoch()
+{
+    local epoch record
+    epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/members' AND name = '$1'")
+    record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/closed_epochs' LIMIT 1")
+    $CLICKHOUSE_KEEPER_CLIENT -q "create '$path/closed_epochs/$epoch' '$record'; rmr '$path/epochs/$epoch'"
+}
+
+for replica in 1 2; do
+    # Each part is one object.
+    sql "CREATE TABLE r$replica (p UInt8, k UInt64, v UInt64 STATISTICS(minmax), INDEX i v TYPE minmax) ENGINE = SharedMergeTree('$path', '$replica')
+        PARTITION BY p ORDER BY k
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, index_granularity = 100,
+            min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
+done
+# Closes an epoch in the ordinary way, and `close_epoch` copies its record.
+sql "DETACH TABLE r1"
+sql "ATTACH TABLE r1"
+sql "INSERT INTO r1 SELECT 1, number, number FROM numbers(1000)"
+sql "INSERT INTO r1 SELECT 2, number, number FROM numbers(1000)"
+sql "SYSTEM SYNC REPLICA r2"
+
+root=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)')), extract(value, 'prefix: ([^\\n]*)')
+    FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables'
+        AND name = (SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path' AND name LIKE 'table-%') FORMAT TSV")
+bucket=$(cut -f 1 <<< "$root" | sed -E 's|([^:])/+|\1/|g; s|/$||')
+prefix=$(cut -f 2 <<< "$root" | sed -E 's|^/+||; s|/+$||')
+
+# The object of the part of a partition
+function find_object()
+{
+    local uid
+    part=$(sql "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND active AND partition = '$1'")
+    uid=$(sql "SELECT extract(value, 'uid: ([0-9a-z-]+)') FROM system.zookeeper WHERE path = '$path/parts' AND name = '$part'")
+    key=$(sql "SELECT substring(_path, position(_path, '/') + 1) FROM s3('$bucket/$prefix/**', 'clickhouse', 'clickhouse', 'One')
+        WHERE position(_path, '/${uid/-//}/') > 0")
+    object="s3('$bucket/$key', 'clickhouse', 'clickhouse', 'RawBLOB', 'data String')"
+}
+
+function delete_object()
+{
+    content=$(sql "SELECT base64Encode(data) FROM $object")
+    curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$bucket/$key"
+}
+
+function restore_object()
+{
+    sql "INSERT INTO FUNCTION $object SELECT base64Decode('$content') SETTINGS s3_truncate_on_insert = 1"
+}
+
+find_object 1
+query "SELECT sum(v) FROM r2 WHERE p = 1"
+delete_object
+
+echo "-- the epoch is open: the data, the primary key, a skip index on its own and with the data, statistics"
+open="is open, so nobody was allowed to delete it"
+check "$(query "SELECT sum(v) FROM r2 WHERE p = 1")" "$open"
+check "$(query "EXPLAIN indexes = 1 SELECT sum(v) FROM r2 WHERE p = 1 AND k < 500")" "$open"
+check "$(query "EXPLAIN indexes = 1 SELECT sum(k) FROM r2 WHERE p = 1 AND v < 500")" "$open"
+check "$(query "SELECT sum(k) FROM r2 WHERE p = 1 AND v < 500" 0 1)" "$open"
+check "$(query "EXPLAIN SELECT sum(k) FROM r2 WHERE p = 1 AND v < 500 AND k != 7" 1)" "$open"
+
+echo "-- Keeper does not answer"
+sql "SYSTEM ENABLE FAILPOINT smt_epoch_status_fail"
+check "$(query "SELECT sum(v) FROM r2 WHERE p = 1")" "It is not known whether"
+sql "SYSTEM DISABLE FAILPOINT smt_epoch_status_fail"
+
+echo "-- the part is opened"
+sql "DETACH TABLE r2"
+sql "ATTACH TABLE r2"
+check "$(query "SELECT sum(v) FROM r2 WHERE p = 1")" "$open"
+
+echo "-- the part is neither removed nor called broken: with the object, it can be read again"
+restore_object
+wait_for "SELECT count() == 1000 FROM r2 WHERE p = 1"
+query "SELECT sum(v) FROM r2 WHERE p = 1"
+
+function start_paused_query()
+{
+    query "SELECT sum(v) FROM r2 WHERE p = $1"
+    sql "SYSTEM ENABLE FAILPOINT remote_fs_gather_pause_in_read"
+    query "SELECT sum(v) FROM r2 WHERE p = $1" > "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE.out" &
+    sql "SYSTEM WAIT FAILPOINT remote_fs_gather_pause_in_read PAUSE"
+}
+
+function finish_paused_query()
+{
+    sql "SYSTEM DISABLE FAILPOINT remote_fs_gather_pause_in_read"
+    wait
+    check "$(cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE.out")" "$1"
+    rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE.out"
+}
+
+echo "-- the epoch was closed during the query, and the server has not noticed it"
+start_paused_query 1
+sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+close_epoch 2
+delete_object
+finish_paused_query "of the replica was closed"
+restore_object
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+wait_for "SELECT count() == 1000 FROM r2 WHERE p = 1"
+
+echo "-- the replica has joined again during the query, and the part was dropped before that"
+find_object 2
+start_paused_query 2
+sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+close_epoch 2
+sql "ALTER TABLE r1 DROP PARTITION 2"
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+wait_for "SELECT count() == 1000 FROM r2"
+delete_object
+finish_paused_query "the replica has joined the table again since the query began"
+restore_object
+sql "SELECT count() FROM r1"
