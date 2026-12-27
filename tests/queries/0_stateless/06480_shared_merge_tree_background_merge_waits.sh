@@ -63,7 +63,8 @@ function show()
 # Only the first replica merges.
 for i in 1 2; do
     sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k
-        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = $((i - 1))"
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = $((i - 1)),
+            cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000"
 done
 
 echo "-- the request for the commit and the session are lost, and the same part is committed in the next session"

@@ -1434,7 +1434,7 @@ std::optional<SharedMergeTreeKeeper::Lease> SharedMergeTreeKeeper::takeLease(zku
     Coordination::Stat stat;
     if (!keeper.tryGet(path, holder, &stat))
         return {};
-    return Lease{stat.czxid, holder == data && stat.ephemeralOwner == keeper.getClientID()};
+    return Lease{stat.czxid, stat.ctime, holder == data && stat.ephemeralOwner == keeper.getClientID()};
 }
 
 void SharedMergeTreeKeeper::removeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const
@@ -1445,6 +1445,53 @@ void SharedMergeTreeKeeper::removeLease(zkutil::ZooKeeper & keeper, const Joined
     auto code = tryWrite(keeper, ops, responses);
     if (code != Error::ZNONODE && code != Error::ZBADVERSION)
         zkutil::KeeperMultiException::check(code, ops, responses);
+}
+
+std::optional<SharedMergeTreeKeeper::Lease> SharedMergeTreeKeeper::renewLease(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const
+{
+    const auto path = cleanerPath();
+    const auto data = serializeRecord(Cleaner{joined.epoch, {}});
+    const Requests ops{
+        checkEpoch(joined),
+        checkIdentity(path, lease.czxid),
+        makeRemoveRequest(path, -1),
+        makeCreateRequest(path, data, zkutil::CreateMode::Ephemeral)};
+    Responses responses;
+    const auto code = tryWrite(keeper, ops, responses);
+    if (code != Error::ZOK)
+    {
+        if ((code != Error::ZNONODE && code != Error::ZBADVERSION) || zkutil::getFailedOpIndex(code, responses) != 1)
+            zkutil::KeeperMultiException::check(code, ops, responses);
+        return {};
+    }
+
+    String holder;
+    Coordination::Stat stat;
+    if (!keeper.tryGet(path, holder, &stat) || holder != data || stat.ephemeralOwner != keeper.getClientID())
+        return {};
+    return Lease{stat.czxid, stat.ctime, true};
+}
+
+bool SharedMergeTreeKeeper::isLeaseHeld(zkutil::ZooKeeper & keeper, const Lease & lease) const
+{
+    Coordination::Stat stat;
+    return keeper.exists(cleanerPath(), &stat) && stat.czxid == lease.czxid;
+}
+
+void SharedMergeTreeKeeper::appendEmptyEntry(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const LogEntry & entry, Int64 newest_entry) const
+{
+    if (entry.type != "empty" || entry.epoch != joined.epoch)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an empty log entry by the joined epoch");
+
+    Requests ops{checkEpoch(joined), makeCheckRequest(logPath(newest_entry + 1), -1, /*not_exists=*/ true)};
+    appendLog(ops, tablePath(), serializeRecord(entry));
+    Responses responses;
+    const auto code = tryWrite(keeper, ops, responses);
+    if (code == Error::ZNODEEXISTS && zkutil::getFailedOpIndex(code, responses) == 1)
+        return;
+    zkutil::KeeperMultiException::check(code, ops, responses);
 }
 
 SharedMergeTreeKeeper::TokenNodes SharedMergeTreeKeeper::listTokens(

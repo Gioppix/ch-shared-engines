@@ -3,10 +3,12 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Common/ActionBlocker.h>
+#include <Common/DequeWithMemoryTracking.h>
 #include <Common/Stopwatch.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 
 #include <atomic>
+#include <functional>
 #include <mutex>
 
 
@@ -37,10 +39,16 @@ private:
     UnorderedMapWithMemoryTracking<String, TokenNode> nodes;
 };
 
-/** Removes what a table does not need any more. For now, these are only old deduplication tokens, and no object is deleted.
+/** Removes what a table does not need any more:
+  * - Parts that were merged or dropped: their objects, and the entries of the log that name them.
+  * - Old deduplication tokens. Every replica learns the new ones from the log. It reads the others from Keeper once in each epoch, as
+  *   soon as there is a new one or `SYSTEM START CLEANUP` asks for it.
   *
-  * Each insert creates tokens, so without this they would grow with the number of inserts. Every replica learns the new ones from
-  * the log. It reads the others from Keeper once in each epoch, and only if there is a new one.
+  * A part can go when every open epoch has passed the entry that removed it, no query uses it any more, and the entry is older than
+  * `old_parts_lifetime`, or `shared_merge_tree_dropped_parts_lifetime` for `DROP PARTITION` and the like. The last one is only a
+  * delay, so that somebody can switch off the deletion with the server setting `shared_merge_tree_delete_objects` and restore what
+  * was dropped by mistake. So a replica that is dead or cut off from Keeper holds back all of that until `SYSTEM DROP REPLICA` closes
+  * its epoch.
   */
 class SharedMergeTreeCleaner
 {
@@ -57,35 +65,92 @@ public:
     /// For `SYSTEM START CLEANUP`: a round runs at once, and not only after `cleanup_delay_period`.
     void wakeup();
 
-    /// For each entry that is applied. Its multi has created these tokens, so they have its `czxid` and `ctime`.
-    void addTokens(const SharedMergeTreeKeeper::TokenHashes & hashes, Int64 czxid, Int64 ctime) noexcept;
+    /// For each entry that is applied. Its multi has created the tokens, so they have its `czxid` and `ctime`.
+    void onEntry(const SharedMergeTreeKeeper::TokenHashes & new_tokens, Int64 czxid, Int64 ctime) noexcept;
     /// For a new epoch: this replica may not have seen each entry of the log.
-    void forgetTokens();
+    void onNewEpoch();
+
+    /// Only the objects of merged and dropped parts, and only the ones that this replica has deleted.
+    UInt64 getObjectsDeletedInLastHour() const;
 
 private:
     using Joined = SharedMergeTreeSession::Joined;
     using Lease = SharedMergeTreeKeeper::Lease;
     using TokenNodes = SharedMergeTreeKeeper::TokenNodes;
+    using Garbage = SharedMergeTreeKeeper::Garbage;
+    using RemovedParts = VectorWithMemoryTracking<SharedMergeTree::RemovedPart>;
+
+    struct HeldLease
+    {
+        Lease lease;
+        Stopwatch watch{};
+    };
 
     void run();
     void scheduleNextRun();
+    /// Runs again when the first of the entries that are too young is old enough.
+    void scheduleRunForHeldEntries();
+
+    /// Returns false if something is left, also if it only has to wait.
+    bool removeGarbage(const Joined & current);
+    enum class Outcome
+    {
+        Done,
+        /// The object storage has refused something. The others can go on.
+        Failed,
+        /// The lease was lost, Keeper is short of memory, or the deletion of objects was switched off.
+        Stop,
+    };
+    Outcome removeGarbage(const Joined & current, HeldLease & held, const Garbage & garbage);
+    Outcome deleteObjects(const Joined & current, HeldLease & held, const RemovedParts & parts);
+    /// Whether the lease is still the own one. Replaces it when it gets old, so that no other replica takes it away and begins the
+    /// same entry again.
+    bool keepLease(const Joined & current, HeldLease & held);
+    /// Why no garbage with parts may go now, or nothing.
+    std::string_view findObstacle() const;
+    void countDeletedObjects(UInt64 count);
+    /// So that the last entry can go, too.
+    void appendEmptyEntry(const Joined & current, Int64 newest_entry);
+
     /// Returns false if old tokens can be left.
     bool removeOldTokens(const Joined & current);
     /// Asks Keeper which of these nodes are still there. Usually another replica has already removed them.
     TokenNodes findExisting(const Joined & current, TokenNodes nodes);
     std::optional<Lease> takeLease(const Joined & current);
+    void giveUpLease(const Joined & current, const Lease & lease) noexcept;
+    /// For writes that grow. Returns false without a call if Keeper is short of memory. `send` returns whether it has written.
+    static bool tryWrite(const Joined & current, const std::function<bool()> & send);
     bool isStopped() const { return stopped || cleanup_blocker.isCancelled(); }
     void checkStopped() const;
 
     StorageSharedMergeTree & storage;
     const LoggerPtr log;
 
-    std::mutex mutex;
+    mutable std::mutex mutex;
     SharedMergeTreeKnownTokens tokens;
     /// Whether `tokens` has all tokens up to the last entry that was applied.
     bool is_complete = false;
+    /// By `wakeup`. Then the tokens are also read if there is no new one.
+    bool is_round_requested = false;
     /// Changes when the tokens are forgotten.
     UInt64 generation = 0;
+
+    /// Only for `task`.
+    SharedMergeTreeKeeper::Holding holding;
+
+    /// The objects that this replica has deleted in each minute.
+    struct DeletedObjects
+    {
+        UInt64 minute;
+        UInt64 count;
+    };
+    DequeWithMemoryTracking<DeletedObjects> deleted_objects;
+    Stopwatch deletion_watch;
+
+    /// Taken after `mutex`.
+    std::mutex schedule_mutex;
+    /// The next round is far away, so a new entry has to bring it forward.
+    bool is_waiting_for_age = false;
 
     /// The lease of another replica, as long as it is the same one. Used only by the task.
     struct ObservedLease

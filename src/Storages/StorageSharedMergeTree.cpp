@@ -567,6 +567,11 @@ time_t StorageSharedMergeTree::getAbsoluteDelay() const
     return since ? std::max<time_t>(0, time(nullptr) - since) : 0;
 }
 
+UInt64 StorageSharedMergeTree::getObjectsDeletedInLastHour() const
+{
+    return cleaner->getObjectsDeletedInLastHour();
+}
+
 void StorageSharedMergeTree::getReplicaDelays(time_t & out_absolute_delay, time_t & out_relative_delay)
 {
     session->getJoined();

@@ -84,6 +84,7 @@ protected:
     Member first = makeMember("r1", 'c');
     Member second = makeMember("r2", 'd');
     UInt64 attempts = 0;
+    SharedMergeTreeKeeper::Holding holding;
 
     LogEntry makeEntry(const String & type, char kind)
     {
@@ -188,7 +189,11 @@ protected:
         return parseRecord<Cleaning>(zk->get(table.cleaningPath())).uids;
     }
 
-    auto find(size_t max_entries = 1000) const { return table.findGarbage(*zk, first.joined, max_entries); }
+    auto find(size_t max_entries = 1000)
+    {
+        holding = {};
+        return table.findGarbage(*zk, first.joined, max_entries, holding);
+    }
 
     std::optional<CleaningPlan> begin(const Garbage & garbage) const { return table.beginCleaning(*zk, first.joined, garbage); }
 
@@ -309,6 +314,190 @@ TEST_F(SharedMergeTreeCleaningTest, NewestEntryStays)
     found = find();
     EXPECT_EQ(sequencesOf(found.garbage), (Numbers{3}));
     EXPECT_FALSE(found.is_newest_garbage);
+}
+
+TEST_F(SharedMergeTreeCleaningTest, EmptyEntryLetsTheLastOneGo)
+{
+    const auto part = insert(1);
+    const auto last = merge({part, insert(2)}, "all_1_2_1");
+    setPositions(last);
+    auto found = find(100);
+    table.removeEntries(*zk, first.joined, found.empty_entries);
+    found = find(100);
+    ASSERT_TRUE(found.garbage.empty() && found.empty_entries.empty());
+    ASSERT_TRUE(found.is_newest_garbage);
+    EXPECT_FALSE(found.is_finished);
+    EXPECT_EQ(found.newest_entry, last);
+
+    /// The second one comes from another cleaner, or it is the same one after a lost reply.
+    for (size_t i = 0; i < 2; ++i)
+        table.appendEmptyEntry(*zk, first.joined, makeEntry("empty", 'f'), found.newest_entry);
+    EXPECT_EQ(zk->getChildren(table.logPath()).size(), 2);
+
+    /// A replica that has not applied it yet still needs the entry before it.
+    setPosition(first, last + 1);
+    found = find(100);
+    ASSERT_EQ(found.garbage.size(), 1);
+    EXPECT_FALSE(found.is_finished);
+    const auto plan = table.beginCleaning(*zk, first.joined, found.garbage.front());
+    ASSERT_TRUE(plan);
+    EXPECT_TRUE(plan->has_changed_list);
+    ASSERT_TRUE(table.finishCleaning(*zk, first.joined, *plan));
+
+    found = find(100);
+    EXPECT_FALSE(found.is_finished);
+    setPosition(second, last + 1);
+    found = find(100);
+    EXPECT_TRUE(found.is_finished);
+    EXPECT_FALSE(found.is_newest_garbage);
+}
+
+TEST_F(SharedMergeTreeCleaningTest, LostLeaseIsNoticed)
+{
+    const auto lease = table.takeLease(*zk, first.joined);
+    ASSERT_TRUE(lease && lease->is_own);
+    EXPECT_TRUE(table.isLeaseHeld(*zk, *lease));
+    table.removeLease(*zk, second.joined, *lease);
+    EXPECT_FALSE(table.isLeaseHeld(*zk, *lease));
+    /// The node of the next holder is another one.
+    ASSERT_TRUE(table.takeLease(*zk, second.joined));
+    EXPECT_FALSE(table.isLeaseHeld(*zk, *lease));
+}
+
+TEST_F(SharedMergeTreeCleaningTest, RenewedLeaseIsAnotherNode)
+{
+    auto lease = table.takeLease(*zk, first.joined);
+    ASSERT_TRUE(lease && lease->is_own);
+    const auto renewed = table.renewLease(*zk, first.joined, *lease);
+    ASSERT_TRUE(renewed);
+    EXPECT_NE(renewed->czxid, lease->czxid);
+    EXPECT_TRUE(table.isLeaseHeld(*zk, *renewed));
+    EXPECT_FALSE(table.isLeaseHeld(*zk, *lease));
+
+    /// Nobody can replace the lease of the next holder.
+    EXPECT_FALSE(table.renewLease(*zk, first.joined, *lease));
+    table.removeLease(*zk, second.joined, *renewed);
+    EXPECT_FALSE(table.renewLease(*zk, first.joined, *renewed));
+    lease = table.takeLease(*zk, second.joined);
+    ASSERT_TRUE(lease);
+    EXPECT_FALSE(table.renewLease(*zk, first.joined, *renewed));
+    EXPECT_TRUE(table.isLeaseHeld(*zk, *lease));
+}
+
+TEST_F(SharedMergeTreeCleaningTest, DroppedPartsStayLonger)
+{
+    const auto merged = merge({insert(1), insert(2)}, "all_1_2_1");
+    auto drop = makeEntry("drop", 'f');
+    /// Without a void range it is the second step of a deletion.
+    drop.removed.push_back(makePart("all_3_3_0", AttemptID{first.owner.epoch, 'c', attempts++}.toString()));
+    const auto dropped_again = append(drop);
+    drop = makeEntry("drop", 'f');
+    drop.removed.push_back(insert(4));
+    auto & range = drop.void_ranges.emplace_back();
+    range.partition = "all";
+    range.first = 1;
+    range.last = 4;
+    const auto dropped = append(drop);
+    setPositions(1000);
+
+    auto read = [&] { return table.findGarbage(*zk, first.joined, 1000, holding); };
+    holding.max_ctime_of_dropped = 0;
+    auto found = read();
+    EXPECT_EQ(sequencesOf(found.garbage), (Numbers{merged, dropped_again}));
+    EXPECT_FALSE(found.is_finished);
+    table.removeEntries(*zk, first.joined, found.empty_entries);
+    for (const auto & garbage : found.garbage)
+    {
+        const auto plan = begin(garbage);
+        ASSERT_TRUE(plan);
+        ASSERT_TRUE(table.finishCleaning(*zk, first.joined, *plan));
+    }
+
+    /// Only the time is missing. Until then, no empty entry has to take the place of the newest one.
+    found = read();
+    EXPECT_TRUE(found.is_finished);
+    EXPECT_FALSE(found.is_newest_garbage);
+    ASSERT_EQ(holding.entries.size(), 1);
+    EXPECT_GT(holding.getMissingAge(holding.entries.at(dropped)), 0);
+
+    /// Somebody has to switch the deletion on again.
+    holding.holds_all = true;
+    EXPECT_FALSE(read().is_finished);
+    holding.holds_all = false;
+
+    holding.max_ctime_of_dropped = holding.entries.at(dropped).ctime;
+    found = read();
+    EXPECT_FALSE(found.is_finished);
+    EXPECT_TRUE(found.is_newest_garbage);
+}
+
+TEST_F(SharedMergeTreeCleaningTest, HeldEntriesDoNotHoldBackOthers)
+{
+    Numbers merges;
+    for (Int64 i = 0; i < 5; ++i)
+        merges.push_back(merge({insert(2 * i), insert(2 * i + 1)}, fmt::format("all_{}_{}_1", 2 * i, 2 * i + 1)));
+    /// The newest entry always stays.
+    insert(100);
+    setPositions(1000);
+    table.removeEntries(*zk, first.joined, find().empty_entries);
+    insert(101);
+
+    auto ctime = [&](Int64 sequence)
+    {
+        Coordination::Stat stat;
+        zk->exists(table.logPath(sequence), &stat);
+        return stat.ctime;
+    };
+    auto read = [&] { return table.findGarbage(*zk, first.joined, 2, holding); };
+    for (const bool is_switched_off : {true, false})
+    {
+        holding = {};
+        holding.holds_all = is_switched_off;
+        if (!is_switched_off)
+            holding.max_ctime = ctime(merges.front()) - 1;
+        for (const size_t held : {2, 4, 5})
+        {
+            const auto found = read();
+            EXPECT_TRUE(found.garbage.empty());
+            EXPECT_EQ(found.held, held);
+            EXPECT_EQ(found.newly_held, held == 5 ? 1 : 2);
+            EXPECT_FALSE(found.is_finished);
+        }
+        const auto found = read();
+        EXPECT_EQ(found.newly_held, 0);
+        EXPECT_FALSE(found.empty_entries.empty());
+    }
+
+    /// As soon as they may go, they are read again.
+    holding.max_ctime = ctime(merges.back());
+    EXPECT_EQ(sequencesOf(read().garbage), (Numbers{merges[0], merges[1]}));
+
+    /// Another replica begins to delete an entry that is still too young here. This one has to finish it, unless the deletion is
+    /// switched off.
+    const auto garbage = find().garbage.back();
+    holding = {};
+    holding.max_ctime = 0;
+    while (read().newly_held)
+        ;
+    ASSERT_TRUE(begin(garbage));
+    auto read_all = [&]
+    {
+        Numbers result;
+        SharedMergeTreeKeeper::GarbageList found;
+        do
+        {
+            found = read();
+            for (const auto sequence : sequencesOf(found.garbage))
+                if (!std::ranges::contains(result, sequence))
+                    result.push_back(sequence);
+        } while (found.newly_held);
+        return result;
+    };
+    EXPECT_EQ(read_all(), (Numbers{merges.back()}));
+    holding.holds_all = true;
+    EXPECT_TRUE(read_all().empty());
+    holding.holds_all = false;
+    EXPECT_EQ(read_all(), (Numbers{merges.back()}));
 }
 
 TEST_F(SharedMergeTreeCleaningTest, OnlyOpenEpochsHoldBack)

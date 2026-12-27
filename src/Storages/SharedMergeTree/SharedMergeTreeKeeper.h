@@ -5,11 +5,13 @@
 
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/UUID.h>
 
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <variant>
@@ -359,6 +361,8 @@ public:
     struct Lease
     {
         Int64 czxid;
+        /// By the clock of Keeper, in milliseconds.
+        Int64 ctime;
         /// False if another epoch or an earlier session of this one holds it.
         bool is_own;
     };
@@ -368,6 +372,9 @@ public:
     std::optional<Lease> takeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
     /// Removes only this node, never the one of a later holder.
     void removeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const;
+    bool isLeaseHeld(zkutil::ZooKeeper & keeper, const Lease & lease) const;
+    /// Replaces the node, so that others see that the holder goes on. A write that grows. Returns nothing if the lease was lost.
+    std::optional<Lease> renewLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const;
 
     struct TokenNode
     {
@@ -426,11 +433,49 @@ public:
         /// The newest entry always stays, because a join needs it. If it has removed parts too,
         /// another entry has to follow before they can go.
         bool is_newest_garbage = false;
+        Int64 newest_entry = -1;
+        /// Nothing is left, not even something that has to wait for a replica or a reference: there is no `retired` record, each
+        /// open epoch has passed all entries of the log, and these are only the newest one, if it has removed no part, and the
+        /// ones that are too young. While `Holding::holds_all` is set, there must not be any of the latter.
+        bool is_finished = false;
+        /// Garbage that has to wait because of `Holding`.
+        size_t held = 0;
+        /// The ones of them that were read just now. If there are any, another call can find more.
+        size_t newly_held = 0;
+    };
+
+    /// Which garbage with parts has to stay for now, although nobody needs it. This is only a delay. Whether something can go
+    /// at all never depends on it.
+    struct Holding
+    {
+        struct Entry
+        {
+            Int64 ctime = 0;
+            /// A statement has dropped or replaced the parts, and nothing has taken over their rows.
+            bool is_dropped = false;
+        };
+
+        bool holds_all = false;
+        /// In milliseconds by the clock of Keeper. An entry that is younger stays.
+        Int64 max_ctime = std::numeric_limits<Int64>::max();
+        Int64 max_ctime_of_dropped = std::numeric_limits<Int64>::max();
+        /// The entries that were held before, so that they are not read in each round and do not take the place of others.
+        MapWithMemoryTracking<Int64, Entry> entries;
+        /// The uids that were being deleted then. A new one can belong to an entry that is held here, if it is old enough for another
+        /// replica. If that one has died, somebody has to finish the deletion.
+        UnorderedSetWithMemoryTracking<String> being_deleted;
+
+        /// How many milliseconds are missing until the entry is old enough. Not positive if it is.
+        Int64 getMissingAge(const Entry & entry) const
+        {
+            return entry.ctime - (entry.is_dropped ? max_ctime_of_dropped : max_ctime);
+        }
+        bool holds(const Entry & entry) const { return holds_all || getMissingAge(entry) > 0; }
     };
 
     /// Reads at most `max_entries` entries, the oldest first, and as many that are still in use. What it
     /// finds stays garbage forever, but only the same session can begin to clean it.
-    GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries) const;
+    GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries, Holding & holding) const;
 
     /// The division of the parts of one `Garbage`.
     struct CleaningPlan
@@ -442,6 +487,8 @@ public:
         /// The content and the version of the node `cleaning` that has the unreferenced parts.
         SharedMergeTree::Cleaning list;
         Int32 list_version = 0;
+        /// False if all of the parts were announced before.
+        bool has_changed_list = false;
     };
 
     /// Announces the deletion of the unreferenced parts, so that an audit does not miss their objects.
@@ -454,6 +501,10 @@ public:
     bool finishCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const CleaningPlan & plan) const;
     /// Only for `GarbageList::empty_entries`. Needs no lease, and Keeper accepts it also when it is short of memory.
     void removeEntries(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const VectorWithMemoryTracking<Int64> & entries) const;
+    /// For `GarbageList::is_newest_garbage`. Does nothing if another entry has followed `newest_entry` already.
+    /// A lost reply does no harm. A write that grows.
+    void appendEmptyEntry(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const SharedMergeTree::LogEntry & entry, Int64 newest_entry) const;
 
     struct Floor
     {
