@@ -20,6 +20,7 @@
 #include <Common/Macros.h>
 #include <Common/OptimizedRegularExpression.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/quoteString.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/typeid_cast.h>
 #include <Functions/TypeMismatchStrictness.h>
@@ -274,7 +275,8 @@ static TableZnodeInfo extractZooKeeperPathAndReplicaNameFromEngineArgs(
     LoadingStrictnessLevel mode,
     const ContextPtr & local_context,
     bool validate_substitutions,
-    bool validate_injected_defaults)
+    bool validate_injected_defaults,
+    const std::optional<TableZnodeInfo::ReplicaMacros> & other_replica = {})
 {
     chassert(hasZooKeeperArguments(engine_name));
 
@@ -289,7 +291,7 @@ static TableZnodeInfo extractZooKeeperPathAndReplicaNameFromEngineArgs(
 
     auto expand_macro = [&] (ASTLiteral * ast_zk_path, ASTLiteral * ast_replica_name, String zookeeper_path, String replica_name, bool validate) -> TableZnodeInfo
     {
-        TableZnodeInfo res = TableZnodeInfo::resolve(zookeeper_path, replica_name, table_id, query, mode, local_context, validate);
+        TableZnodeInfo res = TableZnodeInfo::resolve(zookeeper_path, replica_name, table_id, query, mode, local_context, validate, other_replica);
         ast_zk_path->value = res.full_path_for_metadata;
         ast_replica_name->value = res.replica_name_for_metadata;
         return res;
@@ -304,7 +306,8 @@ static TableZnodeInfo extractZooKeeperPathAndReplicaNameFromEngineArgs(
 
     if (has_valid_arguments)
     {
-        bool is_replicated_database = local_context->isDDLOrOnClusterInternal() &&
+        /// With `other_replica` nothing is created, and the database can be one that this server does not have.
+        bool is_replicated_database = !other_replica && local_context->isDDLOrOnClusterInternal() &&
             DatabaseCatalog::instance().getDatabase(table_id.database_name)->getEngineName() == "Replicated";
 
         /// Get path and name from engine arguments
@@ -383,7 +386,8 @@ static TableZnodeInfo extractZooKeeperPathAndReplicaNameFromEngineArgs(
 }
 
 std::optional<TableZnodeInfo> extractZnodeInfoFromReplicatedTableDef(
-    const ASTCreateQuery & query, const StorageID & table_id, LoadingStrictnessLevel mode, const ContextPtr & local_context)
+    const ASTCreateQuery & query, const StorageID & table_id, LoadingStrictnessLevel mode, const ContextPtr & local_context,
+    const std::optional<TableZnodeInfo::ReplicaMacros> & other_replica)
 {
     if (!query.storage || !query.storage->engine)
         return {};
@@ -400,7 +404,7 @@ std::optional<TableZnodeInfo> extractZnodeInfoFromReplicatedTableDef(
 
     return extractZooKeeperPathAndReplicaNameFromEngineArgs(
         query, table_id, engine_name, engine_args, mode, local_context,
-        /*validate_substitutions=*/ false, /*validate_injected_defaults=*/ false);
+        /*validate_substitutions=*/ false, /*validate_injected_defaults=*/ false, other_replica);
 }
 
 /// Extracts a zookeeper path from a specified CREATE TABLE query.
@@ -761,6 +765,22 @@ static StoragePtr create(const StorageFactory::Arguments & args)
         // '\t' and '\n' will interrupt parsing 'source replica' in ReplicatedMergeTreeLogEntryData::readText
         if (zookeeper_info.replica_name.contains('\t') || zookeeper_info.replica_name.contains('\n'))
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Replica name must not contain '\\t' or '\\n'");
+
+        /// Statements commit nodes of the table and of the database in one request to Keeper. A table that exists already is loaded.
+        if (shared && validate_substitutions && !is_ddl_replay)
+        {
+            const auto database = DatabaseCatalog::instance().tryGetDatabase(args.table_id.database_name);
+            if (database && database->getEngineName() == "Replicated")
+            {
+                const auto database_zookeeper_name = getReplicatedDatabaseZooKeeperName(database);
+                if (zookeeper_info.zookeeper_name != database_zookeeper_name)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "The path of the table is in the Keeper cluster '{}', but its Replicated database {} is in '{}'. "
+                        "{} requires the same cluster for both",
+                        zookeeper_info.zookeeper_name, backQuoteIfNeed(args.table_id.database_name), database_zookeeper_name,
+                        args.engine_name);
+            }
+        }
 
         arg_cnt = engine_args.size(); /// Update `arg_cnt` here because extractZooKeeperPathAndReplicaNameFromEngineArgs() could add arguments.
         arg_num = 2;                  /// zookeeper_path and replica_name together are always two arguments.
