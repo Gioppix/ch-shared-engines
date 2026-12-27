@@ -3,6 +3,9 @@
 # no-fasttest: needs S3
 # long: many statements for four kinds of parts
 
+# Otherwise the output of a statement has the warnings of the server.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
@@ -18,7 +21,7 @@ function sql()
 long_name=$(printf 'n%.0s' {1..150})
 # A column with the prefix of the files of skip indexes, and an index whose file name is replaced by a hash.
 columns="p UInt8, k UInt64, v String, skp_idx_v UInt64,
-    INDEX v v TYPE bloom_filter GRANULARITY 1, INDEX m k TYPE minmax GRANULARITY 1, INDEX t v TYPE text(tokenizer = 'splitByNonAlpha') GRANULARITY 1,
+    INDEX b v TYPE bloom_filter GRANULARITY 1, INDEX m k TYPE minmax GRANULARITY 1, INDEX t v TYPE text(tokenizer = 'splitByNonAlpha') GRANULARITY 1,
     INDEX $long_name k TYPE set(0) GRANULARITY 1, PROJECTION c (SELECT v, count() GROUP BY v)"
 
 function show()
@@ -62,18 +65,22 @@ for storage in packed full; do
             sql "CHECK TABLE ${name}_$i SETTINGS check_query_single_value_result = 1"
         done
         echo "-- replace"
-        sql "ALTER TABLE ${name}_2 REPLACE PARTITION 1 FROM ${name}_local"
+        echo "$(sql "ALTER TABLE ${name}_2 REPLACE PARTITION 1 FROM ${name}_local SETTINGS send_logs_level = 'warning'" |
+            grep -c "without their projections") warning"
         show ${name}_1
         sql "SELECT count(), sum(skp_idx_v), countIf(v = 'word3') FROM ${name}_1"
-        echo "-- built again"
-        sql "INSERT INTO ${name}_1 SELECT 1, number, 'word' || number % 10, number * 7 FROM numbers(1000, 10)"
+        echo "-- a merge builds the indexes and statistics again, and the projection only with a setting"
         sql "OPTIMIZE TABLE ${name}_1 PARTITION 1 FINAL"
         show ${name}_2
-        sql "SELECT count(), sum(skp_idx_v), countIf(v = 'word3') FROM ${name}_2"
-        echo "-- the projection only with a setting"
         sql "ALTER TABLE ${name}_1 MODIFY SETTING materialize_projections_on_merge = 1"
         sql "OPTIMIZE TABLE ${name}_1 PARTITION 1 FINAL"
         show ${name}_2
+        # Parts with and without the projection are never merged with each other.
+        echo "-- now it can be merged with new parts"
+        sql "INSERT INTO ${name}_1 SELECT 1, number, 'word' || number % 10, number * 7 FROM numbers(1000, 10)"
+        sql "OPTIMIZE TABLE ${name}_1 PARTITION 1 FINAL SETTINGS optimize_throw_if_noop = 1"
+        show ${name}_2
+        sql "SELECT count(), sum(skp_idx_v), countIf(v = 'word3') FROM ${name}_2"
         sql "SELECT v, count() FROM ${name}_2 GROUP BY v ORDER BY v LIMIT 1 SETTINGS optimize_use_projections = 1, force_optimize_projection = 1"
         # The audit after the tests knows only `SharedMergeTree`.
         sql "DROP TABLE ${name}_local SYNC"

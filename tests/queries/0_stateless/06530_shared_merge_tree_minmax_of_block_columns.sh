@@ -12,27 +12,28 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 function sql()
 {
-    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --select_sequential_consistency 1 -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --optimize_on_insert 1 --select_sequential_consistency 1 -q "$1" 2>&1
 }
 
 function show()
 {
     for table in ${engine}_1 ${engine}_2; do
         echo "- $table"
-        sql "SELECT DISTINCT part_name, minmax_p, minmax__block_number, minmax__block_offset
-            FROM mergeTreeIndex(currentDatabase(), '$table', with_minmax = 1) ORDER BY part_name"
-        # The first one is answered from the index alone.
-        sql "SELECT min(p), max(p), count() FROM $table"
-        sql "SELECT 'wrong', blocks.b, blocks.o, blocks.c, found.c FROM
+        # The second query is answered from the index alone. The next one looks for single rows by the ranges, and for all of them without.
+        sql "
+            SELECT DISTINCT part_name, minmax_p, minmax__block_number, minmax__block_offset
+                FROM mergeTreeIndex(currentDatabase(), '$table', with_minmax = 1) ORDER BY part_name;
+            SELECT min(p), max(p), count() FROM $table;
+            SELECT 'row', b, o, found.c, blocks.c FROM
                 (SELECT _block_number AS b, _block_offset AS o, count() AS c FROM $table GROUP BY ALL) AS blocks
-            FULL JOIN
+            RIGHT JOIN
                 (SELECT 0 AS b, 0 AS o, count() AS c FROM $table WHERE _block_number = 0 AND _block_offset = 0
                 UNION ALL SELECT 3, 0, count() FROM $table WHERE _block_number = 3 AND _block_offset = 0
                 UNION ALL SELECT 5, 19, count() FROM $table WHERE _block_number = 5 AND _block_offset = 19
                 UNION ALL SELECT 6, 2, count() FROM $table WHERE _block_number = 6 AND _block_offset = 2) AS found
-            USING (b, o) WHERE found.c != blocks.c"
-        sql "SELECT count() FROM $table WHERE _block_number >= 4"
-        sql "SELECT count() FROM $table WHERE _block_offset >= 10"
+            USING (b, o) ORDER BY b;
+            SELECT count() FROM $table WHERE _block_number >= 4;
+            SELECT count() FROM $table WHERE _block_offset >= 10"
     done
 }
 
