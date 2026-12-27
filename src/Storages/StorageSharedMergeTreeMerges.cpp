@@ -150,7 +150,8 @@ std::expected<void, PreformattedMessage> checkNotPostponed(const SharedMergeTree
 }
 
 StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::readMergeCandidates(
-    const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled) const
+    const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
+    bool in_schedule_pool) const
 {
     auto to_set = [](const SharedMergeTreePartsUpdater::Snapshot & snapshot)
     {
@@ -170,7 +171,9 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::readMergeCandida
     auto before = to_set(updater->getSnapshot(partition_ids));
     auto apply_log = [&](zkutil::ZooKeeper &, const Strings &)
     {
-        auto now = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>(updater->applyToHead(joined, partition_ids, check_cancelled));
+        auto now = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>(in_schedule_pool
+            ? updater->applyToHeadInBackground(joined, partition_ids)
+            : updater->applyToHead(joined, partition_ids, check_cancelled));
         res.snapshot = now;
         return to_set(*now);
     };
@@ -193,7 +196,7 @@ std::unique_ptr<SharedMergeTreeJobs::Assignment> StorageSharedMergeTree::tryAssi
 
 std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSharedMergeTree::selectMerge(
     const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
-    const CheckCancelled & check_cancelled)
+    const CheckCancelled & check_cancelled, bool in_schedule_pool)
 {
     if (merger_mutator.merges_blocker.isCancelled())
         throw Exception(ErrorCodes::ABORTED, "Cancelled merging parts");
@@ -201,7 +204,7 @@ std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSha
     SharedMergeTreeMergeTask::Selected res;
     res.table_lock = lockForShare(RWLockImpl::NO_QUERY, (*getSettings())[MergeTreeSetting::lock_acquire_timeout_for_background_operations]);
 
-    const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled);
+    const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled, in_schedule_pool);
     res.metadata_snapshot = candidates.metadata_snapshot;
 
     auto choices = choose_parts(candidates);
@@ -269,7 +272,7 @@ bool StorageSharedMergeTree::tryAssignAgain(
     const auto partition_id = selected.future_part->part_info.getPartitionId();
     while (true)
     {
-        const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled);
+        const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled, /*in_schedule_pool=*/ false);
 
         MergeTreeDataPartsVector parts;
         for (const auto & state : candidates.snapshot->parts)
@@ -375,6 +378,12 @@ void StorageSharedMergeTree::onActionLockRemove(StorageActionBlockType action_ty
         background_operations_assignee.trigger();
     else if (action_type == ActionLocks::Cleanup)
         cleaner->wakeup();
+}
+
+void StorageSharedMergeTree::optimizeDryRun(const Names &, const StorageMetadataPtr &, bool, const Names &, bool, ContextPtr)
+{
+    /// The merge would write its files outside of the directories of new parts, so nobody would give them a name.
+    throwNotImplemented("OPTIMIZE DRY RUN");
 }
 
 std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartition(
@@ -509,7 +518,7 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
 
         /// What was selected before still has the directory of the new part, so it goes first.
         selected = SharedMergeTreeMergeTask::Selected{};
-        selected = selectMerge(session->getJoined(), partition_id, choose_parts, check_cancelled);
+        selected = selectMerge(session->getJoined(), partition_id, choose_parts, check_cancelled, /*in_schedule_pool=*/ false);
         if (selected && selected->assignment)
             break;
         /// Another job was assigned in the partition at the same moment. If it has taken these parts, the next look says so.
@@ -817,7 +826,7 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
                     candidates.predicate,
                     *selector,
                     PartitionIdsHint{partition_id});
-            }, check_cancelled);
+            }, check_cancelled, /*in_schedule_pool=*/ true);
 
             if (selected && selected->assignment)
                 return true;

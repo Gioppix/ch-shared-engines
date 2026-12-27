@@ -2343,6 +2343,7 @@ static NameToNameVector collectFilesForRenames(
     MergeTreeData::DataPartPtr source_part,
     MergeTreeData::DataPartPtr new_part,
     const MutationCommands & commands_for_renames,
+    const Block & updated_header,
     const NameSet & updated_columns_in_patches,
     const String & mrk_extension,
     const StreamBaseManifestPtr & stream_base_manifest)
@@ -2455,6 +2456,15 @@ static NameToNameVector collectFilesForRenames(
     }
 
     const auto new_part_column_names = new_part->getColumns().getNameSet();
+
+    /// These columns are not written again, so the new part needs all of their streams, under the new name or, for the sizes of a
+    /// `Nested`, under the same one. It has no column with the old name, so a comparison of the streams by name does not show that.
+    Names renamed_columns;
+    for (const auto & command : commands_for_renames)
+        if (command.type == MutationCommand::Type::RENAME_COLUMN && new_part_column_names.contains(command.rename_to)
+            && !updated_header.has(command.rename_to) && !updated_columns_in_patches.contains(command.rename_to))
+            renamed_columns.push_back(command.column_name);
+    const auto streams_of_renamed_columns = getStreamCounts(source_part, source_part->checksums, renamed_columns);
 
     /// Remove old data
     for (const auto & command : commands_for_renames)
@@ -2594,7 +2604,7 @@ static NameToNameVector collectFilesForRenames(
 
                 for (const auto & [old_stream, _] : old_streams)
                 {
-                    if (new_streams.contains(old_stream))
+                    if (new_streams.contains(old_stream) || streams_of_renamed_columns.contains(old_stream))
                         continue;
 
                     /// Every such command walks all streams of the source part, so with several of them
@@ -5959,8 +5969,19 @@ bool MutateTask::prepare()
         ctx->execute_ttl_type = MutationHelpers::shouldExecuteTTL(ctx->metadata_snapshot, ctx->interpreter->getColumnDependencies());
 
     if (ctx->execute_ttl_type == ExecuteTTLType::NORMAL)
-        MutationHelpers::dropTTLInfosOfChangedInputs(
-            ctx->new_data_part->ttl_infos, *ctx->metadata_snapshot, ctx->interpreter->getColumnsChangedByCommands());
+    {
+        /// The stored bounds can be those of the TTL before an `ALTER`. If all rows have expired by them, `TTLTransform` would delete the rows
+        /// without a look at the current TTL.
+        if (std::ranges::contains(ctx->commands_for_part, MutationCommand::MATERIALIZE_TTL, &MutationCommand::type))
+        {
+            ctx->new_data_part->ttl_infos.table_ttl = {};
+            ctx->new_data_part->ttl_infos.rows_where_ttl.clear();
+            ctx->new_data_part->ttl_infos.columns_ttl.clear();
+        }
+        else
+            MutationHelpers::dropTTLInfosOfChangedInputs(
+                ctx->new_data_part->ttl_infos, *ctx->metadata_snapshot, ctx->interpreter->getColumnsChangedByCommands());
+    }
 
     /// As a merge does, drop the stored TTL applied times without the setting, but only if `ttl.txt` is written again.
     /// A hardlinked `ttl.txt` keeps them, so the part in memory must keep them too.
@@ -6101,6 +6122,7 @@ bool MutateTask::prepare()
             ctx->source_part,
             ctx->new_data_part,
             ctx->for_file_renames,
+            ctx->updated_header,
             updated_columns_in_patches,
             ctx->mrk_extension,
             ctx->stream_base_manifest);

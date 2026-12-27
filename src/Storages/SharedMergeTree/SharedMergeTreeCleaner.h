@@ -203,6 +203,8 @@ private:
     bool must_check_ranges = true;
     /// While each of them exists, no void range can go. So the tokens do not have to be read again.
     TokenNodes range_tokens;
+    /// Whether a replica was lost, which can have released the last reference of a part without deleting it.
+    bool must_check_references = false;
 
     /// Of the round that runs just now, for `T/last_cleaning`. The first error is kept.
     bool had_lease = false;
@@ -210,6 +212,8 @@ private:
 
     /// Only for `task`.
     SharedMergeTreeKeeper::Holding holding;
+    /// Since `holding.referenced` was empty.
+    Stopwatch referenced_watch;
 
     /// The objects that this replica has deleted in each minute.
     struct DeletedObjects

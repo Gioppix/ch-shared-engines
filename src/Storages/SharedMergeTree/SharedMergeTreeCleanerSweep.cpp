@@ -25,7 +25,6 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int CORRUPTED_DATA;
-    extern const int TIMEOUT_EXCEEDED;
 }
 
 namespace FailPoints
@@ -46,7 +45,6 @@ namespace
 
 /// Then the next round goes on, so that a large table does not hold back the rest of the cleaning.
 constexpr UInt64 max_slice_ms = 10 * 1000;
-constexpr UInt64 max_wait_for_head_ms = 60 * 1000;
 constexpr size_t objects_between_checks = 1000;
 constexpr size_t orphans_in_one_step = 100;
 /// After an error, a refused deletion, or while the deletion is held back.
@@ -340,8 +338,9 @@ std::optional<SharedMergeTreeKeeper::UIDs> SharedMergeTreeCleaner::findOrphans(
 
     auto get_live = [&]
     {
-        if (!storage.updater->waitForHead(joined, [&] { checkStopped(); }, max_wait_for_head_ms))
-            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Cannot apply the log of the table within {} ms", max_wait_for_head_ms);
+        /// Not `waitForHead`: the task that applies the log can be waiting for a thread of the same pool. The parts are read below.
+        storage.updater->applyToHeadInBackground(joined, /*partition_ids=*/ {});
+        checkStopped();
         SharedMergeTreeKeeper::UIDs live;
         for (const auto & part : storage.updater->getSnapshot().parts)
         {

@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 
+#include <Core/SettingsEnums.h>
 #include <DataTypes/IDataType.h>
 #include <DataTypes/Serializations/ISerialization.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
@@ -161,7 +162,7 @@ String getFileContents(const IMergeTreeDataPart & part, const String & name, con
         }
     }
 
-    /// With `part_minmax_index_columns = 'with_block_number_offset'`, the index in memory is corrected after it was written.
+    /// The value in memory can be written in another way than the one in the file.
     String contents;
     auto in = part.getDataPartStorage().readFile(name, getReadSettings(), std::nullopt);
     readStringUntilEOF(contents, *in);
@@ -183,7 +184,9 @@ void fillPartition(const IMergeTreeDataPart & part, PartRecord & record)
 
     const auto index = part.getMinMaxIndex();
     size_t i = 0;
-    for (const auto & [column, type] : MergeTreeData::getMinMaxColumns(*metadata, part.storage.getSettings()))
+    /// Without `_block_number` and `_block_offset`. They change if the part gets another block number, and the files keep the old ones.
+    for (const auto & [column, type] : MergeTreeData::getMinMaxColumns(
+        *metadata, part.storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY))
     {
         String name = "minmax_" + escapeForFileName(column) + ".idx";
         if (!part.checksums.has(name))
@@ -368,6 +371,12 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
 
     if (is_packed)
     {
+        const auto invalidated = std::ranges::find(manifest.files, IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, &File::path);
+        if (invalidated != manifest.files.end())
+        {
+            record.invalidated_columns = std::move(invalidated->data);
+            manifest.files.erase(invalidated);
+        }
         if (!manifest.files.empty())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The file {} of the new packed part {} has no object", manifest.files.front().path, part.name);
         record.blobs = std::move(manifest.blobs);
@@ -375,6 +384,41 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
     }
     else
         writeManifest(manifest, record);
+    return record;
+}
+
+PartRecord SharedMergeTreePartAttempt::makeClone(const PartRecord & source) const
+{
+    PartRecord record = source;
+    record.uid = id_string;
+    record.created = time(nullptr);
+    if (source.own_blobs)
+        record.deps.push_back({source.uid, writer->incarnation, source.own_blobs, source.own_bytes});
+    record.own_blobs = 0;
+    record.own_bytes = 0;
+    return record;
+}
+
+PartRecord SharedMergeTreePartAttempt::makeAttached(const PartRecord & source, const String & name, Manifest manifest)
+{
+    auto record = makeClone(source);
+    record.name = name;
+
+    WriteBufferFromOwnString invalidated;
+    IMergeTreeDataPart::writeInvalidatedSystemColumns(invalidated, IMergeTreeDataPart::getSystemColumnsToInvalidate(
+        MergeTreePartInfo::fromPartName(name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING)));
+    if (!record.manifest)
+    {
+        record.invalidated_columns = invalidated.str();
+        return record;
+    }
+
+    manifest.uid = id_string;
+    std::erase_if(manifest.files, [](const auto & file) { return file.path == IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME; });
+    manifest.files.push_back({IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, invalidated.str()});
+    std::ranges::sort(manifest.files, {}, &File::path);
+    record.removeUnusedOwners(manifest);
+    writeManifest(manifest, record);
     return record;
 }
 

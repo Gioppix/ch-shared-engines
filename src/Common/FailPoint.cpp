@@ -101,6 +101,8 @@ namespace DB
     REGULAR(smt_insert_memory_limit_after_commit) \
     PAUSEABLE(smt_session_pause) \
     PAUSEABLE(smt_updater_pause) \
+    PAUSEABLE(smt_updater_task_pause) \
+    PAUSEABLE(smt_remove_parts_pause) \
     PAUSEABLE(smt_insert_pause_before_commit) \
     PAUSEABLE_ONCE(smt_insert_pause_before_send) \
     PAUSEABLE(smt_insert_pause_before_resolve) \
@@ -112,6 +114,8 @@ namespace DB
     REGULAR(smt_slow_deletion_of_objects) \
     PAUSEABLE_ONCE(smt_sweep_pause_after_list) \
     PAUSEABLE_ONCE(smt_sweep_pause_before_delete) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
+    ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \
     ONCE(smt_insert_retry_timeout) \
