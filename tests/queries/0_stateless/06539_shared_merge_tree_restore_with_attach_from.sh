@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Tags: zookeeper, no-fasttest, no-replicated-database, no-object-storage
+# Tags: zookeeper, no-fasttest, no-replicated-database
 # no-fasttest: needs S3
-# no-replicated-database, no-object-storage: `ATTACH TABLE ... FROM` is not supported there
+# no-replicated-database: `ATTACH TABLE ... FROM` is not supported there
 
 # Otherwise the output of a statement has the warnings of the server.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
@@ -69,7 +69,9 @@ local_sql "CHECK TABLE m SETTINGS check_query_single_value_result = 1"
 echo "-- the same table on the server"
 mkdir -p "$CLICKHOUSE_USER_FILES_UNIQUE"
 mv "$(dirname "$detached")" "$CLICKHOUSE_USER_FILES_UNIQUE/m"
-sql "ATTACH TABLE m FROM '$CLICKHOUSE_USER_FILES_UNIQUE/m' (p UInt8, k UInt64, s String) ENGINE = MergeTree PARTITION BY p ORDER BY k"
+# The directory is on the local disk, also if new tables are in object storage by default.
+sql "ATTACH TABLE m FROM '$CLICKHOUSE_USER_FILES_UNIQUE/m' (p UInt8, k UInt64, s String) ENGINE = MergeTree PARTITION BY p ORDER BY k
+    SETTINGS storage_policy = 'default'"
 sql "SELECT part_storage_type, rows FROM system.parts WHERE database = currentDatabase() AND table = 'm' AND active ORDER BY rows"
 
 echo "-- and back"
