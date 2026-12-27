@@ -314,8 +314,19 @@ A `uid` has one life. `DETACH` and `ATTACH` create a new uid that refers to the 
 - The source can be any engine of the family. The files are copied by the object storage if both tables use the same one, otherwise through the server. The small files of a part with full storage go into its new manifest. The beginning of a packed archive is read once, because the record needs its hash.
 - **A copied archive is not changed**, or all of its data would go through the server. So the file `metadata_version.txt` in it still has the version of the other table. Only the version in the record counts, and a part gets it from there when it is opened. The archive can also have its files in another order, for example if the other table has rewritten it. Then the head in the record can end right after the index, and it takes more requests to open the part until it is merged.
 - A source in `SharedMergeTree` is read at the head of its log. Its parts are held while they are copied, so their objects stay.
-- Within one table the parts are copied as well. Clones with references are due with `MOVE`.
+- Within one table the parts are copied as well. Clones with references would save this, and the records allow them.
 - If the outcome of the commit is unknown when the statement gives up, the table asks again in the background, for all new parts together, and deletes their objects if nothing was committed. Only if the epoch is closed before that, the objects are kept, and the sweep decides about them.
+
+**`MOVE PARTITION TO TABLE` in detail:**
+
+- One multi changes both tables: the new parts with their block numbers and the entry `move in` in the destination, and the removal of the parts with their void range and the entry `move out` in the source. **The fence of the destination in `attempts` alone decides for both.** The block number of the source is removed by the same multi.
+- **First the copies, with nothing held up in either table.** Then the statement takes a block number in the source, as `DROP PARTITION` does. All rows below it move, also those that were inserted while the parts were copied. Merges below it go on, and what they have written is copied again. Each of them leaves fewer parts, so this comes to an end. The block numbers in the destination come last. If a drop there takes them away, the statement gets new ones and keeps its copies.
+- Both tables have to be in the same Keeper, and the multi needs one session that both have joined. After the end of a session one of them is faster, so the statement waits for the other.
+- **After a lost reply**, the fence of the destination is removed first. If it was still there, nothing was committed in either table. Otherwise the number of the entry in the source is looked up as well, because queries of this server have to wait for it before the statement returns. If the source was dropped in the meantime, this does not matter any more.
+- The commit checks that both `T/recovery` are still `off` (C10 in section 19).
+- The two tables have separate logs, and a query takes one snapshot of each table. So a query that reads both can see the moved rows twice or not at all for a moment. Each table for itself is right at any time.
+- The objects in the source are deleted like those of merged parts. `shared_merge_tree_dropped_parts_lifetime` does not apply, because the rows are still there, in the other table.
+- At most 1,000 parts. Two replicas of the same table and tables of other engines are refused.
 
 The layout already allows sharing between tables: references are global and carry the incarnation. The rules for it in this document stay, are used within one table, and are checked everywhere. Sharing itself would be a feature in `T/format`, added only if copying is measured to be too slow.
 
