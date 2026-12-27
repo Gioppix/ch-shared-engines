@@ -1201,7 +1201,7 @@ The head is found without listing the log, which can have 100,000 names. One mul
 
 **A dead replica keeps its name**, and as long as the name is there, a `DROP TABLE` on the other servers frees no storage. So after a server is gone for good, compare `total_replicas` and `active_replicas` in `system.replicas` once, and run `SYSTEM DROP REPLICA`. The user documentation says so.
 
-**Alerts worth having**, with the place to look at next:
+**Alerts worth having**, with the place to look at next. What to do then is in `RUNBOOK.md`:
 
 | Alert | Reason | Next |
 |---|---|---|
