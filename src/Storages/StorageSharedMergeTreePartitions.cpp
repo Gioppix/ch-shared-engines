@@ -74,6 +74,7 @@ namespace FailPoints
     extern const char smt_move_partition_pause_before_commit[];
     extern const char smt_partition_fail_after_acknowledge[];
     extern const char smt_replace_partition_pause_before_block_numbers[];
+    extern const char smt_replace_partition_pause_before_parts[];
     extern const char smt_replace_partition_pause_before_commit[];
 }
 
@@ -1309,6 +1310,7 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
         /// Everything that was accepted before the statement began, also on other servers. What is done when the parts are taken is in them, so the
         /// copy is the state of one moment. A mutation that comes later counts as executed after that, even if the copy takes hours.
         const auto source_mutations = shared_source->updater->getMutations();
+        FailPointInjection::pauseFailPoint(FailPoints::smt_replace_partition_pause_before_parts);
         for (const auto & part : shared_source->updater->getOpenedParts(check_cancelled, only_partition_id))
             partitions[part->info.getPartitionId()].push_back(part);
         shared_source->updater->checkReadable();
@@ -1327,6 +1329,7 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
                     partitions[partition_id];
         /// As above, but only what this server knows: a replica of `ReplicatedMergeTree` can lag behind with its mutations as with its inserts.
         const auto source_mutations = getAcceptedMutations(source);
+        FailPointInjection::pauseFailPoint(FailPoints::smt_replace_partition_pause_before_parts);
         const auto parts_lock = source.lockParts();
         for (auto & [partition_id, parts] : partitions)
         {

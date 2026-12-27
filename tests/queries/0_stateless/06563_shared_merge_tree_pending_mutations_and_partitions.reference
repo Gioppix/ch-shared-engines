@@ -41,9 +41,16 @@ none refused
 none refused
 -- of another partition
 1 (SUPPORT_IS_DISABLED)
+-- only in the last of all partitions
+1 (SUPPORT_IS_DISABLED)
+50
+0
 -- of an ALTER: a whole partition could not be attached again, but a part whose mutation cannot be done has to go
 1 (METADATA_MISMATCH)
 none refused
+-- some parts have it already
+1 (SUPPORT_IS_DISABLED)
+1 (SUPPORT_IS_DISABLED)
 -- from tables of other engines
 plain: none refused
 plain: 2 (SUPPORT_IS_DISABLED)

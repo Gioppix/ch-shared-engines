@@ -20,7 +20,7 @@ function sql()
 }
 
 trap 'sql "SYSTEM DISABLE FAILPOINT smt_drop_partition_pause_before_commit; SYSTEM DISABLE FAILPOINT smt_move_partition_pause_before_commit;
-    SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_commit"' EXIT
+    SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_commit; SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_parts"' EXIT
 
 # Each table gets one part with 10 rows in each of 5 partitions, and another table for the copies. The mutations of the first one wait.
 function create()
@@ -88,11 +88,39 @@ create other
 sql "ALTER TABLE other UPDATE v = 2 IN PARTITION 1 WHERE 1"
 leave other
 
+echo "-- only in the last of all partitions"
+create last
+sql "ALTER TABLE last UPDATE v = 2 IN PARTITION 5 WHERE 1"
+sql "ALTER TABLE last DETACH PARTITION ALL" | count_errors
+sql "SELECT count() FROM last; SELECT count() FROM system.detached_parts WHERE database = currentDatabase() AND table = 'last'"
+
 echo "-- of an ALTER: a whole partition could not be attached again, but a part whose mutation cannot be done has to go"
 create altered
 sql "ALTER TABLE altered MODIFY COLUMN c String"
 sql "ALTER TABLE altered DETACH PARTITION 1" | count_errors
 sql "ALTER TABLE altered DETACH PART '$(sql "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'altered' AND active AND partition = '2'")'" | count_errors
+
+# The mutation comes before the statement takes the parts, and fails for one of them each time. So the others have it already.
+function half()
+{
+    sql "SYSTEM START MERGES $1; SYSTEM ENABLE FAILPOINT smt_replace_partition_pause_before_parts"
+    sql "ALTER TABLE $1_copy ATTACH PARTITION ALL FROM $1" | count_errors &
+    timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_replace_partition_pause_before_parts PAUSE"
+    sql "ALTER TABLE $1 UPDATE v = 2 + throwIf(k = 0) WHERE 1"
+    for _ in {1..600}; do
+        [[ $(sql "SELECT parts_to_do FROM system.mutations WHERE database = currentDatabase() AND table = '$1' AND NOT is_done") == 1 ]] && break
+        sleep 0.1
+    done
+    sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_parts"
+    wait
+    sql "SELECT p, sum(v) FROM $1_copy GROUP BY p ORDER BY p FORMAT CSV; KILL MUTATION WHERE database = currentDatabase() AND table = '$1' FORMAT Null"
+}
+
+echo "-- some parts have it already"
+create half
+half half
+create half_plain "MergeTree" default
+half half_plain
 
 echo "-- from tables of other engines"
 create plain "MergeTree" default
@@ -134,5 +162,5 @@ race smt_replace_partition_pause_before_commit "ALTER TABLE race_copy REPLACE PA
 wait_for_mutations race
 sql "SELECT p, sum(v) FROM race GROUP BY p ORDER BY p FORMAT CSV; SELECT p, sum(v) FROM race_copy GROUP BY p ORDER BY p FORMAT CSV"
 
-sql "DROP TABLE plain SYNC; DROP TABLE replicated SYNC;
+sql "DROP TABLE plain SYNC; DROP TABLE half_plain SYNC; DROP TABLE replicated SYNC; SYSTEM START MERGES last;
     SYSTEM START MERGES altered; SYSTEM START MERGES optional; SYSTEM START MERGES killed; SYSTEM START MERGES other"
