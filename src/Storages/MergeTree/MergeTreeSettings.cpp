@@ -3180,6 +3180,8 @@ A table keeps this property for its whole life: it cannot be turned on or off la
 must be created with it.
 
 This is not finished. The state is written only once, when the table is created, and there is no statement yet that recovers a table.
+Parts and log entries that are not needed any more are never deleted, because the state in the object storage does not contain what
+came after them.
 )", 0, \
         {"27.1", 0, 0, "New setting"}) \
     \
