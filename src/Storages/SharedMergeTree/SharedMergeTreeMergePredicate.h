@@ -69,6 +69,8 @@ public:
 
     /// For the assignment of a job. Throws if the partition was not read.
     const SharedMergeTreeJobs::PartitionState & getPartition(const String & partition) const;
+    /// Returns nullptr also if nothing was ever inserted into the partition.
+    const SharedMergeTreeJobs::PartitionState * tryGetPartition(const String & partition) const;
 
     /// The version that a part gets from its next mutation, see section 9 of the design. `patches` are the versions of the patch parts
     /// for its partition. Returns nothing if there is no mutation for it, if the part has a job, or if an open lightweight update

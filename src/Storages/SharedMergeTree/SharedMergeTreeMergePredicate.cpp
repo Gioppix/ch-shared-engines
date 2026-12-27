@@ -98,10 +98,15 @@ std::optional<Int64> SharedMergeTreeMergePredicate::chooseMutationVersion(
 
 const SharedMergeTreeJobs::PartitionState & SharedMergeTreeMergePredicate::getPartition(const String & partition) const
 {
+    if (const auto * state = tryGetPartition(partition))
+        return *state;
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Partition {} was not read for merges", partition);
+}
+
+const SharedMergeTreeJobs::PartitionState * SharedMergeTreeMergePredicate::tryGetPartition(const String & partition) const
+{
     auto it = std::ranges::find(states, partition, &SharedMergeTreeJobs::PartitionState::partition);
-    if (it == states.end())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Partition {} was not read for merges", partition);
-    return *it;
+    return it == states.end() ? nullptr : &*it;
 }
 
 }
