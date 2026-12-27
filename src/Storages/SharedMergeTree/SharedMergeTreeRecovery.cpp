@@ -33,6 +33,7 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_drop_table_throw_before_end[];
+    extern const char smt_recovery_task_pause[];
     extern const char smt_recovery_throw_before_position[];
     extern const char smt_recovery_write_base_always[];
 }
@@ -91,7 +92,13 @@ SharedMergeTreeRecovery::SharedMergeTreeRecovery(StorageSharedMergeTree & storag
     , log(getLogger(table_id.getNameForLogs() + " (SharedMergeTreeRecovery)"))
 {
     task = context->getSchedulePool()->createTask(
-        table_id, table_id.getFullTableName() + " (SharedMergeTreeRecovery)", [this] { run(); });
+        table_id, table_id.getFullTableName() + " (SharedMergeTreeRecovery)", [this]
+    {
+        FailPointInjection::pauseFailPoint(FailPoints::smt_recovery_task_pause);
+        run();
+    });
+    /// `check` schedules it already during a `CREATE`. If that is refused, the session is destroyed before this task.
+    task->deactivate();
 }
 
 SharedMergeTreeRecovery::~SharedMergeTreeRecovery()

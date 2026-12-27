@@ -21,11 +21,12 @@ function sql()
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --select_sequential_consistency 1 -q "$1" 2>&1
 }
 
+# Entries of the log are counted, so nobody may remove old ones.
 function create()
 {
     sql "CREATE TABLE $1 (k UInt64, a UInt64, b String) ENGINE = SharedMergeTree('$root/$1', '1') PARTITION BY intDiv(k, 10) ORDER BY k
         SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = $2, finished_mutations_to_keep = 1,
-            shared_merge_tree_disable_merges_and_mutations_assignment = $3"
+            shared_merge_tree_disable_merges_and_mutations_assignment = $3, cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000"
 }
 
 function get_position()
