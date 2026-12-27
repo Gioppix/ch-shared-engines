@@ -93,7 +93,7 @@ private:
     /// Only for `run`: which version of `T/recovery` was seen last, and since when.
     std::optional<Int32> seen_version;
     Stopwatch since_seen;
-    /// The time since a base could not be written. It is not tried again at once, because the attempt reads all deltas.
+    /// The time since the last attempt to write a base has failed. It is not repeated at once, because it reads all deltas.
     std::optional<Stopwatch> since_base_failed;
 
     /// The position of the newest state in the object storage, and how many deltas follow it. Another replica can have written a newer

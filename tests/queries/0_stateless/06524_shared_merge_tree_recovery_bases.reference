@@ -2,7 +2,7 @@
 -- the first base
 0	140	17945
 0	140	17945
--- the next one takes over parts and detached parts from it, but not the ones that are gone
+-- the next one takes over parts from it, but not the ones that are gone
 0	125	16115
 0	125	16115
 -- a replica starts from a base, and everybody goes on from there

@@ -2434,7 +2434,9 @@ class AuditTest(unittest.TestCase):
             changed = state.replace(before, after)
             self.assertNotEqual(state, changed)
             with self.subTest(after=after), patch.dict(self.objects, {directory + first: changed.encode()}):
-                self.assertIn(f"wrong {key} in the first state", self.audit()[1])
+                is_schema = key in ("columns", "metadata")
+                expected = f"other {key} of {INC} in Keeper" if is_schema else f"wrong {key} in the first state"
+                self.assertIn(expected, self.audit()[1])
         for key, data in (
             (start, encode("first: base\n")),
             (directory + first, state.replace("columns", "x").encode()),
@@ -2609,6 +2611,152 @@ class AuditTest(unittest.TestCase):
                 self.assertIn(message, self.audit()[1])
         with patch.dict(self.nodes, {"/t/closed_epochs": f"epoch: {'d' * 32}\n"}):
             self.assertIn(f"begins with {CREATOR}-f0, which has not created the table", self.audit()[1])
+
+    def put_base(self, position, last_id, parts, ident="5" * 32, segments=None, change=lambda text: text):
+        """Parts are pairs of a kind and a record. Without `segments` all of them are in one."""
+        name = f"0000000001-{position:020d}-{ident}"
+        rows, records = "", {}
+        for (kind, text), segment in zip(parts, segments or [0] * len(parts), strict=True):
+            fields = dict(
+                line.split(": ", 1) for line in text.splitlines() if line.startswith(("uid: ", "name: "))
+            )
+            pair = (fields["name"], fields["uid"]) if kind == "part" else (fields["uid"], fields["name"])
+            rows += f"{kind}: {pair[0]}\t{pair[1]}\t{segment}\n"
+            records[segment] = records.get(segment, "") + f"part: {fields['uid']}\n{text}\n"
+        for segment, text in records.items():
+            self.objects[f"recovery/{INC}/segment-{name}-{segment}"] = encode(text + "end\n")
+        schema = SCHEMA.decode().replace("\n", "\\n")
+        path = f"recovery/{INC}/base-{name}"
+        self.objects[path] = encode(
+            change(
+                f"incarnation: {INC}\ngeneration: 1\nposition: {position}\nid: {last_id}\nmetadata version: 0\n"
+                f"metadata: {schema}\ncolumns: a UInt64\nnext: 0\ntoken window: 10000\n"
+                + (f"segments: {len(records)}\n" if records else "")
+                + f"partition: p\t2\n{rows}epoch: {CREATOR}\tclosed\t0\nepoch: {EPOCH}\topen\t1\nend\n"
+            )
+        )
+        return path
+
+    def test_recovery_bases(self):
+        texts = self.write_deltas()
+        directory = f"recovery/{INC}/"
+        first = next(path for path in self.objects if path.startswith(f"{directory}first-"))
+        deltas = [f"{directory}delta-0000000001-{start:020d}" for start in (0, 1)]
+        old = texts[1].decode().split("add: p_1_1_1\n")[1].split("\n\n")[0] + "\n"
+        new = self.nodes["/t/parts/p_2_2_1"].removeprefix("format version: 1\n")
+        last_id = UID.replace("-i0", "-i1")
+
+        with patch.dict(self.objects):
+            self.put_base(1, UID, [("part", old)])
+            self.assertEqual(self.audit(), (0, ""))
+            for path in (first, deltas[0]):
+                self.objects.pop(path)
+                self.assertEqual(self.audit(), (0, ""))
+            # The rest of the chain is still needed.
+            with patch.dict(self.objects):
+                self.objects.pop(deltas[1])
+                self.assertIn("is at 3, but its chain has the ends [1]", self.audit()[1])
+            # All of this is below the next base. A slow server has written the delta again, with an earlier end.
+            self.put_base(3, last_id, [("part", new)])
+            self.objects.pop(f"{directory}segment-0000000001-{1:020d}-{'5' * 32}-0")
+            self.objects[f"{directory}segment-0000000001-{2:020d}-{'8' * 32}-7"] = b"cut"
+            self.put_delta(UID, {2: texts[2]})
+            self.assertEqual(self.audit(), (0, ""))
+            with patch.dict(self.nodes, {"/t/recovery": f"generation: 1\nstate: on\nposition: 1\nid: {UID}\n"}):
+                self.assertIn("is at 1, but its chain has the ends [3]", self.audit()[1])
+            # The log below the base can be gone.
+            with patch.dict(self.nodes), patch.dict(self.objects):
+                for seq in (1, 2):
+                    self.nodes.pop(f"/t/log/log-000000000{seq}")
+                self.objects.pop(BLOB)
+                self.assertEqual(self.audit(), (0, ""))
+
+        with patch.dict(self.objects):
+            self.objects.pop(deltas[1])
+            self.objects.pop(first)
+            good = self.put_base(3, last_id, [("part", new)])
+            segment = good.replace("base-", "segment-") + "-0"
+            self.assertEqual(self.audit(), (0, ""))
+            # A slow server has written its segments and not its base yet, or its base with another window for tokens.
+            for ident in ("4" * 32, "6" * 32):
+                with self.subTest(ident=ident), patch.dict(self.objects):
+                    self.objects[segment.replace("5" * 32, ident)] = self.objects[segment]
+                    self.assertEqual(self.audit(), (0, ""))
+                    window = lambda text: text.replace("token window: 10000", "token window: 5")
+                    self.put_base(3, last_id, [("part", new)], ident, change=window)
+                    self.assertEqual(self.audit(), (0, ""))
+                    self.put_base(3, last_id, [("part", new.replace("rows: 1", "rows: 2"))], ident)
+                    answer = self.audit()[1]
+                    self.assertIn("have different parts", answer)
+                    # Only the one with the smaller id counts.
+                    self.assertEqual("is different, compared with the chain" in answer, ident < "5")
+                    self.put_base(3, last_id + "1", [("part", new)], ident)
+                    self.assertIn("have a different id", self.audit()[1])
+            with patch.dict(self.objects, {segment.replace(f"{3:020d}", f"{4:020d}"): b"cut"}):
+                self.assertIn("is not at an end of the chain", self.audit()[1])
+            for changes, message in (
+                ({segment: None}, f"missing {segment.removeprefix(directory)}"),
+                ({segment[:-1] + "1": self.objects[segment]}, "does not know"),
+            ):
+                with self.subTest(message=message), patch.dict(self.objects):
+                    self.objects |= changes
+                    if self.objects[segment] is None:
+                        self.objects.pop(segment)
+                    self.assertIn(message, self.audit()[1])
+
+            clone = new.replace("p_2_2_1", "p_9_9_1").replace("-i1", "-c9").replace("/i1/", "/c9/")
+            both = [("part", new), ("detached", clone)]
+            row = f"part: p_2_2_1\t{last_id}\t0\n"
+            for parts, segments, change, message in (
+                ([], None, None, f"{last_id} of {INC} is only in Keeper"),
+                (both, None, None, f"{EPOCH}-c9 of {INC} is missing in Keeper"),
+                (both, [0, 1], lambda text: text.replace(row, row.replace("\t0", "\t1")), "is not in its segment"),
+                (
+                    both[:1],
+                    None,
+                    lambda text: text.replace(row, row.replace("p_2_2_1", "p_2_2_0")),
+                    "is not in its segment",
+                ),
+                (both[:1], None, lambda text: text.replace(row, ""), "but not in the base"),
+                (
+                    both[:1],
+                    None,
+                    lambda text: text.replace("partition: p\t2", "partition: p\t1"),
+                    "has no block number",
+                ),
+                (both[:1], None, lambda text: text.replace("partition: p\t2\n", ""), "has no block number"),
+                (both[:1], None, lambda text: text.replace("position: 3", "position: 2"), "wrong position in"),
+                (
+                    both[:1],
+                    None,
+                    lambda text: text.replace("generation: 1", "generation: 2"),
+                    "wrong generation in",
+                ),
+                (both[:1], None, lambda text: text.replace(INC, "9" * 32), "wrong incarnation in"),
+                (both[:1], None, lambda text: text.replace("a UInt64", "a UInt32"), "other columns of"),
+                (
+                    both[:1],
+                    None,
+                    lambda text: text.replace(f"{EPOCH}\topen", f"{EPOCH}\tclosed"),
+                    "are closed only in the chain",
+                ),
+            ):
+                with self.subTest(message=message), patch.dict(self.objects):
+                    self.put_base(3, last_id, parts, segments=segments, change=change or (lambda text: text))
+                    self.assertIn(message, self.audit()[1])
+            data, records = self.objects[good], self.objects[segment]
+            for path, changed in (
+                (good, data[:-4]),
+                (good, data[:-1]),
+                (segment, records[:-4]),
+                (segment, encode("end\n")),
+                (segment, records.replace(b"part: ", b"add: ", 1)),
+                (segment, records.replace(b"part: " + last_id.encode(), b"part: " + UID.encode(), 1)),
+                (segment, records[:-4] + records.removeprefix(b"format version: 1\n")),
+            ):
+                with self.subTest(size=len(changed)), patch.dict(self.objects, {path: changed}):
+                    with self.assertRaises(ValueError):
+                        self.audit()
 
     def test_recovery_deltas(self):
         self.write_deltas()

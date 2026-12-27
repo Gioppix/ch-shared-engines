@@ -390,23 +390,32 @@ void SharedMergeTreeRecovery::writeBase(const Joined & current)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object storage does not have the beginning of the generation {}", generation.load());
     base_position = chain->state.position;
     deltas_after_base = chain->deltas.size();
-    /// Another replica was faster.
     if (!isBaseDue())
+    {
+        LOG_DEBUG(log, "Another replica was faster, the object storage already has the state {}", chain->beginning);
         return;
+    }
 
     const auto read
         = current.table->readRecoveryLog(*current.keeper, current.epoch.marker_czxid, /*max_bytes=*/ 0, /*last_entry=*/ 0);
     if (read.is_replaced)
         throwReplaced();
-    /// A writer is between its delta and the position. The base has to wait for that.
     if (read.recovery.position < chain->position)
+    {
+        LOG_DEBUG(log, "No new state is written, because somebody has written a delta up to {}, and Keeper still has the position {}",
+            chain->position, read.recovery.position);
         return;
+    }
 
     const Stopwatch watch;
+    const auto beginning = chain->beginning;
     const auto base = writeRecoveryBase(
         objects, std::move(*chain), read.recovery, (*storage.getSettings())[MergeTreeSetting::replicated_deduplication_window]);
     if (!base)
+    {
+        LOG_DEBUG(log, "No new state is written, because another replica has just replaced {}", beginning);
         return;
+    }
     base_position = base->position;
     deltas_after_base = 0;
     LOG_DEBUG(log, "The object storage has the state {} of the table, written in {} ms", base->toString(), watch.elapsedMilliseconds());
@@ -504,9 +513,16 @@ void SharedMergeTreeRecovery::run()
         /// Only the replica that wrote the last delta does this. Statements do not wait for it.
         if (current && !stopped && last_written == position && isBaseDue())
         {
-            since_base_failed.emplace();
-            writeBase(*current);
-            since_base_failed.reset();
+            try
+            {
+                writeBase(*current);
+                since_base_failed.reset();
+            }
+            catch (...)
+            {
+                since_base_failed.emplace();
+                throw;
+            }
         }
     }
     catch (...)
