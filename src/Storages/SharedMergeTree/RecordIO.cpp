@@ -91,7 +91,7 @@ Reader::Reader(std::string_view text, Kind kind)
         require(end != std::string_view::npos, "line terminator");
         auto line = text.substr(0, end);
         text.remove_prefix(end + 1);
-        if (kind == Kind::Manifest && line.empty())
+        if (kind == Kind::Payload && line.empty())
         {
             payload = text;
             return;
@@ -102,7 +102,7 @@ Reader::Reader(std::string_view text, Kind kind)
         auto key = line.substr(0, separator);
         require(key.find_first_of("\t\r\0", 0, 3) == std::string_view::npos, "key");
         auto & item = lines.emplace_back(key, line.substr(separator + 2), std::string_view{});
-        if (kind == Kind::Log && (key == "add" || key == "detach"))
+        if ((kind == Kind::Log && (key == "add" || key == "detach")) || (kind == Kind::Segment && key == "part"))
         {
             auto stop = text.find("\n\n");
             require(stop != std::string_view::npos, "nested record terminator");
@@ -110,7 +110,7 @@ Reader::Reader(std::string_view text, Kind kind)
             text.remove_prefix(stop + 2);
         }
     }
-    require(kind != Kind::Manifest, "manifest terminator");
+    require(kind != Kind::Payload, "payload");
 }
 
 void Reader::addContext(Exception & e, const Line & line)

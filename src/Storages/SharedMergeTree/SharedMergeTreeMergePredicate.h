@@ -66,6 +66,8 @@ public:
 
     /// For the assignment of a job. Throws if the partition was not read.
     const SharedMergeTreeJobs::PartitionState & getPartition(const String & partition) const;
+    /// Returns nullptr also if nothing was ever inserted into the partition.
+    const SharedMergeTreeJobs::PartitionState * tryGetPartition(const String & partition) const;
 
     /// The parts that candidates have to be taken from.
     const ActiveDataPartSet & getLiveParts() const { return now.getLiveParts(); }
