@@ -321,6 +321,7 @@ check None 0 'Model checking completed. No error has been found.'
 check OnlyOnTraffic 13 'Temporal property I18 was violated'
 check OneWrite 13 'Temporal property I18 was violated'
 check NoRestart 13 'Temporal property I18 was violated'
+check NoLifetime 13 'Temporal property I18 was violated'
 
 model=Drain
 check None 0 'Model checking completed. No error has been found.'
@@ -546,3 +547,12 @@ check NoPublishMarker 12 'Invariant Backed is violated'
 check NoFinishMarker 12 'Invariant NewTable is violated'
 check RetireProbe 12 'Invariant NoRetireWitness is violated'
 check RetryProbe 12 'Invariant NoRetryWitness is violated'
+
+model=AlterOrder
+check None 0 'Model checking completed. No error has been found.'
+check NoWait 12 'Invariant Kept is violated'
+check WaitForAlters 12 'Invariant Kept is violated'
+check OnlyJobs 13 'Temporal property Progress was violated'
+check OnlyWrites 13 'Temporal property Progress was violated'
+check FreeAdd 12 'Invariant Kept is violated'
+check MergeProbe 12 'Invariant NoMergeWitness is violated'

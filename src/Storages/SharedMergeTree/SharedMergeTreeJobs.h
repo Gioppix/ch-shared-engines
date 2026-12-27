@@ -28,7 +28,7 @@ public:
         /// Each assignment raises it, so an assignment that is based on an older state fails.
         Int32 version = 0;
         VectorWithMemoryTracking<ListedJob> jobs;
-        /// Merges only need the numbers. The operations are not read, so all of them are `Unknown`.
+        /// Merges only need the numbers. If the operations are not read, all of them are `Unknown`.
         CommittingBlocksSet committing_blocks;
     };
 
@@ -61,8 +61,9 @@ public:
     explicit SharedMergeTreeJobs(std::shared_ptr<const SharedMergeTreeKeeper> table_);
 
     /// Partitions without any block number are left out. A job that cannot be parsed is an exception and never
-    /// counts as absent, because its inputs would look free.
-    VectorWithMemoryTracking<PartitionState> read(zkutil::ZooKeeper & keeper, const Strings & partitions) const;
+    /// counts as absent, because its inputs would look free. With `read_operations`, an open block that ends right after that moment
+    /// is left out too: its part is in the log by then, or it will never exist.
+    VectorWithMemoryTracking<PartitionState> read(zkutil::ZooKeeper & keeper, const Strings & partitions, bool read_operations = false) const;
 
     /// The inputs of the job are exactly the parts that the commit removes, in the order of their blocks, and the target is the part
     /// that it adds.

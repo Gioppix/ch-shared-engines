@@ -3,6 +3,9 @@
 #include <Common/quoteString.h>
 #include <IO/Deflate/Checksums.h>
 
+#include <algorithm>
+#include <array>
+#include <charconv>
 #include <limits>
 
 
@@ -82,6 +85,42 @@ String AttemptID::blobKey(std::string_view incarnation, UInt64 shards, UInt64 nu
     return fmt::format("{:02x}/{}/{}/{}{}/{}", shard, incarnation, epoch, kind, counter, number_);
 }
 
+std::optional<AttemptID> AttemptID::tryParseBlobKey(std::string_view key, std::string_view incarnation, UInt64 shards)
+{
+    auto rest = key;
+    std::array<std::string_view, 5> components;
+    for (auto & component : components)
+    {
+        const auto end = std::min(rest.find('/'), rest.size());
+        component = rest.substr(0, end);
+        rest.remove_prefix(std::min(end + 1, rest.size()));
+    }
+    const auto epoch_text = components[2];
+    const auto kind_and_counter = components[3];
+    if (epoch_text.size() != 32 || epoch_text.find_first_not_of("0123456789abcdef") != std::string_view::npos
+        || kind_and_counter.empty() || !std::string_view("iumc").contains(kind_and_counter.front()))
+        return {};
+
+    auto try_parse = [](std::string_view text) -> std::optional<UInt64>
+    {
+        UInt64 value = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (error != std::errc{} || end != text.data() + text.size())
+            return {};
+        return value;
+    };
+    const auto counter_value = try_parse(kind_and_counter.substr(1));
+    const auto number_value = try_parse(components[4]);
+    if (!counter_value || !number_value)
+        return {};
+
+    /// This also compares the shard and the incarnation, and refuses other spellings of a number and further components.
+    AttemptID result{String(epoch_text), kind_and_counter.front(), *counter_value};
+    if (result.blobKey(incarnation, shards, *number_value) != key)
+        return {};
+    return result;
+}
+
 template <> struct Codec<RootID>
 {
     void operator()(auto & io, auto & r) const
@@ -152,9 +191,11 @@ template <> struct Codec<Format>
         io.list("feature", r.features);
         if (r.layout_version != 1)
             throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown SharedMergeTree layout version {}", r.layout_version);
-        if (!r.features.empty())
-            throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown required SharedMergeTree feature {}",
-                quoteString(std::string_view(r.features.front()).substr(0, 64)));
+        for (const auto & feature : r.features)
+            if (feature != Format::recovery)
+                throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown required SharedMergeTree feature {}",
+                    quoteString(std::string_view(feature).substr(0, 64)));
+        checkUnique(r.features, "duplicate feature");
     }
 };
 
@@ -165,7 +206,15 @@ template <> struct Codec<Recovery>
         io.field("generation", r.generation);
         io.field("state", r.state);
         io.field("position", r.position);
-        if (r.state != "off" || r.generation != 0 || r.position != 0)
+        io.optional("id", r.id);
+        if (r.state == "starting" || r.state == "on")
+        {
+            require(r.generation != 0, "generation");
+            require(r.id.has_value(), "id");
+            AttemptID::parse(*r.id);
+        }
+        /// A table whose recovery was turned off.
+        else if (r.state != "off" || r.generation != 0 || r.position != 0 || r.id)
             throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION,
                 "Unsupported SharedMergeTree recovery state {} at generation {} and position {}",
                 quoteString(std::string_view(r.state).substr(0, 64)), r.generation, r.position);
@@ -329,6 +378,17 @@ template <> struct Codec<Cleaning>
     }
 };
 
+template <> struct Codec<InsertTokens>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.list("token", r.tokens);
+        checkUnique(r.tokens, "duplicate token");
+        for (const auto & token : r.tokens)
+            checkName(token);
+    }
+};
+
 template <> struct Codec<LastCleaning>
 {
     void operator()(auto & io, auto & r) const
@@ -336,8 +396,12 @@ template <> struct Codec<LastCleaning>
         io.optional("finished", r.finished);
         io.field("replica", r.replica);
         io.optional("error", r.error);
+        io.optional("swept", r.swept);
+        io.optional("sweep error", r.sweep_error);
         require(!r.replica.empty(), "replica");
-        require(!r.error || (!r.error->empty() && r.error->size() <= LastCleaning::max_error_size), "error");
+        for (const auto & error : {r.error, r.sweep_error})
+            require(!error || (!error->empty() && error->size() <= LastCleaning::max_error_size), "error");
+        require(r.swept || !r.sweep_error, "sweep error");
     }
 };
 
@@ -359,6 +423,7 @@ INSTANTIATE_SHARED_MERGE_TREE_RECORD(BlockNumbers);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Mutations);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Reference);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Cleaning);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(InsertTokens);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(LastCleaning);
 
 }

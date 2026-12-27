@@ -78,7 +78,7 @@ All readers use one function for this: recovery, folding, joining from segments,
 3. In the same session `sync`, and then read the marker, `T/recovery` (position `K`) and **all entries of the log after `K` up to `P`**. If they do not fit into one multi-read, the last one contains the marker and `T/recovery` again. Entries read before this `sync` prove nothing if they are missing. A delta is written only from committed entries, so after the `sync` Keeper has to show all of them.
 4. If the marker, the version or the generation differs between 1 and 3, if the session changed, or if an object disappeared in step 2, nothing is proven: start again at 1. Otherwise judge by this table.
 
-This comparison applies only while the state is `on` or `stopping`. A replica can also join while it is `starting`, before `start-<generation>` exists. Then there is no chain yet, and a missing one is not a loss: the replica goes on with turning recovery on.
+This comparison applies only while the state is `on` or `stopping`. While it is `starting`, `start-<generation>` may not exist yet. Then there is no chain, and a missing one is not a loss: whoever finds this goes on with turning recovery on. For a table that is created with recovery on, this happens before anybody joins.
 
 | | Meaning | Action |
 |---|---|---|
@@ -151,7 +151,7 @@ The rule in section 10 has one more condition: a part retired by entry `N` is de
 
 **Recovery on or off** is a property of each table. `T/recovery` has four states: `off`, `starting`, `on` and `stopping`. A move between two tables commits only if both are `off` or `on`, which it checks in its multi.
 
-- *A table that is created with recovery on* is the simple case, and the first one to be built. `CREATE` puts the feature `recovery` into `T/format` and creates `T/recovery` as `starting` with generation 1, position 0 and the `id` of entry 0. So the `create` entry is the entry `E` of the steps below, and every epoch of the table begins after it. No epoch has to be replaced, and nothing is read from Keeper: the first state is the fold of entry 0 alone. A replica that has joined writes it as a candidate, then `start-1`, and sets `on`, as in step 4. **Until then this table accepts no commit except `close epoch` entries and `DROP TABLE`**, otherwise an insert could be acknowledged that no recovery ever finds, because a generation without `start` was never on. `CREATE` returns when the state is `on`. If it fails before that, the table exists, and any replica that joins goes on.
+- *A table that is created with recovery on* is the simple case, and the first one to be built. `CREATE` puts the feature `recovery` into `T/format` and creates `T/recovery` as `starting` with generation 1, position 0 and the `id` of entry 0. So the `create` entry is the entry `E` of the steps below, and every epoch of the table begins after it. No epoch has to be replaced, and nothing is read from Keeper: the first state is the fold of entry 0 alone. **Whoever wants to join finds `starting` and does this first:** write the state as a candidate, then `start-1`, set `on` in a multi that also checks the marker `table-<incarnation>` by its `czxid`, and read the table again. Nobody joins while the state that was read says `starting`, also not after a failed set. So **no epoch exists before `on`, and nothing can be committed**. Otherwise an insert could be acknowledged that no recovery ever finds, because a generation without `start` was never on. `CREATE` returns when the state is `on`. If it fails before that, the table exists without a replica, and the next `CREATE` at this path goes on, whoever sends it. If Keeper is lost between `start-1` and `on`, an empty table can be recovered, which does no harm. This is enough only because the state never goes back: when recovery can be turned off and on again for a table that exists, replicas have joined already, and every commit has to check the state.
 - *Turning on* for a table that exists has to draw a line through the history, since entries from before may already be trimmed. It is the same for every generation:
   1. A commit sets `starting` with a new generation, raises the version of `epochs` and appends an entry `E` of the type `empty`. If the table never had recovery, it also adds the feature `recovery` to `T/format` by the rules of section 14. From then on no entry after `E` is trimmed before `T/recovery` covers it, and new epochs are opened only by servers that support recovery.
   2. **Every replica replaces its epoch.** This can happen one after the other, so the table stays available. The documentation of the setting has to say that it joins every replica again and cancels long merges. It ends or discards its open attempts, closes the epoch and joins again. An insert that was uploaded before is uploaded again under the new epoch, now with its tokens. A long merge is cancelled after a time limit. The epoch of a dead replica is closed by a cleaner as usual.
@@ -237,6 +237,8 @@ The blobs of the old incarnation are not deleted at first, because the engine ne
 - if tables share blobs one day (section 7), owners that were dropped before the loss and are still used.
 
 It refuses while another table that is not yet recovered refers to their blobs.
+
+**`start-1` must never become optional.** Until R6, a dropped table is cleaned only if `recovery/<incarnation>/` has no object but `table` (section 7 of the architecture, `DROP TABLE`, step 4). So `start-1` is written before anybody can join a table with this feature, and it is never deleted. Without it, the data of a table that was recovered under another Keeper could be deleted by the old one.
 
 **Who may delete.** Before a worker deletes a blob or releases a reference, it looks, after its last read from Keeper, whether it still has the right. It needs only permanent objects for that, so the right cannot get lost when something is cleaned up:
 
@@ -327,7 +329,7 @@ A joining replica may read `segment` objects instead of single parts: list the n
 | 17 | M15 is marked **Model**: the models of the write-once objects, of several losses and of who may delete have to pass before it is merged |
 | 5 | `T/recovery` gets the states `starting`, `on` and `stopping`, and the key `id` of the entry at its position. Both belong to the feature `recovery` in `T/format`. A table has this feature if it was created with recovery on or if recovery was turned on later, and keeps it |
 | 7, `MOVE PARTITION TO TABLE` | allowed if both tables are `off` or `on`, with an `op` object if both are `on` |
-| 7, `DROP TABLE` | two steps directly after the first multi, see below |
+| 7, `DROP TABLE` | three steps directly after the first multi, see below |
 | 10 | an entry is drained only at or below the recovery position. The one function that deletes blobs and releases references follows `end` |
 | 11 | joining may read `segment` objects |
 | 13 | `SYSTEM RESTORE REPLICA`, a statement that releases old incarnations, `system.shared_merge_tree_recoverable`, and the check in `CREATE` |
@@ -335,7 +337,10 @@ A joining replica may read `segment` objects instead of single parts: list the n
 **`DROP TABLE` of the last replica, after its first multi** and before anything else is removed:
 
 1. Settle earlier moves to and from other tables, as described above.
-2. Write `end` with `dropped`. If the object exists and names a successor, a recovery has taken over the table: stop for good, release no reference and delete nothing.
+2. While recovery is on, write the last delta from what the log still has, up to the entry before the first multi of the drop. The first multi closes the last epoch, so no entry can follow.
+3. Write `end` with `dropped`. If the object exists and names a successor, a recovery has taken over the table: stop for good, release no reference and delete nothing.
+
+Step 2 is for a `DROP TABLE` by mistake. The keys of the objects do not say which parts were live, and the records are deleted with the tree. With the last delta, the chain describes the whole table at the moment of the drop, also the inserts of the last seconds. As long as the objects are kept, their rows can be brought back into a new table. If the object storage does not answer, the drop waits, as for `end`.
 
 The statement is acknowledged only after that. So a table whose drop was acknowledged can never be recovered, and a table that was recovered can never be dropped by the old side.
 
@@ -353,6 +358,8 @@ The general rules of section 20 apply. In `predecessors`, `base`, `first` and `s
 | `recovery/<incarnation>/attempt-<incarnation>` | `root id` of the attempt |
 | `recovery/<incarnation>/start-<generation>` | `first`: the name of the candidate |
 | `recovery/<incarnation>/scratch-<id>` | anything. `<id>` is random, 32 hex digits, also in the names of `first`, `base` and `segment` |
+| the file `insert_tokens.txt` of an inserted part | repeated `token`: the tokens of its log entry. None if the insert was not deduplicated |
+| the last object of an inserted part that has several | a manifest as in section 20. With packed storage it names all other objects of the part that still belong to a file, as the record does, and has no `file`. The record does not name this manifest. It has the highest number, and `own blobs` and `own bytes` count it |
 | `recovery/<incarnation>/predecessors` | repeated `predecessor`: incarnation, `root id`, shards. The last one is the direct predecessor |
 | `recovery_cross/<root id>/<name>` | `op-<fence id>`, `closed`, `cut`, and `alive` (empty, only its time matters) |
 | `recovery/<incarnation>/delta-<generation>-<from>` | `from id` (the id of the entry at `from`), `to`, repeated `entry` (number, size in bytes). After an empty line the texts of the entries, one after the other, byte by byte as they are in Keeper |

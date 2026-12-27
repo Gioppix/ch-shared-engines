@@ -84,6 +84,9 @@ using BackupEntries = std::vector<std::pair<String, std::shared_ptr<const IBacku
 class MergeTreeTransaction;
 using MergeTreeTransactionPtr = std::shared_ptr<MergeTreeTransaction>;
 
+class SharedMergeTreeMutations;
+using SharedMergeTreeMutationsPtr = std::shared_ptr<const SharedMergeTreeMutations>;
+
 class TemporaryDataOnDiskScope;
 using TemporaryDataOnDiskScopePtr = std::shared_ptr<TemporaryDataOnDiskScope>;
 struct TemporaryDataOnDiskSettings;
@@ -690,6 +693,9 @@ public:
             bool has_lightweight_delete_parts = false;
             /// `max_mutation_versions` are the block numbers that the query (a lightweight update) holds locked while it runs.
             bool max_mutation_versions_are_locked_by_query = false;
+            /// Only for `SharedMergeTree`, where another replica can remove a finished mutation at any time: the mutations from before the parts
+            /// of the snapshot were taken. Otherwise an old part could be read without a mutation that was finished and removed in between.
+            SharedMergeTreeMutationsPtr mutations_before_parts = nullptr;
         };
 
         static Int64 getMinPartDataVersionForPartition(const Params & params, const String & partition_id);
@@ -952,10 +958,12 @@ public:
     DataPartsVector getVisibleDataPartsVector(ContextPtr local_context) const;
     /// If using a shared lock (it guarantees no mutation has happened) and there is no transactions, we can return a shared copy of parts ranges
     std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr> getPossiblySharedVisibleDataPartsRanges(ContextPtr local_context) const;
-    /// The parts of a new storage snapshot. An engine that opens parts in the background waits here for those that are missing.
-    virtual std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr> getPartsForStorageSnapshot(ContextPtr local_context) const
+    /// The parts of a new storage snapshot. An engine that opens parts in the background waits here for those that are missing. The third
+    /// value is for `IMutationsSnapshot::Params::mutations_before_parts`.
+    virtual std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr, SharedMergeTreeMutationsPtr> getPartsForStorageSnapshot(ContextPtr local_context) const
     {
-        return getPossiblySharedVisibleDataPartsRanges(local_context);
+        auto [ranges, parts] = getPossiblySharedVisibleDataPartsRanges(local_context);
+        return {std::move(ranges), std::move(parts), nullptr};
     }
     /// Whereas if a unique lock is used, mutations could have happened, meaning shared part list *may* have been invalidated.
     DataPartsVector getVisibleDataPartsVectorUnlocked(ContextPtr local_context, const DataPartsLock & lock) const;
@@ -1029,15 +1037,17 @@ public:
     std::optional<Int64> getMinPartDataVersion() const;
 
     /// Returns all detached parts
-    DetachedPartsInfo getDetachedParts() const;
+    virtual DetachedPartsInfo getDetachedParts() const;
 
     static void validateDetachedPartName(const String & name);
+    /// The name in `PART 'name'` of a statement.
+    static String getPartNameFromAST(const ASTPtr & partition);
 
-    void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr context);
+    virtual void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr context);
 
     /// Execute a merge of the specified parts to a temporary directory without committing.
     /// Used by OPTIMIZE ... DRY RUN PARTS.
-    void optimizeDryRun(
+    virtual void optimizeDryRun(
         const Names & part_names,
         const StorageMetadataPtr & metadata_snapshot,
         bool deduplicate,
@@ -1422,6 +1432,10 @@ public:
     /// which reside on the same disk of the suspicious part.
     virtual void reportBrokenPart(MergeTreeData::DataPartPtr data_part) const;
 
+    /// Called while an exception from reading a file of the part is handled. An engine that knows more about the reason can throw
+    /// another exception instead.
+    virtual void explainReadError(const MergeTreeData::DataPartPtr & /*data_part*/) const {}
+
     /// TODO (alesap) Duplicate method required for compatibility.
     /// Must be removed.
     static ASTPtr extractKeyExpressionList(const ASTPtr & node)
@@ -1629,6 +1643,21 @@ public:
 
     /// Whether the parts store the times of the last TTL merges, see the setting `persist_ttl_merge_times`.
     virtual bool persistsTTLMergeTimes(const MergeTreeSettings & settings) const;
+
+    /// Whether the bounds at which rows and values of the part expire were calculated with the TTLs in `metadata`. Otherwise nothing may be
+    /// deleted by them, and whoever applies a TTL calculates them again.
+    virtual bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & /*part*/, const StorageInMemoryMetadata & /*metadata*/) const { return true; }
+
+    /// Whether a mutation that a part with this name has not behind it gives another result if the TTLs of the table are applied first. Then
+    /// they have to wait: for example, the mutation can move the time at which a row expires.
+    virtual bool isTTLHeldBack(const MergeTreePartInfo & /*info*/, const StorageInMemoryMetadata & /*metadata*/) const { return false; }
+
+    /// Whether nothing that was calculated from other values of a column ever answers for it: projections, indexes, the numbers of default
+    /// values and the bounds of TTLs. So each merge and mutation calculates all of them again that depend on a column that it writes.
+    virtual bool keepsDerivedDataExact() const { return false; }
+
+    /// Otherwise a mutation always shares the files that stay the same with its source, whatever `always_use_copy_instead_of_hardlinks` says.
+    virtual bool supportsCopyInsteadOfHardlinks() const { return true; }
 
     String getRelativeDataPath() const { return relative_data_path; }
 
@@ -1949,6 +1978,9 @@ public:
     /// beside the parts rather than inside one. The directory is claimed as a temporary one, so that the cleanup of old
     /// temporary directories skips it while it is in use, and the scope removes it when destroyed.
     TemporaryDataOnDiskScopePtr createPartDiskTemporaryDataScope(const DiskPtr & disk, const TemporaryDataOnDiskSettings & settings) const;
+
+    /// Claims the name of such a directory before it is created. The guard is released after the directory was removed.
+    virtual scope_guard claimTemporaryDataDirectory(const DiskPtr & disk, const String & directory) const;
 
     /// Throws if the current query is cancelled or exceeds `max_execution_time`, whatever its `timeout_overflow_mode`.
     void waitForOutdatedPartsToBeLoaded() const;

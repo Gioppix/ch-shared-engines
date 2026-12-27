@@ -27,5 +27,6 @@ void checkUUID(std::string_view value);
 void checkName(std::string_view value, int error_code = ErrorCodes::CORRUPTED_DATA);
 MergeTreePartInfo parsePartName(std::string_view value);
 void checkPartName(std::string_view value);
+void checkMutationID(std::string_view value);
 
 }

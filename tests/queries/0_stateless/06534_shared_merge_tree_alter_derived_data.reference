@@ -1,0 +1,196 @@
+-- packed
+DROP COLUMN a
+before: same, b 0..1099, c 0..2099
+after: same, b 0..1099, c 0..2099
+attached: same, b 0..1099, c 0..2099
+merged: same, b 0..1099, c 0..2099
+ADD COLUMN a Int64 DEFAULT 5000 + k
+before: same, a 5000..6019, b 0..1099, c 0..2099
+after: same, a 5000..6019, b 0..1099, c 0..2099
+attached: same, a 5000..6019, b 0..1099, c 0..2099
+merged: same, a 5000..6019, b 0..1099, c 0..2099
+DROP COLUMN a
+before: same, b 0..1099, c 0..2099
+after: same, b 0..1099, c 0..2099
+attached: same, b 0..1099, c 0..2099
+merged: same, b 0..1099, c 0..2099
+RENAME COLUMN c TO a
+before: same, a 0..2099, b 0..1099
+after: same, a 0..2099, b 0..1099
+attached: same, a 0..2099, b 0..1099
+merged: same, a 0..2099, b 0..1099
+ADD COLUMN c Int64 DEFAULT -k
+before: same, a 0..2099, b 0..1099, c -1019..0
+after: same, a 0..2099, b 0..1099, c -1019..0
+attached: same, a 0..2099, b 0..1099, c -1019..0
+merged: same, a 0..2099, b 0..1099, c -1019..0
+RENAME COLUMN b TO d
+before: same, a 0..2099, c -1019..0, d 0..1099
+after: same, a 0..2099, c -1019..0, d 0..1099
+attached: same, a 0..2099, c -1019..0, d 0..1099
+merged: same, a 0..2099, c -1019..0, d 0..1099
+ADD COLUMN b Int64 DEFAULT 7000 + k
+before: same, a 0..2099, b 7000..8019, c -1019..0, d 0..1099
+after: same, a 0..2099, b 7000..8019, c -1019..0, d 0..1099
+attached: same, a 0..2099, b 7000..8019, c -1019..0, d 0..1099
+merged: same, a 0..2099, b 7000..8019, c -1019..0, d 0..1099
+CLEAR COLUMN d
+before: same, a 0..2099, b 7000..8019, d 0..0
+after: same, a 0..2099, b 7000..8019, d 0..0
+attached: same, a 0..2099, b 7000..8019, d 0..0
+merged: same, a 0..2099, b 7000..8019, d 0..0
+MODIFY COLUMN a Int8
+before: same, a -48..51, b 7000..8019
+after: same, a -48..51, b 7000..8019
+attached: same, a -48..51, b 7000..8019
+merged: same, a -48..51, b 7000..8019
+CLEAR COLUMN c
+before: same, a -48..51, b 7000..8019, c -1019..0
+after: same, a -48..51, b 7000..8019, c -1019..0
+attached: same, a -48..51, b 7000..8019, c -1019..0
+merged: same, a -48..51, b 7000..8019, c -1019..0
+MODIFY COLUMN c Int64 DEFAULT 9000 + k
+before: same, a -48..51, b 7000..8019, c -1019..10019
+after: same, a -48..51, b 7000..8019, c -1019..10019
+attached: same, a -48..51, b 7000..8019, c -1019..10019
+merged: same, a -48..51, b 7000..8019, c -1019..10019
+MATERIALIZE COLUMN c
+before: same, a -48..51, b 7000..8019, c -1019..10019
+after: same, a -48..51, b 7000..8019, c -1019..10019
+attached: same, a -48..51, b 7000..8019, c -1019..10019
+merged: same, a -48..51, b 7000..8019, c -1019..10019
+MATERIALIZE COLUMN a
+before: same, a -48..51, b 7000..8019, c -1019..10019
+after: same, a 0..49, b 7000..8019, c -1019..10019
+attached: same, a 0..49, b 7000..8019, c -1019..10019
+merged: same, a 0..49, b 7000..8019, c -1019..10019
+-- wide
+DROP COLUMN a
+before: same, b 0..1099, c 0..2099
+after: same, b 0..1099, c 0..2099
+attached: same, b 0..1099, c 0..2099
+merged: same, b 0..1099, c 0..2099
+ADD COLUMN a Int64 DEFAULT 5000 + k
+before: same, a 5000..6019, b 0..1099, c 0..2099
+after: same, a 5000..6019, b 0..1099, c 0..2099
+attached: same, a 5000..6019, b 0..1099, c 0..2099
+merged: same, a 5000..6019, b 0..1099, c 0..2099
+DROP COLUMN a
+before: same, b 0..1099, c 0..2099
+after: same, b 0..1099, c 0..2099
+attached: same, b 0..1099, c 0..2099
+merged: same, b 0..1099, c 0..2099
+RENAME COLUMN c TO a
+before: same, a 0..2099, b 0..1099
+after: same, a 0..2099, b 0..1099
+attached: same, a 0..2099, b 0..1099
+merged: same, a 0..2099, b 0..1099
+ADD COLUMN c Int64 DEFAULT -k
+before: same, a 0..2099, b 0..1099, c -1019..0
+after: same, a 0..2099, b 0..1099, c -1019..0
+attached: same, a 0..2099, b 0..1099, c -1019..0
+merged: same, a 0..2099, b 0..1099, c -1019..0
+RENAME COLUMN b TO d
+before: same, a 0..2099, c -1019..0, d 0..1099
+after: same, a 0..2099, c -1019..0, d 0..1099
+attached: same, a 0..2099, c -1019..0, d 0..1099
+merged: same, a 0..2099, c -1019..0, d 0..1099
+ADD COLUMN b Int64 DEFAULT 7000 + k
+before: same, a 0..2099, b 7000..8019, c -1019..0, d 0..1099
+after: same, a 0..2099, b 7000..8019, c -1019..0, d 0..1099
+attached: same, a 0..2099, b 7000..8019, c -1019..0, d 0..1099
+merged: same, a 0..2099, b 7000..8019, c -1019..0, d 0..1099
+CLEAR COLUMN d
+before: same, a 0..2099, b 7000..8019, d 0..0
+after: same, a 0..2099, b 7000..8019, d 0..0
+attached: same, a 0..2099, b 7000..8019, d 0..0
+merged: same, a 0..2099, b 7000..8019, d 0..0
+MODIFY COLUMN a Int8
+before: same, a -48..51, b 7000..8019
+after: same, a -48..51, b 7000..8019
+attached: same, a -48..51, b 7000..8019
+merged: same, a -48..51, b 7000..8019
+CLEAR COLUMN c
+before: same, a -48..51, b 7000..8019, c -1019..0
+after: same, a -48..51, b 7000..8019, c -1019..0
+attached: same, a -48..51, b 7000..8019, c -1019..0
+merged: same, a -48..51, b 7000..8019, c -1019..0
+MODIFY COLUMN c Int64 DEFAULT 9000 + k
+before: same, a -48..51, b 7000..8019, c -1019..10019
+after: same, a -48..51, b 7000..8019, c -1019..10019
+attached: same, a -48..51, b 7000..8019, c -1019..10019
+merged: same, a -48..51, b 7000..8019, c -1019..10019
+MATERIALIZE COLUMN c
+before: same, a -48..51, b 7000..8019, c -1019..10019
+after: same, a -48..51, b 7000..8019, c -1019..10019
+attached: same, a -48..51, b 7000..8019, c -1019..10019
+merged: same, a -48..51, b 7000..8019, c -1019..10019
+MATERIALIZE COLUMN a
+before: same, a -48..51, b 7000..8019, c -1019..10019
+after: same, a 0..49, b 7000..8019, c -1019..10019
+attached: same, a 0..49, b 7000..8019, c -1019..10019
+merged: same, a 0..49, b 7000..8019, c -1019..10019
+-- an index over an alias
+UPDATE b = b + 1000 WHERE 1
+before: same, b 0..99, w 1..100
+after: same, b 0..1099, w 1..1100
+attached: same, b 0..1099, w 1..1100
+merged: same, b 0..1099, w 1..1100
+MODIFY COLUMN b Int8
+before: same, b -24..75, w -23..76
+after: same, b -24..75, w -23..76
+attached: same, b -24..75, w -23..76
+merged: same, b -24..75, w -23..76
+CLEAR COLUMN b
+before: same, b 0..0, w 1..1
+after: same, b 0..0, w 1..1
+attached: same, b 0..0, w 1..1
+merged: same, b 0..0, w 1..1
+-- refused
+DROP COLUMN c, ADD COLUMN c String: (BAD_ARGUMENTS)
+CLEAR COLUMN c, DROP COLUMN c: (BAD_ARGUMENTS)
+MODIFY COLUMN c Int32, RENAME COLUMN c TO x: (NOT_IMPLEMENTED)
+RENAME COLUMN c TO x, ADD COLUMN c Int64: (BAD_ARGUMENTS)
+RENAME COLUMN c TO x, RENAME COLUMN b TO c: (BAD_ARGUMENTS)
+RENAME COLUMN c TO x, RENAME COLUMN b TO c, RENAME COLUMN x TO b: (NOT_IMPLEMENTED)
+DROP INDEX ib, ADD INDEX ib c TYPE minmax: (BAD_ARGUMENTS)
+DROP PROJECTION p, ADD PROJECTION p (SELECT k, c ORDER BY c): (BAD_ARGUMENTS)
+RENAME COLUMN v TO x: (UNKNOWN_IDENTIFIER)
+MODIFY COLUMN v Int32: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+CLEAR COLUMN v: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+MODIFY COLUMN v DEFAULT a + 2: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+MODIFY COLUMN a DEFAULT 5: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+MODIFY COLUMN d DateTime64(3): (ALTER_OF_COLUMN_IS_FORBIDDEN)
+RENAME COLUMN d TO x: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+MODIFY COLUMN w ALIAS b + 2: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+MODIFY COLUMN w Int64 MATERIALIZED b + 1: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+MODIFY COLUMN m Int64 ALIAS b + 1: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+MODIFY COLUMN m Int64 ALIAS b + 2: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+MODIFY COLUMN m Int64 DEFAULT b + 2: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+MODIFY COLUMN b DEFAULT 5: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+MODIFY COLUMN b Int32: 
+RENAME COLUMN c TO x: 
+MODIFY COLUMN x COMMENT 'comment': 
+DROP PROJECTION p, MODIFY COLUMN v Int32: 
+REMOVE TTL, MODIFY COLUMN d DateTime64(3): 
+SELECT *: DROP COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+SELECT *: RENAME COLUMN a TO x: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+SELECT *: CLEAR COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+SELECT *: MODIFY COLUMN a String: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+SELECT *: ADD COLUMN x Int64: 
+SELECT *: DROP PROJECTION p, DROP COLUMN a: 
+-- a type that needs no mutation
+d: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+1
+1
+e: 
+1
+1
+a projection over an alias: MODIFY COLUMN w ALIAS b + 2: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+a projection over an alias: MODIFY COLUMN b Int32: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+a projection over an alias: CLEAR COLUMN b: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+-- nothing stays for the next column with this name
+alias	10
+1
+1
+new	10

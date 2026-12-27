@@ -63,12 +63,14 @@ private:
         Token,
         /// `DROP PARTITION` has taken the block number away. With the next one, the part comes after the drop.
         BlockNumber,
+        /// The table was altered since the part was written, but the part is still good.
+        Metadata,
     };
     /// Sends the part once, with a new block number, and returns the number of its log entry, or why it can be sent again. Throws if
     /// it was not inserted for another reason, and also if nobody knows. In that case `insert` has to be resolved before anything
     /// else is sent.
     std::variant<Int64, Refusal> send(
-        NewPart & new_part, const SharedMergeTreeSession::Joined & joined, SharedMergeTree::PartRecord & record,
+        NewPart & new_part, const SharedMergeTreeSession::JoinedPtr & joined, SharedMergeTree::PartRecord & record,
         const std::optional<String> & small_files, const TokenHashes & tokens, const TokenView & view,
         std::unique_ptr<SharedMergeTreeKeeper::Insert> & insert);
     /// Returns nothing if the request was not committed and never will be. Throws if this is still unknown.
@@ -79,6 +81,8 @@ private:
     /// If the replica is readonly for a moment only, it returns nothing, and `retries` tries again. Throws if somebody has to act.
     SharedMergeTreeSession::JoinedPtr tryGetJoined(ZooKeeperRetriesControl & retries) const;
     SharedMergeTreeSession::JoinedPtr waitUntilJoined() const;
+    /// Before anything is uploaded or holds back the log.
+    void delayOrThrowIfLogIsTooLong(bool allow_throw) const;
 
     TokenHashes getTokens(const NewPart & new_part) const;
     /// Saves the upload if the rows are already in the table, usually because a client repeats an insert.
@@ -107,6 +111,8 @@ private:
     /// Evaluated on the thread of the query, and thrown when the sink starts.
     std::exception_ptr too_many_parts_exception;
     bool has_consumed = false;
+    /// If the table was altered since the query has begun: the newest version for which the parts of this query were found good.
+    std::optional<Int32> checked_metadata_version;
     std::vector<NewPart> delayed_parts;
 };
 

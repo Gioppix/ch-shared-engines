@@ -2186,8 +2186,9 @@ soon.
 )", 0, \
         {"27.1", 24 * 60 * 60, 24 * 60 * 60, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_deleted_objects_per_hour, 1000000, R"(
-The number of objects of merged and dropped parts that a replica of a
-`SharedMergeTree` table deletes from the object storage in one hour. When it is
+The number of objects of merged and dropped parts, and of objects that belong to
+no part, that a replica of a `SharedMergeTree` table deletes from the object
+storage in one hour. When it is
 reached, the rest has to wait. It slows down the damage that a defect can do.
 `0` means no limit.
 
@@ -2195,6 +2196,31 @@ If a table needs more than that all the time, its log in ClickHouse Keeper grows
 without end, so raise the setting for such a table.
 )", 0, \
         {"27.1", 1000000, 1000000, "New setting"}) \
+    DECLARE(Seconds, shared_merge_tree_sweep_period, 24 * 60 * 60, R"(
+For `SharedMergeTree` only. The time in seconds between two sweeps of a table.
+A sweep lists all objects of the table in the object storage and deletes the ones
+that belong to no part, for example those of a server that was killed during an
+insert. After the last write to a table, the sweeps go on for seven such periods
+and `shared_merge_tree_orphaned_objects_lifetime`, and then end. `0` means no
+sweeps. `SYSTEM START CLEANUP` begins a sweep at once. Without the name of a
+table it does so for all tables of the server at the same time, so name the
+tables if the object storage is under load.
+)", 0, \
+        {"27.1", 24 * 60 * 60, 24 * 60 * 60, "New setting"}) \
+    DECLARE(Seconds, shared_merge_tree_orphaned_objects_lifetime, 3 * 24 * 60 * 60, R"(
+For `SharedMergeTree` only. A sweep leaves objects that belong to no part alone
+until they are that old, in seconds. What may be deleted does not depend on it.
+It only gives time to notice a mistake.
+)", 0, \
+        {"27.1", 3 * 24 * 60 * 60, 3 * 24 * 60 * 60, "New setting"}) \
+    DECLARE(UInt64, shared_merge_tree_max_orphaned_parts_in_sweep, 1000, R"(
+For `SharedMergeTree` only. A sweep that finds the objects of more parts than
+that which belong to nobody deletes none of them and reports an error, because
+there should be only a few. There can be more after the deletion of objects was
+switched off for a long time. Raise the setting after you have looked at them.
+`0` means no limit.
+)", 0, \
+        {"27.1", 1000, 1000, "New setting"}) \
     DECLARE(Bool, shared_merge_tree_use_zookeeper_connection_pool, false, R"(
 If enabled, SharedMergeTree uses one of server-level pooled ZooKeeper sessions.
 )", 0, \
@@ -2387,9 +2413,13 @@ time in which a connected replica gives a sign of life counts as that time.
         {"27.1", 0, 600, "Closing an epoch too early costs a replica a complete join, and a lost replica delays only the cleaning"}, \
         {"26.6", 0, 0, "New setting which controls for how long an inactive replica is taken into account by the background cleanup (0 means two ZooKeeper session timeouts)"}) \
     DECLARE(UInt64, shared_merge_tree_max_log_entries, 100000, R"(
-How far a replica of a `SharedMergeTree` table that has no session in Keeper can be behind the log of the table and still keep its
-epoch by signs of life. If it is further behind, its epoch is closed after `shared_merge_tree_inactive_replica_cutoff_seconds` also
-when it gives them, because it would hold back the log of the whole table.
+The number of entries that the log of a `SharedMergeTree` table in Keeper should not exceed. The slowest replica holds back the log.
+
+- A replica that is further behind closes its epoch and joins the table again.
+- A replica that is further behind and has no session in Keeper loses its epoch after
+  `shared_merge_tree_inactive_replica_cutoff_seconds`, also if it gives signs of life.
+- If the log is longer for another reason, inserts are delayed, up to `max_delay_to_insert`. From twice this number on they are refused
+  with `TABLE_IS_READ_ONLY`, and the message says what holds back the log.
 )", 0, \
         {"27.1", 100000, 100000, "New setting"}) \
     DECLARE(Bool, allow_reduce_blocking_parts_task, true, R"(
@@ -3178,6 +3208,21 @@ contain none of them.
 `0` never writes these files to Keeper.
 )", 0, \
         {"27.1", 16384, 16384, "New setting"}) \
+    DECLARE(UInt64, shared_merge_tree_recovery_period_seconds, 0, R"(
+For `SharedMergeTree` only. If it is not `0` when a table is created, the table writes its state to the object storage at least this
+often, in seconds, so that it can be recovered if ClickHouse Keeper loses all of its data. The object storage has to support conditional
+writes (`If-None-Match`), otherwise the table is not created. Of two servers that write the same object at the same moment, only one may
+succeed. `CREATE` cannot find out whether a service guarantees this. AWS S3 was tested with many writers at the same time. Test any other
+service like this before you rely on it.
+
+A table keeps this property for its whole life: it cannot be turned on or off later. So a table that has to survive the loss of Keeper
+must be created with it.
+
+This is not finished. The state is written only once, when the table is created, and there is no statement yet that recovers a table.
+Parts and log entries that are not needed any more are never deleted, because the state in the object storage does not contain what
+came after them.
+)", 0, \
+        {"27.1", 0, 0, "New setting"}) \
     \
     /** Compress marks and primary key. */ \
     DECLARE(Bool, compress_marks, true, R"(

@@ -27,11 +27,6 @@ void checkType(std::string_view type)
     require(std::ranges::contains(types, type), "log type");
 }
 
-void checkMutationID(std::string_view id)
-{
-    require(id.size() == 10 && id.find_first_not_of("0123456789") == std::string_view::npos, "mutation id");
-}
-
 /// The cleaner uses just a removal to enumerate objects. A dependency on the
 /// same owner anywhere in this entry must give exactly the same inventory.
 void checkInventory(const LogEntry & entry)
@@ -409,5 +404,11 @@ template <> LogEntry parseRecord<LogEntry>(std::string_view text)
 template String serializeRecord<LogEntry>(const LogEntry &);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Attempt);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Job);
+
+bool hasDroppedParts(const LogEntry & entry)
+{
+    /// The second step of a deletion (`DROP DETACHED PARTITION`) and patch parts that nobody needs any more have no void range.
+    return entry.type == "replace" || (entry.type == "drop" && !entry.void_ranges.empty());
+}
 
 }
