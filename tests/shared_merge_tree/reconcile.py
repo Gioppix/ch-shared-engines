@@ -158,13 +158,20 @@ class KeeperSnapshot:
         except NoNodeError:
             return
         require(stat.ephemeralOwner == 0, f"wrong Keeper lifetime for {path}")
-        fields = record(lines(data), {"replica": 1}, optional={"finished": 1, "error": 1})
+        times, errors = ("finished", "swept"), ("error", "sweep error")
+        fields = record(lines(data), {"replica": 1}, optional=dict.fromkeys(times + errors, 1))
         require(fields["replica"], "no replica")
-        if "finished" in fields:
-            number(fields["finished"], 63)
-        if "error" in fields:
-            size = len(fields["error"].encode(errors="surrogateescape"))
-            require(0 < size <= 1000, f"error of {size} bytes")
+        require("swept" in fields or "sweep error" not in fields, "sweep error without a sweep")
+        for name in fields.keys() & set(times):
+            number(fields[name], 63)
+        for name in fields.keys() & set(errors):
+            size = len(fields[name].encode(errors="surrogateescape"))
+            require(0 < size <= 1000, f"{name} of {size} bytes")
+
+    def check_lifetime_of_lease(self, path):
+        """Without its content. Who deletes the objects of a dropped table has no epoch of it."""
+        stat = self.client.exists(path)
+        require(stat is None or stat.ephemeralOwner != 0, f"wrong Keeper lifetime for {path}")
 
     def created_after_update(self, path, other):
         created, _, _, _ = self.versions[path]
@@ -388,6 +395,9 @@ class Audit:
             for inc in self.k.children(path):
                 match(HEX, inc)
                 require(inc not in self.tables, f"duplicate incarnation {inc}")
+                if kind == "dropped_tables":
+                    names = self.k.cleaned_children(f"{path}/{inc}", lambda old, new: old ^ new <= {"cleaner"})
+                    require(set(names) <= {"cleaner"}, f"unexpected nodes {names} of dropped incarnation {inc}")
                 fields = self.k.fields(
                     f"{path}/{inc}",
                     dict.fromkeys(
@@ -1241,9 +1251,10 @@ class Audit:
             raise ValueError(reason)
         # The comparison above allows that a lease has come meanwhile.
         for inc, table in self.tables.items():
-            if inc in self.dropped:
-                continue
             self.errors.about = inc
+            if inc in self.dropped:
+                self.k.check_lifetime_of_lease(f"{self.k.root}/dropped_tables/{inc}/cleaner")
+                continue
             if (holder := self.k.lease(f"{table}/cleaner")) is not None:
                 require(holder in self.epochs[inc], f"unknown cleaner {holder} of {table}")
             try:

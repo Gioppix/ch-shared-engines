@@ -113,6 +113,8 @@ namespace DB
     PAUSEABLE_ONCE(smt_drop_partition_pause_before_commit) \
     REGULAR(smt_drop_partition_in_small_chunks) \
     REGULAR(smt_slow_deletion_of_objects) \
+    PAUSEABLE_ONCE(smt_sweep_pause_after_list) \
+    PAUSEABLE_ONCE(smt_sweep_pause_before_delete) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
     ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \
@@ -593,6 +595,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_mutation_pause_before_commit) \
     REGULAR(smt_forget_done_mutations_early) \
     PAUSEABLE_ONCE(smt_snapshot_pause_after_parts) \
+    PAUSEABLE_ONCE(smt_merge_predicate_pause_before_log) \
     REGULAR(smt_merge_resolve_fail) \
     REGULAR(smt_merge_memory_limit) \
     REGULAR(smt_merge_lose_rows) \
