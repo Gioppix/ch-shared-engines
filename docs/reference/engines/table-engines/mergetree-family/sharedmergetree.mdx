@@ -71,7 +71,7 @@ ALTER TABLE events REPLACE PARTITION 202612 FROM events_old;
 
 `ATTACH PARTITION ... FROM` adds a copy of the partition, `REPLACE PARTITION` also removes what was in the partition before. All rows appear, and the old ones go, at the same moment. `REPLACE PARTITION` takes the source as it is when the statement begins, and removes everything that is in the partition of the target when it is committed. So do not write into this partition of the target, and do not move rows from the source to it, while a `REPLACE PARTITION` is running. Both tables need the same structure, partition key, sorting key and TTL. A copied part keeps the times at which its rows expire, so with another TTL the table would delete rows too early. A partition can have at most 1,000 parts. If it has more, merge them first with `OPTIMIZE TABLE ... PARTITION`.
 
-If `ATTACH PARTITION ... FROM` ends with `UNKNOWN_STATUS_OF_TRANSACTION`, the rows can be in the table already, and to repeat the statement would add them again. Wait until `unresolved_attempts` in `system.shared_merge_tree_epochs` is 0 for this table, and then look at the partition. `REPLACE PARTITION` can be repeated at once.
+If `ATTACH PARTITION ... FROM` ends with `UNKNOWN_STATUS_OF_TRANSACTION`, the rows can be in the table already, and to repeat the statement would add them again. On the server that ran the statement, wait until `unresolved_attempts` in `system.shared_merge_tree_epochs` is 0 for this table, and then look at the partition. The other servers show `NULL` there. `REPLACE PARTITION` can be repeated at once.
 
 The data is copied, so it takes time and is stored twice for a while. If both tables are in the same object storage, it makes the copy itself, and the data does not go through the server.
 
