@@ -41,6 +41,7 @@ from records import (
     read_retired,
     read_start,
     read_state,
+    read_delta,
     record,
     require,
     siphash128,
@@ -350,6 +351,7 @@ class Audit:
         # The tables with the feature `recovery`, and what their first state has to contain.
         self.recovery = {}
         self.recovery_objects = defaultdict(dict)
+        self.log_texts = defaultdict(dict)
         self.insert_tokens = {}
         self.errors = Findings()
         self.inventory = None
@@ -570,27 +572,43 @@ class Audit:
         fields = self.k.fields(path, {"generation": 1, "state": 1, "position": 1}, {"id": 1})
         if not features:
             require(
-                fields == {"generation": "0", "state": "off", "position": "0"}, f"unsupported recovery mode {table}"
+                fields == {"generation": "0", "state": "off", "position": "0"},
+                f"unsupported recovery mode {table}",
             )
             return
-        # Deltas are not written yet, so the state after entry zero is the only one.
+        # It cannot be turned off and on again yet.
         require(
-            fields["state"] in {"starting", "on"} and (fields["generation"], fields["position"]) == ("1", "0"),
+            fields["state"] in {"starting", "on"} and fields["generation"] == "1",
             f"unsupported recovery mode {table}",
         )
         require("id" in fields, f"missing id in {path}")
-        (creator,) = match(rf"({HEX})-f0", fields["id"])
-        require(self.k.missing(f"{table}/replaced"), f"unsupported replaced table {table}")
-        if creator not in closed or (0 in entries and entries[0].epoch != creator):
-            self.errors.append(f"recovery of {table} starts with {fields['id']}, which has not created it")
+        position = number(fields["position"], 63)
+        if not position:
+            (creator,) = match(rf"({HEX})-f0", fields["id"])
+            if creator not in closed or (0 in entries and entries[0].epoch != creator):
+                self.errors.append(f"recovery of {table} starts with {fields['id']}, which has not created it")
         # Nobody joins before the first state counts. Otherwise a commit could be lost that was confirmed.
-        if fields["state"] == "starting" and (registered or closed != {creator} or set(entries) != {0}):
+        if fields["state"] == "starting" and (registered or len(closed) != 1 or set(entries) != {0}):
             self.errors.append(f"epochs or commits before recovery is on in {table}")
+        late = set()
+        is_replaced = not self.k.missing(f"{table}/replaced")
+        if is_replaced:
+            replaced = self.k.fields(f"{table}/replaced", {"generation": 1})
+            require(replaced["generation"] == fields["generation"], f"wrong generation in {table}/replaced")
+            stopped = self.k.creation_id(f"{table}/replaced")
+            late = {seq for seq in entries if self.k.creation_id(f"{table}/log/log-{seq:010d}") > stopped}
+            # A replica can still join, so that queries work, and closes its earlier epoch.
+            for seq in sorted(late):
+                if entries[seq].closed is None:
+                    self.errors.append(f"commit {seq} after {table} was replaced")
         self.recovery[inc] = {
             "state": fields["state"],
-            "position": number(fields["position"], 63),
+            "position": position,
             "id": fields["id"],
-            "creator": creator,
+            "entries": entries,
+            "closed": closed,
+            "late": late,
+            "replaced": is_replaced,
             "metadata": self.k.get(f"{table}/metadata").decode(errors="surrogateescape"),
             "columns": self.k.get(f"{table}/columns").decode(errors="surrogateescape"),
         }
@@ -606,7 +624,8 @@ class Audit:
         finished = defaultdict(int)
         for seq, name in sorted((sequence(name, "log"), name) for name in names):
             path = f"{table}/log/{name}"
-            entry = read_log(self.k.get(path), seq)
+            self.log_texts[inc][seq] = self.k.get(path)
+            entry = read_log(self.log_texts[inc][seq], seq)
             if entry.epoch not in self.epochs[inc]:
                 self.errors.append(f"unknown log author {entry.epoch} in {path}")
             elif entry.epoch in closed_in_log:
@@ -801,7 +820,9 @@ class Audit:
         self.identity(inc, marker)
         layout = self.k.fields(f"{table}/format", {"layout version": 1}, repeated={"feature": 1})
         features = [name for (name,) in layout["feature"]]
-        require(layout["layout version"] == "1" and features in ([], ["recovery"]), f"unsupported table format {table}")
+        require(
+            layout["layout version"] == "1" and features in ([], ["recovery"]), f"unsupported table format {table}"
+        )
         cleaning = self.k.fields(f"{table}/cleaning", {}, repeated={"uid": 1})
         for (uid,) in cleaning["uid"]:
             match(UID, uid)
@@ -970,7 +991,9 @@ class Audit:
         if re.fullmatch(rf"scratch-{HEX}", name):
             # It decides nothing. It stays if the process ends while it proves that conditions are respected.
             print(f"pending {path}")
-        elif re.fullmatch(rf"start-0{{9}}1|first-0{{9}}1-0{{20}}-{HEX}", name):
+        elif re.fullmatch(
+            rf"(?:start|generation)-0{{9}}1|first-0{{9}}1-0{{20}}-{HEX}|delta-0{{9}}1-[0-9]{{20}}", name
+        ):
             self.recovery_objects[inc][name] = path
         else:
             return False
@@ -983,6 +1006,17 @@ class Audit:
             self.errors.about = inc
             table = self.recovery.get(inc)
             objects = dict(self.recovery_objects[inc])
+            deltas = {
+                number(name[-20:].lstrip("0") or "0", 63): name for name in objects if name.startswith("delta-")
+            }
+            deltas = {start: objects.pop(name) for start, name in deltas.items()}
+            decision = objects.pop("generation-0000000001", None)
+            if decision:
+                how = record(lines(self.bucket.read(decision)), {"decision": 1})["decision"]
+                require(how == "closed", f"unsupported decision {how} in {decision}")
+                print(f"closed generation {decision}")
+            elif table and table["replaced"]:
+                self.errors.append(f"{inc} was replaced, but its generation is not closed")
             start = objects.pop("start-0000000001", None)
             first = read_start(self.bucket.read(start)) if start else None
             if first and first not in objects:
@@ -992,23 +1026,102 @@ class Audit:
             # Two servers can turn recovery on at the same time. The state of the slower one never counts, and it stays.
             for path in objects.values():
                 self.check_first_state(inc, table, path)
+            if first in objects:
+                state = read_state(self.bucket.read(objects[first]))
+                self.check_chain(inc, table, state["id"], deltas)
+
+    def check_chain(self, inc, table, last_id, deltas):
+        """Each delta goes on where the one before has ended, and it has the same entries as the log, byte by byte."""
+        ids = {0: last_id}
+        ends = [0]
+        chain = {}
+        while (path := deltas.pop(ends[-1], None)) is not None:
+            from_id, texts = read_delta(self.bucket.read(path))
+            require(min(texts) == ends[-1] + 1, f"{path} begins with entry {min(texts)}")
+            if from_id != ids[ends[-1]]:
+                self.errors.append(f"{path} follows {from_id}, but the chain has {ids[ends[-1]]} there")
+            for seq, text in texts.items():
+                chain[seq] = read_log(text, seq)
+                ids[seq] = chain[seq].id
+                if table and text != self.log_texts[inc].get(seq, text):
+                    self.errors.append(f"entry {seq} of {path} is not the one in the log")
+            ends.append(max(texts))
+        for path in deltas.values():
+            self.errors.append(f"{path} is not in the chain, which ends at {ends[-1]}")
+        if not table:
+            return
+        # A writer can stop after its delta. The next one goes on from there, so there is never a second one.
+        position = table["position"]
+        if position not in ends[-2:]:
+            self.errors.append(f"recovery of {inc} is at {position}, but its chain has the ends {ends[-2:]}")
+        elif table["id"] != ids[position]:
+            self.errors.append(f"recovery of {inc} is at {table['id']}, but its chain has {ids[position]} there")
+        if lost := [seq for seq in chain if seq > position and seq not in table["entries"]]:
+            self.errors.append(f"entries {lost} of {inc} are in a delta, but not in the log")
+        if late := sorted(table["late"] & chain.keys()):
+            self.errors.append(f"entries {late} of {inc} are in a delta, but were committed after it was replaced")
+        self.check_fold(inc, table, chain)
+
+    def check_fold(self, inc, table, chain):
+        """What a recovery would restore, continued by the rest of the log, has to be what Keeper has."""
+        entries = {**table["entries"], **chain}
+        entries.pop(0, None)
+        if sorted(entries) != list(range(1, len(entries) + 1)):
+            # Found as a gap in the log already.
+            return
+        state = {}
+        closed = set()
+        for seq, entry in sorted(entries.items()):
+            for part in entry.removals:
+                kind, _ = state.pop(part.uid, (None, None))
+                if kind != ("detached" if part.uid in entry.from_detached else "parts"):
+                    self.errors.append(
+                        f"entry {seq} removes {part.uid}, which the chain of {inc} does not have there"
+                    )
+            for kind, group in (("parts", entry.additions), ("detached", entry.detached)):
+                state |= {part.uid: (kind, part) for part in group}
+            closed |= {entry.closed} - {None}
+        found = {
+            uid: (kind, part)
+            for uid, (owner, kind, part) in self.parts.items()
+            if owner == inc and kind in ("parts", "detached")
+        }
+        for uid in sorted(state.keys() | found.keys()):
+            if state.get(uid) != found.get(uid):
+                where = (
+                    "only in Keeper"
+                    if uid not in state
+                    else "missing in Keeper"
+                    if uid not in found
+                    else "different"
+                )
+                self.errors.append(f"{uid} of {inc} is {where}, compared with the chain of its recovery")
+        if missing := sorted(closed - table["closed"]):
+            self.errors.append(f"epochs {missing} of {inc} are closed only in the chain of its recovery")
 
     def check_first_state(self, inc, table, path):
         fields = dict(read_state(self.bucket.read(path)))
         (creator,) = match(rf"({HEX})-f0", fields["id"])
         del fields["token window"]
+        if table and creator not in table["closed"]:
+            self.errors.append(f"{path} begins with {fields['id']}, which has not created the table")
         schema = {key: table[key] if table else fields[key] for key in ("metadata", "columns")}
         expected = schema | {
             "incarnation": inc,
             "generation": "1",
             "position": "0",
-            "id": table["id"] if table else fields["id"],
+            "id": table["id"] if table and not table["position"] else fields["id"],
             "metadata version": "0",
             "next": "0",
             "epoch": [[creator, "closed", "0"]],
         }
-        expected |= {key: [] for key in ("mutation", "partition", "segment", "part", "detached", "token", "committed")}
-        fields = {key: [list(row) for row in value] if isinstance(value, list) else value for key, value in fields.items()}
+        expected |= {
+            key: [] for key in ("mutation", "partition", "segment", "part", "detached", "token", "committed")
+        }
+        fields = {
+            key: [list(row) for row in value] if isinstance(value, list) else value
+            for key, value in fields.items()
+        }
         for key in sorted(expected.keys() | fields.keys()):
             if fields.get(key, []) != expected.get(key, []):
                 self.errors.append(f"wrong {key} in the first state {path}")
@@ -1182,7 +1295,9 @@ class Audit:
             if path.startswith(self.prefix):
                 if re.fullmatch(rf"recovery/{HEX}/table", key):
                     continue
-                recovery = re.fullmatch(rf"recovery/({HEX})/((?:start-|first-|scratch-).+)", key)
+                recovery = re.fullmatch(
+                    rf"recovery/({HEX})/((?:start-|first-|scratch-|delta-|generation-).+)", key
+                )
                 if recovery and self.add_recovery_object(*recovery.groups(), path):
                     continue
                 # Count even an unexpected object below an incarnation.
