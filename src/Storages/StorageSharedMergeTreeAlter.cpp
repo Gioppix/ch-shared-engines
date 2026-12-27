@@ -274,9 +274,18 @@ void StorageSharedMergeTree::alterSchema(
         /// column back, or added a new one with the name of the one that was dropped. A mutation that is done stays done, and the commit
         /// checks that no other `ALTER` has come first.
         waitForMutationsOfAlters(std::chrono::milliseconds(query_settings[Setting::lock_acquire_timeout].totalMilliseconds()), check_cancelled);
+        /// The interpreter has done it too, but with the mutations that this replica knew then. An `UPDATE` that reads a column would never
+        /// end after the column was dropped or renamed.
+        auto check_mutations = [&]
+        {
+            const auto unfinished = getUnfinishedMutationCommands();
+            for (const auto & command : schema_commands)
+                checkDropOrRenameCommandDoesntAffectInProgressMutations(command, unfinished, query_context);
+            checkAlterDoesntReorderInProgressMutationReads(schema_commands, unfinished, *old_metadata, change.metadata, query_context);
+        };
         if (mutation.commands.empty())
         {
-            entry = commitAlter(joined, schema, check_cancelled);
+            entry = commitAlter(joined, schema, check_mutations, check_cancelled);
         }
         else
         {
@@ -291,7 +300,7 @@ void StorageSharedMergeTree::alterSchema(
             mutation.source_replica = session->getIdentity().replica;
             mutation.alter_version = schema.version;
             resolvePartitionIdsOfScopedCommands(mutation.commands, query_context);
-            entry = commitMutation(mutation, &schema, query_context, check_cancelled);
+            entry = commitMutation(mutation, &schema, check_mutations, query_context, check_cancelled);
         }
     }
 
@@ -328,56 +337,72 @@ void StorageSharedMergeTree::alterSchema(
 }
 
 Int64 StorageSharedMergeTree::commitAlter(
-    const SharedMergeTreeSession::JoinedPtr & joined, const Schema & schema, const CheckCancelled & check_cancelled)
+    const SharedMergeTreeSession::JoinedPtr & joined, const Schema & schema, const CheckMutations & check_mutations,
+    const CheckCancelled & check_cancelled)
 {
-    const auto fence = session->makeFence(*joined);
-    LogEntry entry;
-    entry.type = "alter";
-    entry.epoch = joined->epoch.epoch;
-    entry.id = fence.toString();
-    entry.replica = session->getIdentity().replica;
-    entry.created = time(nullptr);
-    entry.metadata = schema.metadata;
-    entry.columns = schema.columns;
-    entry.metadata_version = schema.version;
-    entry.resolved = joined->attempts->getResolved();
-
-    const auto & table = *joined->table;
-    const auto commit = table.createAttempt(std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper), joined->epoch, fence, entry.type);
-    FailPointInjection::pauseFailPoint(FailPoints::smt_alter_pause_before_commit);
-    const auto result = commit->send(entry, updater->pinFloor(), {
-        zkutil::makeSetRequest(table.metadataPath(), schema.metadata, schema.version - 1),
-        zkutil::makeSetRequest(table.columnsPath(), schema.columns, -1)});
-
-    auto finish = [&](Int64 sequence)
+    while (true)
     {
-        updater->acknowledge(sequence, entry.id);
-        LOG_INFO(log, "Altered the table to the metadata version {} with the log entry {}", schema.version, sequence);
-        return sequence;
-    };
+        check_cancelled();
+        const auto & table = *joined->table;
+        const auto view = table.readMutations(*joined->keeper);
+        /// The replica knows all mutations of `view` after this. With a newer one, the commit is refused.
+        updater->waitForHead(joined, check_cancelled);
+        check_mutations();
 
-    if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
-        return finish(committed->sequence);
+        const auto fence = session->makeFence(*joined);
+        LogEntry entry;
+        entry.type = "alter";
+        entry.epoch = joined->epoch.epoch;
+        entry.id = fence.toString();
+        entry.replica = session->getIdentity().replica;
+        entry.created = time(nullptr);
+        entry.metadata = schema.metadata;
+        entry.columns = schema.columns;
+        entry.metadata_version = schema.version;
+        entry.resolved = joined->attempts->getResolved();
 
-    if (const auto * refused = std::get_if<SharedMergeTreeKeeper::Refused>(&result))
-    {
-        if (refused->extra_index == 0 && refused->code == Coordination::Error::ZBADVERSION)
-            throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER, "Another ALTER of the table was faster. Repeat the query");
-        if (refused->reason == SharedMergeTreeKeeper::Refused::Reason::Epoch)
+        const auto commit = table.createAttempt(std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper), joined->epoch, fence, entry.type);
+        FailPointInjection::pauseFailPoint(FailPoints::smt_alter_pause_before_commit);
+        const auto result = commit->send(entry, updater->pinFloor(), {
+            zkutil::makeSetRequest(table.metadataPath(), schema.metadata, schema.version - 1),
+            zkutil::makeSetRequest(table.columnsPath(), schema.columns, -1),
+            zkutil::makeCheckRequest(table.mutationsPath(), view.version)});
+
+        auto finish = [&](Int64 sequence)
         {
-            updater->handleClosedEpoch(*joined);
-            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-                "The table was not altered, because the replica has lost its epoch {}", joined->epoch.epoch);
-        }
-        throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The table was not altered, because Keeper has refused it at the path {}: {}",
-            refused->path, Coordination::errorMessage(refused->code));
-    }
+            updater->acknowledge(sequence, entry.id);
+            LOG_INFO(log, "Altered the table to the metadata version {} with the log entry {}", schema.version, sequence);
+            return sequence;
+        };
 
-    const auto & error = std::get<SharedMergeTreeKeeper::Unknown>(result).error;
-    if (const auto sequence = waitForOutcome(*joined, entry.type, error, [&](auto & keeper) { return commit->resolve(keeper); }, check_cancelled))
-        return finish(*sequence);
-    throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The table was not altered, because the request to Keeper has failed: {}",
-        getExceptionMessage(error, /*with_stacktrace=*/ false));
+        if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
+            return finish(committed->sequence);
+
+        if (const auto * refused = std::get_if<SharedMergeTreeKeeper::Refused>(&result))
+        {
+            if (refused->extra_index == 0 && refused->code == Coordination::Error::ZBADVERSION)
+                throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER, "Another ALTER of the table was faster. Repeat the query");
+            if (refused->extra_index == 2 && refused->code == Coordination::Error::ZBADVERSION)
+            {
+                LOG_DEBUG(log, "There is a new mutation, checking the ALTER again");
+                continue;
+            }
+            if (refused->reason == SharedMergeTreeKeeper::Refused::Reason::Epoch)
+            {
+                updater->handleClosedEpoch(*joined);
+                throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                    "The table was not altered, because the replica has lost its epoch {}", joined->epoch.epoch);
+            }
+            throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The table was not altered, because Keeper has refused it at the path {}: {}",
+                refused->path, Coordination::errorMessage(refused->code));
+        }
+
+        const auto & error = std::get<SharedMergeTreeKeeper::Unknown>(result).error;
+        if (const auto sequence = waitForOutcome(*joined, entry.type, error, [&](auto & keeper) { return commit->resolve(keeper); }, check_cancelled))
+            return finish(*sequence);
+        throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The table was not altered, because the request to Keeper has failed: {}",
+            getExceptionMessage(error, /*with_stacktrace=*/ false));
+    }
 }
 
 std::optional<Int64> StorageSharedMergeTree::waitForOutcome(

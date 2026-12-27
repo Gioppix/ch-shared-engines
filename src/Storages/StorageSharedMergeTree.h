@@ -185,8 +185,12 @@ private:
     /// Settings and comments belong to this server only.
     void alterLocally(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder);
     void alterSchema(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard);
+    /// Throws if an unfinished mutation, as this replica knows them, needs something that the `ALTER` changes.
+    using CheckMutations = std::function<void()>;
     /// Commits the entry and returns its number.
-    Int64 commitAlter(const SharedMergeTreeSession::JoinedPtr & joined, const Schema & schema, const CheckCancelled & check_cancelled);
+    Int64 commitAlter(
+        const SharedMergeTreeSession::JoinedPtr & joined, const Schema & schema, const CheckMutations & check_mutations,
+        const CheckCancelled & check_cancelled);
     /// For a statement that commits an entry without a part, after its reply was lost. Returns the number of the entry, or nothing if
     /// it is proven that it was not committed. Throws if nobody can find it out any more.
     using ResolveCommit = std::function<std::optional<Int64>(zkutil::ZooKeeper & keeper)>;
@@ -219,9 +223,10 @@ private:
     Strings getPartitionsToMutate(
         const SharedMergeTreeKeeper::MutationsView & view, const MutationCommands & commands, const ContextPtr & query_context) const;
     /// Commits the mutation and returns the number of its log entry. With `schema`, it is the mutation of an `ALTER`, and the same entry
-    /// changes the structure.
+    /// changes the structure. `check_mutations` is needed only then.
     Int64 commitMutation(
-        ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, const ContextPtr & query_context, const CheckCancelled & check_cancelled);
+        ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, const CheckMutations & check_mutations,
+        const ContextPtr & query_context, const CheckCancelled & check_cancelled);
     /// For `mutations_sync`. Throws if the mutation was killed, or if a part of it has failed on this server.
     void waitForDoneMutation(const String & id, UInt64 mutations_sync, const CheckCancelled & check_cancelled);
     /// Until the parts have the current structure. Throws if that takes longer than `timeout`.

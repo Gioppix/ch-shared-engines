@@ -21,7 +21,7 @@ function sql()
 
 function disable_failpoints()
 {
-    for name in smt_mutation_pause_before_commit smt_insert_pause_before_commit; do
+    for name in smt_mutation_pause_before_commit smt_insert_pause_before_commit smt_alter_pause_before_commit; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
     rm -f "$out"
@@ -127,6 +127,28 @@ for statement in "ALTER TABLE race2 UPDATE a = a + 1 WHERE 1" "ALTER TABLE race2
     show race "groupArray((k, a)), toTypeName(any(a))"
     sql "ALTER TABLE race1 MODIFY COLUMN a UInt64"
 done
+
+echo "-- an UPDATE that reads the column comes in between"
+create upd "k UInt64, a UInt64, b UInt64, c UInt64 ALIAS k" "min_bytes_for_wide_part = 0"
+sql "INSERT INTO upd1 VALUES (1, 10, 0)"
+sql "SYSTEM STOP MERGES upd1; SYSTEM STOP MERGES upd2"
+# $1 is the failpoint, $2 the ALTER, $3 the expression of the UPDATE.
+function alter_and_update()
+{
+    sql "SYSTEM ENABLE FAILPOINT $1"
+    sql "ALTER TABLE upd1 $2" > "$out" &
+    sql "SYSTEM WAIT FAILPOINT $1 PAUSE"
+    sync=0 sql "ALTER TABLE upd2 UPDATE b = $3 WHERE 1"
+    sql "SYSTEM DISABLE FAILPOINT $1"
+    wait
+    grep -oE -m1 "Cannot [a-z]+ column [a-z] because it's affected by mutation with ID '[0-9]+'" "$out" || cat "$out"
+}
+alter_and_update smt_mutation_pause_before_commit "RENAME COLUMN a TO x" "a + 1"
+# An `ALIAS` is in no part, so this ALTER has no mutation.
+alter_and_update smt_alter_pause_before_commit "DROP COLUMN c" "b + c"
+sql "SYSTEM START MERGES upd1; SYSTEM START MERGES upd2"
+sql "ALTER TABLE upd1 UPDATE b = b + 1 WHERE 1"
+show upd "k, a, b, c"
 
 echo "-- a type that needs no rewrite, with an index over the column"
 create types "k UInt64, n UInt64, v Variant(UInt64, String), INDEX in n TYPE minmax GRANULARITY 1, INDEX iv v TYPE set(0) GRANULARITY 1" "min_bytes_for_wide_part = 0"

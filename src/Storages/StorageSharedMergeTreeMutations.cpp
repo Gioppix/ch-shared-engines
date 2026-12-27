@@ -119,7 +119,8 @@ Strings StorageSharedMergeTree::getPartitionsToMutate(
 }
 
 Int64 StorageSharedMergeTree::commitMutation(
-    ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, const ContextPtr & query_context, const CheckCancelled & check_cancelled)
+    ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, const CheckMutations & check_mutations,
+    const ContextPtr & query_context, const CheckCancelled & check_cancelled)
 {
     /// The interpreter has checked the commands against this one.
     const auto checked_metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ false);
@@ -143,6 +144,12 @@ Int64 StorageSharedMergeTree::commitMutation(
         }
 
         const auto view = table.readMutations(*joined->keeper);
+        if (schema)
+        {
+            /// The replica knows all mutations of `view` after this. With a newer one, the commit is refused.
+            updater->waitForHead(joined, check_cancelled);
+            check_mutations();
+        }
         const auto partitions = getPartitionsToMutate(view, mutation.commands, query_context);
         const auto fence = session->makeFence(*joined);
         const auto commit = table.allocateMutation(
@@ -236,7 +243,7 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
     /// So every replica, and every retry here, understands the same partitions.
     resolvePartitionIdsOfScopedCommands(mutation.commands, query_context);
 
-    const auto entry = commitMutation(mutation, /*schema=*/ nullptr, query_context, check_cancelled);
+    const auto entry = commitMutation(mutation, /*schema=*/ nullptr, /*check_mutations=*/ {}, query_context, check_cancelled);
     updater->waitForEntry(entry, check_cancelled);
     waitForDoneMutation(mutation.znode_name, query_context->getSettingsRef()[Setting::mutations_sync], check_cancelled);
 }
