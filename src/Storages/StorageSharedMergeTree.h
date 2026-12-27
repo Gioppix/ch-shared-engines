@@ -320,6 +320,10 @@ private:
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
+    /// The bounds of the TTL come with a copied part, and merges delete rows by them.
+    static void checkHasSameTTL(
+        const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
+        const String & command);
     /// Copies of parts of another table, or of this one, that only wait for their block numbers.
     struct CopiedPart;
     using CopiedParts = VectorWithMemoryTracking<CopiedPart>;
