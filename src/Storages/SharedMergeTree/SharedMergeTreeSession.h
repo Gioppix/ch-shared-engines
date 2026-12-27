@@ -25,6 +25,7 @@ using ZooKeeperPtr = std::shared_ptr<ZooKeeper>;
 namespace DB
 {
 
+class SharedMergeTreeRecoveryObjects;
 struct StorageID;
 struct ZooKeeperRetriesInfo;
 
@@ -65,6 +66,10 @@ public:
         UInt64 shards = 0;
         String metadata;
         String columns;
+        /// The table can be recovered without Keeper, see `RECOVERY.md`.
+        bool has_recovery = false;
+        /// How many deduplication tokens a partition keeps. The recovery state contains it.
+        UInt64 token_window = 0;
         /// Object storage has no transaction with Keeper, so this is called before the table is created there.
         std::function<void(const SharedMergeTree::TableObject &)> write_table_object;
         /// Called only if Keeper has never created a table with this object, so nothing can refer to it.
@@ -86,6 +91,8 @@ public:
     {
         /// Throws if the definition or the disk of this server does not fit the table.
         std::function<void(const SharedMergeTreeKeeper::OpenResult &)> check_table;
+        /// For a table with the feature `recovery`.
+        std::function<SharedMergeTreeRecoveryObjects(const String & incarnation)> get_recovery_objects;
         /// Reads the parts in the new epoch. Returns the number of the last entry of the log that they contain.
         std::function<Int64(const Joined &)> load;
         /// The parts that were loaded become the parts of the table. Called before anybody else gets the new epoch.
@@ -208,6 +215,9 @@ private:
 
     using OpenResult = SharedMergeTreeKeeper::OpenResult;
     using JoinMode = SharedMergeTreeKeeper::JoinMode;
+
+    /// Writes the first state of a new table to the object storage, and turns recovery on.
+    void startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened) const;
 
     zkutil::ZooKeeperPtr getKeeper() const;
     OpenResult open(zkutil::ZooKeeper & keeper) const;
