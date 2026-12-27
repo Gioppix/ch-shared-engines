@@ -183,6 +183,25 @@ class KeeperSnapshot:
         stat = self.client.exists(path)
         require(stat is None or stat.ephemeralOwner != 0, f"wrong Keeper lifetime for {path}")
 
+    def lightweight_updates(self, path):
+        """Check the locks of lightweight updates. The first one creates the parents, and locks come and go at any time."""
+        running = f"{path}/in_progress"
+        for parent in (path, running):
+            stat = self.client.exists(parent)
+            if stat is None and parent == path:
+                return
+            require(stat is not None, f"missing {parent}")
+            require(stat.ephemeralOwner == 0, f"wrong Keeper lifetime for {parent}")
+        names = set(self.client.get_children(path)) - {"in_progress", "lock"}
+        require(not names, f"unexpected nodes {sorted(names)}")
+        locks = [f"{path}/lock"]
+        for name in self.client.get_children(running):
+            sequence(name, "update")
+            locks.append(f"{running}/{name}")
+        for lock in locks:
+            stat = self.client.exists(lock)
+            require(stat is None or stat.ephemeralOwner != 0, f"wrong Keeper lifetime for {lock}")
+
     def created_after_update(self, path, other):
         created, _, _, _ = self.versions[path]
         _, updated, _, _ = self.versions[other]
@@ -388,7 +407,10 @@ class Audit:
         # These names let `ReplicatedMergeTree` mistake the directory for its own table.
         names = (
             self.k.cleaned_children(
-                path, lambda old, new: old - new <= {"cleaner"} and new - old <= {"cleaner", "last_cleaning"}
+                path,
+                lambda old, new: (
+                    old - new <= {"cleaner"} and new - old <= {"cleaner", "last_cleaning", "lightweight_updates"}
+                ),
             )
             if inc
             else self.k.children(path)
@@ -619,6 +641,8 @@ class Audit:
             for seq in sorted(late):
                 if entries[seq].closed is None:
                     self.errors.append(f"commit {seq} after {table} was replaced")
+        mutations = f"{table}/mutations"
+        numbers = self.k.fields(mutations, {"next": 1}, optional={"altered": 1})
         self.recovery[inc] = {
             "state": fields["state"],
             "position": position,
@@ -629,6 +653,13 @@ class Audit:
             "replaced": is_replaced,
             "metadata": self.k.get(f"{table}/metadata").decode(errors="surrogateescape"),
             "columns": self.k.get(f"{table}/columns").decode(errors="surrogateescape"),
+            "metadata version": self.k.data_versions[f"{table}/metadata"],
+            "mutations": {
+                name: self.k.get(f"{mutations}/{name}").decode(errors="surrogateescape")
+                for name in self.k.children(mutations)
+            },
+            "next": number(numbers["next"]),
+            "altered": number(numbers.get("altered", "0")),
         }
         for entry in entries.values():
             for part in entry.additions:
@@ -1234,7 +1265,7 @@ class Audit:
         if sorted(entries) != list(range(beginning + 1, beginning + len(entries) + 1)):
             # Found as a gap in the log already.
             return
-        state, closed, schema = self.fold(inc, base, parts, entries)
+        state, closed, schema, mutations = self.fold(inc, base, parts, entries)
         found = {
             uid: (kind, part)
             for uid, (owner, kind, part) in self.parts.items()
@@ -1250,19 +1281,32 @@ class Audit:
                     else "different"
                 )
                 self.errors.append(f"{uid} of {inc} is {where}, compared with the chain of its recovery")
-        for key, value in zip(("metadata", "columns"), schema):
+        for key, value in {**schema, **mutations}.items():
             if value != table[key]:
                 self.errors.append(f"other {key} of {inc} in Keeper than in the chain of its recovery")
         if missing := sorted(closed - table["closed"]):
             self.errors.append(f"epochs {missing} of {inc} are closed only in the chain of its recovery")
 
     def fold(self, inc, base, parts, entries):
-        """The parts with their kinds, the closed epochs and the schema after these entries."""
+        """The parts with their kinds, the closed epochs, the schema and the mutations after these entries."""
         state = dict(parts)
         closed = {epoch for epoch, is_closed, _ in base["epoch"] if is_closed == "closed"}
-        schema = (base["metadata"], base["columns"])
+        keys = "metadata", "columns", "metadata version"
+        schema = {key: base[key] for key in keys} | {"metadata version": number(base["metadata version"])}
+        pending = {mutation: text for mutation, text in base["mutation"]}
+        mutations = {"mutations": pending, "next": number(base["next"]), "altered": number(base.get("altered", "0"))}
         for seq, entry in sorted(entries.items()):
-            schema = entry.schema or schema
+            if entry.schema:
+                schema = dict(zip(keys, entry.schema, strict=True))
+            if entry.mutation:
+                name, text = entry.mutation
+                pending[name] = text
+                mutations["next"] = number(name.lstrip("0") or "0") + 1
+                if entry.schema:
+                    mutations["altered"] = schema["metadata version"]
+            for name in entry.forgotten:
+                if pending.pop(name, None) is None:
+                    self.errors.append(f"entry {seq} removes the mutation {name}, which the chain of {inc} does not have")
             for part in entry.removals:
                 kind, _ = state.pop(part.uid, (None, None))
                 if kind != ("detached" if part.uid in entry.from_detached else "parts"):
@@ -1272,11 +1316,11 @@ class Audit:
             for kind, group in (("parts", entry.additions), ("detached", entry.detached)):
                 state |= {part.uid: (kind, part) for part in group}
             closed |= {entry.closed} - {None}
-        return state, closed, schema
+        return state, closed, schema, mutations
 
     def check_dropped_state(self, inc, base, parts, chain):
         """The chain describes the table at the moment of its drop. As long as its objects are kept, its rows can come back."""
-        state, _, _ = self.fold(inc, base, parts, chain)
+        state, *_ = self.fold(inc, base, parts, chain)
         for uid, (kind, part) in sorted(state.items()):
             # Blobs that it has borrowed from another table are only there as long as that table has them.
             needed = {uid: (part.count, part.size)}
@@ -1677,11 +1721,12 @@ class Audit:
                 continue
             if (holder := self.k.lease(f"{table}/cleaner")) is not None:
                 require(holder in self.epochs[inc], f"unknown cleaner {holder} of {table}")
-            try:
-                self.k.last_cleaning(f"{table}/last_cleaning")
-            except ValueError as error:
-                # Nothing is decided by this node, so everything else that was found stays true.
-                self.errors.append(f"invalid {table}/last_cleaning: {error}")
+            for name in ("last_cleaning", "lightweight_updates"):
+                try:
+                    getattr(self.k, name)(f"{table}/{name}")
+                except ValueError as error:
+                    # These nodes say nothing about parts and objects, so everything else that was found stays true.
+                    self.errors.append(f"invalid {table}/{name}: {error}")
         self.errors.about = None
         found = {without_age(finding) for finding in self.errors}
         for finding in self.kept.values():

@@ -84,6 +84,9 @@ using BackupEntries = std::vector<std::pair<String, std::shared_ptr<const IBacku
 class MergeTreeTransaction;
 using MergeTreeTransactionPtr = std::shared_ptr<MergeTreeTransaction>;
 
+class SharedMergeTreeMutations;
+using SharedMergeTreeMutationsPtr = std::shared_ptr<const SharedMergeTreeMutations>;
+
 class TemporaryDataOnDiskScope;
 using TemporaryDataOnDiskScopePtr = std::shared_ptr<TemporaryDataOnDiskScope>;
 struct TemporaryDataOnDiskSettings;
@@ -690,6 +693,9 @@ public:
             bool has_lightweight_delete_parts = false;
             /// `max_mutation_versions` are the block numbers that the query (a lightweight update) holds locked while it runs.
             bool max_mutation_versions_are_locked_by_query = false;
+            /// Only for `SharedMergeTree`, where another replica can remove a finished mutation at any time: the mutations from before the parts
+            /// of the snapshot were taken. Otherwise an old part could be read without a mutation that was finished and removed in between.
+            SharedMergeTreeMutationsPtr mutations_before_parts = nullptr;
         };
 
         static Int64 getMinPartDataVersionForPartition(const Params & params, const String & partition_id);
@@ -952,10 +958,12 @@ public:
     DataPartsVector getVisibleDataPartsVector(ContextPtr local_context) const;
     /// If using a shared lock (it guarantees no mutation has happened) and there is no transactions, we can return a shared copy of parts ranges
     std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr> getPossiblySharedVisibleDataPartsRanges(ContextPtr local_context) const;
-    /// The parts of a new storage snapshot. An engine that opens parts in the background waits here for those that are missing.
-    virtual std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr> getPartsForStorageSnapshot(ContextPtr local_context) const
+    /// The parts of a new storage snapshot. An engine that opens parts in the background waits here for those that are missing. The third
+    /// value is for `IMutationsSnapshot::Params::mutations_before_parts`.
+    virtual std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr, SharedMergeTreeMutationsPtr> getPartsForStorageSnapshot(ContextPtr local_context) const
     {
-        return getPossiblySharedVisibleDataPartsRanges(local_context);
+        auto [ranges, parts] = getPossiblySharedVisibleDataPartsRanges(local_context);
+        return {std::move(ranges), std::move(parts), nullptr};
     }
     /// Whereas if a unique lock is used, mutations could have happened, meaning shared part list *may* have been invalidated.
     DataPartsVector getVisibleDataPartsVectorUnlocked(ContextPtr local_context, const DataPartsLock & lock) const;
@@ -1635,6 +1643,21 @@ public:
 
     /// Whether the parts store the times of the last TTL merges, see the setting `persist_ttl_merge_times`.
     virtual bool persistsTTLMergeTimes(const MergeTreeSettings & settings) const;
+
+    /// Whether the bounds at which rows and values of the part expire were calculated with the TTLs in `metadata`. Otherwise nothing may be
+    /// deleted by them, and whoever applies a TTL calculates them again.
+    virtual bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & /*part*/, const StorageInMemoryMetadata & /*metadata*/) const { return true; }
+
+    /// Whether a mutation that a part with this name has not behind it gives another result if the TTLs of the table are applied first. Then
+    /// they have to wait: for example, the mutation can move the time at which a row expires.
+    virtual bool isTTLHeldBack(const MergeTreePartInfo & /*info*/, const StorageInMemoryMetadata & /*metadata*/) const { return false; }
+
+    /// Whether nothing that was calculated from other values of a column ever answers for it: projections, indexes, the numbers of default
+    /// values and the bounds of TTLs. So each merge and mutation calculates all of them again that depend on a column that it writes.
+    virtual bool keepsDerivedDataExact() const { return false; }
+
+    /// Otherwise a mutation always shares the files that stay the same with its source, whatever `always_use_copy_instead_of_hardlinks` says.
+    virtual bool supportsCopyInsteadOfHardlinks() const { return true; }
 
     String getRelativeDataPath() const { return relative_data_path; }
 

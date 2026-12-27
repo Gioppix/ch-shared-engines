@@ -13,6 +13,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <variant>
@@ -736,6 +737,8 @@ public:
             /// A token exists, a void one was replaced or removed meanwhile, or the void ranges of the partition have changed.
             /// This proves no duplicate. Call `readTokens` again.
             Token,
+            /// There is another mutation by now. Read `mutations` again, and take new block numbers after that.
+            Mutations,
             /// Another statement has taken rows out of the partition. Call `readPartitions` again.
             Partition,
             /// The table was recovered in another Keeper, and everything goes on there.
@@ -757,6 +760,7 @@ public:
 
     using CommitResult = std::variant<Committed, Refused, Unknown>;
     class Insert;
+    class Mutation;
 
     class Commit
     {
@@ -786,10 +790,14 @@ public:
         /// returning success. An unknown outcome keeps the floor pinned.
         /// Creates each token of the entry. One that is `Void` in `tokens` is replaced.
         /// Adds the void ranges of the entry to `partitions`, which needs each partition that has one.
+        /// The commit is refused with the reason `Metadata` if the table does not have `metadata_version`. Without it, an insert
+        /// checks the version of its part, and nothing else is checked. A higher version than the one of the part means that the
+        /// caller has looked at everything that has happened in between, which this function cannot know.
         /// A move is one multi for both tables, in the session of both. The fence of this commit alone decides its outcome.
         CommitResult send(
             const SharedMergeTree::LogEntry & entry, Floor floor_, const Coordination::Requests & extra = {},
-            const TokenView * tokens = nullptr, const PartitionViews * partitions = nullptr, MoveSource * move_source = nullptr);
+            const TokenView * tokens = nullptr, const PartitionViews * partitions = nullptr, std::optional<Int32> metadata_version = {},
+            MoveSource * move_source = nullptr);
 
         /// Only after an unknown send. Hand off this object, even on query
         /// cancellation. Returns the sequence if committed, nullopt if absent,
@@ -823,6 +831,7 @@ public:
     private:
         friend class SharedMergeTreeKeeper;
         friend class Insert;
+        friend class Mutation;
         enum class Kind
         {
             Block,
@@ -831,6 +840,7 @@ public:
             Replace,
             Job,
             Attempt,
+            Mutation,
         };
         enum class State
         {
@@ -878,7 +888,7 @@ public:
         String partition;
         String fence;
         Int64 block = 0;
-        /// Besides `fence`, which alone decides about the outcome. They are removed by the commit, too.
+        /// Besides `fence`, which alone decides about the outcome. They hold back merges, and are removed by the commit, too.
         Strings block_paths;
         VectorWithMemoryTracking<Int64> new_blocks;
         State state = State::Allocated;
@@ -915,6 +925,71 @@ public:
             const SharedMergeTreeKeeper & table, const JoinedEpoch & joined_, String partition_)
             : Commit(std::move(client_), std::move(session_), table, joined_, Kind::Block, std::move(partition_)) {}
     };
+
+    /// The lowest open block number of each partition that has one. The session has to be the one of a joined replica.
+    MapWithMemoryTracking<String, Int64> readFirstOpenBlocks(zkutil::ZooKeeper & keeper, const Strings & partitions) const;
+
+    /// What a mutation has to read **before** it takes its block numbers. Whatever changes after that makes `allocateMutation` or
+    /// the commit fail. So a mutation with a higher id has a higher number in every partition, and none appears below a known one.
+    struct MutationsView
+    {
+        SharedMergeTree::Mutations mutations;
+        Int32 version;
+        /// Without the partitions of patch parts, which no mutation changes.
+        Strings partitions;
+        Int64 partitions_czxid;
+        Int32 partitions_cversion;
+    };
+
+    MutationsView readMutations(zkutil::ZooKeeper & keeper) const;
+
+    /// A mutation before its commit, or an `ALTER` that needs one.
+    class Mutation : private Commit
+    {
+    public:
+        using Commit::resolve;
+        using Commit::mayBeCommitted;
+        using Commit::fencePath;
+        /// As in `ReplicatedMergeTreeMutationEntry`.
+        using BlockNumbers = std::map<String, Int64>;
+
+        /// The name of its node.
+        const String & mutationID() const
+        {
+            return mutation_id;
+        }
+
+        const BlockNumbers & blockNumbers() const
+        {
+            return numbers;
+        }
+
+        /// The entry contains the mutation with its id. If it is the one of an `ALTER`, this also replaces the structure of the table.
+        /// `metadata_version` is the version that the table has to have before.
+        /// An `ALTER` is also refused with the reason `Mutations` if there is a new partition. Its parts can have the old structure, and
+        /// without a number of the mutation there, nobody would ever convert them. For another mutation, a new partition comes later.
+        CommitResult send(const SharedMergeTree::LogEntry & entry, Floor floor_, Int32 metadata_version);
+
+    private:
+        friend class SharedMergeTreeKeeper;
+        Mutation(
+            std::shared_ptr<ZooKeeperWithFaultInjection> client_, std::shared_ptr<zkutil::ZooKeeper> session_,
+            const SharedMergeTreeKeeper & table, const JoinedEpoch & joined_)
+            : Commit(std::move(client_), std::move(session_), table, joined_, Kind::Mutation, {}) {}
+
+        String mutation_id;
+        BlockNumbers numbers;
+        SharedMergeTree::Mutations next;
+        Int32 version = 0;
+        /// That no partition was created after the view.
+        Coordination::RequestPtr partitions_check;
+    };
+
+    /// Takes a block number in each of `partitions`, which are some of `view`. Returns nullptr if there is another mutation or
+    /// another partition by now. Then read the view again, and select the partitions again.
+    std::unique_ptr<Mutation> allocateMutation(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const MutationsView & view,
+        const Strings & partitions, const SharedMergeTree::AttemptID & fence) const;
 
     struct ExistingToken
     {
@@ -994,6 +1069,9 @@ private:
 
     Int64 partitionBase(
         ZooKeeperWithFaultInjection & client, zkutil::ZooKeeper & session, const JoinedEpoch & joined, const String & partition) const;
+    /// Of partitions that exist. The session has to have seen the epoch, see `partitionBase`.
+    VectorWithMemoryTracking<Int64> readBases(zkutil::ZooKeeper & session, const Strings & partitions) const;
+    void warnIfBlockIsHigh(Int64 block, const String & partition) const;
 
     mutable std::mutex bases_mutex;
     mutable UnorderedMapWithMemoryTracking<String, Int64> bases;

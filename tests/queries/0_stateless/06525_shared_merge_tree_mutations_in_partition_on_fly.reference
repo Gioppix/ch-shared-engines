@@ -1,0 +1,21 @@
+before the mutations	0	0	a
+before the mutations	0	1	b
+before the mutations	1	0	c
+before the mutations	1	1	d
+before the mutations	2	0	e
+before the mutations	2	1	f
+on the fly	0	0	ax
+on the fly	0	1	bxz
+on the fly	1	1	dz
+on the fly	2	0	e
+on the fly	2	1	fyz
+after an attach	0	0	ax
+after an attach	0	1	bxz
+after an attach	1	1	dz
+after an attach	2	0	e
+after an attach	2	1	fyz
+done	0	0	ax
+done	0	1	bxz
+done	1	1	dz
+done	2	0	e
+done	2	1	fyz

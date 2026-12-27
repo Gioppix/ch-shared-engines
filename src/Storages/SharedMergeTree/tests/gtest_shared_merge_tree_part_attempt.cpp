@@ -25,8 +25,8 @@ protected:
         return writer;
     }
 
-    bool tryAdd(const WriterPtr & writer) { return directories.tryAdd("tmp_merge_1_0_1_1", writer); }
-    void remove(const WriterPtr & writer) { directories.remove("tmp_merge_1_0_1_1", writer); }
+    bool tryAdd(const WriterPtr & writer, const Strings & names = {"tmp_merge_1_0_1_1"}) { return directories.tryAdd(names, writer); }
+    void remove(const WriterPtr & writer, const Strings & names = {"tmp_merge_1_0_1_1"}) { directories.remove(names, writer); }
     size_t getNumberOfKeys(const WriterPtr & writer) const { return directories.getKeys(*writer).size(); }
 
     SharedMergeTreePartDirectories directories{"store/table/", "prefix/"};
@@ -76,6 +76,21 @@ TEST_F(SharedMergeTreePartDirectoriesTest, MergeOfNewEpochWaitsForStoppedOne)
     EXPECT_EQ(getNumberOfKeys(third), 0);
 }
 
+/// A mutation uses three: for the new part, for an empty one, and for a clone.
+TEST_F(SharedMergeTreePartDirectoriesTest, AllDirectoriesOrNone)
+{
+    const auto first = makeWriter(1);
+    const auto second = makeWriter(2);
+    ASSERT_TRUE(tryAdd(first));
+    EXPECT_FALSE(tryAdd(second, {"tmp_mut_1_0_1_1_2", "tmp_merge_1_0_1_1"}));
+
+    /// Nothing of the refused one is left, so another one can take its first directory.
+    EXPECT_TRUE(tryAdd(first, {"tmp_mut_1_0_1_1_2", "tmp_clone_1_0_1_1_2"}));
+    remove(first, {"tmp_mut_1_0_1_1_2", "tmp_merge_1_0_1_1"});
+    EXPECT_FALSE(tryAdd(second, {"tmp_clone_1_0_1_1_2"}));
+    EXPECT_TRUE(tryAdd(second, {"tmp_mut_1_0_1_1_2", "tmp_merge_1_0_1_1"}));
+}
+
 TEST_F(SharedMergeTreePartDirectoriesTest, FailedAttemptReleasesDirectory)
 {
     const auto table_directories = std::make_shared<SharedMergeTreePartDirectories>("store/table/", "prefix/");
@@ -90,7 +105,7 @@ TEST_F(SharedMergeTreePartDirectoriesTest, FailedAttemptReleasesDirectory)
         auto joined = std::make_shared<const SharedMergeTreeSession::Joined>(
             SharedMergeTreeSession::Joined{.keeper = nullptr, .table = table, .epoch = {epoch, 0, 0}, .attempts = attempts});
         return SharedMergeTreePartAttempt::tryStart(
-            table_directories, /*disk=*/ nullptr, std::move(joined), 'm', "tmp_merge_1_0_1_1", /*on_discard=*/ [] {}, /*log=*/ nullptr);
+            table_directories, /*disk=*/ nullptr, std::move(joined), 'm', {"tmp_merge_1_0_1_1"}, /*on_discard=*/ [] {}, /*log=*/ nullptr);
     };
 
     /// The constructor finds out that this is not an epoch. The directory is taken by then.

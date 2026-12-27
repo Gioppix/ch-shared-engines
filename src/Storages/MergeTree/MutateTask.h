@@ -24,6 +24,7 @@ class MutateTask
 {
 public:
     static constexpr auto TEMP_DIRECTORY_PREFIX = "tmp_mut_";
+    static constexpr auto CLONE_DIRECTORY_PREFIX = "tmp_clone_";
 
     MutateTask(
         FutureMergedMutatedPartPtr future_part_,
@@ -45,6 +46,13 @@ public:
     void updateProfileEvents() const;
 
     MergeTreeData::MutableDataPartPtr takeResultPart() { return std::exchange(result_part, nullptr); }
+
+    /// The part that is written, after the first step and before the last one. Null if the source part is cloned.
+    [[nodiscard]] MergeTreeData::MutableDataPartPtr getUnfinishedPart() const;
+
+    /// Whether the new part has the TTL bounds of its source. Otherwise some were calculated, or all of them, see
+    /// `MergeTreeData::keepsDerivedDataExact`.
+    [[nodiscard]] bool keepsTTLBounds() const;
 
     [[nodiscard]] const HardlinkedFiles & getHardlinkedFiles() const;
 

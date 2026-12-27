@@ -2,6 +2,7 @@
 
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Common/InlinedVectorWithMemoryTracking.h>
@@ -49,11 +50,22 @@ public:
         std::exception_ptr error;
     };
 
-    /// The parts of the table after the entry `position`.
+    /// The structure of the table as it is written in Keeper. The definition on each server is a copy.
+    struct Schema
+    {
+        String metadata;
+        String columns;
+        Int32 version = 0;
+    };
+
+    /// The parts and the mutations of the table after the entry `position`.
     struct Snapshot
     {
         Int64 position = -1;
+        /// The last entry that has removed parts or changed the mutations. Whatever is mutated now was mutated after this entry already.
+        Int64 last_removal = -1;
         VectorWithMemoryTracking<PartState> parts;
+        SharedMergeTreeMutationsPtr mutations;
     };
 
     using Floor = SharedMergeTreeKeeper::Floor;
@@ -155,6 +167,8 @@ public:
     /// All parts at one position, opened. With a partition only its parts, so that an unreadable part of another one does not
     /// matter.
     MergeTreeData::DataPartsVector getOpenedParts(const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {});
+    /// Never null.
+    SharedMergeTreeMutationsPtr getMutations() const;
     /// Changes with each part that is added without being opened.
     UInt64 getUnopenedGeneration() const { return unopened_generation; }
     size_t getUnopenedCount() const { return unopened_count; }
@@ -202,6 +216,8 @@ public:
     void resolveCommits(std::optional<UInt64> max_ms = {});
     /// For new marks of the attempts.
     void schedulePositionWrite();
+    /// Does not wait for the end of the period, because a statement can wait until all replicas have applied the entry.
+    void publishPosition(Int64 entry);
 
 private:
     struct TrackedPart
@@ -251,8 +267,10 @@ private:
     {
         Int64 position = -1;
         String last_entry_id;
+        Schema schema;
         TrackedParts parts;
         DetachedParts detached;
+        SharedMergeTreeMutations mutations;
     };
 
     struct DetachedChange
@@ -262,7 +280,9 @@ private:
     };
 
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
-    static void checkSupported(Int64 number, const SharedMergeTree::LogEntry & entry);
+    /// With the partitions of the commands that name some. A query that applies mutations while it reads leaves out a command
+    /// whose partitions are not known.
+    SharedMergeTreeMutations::EntryPtr parseMutation(const SharedMergeTree::Mutation & mutation) const;
     struct ReadEntry
     {
         Int64 number;
@@ -307,8 +327,10 @@ private:
     struct EntryWatch;
     void setNextEntryWatch(EntryWatch watch);
     /// Everything that belongs to one position changes under one lock.
+    /// `new_mutations` is null if they stay the same.
     void change(
-        TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, DetachedChange detached, EntryID last_entry);
+        TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, DetachedChange detached,
+        SharedMergeTreeMutationsPtr new_mutations, EntryID last_entry);
     void writePosition(const Joined & current);
     /// Without this, removed parts would stay in memory although nobody reads them, and all of them would count as used.
     /// A task of its own, because it waits until their directories are deleted, and a slow disk must not hold back the log.
@@ -335,10 +357,15 @@ private:
     TrackedParts parts;
     DetachedParts detached_parts;
     std::atomic<Int64> position = -1;
+    /// Changes together with the parts.
+    Int64 last_removal = -1;
     std::atomic<UInt64> unopened_generation = 0;
     std::atomic<size_t> unopened_count = 0;
     std::atomic<Int64> oldest_unapplied_time = 0;
     std::atomic<time_t> last_update_time = 0;
+    /// Replaced under the lock of the parts too, so with this lock it fits to them. Taken last.
+    mutable std::mutex mutations_mutex;
+    SharedMergeTreeMutationsPtr mutations = std::make_shared<const SharedMergeTreeMutations>();
 
     struct EntryWatch
     {
@@ -370,6 +397,8 @@ private:
     /// False after a write that has failed, because only its reply can be lost.
     bool is_published_known = false;
     time_t next_position_write = 0;
+    /// Until this position is published, the period does not count.
+    std::atomic<Int64> awaited_position = -1;
 
     mutable std::mutex state_mutex;
     std::condition_variable state_changed;

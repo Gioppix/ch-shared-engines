@@ -15,7 +15,6 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int CORRUPTED_DATA;
-    extern const int SUPPORT_IS_DISABLED;
 }
 
 namespace
@@ -61,7 +60,7 @@ void checkChild(std::string_view parent, std::string_view name)
     else if (parent == "log")
         SharedMergeTreeKeeper::parseLogName(name);
     else if (parent == "mutations")
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot remove SharedMergeTree mutations yet");
+        RecordIO::checkMutationID(name);
 }
 
 /// Only these records can hold references.

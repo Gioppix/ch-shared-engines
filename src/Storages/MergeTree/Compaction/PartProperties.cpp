@@ -1,6 +1,7 @@
 #include <Storages/MergeTree/Compaction/PartProperties.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
+#include <Storages/MergeTree/MergeTreeData.h>
 
 namespace DB
 {
@@ -23,7 +24,8 @@ std::string astToString(ASTPtr ast_ptr)
 
 std::optional<PartProperties::GeneralTTLInfo> buildGeneralTTLInfo(StorageMetadataPtr metadata_snapshot, MergeTreeDataPartPtr part)
 {
-    if (!metadata_snapshot->hasAnyTTL())
+    if (!metadata_snapshot->hasAnyTTL() || !part->storage.hasBoundsOfCurrentTTL(*part, *metadata_snapshot)
+        || part->storage.isTTLHeldBack(part->info, *metadata_snapshot))
         return std::nullopt;
 
     return PartProperties::GeneralTTLInfo{

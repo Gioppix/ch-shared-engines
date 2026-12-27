@@ -5,6 +5,7 @@
 #include <Common/Logger_fwd.h>
 #include <Common/ObjectStorageKey.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 
 #include <boost/noncopyable.hpp>
@@ -46,11 +47,11 @@ private:
     };
     using WriterPtr = std::shared_ptr<Writer>;
 
-    /// Returns false if another new part uses the directory.
-    bool tryAdd(const String & directory, const WriterPtr & writer);
-    /// Does nothing if the directory belongs to another writer by now. An attempt releases it as soon as its outcome is known, and a merge
-    /// that is tried again uses the same name, maybe before the first attempt is destroyed.
-    void remove(const String & directory, const WriterPtr & writer);
+    /// Returns false, and adds nothing, if another new part uses one of the directories.
+    bool tryAdd(const Strings & directories, const WriterPtr & writer);
+    /// Leaves out a directory that belongs to another writer by now. An attempt releases them as soon as its outcome is known, and a merge
+    /// that is tried again uses the same names, maybe before the first attempt is destroyed.
+    void remove(const Strings & directories, const WriterPtr & writer);
     String createKey(Writer & writer);
     String createKeyUnlocked(Writer & writer);
     VectorWithMemoryTracking<String> getKeys(const Writer & writer) const;
@@ -68,12 +69,12 @@ private:
 class SharedMergeTreePartAttempt : private boost::noncopyable
 {
 public:
-    /// `kind` is the letter in the uid. `directory` is the name of the temporary directory of the part. `on_discard` is
+    /// `kind` is the letter in the uid. `directories` are the names of all temporary directories that the part can get. `on_discard` is
     /// called after the marks of the epoch can have changed because of a discarded part.
-    /// Returns nothing if another attempt of this server still uses the directory.
+    /// Returns nothing if another attempt of this server still uses one of the directories.
     static std::unique_ptr<SharedMergeTreePartAttempt> tryStart(
-        const std::shared_ptr<SharedMergeTreePartDirectories> & directories, DiskObjectStoragePtr disk,
-        SharedMergeTreeSession::JoinedPtr joined, char kind, const String & directory, std::function<void()> on_discard, LoggerPtr log);
+        const std::shared_ptr<SharedMergeTreePartDirectories> & part_directories, DiskObjectStoragePtr disk,
+        SharedMergeTreeSession::JoinedPtr joined, char kind, const Strings & directories, std::function<void()> on_discard, LoggerPtr log);
     ~SharedMergeTreePartAttempt();
 
     const String & uid() const { return id_string; }
@@ -84,10 +85,22 @@ public:
     /// because the record has a hash of them.
     void keepSmallFiles(IMergeTreeDataPart & part, UInt64 max_bytes);
 
-    /// The record of the finished part under its final name. For a part with full storage, this writes the manifest. An inserted part
-    /// with packed storage gets one too if it has more than one object and the table can be recovered without Keeper. With `is_copy`,
-    /// the files were copied from another part, so `keepSmallFiles` has seen nothing, and the beginnings of the archives are read.
-    SharedMergeTree::PartRecord makeRecord(IMergeTreeDataPart & part, bool is_copy = false);
+    /// The record of the finished part under its final name, with the hash of the TTLs that was set in the part. For a part with full storage, this
+    /// writes the manifest. An inserted part with packed storage gets one too if it has more than one object and the table can be recovered
+    /// without Keeper.
+    ///
+    /// `source` is the record of the part that was mutated. A mutation makes hard links to the files that it does not change, so
+    /// before this, `copySharedObjects` has to be called. `min_metadata_version` is the one of the last `ALTER` that the part has
+    /// behind it now, also if that `ALTER` had nothing to change in it.
+    ///
+    /// With `is_copy`, the files were copied from a part of another table, so `keepSmallFiles` has seen nothing, and the beginnings of the
+    /// archives are read.
+    SharedMergeTree::PartRecord makeRecord(
+        IMergeTreeDataPart & part, const SharedMergeTree::PartRecord * source = nullptr, Int32 min_metadata_version = 0, bool is_copy = false);
+
+    /// The objects of another part are deleted when that part is gone. So this copies every object of the finished part that does not
+    /// belong to it, inside the object storage, and lets the part use the copies. Nobody else may use the part yet.
+    void copySharedObjects(IMergeTreeDataPart & part);
 
     /// After `makeRecord`. Throws if a server could not open the part, as far as that is known without a request to object storage. For a
     /// part that replaces others: when their data is deleted, it is the only copy.
@@ -116,7 +129,7 @@ private:
     /// The writer is in the list of directories already.
     SharedMergeTreePartAttempt(
         std::shared_ptr<SharedMergeTreePartDirectories> directories_, DiskObjectStoragePtr disk_,
-        SharedMergeTreeSession::JoinedPtr joined_, char kind, const String & directory, std::function<void()> on_discard_, LoggerPtr log_,
+        SharedMergeTreeSession::JoinedPtr joined_, char kind, const Strings & writing_directories_, std::function<void()> on_discard_, LoggerPtr log_,
         SharedMergeTreePartDirectories::WriterPtr writer_);
 
     /// Returns the bytes of the object.
@@ -134,7 +147,7 @@ private:
     const std::shared_ptr<SharedMergeTreePartDirectories> directories;
     const DiskObjectStoragePtr disk;
     const SharedMergeTreeSession::JoinedPtr joined;
-    const String writing_directory;
+    const Strings writing_directories;
     const std::function<void()> on_discard;
     const LoggerPtr log;
     SharedMergeTreePartDirectories::WriterPtr writer;
@@ -144,6 +157,8 @@ private:
     String small_files;
     State state = State::Writing;
     bool adds_nothing = false;
+    /// The files of the part, relative to its directory, that are copies.
+    UnorderedSetWithMemoryTracking<String> copied_files;
 };
 
 using SharedMergeTreePartAttemptPtr = std::unique_ptr<SharedMergeTreePartAttempt>;

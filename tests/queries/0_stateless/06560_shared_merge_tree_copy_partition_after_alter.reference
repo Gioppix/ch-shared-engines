@@ -1,0 +1,36 @@
+-- a new column whose default is the same or another one
+other default: (BAD_ARGUMENTS) (BAD_ARGUMENTS) (BAD_ARGUMENTS)
+same default: ok ok ok
+1	9	12
+2	12	15
+3	15	18
+other default, but with stored values: ok ok ok
+1	9	12
+2	12	15
+3	15	18
+-- the mutation of an ALTER has not reached the parts
+waiting: (METADATA_MISMATCH) (METADATA_MISMATCH) (METADATA_MISMATCH)
+done: ok ok ok
+1	9
+2	12
+3	15
+1	9
+2	12
+3	15
+-- the mutation was killed
+killed: (METADATA_MISMATCH) (METADATA_MISMATCH) (METADATA_MISMATCH)
+after OPTIMIZE: ok ok ok
+1	['0','3','6']
+2	['1','4','7']
+3	['2','5','8']
+-- a column is cleared in a partition
+(SUPPORT_IS_DISABLED)
+(SUPPORT_IS_DISABLED)
+(SUPPORT_IS_DISABLED)
+-- an ALTER comes while the parts are copied
+(METADATA_MISMATCH)
+(METADATA_MISMATCH)
+9	0
+-- the bounds of a TTL
+the same hash	1	2
+5

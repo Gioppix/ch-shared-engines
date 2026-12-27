@@ -632,6 +632,11 @@ static UInt64 getExistingRowsCount(const Block & block)
     return existing_count;
 }
 
+static bool copiesFilesOfSource(const MergeTreeData & data, const MergeTreeSettings & settings)
+{
+    return settings[MergeTreeSetting::always_use_copy_instead_of_hardlinks] && data.supportsCopyInsteadOfHardlinks();
+}
+
 static NameSet getRemovedStatistics(const StorageMetadataPtr & metadata_snapshot, const MutationCommand & command)
 {
     if (command.type != MutationCommand::Type::DROP_STATISTICS)
@@ -735,6 +740,9 @@ static NameSet collectIndicesRebuiltByMutation(
 
         if (command.type == MutationCommand::Type::DROP_COLUMN && command.clear)
             cleared_columns.insert(command.column_name);
+
+        if (command.type == MutationCommand::Type::MATERIALIZE_COLUMN && part->storage.keepsDerivedDataExact())
+            updated_columns.insert(command.column_name);
 
         if (command.type != MutationCommand::Type::MATERIALIZE_TTL
             || materialize_ttl_recalculate_only
@@ -915,6 +923,27 @@ static NameSet getMinMaxFilesOfBlockColumns(const IMergeTreeDataPart & part)
             files.insert(std::move(file_name));
     }
     return files;
+}
+
+/// The parts of the other engines can have columns that nobody knows any more. In `SharedMergeTree`, a part has a column that the table does
+/// not have only until the mutation of the `ALTER` that has dropped or renamed it reaches the part. If this is another mutation, something
+/// is wrong. A mutation that fails can be repaired, and lost values cannot.
+static void checkNoColumnIsLost(
+    const MergeTreeData::DataPartPtr & part, const StorageMetadataPtr & metadata_snapshot, const AlterConversions & alter_conversions,
+    const MutationCommands & commands)
+{
+    NameSet dropped;
+    for (const auto & command : commands)
+        if (command.type == MutationCommand::Type::DROP_COLUMN)
+            dropped.insert(command.column_name);
+
+    for (const auto & [name, type] : part->getColumns())
+        if (!metadata_snapshot->columns.has(name) && !metadata_snapshot->virtuals.has(name) && !dropped.contains(name)
+            && !dropped.contains(Nested::extractTableName(name)) && !alter_conversions.columnHasNewName(name))
+            throw Exception(ErrorCodes::NO_SUCH_COLUMN_IN_TABLE,
+                "The mutation of the part {} with the metadata version {} would lose the values of the column {}: the table {} does not have it "
+                "at the metadata version {}, and no command of the mutation drops or renames it",
+                part->name, part->getMetadataVersion(), name, part->storage.getStorageID().getNameForLogs(), metadata_snapshot->getMetadataVersion());
 }
 
 /** Split mutation commands into two parts:
@@ -4473,7 +4502,7 @@ private:
 
             if (it->isFile())
             {
-                if ((*settings)[MergeTreeSetting::always_use_copy_instead_of_hardlinks])
+                if (MutationHelpers::copiesFilesOfSource(*ctx->data, *settings))
                 {
                     ctx->new_data_part->getDataPartStorage().copyFileFrom(
                         ctx->source_part->getDataPartStorage(), it->name(), destination);
@@ -4496,7 +4525,7 @@ private:
 
                 for (auto p_it = projection_data_part_storage_src->iterate(); p_it->isValid(); p_it->next())
                 {
-                    if ((*settings)[MergeTreeSetting::always_use_copy_instead_of_hardlinks])
+                    if (MutationHelpers::copiesFilesOfSource(*ctx->data, *settings))
                     {
                         projection_data_part_storage_dst->copyFileFrom(
                             *projection_data_part_storage_src, p_it->name(), p_it->name());
@@ -5685,7 +5714,7 @@ bool MutateTask::prepare()
         IDataPartStorage::ClonePartParams clone_params
         {
             .txn = ctx->txn, .hardlinked_files = &ctx->hardlinked_files,
-            .copy_instead_of_hardlink = (*settings_ptr)[MergeTreeSetting::always_use_copy_instead_of_hardlinks],
+            .copy_instead_of_hardlink = MutationHelpers::copiesFilesOfSource(*ctx->data, *settings_ptr),
             .files_to_copy_instead_of_hardlinks = std::move(files_to_copy_instead_of_hardlinks),
             .keep_metadata_version = true,
             .temporary_data = ctx->context->getTempDataOnDisk(),
@@ -5696,7 +5725,7 @@ bool MutateTask::prepare()
 
         {
             std::tie(part, lock) = ctx->data->cloneAndLoadDataPart(
-                ctx->source_part, "tmp_clone_", ctx->future_part->part_info, ctx->metadata_snapshot, clone_params, ctx->context->getReadSettings(), ctx->context->getWriteSettings(), true/*must_on_same_disk*/);
+                ctx->source_part, CLONE_DIRECTORY_PREFIX, ctx->future_part->part_info, ctx->metadata_snapshot, clone_params, ctx->context->getReadSettings(), ctx->context->getWriteSettings(), true/*must_on_same_disk*/);
             part->getDataPartStorage().beginTransaction();
             if (auto max_bytes_to_buffer = (*ctx->data->getSettings())[MergeTreeSetting::max_bytes_to_buffer_for_packed_part])
                 part->getDataPartStorage().setTemporaryDataForTransaction(ctx->context->getTempDataOnDisk(), max_bytes_to_buffer);
@@ -5798,6 +5827,9 @@ bool MutateTask::prepare()
     }
     else
     {
+        if (ctx->data->isSharedStorage())
+            MutationHelpers::checkNoColumnIsLost(ctx->source_part, ctx->metadata_snapshot, *alter_conversions, ctx->commands_for_part);
+
         MutationHelpers::splitAndModifyMutationCommands(
             ctx->source_part,
             ctx->metadata_snapshot,
@@ -5972,15 +6004,16 @@ bool MutateTask::prepare()
     {
         /// The stored bounds can be those of the TTL before an `ALTER`. If all rows have expired by them, `TTLTransform` would delete the rows
         /// without a look at the current TTL.
-        if (std::ranges::contains(ctx->commands_for_part, MutationCommand::MATERIALIZE_TTL, &MutationCommand::type))
-        {
-            ctx->new_data_part->ttl_infos.table_ttl = {};
-            ctx->new_data_part->ttl_infos.rows_where_ttl.clear();
-            ctx->new_data_part->ttl_infos.columns_ttl.clear();
-        }
+        if (std::ranges::contains(ctx->commands_for_part, MutationCommand::MATERIALIZE_TTL, &MutationCommand::type)
+            || ctx->data->keepsDerivedDataExact())
+            ctx->new_data_part->ttl_infos.forgetBoundsOfDataTTLs();
         else
             MutationHelpers::dropTTLInfosOfChangedInputs(
                 ctx->new_data_part->ttl_infos, *ctx->metadata_snapshot, ctx->interpreter->getColumnsChangedByCommands());
+
+        /// This job leaves out a later mutation. So the values are only an intermediate state, and nothing is deleted by them.
+        if (ctx->data->isTTLHeldBack(ctx->future_part->part_info, *ctx->metadata_snapshot))
+            ctx->execute_ttl_type = ExecuteTTLType::RECALCULATE;
     }
 
     /// As a merge does, drop the stored TTL applied times without the setting, but only if `ttl.txt` is written again.
@@ -6157,6 +6190,16 @@ bool MutateTask::prepare()
     LOG_TRACE(ctx->log, "Mutate task prepared");
 
     return true;
+}
+
+MergeTreeData::MutableDataPartPtr MutateTask::getUnfinishedPart() const
+{
+    return ctx->new_data_part;
+}
+
+bool MutateTask::keepsTTLBounds() const
+{
+    return ctx->execute_ttl_type == ExecuteTTLType::NONE;
 }
 
 const HardlinkedFiles & MutateTask::getHardlinkedFiles() const

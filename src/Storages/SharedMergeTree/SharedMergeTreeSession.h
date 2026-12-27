@@ -106,8 +106,8 @@ public:
     /// How the storage takes part in joining.
     struct Callbacks
     {
-        /// Throws if the definition or the disk of this server does not fit the table.
-        std::function<void(const SharedMergeTreeKeeper::OpenResult &)> check_table;
+        /// Throws if the disk of this server does not fit the table, or for a new replica its definition.
+        std::function<void(const SharedMergeTreeKeeper::OpenResult &, bool is_create)> check_table;
         /// For a table with the feature `recovery`.
         std::function<SharedMergeTreeRecoveryObjects(const String & incarnation)> get_recovery_objects;
         /// In each new session, before anything is committed in it.

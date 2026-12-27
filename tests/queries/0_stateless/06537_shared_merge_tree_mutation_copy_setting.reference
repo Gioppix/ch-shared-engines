@@ -1,0 +1,8 @@
+no row	100000	1
+no row	1000	1
+some rows	100000	10	4999950000
+some rows	1000	10	499500
+attached	100000	10	4999950000
+attached	1000	10	499500
+mutations	full	2	2
+mutations	packed	2	2
