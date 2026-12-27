@@ -203,7 +203,7 @@ echo "-- a statement finds a delta with another entry than its own"
 sql "ALTER TABLE old_1 DROP PARTITION 2"
 position=$(get_position old)
 write_other_delta old "$position"
-expect UNKNOWN_STATUS_OF_TRANSACTION "The change was committed with the log entry $((position + 1)), but the object storage does not have this entry yet" "ALTER TABLE old_1 DROP PARTITION 3"
+expect UNKNOWN_STATUS_OF_TRANSACTION "The table has the log entry $((position + 1)), but the object storage does not have it yet" "ALTER TABLE old_1 DROP PARTITION 3"
 sql "SELECT zookeeper_exception LIKE '%The log entry $((position + 1)) in Keeper is not the one in the object storage%'
     FROM system.replicas WHERE database = currentDatabase() AND table = 'old_1'"
 [[ $(get_position old) == "$position" ]] || echo "the position has moved"
