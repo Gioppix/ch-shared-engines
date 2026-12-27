@@ -10,6 +10,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Storages/StorageProxy.h>
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
 #include <Common/OptimizedRegularExpression.h>
@@ -695,7 +696,7 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     PartitionStatement statement(*this, query_context);
     DataPartsVector source_parts;
     DataPartsVector source_patches;
-    if (auto * shared_source = typeid_cast<StorageSharedMergeTree *>(&source))
+    if (const auto shared_source = castStorage<StorageSharedMergeTree>(source_table, DeferredTable::Load))
     {
         /// All parts that were acknowledged on any replica. As long as they are held here, nobody deletes their objects.
         const auto check_cancelled = [&] { statement.checkCancelled(); };

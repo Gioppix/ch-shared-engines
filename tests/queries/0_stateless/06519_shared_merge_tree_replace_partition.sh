@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tags: zookeeper, no-fasttest, long
+# Tags: zookeeper, no-fasttest, no-parallel, long
 # no-fasttest: needs S3
+# no-parallel: failpoints
 # long: many statements for two kinds of storage
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
