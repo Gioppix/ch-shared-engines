@@ -757,6 +757,23 @@ SharedMergeTreePartAttemptPtr StorageSharedMergeTree::startPart(
     return attempt;
 }
 
+scope_guard StorageSharedMergeTree::claimTemporaryDataDirectory(const DiskPtr & disk, const String & directory) const
+{
+    const auto joined = session->tryGetJoined();
+    if (!joined)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Cannot write temporary data of a new part, because the table has no session with Keeper");
+
+    auto claim = std::make_shared<scope_guard>(MergeTreeData::claimTemporaryDataDirectory(disk, directory));
+    /// Its objects are deleted with the guard. If the server dies before that, they belong to a part that was never committed. The kind
+    /// is the one of a merge also for an insert, because after a loss of Keeper, objects of an unknown insert are kept and offered.
+    auto attempt = std::shared_ptr<SharedMergeTreePartAttempt>(startPart(joined, 'm', directory));
+    return [owned_claim = std::move(claim), owned_attempt = std::move(attempt)]() mutable
+    {
+        owned_attempt.reset();
+        owned_claim.reset();
+    };
+}
+
 UInt64 StorageSharedMergeTree::getMaxBytesOfSmallFiles() const
 {
     const UInt64 max_bytes = (*getSettings())[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log];

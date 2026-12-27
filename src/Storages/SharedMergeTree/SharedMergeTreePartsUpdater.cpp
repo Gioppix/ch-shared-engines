@@ -37,6 +37,7 @@ namespace ErrorCodes
     extern const int FAULT_INJECTED;
     extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_STATUS_OF_INSERT;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
@@ -47,7 +48,9 @@ namespace FailPoints
     extern const char smt_keep_unknown_outcome[];
     extern const char smt_log_limit_for_small_files_is_three[];
     extern const char smt_position_write_lose_reply[];
+    extern const char smt_remove_parts_pause[];
     extern const char smt_updater_pause[];
+    extern const char smt_updater_task_pause[];
 }
 
 using namespace SharedMergeTree;
@@ -69,6 +72,8 @@ constexpr size_t max_retry_ms = 10'000;
 constexpr time_t position_period_seconds = 10;
 /// How often a waiting query looks whether it was cancelled.
 constexpr auto cancellation_period = std::chrono::milliseconds(100);
+/// How long a task of the background schedule pool waits for another thread that applies the log.
+constexpr auto max_background_wait = std::chrono::seconds(5);
 
 size_t getRetryDelay(size_t failures)
 {
@@ -119,7 +124,13 @@ SharedMergeTreePartsUpdater::SharedMergeTreePartsUpdater(StorageSharedMergeTree 
     opening_task->deactivate();
     resolving_task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater, resolving)", [this] { resolveCommits(); });
     resolving_task->deactivate();
-    task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater)", [this] { run(); });
+    forgetting_task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater, removed parts)", [this] { forgetRemovedParts(); });
+    forgetting_task->deactivate();
+    task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater)", [this]
+    {
+        FailPointInjection::pauseFailPoint(FailPoints::smt_updater_task_pause);
+        run();
+    });
     task->deactivate();
 }
 
@@ -140,6 +151,7 @@ void SharedMergeTreePartsUpdater::start()
     }
     opening_task->activateAndSchedule();
     resolving_task->activateAndSchedule();
+    forgetting_task->activate();
     task->activateAndSchedule();
 }
 
@@ -159,6 +171,7 @@ void SharedMergeTreePartsUpdater::stop()
     part_opened.notify_all();
 
     task->deactivate();
+    forgetting_task->deactivate();
     resolving_task->deactivate();
     opening_task->deactivate();
     opening_pool.wait();
@@ -545,10 +558,14 @@ bool SharedMergeTreePartsUpdater::watchNextEntry(const Joined & current)
 
 void SharedMergeTreePartsUpdater::run()
 {
-    FailPointInjection::pauseFailPoint(FailPoints::smt_updater_pause);
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreePartsUpdater::run");
+    FailPointInjection::pauseFailPoint(FailPoints::smt_updater_pause);
     std::lock_guard apply_lock(apply_mutex);
+    applyLog();
+}
 
+void SharedMergeTreePartsUpdater::applyLog()
+{
     JoinedPtr current;
     UInt64 request = 0;
     {
@@ -732,7 +749,8 @@ void SharedMergeTreePartsUpdater::change(
             part->part.reset();
             parts.erase(part->info);
         }
-        has_removed_parts |= !removed_parts.empty();
+        if (!removed_parts.empty())
+            has_removed_parts = true;
         removed_parts_in_use.splice(removed_parts_in_use.end(), new_removed_parts);
         for (size_t i = 0; i < local.size(); ++i)
             local[i]->part = added_parts[i];
@@ -958,6 +976,40 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::applyToHead(
     return getSnapshot(partition_ids);
 }
 
+SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::applyToHeadInBackground(const JoinedPtr & joined_, const NameSet & partition_ids)
+{
+    UInt64 request = 0;
+    {
+        std::lock_guard lock(state_mutex);
+        if (joined != joined_)
+            throwNotCurrent();
+        request = ++requested;
+    }
+
+    {
+        FailPointInjection::pauseFailPoint(FailPoints::smt_updater_pause);
+        std::unique_lock apply_lock(apply_mutex, max_background_wait);
+        if (!apply_lock)
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
+                "Another thread has been applying the log of the table for more than {} seconds", max_background_wait.count());
+        applyLog();
+    }
+
+    {
+        std::lock_guard lock(state_mutex);
+        if (joined != joined_)
+            throwNotCurrent();
+        if (completed < request)
+        {
+            if (failed >= request)
+                rethrowCopy(failure, "Cannot apply the log of the table");
+            /// The epoch was closed.
+            throwNotCurrent();
+        }
+    }
+    return getSnapshot(partition_ids);
+}
+
 void SharedMergeTreePartsUpdater::schedule()
 {
     task->schedule();
@@ -1116,13 +1168,45 @@ void SharedMergeTreePartsUpdater::forgetRemovedParts() noexcept
 {
     try
     {
-        has_removed_parts = storage.removeUnusedParts();
+        FailPointInjection::pauseFailPoint(FailPoints::smt_remove_parts_pause);
+        /// Before the parts are listed, because an entry can remove more of them at any time.
+        has_removed_parts = false;
+        if (storage.removeUnusedParts())
+            has_removed_parts = true;
     }
     catch (...)
     {
         /// They count as used until the next attempt.
+        has_removed_parts = true;
         tryLogCurrentException(log, "Cannot remove unused parts from memory");
     }
+    forgetting = Forgetting::Done;
+    task->schedule();
+}
+
+bool SharedMergeTreePartsUpdater::tryForgetRemovedParts(time_t now)
+{
+    if (forgetting == Forgetting::No && has_removed_parts)
+    {
+        forgetting = Forgetting::Running;
+        forgetting_since = now;
+        forgetting_task->schedule();
+    }
+
+    if (forgetting == Forgetting::Running)
+    {
+        const time_t end = forgetting_since + position_period_seconds;
+        if (now < end)
+        {
+            task->scheduleAfter(1000 * (end - now), /*overwrite=*/ false);
+            return false;
+        }
+        /// It takes too long. The parts that are left count as used.
+        return true;
+    }
+
+    forgetting = Forgetting::No;
+    return true;
 }
 
 void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
@@ -1138,8 +1222,8 @@ void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
         return;
     }
 
-    if (has_removed_parts)
-        forgetRemovedParts();
+    if (!tryForgetRemovedParts(now))
+        return;
 
     /// The marks come first: with older marks than the position, only less is final.
     Position record;
