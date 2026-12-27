@@ -22,6 +22,7 @@
 #include <Common/OptimizedRegularExpression.h>
 #include <Common/ThreadPool.h>
 #include <Common/likePatternToRegexp.h>
+#include <Common/quoteString.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/getRandomASCIIString.h>
@@ -167,9 +168,9 @@ public:
                     sent.reset();
                     if (sequence)
                     {
+                        setCommitted(*sequence, resolved.id, resolved.new_parts);
                         if (const auto source_sequence = resolved.commit->getSourceSequence())
                             resolved.source->updater->acknowledge(*source_sequence, resolved.source_id);
-                        setCommitted(*sequence, resolved.id, resolved.new_parts);
                         if (resolved.is_last)
                         {
                             database_ops.clear();
@@ -273,9 +274,9 @@ public:
         }();
         if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
         {
+            setCommitted(committed->sequence, entry.id, new_parts);
             if (source)
                 source->storage.updater->acknowledge(committed->source_sequence.value(), source_id);
-            setCommitted(committed->sequence, entry.id, new_parts);
             /// So that no caller can discard them.
             new_parts.clear();
             if (is_last)
@@ -368,9 +369,10 @@ private:
 
     void setCommitted(Int64 sequence, const String & id, const NewParts & new_parts)
     {
-        storage.updater->acknowledge(sequence, id);
+        /// First of all: whoever still has these parts after an exception discards them, and that may not delete their objects.
         for (const auto & new_part : new_parts)
             new_part.attempt->setCommitted();
+        storage.updater->acknowledge(sequence, id);
     }
 
     StorageSharedMergeTree & storage;
@@ -669,6 +671,30 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     return results;
 }
 
+void StorageSharedMergeTree::checkHasSameTTL(
+    const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata, const String & command)
+{
+    const auto get_definitions = [](const StorageInMemoryMetadata & table)
+    {
+        MapWithMemoryTracking<String, String> res;
+        if (const auto & ast = table.getTableTTLs().definition_ast)
+            res.emplace("the table", ast->formatIgnoringRedundantParentheses());
+        for (const auto & column : table.getColumns())
+            if (column.ttl)
+                res.emplace("the column " + backQuote(column.name), column.ttl->formatIgnoringRedundantParentheses());
+        return res;
+    };
+    auto expected = get_definitions(metadata);
+    auto found = get_definitions(source_metadata);
+    for (const auto & definitions : {expected, found})
+        for (const auto & [owner, _] : definitions)
+            if (expected[owner] != found[owner])
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot execute {}, because {} has the TTL '{}' here and '{}' in {}. A copied part keeps the times at which its rows expire, so "
+                    "this table would delete them by the TTL of the other one. Give both the same TTL, or use INSERT ... SELECT",
+                    command, owner, expected[owner], found[owner], source.getStorageID().getNameForLogs());
+}
+
 struct StorageSharedMergeTree::CopiedPart
 {
     PartitionStatement::NewPart new_part;
@@ -905,6 +931,8 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     if (!is_all)
         only_partition_id = getPartitionIDFromQuery(partition, query_context);
     const auto get_command = [&](const String & id) { return fmt::format("{} PARTITION {} FROM", replace ? "REPLACE" : "ATTACH", id); };
+    /// The TTL counts for all partitions.
+    checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, get_command(only_partition_id.value_or("ALL")));
 
     /// All of them are taken and checked before the first commit. An insert into the source after that changes nothing.
     MapWithMemoryTracking<String, DataPartsVector> partitions;
@@ -1139,6 +1167,7 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
             source.zookeeper_info.zookeeper_name, zookeeper_info.zookeeper_name);
     const auto partition_id = getPartitionIDFromQuery(partition, query_context);
     const String command = fmt::format("MOVE PARTITION {} TO TABLE", partition_id);
+    checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, command);
 
     PartitionStatement statement(*this, query_context);
     statement.finishInDatabase(query_context);
