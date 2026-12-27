@@ -66,10 +66,13 @@ ColumnsDescription StorageSystemSharedMergeTreeEpochs::getColumnsDescription()
             "Entries in use do not count here, because each of them holds back only itself."},
         {"format_version", nullable(make_intrusive<DataTypeUInt64>()), "The latest version of the format of the table that the server of the replica supports."},
         {"last_cleaning_time", nullable(make_intrusive<DataTypeDateTime>()),
-            "When the last round of cleaning without an error has ended, by the clock of its replica. The same for all replicas of the table, like the next two columns. "
+            "When the last round of cleaning without an error has ended, by the clock of its replica. The same for all replicas of the table, like the next three columns. "
             "NULL if there was none. A round begins only if there is something to clean, so on an idle table this time can be long ago."},
         {"last_cleaning_replica", make_intrusive<DataTypeString>(), "The replica that has done the last round of cleaning, with or without an error."},
         {"last_cleaning_error", make_intrusive<DataTypeString>(), "The error of that round. Empty if it had none."},
+        {"last_sweep_error", make_intrusive<DataTypeString>(),
+            "Why the last search for objects that belong to nobody has deleted none of them, for example because it has found too many. "
+            "Empty if it had no error. The search is repeated later."},
         {"exception", make_intrusive<DataTypeString>(),
             "What is wrong with the records of the replica, or why ClickHouse Keeper could not be asked. "
             "In that case, the only row of the table is the replica of this server."},
@@ -121,6 +124,7 @@ void StorageSystemSharedMergeTreeEpochs::fillData(
             res_columns[i++]->insert(cleaning && cleaning->finished ? Field(static_cast<UInt64>(*cleaning->finished)) : Field());
             res_columns[i++]->insert(cleaning ? cleaning->replica : "");
             res_columns[i++]->insert(cleaning && cleaning->error ? *cleaning->error : "");
+            res_columns[i++]->insert(cleaning && cleaning->sweep_error ? *cleaning->sweep_error : "");
             res_columns[i++]->insert(status.exception.empty() ? replica.exception : status.exception);
         }
     }

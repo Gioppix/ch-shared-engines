@@ -49,6 +49,14 @@ SYSTEM DROP REPLICA 'name' FROM TABLE events;
 
 For a `Replicated` database, use `SYSTEM DROP DATABASE REPLICA ... WITH TABLES`. As long as the name is registered, a `DROP TABLE` on the other servers does not drop the table. To find such names, compare `total_replicas` with `active_replicas` in `system.replicas`.
 
+If the name of a server that still runs was removed, its table becomes readonly. On this server, let it join again under the same name:
+
+```sql
+SYSTEM RESTORE REPLICA events;
+```
+
+No data is copied. If the table is readonly for another reason, the statement fails and says why.
+
 ## Detach and attach partitions {#detach-and-attach-partitions}
 
 ```sql
@@ -179,6 +187,17 @@ ALTER TABLE events ON CLUSTER my_cluster MODIFY SETTING shared_merge_tree_droppe
 
 `system.shared_merge_tree_dropped` shows the dropped tables. A table stays there for some time after all its objects are deleted, because an upload can arrive late: for seven more of these periods, and for at least one day.
 
+To find out why the objects of removed parts are still there, look at `state` and `waits_for` in `system.shared_merge_tree_garbage`:
+
+```sql
+SELECT state, waits_for, count(), formatReadableSize(sum(own_bytes))
+FROM system.shared_merge_tree_garbage
+WHERE table = 'events'
+GROUP BY ALL;
+```
+
+If nothing is deleted at all, the columns `last_cleaning_error` and `last_sweep_error` in `system.shared_merge_tree_epochs` show the error.
+
 ## Stop the deletion of objects {#stop-the-deletion-of-objects}
 
 If data was dropped by mistake, or if you suspect that something deletes too much, stop the deletion on all servers first:
@@ -189,7 +208,23 @@ If data was dropped by mistake, or if you suspect that something deletes too muc
 
 For the objects of a dropped table, only the first and the third step count.
 
-While the deletion is stopped, the log of each table in ClickHouse Keeper grows with each merge. So do not leave it like that for more than a few days.
+While the deletion is stopped, the log of each table in ClickHouse Keeper grows with each merge. So do not leave it like that for more than a few days: in the end, [inserts are refused](#when-inserts-are-delayed-or-refused).
+
+## When inserts are delayed or refused {#when-inserts-are-delayed-or-refused}
+
+Every change of a table is an entry in its log in ClickHouse Keeper. Entries are removed when every active replica has applied them. If something holds back the removal, the log grows, and the setting `shared_merge_tree_max_log_entries` of the table (100,000 by default) protects ClickHouse Keeper:
+
+| The log has more entries than | What happens |
+|---|---|
+| the limit | Each insert waits before it uploads anything, longer the longer the log is, up to `max_delay_to_insert` seconds. |
+| twice the limit | New inserts are refused with `TABLE_IS_READ_ONLY`. Nothing of a refused insert is in the table, so it can be repeated. |
+
+Merges, `DROP PARTITION` and queries go on. The error message says what holds back the log:
+
+- A replica that is behind. A replica that is more than the limit behind reads the set of parts again instead of the log, so this usually ends by itself. If it does not, look at `zookeeper_exception` of this replica in `system.replicas`. If its server is gone for good, [remove the replica](#remove-a-replica).
+- The deletion of objects, with its last error. It is also held back after `SYSTEM STOP CLEANUP`, or if the bucket refuses the deletion, see [Stop the deletion of objects](#stop-the-deletion-of-objects).
+
+Inserts are accepted again as soon as the log is short enough. Nothing has to be restarted.
 
 ## Restore a dropped partition {#restore-a-dropped-partition}
 
