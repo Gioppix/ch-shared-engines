@@ -79,3 +79,8 @@ echo "-- after a TRUNCATE"
 sql "TRUNCATE TABLE r1"
 restore 10
 show
+echo "-- the reply is lost, and the RESTORE goes on: its own parts are no reason to refuse it"
+sql "TRUNCATE TABLE r1"
+sql "SYSTEM ENABLE FAILPOINT smt_commit_partition_zk_fail_after_op"
+restore 10
+show

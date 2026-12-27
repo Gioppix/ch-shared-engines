@@ -39,7 +39,7 @@ function create()
 
 function restore()
 {
-    sql "RESTORE TABLE $1 AS $2 FROM $(backup "$1") SETTINGS allow_different_table_def = 1" | grep -oE "RESTORED|\([A-Z_]+\)$"
+    sql "RESTORE TABLE $1 AS $2 FROM $(backup "$1") SETTINGS allow_different_table_def = 1$3" | grep -oE "RESTORED|\([A-Z_]+\)$"
 }
 
 function show()
@@ -76,6 +76,30 @@ cat "$log"
 show killed
 restore source killed
 show killed
+
+# The table was empty at the beginning of the RESTORE, and somebody else adds rows before its commit.
+function restore_with()
+{
+    for i in 1 2; do
+        sql "CREATE TABLE $1$i (k UInt64) ENGINE = SharedMergeTree('$path/$1', '$i') PARTITION BY k % 2 ORDER BY k
+            SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    done
+    sql "SYSTEM ENABLE FAILPOINT smt_replace_partition_pause_before_commit"
+    restore source "$1"1 "$3" > "$log" &
+    sql "SYSTEM WAIT FAILPOINT smt_replace_partition_pause_before_commit PAUSE"
+    $2
+    sql "SYSTEM NOTIFY FAILPOINT smt_replace_partition_pause_before_commit"
+    wait
+    cat "$log"
+    show "$1"1
+}
+echo "-- another replica restores the same backup"
+restore_with twice "restore source twice2"
+echo "-- another replica inserts"
+function insert() { sql "INSERT INTO $1 VALUES (100)"; }
+restore_with inserted "insert inserted2"
+echo "-- the same, and it is allowed"
+restore_with allowed "insert allowed2" ", allow_non_empty_tables = 1"
 
 echo "-- more parts than one commit can add"
 sql "CREATE TABLE many (k UInt64) ENGINE = MergeTree PARTITION BY k ORDER BY k"

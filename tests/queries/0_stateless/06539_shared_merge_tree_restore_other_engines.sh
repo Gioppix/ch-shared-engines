@@ -75,4 +75,16 @@ sql "ALTER TABLE source DELETE WHERE k = 2 SETTINGS mutations_sync = 0"
 sql "ALTER TABLE source UPDATE s = 'x' WHERE k = 1 SETTINGS mutations_sync = 0"
 convert delete
 sql "DROP TABLE source SYNC"
+
+echo "-- ReplicatedMergeTree also stores the mutations that are finished"
+sql "CREATE TABLE source ($columns) ENGINE = ${replicated/source/finished} ORDER BY k SETTINGS $packed"
+sql "INSERT INTO source VALUES (1, 'a'), (2, 'b')"
+sql "ALTER TABLE source UPDATE s = concat(s, 'x') WHERE k = 1 SETTINGS mutations_sync = 2"
+sql "INSERT INTO source VALUES (3, 'c')"
+convert finished
+sql "SELECT k, s FROM shared_finished ORDER BY k"
+sql "SYSTEM STOP MERGES source"
+sql "ALTER TABLE source UPDATE s = concat(s, 'y') WHERE 1 SETTINGS mutations_sync = 0"
+convert unfinished
+sql "DROP TABLE source SYNC"
 # The other tables stay, so that the audit finds the record of each object.

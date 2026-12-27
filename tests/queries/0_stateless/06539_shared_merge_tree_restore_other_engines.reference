@@ -37,3 +37,13 @@ RESTORED
 BACKUP_CREATED
 would miss them: (DELETE WHERE k = 2); (UPDATE s = 'x' WHERE k = 1)
 0	0
+-- ReplicatedMergeTree also stores the mutations that are finished
+BACKUP_CREATED
+RESTORED
+3	6
+1	ax
+2	b
+3	c
+BACKUP_CREATED
+would miss them: (UPDATE s = concat(s, 'y') WHERE 1)
+0	0

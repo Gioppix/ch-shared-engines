@@ -8,12 +8,14 @@
 #include <DataTypes/IDataType.h>
 #include <Disks/SingleDiskVolume.h>
 #include <Disks/TemporaryFileOnDisk.h>
+#include <IO/Operators.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/ReadHelpers.h>
 #include <IO/copyData.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLTask.h>
+#include <Interpreters/InterpreterCreateQuery.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Parsers/ASTColumnDeclaration.h>
@@ -141,6 +143,15 @@ void checkKeeperOfDatabase(const ZooKeeperMetadataTransactionPtr & database_tran
             table_cluster, database_cluster);
 }
 
+[[noreturn]] void throwHasForeignRows(const StorageID & table_id)
+{
+    throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+        "The table {} was empty when the RESTORE has begun, but now it has rows that this RESTORE has not written. Another RESTORE or an INSERT "
+        "has added them, for example a materialized view that reads from Kafka. Nothing of this table was restored by this RESTORE. With the "
+        "setting `allow_non_empty_tables` = 1 the rows of the backup are added to them, a second time if they came from another RESTORE",
+        table_id.getNameForLogs());
+}
+
 }
 
 /// One statement that takes parts out of the table, or puts detached ones back. Repeating any step of it does no harm.
@@ -184,6 +195,9 @@ public:
     /// For a statement from the log of a `Replicated` database. Its last commit also finishes the entry of the database. Otherwise a server
     /// that dies between the two would leave an entry that another replica executes again. Each commit before that checks that this
     /// replica still executes the entry: after the end of a session, another one can have finished it, and new rows would be removed.
+    /// For the first commit of a `RESTORE`: Keeper refuses it if the table has any part, whichever server has added it.
+    void setNeedsEmptyTable() { needs_empty_table = true; }
+
     void setDatabaseTransaction(const ContextPtr & context, bool finishes_entry_)
     {
         database_transaction = context->getZooKeeperMetadataTransaction();
@@ -310,11 +324,19 @@ public:
         Source * source = nullptr, std::optional<Int32> metadata_version = {})
     {
         const String source_id = source ? source->commit.entry.id : "";
+        std::optional<size_t> index_of_empty_table;
         const auto result = [&]
         {
             try
             {
                 auto extra = source ? source->checks : Coordination::Requests{};
+                if (needs_empty_table)
+                {
+                    index_of_empty_table = extra.size();
+                    extra.push_back(zkutil::makeCheckRequest(joined.table->partsPath(), -1, false, Coordination::Stat{
+                        .czxid = -1, .mzxid = -1, .ctime = -1, .mtime = -1, .version = -1, .cversion = -1,
+                        .aversion = -1, .ephemeralOwner = -1, .dataLength = -1, .numChildren = 0, .pzxid = -1}));
+                }
                 if (is_last && finishes_entry)
                 {
                     takeDatabaseOperations(joined);
@@ -364,6 +386,8 @@ public:
             discard(new_parts);
 
         const auto & refused = std::get<Refused>(result);
+        if (index_of_empty_table && refused.extra_index == index_of_empty_table)
+            throwHasForeignRows(storage.getStorageID());
         switch (refused.reason)
         {
             case Refused::Reason::MissingInput:
@@ -463,6 +487,7 @@ private:
 
     ZooKeeperMetadataTransactionPtr database_transaction;
     bool finishes_entry = false;
+    bool needs_empty_table = false;
     String active_node_path;
     Coordination::Requests database_ops;
 
@@ -1443,8 +1468,10 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
 
 StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::uploadPartFromBackup(
     const JoinedPtr & joined, const IBackup & backup, const String & path_in_backup, const MergeTreePartInfo & info,
-    const StorageMetadataPtr & metadata_snapshot, bool keep_calculated_files, const PartitionStatement & statement, const ContextPtr & query_context)
+    const StorageMetadataPtr & metadata_snapshot, const DefinitionInBackup & definition, const PartitionStatement & statement,
+    const ContextPtr & query_context)
 {
+    const bool keep_calculated_files = definition.keep_calculated_files;
     const auto directory = "tmp_restore_" + getRandomASCIIString(32);
     const auto path = std::filesystem::path(relative_data_path) / directory;
     CopiedPart result;
@@ -1552,6 +1579,12 @@ StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::uploadPartFromBackup(
                 "The column {} has the type {} in the part {} of the backup, and the type {} in the table {}",
                 backQuoteIfNeed(column.name), column.type->getName(), path_in_backup, expected->type->getName(), getStorageID().getNameForLogs());
     }
+    for (const auto & [name, reason] : definition.calculated_differently)
+        if (!part->tryGetColumn(name))
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+                "The part {} of the backup is older than the column {}, so its values are calculated while reading, and the table {} would calculate others: {}. "
+                "Restore the table with the definition of the backup, run ALTER TABLE ... MATERIALIZE COLUMN {}, and change the definition after that",
+                path_in_backup, backQuoteIfNeed(name), getStorageID().getNameForLogs(), reason, backQuoteIfNeed(name));
 
     part->setMetadataVersion(metadata_snapshot->getMetadataVersion());
     part->modification_time = time(nullptr);
@@ -1567,9 +1600,10 @@ class StorageSharedMergeTree::PartsOfRestore : private boost::noncopyable
 public:
     PartsOfRestore(
         std::shared_ptr<StorageSharedMergeTree> storage_, BackupPtr backup_, ContextPtr context_, JoinedPtr joined_,
-        StorageMetadataPtr metadata_snapshot_, DefinitionInBackup definition_, size_t parts_left_)
+        StorageMetadataPtr metadata_snapshot_, DefinitionInBackup definition_, bool needs_empty_table_, size_t parts_left_)
         : storage(std::move(storage_)), backup(std::move(backup_)), context(std::move(context_)), joined(std::move(joined_))
-        , metadata_snapshot(std::move(metadata_snapshot_)), definition(definition_), statement(*storage, context), parts_left(parts_left_)
+        , metadata_snapshot(std::move(metadata_snapshot_)), definition(std::move(definition_)), needs_empty_table(needs_empty_table_)
+        , statement(*storage, context), parts_left(parts_left_)
     {
     }
 
@@ -1581,8 +1615,11 @@ public:
 
     void upload(const MergeTreePartInfo & info_in_backup, const String & path_in_backup)
     {
+        /// The first commit decides, but the uploads before it can take hours.
+        if (needs_empty_table && !storage->updater->getSnapshot().parts.empty())
+            throwHasForeignRows(storage->getStorageID());
         const MergeTreePartInfo info(info_in_backup.getPartitionId(), 0, 0, definition.keep_level ? info_in_backup.level : 0);
-        auto copy = storage->uploadPartFromBackup(joined, *backup, path_in_backup, info, metadata_snapshot, definition.keep_calculated_files, statement, context);
+        auto copy = storage->uploadPartFromBackup(joined, *backup, path_in_backup, info, metadata_snapshot, definition, statement, context);
         {
             std::lock_guard lock(mutex);
             /// So that the rows keep their order.
@@ -1621,6 +1658,8 @@ private:
             {
                 /// Of its own, because it can end with a commit whose outcome is unknown.
                 PartitionStatement commit(*storage, context);
+                if (needs_empty_table && !start)
+                    commit.setNeedsEmptyTable();
                 commit.run("the RESTORE", [&](const JoinedPtr & current)
                 {
                     if (!copies.empty() && copies.front().new_part.attempt->getJoined().epoch.epoch != current->epoch.epoch)
@@ -1651,6 +1690,7 @@ private:
     const JoinedPtr joined;
     const StorageMetadataPtr metadata_snapshot;
     const DefinitionInBackup definition;
+    const bool needs_empty_table;
     PartitionStatement statement;
 
     std::mutex mutex;
@@ -1661,23 +1701,46 @@ private:
 namespace
 {
 
-/// The other engines store the mutations that some part of the backup has not applied yet, and ignore them in RESTORE. Then an accepted
-/// `UPDATE` or `DELETE` is lost, and the values of a renamed column too.
-void checkMutationsInBackup(const IBackup & backup, const String & path, const StorageID & table_id)
+/// The other engines store mutations, and ignore them in RESTORE. If a part has not applied one of them yet, an accepted `UPDATE` or `DELETE`
+/// is lost, and the values of a renamed column too. `ReplicatedMergeTree` also stores the ones that are finished.
+void checkMutationsInBackup(
+    const IBackup & backup, const String & path, const VectorWithMemoryTracking<std::pair<MergeTreePartInfo, String>> & parts, const StorageID & table_id)
 {
     /// The names are numbers with leading zeros.
     auto names = backup.listFiles(path, /*recursive=*/ false);
     std::ranges::sort(names);
     Strings missing;
+    String older_part;
     for (const auto & name : names)
     {
         String text;
         readStringUntilEOF(text, *backup.readFile(joinBackupPath(path, name)));
-        constexpr std::string_view prefix = "commands: ";
-        const auto begin = text.starts_with(prefix) ? 0 : text.find(fmt::format("\n{}", prefix));
-        if (begin == String::npos)
-            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "Cannot read the mutation {} in the backup of the table {}", name, table_id.getNameForLogs());
-        ReadBufferFromString in(std::string_view(text).substr(text.find(prefix, begin) + prefix.size()));
+        ReadBufferFromString in(text);
+        /// `MergeTree` has one number for all partitions, see `backup` of `MergeTreeMutationEntry` and `ReplicatedMergeTreeMutationEntry`.
+        std::optional<Int64> number_for_all;
+        MapWithMemoryTracking<String, Int64> numbers;
+        if (text.starts_with("block number: "))
+            in >> "block number: " >> number_for_all.emplace() >> "\n";
+        else
+        {
+            size_t count = 0;
+            in >> "block numbers count: " >> count >> "\n";
+            for (size_t i = 0; i < count; ++i)
+            {
+                String partition_id;
+                in >> partition_id >> "\t";
+                in >> numbers[partition_id] >> "\n";
+            }
+        }
+        const auto older = std::ranges::find_if(parts, [&](const auto & part)
+        {
+            const auto it = numbers.find(part.first.getPartitionId());
+            const auto number = it == numbers.end() ? number_for_all : std::optional(it->second);
+            return number && part.first.getDataVersion() < *number;
+        });
+        if (older == parts.end())
+            continue;
+        in >> "commands: ";
         MutationCommands commands;
         commands.readText(in, /*with_pure_metadata_commands=*/ false);
         for (const auto & command : commands)
@@ -1696,14 +1759,18 @@ void checkMutationsInBackup(const IBackup & backup, const String & path, const S
                     break;
                 default:
                     missing.push_back(command.ast_text);
+                    if (older_part.empty())
+                        older_part = older->second;
             }
         }
     }
     if (!missing.empty())
         throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
             "The backup was made before these mutations had reached all parts of the table, so the restored table {} would miss them: {}. "
-            "Restore the backup into a MergeTree table, run ALTER TABLE with them there again in this order, wait until they are done, "
-            "and then use ATTACH PARTITION ... FROM", table_id.getNameForLogs(), fmt::join(missing, "; "));
+            "One of the parts without them is {}. Make another backup when they are done, see system.mutations. If the table does not exist any "
+            "more, restore this backup into a MergeTree table, run ALTER TABLE with them there again in this order, wait until they are done, and "
+            "then use ATTACH PARTITION ... FROM. Other parts can have them already, so be careful with a statement that must not run twice, like "
+            "UPDATE x = x + 1", table_id.getNameForLogs(), fmt::join(missing, "; "), older_part);
 }
 
 }
@@ -1719,7 +1786,7 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
             getStorageID().getNameForLogs(), definition->engine->name);
     if (restorer.isTableDefinitionSameAsInBackup(*this))
         /// The rules of `Graphite` are in the config of the server.
-        return {.keep_level = merging_params.mode != MergingParams::Graphite, .keep_calculated_files = true};
+        return {.keep_level = merging_params.mode != MergingParams::Graphite, .keep_calculated_files = true, .calculated_differently = {}};
 
     /// The parts are named by the partition key and sorted by the sorting key.
     const auto check_key = [&](const char * what, const ASTPtr & in_backup, const KeyDescription & expected)
@@ -1762,9 +1829,39 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
         throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "The TTL of the table {} is ({}), but in the backup it is ({}). Restore the table with "
             "the TTL of the backup, and change it afterwards with ALTER TABLE", getStorageID().getNameForLogs(), expected, in_backup);
 
+    /// A part that is older than a column has no values for it. The default can read any `ALIAS` or `EPHEMERAL` column.
+    const auto get_definition = [](const ColumnDescription & column)
+    {
+        auto res = column.type->getName();
+        if (column.default_desc.expression)
+            res += " " + toString(column.default_desc.kind) + " " + column.default_desc.expression->formatIgnoringRedundantParentheses();
+        return res;
+    };
+    DefinitionInBackup result{.keep_level = merging_params.mode == MergingParams::Ordinary, .keep_calculated_files = false, .calculated_differently = {}};
+    String different_base;
+    ColumnsDescription columns_in_backup;
+    if (const auto * columns = query->as<ASTCreateQuery>()->columns_list; columns && columns->columns)
+        columns_in_backup = InterpreterCreateQuery::getColumnsDescription(
+            *columns->columns, restorer.getContext(), LoadingStrictnessLevel::ATTACH, /*is_restore_from_backup=*/ true);
+    for (const auto & column : columns_in_backup)
+    {
+        const auto * other = metadata_snapshot->getColumns().tryGet(column.name);
+        if (!other || get_definition(column) == get_definition(*other))
+            continue;
+        const auto reason = fmt::format("{} is '{}' there and '{}' in the backup", backQuoteIfNeed(column.name), get_definition(*other), get_definition(column));
+        if (column.default_desc.kind == ColumnDefaultKind::Alias || column.default_desc.kind == ColumnDefaultKind::Ephemeral)
+            different_base = reason;
+        else
+            result.calculated_differently.emplace(column.name, reason);
+    }
+    if (!different_base.empty())
+        for (const auto & column : columns_in_backup.getAllPhysical())
+            if (metadata_snapshot->getColumns().has(column.name))
+                result.calculated_differently.emplace(column.name, different_base);
+
     /// `FINAL` takes a part with a level as merged by the rules of this table. An index, a projection or a statistic of the same name can
     /// have another expression, and nothing in the part shows that. Queries would leave out rows.
-    return {.keep_level = merging_params.mode == MergingParams::Ordinary, .keep_calculated_files = false};
+    return result;
 }
 
 void StorageSharedMergeTree::restoreDataFromBackup(
@@ -1805,12 +1902,14 @@ void StorageSharedMergeTree::restoreDataFromBackup(
     if (partitions)
         partition_ids = getPartitionIDsFromQuery(*partitions, context);
     VectorWithMemoryTracking<std::pair<MergeTreePartInfo, String>> selected;
+    bool has_mutations = false;
+    const String mutations_name = "mutations";
     for (const auto & name : backup->listFiles(data_path_in_backup, /*recursive=*/ false))
     {
         const auto path = joinBackupPath(data_path_in_backup, name);
-        if (name == "mutations")
+        if (name == mutations_name)
         {
-            checkMutationsInBackup(*backup, path, getStorageID());
+            has_mutations = true;
             continue;
         }
         const auto info = MergeTreePartInfo::tryParsePartName(name, format_version);
@@ -1821,9 +1920,12 @@ void StorageSharedMergeTree::restoreDataFromBackup(
     }
     if (selected.empty())
         return;
+    if (has_mutations)
+        checkMutationsInBackup(*backup, joinBackupPath(data_path_in_backup, mutations_name), selected, getStorageID());
 
     const auto parts = std::make_shared<PartsOfRestore>(
-        std::static_pointer_cast<StorageSharedMergeTree>(shared_from_this()), backup, context, joined, metadata_snapshot, definition, selected.size());
+        std::static_pointer_cast<StorageSharedMergeTree>(shared_from_this()), backup, context, joined, metadata_snapshot, definition,
+        /*needs_empty_table=*/ !restorer.isNonEmptyTableAllowed(), selected.size());
     for (const auto & [info, path] : selected)
         restorer.addDataRestoreTask([parts, info, path, current_component = Coordination::getCurrentComponent()]
         {
