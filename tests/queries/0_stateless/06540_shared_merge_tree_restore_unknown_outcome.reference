@@ -1,0 +1,24 @@
+BACKUP_CREATED
+-- the request is lost
+0 of them are there, and nobody knows yet whether the next 9 are
+(UNKNOWN_STATUS_OF_TRANSACTION)
+1 unknown
+0 unknown
+replica 1	0	0	0	0
+replica 2	0	0	0	0
+-- the reply is lost
+0 of them are there, and nobody knows yet whether the next 9 are
+(UNKNOWN_STATUS_OF_TRANSACTION)
+1 unknown
+0 unknown
+replica 1	30	735	9	3
+replica 2	30	735	9	3
+-- repeated
+it can have succeeded nevertheless
+(CANNOT_RESTORE_TABLE)
+replica 1	30	735	9	3
+replica 2	30	735	9	3
+-- after a TRUNCATE
+RESTORED
+replica 1	30	735	9	3
+replica 2	30	735	9	3

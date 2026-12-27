@@ -1,0 +1,39 @@
+-- packed
+BACKUP_CREATED
+RESTORED
+3	6
+a	1
+b	2
+2	0	0
+-- packedReplicated
+BACKUP_CREATED
+RESTORED
+3	6
+a	1
+b	2
+2	0	0
+-- full
+BACKUP_CREATED
+RESTORED
+3	6
+a	1
+b	2
+2	0	0
+-- fullReplicated
+BACKUP_CREATED
+RESTORED
+3	6
+a	1
+b	2
+2	0	0
+-- rows that a lightweight DELETE has hidden stay hidden
+BACKUP_CREATED
+RESTORED
+1	2
+-- mutations that are not finished: the first one changes no values
+BACKUP_CREATED
+RESTORED
+1	2
+BACKUP_CREATED
+would miss them: DELETE WHERE k = 2; UPDATE s = 'x' WHERE k = 1
+0	0

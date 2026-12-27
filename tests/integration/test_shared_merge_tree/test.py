@@ -125,6 +125,15 @@ def test_backup_of_replicas_at_different_positions():
     assert node1.query("SELECT count(), sum(k), uniqExact(_part) FROM restored") == "3\t6\t2\n"
     node1.query("DROP TABLE restored SYNC")
 
+    # As after an accident: the table is gone on all replicas. One of them restores the data, the other one gets it from the log.
+    for node in (node1, node2):
+        node.query("DROP TABLE b SYNC")
+    assert "RESTORED" in node1.query(f"RESTORE TABLE b ON CLUSTER both FROM {backup}")
+    for node in (node1, node2):
+        node.query("SYSTEM SYNC REPLICA b")
+        assert node.query("SELECT count(), sum(k), uniqExact(_part) FROM b") == "3\t6\t2\n"
+    assert sum(node.contains_in_log("Restored 2 parts from the backup") for node in (node1, node2)) == 1
+
     # The audit knows only the objects of the tables.
     for item in list(cluster.minio_client.list_objects(cluster.minio_bucket, "backups/", recursive=True)):
         cluster.minio_client.remove_object(cluster.minio_bucket, item.object_name)
