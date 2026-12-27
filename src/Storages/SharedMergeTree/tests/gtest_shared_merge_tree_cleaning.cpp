@@ -312,6 +312,54 @@ TEST_F(SharedMergeTreeCleaningTest, NewestEntryStays)
     EXPECT_FALSE(found.is_newest_garbage);
 }
 
+TEST_F(SharedMergeTreeCleaningTest, EmptyEntryLetsTheLastOneGo)
+{
+    const auto part = insert(1);
+    const auto last = merge({part, insert(2)}, "all_1_2_1");
+    setPositions(last);
+    auto found = table.findGarbage(*zk, first.joined, 100);
+    table.removeEntries(*zk, first.joined, found.empty_entries);
+    found = table.findGarbage(*zk, first.joined, 100);
+    ASSERT_TRUE(found.garbage.empty() && found.empty_entries.empty());
+    ASSERT_TRUE(found.is_newest_garbage);
+    EXPECT_FALSE(found.is_finished);
+    EXPECT_EQ(found.newest_entry, last);
+
+    /// The second one comes from another cleaner, or it is the same one after a lost reply.
+    for (size_t i = 0; i < 2; ++i)
+        table.appendEmptyEntry(*zk, first.joined, makeEntry("empty", 'f'), found.newest_entry);
+    EXPECT_EQ(zk->getChildren(table.logPath()).size(), 2);
+
+    /// A replica that has not applied it yet still needs the entry before it.
+    setPosition(first, last + 1);
+    found = table.findGarbage(*zk, first.joined, 100);
+    ASSERT_EQ(found.garbage.size(), 1);
+    EXPECT_FALSE(found.is_finished);
+    const auto plan = table.beginCleaning(*zk, first.joined, found.garbage.front());
+    ASSERT_TRUE(plan);
+    EXPECT_TRUE(plan->has_changed_list);
+    ASSERT_TRUE(table.finishCleaning(*zk, first.joined, *plan));
+
+    found = table.findGarbage(*zk, first.joined, 100);
+    EXPECT_FALSE(found.is_finished);
+    setPosition(second, last + 1);
+    found = table.findGarbage(*zk, first.joined, 100);
+    EXPECT_TRUE(found.is_finished);
+    EXPECT_FALSE(found.is_newest_garbage);
+}
+
+TEST_F(SharedMergeTreeCleaningTest, LostLeaseIsNoticed)
+{
+    const auto lease = table.takeLease(*zk, first.joined);
+    ASSERT_TRUE(lease && lease->is_own);
+    EXPECT_TRUE(table.isLeaseHeld(*zk, *lease));
+    table.removeLease(*zk, second.joined, *lease);
+    EXPECT_FALSE(table.isLeaseHeld(*zk, *lease));
+    /// The node of the next holder is another one.
+    ASSERT_TRUE(table.takeLease(*zk, second.joined));
+    EXPECT_FALSE(table.isLeaseHeld(*zk, *lease));
+}
+
 TEST_F(SharedMergeTreeCleaningTest, OnlyOpenEpochsHoldBack)
 {
     const auto a = insert(1);
