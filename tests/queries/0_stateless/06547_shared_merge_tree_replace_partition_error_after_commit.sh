@@ -50,3 +50,5 @@ sql "INSERT INTO r1 VALUES (2000)"
 show
 
 sql "DROP TABLE source SYNC"
+# `SYNC` does not wait until the objects are deleted, and the audit would find them.
+sql "SYSTEM WAIT BLOBS CLEANUP 's3_cache'"
