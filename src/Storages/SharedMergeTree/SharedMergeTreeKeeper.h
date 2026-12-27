@@ -44,7 +44,7 @@ private:
 class SharedMergeTreeKeeper
 {
 public:
-    SharedMergeTreeKeeper(SharedMergeTree::TableMarker marker_, SharedMergeTree::RegistryEntry registry_);
+    SharedMergeTreeKeeper(SharedMergeTree::TableMarker marker_, SharedMergeTree::RegistryEntry registry_, bool has_recovery_ = false);
 
     enum class OpenState
     {
@@ -121,6 +121,10 @@ public:
     /// object. Keeper could have lost a committed table after a lost reply.
     bool resolveCreate(zkutil::ZooKeeper & keeper, Creation & creation) const;
     String newEpoch(const zkutil::ZooKeeper & keeper, const UUID & random = UUIDHelpers::generateV4()) const;
+
+    /// For a table that was opened with the state `starting`, after its generation has got a first state in the object storage. Nobody
+    /// joins before. If somebody else was faster, nothing changes. Open the table again in both cases.
+    void setRecoveryOn(zkutil::ZooKeeper & keeper, const OpenResult & opened, Int64 position, const String & id) const;
 
     enum class JoinMode
     {
@@ -291,6 +295,9 @@ public:
         return registry;
     }
 
+    /// Whether the table has the feature `recovery`. It is the same for all epochs that can write.
+    bool hasRecovery() const { return has_recovery; }
+
     String metadataPath() const;
     String columnsPath() const;
     String partsPath() const;
@@ -305,6 +312,9 @@ public:
     String markerPath() const;
     String epochPath(const String & epoch) const;
     String tokenPath(const String & hash) const;
+    String recoveryPath() const;
+    /// Exists after the table was recovered in another Keeper. Then nothing may be committed or deleted here.
+    String replacedPath() const;
     String cleanerPath() const;
     String cleaningPath() const;
     String lastCleaningPath() const;
@@ -415,6 +425,12 @@ public:
     VoidRangeCleaning removeVoidRanges(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const std::function<void()> & check_cancelled = {}) const;
 
+    /// Why the log is long, for the operator: which replica, or what else, needs the entries up to `newest_entry`. The replica that asks
+    /// tells what it has applied itself, because its position in Keeper can be older.
+    String explainLongLog(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & own_replica, Int64 applied, Int64 newest_entry,
+        UInt64 max_log_entries) const;
+
     struct Sweep
     {
         /// When it began, by the clock of Keeper in seconds. What was written later is the matter of the next one.
@@ -451,6 +467,9 @@ public:
         Int32 version = 0;
     };
     using PartitionViews = MapWithMemoryTracking<String, PartitionView>;
+
+    /// Afterwards `readPartitions` finds the partition, also if it was never used before.
+    void createPartition(const std::shared_ptr<zkutil::ZooKeeper> & keeper, const JoinedEpoch & joined, const String & partition) const;
 
     /// A fresh view. The partitions that never had a block number are left out, so there is nothing to remove in them.
     /// Throws if the table or the epoch is gone, because then nobody can say that.
@@ -683,6 +702,8 @@ public:
             Token,
             /// Another statement has taken rows out of the partition. Call `readPartitions` again.
             Partition,
+            /// The table was recovered in another Keeper, and everything goes on there.
+            Replaced,
             Other,
         };
         Reason reason;
@@ -734,10 +755,16 @@ public:
             return fence;
         }
 
-        /// Only of an insert, `allocateDrop` or `allocateAttach`.
+        /// Only of an insert, `allocateDrop`, `allocateAttach` or an `allocateReplace` that removes the parts below it.
         Int64 blockNumber() const
         {
             return block;
+        }
+
+        /// Only of `allocateReplace`: one for each new part, in ascending order.
+        const VectorWithMemoryTracking<Int64> & blockNumbers() const
+        {
+            return new_blocks;
         }
 
     private:
@@ -747,6 +774,8 @@ public:
         {
             Block,
             Drop,
+            /// New parts in place of all others of the partition, or in addition to them.
+            Replace,
             Job,
             Attempt,
         };
@@ -769,11 +798,15 @@ public:
         String incarnation;
         String root;
         UInt64 shards;
+        bool has_recovery;
         String epoch_path;
         Kind kind;
         String partition;
         String fence;
         Int64 block = 0;
+        /// Besides `fence`, which alone decides about the outcome. They are removed by the commit, too.
+        Strings block_paths;
+        VectorWithMemoryTracking<Int64> new_blocks;
         State state = State::Allocated;
         String id;
         Floor floor{-1, {}};
@@ -825,6 +858,13 @@ public:
     std::unique_ptr<Commit> allocateAttach(
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const;
 
+    /// For `REPLACE PARTITION` and `ATTACH PARTITION FROM`: one block number for each of `count` new parts. With `view`, there is one
+    /// more below them, and the commit removes all parts below that one, as the commit of a drop does. `view` has to be older than
+    /// this call. Ask for them only when the new parts are complete, because no merge goes across these numbers.
+    std::unique_ptr<Commit> allocateReplace(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,
+        const String & partition, const PartitionView * view, size_t count) const;
+
     /// Removes each fence below the one of the drop whose operation can add a part. After that, only merges can change the parts
     /// below it. The operations notice it and take a new block number.
     void removeEarlierFences(const Commit & drop, const PartitionView & view, const std::function<void()> & check_cancelled = {}) const;
@@ -843,6 +883,7 @@ private:
         String registry_data;
         Int64 marker_czxid;
         Int32 format_version;
+        bool has_recovery;
         Coordination::RequestPtr checkMarker(const String & path) const;
     };
 
@@ -852,6 +893,8 @@ private:
         zkutil::ZooKeeper & keeper, const String & path, const String & root, const String & incarnation,
         bool dropping, const String & replica, OpenResult * result);
     TableState readTable(zkutil::ZooKeeper & keeper, bool dropping = false) const;
+    /// Part of every multi that commits, removes a record or prepares that. Not of `DROP TABLE`, and not of a join.
+    void checkNotReplaced(Coordination::Requests & ops) const;
     void checkCreation(const Creation & creation) const;
 
     struct LeaveResult
@@ -873,6 +916,7 @@ private:
     mutable UnorderedMapWithMemoryTracking<String, Int64> bases;
     SharedMergeTree::TableMarker marker;
     SharedMergeTree::RegistryEntry registry;
+    bool has_recovery;
 };
 
 struct SharedMergeTreeKeeper::OpenResult
@@ -892,6 +936,9 @@ struct SharedMergeTreeKeeper::OpenResult
     String metadata;
     String columns;
     Int32 metadata_version = 0;
+    Int64 marker_czxid = 0;
+    SharedMergeTree::Recovery recovery;
+    Int32 recovery_version = 0;
 };
 
 }

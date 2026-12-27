@@ -73,6 +73,9 @@ public:
     void shutdown(bool is_drop) override;
     void drop() override;
 
+    /// `SYSTEM RESTORE REPLICA`: joins again after the name of this replica was removed.
+    void restoreReplica();
+
     void checkTableCanBeRenamed(const StorageID & new_name) const override;
     void rename(const String & new_path_to_table_data, const StorageID & new_table_id) override;
 
@@ -152,6 +155,11 @@ public:
 
     void getStatus(ReplicatedTableStatus & res, bool with_zk_fields) override;
     bool isTableReadOnly() const override;
+    /// If an object is missing, the reason depends on the epoch under which this server has the part.
+    void explainReadError(const DataPartPtr & data_part) const override;
+    /// With the present exception. The code is `CORRUPTED_DATA` only if nobody was allowed to delete an object of the part.
+    std::exception_ptr explainMissingObject(const IMergeTreeDataPart & part) const;
+    void reportBrokenPart(DataPartPtr data_part) const override;
     time_t getAbsoluteDelay() const override;
     void getReplicaDelays(time_t & out_absolute_delay, time_t & out_relative_delay) override;
     bool waitForProcessingQueue(UInt64 max_wait_milliseconds, SyncReplicaMode sync_mode, std::unordered_set<String> source_replicas) override;
@@ -210,6 +218,8 @@ public:
     bool dropReplica(const String & replica, SharedMergeTreeSession::MemberObservation & observed, const QueryStatusPtr & query_status);
 
 private:
+    static inline const String recovery_setting_name = "shared_merge_tree_recovery_period_seconds";
+
     friend class SharedMergeTreeCleaner;
     friend class SharedMergeTreeMergeTask;
     friend class SharedMergeTreePartsUpdater;
@@ -223,6 +233,9 @@ private:
     void checkTable(const SharedMergeTreeKeeper::OpenResult & table) const;
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
+    SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
+    /// With 0, a replica could never have an entry that it has not applied yet.
+    UInt64 getMaxLogEntries() const;
 
     /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`. `tryStartPart` returns nothing if this
     /// server still writes another part to the directory.
@@ -337,6 +350,22 @@ private:
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
+    /// The bounds of the TTL come with a copied part, and merges delete rows by them. The columns that a TTL reads have the same types
+    /// already, because the structure is compared. This check can go as soon as merges ignore the bounds of parts without a `ttl hash`
+    /// in their record: a copied part gets none.
+    static void checkHasSameTTL(
+        const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
+        const String & command);
+    /// Copies of parts of another table, or of this one, that only wait for their block numbers.
+    struct CopiedPart;
+    using CopiedParts = VectorWithMemoryTracking<CopiedPart>;
+    CopiedPart copyPart(
+        const SharedMergeTreeSession::JoinedPtr & joined, const DataPartPtr & source, const MergeTreePartInfo & info, Int32 metadata_version,
+        bool keep_calculated_files, const PartitionStatement & statement, const ContextPtr & query_context);
+    /// One commit adds all of these parts and, with `replace`, removes all others of the partition. Keeps `copies` if it returns false.
+    bool tryReplacePartition(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool replace, CopiedParts & copies,
+        PartitionStatement & statement);
     /// The detached parts that a statement names, in the order of their blocks. Throws if one is named that does not exist.
     using DetachedRecords = VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>>;
     DetachedRecords selectDetachedParts(const ASTPtr & partition, bool part, bool part_like, const ContextPtr & query_context) const;

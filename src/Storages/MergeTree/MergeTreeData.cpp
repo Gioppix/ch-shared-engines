@@ -1424,7 +1424,16 @@ ConditionSelectivityEstimatorPtr MergeTreeData::getConditionSelectivityEstimator
         [&](size_t part_index)
         {
             ProfileEvents::increment(ProfileEvents::LoadedStatistics);
-            parts_statistics[part_index] = parts[part_index].data_part->loadStatistics(required_columns_set, statistics_cache.get());
+            const auto & data_part = parts[part_index].data_part;
+            try
+            {
+                parts_statistics[part_index] = data_part->loadStatistics(required_columns_set, statistics_cache.get());
+            }
+            catch (...)
+            {
+                explainReadError(data_part);
+                throw;
+            }
         },
         [&](size_t part_index)
         {
@@ -16373,9 +16382,11 @@ MergeTreeData & MergeTreeData::checkStructureAndGetMergeTreeData(
             "REPLACE/ATTACH PARTITION FROM a source table with `leader_election` is not supported");
 
     /// Its disk accepts only files of new parts of that table, and only the parts that this server has opened would be found.
-    if (src_data->isSharedStorage())
+    /// `SharedMergeTree` itself takes the parts from the log of the source and copies the objects.
+    if (src_data->isSharedStorage() && !isSharedStorage())
         throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-            "REPLACE/ATTACH PARTITION FROM a table with the engine {} is not supported yet. Use INSERT ... SELECT", src_data->getName());
+            "REPLACE/ATTACH PARTITION FROM a table with the engine {} into a table with the engine {} is not supported yet. Use INSERT ... SELECT",
+            src_data->getName(), getName());
 
     if (my_snapshot->getColumns().getAllPhysical().sizeOfDifference(src_snapshot->getColumns().getAllPhysical()))
         throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS, "Tables have different structure");

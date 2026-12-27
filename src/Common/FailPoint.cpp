@@ -75,6 +75,8 @@ namespace DB
     REGULAR(rocksdb_rename_fail_reopen) \
     ONCE(smt_commit_merge_mutate_zk_fail_after_op) \
     ONCE(smt_commit_merge_mutate_zk_fail_before_op) \
+    ONCE(smt_commit_partition_zk_fail_after_op) \
+    ONCE(smt_commit_partition_zk_fail_before_op) \
     ONCE(smt_commit_write_zk_fail_after_op) \
     ONCE(smt_commit_write_zk_fail_before_op) \
     ONCE(smt_restore_attach_retry) \
@@ -88,12 +90,17 @@ namespace DB
     ONCE(smt_add_part_sleep_after_add_before_commit) \
     ONCE(smt_sleep_in_constructor) \
     ONCE(smt_create_table_throw_after_join) \
+    ONCE(smt_create_table_throw_before_recovery_is_on) \
+    ONCE(smt_create_table_throw_before_recovery_starts) \
     REGULAR(smt_join_throw_before_request) \
     REGULAR(smt_join_out_of_memory) \
     REGULAR(smt_disconnect_like_crash) \
     ONCE(smt_join_throw_before_confirmation) \
     ONCE(smt_join_lose_reply) \
     REGULAR(smt_open_part_fail) \
+    REGULAR(smt_epoch_status_fail) \
+    REGULAR(smt_explain_missing_object_fail) \
+    PAUSEABLE_ONCE(smt_select_pause_before_read) \
     ONCE(smt_write_part_object_twice) \
     ONCE(smt_lose_part_object) \
     REGULAR(smt_keep_unknown_outcome) \
@@ -103,6 +110,7 @@ namespace DB
     PAUSEABLE(smt_updater_pause) \
     PAUSEABLE(smt_updater_task_pause) \
     PAUSEABLE(smt_remove_parts_pause) \
+    REGULAR(smt_load_parts_fail) \
     PAUSEABLE(smt_insert_pause_before_commit) \
     PAUSEABLE_ONCE(smt_insert_pause_before_send) \
     PAUSEABLE(smt_insert_pause_before_resolve) \
@@ -110,10 +118,14 @@ namespace DB
     PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \
     PAUSEABLE_ONCE(smt_drop_partition_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_replace_partition_pause_before_block_numbers) \
+    PAUSEABLE_ONCE(smt_replace_partition_pause_before_commit) \
     REGULAR(smt_drop_partition_in_small_chunks) \
     REGULAR(smt_slow_deletion_of_objects) \
     PAUSEABLE_ONCE(smt_sweep_pause_after_list) \
     PAUSEABLE_ONCE(smt_sweep_pause_before_delete) \
+    PAUSEABLE_ONCE(smt_dropped_table_pause_before_delete) \
+    REGULAR(smt_dropped_tables_have_no_lifetime) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
     ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \
@@ -600,6 +612,7 @@ namespace DB
     REGULAR(smt_new_part_loses_stream) \
     ONCE(smt_write_manifest_fail) \
     ONCE(smt_assign_job_conflict) \
+    ONCE(smt_partition_fail_after_acknowledge) \
     PAUSEABLE_ONCE(smt_metadata_update_pause_before_apply) \
     PAUSEABLE(mt_pause_before_register_mutation) \
     PAUSEABLE(optimize_query_pause_before_storage_call) \

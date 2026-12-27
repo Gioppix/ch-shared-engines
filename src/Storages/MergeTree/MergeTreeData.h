@@ -1424,6 +1424,10 @@ public:
     /// which reside on the same disk of the suspicious part.
     virtual void reportBrokenPart(MergeTreeData::DataPartPtr data_part) const;
 
+    /// Called while an exception from reading a file of the part is handled. An engine that knows more about the reason can throw
+    /// another exception instead.
+    virtual void explainReadError(const MergeTreeData::DataPartPtr & /*data_part*/) const {}
+
     /// TODO (alesap) Duplicate method required for compatibility.
     /// Must be removed.
     static ASTPtr extractKeyExpressionList(const ASTPtr & node)

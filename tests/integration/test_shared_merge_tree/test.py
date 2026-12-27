@@ -9,11 +9,13 @@ from helpers.cluster import ClickHouseCluster
 
 # What the tests of this file leave behind, all of them up to this one: dropped tables, and their objects. That is one marker for
 # each dropped table, one object for each part that was written, nothing else. The audit after each test compares these numbers.
+# The last test deletes the objects of the parts, except the one of its last table.
 RETAINED = {
     "test_replicated_database": (1, 3),
     "test_drop_replica_of_a_database": (6, 12),
     "test_deletion_is_switched_off": (7, 14),
     "test_sweep_deletes_only_what_nobody_can_own": (8, 16),
+    "test_objects_of_dropped_tables_are_deleted": (10, 11),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -178,14 +180,15 @@ def test_drop_replica_of_a_database():
         )
     node2.start_clickhouse()
     node2.query("DROP DATABASE other_name SYNC")
-    for number, (database, shard, _, on_node1) in enumerate(databases):
-        node2.query(f"DROP DATABASE {database} SYNC")
+    for number, (database, _, _, on_node1) in enumerate(databases):
         if database == "same_shard":
-            # The way back for node2.
-            node2.query(f"CREATE DATABASE {database} ENGINE = Replicated('/clickhouse/databases/{database}', '{shard}', '{{replica}}')")
-            node2.query(f"SYSTEM SYNC DATABASE REPLICA {database}")
+            # The way back for node2, first for the database and then for the table.
+            assert "SYSTEM RESTORE DATABASE REPLICA" in node2.query_and_get_error(f"SYSTEM RESTORE REPLICA {database}.t")
+            node2.query(f"SYSTEM RESTORE DATABASE REPLICA {database}")
+            node2.query(f"SYSTEM RESTORE REPLICA {database}.t")
             assert node2.query(f"SELECT k FROM {database}.t") == "1\n"
-            node2.query(f"DROP DATABASE {database} SYNC")
+            assert members(database) == ["1", "2", "new"]
+        node2.query(f"DROP DATABASE {database} SYNC")
         assert node1.query(f"SELECT k FROM left_{number}") == "1\n"
         if on_node1:
             node1.query(f"DROP DATABASE {database} SYNC")
@@ -389,3 +392,111 @@ def test_sweep_deletes_only_what_nobody_can_own():
     for node in (node1, node2):
         assert node.query("SELECT count(), sum(k) FROM s") == "3\t4\n"
         node.query("DROP TABLE s SYNC")
+
+
+def test_objects_of_dropped_tables_are_deleted():
+    """The server that drops the last replica is killed in the middle, and the one that goes on is killed before it deletes the first
+    objects. Tables that the tests above have dropped go, too. The table `t` stays, the audit after the test reads all of it."""
+    uuid = "3b9d6c02-7a15-4e8b-a4d7-9c1f5e2a8b60"
+    path = f"/clickhouse/tables/{uuid}/s1"
+    config = "/etc/clickhouse-server/config.d/dropped_tables_lifetime.xml"
+    setting = "shared_merge_tree_dropped_tables_lifetime"
+    timeout = 180
+
+    def wait_for(node, query, expected):
+        node.query_with_retry(query, retry_count=timeout * 2, sleep_time=0.5, check_callback=lambda result: result.strip() == expected)
+        assert node.query(query).strip() == expected
+
+    def write_config(node, seconds):
+        # The other setting counts after a restart, for the table that the server was dropping.
+        delay = "<database_atomic_delay_before_drop_table_sec>0</database_atomic_delay_before_drop_table_sec>"
+        node.exec_in_container(["bash", "-c", f"echo '<clickhouse><{setting}>{seconds}</{setting}>{delay}</clickhouse>' > {config}"])
+
+    def reload_config(node, seconds):
+        node.query("SYSTEM RELOAD CONFIG")
+        assert node.query(f"SELECT value FROM system.server_settings WHERE name = '{setting}'") == f"{seconds}\n"
+
+    def count_objects():
+        objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
+        return sum(f"/{incarnation}/" in item.object_name for item in objects)
+
+    def wait_for_deletion(node, expected):
+        """Until only these dropped tables have objects of parts."""
+        incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
+        assert len(incarnations) == 9
+        end = time.monotonic() + timeout
+        while True:
+            objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
+            names = [item.object_name for item in objects if "/recovery/" not in item.object_name]
+            if {i for i in incarnations if any(f"/{i}/" in name for name in names)} == expected:
+                return
+            assert time.monotonic() < end
+            time.sleep(0.1)
+
+    def create(name, table_path):
+        for node in (node1, node2):
+            node.query(
+                f"CREATE TABLE {name} (k UInt64) ENGINE = SharedMergeTree('{table_path}', '{{replica}}') ORDER BY k SETTINGS "
+                "storage_policy = 's3', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+            )
+
+    def incarnation_of():
+        return f"SELECT substring(name, 7) FROM system.zookeeper WHERE path = '{path}' AND name LIKE 'table-%'"
+
+    create("x", path)
+    incarnation = node1.query(incarnation_of()).strip()
+    dropped = f"SELECT state, last_error LIKE '%can be recovered%' FROM system.shared_merge_tree_dropped WHERE incarnation = '{incarnation}'"
+    for k in range(3):
+        node1.query(f"INSERT INTO x VALUES ({k})")
+    # A table that can be recovered has more objects here from the beginning.
+    recovery = f"data/recovery/{incarnation}/start-1"
+    cluster.minio_client.put_object(cluster.minio_bucket, recovery, io.BytesIO(b"x"), 1)
+    assert count_objects() == 5
+    node2.query("DROP TABLE x SYNC")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        node1.query("SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_cleanup")
+        drop = pool.submit(node1.query_and_get_answer_with_error, "DROP TABLE x SYNC")
+        wait_for(node2, dropped, "removing records\t0")
+        node1.stop_clickhouse(kill=True)
+        drop.result()
+
+    # The time has passed, but the other server neither finishes the drop nor deletes anything: the last records of a table that can be
+    # recovered may be only in Keeper.
+    write_config(node2, 0)
+    reload_config(node2, 0)
+    wait_for(node2, dropped, "removing records\t1")
+    wait_for_deletion(node2, {incarnation})
+    assert node2.query(f"SELECT count() FROM system.zookeeper WHERE path = '{path}' AND name = 'dropping-{incarnation}'") == "1\n"
+    assert count_objects() == 5
+
+    # Now it goes on. It leaves the parent, because it does not know who has created it.
+    node2.query("SYSTEM ENABLE FAILPOINT smt_dropped_table_pause_before_delete")
+    cluster.minio_client.remove_object(cluster.minio_bucket, recovery)
+    node2.query("SYSTEM WAIT FAILPOINT smt_dropped_table_pause_before_delete PAUSE")
+    assert node2.query(f"SELECT numChildren FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = '{uuid}'") == "0\n"
+    assert count_objects() == 4
+    node2.stop_clickhouse(kill=True)
+
+    # Its lease ends with its session. The registrations stay for a day, with the marker of each table, because an upload can be late.
+    write_config(node1, 0)
+    node1.start_clickhouse()
+    wait_for_deletion(node1, set())
+    assert count_objects() == 1
+    assert node1.query(dropped) == "deleting objects\t0\n"
+    wait_for(node1, "SELECT count() FROM system.dropped_tables WHERE table = 'x'", "0")
+    node2.start_clickhouse()
+
+    # Nothing goes before the time has passed.
+    for node in (node1, node2):
+        node.exec_in_container(["rm", config])
+        reload_config(node, 86400)
+    # The audit does not expect two dropped tables with one path.
+    path = f"/clickhouse/tables/{uuid}/s2"
+    create("y", path)
+    incarnation = node1.query(incarnation_of()).strip()
+    node1.query("INSERT INTO y VALUES (1)")
+    for node in (node1, node2):
+        node.query("DROP TABLE y SYNC")
+    assert node1.query(f"SELECT path, state, last_error FROM system.shared_merge_tree_dropped WHERE incarnation = '{incarnation}'") == f"{path}\tdeleting objects\t\n"
+    assert count_objects() == 2
