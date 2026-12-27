@@ -395,7 +395,7 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         /// These belong to the earlier epoch, and that one does not protect anything any more.
         removed_parts_in_use.clear();
         /// The entries before this position were not applied here, and their tokens are not known.
-        storage.cleaner->forgetTokens();
+        storage.cleaner->onNewEpoch();
         /// It belongs to the last session.
         next_entry_watch = {};
         oldest_unapplied_time = 0;
@@ -602,7 +602,7 @@ void SharedMergeTreePartsUpdater::run()
                 oldest_unapplied_time = ctime;
                 FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
-                storage.cleaner->addTokens(entry.tokens, czxid, ctime);
+                storage.cleaner->onEntry(entry.tokens, czxid, ctime);
             }
             oldest_unapplied_time = 0;
 

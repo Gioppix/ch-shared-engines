@@ -1,9 +1,12 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 
 #include <Core/BackgroundSchedulePool.h>
+#include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Interpreters/Context.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
+#include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -41,6 +44,9 @@ constexpr UInt64 max_round_ms = 60 * 1000;
 /// A round is much shorter, so a holder that keeps the same lease for that long hangs.
 constexpr UInt64 max_lease_ms = 3 * 60 * 1000;
 constexpr size_t tokens_in_one_step = 10 * zkutil::MULTI_BATCH_SIZE;
+constexpr size_t entries_in_one_step = 1000;
+/// The limit of S3 for one request.
+constexpr size_t objects_in_one_step = 1000;
 
 }
 
@@ -114,23 +120,28 @@ void SharedMergeTreeCleaner::stop()
 
 void SharedMergeTreeCleaner::wakeup()
 {
+    {
+        std::lock_guard lock(mutex);
+        is_round_requested = true;
+    }
     task->schedule();
 }
 
-void SharedMergeTreeCleaner::addTokens(const SharedMergeTreeKeeper::TokenHashes & hashes, Int64 czxid, Int64 ctime) noexcept
+void SharedMergeTreeCleaner::onEntry(const SharedMergeTreeKeeper::TokenHashes & new_tokens, Int64 czxid, Int64 ctime) noexcept
 {
-    if (hashes.empty())
-        return;
-
     try
     {
+        /// First, because the entry itself has to go one day, too.
+        scheduleNextRun();
+        if (new_tokens.empty())
+            return;
+
         std::lock_guard lock(mutex);
         /// If memory is short, the next round reads them from Keeper.
         const bool was_complete = std::exchange(is_complete, false);
-        for (const auto & hash : hashes)
+        for (const auto & hash : new_tokens)
             tokens.add({hash, czxid, ctime});
         is_complete = was_complete;
-        scheduleNextRun();
     }
     catch (...)
     {
@@ -138,12 +149,14 @@ void SharedMergeTreeCleaner::addTokens(const SharedMergeTreeKeeper::TokenHashes 
     }
 }
 
-void SharedMergeTreeCleaner::forgetTokens()
+void SharedMergeTreeCleaner::onNewEpoch()
 {
     std::lock_guard lock(mutex);
     tokens.clear();
     is_complete = false;
     ++generation;
+    /// The table can have garbage that nobody has removed yet.
+    scheduleNextRun();
 }
 
 void SharedMergeTreeCleaner::scheduleNextRun()
@@ -162,18 +175,26 @@ void SharedMergeTreeCleaner::run()
     if (isStopped())
         return;
 
-    bool is_done = false;
-    try
+    const auto current = storage.session->tryGetJoined();
+    bool is_done = current != nullptr;
+    auto run_step = [&](const char * what, auto && step)
     {
-        if (const auto current = storage.session->tryGetJoined())
-            is_done = removeOldTokens(*current);
-    }
-    catch (...)
-    {
-        if (isStopped())
+        if (!current || isStopped())
             return;
-        tryLogCurrentException(log, "Cannot remove old deduplication tokens, will try again");
-    }
+        try
+        {
+            is_done &= step();
+        }
+        catch (...)
+        {
+            is_done = false;
+            if (!isStopped())
+                tryLogCurrentException(log, fmt::format("Cannot remove {}, will try again", what));
+        }
+    };
+    /// Each on its own, so that a problem with one of them does not hold back the other.
+    run_step("old deduplication tokens", [&] { return removeOldTokens(*current); });
+    run_step("unused parts", [&] { return removeGarbage(*current); });
     if (!is_done)
         scheduleNextRun();
 }
@@ -184,12 +205,184 @@ void SharedMergeTreeCleaner::checkStopped() const
         throw Exception(ErrorCodes::ABORTED, "The cleaning was stopped");
 }
 
+bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
+{
+    auto & keeper = *current.keeper;
+    const auto & table = *current.table;
+
+    checkStopped();
+    /// Before anything is read, because the entries can be large, and one replica is enough for that.
+    const auto lease = takeLease(current);
+    if (!lease)
+    {
+        /// While Keeper is short of memory, nobody can take the lease. These requests only remove, so they help.
+        if (SharedMergeTreeKeeperBackoff::get(keeper)->tryStart().remainingPauseMs())
+            table.removeEntries(keeper, current.epoch, table.findGarbage(keeper, current.epoch, entries_in_one_step).empty_entries);
+        return false;
+    }
+    SCOPE_EXIT({ giveUpLease(current, *lease); });
+
+    const Stopwatch watch;
+    size_t removed_entries = 0;
+    size_t removed_parts = 0;
+    SCOPE_EXIT({
+        if (removed_entries)
+            LOG_DEBUG(log, "Removed {} entries of the log and {} parts", removed_entries, removed_parts);
+    });
+    while (true)
+    {
+        const auto found = table.findGarbage(keeper, current.epoch, entries_in_one_step);
+        if (found.garbage.empty() && found.empty_entries.empty())
+        {
+            if (found.is_newest_garbage)
+                appendEmptyEntry(current, found.newest_entry);
+            return found.is_finished;
+        }
+
+        table.removeEntries(keeper, current.epoch, found.empty_entries);
+        removed_entries += found.empty_entries.size();
+
+        bool has_failed = false;
+        for (const auto & garbage : found.garbage)
+        {
+            if (watch.elapsedMilliseconds() >= max_round_ms)
+                return false;
+            const auto outcome = removeGarbage(current, *lease, garbage);
+            if (outcome == Outcome::Stop)
+                return false;
+            if (outcome == Outcome::Failed)
+            {
+                has_failed = true;
+                continue;
+            }
+            ++removed_entries;
+            removed_parts += garbage.parts.size();
+        }
+        checkStopped();
+        if (has_failed || watch.elapsedMilliseconds() >= max_round_ms)
+            return false;
+    }
+}
+
+SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeGarbage(const Joined & current, const Lease & lease, const Garbage & garbage)
+{
+    while (true)
+    {
+        checkStopped();
+        std::optional<SharedMergeTreeKeeper::CleaningPlan> plan;
+        if (!tryWrite(current, [&]
+            {
+                plan = current.table->beginCleaning(*current.keeper, current.epoch, garbage);
+                return plan && plan->has_changed_list;
+            }))
+            return Outcome::Stop;
+        /// Another cleaner has finished it.
+        if (!plan)
+            return Outcome::Done;
+
+        if (const auto outcome = deleteObjects(current, lease, plan->unreferenced); outcome != Outcome::Done)
+            return outcome;
+
+        bool is_finished = false;
+        if (!tryWrite(current, [&]
+            {
+                is_finished = current.table->finishCleaning(*current.keeper, current.epoch, *plan);
+                return is_finished;
+            }))
+            return Outcome::Stop;
+        if (is_finished)
+            return Outcome::Done;
+        /// Another cleaner has changed the list. The parts are divided again, and to delete an object twice does no harm.
+    }
+}
+
+SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(const Joined & current, const Lease & lease, const RemovedParts & parts)
+{
+    const auto & marker = current.table->getMarker();
+    const auto object_storage = storage.overlay_disk->getObjectStorage();
+    StoredObjects objects;
+    /// The object with the highest number can be the manifest, which names all others of its part. So it goes when they are gone.
+    StoredObjects last_objects;
+
+    auto delete_step = [&](StoredObjects & step)
+    {
+        if (step.empty())
+            return Outcome::Done;
+        checkStopped();
+        /// Not for safety: whoever has taken the lease away does the same work.
+        if (!current.table->isLeaseHeld(*current.keeper, lease))
+            return Outcome::Stop;
+        try
+        {
+            const auto removed = SharedMergeTree::removeObjects(object_storage, step);
+            if (removed.size() != step.size())
+            {
+                LOG_WARNING(log, "The object storage has deleted only {} of {} objects, will try again. The first one of them is {}",
+                    removed.size(), step.size(), step.front().remote_path);
+                return Outcome::Failed;
+            }
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, fmt::format("Cannot delete {} objects, will try again. The first one of them is {}",
+                step.size(), step.front().remote_path));
+            return Outcome::Failed;
+        }
+        step.clear();
+        return Outcome::Done;
+    };
+
+    for (const auto & part : parts)
+    {
+        const auto id = SharedMergeTree::AttemptID::parse(part.uid);
+        for (UInt64 number = 0; number < part.own_blobs; ++number)
+        {
+            auto & target = number + 1 == part.own_blobs ? last_objects : objects;
+            target.emplace_back(storage.getObjectPath(id.blobKey(marker.incarnation, marker.shards, number)));
+            if (objects.size() < objects_in_one_step)
+                continue;
+            if (const auto outcome = delete_step(objects); outcome != Outcome::Done)
+                return outcome;
+        }
+    }
+    if (const auto outcome = delete_step(objects); outcome != Outcome::Done)
+        return outcome;
+
+    for (size_t start = 0; start < last_objects.size(); start += objects_in_one_step)
+    {
+        StoredObjects step(
+            last_objects.begin() + start, last_objects.begin() + std::min(start + objects_in_one_step, last_objects.size()));
+        if (const auto outcome = delete_step(step); outcome != Outcome::Done)
+            return outcome;
+    }
+    return Outcome::Done;
+}
+
+void SharedMergeTreeCleaner::appendEmptyEntry(const Joined & current, Int64 newest_entry)
+{
+    SharedMergeTree::LogEntry entry;
+    entry.type = "empty";
+    entry.epoch = current.epoch.epoch;
+    entry.id = storage.session->makeFence(current).toString();
+    entry.resolved = current.attempts->getResolved();
+    entry.replica = storage.zookeeper_info.replica_name;
+    entry.created = time(nullptr);
+    tryWrite(current, [&]
+    {
+        current.table->appendEmptyEntry(*current.keeper, current.epoch, entry, newest_entry);
+        return true;
+    });
+}
+
 bool SharedMergeTreeCleaner::removeOldTokens(const Joined & current)
 {
     UInt64 listed_generation = 0;
     bool must_list = false;
     {
         std::lock_guard lock(mutex);
+        /// No insert since this epoch has begun. An idle table keeps its tokens, so they do not have to be read, unless somebody asks.
+        if (tokens.empty() && !is_round_requested)
+            return true;
         listed_generation = generation;
         must_list = !is_complete;
     }
@@ -206,6 +399,7 @@ bool SharedMergeTreeCleaner::removeOldTokens(const Joined & current)
         for (const auto & node : listed)
             tokens.add(node);
         is_complete = true;
+        is_round_requested = false;
         LOG_DEBUG(log, "Read {} deduplication tokens that were created before", listed.size());
     }
 
@@ -225,16 +419,7 @@ bool SharedMergeTreeCleaner::removeOldTokens(const Joined & current)
     const auto lease = takeLease(current);
     if (!lease)
         return false;
-    SCOPE_EXIT({
-        try
-        {
-            current.table->removeLease(*current.keeper, current.epoch, *lease);
-        }
-        catch (...)
-        {
-            tryLogCurrentException(log, "Cannot give up the lease on cleaning");
-        }
-    });
+    SCOPE_EXIT({ giveUpLease(current, *lease); });
 
     const Stopwatch watch;
     for (size_t start = 0; start < old.size(); start += tokens_in_one_step)
@@ -280,14 +465,31 @@ SharedMergeTreeCleaner::TokenNodes SharedMergeTreeCleaner::findExisting(const Jo
     return nodes;
 }
 
-std::optional<SharedMergeTreeCleaner::Lease> SharedMergeTreeCleaner::takeLease(const Joined & current)
+bool SharedMergeTreeCleaner::tryWrite(const Joined & current, const std::function<bool()> & send)
 {
     auto request = SharedMergeTreeKeeperBackoff::get(*current.keeper)->tryStart();
     if (request.remainingPauseMs())
-        return {};
+        return false;
+    request.run(send);
+    return true;
+}
 
+void SharedMergeTreeCleaner::giveUpLease(const Joined & current, const Lease & lease) noexcept
+{
+    try
+    {
+        current.table->removeLease(*current.keeper, current.epoch, lease);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot give up the lease on cleaning");
+    }
+}
+
+std::optional<SharedMergeTreeCleaner::Lease> SharedMergeTreeCleaner::takeLease(const Joined & current)
+{
     std::optional<Lease> lease;
-    request.run([&]
+    tryWrite(current, [&]
     {
         lease = current.table->takeLease(*current.keeper, current.epoch);
         return lease && lease->is_own;
