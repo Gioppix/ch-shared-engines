@@ -350,8 +350,10 @@ private:
     void forgetHeld();
     /// The parts could not be loaded in the epoch `held`, so it holds back the whole log. This must not go on for ever.
     void closeUnloadedEpoch(const zkutil::ZooKeeperPtr & keeper);
-    /// The pause after a join that has not helped a replica that is too far behind.
+    /// The pause after a join that has not helped a replica that is too far behind, or after one that has failed.
     std::optional<Obstacle> findPauseBeforeJoin() const;
+    /// Returns the milliseconds until the next attempt.
+    UInt64 pauseAfterFailedJoin(const String & error);
     /// Returns false if the epoch can still be open.
     bool closeEpoch(const Joined & current);
 
@@ -439,6 +441,17 @@ private:
     std::optional<Stopwatch> since_last_sign;
     UInt64 sign_period_ms = 0;
     size_t failures = 0;
+    /// Attempts to join in a row that have ended with an exception that is not known to go away by itself.
+    struct FailedJoins
+    {
+        size_t count = 0;
+        String last_error;
+        /// The same with the time of the next attempt.
+        String reason;
+        UInt64 pause_ms = 0;
+        Stopwatch since_last;
+    };
+    FailedJoins failed_joins;
     BackgroundSchedulePoolTaskHolder task;
 };
 

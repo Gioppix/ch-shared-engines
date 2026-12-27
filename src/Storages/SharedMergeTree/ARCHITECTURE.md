@@ -771,6 +771,10 @@ All in one session. If the session changes, start again.
 
 The newest log entry is never trimmed, so step 2 always sees the head.
 
+**A join that fails is always tried again.** Final is only what the replica has found out from the state in Keeper: its name was removed, the path has another table or none, the format is not supported. After an error of Keeper or of the network, the next attempt follows after 10 s at most, and statements wait for it. Any other exception can go away as well, for example while the object storage refuses everything because its credentials are renewed, or after an operator has corrected the definition of the table. So there is another attempt too, after 5 s at first and 15 minutes at most, until one succeeds. Meanwhile the table is readonly, statements fail at once, and `zookeeper_exception` in `system.replicas` has the error, the number of failed attempts and the time of the next one. The log has each new error once.
+
+The pause has to grow, because not every attempt is free. Everything that can be checked before step 1 is checked there, above all what needs the object storage. But if the steps 2 to 6 fail, the epoch exists already. The next attempt does not go on with it: it closes it and creates another one, so each such attempt leaves a closed epoch and an entry in the log. Until then the process keeps showing signs of life under the open epoch. This must not begin a new attempt before its time.
+
 ### Is anybody alive under an epoch?
 
 A name can be taken, and a table dropped, only if nobody uses the epoch in the name. A copy of this server has the same UUIDs, so they prove nothing. The rule is the same for a join after a restart or `ATTACH`, for a `CREATE` that takes a name, for `DROP TABLE` with a found epoch, and for `SYSTEM DROP REPLICA` (section 7), where the second proof never applies. **Each of three things proves that nobody is alive:**
