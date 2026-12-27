@@ -1291,11 +1291,6 @@ QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &
     throwNotImplemented("lightweight updates");
 }
 
-void StorageSharedMergeTree::backupData(BackupEntriesCollector &, const String &, const std::optional<ASTs> &)
-{
-    throwNotImplemented("BACKUP");
-}
-
 void StorageSharedMergeTree::restoreDataFromBackup(RestorerFromBackup &, const String &, const std::optional<ASTs> &)
 {
     throwNotImplemented("RESTORE");

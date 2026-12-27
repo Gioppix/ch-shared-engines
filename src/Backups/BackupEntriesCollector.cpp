@@ -899,7 +899,8 @@ void BackupEntriesCollector::makeBackupEntriesForTablesDefs()
         LOG_TRACE(log, "Adding the definition of {} to backup", tableNameWithTypeToString(table_name.database, table_name.table, false));
         checkIsQueryCancelled();
 
-        ASTPtr new_create_query = table_info.create_table_query;
+        /// The storage compares its structure with the original one, see `tryGetCreateTableQuery`.
+        const ASTPtr new_create_query = table_info.create_table_query->clone();
         table_info.replicated_table_zk_path = extractZooKeeperPathFromReplicatedTableDef(new_create_query->as<const ASTCreateQuery &>(), context);
         adjustCreateQueryForBackup(new_create_query, context->getGlobalContext());
         renameDatabaseAndTableNameInCreateQuery(new_create_query, renaming_map, context->getGlobalContext());
@@ -907,6 +908,12 @@ void BackupEntriesCollector::makeBackupEntriesForTablesDefs()
         const String & metadata_path_in_backup = table_info.metadata_path_in_backup;
         backup_entries.emplace_back(metadata_path_in_backup, std::make_shared<BackupEntryFromMemory>(new_create_query->formatWithSecretsOneLine()));
     }
+}
+
+ASTPtr BackupEntriesCollector::tryGetCreateTableQuery(const QualifiedTableName & table_name) const
+{
+    const auto it = table_infos.find(table_name);
+    return it == table_infos.end() ? nullptr : it->second.create_table_query;
 }
 
 void BackupEntriesCollector::makeBackupEntriesForTablesData()

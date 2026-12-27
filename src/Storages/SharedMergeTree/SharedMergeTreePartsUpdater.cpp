@@ -931,7 +931,8 @@ void SharedMergeTreePartsUpdater::change(
             part->is_removed = true;
             if (!part->part)
                 --unopened_count;
-            part->part.reset();
+            if (!part->is_held)
+                part->part.reset();
             parts.erase(part->info);
         }
         if (!removed_parts.empty())
@@ -984,7 +985,7 @@ void SharedMergeTreePartsUpdater::change(
 
 void SharedMergeTreePartsUpdater::scheduleOpening(const TrackedPartPtr & part)
 {
-    if (part->part || part->is_opening || part->is_removed || opening_stopped)
+    if (part->part || part->is_opening || (part->is_removed && !part->is_held) || opening_stopped)
         return;
     part->is_opening = true;
     try
@@ -1048,6 +1049,14 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
             part->part = opened;
             part->error = nullptr;
             --unopened_count;
+        }
+        else if (part->is_held)
+        {
+            /// Only for the backup. The storage does not know it, so it goes with its last user.
+            storage.forgetPart(opened);
+            is_added = true;
+            part->part = opened;
+            part->error = nullptr;
         }
         part->is_opening = false;
     }
@@ -1129,6 +1138,46 @@ std::shared_ptr<const SharedMergeTree::PartRecord> SharedMergeTreePartsUpdater::
     auto lock = storage.readLockParts();
     const auto it = detached_parts.find(uid);
     return it == detached_parts.end() ? nullptr : it->second;
+}
+
+SharedMergeTreePartsUpdater::HeldParts SharedMergeTreePartsUpdater::holdParts(const std::optional<NameSet> & partition_ids)
+{
+    HeldParts res;
+    res.removing_entries = removing_entries;
+    auto lock = storage.readLockParts();
+    std::lock_guard opening_lock(opening_mutex);
+    res.position = position;
+    res.mutations = getMutations();
+    for (const auto & [info, part] : parts)
+    {
+        if (partition_ids && !partition_ids->contains(info.getPartitionId()))
+            continue;
+        res.parts.push_back(part);
+        part->is_held = true;
+    }
+    return res;
+}
+
+MergeTreeData::DataPartPtr SharedMergeTreePartsUpdater::openHeldPart(const TrackedPartPtr & part, const CheckCancelled & check_cancelled)
+{
+    std::unique_lock lock(opening_mutex);
+    chassert(part->is_held);
+    const auto failures_before = part->failures;
+    while (!part->part)
+    {
+        if (opening_stopped)
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table is shut down");
+        if (part->failures > failures_before)
+            rethrowCopy(part->error, fmt::format("Cannot open the part {}, which the backup needs", part->record->name));
+        /// Nobody else opens a part that was removed.
+        scheduleOpening(part);
+
+        part_opened.wait_for(lock, cancellation_period);
+        lock.unlock();
+        check_cancelled();
+        lock.lock();
+    }
+    return part->part;
 }
 
 SharedMergeTreePartsUpdater::Totals SharedMergeTreePartsUpdater::getTotals() const
@@ -1297,8 +1346,18 @@ bool SharedMergeTreePartsUpdater::isAnyPartInUse() const
         auto lock = storage.lockParts();
     }
 
+    /// The parts of a backup need not be open, and the storage does not know those that were opened after their removal.
+    {
+        std::lock_guard apply_lock(apply_mutex);
+        for (const auto & entry : removed_parts_in_use)
+            if (std::ranges::any_of(entry.tracked_parts, [](const auto & part) { return !part.expired(); }))
+                return true;
+    }
+
     auto lock = storage.readLockParts();
     std::lock_guard opening_lock(opening_mutex);
+    if (std::ranges::any_of(parts, [](const auto & part) { return part.second->is_held && part.second.use_count() > 1; }))
+        return true;
     return std::ranges::any_of(storage.data_parts_by_info, [&](const auto & part)
     {
         const auto it = parts.find(part->info);
@@ -1390,8 +1449,12 @@ SharedMergeTreePartsUpdater::Floor SharedMergeTreePartsUpdater::pinFloor()
 
 bool SharedMergeTreePartsUpdater::RemovedParts::isInUse() const
 {
-    auto is_used = [](const auto & part) { return !part.expired(); };
-    return std::ranges::any_of(tracked_parts, is_used) || std::ranges::any_of(parts, is_used);
+    return isHeld() || std::ranges::any_of(parts, [](const auto & part) { return !part.expired(); });
+}
+
+bool SharedMergeTreePartsUpdater::RemovedParts::isHeld() const
+{
+    return std::ranges::any_of(tracked_parts, [](const auto & part) { return !part.expired(); });
 }
 
 void SharedMergeTreePartsUpdater::forgetRemovedParts() noexcept
@@ -1466,6 +1529,7 @@ void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
     removed_parts_in_use.remove_if([](const auto & entry) { return !entry.isInUse(); });
     for (const auto & entry : removed_parts_in_use)
         record.in_use.push_back(entry.entry);
+    *removing_entries = std::ranges::count_if(removed_parts_in_use, &RemovedParts::isHeld);
     {
         std::lock_guard lock(floors->mutex);
         record.applied = position;

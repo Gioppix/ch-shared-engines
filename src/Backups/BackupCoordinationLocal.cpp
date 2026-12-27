@@ -160,6 +160,19 @@ String BackupCoordinationLocal::getRocksDBDataOwnerElectionId(const String & roc
     return rocksdb_tables.getTableId(rocksdb_dir);
 }
 
+void BackupCoordinationLocal::addSharedMergeTreeReplica(const String & table_zk_path, const SharedMergeTreeReplica & replica)
+{
+    std::lock_guard lock(shared_merge_tree_replicas_mutex);
+    shared_merge_tree_replicas[table_zk_path].push_back(replica);
+}
+
+std::vector<IBackupCoordination::SharedMergeTreeReplica> BackupCoordinationLocal::getSharedMergeTreeReplicas(const String & table_zk_path) const
+{
+    std::lock_guard lock(shared_merge_tree_replicas_mutex);
+    auto it = shared_merge_tree_replicas.find(table_zk_path);
+    return it == shared_merge_tree_replicas.end() ? std::vector<SharedMergeTreeReplica>{} : it->second;
+}
+
 
 void BackupCoordinationLocal::addFileInfos(BackupFileInfos && file_infos_)
 {
