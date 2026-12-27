@@ -336,13 +336,13 @@ void StorageSharedMergeTree::alterSchema(
             if (is_in_partition)
             {
                 /// It changes values and not the structure, like an `UPDATE`.
-                entry = commitMutation(mutation, /*schema=*/ nullptr, /*wait_for_mutations=*/ {}, query_context, check_cancelled);
+                entry = commitMutation(mutation, /*schema=*/ nullptr, schema.version - 1, /*wait_for_mutations=*/ {}, query_context, check_cancelled);
             }
             else
             {
                 mutation.alter_version = schema.version;
                 auto wait_for_mutations = [&] { return waitForMutationsBeforeAlter(/*only_of_alters=*/ false, deadline, check_cancelled); };
-                entry = commitMutation(mutation, &schema, wait_for_mutations, query_context, check_cancelled);
+                entry = commitMutation(mutation, &schema, schema.version - 1, wait_for_mutations, query_context, check_cancelled);
             }
         }
     }
