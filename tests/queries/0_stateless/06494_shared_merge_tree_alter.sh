@@ -23,12 +23,12 @@ function sql()
 # Only the name of the error.
 function error_of()
 {
-    sql "$1" | grep -oE -m1 'CANNOT_ASSIGN_ALTER|METADATA_MISMATCH|NOT_IMPLEMENTED|INCOMPATIBLE_COLUMNS|UNKNOWN_STATUS_OF_TRANSACTION|CORRUPTED_DATA|DUPLICATE_COLUMN'
+    sql "$1" | grep -oE -m1 'CANNOT_ASSIGN_ALTER|METADATA_MISMATCH|NOT_IMPLEMENTED|INCOMPATIBLE_COLUMNS|UNKNOWN_STATUS_OF_TRANSACTION|CORRUPTED_DATA|DUPLICATE_COLUMN|ALTER_OF_COLUMN_IS_FORBIDDEN'
 }
 
 function disable_failpoints()
 {
-    for name in smt_insert_pause_before_commit smt_alter_pause_before_commit; do
+    for name in smt_insert_pause_before_commit smt_alter_pause_before_commit smt_updater_task_pause; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -117,6 +117,15 @@ wait
 cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-alter"
 rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-alter"
 show_structure i1 i2
+
+echo "-- on a replica that is behind, in a query that keeps no metadata"
+for i in 1 2; do
+    sql "CREATE TABLE b$i (k UInt64, v Int64, w Int64 ALIAS v + 1) ENGINE = SharedMergeTree('$path/b', '$i') ORDER BY k $settings"
+done
+sql "SYSTEM ENABLE FAILPOINT smt_updater_task_pause"
+sql "ALTER TABLE b1 ADD INDEX iw w TYPE minmax"
+error_of "SET enable_shared_storage_snapshot_in_query = 0; ALTER TABLE b2 MODIFY COLUMN w ALIAS v + 2"
+sql "SYSTEM DISABLE FAILPOINT smt_updater_task_pause"
 
 echo "-- every entry of an ALTER has the next version"
 sql "SELECT groupArray(toUInt32(extract(value, 'metadata version: (\\d+)'))) FROM

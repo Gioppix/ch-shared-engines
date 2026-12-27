@@ -72,6 +72,8 @@ struct PartRecord : RemovedPart
     UInt64 bytes = 0;
     UInt64 uncompressed_bytes = 0;
     Int32 metadata_version = 0;
+    /// The hash of the TTLs by which the bounds in the part were calculated. Without it nobody knows whether they are from the present TTLs.
+    std::optional<String> ttl_hash;
     std::optional<String> partition;
     VectorWithMemoryTracking<File> minmax;
     String checksum;
