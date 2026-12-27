@@ -18,7 +18,7 @@ SET mutations_sync = 0;
 ALTER TABLE t_in_partition UPDATE s = concat(s, 'x') IN PARTITION 0 WHERE 1;
 ALTER TABLE t_in_partition DELETE IN PARTITION ID '1' WHERE i = 0;
 -- An expression is replaced with the partition that it names.
-ALTER TABLE t_in_partition UPDATE s = concat(s, 'y') IN PARTITION (1 + 1) WHERE i = 1;
+ALTER TABLE t_in_partition UPDATE s = concat(s, 'y') IN PARTITION toUInt8(1 + 1) WHERE i = 1;
 ALTER TABLE t_in_partition UPDATE s = concat(s, 'z') WHERE i = 1;
 
 SELECT 'before the mutations', * FROM t_in_partition ORDER BY p, i SETTINGS apply_mutations_on_fly = 0;
