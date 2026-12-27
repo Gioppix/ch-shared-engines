@@ -560,6 +560,7 @@ class Audit:
         names = self.k.children(f"{table}/log")
         entries = {}
         closed_in_log = {}
+        finished = defaultdict(int)
         for seq, name in sorted((sequence(name, "log"), name) for name in names):
             path = f"{table}/log/{name}"
             entry = read_log(self.k.get(path), seq)
@@ -582,6 +583,16 @@ class Audit:
                 if entry.closed in closed_in_log:
                     self.errors.append(f"repeated closure of {entry.closed} in {path}")
                 closed_in_log[entry.closed] = seq
+            # A cleaner may delete the objects of finished attempts that no record names. The author has built this entry and
+            # all before it while this attempt was open.
+            for kind, mark in entry.resolved.items():
+                finished[entry.epoch, kind] = max(finished[entry.epoch, kind], mark)
+            for part in entry.additions + entry.detached:
+                mark = finished[entry.epoch, part.uid[33]]
+                if number(part.uid[34:]) < mark:
+                    self.errors.append(
+                        f"addition of {part.uid} in {path}, although all below {mark} were finished"
+                    )
             entries[seq] = entry
         require(entries, f"missing log head for {table}")
         return entries, closed_in_log

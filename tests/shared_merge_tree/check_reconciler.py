@@ -551,7 +551,7 @@ class AuditTest(unittest.TestCase):
             f"/t/epochs/{EPOCH}/alive": b"",
             f"/t/epochs/{EPOCH}/position": "writes: 0\napplied: 0\nresolved: 1\t0\t0\t0\n",
             "/t/log/log-0000000001": (
-                f"type: insert\nepoch: {EPOCH}\nid: {UID}\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
+                f"type: insert\nepoch: {EPOCH}\nid: {UID}\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\n"
                 f"add: p_1_1_1\n{PART}\n"
             ),
         }
@@ -896,6 +896,28 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(), (0, ""))
         with self.assertRaisesRegex(ValueError, "inventory changed"):
             self.audit(changed=True)
+
+    def test_finished_attempts(self):
+        """The marks of an entry say which attempts are over. An attempt that is committed by it or later is not."""
+        first, second = "/t/log/log-0000000001", "/t/log/log-0000000002"
+        insert = self.nodes.pop(first)
+        empty = f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 2\nresolved: 1\t0\t0\t0\n"
+        with patch.dict(self.nodes, {first: insert, second: empty}):
+            self.assertEqual(self.audit(), (0, ""))
+        finding = f"addition of {UID} in {{}}, although all below 1 were finished"
+        with patch.dict(self.nodes, {first: empty, second: insert}):
+            self.assertEqual(self.audit(), (1, finding.format(second)))
+        with patch.dict(self.nodes, {first: insert.replace("resolved: 0", "resolved: 1"), second: empty}):
+            self.assertEqual(self.audit(), (1, finding.format(first)))
+        # The number is the one of an insert.
+        with patch.dict(self.nodes, {first: empty.replace("1\t0\t0\t0", "0\t1\t1\t1"), second: insert}):
+            self.assertEqual(self.audit(), (0, ""))
+        # Each epoch counts for itself.
+        other = "d" * 32
+        closed = {f"/t/closed_epochs/{other}": "created: 1\n"}
+        with patch.dict(self.nodes, {first: empty.replace(EPOCH, other), second: insert} | closed):
+            self.assertEqual(self.audit(), (0, ""))
 
     def test_altered(self):
         """The last `ALTER` with a mutation cannot be newer than the schema, whose version is 2 here."""
@@ -1486,7 +1508,7 @@ class AuditTest(unittest.TestCase):
         part = PART.replace("p_1_1_1", name).replace(UID, uid).replace(BLOB, key)
         self.nodes[f"/t/parts/{name}"] = part
         self.nodes["/t/log/log-0000000002"] = (
-            f"type: update\nepoch: {EPOCH}\nid: {uid}\nresolved: 1\t1\t0\t0\nreplica: r\ncreated: 1\n"
+            f"type: update\nepoch: {EPOCH}\nid: {uid}\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
             f"add: {name}\n{part}\n"
         )
         self.objects[key] = b"data"

@@ -153,8 +153,11 @@ def run(k, bucket, endpoint, proxy):
     def log(i):
         kind = "insert" if i == 1 else "drop"
         identity = uid if i == 1 else epoch + "-f" + str(i)
+        # The first insert is not finished before its entry is there.
+        finished = int(i != 1)
         return (
-            f"type: {kind}\nepoch: {identity[:32]}\nid: {identity}\nresolved: 1\t2\t3\t4\nreplica: r\ncreated: 1\n"
+            f"type: {kind}\nepoch: {identity[:32]}\nid: {identity}\nresolved: {finished}\t2\t3\t4\n"
+            "replica: r\ncreated: 1\n"
         )
 
     log1 = t + "/log/log-0000000001"
