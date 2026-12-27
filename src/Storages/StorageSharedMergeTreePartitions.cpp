@@ -123,7 +123,9 @@ public:
     }
 
     /// Calls `step` until it returns true, also in a new session.
-    void run(const String & what, const std::function<bool(const JoinedPtr &)> & step)
+    /// `after_unknown_outcome` tells the user what to do if nobody knows whether it was committed.
+    void run(const String & what, const std::function<bool(const JoinedPtr &)> & step,
+        const String & after_unknown_outcome = "The statement can be repeated")
     {
         ZooKeeperRetriesControl retries("StorageSharedMergeTree::PartitionStatement", storage.log.load(), {
             settings[Setting::keeper_max_retries],
@@ -188,7 +190,7 @@ public:
                 storage.updater->addUnresolved({std::move(sent->commit), std::move(attempts)});
             }
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
-                "Unknown whether {} was finished, because the reply of Keeper was lost: {}. The statement can be repeated", what, e.message());
+                "Unknown whether {} was finished, because the reply of Keeper was lost: {}. {}", what, e.message(), after_unknown_outcome);
         }
     }
 
@@ -871,7 +873,10 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
             copies.push_back(copyPart(joined, part, info, metadata_snapshot->getMetadataVersion(), is_same_engine, statement, query_context));
         }
         return tryReplacePartition(joined, partition_id, replace, copies, statement);
-    });
+    },
+    replace ? "The statement can be repeated" : fmt::format(
+        "If it was, the rows are in the partition {} already, and to repeat the statement would add them again. Wait until `unresolved_attempts` "
+        "in `system.shared_merge_tree_epochs` is 0 and look at the partition first", partition_id));
 
     if (!is_same_engine && !source_parts.empty() && metadata_snapshot->hasProjections())
         LOG_WARNING(log, "The parts of the partition {} were copied from another engine without their projections, so they are not merged "
