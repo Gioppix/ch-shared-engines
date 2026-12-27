@@ -112,6 +112,7 @@ namespace DB
     REGULAR(smt_drop_table_throw_before_cleanup) \
     PAUSEABLE_ONCE(smt_drop_partition_pause_before_commit) \
     REGULAR(smt_drop_partition_in_small_chunks) \
+    REGULAR(smt_slow_deletion_of_objects) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \
     ONCE(smt_insert_retry_timeout) \
@@ -588,6 +589,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_merge_pause_before_commit) \
     REGULAR(smt_merge_resolve_fail) \
     REGULAR(smt_merge_memory_limit) \
+    REGULAR(smt_merge_lose_rows) \
     ONCE(smt_write_manifest_fail) \
     ONCE(smt_assign_job_conflict) \
     PAUSEABLE_ONCE(smt_metadata_update_pause_before_apply) \

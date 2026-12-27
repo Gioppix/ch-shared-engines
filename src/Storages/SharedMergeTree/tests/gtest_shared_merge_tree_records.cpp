@@ -391,7 +391,8 @@ TEST(SharedMergeTreeRecords, InvalidFieldContext)
         EXPECT_TRUE(e.message().contains("123bad"));
         EXPECT_LT(e.message().size(), 512);
     }
-    expectInvalidRecord(Mutations{10'000'000'000ULL, {}});
+    expectInvalidRecord(Mutations{10'000'000'000ULL, {}, {}});
+    expectInvalidRecord(Mutations{1, 0, {}});
     auto create = checkFixture<LogEntry>(create_record);
     create.replica = "a/b";
     try
@@ -422,7 +423,14 @@ TEST(SharedMergeTreeRecords, MembershipAndCleaning)
     check(Token{}, "name: all_1_1_0\nuid: " + id + "-i1\nblock: 1\n", "name: all_1_1_0\nuid: " + id + "-f1\nblock: 1\n");
     check(BlockNumbers{}, "base: 100\nvoid: 1\t2\n", "base: 100\nvoid: 2\t1\n");
     check(Mutations{}, "next: 9999999999\n", "next: 10000000000\n");
+    check(Mutations{}, "next: 1\naltered: 2\n", "next: 1\naltered: 0\n");
+    check(Mutations{}, "next: 1\n", "next: 1\naltered: -1\n");
+    /// A mutation without an `ALTER` writes the record back as it was, except for the next id.
+    auto mutations = parseRecord<Mutations>(header + "next: 1\naltered: 2\n");
+    ++mutations.next;
+    EXPECT_EQ(serializeRecord(mutations), header + "next: 2\naltered: 2\n");
     check(Cleaning{}, "uid: " + id + "-i0\n", "uid: " + id + "-f0\n");
+    check(LastCleaning{}, "finished: 1\nreplica: r1\nerror: x\n", "finished: 1\nreplica: r1\nerror: \n");
     check(Attempt{}, "type: insert\ncreated: 1\n", "type: other\ncreated: 1\n");
     const auto job = header + "type: mutate\nuid: " + id;
     const String fields = "\ntarget: all_1_1_0_1\ninput: all_1_1_0\ncreated: 1\n";
@@ -871,6 +879,41 @@ TEST(SharedMergeTreeRecords, RejectInvalidChanges)
     auto merge = checkFixture<LogEntry>(merge_record);
     merge.removed.push_back(merge.removed.front());
     expectInvalidRecord(merge);
+}
+
+/// A merge that leaves no rows only removes its sources.
+TEST(SharedMergeTreeRecords, MergeWithoutResult)
+{
+    auto merge = checkFixture<LogEntry>(merge_record);
+    merge.added.clear();
+    const auto parsed = parseRecord<LogEntry>(serializeRecord(merge));
+    EXPECT_TRUE(parsed.added.empty());
+    ASSERT_EQ(parsed.removed.size(), 2);
+
+    /// The sources do not have to be neighbours.
+    auto changed = merge;
+    changed.removed.back().name = "all_5_5_0";
+    EXPECT_NO_THROW(serializeRecord(changed));
+    changed.removed.back().name = "other_2_2_0";
+    expectInvalidRecord(changed);
+
+    changed = merge;
+    std::ranges::reverse(changed.removed);
+    expectInvalidRecord(changed);
+
+    changed = merge;
+    changed.removed.clear();
+    expectInvalidRecord(changed);
+
+    changed = merge;
+    changed.id = String(epoch) + "-f0";
+    expectInvalidRecord(changed);
+
+    /// A mutation keeps its part, even if it has no rows any more.
+    changed = merge;
+    changed.type = "mutate";
+    changed.removed.pop_back();
+    expectInvalidRecord(changed);
 }
 
 TEST(SharedMergeTreeRecords, CloneKinds)

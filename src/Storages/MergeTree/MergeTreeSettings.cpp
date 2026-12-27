@@ -847,6 +847,11 @@ parts as inactive and deletes them only after `old_parts_lifetime` seconds.
 Inactive parts are removed if they are not used by current queries, i.e. if
 the `refcount` of the part is 1.
 
+For `SharedMergeTree`, this is the time between the commit that removes a part
+(a merge or `DROP PARTITION`, for example) and the deletion of its objects from
+the object storage. Each replica uses its own value of the setting, and any of
+them can delete the objects, so the smallest value counts.
+
 `fsync` is not called for new parts, so for some time new parts exist only
 in the server's RAM (OS cache). If the server is rebooted spontaneously, new
 parts can be lost or damaged. To protect data inactive parts are not deleted
@@ -2168,6 +2173,28 @@ For testing. Do not change it.
 Stop merges assignment for shared merge tree. A replica without this setting
 can still assign merges of the same table.
 )", 0) \
+    DECLARE(Seconds, shared_merge_tree_dropped_parts_lifetime, 24 * 60 * 60, R"(
+For `SharedMergeTree` only. The time in seconds between `DROP PARTITION`,
+`DROP PART`, `TRUNCATE` or `REPLACE PARTITION` and the deletion of the objects
+of the removed parts from the object storage. Until then, a partition that was
+dropped by mistake can be restored. If `old_parts_lifetime` is longer, it is
+used instead.
+
+Each replica uses its own value of the setting, and any of them can delete the
+objects, so the smallest value counts. Set it to `0` if the space has to be free
+soon.
+)", 0, \
+        {"27.1", 24 * 60 * 60, 24 * 60 * 60, "New setting"}) \
+    DECLARE(UInt64, shared_merge_tree_max_deleted_objects_per_hour, 1000000, R"(
+The number of objects of merged and dropped parts that a replica of a
+`SharedMergeTree` table deletes from the object storage in one hour. When it is
+reached, the rest has to wait. It slows down the damage that a defect can do.
+`0` means no limit.
+
+If a table needs more than that all the time, its log in ClickHouse Keeper grows
+without end, so raise the setting for such a table.
+)", 0, \
+        {"27.1", 1000000, 1000000, "New setting"}) \
     DECLARE(Bool, shared_merge_tree_use_zookeeper_connection_pool, false, R"(
 If enabled, SharedMergeTree uses one of server-level pooled ZooKeeper sessions.
 )", 0, \
@@ -2350,14 +2377,21 @@ the implementation applies a minimum of 200 ms, so the next run is jittered in [
 )", 0, \
         {"26.4", 300, 1800, "Increase default replica set background update interval to 30 minutes"}, \
         {"26.2", 300, 300, "New setting"}) \
-    DECLARE(Seconds, shared_merge_tree_inactive_replica_cutoff_seconds, 0, R"(
-For how long an inactive replica is still taken into account by the background cleanup
-(`OutdatedPartsQuorumThread`): while a replica has been inactive for less than this many seconds,
-it still holds back removal of outdated parts and truncation of finished mutations. A value of 0
-means use the default of two ZooKeeper session timeouts.
-Only in ClickHouse Cloud
+    DECLARE(Seconds, shared_merge_tree_inactive_replica_cutoff_seconds, 600, R"(
+For how long a replica of a `SharedMergeTree` table without a session in Keeper still holds back the cleaning of merged and dropped
+parts and of the log. After that, another replica closes its epoch. When the replica comes back, it cannot commit anything that it has
+begun before, and it reads the whole set of parts again. No data is lost. A query that such a replica still runs can fail with an
+exception. The time begins when another replica that is cleaning sees that the session has ended. A value that is smaller than the
+time in which a connected replica gives a sign of life counts as that time.
 )", 0, \
+        {"27.1", 0, 600, "Closing an epoch too early costs a replica a complete join, and a lost replica delays only the cleaning"}, \
         {"26.6", 0, 0, "New setting which controls for how long an inactive replica is taken into account by the background cleanup (0 means two ZooKeeper session timeouts)"}) \
+    DECLARE(UInt64, shared_merge_tree_max_log_entries, 100000, R"(
+How far a replica of a `SharedMergeTree` table that has no session in Keeper can be behind the log of the table and still keep its
+epoch by signs of life. If it is further behind, its epoch is closed after `shared_merge_tree_inactive_replica_cutoff_seconds` also
+when it gives them, because it would hold back the log of the whole table.
+)", 0, \
+        {"27.1", 100000, 100000, "New setting"}) \
     DECLARE(Bool, allow_reduce_blocking_parts_task, true, R"(
 Background task which reduces blocking parts for shared merge tree tables.
 Only in ClickHouse Cloud
@@ -2580,6 +2614,8 @@ do not carry them over to the new parts.
 Enable it only after all replicas are upgraded to a version that knows this setting: the older versions
 write `ttl.txt` without the time, so a TTL merge executed by them is not byte-identical to the same merge
 executed with this setting, and the replica that commits it later has to fetch the merged part.
+
+It has no effect for `SharedMergeTree` tables, which always store these times.
 
 Use the same value on all replicas: `ALTER TABLE ... MODIFY SETTING` is not replicated, so use `ON CLUSTER`.
 With different values, a merged or mutated part can get a different checksum, and the replica has to fetch it.

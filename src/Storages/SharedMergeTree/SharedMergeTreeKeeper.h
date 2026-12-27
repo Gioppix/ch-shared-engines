@@ -5,11 +5,13 @@
 
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/UUID.h>
 
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <variant>
@@ -305,6 +307,7 @@ public:
     String tokenPath(const String & hash) const;
     String cleanerPath() const;
     String cleaningPath() const;
+    String lastCleaningPath() const;
     String retiredPath(const String & uid) const;
     /// Its children are the parts that use objects of this one.
     String referencesPath(const String & uid) const;
@@ -363,6 +366,8 @@ public:
     struct Lease
     {
         Int64 czxid;
+        /// By the clock of Keeper, in milliseconds.
+        Int64 ctime;
         /// False if another epoch or an earlier session of this one holds it.
         bool is_own;
     };
@@ -373,6 +378,8 @@ public:
     /// Removes only this node, never the one of a later holder.
     void removeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const;
     bool isLeaseHeld(zkutil::ZooKeeper & keeper, const Lease & lease) const;
+    /// Replaces the node, so that others see that the holder goes on. A write that grows. Returns nothing if the lease was lost.
+    std::optional<Lease> renewLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const;
 
     struct TokenNode
     {
@@ -393,6 +400,23 @@ public:
     bool removeTokens(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease, const TokenNodes & nodes,
         const std::function<void()> & check_cancelled = {}) const;
+
+    struct VoidRangeCleaning
+    {
+        /// False if a range was added meanwhile. Then try again.
+        bool is_finished = true;
+        size_t removed = 0;
+        /// For each range that has to stay the last token in it. While that one exists, the range cannot go.
+        TokenNodes last_tokens;
+    };
+
+    /// Removes each void range that no token has a block in. If one cannot be read, no range is removed.
+    VoidRangeCleaning removeVoidRanges(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const std::function<void()> & check_cancelled = {}) const;
+
+    /// Writes how a round of cleaning has ended, with an empty `error` if it had none.
+    void writeLastCleaning(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & replica, Int64 now, std::string_view error) const;
 
     /// What a statement needs to know that takes rows out of a partition.
     struct PartitionView
@@ -432,14 +456,48 @@ public:
         /// another entry has to follow before they can go.
         bool is_newest_garbage = false;
         Int64 newest_entry = -1;
-        /// Nothing is left, not even something that has to wait: the log has only one entry, which
-        /// each open epoch has passed and which has removed no part, and there is no `retired` record.
+        /// Nothing is left, not even something that has to wait for a replica or a reference: there is no `retired` record, each
+        /// open epoch has passed all entries of the log, and these are only the newest one, if it has removed no part, and the
+        /// ones that are too young. While `Holding::holds_all` is set, there must not be any of the latter.
         bool is_finished = false;
+        /// Garbage that has to wait because of `Holding`.
+        size_t held = 0;
+        /// The ones of them that were read just now. If there are any, another call can find more.
+        size_t newly_held = 0;
+    };
+
+    /// Which garbage with parts has to stay for now, although nobody needs it. This is only a delay. Whether something can go
+    /// at all never depends on it.
+    struct Holding
+    {
+        struct Entry
+        {
+            Int64 ctime = 0;
+            /// A statement has dropped or replaced the parts, and nothing has taken over their rows.
+            bool is_dropped = false;
+        };
+
+        bool holds_all = false;
+        /// In milliseconds by the clock of Keeper. An entry that is younger stays.
+        Int64 max_ctime = std::numeric_limits<Int64>::max();
+        Int64 max_ctime_of_dropped = std::numeric_limits<Int64>::max();
+        /// The entries that were held before, so that they are not read in each round and do not take the place of others.
+        MapWithMemoryTracking<Int64, Entry> entries;
+        /// The uids that were being deleted then. A new one can belong to an entry that is held here, if it is old enough for another
+        /// replica. If that one has died, somebody has to finish the deletion.
+        UnorderedSetWithMemoryTracking<String> being_deleted;
+
+        /// How many milliseconds are missing until the entry is old enough. Not positive if it is.
+        Int64 getMissingAge(const Entry & entry) const
+        {
+            return entry.ctime - (entry.is_dropped ? max_ctime_of_dropped : max_ctime);
+        }
+        bool holds(const Entry & entry) const { return holds_all || getMissingAge(entry) > 0; }
     };
 
     /// Reads at most `max_entries` entries, the oldest first, and as many that are still in use. What it
     /// finds stays garbage forever, but only the same session can begin to clean it.
-    GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries) const;
+    GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries, Holding & holding) const;
 
     /// The division of the parts of one `Garbage`.
     struct CleaningPlan
@@ -469,6 +527,46 @@ public:
     /// A lost reply does no harm. A write that grows.
     void appendEmptyEntry(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const SharedMergeTree::LogEntry & entry, Int64 newest_entry) const;
+
+    /// An open epoch without `active`, so its replica has no session. All of this was read at the same moment.
+    struct InactiveEpoch
+    {
+        String epoch;
+        String replica;
+        UInt64 session_timeout_ms = 0;
+        Int64 czxid = 0;
+        /// Each reconnect changes it, also one whose session has ended again. The end of a session does not.
+        Int64 pzxid = 0;
+        Int32 alive_version = 0;
+        Int32 position_version = 0;
+        /// The replica holds back too much of the log. Then a sign of life does not protect its epoch.
+        bool is_behind = false;
+
+        /// Whether nobody has used the epoch between this read and the later one.
+        bool isUnusedUntil(const InactiveEpoch & later) const;
+    };
+
+    /// The own epoch is never one of them. A stale read does no harm: `closeInactiveEpoch` compares all of it again.
+    VectorWithMemoryTracking<InactiveEpoch> findInactiveEpochs(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, UInt64 max_log_entries) const;
+    /// Only after the whole cutoff, with what was read when it began. Afterwards nothing that was written under this epoch can be
+    /// committed, and cleaning does not wait for the replica. The replica stays a member and joins again when it comes back.
+    /// Returns false if somebody has used the epoch since, or if it is closed already. A write that grows.
+    bool closeInactiveEpoch(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const InactiveEpoch & epoch, const SharedMergeTree::LogEntry & close) const;
+
+    enum class CompactResult
+    {
+        /// There are only a few nodes, or somebody else has changed the list at the same time.
+        Nothing,
+        /// This has written the list. More nodes can be left.
+        Moved,
+        /// The list has no room, so the nodes stay.
+        Full,
+    };
+    /// Moves the proofs that epochs were closed from their own nodes into one list, if there are many. No proof is ever lost.
+    /// A write that grows.
+    CompactResult compactClosedEpochs(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
     /// What Keeper shows about one replica.
     struct ReplicaStatus

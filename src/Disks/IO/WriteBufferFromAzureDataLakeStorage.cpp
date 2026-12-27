@@ -234,6 +234,12 @@ void WriteBufferFromAzureDataLakeStorage::ensureCreated()
     if (file_created)
         return;
 
+    if (write_settings.object_storage_write_in_one_request)
+        throw Exception(
+            ErrorCodes::AZURE_BLOB_STORAGE_ERROR,
+            "The file {} has to be written by a single request, but ADLS Gen2 creates a file before it is filled",
+            blob_path);
+
     Azure::Storage::Files::DataLake::CreateFileOptions create_options;
     create_options.Metadata = metadata;
     if (!write_settings.object_storage_write_if_none_match.empty())

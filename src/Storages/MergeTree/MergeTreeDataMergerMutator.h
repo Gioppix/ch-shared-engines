@@ -10,6 +10,7 @@
 #include <Storages/MergeTree/MutateTask.h>
 
 #include <expected>
+#include <mutex>
 #include <optional>
 
 namespace DB
@@ -142,6 +143,9 @@ private:
     MergeTreeData & data;
 
     LoggerPtr log;
+
+    /// `OPTIMIZE` and the background can select at the same time. `MergeTree` has a lock around that, but not all engines do.
+    mutable std::mutex ttl_merge_times_mutex;
 
     /// Time of the last TTL delete merge selected in each partition; lost on restart, see `persist_ttl_merge_times`.
     PartitionIdToTTLs delete_ttl_merge_times_by_partition;
