@@ -38,14 +38,18 @@ function check()
     sql "CREATE TABLE source$i $2"
     sql "INSERT INTO source$i $3"
     sql "BACKUP TABLE source$i TO $(backup $i)" | cut -f 2
-    local j=0 definition
+    local j=0 definition arguments
     for definition in "${@:4}"; do
         j=$((j + 1))
         definition="${definition/ENGINE = /ENGINE = Shared}"
         # The path and the replica come before the other arguments of the engine.
-        [[ $definition == *MergeTree\(* ]] && definition="${definition/MergeTree(/MergeTree('$path/t$i$j', '1', }" ||
-            definition="${definition/MergeTree/MergeTree('$path/t$i$j', '1')}"
-        sql "CREATE TABLE t$i$j $definition ${settings:-SETTINGS} storage_policy = 's3_cache'"
+        arguments="'$path/t$i$j', '1'"
+        if [[ $definition == *MergeTree\(* ]]; then
+            definition="${definition/MergeTree(/MergeTree($arguments, }"
+        else
+            definition="${definition/MergeTree/MergeTree($arguments)}"
+        fi
+        sql "CREATE TABLE t$i$j $definition ${settings:-SETTINGS} storage_policy = 's3_cache'" || exit 1
         sql "RESTORE TABLE source$i AS t$i$j FROM $(backup $i) SETTINGS allow_different_table_def = 1" | result
         sql "SELECT count(), sum(cityHash64(*)) = (SELECT sum(cityHash64(*)) FROM source$i) FROM t$i$j SETTINGS enable_filesystem_cache = 0"
     done
