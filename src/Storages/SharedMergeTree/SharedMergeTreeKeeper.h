@@ -429,6 +429,9 @@ public:
     };
     using PartitionViews = MapWithMemoryTracking<String, PartitionView>;
 
+    /// Afterwards `readPartitions` finds the partition, also if it was never used before.
+    void createPartition(const std::shared_ptr<zkutil::ZooKeeper> & keeper, const JoinedEpoch & joined, const String & partition) const;
+
     /// A fresh view. The partitions that never had a block number are left out, so there is nothing to remove in them.
     /// Throws if the table or the epoch is gone, because then nobody can say that.
     PartitionViews readPartitions(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Strings & partitions) const;

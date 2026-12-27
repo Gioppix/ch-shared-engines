@@ -675,7 +675,12 @@ bool StorageSharedMergeTree::tryReplacePartition(
     /// As for `DROP PARTITION`: before the block numbers, so that another statement which is committed in between is noticed.
     SharedMergeTreeKeeper::PartitionViews views;
     if (replace)
+    {
+        /// Also a partition that was never used needs the number of a drop. Without it, two statements at the same time do not notice
+        /// each other, and the rows of both stay.
+        table.createPartition(joined->keeper, joined->epoch, partition_id);
         views = table.readPartitions(*joined->keeper, joined->epoch, {partition_id});
+    }
     const auto view = views.find(partition_id);
     auto entry = statement.makeEntry(*joined, "replace");
     auto commit = table.allocateReplace(
