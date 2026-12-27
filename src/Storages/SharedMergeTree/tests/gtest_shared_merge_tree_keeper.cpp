@@ -2218,7 +2218,7 @@ protected:
     auto send()
     {
         Commit::MoveSource source{std::move(drop), out, pin(2), view, 0};
-        auto result = commit->send(in, pin(0), other.checkNoRecovery(*zk, table), nullptr, nullptr, &source);
+        auto result = commit->send(in, pin(0), other.checkNoRecovery(*zk, table), nullptr, nullptr, /*metadata_version=*/ {}, &source);
         drop = std::move(source.commit);
         return result;
     }
