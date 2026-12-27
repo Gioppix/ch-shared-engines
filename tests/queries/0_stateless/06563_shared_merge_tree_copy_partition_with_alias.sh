@@ -65,7 +65,7 @@ for definition in "INDEX i al TYPE minmax GRANULARITY 1" "INDEX i al * 2 TYPE se
         # From another engine, parts come without their indexes and projections, so there both copies are right.
         for target in other same; do
             for use in 0 1; do
-                sql "SELECT count() FROM ${target}_$source WHERE al IN (7, 1006) SETTINGS use_skip_indexes = $use;
+                sql "SELECT (SELECT count() FROM ${target}_$source WHERE al = 7), (SELECT count() FROM ${target}_$source WHERE al = 1006) SETTINGS use_skip_indexes = $use;
                     SELECT k % 2 AS g, sum(al) FROM ${target}_$source GROUP BY g ORDER BY g SETTINGS optimize_use_projections = $use"
             done | tr '\n\t' '  '
             echo
