@@ -1086,7 +1086,7 @@ void SharedMergeTreePartsUpdater::schedulePositionWrite()
 
 SharedMergeTreePartsUpdater::Floor SharedMergeTreePartsUpdater::pinFloor()
 {
-    /// Every commit comes through here just before it is sent.
+    /// Every insert, merge and statement comes through here just before its commit is sent.
     storage.recovery->lookBeforeCommit();
 
     std::lock_guard lock(floors->mutex);

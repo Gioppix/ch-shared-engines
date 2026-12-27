@@ -77,6 +77,28 @@ function count_deltas()
     sql "SELECT count() FROM s3('$(get_directory "$1")/delta-*', 'clickhouse', 'clickhouse', 'One')"
 }
 
+# Instead of the next delta: one with copies of these entries, numbered from the position on. Sets `delta`.
+function write_other_delta()
+{
+    local table=$1 position id numbers=() texts=() header="" i
+    position=$(get_position "$table")
+    id=$(sql "SELECT extract(value, '\nid: ([0-9a-z-]+)') FROM system.zookeeper WHERE path = '$root/$table' AND name = 'recovery'")
+    shift
+    delta="$(get_directory "$table")/delta-0000000001-$(printf %020d "$position")"
+    for i in "$@"; do
+        texts+=("(SELECT value FROM system.zookeeper WHERE path = '$root/$table/log' AND toUInt64(substring(name, 5)) = $i)")
+        numbers+=("'\nentry: $((position + ${#texts[@]}))\t', toString(length(${texts[-1]}))")
+    done
+    header=$(IFS=,; echo "${numbers[*]}")
+    sql "INSERT INTO FUNCTION s3('$delta', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
+        SELECT concat('format version: 1\nfrom id: $id\nto: $((position + $#))', $header, '\n\n', $(IFS=,; echo "${texts[*]}"))"
+}
+
+function remove_object()
+{
+    curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$1"
+}
+
 function close_generation()
 {
     sql "INSERT INTO FUNCTION s3('$(get_directory "$1")/generation-0000000001', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
@@ -140,27 +162,47 @@ create old 1 10000
 sql "INSERT INTO old_1 VALUES (1), (2), (3)"
 sql "ALTER TABLE old_1 DROP PARTITION 1"
 position=$(get_position old)
-id=$(sql "SELECT extract(value, '\nid: ([0-9a-z-]+)') FROM system.zookeeper WHERE path = '$root/old' AND name = 'recovery'")
 # This adds one entry. The delta says that there was another one after it.
 sql "DETACH TABLE old_1"
 [[ $(get_last_entry old) == $((position + 1)) ]] || echo "unexpected last entry"
-delta="$(get_directory old)/delta-0000000001-$(printf %020d "$position")"
-sql "INSERT INTO FUNCTION s3('$delta', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
-    WITH (SELECT value FROM system.zookeeper WHERE path = '$root/old/log' AND toUInt64(substring(name, 5)) = $position + 1) AS known,
-        (SELECT value FROM system.zookeeper WHERE path = '$root/old/log' AND toUInt64(substring(name, 5)) = $position) AS lost
-    SELECT concat('format version: 1\nfrom id: $id\nto: ', toString($position + 2),
-        '\nentry: ', toString($position + 1), '\t', toString(length(known)), '\nentry: ', toString($position + 2), '\t', toString(length(lost)),
-        '\n\n', known, lost)"
+write_other_delta old $((position + 1)) "$position"
 sql "ATTACH TABLE old_1"
 wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%The object storage has the log entry $((position + 2)), but Keeper does not have it. The table has to be recovered%'
     FROM system.replicas WHERE database = currentDatabase() AND table = 'old_1'"
 expect TABLE_IS_READ_ONLY "has to be recovered" "INSERT INTO old_1 VALUES (4)"
 # It has not even joined.
 [[ $(get_last_entry old) == $((position + 1)) ]] || echo "the log has changed"
-curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$delta"
+remove_object "$delta"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'old_1'"
 sql "INSERT INTO old_1 VALUES (5)"
 sql "SELECT k FROM old_1 ORDER BY k"
+
+echo "-- a statement finds a delta with another entry than its own"
+sql "ALTER TABLE old_1 DROP PARTITION 2"
+position=$(get_position old)
+write_other_delta old "$position"
+expect TABLE_IS_READ_ONLY "The change was committed with the log entry $((position + 1)), but the object storage does not have this entry yet" "ALTER TABLE old_1 DROP PARTITION 3"
+sql "SELECT zookeeper_exception LIKE '%The log entry $((position + 1)) in Keeper is not the one in the object storage%'
+    FROM system.replicas WHERE database = currentDatabase() AND table = 'old_1'"
+[[ $(get_position old) == "$position" ]] || echo "the position has moved"
+remove_object "$delta"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'old_1'"
+sql "ALTER TABLE old_1 DROP PARTITION 5"
+check_waited old
+sql "SELECT count() FROM old_1"
+
+echo "-- somebody recovers the table in another Keeper: nothing is deleted any more"
+create c 1 10000
+sql "SYSTEM STOP CLEANUP c_1"
+sql "INSERT INTO c_1 VALUES (1), (2); INSERT INTO c_1 SELECT 1 SETTINGS deduplicate_insert = 'disable'"
+sql "OPTIMIZE TABLE c_1 PARTITION 1 SETTINGS optimize_throw_if_noop = 1"
+# The object storage has the merge now, so its inputs could go.
+sql "ALTER TABLE c_1 DROP PARTITION 2"
+close_generation c
+sql "SYSTEM START CLEANUP c_1"
+wait_for "SELECT count() FROM system.zookeeper WHERE path = '$root/c' AND name = 'replaced'"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$root/c/retired'"
+# The audit finds the objects of the retired parts, too.
 
 echo "-- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop"
 close_generation t

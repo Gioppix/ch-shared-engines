@@ -179,11 +179,11 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
     }
     catch (...)
     {
-        /// The object storage can answer again at any time. Until then, nothing could be inserted anyway.
         tryLogCurrentException(log, "Cannot compare the log of the table with the object storage, will try again");
+        /// The object storage can answer again at any time. Until then, nothing could be inserted anyway. But a damaged object stays.
         return Problem{
             .reason = fmt::format("The log of the table cannot be compared with the object storage: {}", getCurrentExceptionMessage(false)),
-            .ends_by_itself = true};
+            .ends_by_itself = getCurrentExceptionCode() != ErrorCodes::CORRUPTED_DATA};
     }
     has_problem = false;
     if (!result && generation)
@@ -226,11 +226,16 @@ void SharedMergeTreeRecovery::look(const Joined & current)
 
 void SharedMergeTreeRecovery::lookBeforeCommit()
 {
-    if (!generation || clock_gettime_ns() - last_look_ns < periods_between_looks * getPeriodMs() * 1'000'000)
+    if (!generation)
         return;
-    /// Otherwise Keeper refuses the commit, because its session or its epoch is gone.
-    if (const auto current = storage.session->tryGetJoined())
-        look(*current);
+    const bool is_recent = clock_gettime_ns() - last_look_ns < periods_between_looks * getPeriodMs() * 1'000'000;
+    if (is_recent && !has_problem)
+        return;
+    const auto current = storage.session->tryGetJoined();
+    if (!current || has_problem)
+        throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED,
+            "Nothing can be committed before the table was compared with the object storage in the next session");
+    look(*current);
 }
 
 void SharedMergeTreeRecovery::lookBeforeDeletion(const Joined & current)

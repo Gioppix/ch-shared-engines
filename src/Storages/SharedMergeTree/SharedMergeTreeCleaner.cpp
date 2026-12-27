@@ -362,6 +362,7 @@ bool SharedMergeTreeCleaner::closeLostEpochs(const Joined & current)
         close.replica = storage.zookeeper_info.replica_name;
         close.created = time(nullptr);
         close.closed = epoch.epoch;
+        storage.recovery->lookBeforeCommit();
         bool is_closed = false;
         if (!tryWrite(current, [&]
             {
@@ -653,6 +654,7 @@ void SharedMergeTreeCleaner::appendEmptyEntry(const Joined & current, Int64 newe
     entry.resolved = current.attempts->getResolved();
     entry.replica = storage.zookeeper_info.replica_name;
     entry.created = time(nullptr);
+    storage.recovery->lookBeforeCommit();
     tryWrite(current, [&]
     {
         current.table->appendEmptyEntry(*current.keeper, current.epoch, entry, newest_entry);
