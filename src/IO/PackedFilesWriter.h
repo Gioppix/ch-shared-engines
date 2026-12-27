@@ -127,12 +127,9 @@ public:
     [[nodiscard]] FinalizePlan prepareFinalize(const Strings & files_order_hint, UInt8 version) const;
 
     /// Dumps the index and the contents of the files into the provided output write buffer
-    /// according to @plan.
-    void finalize(WriteBuffer & out, const FinalizePlan & plan) const;
-
-    /// The first bytes that @finalize writes with this plan: the index and as many whole files as fit into `max_size` bytes.
-    /// Empty if the index does not fit. Ends before a file whose data was moved out of memory.
-    [[nodiscard]] String getHead(const FinalizePlan & plan, size_t max_size) const;
+    /// according to @plan. Returns the first `head_size` bytes of the archive, or all of a shorter one.
+    /// They are copied from the memory that is written, so a caller can later prove that it reads the same bytes.
+    String finalize(WriteBuffer & out, const FinalizePlan & plan, size_t head_size = 0) const;
 
     /// Convenience overload of the two calls above for callers that write into a buffer which is
     /// already open - for example, into a region of a larger file - where a throwing preparation
