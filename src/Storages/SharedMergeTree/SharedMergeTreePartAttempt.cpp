@@ -414,6 +414,7 @@ PartRecord SharedMergeTreePartAttempt::makeAttached(const PartRecord & source, c
     std::erase_if(manifest.files, [](const auto & file) { return file.path == IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME; });
     manifest.files.push_back({IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, invalidated.str()});
     std::ranges::sort(manifest.files, {}, &File::path);
+    record.removeUnusedOwners(manifest);
     writeManifest(manifest, record);
     return record;
 }

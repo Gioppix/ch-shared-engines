@@ -11,7 +11,7 @@ path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
 
 function sql()
 {
-    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --allow_drop_detached 1 --select_sequential_consistency 1 -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --allow_drop_detached 1 --alter_partition_verbose_result 1 --select_sequential_consistency 1 -q "$1" 2>&1
 }
 
 function cleanup()
