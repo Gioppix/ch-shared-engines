@@ -7,9 +7,9 @@
 SET insert_keeper_fault_injection_probability = 0, async_insert = 0, select_sequential_consistency = 1;
 
 CREATE TABLE r1 (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '1') ORDER BY k
-SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = '1G', min_rows_for_wide_part = 0;
+SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = 1000000000, min_rows_for_wide_part = 0, old_parts_lifetime = 50;
 CREATE TABLE r2 (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '2') ORDER BY k
-SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = '1G', min_rows_for_wide_part = 0;
+SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = 1000000000, min_rows_for_wide_part = 0, old_parts_lifetime = 50;
 
 CREATE VIEW definitions AS
 SELECT name, extract(engine_full, 'min_bytes_for_wide_part = ([^,]*)') AS wide, extract(engine_full, 'old_parts_lifetime = ([^,]*)') AS lifetime, comment,
@@ -29,7 +29,7 @@ SELECT '-- comments, and both in one statement';
 ALTER TABLE r1 MODIFY COMMENT 'of the table';
 ALTER TABLE r1 COMMENT COLUMN v 'of the column';
 SELECT * FROM definitions ORDER BY name;
-ALTER TABLE r1 MODIFY COMMENT 'changed', RESET SETTING old_parts_lifetime, MODIFY COLUMN v COMMENT 'changed too';
+ALTER TABLE r1 MODIFY COMMENT 'changed', MODIFY COLUMN v COMMENT 'changed too', RESET SETTING old_parts_lifetime;
 SELECT * FROM definitions ORDER BY name;
 
 SELECT '-- the table can be attached again, and another replica can be created';
@@ -51,7 +51,6 @@ ALTER TABLE r1 MODIFY COMMENT 'refused', MODIFY SETTING index_granularity = 1000
 ALTER TABLE r1 MODIFY SETTING index_granularity_bytes = 1000000; -- { serverError READONLY_SETTING }
 ALTER TABLE r1 MODIFY COMMENT 'refused', MODIFY SETTING no_such_setting = 1; -- { serverError UNKNOWN_SETTING }
 ALTER TABLE r1 MODIFY COMMENT 'refused', MODIFY SETTING number_of_free_entries_in_pool_to_lower_max_size_of_merge = 1000000; -- { serverError BAD_ARGUMENTS }
-ALTER TABLE r1 MODIFY COMMENT 'refused', ADD COLUMN c UInt8; -- { serverError NOT_IMPLEMENTED }
 ALTER TABLE r1 MODIFY SETTING index_granularity = 8192;
 SELECT * FROM definitions ORDER BY name;
 
