@@ -111,6 +111,7 @@ merge_without_session 2 before
 echo "-- the same, but only the reply was lost, and the table finds the new part later"
 merge_without_session 3 after
 
+start=$(sql "SELECT now()")
 echo "-- many merges end while there is no session. Half of the threads may wait, and the other merges give up at once"
 threads=$(sql "SELECT value FROM system.server_settings WHERE name = 'background_pool_size'")
 merges=$((threads / 2 + 1))
@@ -126,7 +127,7 @@ wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDataba
 sql "SYSTEM DISABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
 wait_for "SELECT count() = 0 FROM system.merges WHERE database = currentDatabase()"
 sql "SYSTEM FLUSH LOGS part_log, text_log"
-sql "SELECT 'gave up at once', countDistinct(message) FROM system.text_log WHERE event_date >= yesterday()
+sql "SELECT 'gave up at once', countDistinct(message) FROM system.text_log WHERE event_date >= yesterday() AND event_time >= '$start'
     AND position(logger_name, '$CLICKHOUSE_DATABASE.r1') > 0 AND message LIKE '%does not wait for Keeper, because $((threads / 2)) merges%'"
 sql "SELECT 'not committed', count() = $merges FROM system.part_log WHERE database = currentDatabase() AND table = 'r1'
     AND event_type = 'MergeParts' AND error != 0 AND toUInt32OrZero(partition_id) >= 100"
