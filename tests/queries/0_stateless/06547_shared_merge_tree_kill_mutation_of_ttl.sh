@@ -55,4 +55,14 @@ sql "SELECT 'background', 'rows', count() FROM background"
 sql "OPTIMIZE TABLE background FINAL"
 show background
 
-for table in optimized_1 optimized_3 background; do sql "SYSTEM STOP MERGES $table"; done
+# A part that has missed the mutation cannot be attached again. The message says how to avoid that.
+create detached 1
+sql "ALTER TABLE detached DETACH PARTITION tuple()"
+sql "ALTER TABLE detached ATTACH PARTITION tuple()" | grep -o -m1 'METADATA_MISMATCH\|OPTIMIZE TABLE ... PARTITION ... FINAL' | sort -u
+sql "INSERT INTO detached SELECT now(), number FROM numbers(3)"
+sql "SELECT 'detached', 'rows', count() FROM detached"
+sql "ALTER TABLE optimized_1 DETACH PARTITION tuple()"
+sql "ALTER TABLE optimized_1 ATTACH PARTITION tuple()"
+sql "SELECT 'optimized_1', 'attached', count() FROM optimized_1"
+
+for table in optimized_1 optimized_3 background detached; do sql "SYSTEM STOP MERGES $table"; done

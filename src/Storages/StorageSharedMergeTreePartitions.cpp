@@ -496,7 +496,8 @@ void StorageSharedMergeTree::checkHasMutationsOfAlters(const PartRecord & detach
     if (const auto altered = updater->getMutations()->getAltered(); detached.metadata_version < altered)
         throw Exception(ErrorCodes::METADATA_MISMATCH,
             "The detached part {} has the structure of the metadata version {}, but the ALTER with the version {} has changed all existing parts. "
-            "It was not there, so it can only be attached to a table with the structure that it had",
+            "It was not there, so it can only be attached to a table with the structure that it had. "
+            "Other parts can get the present structure by OPTIMIZE TABLE ... PARTITION ... FINAL before they are detached",
             detached.name, detached.metadata_version, altered);
 }
 

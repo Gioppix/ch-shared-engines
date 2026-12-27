@@ -16,3 +16,9 @@ background	rows	30
 background	1
 background	altered	1
 background	rows	30	parts	1
+detached	mutations	1
+detached	after KILL	0
+METADATA_MISMATCH
+OPTIMIZE TABLE ... PARTITION ... FINAL
+detached	rows	3
+optimized_1	attached	10

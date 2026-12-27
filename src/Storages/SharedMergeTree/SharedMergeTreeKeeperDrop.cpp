@@ -15,7 +15,6 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int CORRUPTED_DATA;
-    extern const int SUPPORT_IS_DISABLED;
 }
 
 namespace
