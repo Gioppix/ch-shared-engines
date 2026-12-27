@@ -40,6 +40,10 @@ public:
         StorageMetadataPtr metadata_snapshot;
         ReservationSharedPtr reserved_space;
         TableLockHolder table_lock;
+        /// From `OPTIMIZE`.
+        bool deduplicate = false;
+        Names deduplicate_by_columns;
+        bool cleanup = false;
         /// Only for a merge that was selected because of a TTL. The time of the last such merge in the partition is set back, unless
         /// this one is committed.
         MergeList::TTLMergeSlot ttl_merge_slot;

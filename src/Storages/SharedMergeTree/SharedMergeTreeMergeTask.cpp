@@ -201,9 +201,9 @@ void SharedMergeTreeMergeTask::prepare()
         time_of_merge,
         context,
         selected.reserved_space,
-        /*deduplicate=*/ false,
-        /*deduplicate_by_columns=*/ {},
-        /*cleanup=*/ false,
+        selected.deduplicate,
+        selected.deduplicate_by_columns,
+        selected.cleanup,
         storage.merging_params,
         /*txn=*/ nullptr);
 }
@@ -262,7 +262,8 @@ void SharedMergeTreeMergeTask::checkRows() const
     using Mode = MergeTreeData::MergingParams::Mode;
     const auto mode = storage.merging_params.mode;
     may_remove_all_rows |= selected.metadata_snapshot->hasRowsTTL() || selected.metadata_snapshot->hasAnyRowsWhereTTL()
-        || mode == Mode::Collapsing || mode == Mode::VersionedCollapsing || mode == Mode::Summing;
+        || mode == Mode::Collapsing || mode == Mode::VersionedCollapsing || mode == Mode::Summing
+        || (mode == Mode::Replacing && selected.cleanup && selected.future_part->final);
 
     size_t rows = new_part->rows_count;
     fiu_do_on(FailPoints::smt_merge_lose_rows, { rows = 0; });
