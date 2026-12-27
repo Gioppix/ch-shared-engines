@@ -1,0 +1,16 @@
+-- a query has read the structure before the ALTER, and it gets the parts after it
+METADATA_MISMATCH
+[200,201,202,203,204]
+[100,101,102,103,104]	[200,201,202,203,204]	1
+-- a mutation does not know what an ALTER has done to a column
+UPDATE	0	would lose the values of the column a
+RENAME	0	
+[100,101,102,103,104]	[200,201,202,203,204]
+[100,101,102,103,104]	[210,211,212,213,214]
+-- a mutation writes a part that nobody could open
+No stream
+No stream
+[100,101,102,103,104]	['200','201','202','203','204']
+[100,101,102,103,104]	['200','201','202','203','204']
+-- an UPDATE has deleted rows by a TTL that is not the present one any more
+5	1

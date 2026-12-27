@@ -5,15 +5,15 @@ import io
 import os
 import subprocess
 import sys
-import threading
-import time
 import zlib
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from kazoo.client import KazooClient
 
 from reconcile import Audit, Bucket, KeeperSnapshot
+from reconcile import main as reconcile_main
 from records import siphash128
 
 
@@ -352,27 +352,53 @@ def run(k, bucket, endpoint, proxy):
     k.delete(active)
     cli(0)
 
-    # A server writes its position all the time, and then not any more. Only after that a reading can be complete.
-    quiet = time.monotonic() + 5
+    # Another session writes the position during two readings: directly after it was read, and directly before the last look. Both
+    # readings have to begin again. Nobody writes during the third one. It does not matter how slow the machine is.
     position = t + "/epochs/" + epoch + "/position"
     unchanged = k.get(position)[0]
+    readings = writes = 0
+    read, compare = KeeperSnapshot.get, KeeperSnapshot.changes
 
-    def change():
-        while time.monotonic() < quiet:
+    def read_and_write(self, path, **options):
+        nonlocal readings, writes
+        content = read(self, path, **options)
+        if path == position:
+            readings += 1
+            if readings == 1:
+                k.set(position, unchanged)
+                writes += 1
+        return content
+
+    def write_and_compare(self):
+        nonlocal writes
+        if readings == 2 and writes == 1:
             k.set(position, unchanged)
+            writes += 1
+        yield from compare(self)
 
-    changes = threading.Thread(target=change)
-    changes.start()
-    result = reconcile()
-    finished = time.monotonic()
-    changes.join()
-    assert result.returncode == 0 and finished > quiet, (result.stdout, result.stderr)
+    output, errors = io.StringIO(), io.StringIO()
+    with (
+        patch.object(KeeperSnapshot, "get", read_and_write),
+        patch.object(KeeperSnapshot, "changes", write_and_compare),
+        patch.object(sys, "argv", ["reconcile.py"]),
+        redirect_stdout(output),
+        redirect_stderr(errors),
+    ):
+        status = reconcile_main()
+    assert (status, readings, writes) == (0, 3, 2), (
+        status,
+        readings,
+        writes,
+        output.getvalue(),
+        errors.getvalue(),
+    )
     # Keeper also changes the parent when a node is written. The reading itself can notice the change, too.
-    lines = result.stderr.splitlines()
+    lines = errors.getvalue().splitlines()
     starts = {f"audit starts again: changed node {path}" for path in (f"{t}/epochs/{epoch}", position)}
     noticed = {line.replace("audit starts again", "not counted") for line in starts}
-    assert lines and lines[-1] in starts and starts | noticed >= set(lines), result.stderr
-    print("changing table", result.returncode)
+    assert sum(line in starts for line in lines) == 2 and lines[-1] in starts, lines
+    assert starts | noticed >= set(lines), lines
+    print("changing table", status)
     delete(data)
     check("missing", 1, "missing blob")
     cli(1)

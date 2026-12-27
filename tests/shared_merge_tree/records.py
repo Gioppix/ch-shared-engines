@@ -4,6 +4,7 @@ import re
 import struct
 from collections import defaultdict
 from dataclasses import dataclass, field
+from io import BytesIO
 from typing import NamedTuple
 
 HEX = "[0-9a-f]{32}"
@@ -246,7 +247,7 @@ def read_part(source, nested=False):
             1,
         )
         | {"head": 2},
-        {"partition": 1, "manifest": 2, "invalidated columns": 1}
+        {"partition": 1, "manifest": 2, "invalidated columns": 1, "ttl hash": 1}
         | ({"small files": 1} if nested == "add" else {}),
         {"minmax": 2, "projection": 3, "blob": 3, "dep": 4},
         nested=nested,
@@ -255,6 +256,9 @@ def read_part(source, nested=False):
         number(fields[key])
     number(fields["created"], 63)
     match(r"[0-9A-F]{32}", fields["checksum"])
+    # With which TTL the bounds in the part were calculated.
+    if "ttl hash" in fields:
+        match(r"[0-9a-f]{32}", fields["ttl hash"])
     for _, size, _ in fields["projection"]:
         require(number(size) > 0, "empty head of a projection")
     if "partition" in fields:
@@ -324,6 +328,136 @@ def read_retired(data):
     )
 
 
+STATE_NAME = rf"(first|base)-([0-9]{{10}})-([0-9]{{20}})-({HEX})"
+
+
+def read_start(data):
+    """The object `start-<generation>`. Returns the name of the state that counts."""
+    first = record(lines(data), {"first": 1})["first"]
+    require(match(STATE_NAME, first)[0] == "first", f"generation starts with {first}")
+    return first
+
+
+def read_delta(data):
+    """An object `delta-<generation>-<from>`. Returns the id of the entry before it, and the entries as they were in Keeper."""
+    head, _, body = data.partition(b"\n\n")
+    fields = record(lines(head + b"\n"), {"from id": 1, "to": 1}, repeated={"entry": 2})
+    entries = {}
+    for sequence, size in fields["entry"]:
+        text, body = body[: number(size)], body[number(size) :]
+        require(len(text) == number(size), "a delta that was cut")
+        entries[number(sequence, 63)] = text
+    require(not body, "a delta with more than its entries")
+    numbers = [number(sequence, 63) for sequence, _ in fields["entry"]]
+    require(numbers and numbers == list(range(numbers[0], number(fields["to"], 63) + 1)), "a delta with a gap")
+    return fields["from id"], entries
+
+
+def read_state(data):
+    """An object `first-...` or `base-...`, see "The format of a state" in `RECOVERY.md`."""
+    end = b"end\n"
+    require(data.endswith(b"\n" + end), "a recovery state that was cut")
+    fields = record(
+        lines(data[: -len(end)]),
+        dict.fromkeys(
+            (
+                "incarnation",
+                "generation",
+                "position",
+                "id",
+                "metadata version",
+                "metadata",
+                "columns",
+                "next",
+                "token window",
+            ),
+            1,
+        ),
+        {"altered": 1, "segments": 1},
+        {
+            "mutation": 2,
+            "partition": 2,
+            "part": 3,
+            "detached": 3,
+            "token": 4,
+            "epoch": 3,
+            "committed": 1,
+        },
+    )
+    for key in ("generation", "metadata version", "next", "token window"):
+        number(fields[key])
+    number(fields["position"], 63)
+    if "segments" in fields:
+        require(number(fields["segments"]) > 0, "no segments")
+    return fields
+
+
+def read_segment(data):
+    """An object `segment-...` with the records of parts. A state names the parts and the numbers of its segments."""
+    end = b"end\n"
+    require(data.endswith(b"\n" + end), "a recovery segment that was cut")
+    source = lines(data[: -len(end)])
+    parts = {}
+    for line in source:
+        require(line is not None and line[0] == "part" and len(line[1]) == 1, "expected a part in a segment")
+        # The files of a part can be there, too, as in an entry of the log.
+        part = read_part(source, nested="add")
+        require(
+            part.uid == line[1][0] and part.uid not in parts, f"wrong or repeated part {part.uid} in a segment"
+        )
+        parts[part.uid] = part
+    require(parts, "empty segment")
+    return parts
+
+
+def read_insert_tokens(data):
+    """The file `insert_tokens.txt` of an inserted part."""
+    tokens = [token for (token,) in record(lines(data), {}, repeated={"token": 1})["token"]]
+    require(len(set(tokens)) == len(tokens), "duplicate token of an insert")
+    return set(tokens)
+
+
+def small_file(manifest, name):
+    """The contents of a file that has no object. Nothing if the manifest does not have it."""
+    header, _, payload = manifest.partition(b"\n\n")
+    for path, size in record(lines(header + b"\n"), {"uid": 1}, repeated={"blob": 3, "file": 2})["file"]:
+        if path == name:
+            return payload[: number(size)]
+        payload = payload[number(size) :]
+    return None
+
+
+def packed_file(archive, name):
+    """The contents of a file in an archive such as `data.packed`. Nothing if its index does not have it."""
+    index = BytesIO(archive)
+
+    def take(size):
+        require(size <= len(archive) - index.tell(), "the index of a packed archive was cut")
+        return index.read(size)
+
+    version, count = struct.unpack("<BQ", take(9))
+    require(version <= 1, f"unknown version {version} of a packed archive")
+    places = {}
+    for _ in range(count):
+        size = shift = 0
+        more = True
+        while more:
+            (byte,) = take(1)
+            size |= (byte & 0x7F) << shift
+            shift += 7
+            more = byte & 0x80
+        path = take(size)
+        require(path not in places, f"duplicate file {path} in a packed archive")
+        places[path] = struct.unpack("<QQ", take(16))
+        # The uncompressed size.
+        take(8 * version)
+    if name.encode() not in places:
+        return None
+    offset, size = places[name.encode()]
+    require(index.tell() <= offset and offset + size <= len(archive), f"{name} is outside of its packed archive")
+    return archive[offset : offset + size]
+
+
 LOG_KEYS = {
     "create": {"metadata", "columns", "metadata version"},
     "insert": {"add", "token"},
@@ -375,6 +509,12 @@ class LogEntry(NamedTuple):
     unused_uid: str | None
     # For each kind of part, the author has finished every attempt with a lower number.
     resolved: dict[str, int]
+    id: str
+    # The metadata, the columns and the metadata version, in an entry that changes them.
+    schema: tuple[str, str, int] | None
+    # The number and the text of a new mutation, and the numbers of those that the entry removes.
+    mutation: tuple[str, str] | None
+    forgotten: list[str]
 
 
 def check_ranges(kind, additions, removals, voids):
@@ -512,4 +652,8 @@ def read_log(data, sequence):
         voids,
         unused_uid,
         resolved,
+        fields["id"],
+        (fields["metadata"], fields["columns"], number(fields["metadata version"])) if "metadata" in fields else None,
+        tuple(fields["mutation"]) if "mutation" in fields else None,
+        [mutation for (mutation,) in fields["forget mutation"]],
     )

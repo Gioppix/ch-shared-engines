@@ -1,0 +1,34 @@
+format version: 1
+next: 1
+altered: 1
+-- format version: 1 next: 1 altered: 0 
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+1	1
+-- format version: 1 next: 1 altered: -1 
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+1	1
+-- format version: 1 next: x altered: 1 
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+1	1
+-- format version: 2 next: 1 altered: 1 
+(UNKNOWN_FORMAT_VERSION)
+(UNKNOWN_FORMAT_VERSION)
+(UNKNOWN_FORMAT_VERSION)
+1	1
+--  
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+(CORRUPTED_DATA)
+1	1
+no entry was added
+-- a replica that joins cannot read it either, and goes on by itself after the repair
+TABLE_IS_READ_ONLY
+1	2
+3	4
+altered: 1

@@ -1,0 +1,10 @@
+-- a living table without parts is registered as dropped
+1
+1
+42
+-- a path that was written by hand
+	0
+theirs	0
+-- a path that was made from the UUID of the table
+1
+0

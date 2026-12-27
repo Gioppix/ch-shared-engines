@@ -1,0 +1,44 @@
+-- inserts do not wait, a statement does
+0
+0
+1
+-- a delta contains the entries as they are in Keeper
+1	0
+-- a writer stops after its delta: the next one goes on from there
+1
+-- several statements on two replicas at the same time
+5
+10
+11
+-- a statement that finds nothing to do waits, too, because it can be the second attempt of one that was committed
+-- in the background, and then the cleaning goes on
+0
+1
+1
+-- Keeper does not have an entry that the object storage has, and no process remembers it
+(TABLE_IS_READ_ONLY)
+2
+3
+5
+-- a statement finds a delta with another entry than its own
+(UNKNOWN_STATUS_OF_TRANSACTION)
+1
+0
+-- the outcome of a commit is unknown: Keeper is asked only after it was compared with the object storage
+(UNKNOWN_STATUS_OF_INSERT)
+2
+-- somebody recovers the table in another Keeper: nothing is deleted any more
+-- the table stays like this until somebody drops it, so its next looks at Keeper write nothing
+-- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop
+(UNKNOWN_STATUS_OF_TRANSACTION)
+format version: 1\ngeneration: 1\n
+(TABLE_IS_READ_ONLY)
+(TABLE_IS_READ_ONLY)
+-- also after a restart, and the rows can still be read
+[10,11]
+[10,11]
+(TABLE_IS_READ_ONLY)
+-- a replica whose name was removed does not join it any more
+(TABLE_IS_READ_ONLY)
+1
+-- without a statement, the next period finds it

@@ -1,0 +1,32 @@
+-- what a backup may miss
+DELETE WHERE k = 1: has not reached the part (CANNOT_BACKUP_TABLE)
+UPDATE v = 11 WHERE k = 1: has not reached the part (CANNOT_BACKUP_TABLE)
+CLEAR COLUMN v IN PARTITION 1: has not reached the part (CANNOT_BACKUP_TABLE)
+MATERIALIZE COLUMN m: has not reached the part (CANNOT_BACKUP_TABLE)
+MODIFY COLUMN v UInt64: has not reached the part (CANNOT_BACKUP_TABLE)
+RENAME COLUMN v TO w: has not reached the part (CANNOT_BACKUP_TABLE)
+MATERIALIZE INDEX i: BACKUP_CREATED
+MATERIALIZE TTL: BACKUP_CREATED
+MATERIALIZE INDEX i, DELETE WHERE k = 1: has not reached the part (CANNOT_BACKUP_TABLE)
+-- the mutation concerns only the other partition
+BACKUP_CREATED
+-- a lightweight DELETE, and the BACKUP waits
+BACKUP_CREATED
+RESTORED
+2	20	UInt32
+-- after a KILL there is nothing to wait for
+whose mutation was killed. OPTIMIZE TABLE (CANNOT_BACKUP_TABLE)
+BACKUP_CREATED
+RESTORED
+1	10	UInt64
+2	20	UInt64
+-- an ALTER between the definition and the parts
+(INCONSISTENT_METADATA_FOR_BACKUP)
+BACKUP_CREATED
+-- too many log entries stay because of the backup
+holds back 1 entries (CANNOT_BACKUP_TABLE)
+-- the definition is compared as text, so it must not depend on who has written it
+BACKUP_CREATED
+BACKUP_CREATED
+BACKUP_CREATED
+BACKUP_CREATED

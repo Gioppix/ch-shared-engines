@@ -62,6 +62,9 @@ public:
     /// being backed up explicitly.
     [[nodiscard]] bool isTableDataExplicitlySelectedForBackup(const QualifiedTableName & table_name) const;
 
+    /// The definition of a table as it is stored in the backup, but with the original names. Null if the backup has none.
+    ASTPtr tryGetCreateTableQuery(const QualifiedTableName & table_name) const;
+
     /// Adds a backup entry which will be later returned by run().
     /// These function can be called by implementations of IStorage::backupData() in inherited storage classes.
     void addBackupEntry(const String & file_name, BackupEntryPtr backup_entry);

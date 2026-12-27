@@ -1,0 +1,33 @@
+-- a longer TTL
+merge_first	a merge before the mutation	12	84
+merge_first	after the mutation	12	84
+background	whatever came first	12	84
+drop_parts	ttl_only_drop_parts	12	84
+never	without a mutation of the TTL	12	84
+never	and then a merge	12	84
+removed	without a TTL in between	15	105
+updated	an UPDATE of the time	12	84
+updated	and then a merge	12	84
+stopped	a merge that knows nothing about the TTL	15	105
+col	a column	12	84
+-- a shorter TTL and another condition
+shorter	nothing at once	12	84
+shorter	after a merge	0	0
+cond	x = 1	8	56
+cond	x = 2	0	4
+cond	x = 2	1	2
+-- the same TTL, but another column
+other	after a merge	12	84
+alias	with another expression	12	84
+-- several TTLs
+2038-01-01	['2039-01-01']
+[('a','2036-01-01'),('b','2037-01-01')]
+[(0,7,8),(1,7,8),(2,7,8)]
+2038-01-01	['2039-01-01']
+[('a','2036-01-02'),('b','2037-01-01')]
+[(0,7,8),(1,7,8),(2,7,8)]
+2038-01-01	['2040-01-01']
+[('a','2036-01-02'),('b','2037-01-01')]
+[(0,7,8),(1,7,8),(2,7,8)]
+-- a part that has expired by the present TTL is not read
+expired	TTLDropMerge	0	0	0

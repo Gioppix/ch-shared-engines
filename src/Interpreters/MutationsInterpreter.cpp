@@ -1395,8 +1395,23 @@ void MutationsInterpreter::prepare(bool dry_run)
     columns_changed_by_commands.insert(clear_column_names.begin(), clear_column_names.end());
     columns_changed_by_commands.insert(all_affected_materialized.begin(), all_affected_materialized.end());
 
+    const auto * merge_tree_data = source.getMergeTreeData();
+    const bool keeps_derived_data_exact = merge_tree_data && merge_tree_data->keepsDerivedDataExact();
+    NameSet materialized_columns;
+    if (keeps_derived_data_exact)
+        for (const auto & command : commands)
+            if (command.type == MutationCommand::MATERIALIZE_COLUMN)
+                materialized_columns.insert(command.column_name);
+    columns_changed_by_commands.insert(materialized_columns.begin(), materialized_columns.end());
+
     if (settings.recalculate_dependencies_of_updated_columns)
         dependencies = getAllColumnDependencies(metadata_snapshot, columns_changed_by_commands, has_dependency);
+
+    /// `TTLTransform` executes every TTL rule, also those whose columns nobody has changed.
+    const bool executes_all_ttls = keeps_derived_data_exact
+        && std::ranges::contains(dependencies, ColumnDependency::TTL_TARGET, &ColumnDependency::kind);
+    if (executes_all_ttls && !std::ranges::contains(commands, MutationCommand::MATERIALIZE_TTL, &MutationCommand::type))
+        commands.push_back({.type = MutationCommand::MATERIALIZE_TTL});
 
     bool need_rebuild_indexes = false;
     bool need_rebuild_indexes_for_update_delete = false;
@@ -1796,7 +1811,7 @@ void MutationsInterpreter::prepare(bool dry_run)
                 : source.getMergeTreeData() && (*source.getMergeTreeData()->getSettings())[MergeTreeSetting::ttl_only_drop_parts];
             const bool suitable_for_ttl_optimization = ttl_only_drop_parts && metadata_snapshot->hasOnlyRowsTTL();
 
-            if (materialize_ttl_recalculate_only || suitable_for_ttl_optimization)
+            if (!executes_all_ttls && (materialize_ttl_recalculate_only || suitable_for_ttl_optimization))
             {
                 // just recalculate ttl_infos without remove expired data
                 auto all_columns_vec = all_columns.getNames();
@@ -2244,7 +2259,7 @@ void MutationsInterpreter::prepare(bool dry_run)
             index_cols.end(),
             [&](const auto & col)
             {
-                return updated_columns.contains(col) || changed_columns.contains(col)
+                return updated_columns.contains(col) || changed_columns.contains(col) || materialized_columns.contains(col)
                     || patch_updated_columns.contains(col) || all_affected_materialized.contains(col);
             });
 
@@ -2284,6 +2299,7 @@ void MutationsInterpreter::prepare(bool dry_run)
                 const String storage_col = name_and_type ? name_and_type->getNameInStorage() : col;
                 return updated_columns.contains(col) || updated_columns.contains(storage_col)
                     || changed_columns.contains(col) || changed_columns.contains(storage_col)
+                    || materialized_columns.contains(col) || materialized_columns.contains(storage_col)
                     || patch_updated_columns.contains(col) || patch_updated_columns.contains(storage_col)
                     || all_affected_materialized.contains(col) || all_affected_materialized.contains(storage_col);
             });
@@ -3388,7 +3404,9 @@ void MutationsInterpreter::validateNonDeterministicMutationsForStorage(
 {
     /// For Replicated* storages mutations cannot employ non-deterministic functions
     /// because that produces inconsistencies between replicas.
-    if (!startsWith(storage->getName(), "Replicated") || context->getSettingsRef()[Setting::allow_nondeterministic_mutations])
+    /// A Shared* storage rewrites each part only once, but nobody knows on which replica and when.
+    const auto name = storage->getName();
+    if ((!startsWith(name, "Replicated") && !startsWith(name, "Shared")) || context->getSettingsRef()[Setting::allow_nondeterministic_mutations])
         return;
 
     for (const auto & command : commands)

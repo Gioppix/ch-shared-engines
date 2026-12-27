@@ -1,3 +1,4 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeGarbageReader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 
 #include <Common/ZooKeeper/KeeperException.h>
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <set>
 
 
 namespace DB::ErrorCodes
@@ -50,6 +52,8 @@ public:
 class SharedMergeTreeCleaningTest : public ::testing::Test
 {
 protected:
+    explicit SharedMergeTreeCleaningTest(bool has_recovery = false) : table(marker, registry, has_recovery) { }
+
     struct Member
     {
         Replica owner;
@@ -79,7 +83,7 @@ protected:
     SharedMergeTreeKeeper::Creation creation = SharedMergeTreeKeeper::reserveIncarnation(*zk, "/smt", root.root_id);
     TableMarker marker{creation.incarnation(), "/smt", root.root_id, 16, {}};
     RegistryEntry registry{"/t", marker.incarnation, marker.root_id, "s3", "https://example.com", "test", "data/", 16, {}};
-    SharedMergeTreeKeeper table{marker, registry};
+    SharedMergeTreeKeeper table;
     Member first = makeMember("r1", 'c');
     Member second = makeMember("r2", 'd');
     UInt64 attempts = 0;
@@ -778,7 +782,7 @@ TEST_F(SharedMergeTreeCleaningTest, UnknownRecoveryStateStopsCleaning)
     insert(3);
     setPositions(4);
     ASSERT_EQ(find().garbage.size(), 1);
-    zk->set("/t/recovery", "format version: 1\ngeneration: 0\nstate: on\nposition: 0\n");
+    zk->set("/t/recovery", "format version: 1\ngeneration: 1\nstate: future\nposition: 0\n");
     EXPECT_THROW(find(), Exception);
 }
 
@@ -1037,6 +1041,156 @@ TEST_F(SharedMergeTreeCleaningTest, MissingReferenceStopsCleaning)
     EXPECT_FALSE(begin(garbage));
 }
 
+TEST_F(SharedMergeTreeCleaningTest, OrphanIsOnlyWhatNobodyCanOwn)
+{
+    auto uid_of = [](const Member & member, char kind, UInt64 counter) { return AttemptID{member.owner.epoch, kind, counter}.toString(); };
+    auto set_marks = [&](const Member & member, Resolved resolved)
+    {
+        Position position;
+        position.resolved = resolved;
+        zk->set(table.positionPath(member.owner.epoch), serializeRecord(position));
+    };
+    SharedMergeTreeKeeper::UIDs live;
+    auto find_orphans = [&](const Strings & candidates)
+    {
+        const auto found = table.findOrphans(*zk, first.joined, {candidates.begin(), candidates.end()}, [&] { return live; });
+        EXPECT_EQ(found.session_id, zk->getClientID());
+        return std::pair{std::set<String>(found.uids.begin(), found.uids.end()), std::set<String>(found.unknown.begin(), found.unknown.end())};
+    };
+    using Set = std::set<String>;
+
+    /// The marks count for each kind alone, in the order `i`, `u`, `m`, `c`.
+    set_marks(first, {100, 0, 3, 0});
+    const Strings unowned{uid_of(first, 'i', 99), uid_of(first, 'i', 100), uid_of(first, 'm', 2), uid_of(first, 'm', 3), uid_of(first, 'u', 0), uid_of(first, 'c', 0)};
+    EXPECT_EQ(find_orphans(unowned), std::pair(Set{uid_of(first, 'i', 99), uid_of(first, 'm', 2)}, Set{}));
+
+    /// An open epoch protects what is above its marks, and a closed one nothing.
+    const auto other = uid_of(second, 'i', 7);
+    EXPECT_EQ(find_orphans({other}).first, Set{});
+    closeEpoch(second);
+    EXPECT_EQ(find_orphans({other}).first, Set{other});
+    /// The same if the proof has moved into the list.
+    zk->remove("/t/closed_epochs/" + second.owner.epoch);
+    EXPECT_EQ(find_orphans({other}), std::pair(Set{}, Set{other}));
+    auto closed = parseRecord<ClosedEpochs>(zk->get("/t/closed_epochs"));
+    closed.epochs.push_back(second.owner.epoch);
+    zk->set("/t/closed_epochs", serializeRecord(closed));
+    EXPECT_EQ(find_orphans({other}).first, Set{other});
+
+    /// Each place that can name an owner.
+    const auto part = insert(1);
+    zk->create(table.partsPath() + "/" + part.name, serializeRecord(makePart(part.name, part.uid)), zkutil::CreateMode::Persistent);
+    EXPECT_EQ(errorOf([&] { find_orphans({part.uid}); }), ErrorCodes::CORRUPTED_DATA);
+    live.insert(part.uid);
+    EXPECT_EQ(find_orphans({part.uid}).first, Set{});
+    live.clear();
+    zk->remove(table.partsPath() + "/" + part.name);
+    EXPECT_EQ(find_orphans({part.uid}).first, Set{part.uid});
+    zk->create(table.detachedPath() + "/" + part.uid, "", zkutil::CreateMode::Persistent);
+    EXPECT_EQ(find_orphans({part.uid}).first, Set{});
+    zk->remove(table.detachedPath() + "/" + part.uid);
+    const auto entry = table.logPath(merge({part}, "all_1_1_1"));
+    EXPECT_EQ(find_orphans({part.uid}).first, Set{});
+    zk->remove(entry);
+    zk->create(table.retiredPath(part.uid), "", zkutil::CreateMode::Persistent);
+    EXPECT_EQ(find_orphans({part.uid}).first, Set{});
+    zk->remove(table.retiredPath(part.uid));
+
+    /// A clone that uses the objects of an owner without a record is damage.
+    auto clone = makePart("all_2_2_0", part.uid);
+    clone.uid = uid_of(second, 'c', 1);
+    clone.deps.push_back({part.uid, marker.incarnation, part.own_blobs, part.own_bytes});
+    clone.own_blobs = 0;
+    clone.own_bytes = 0;
+    for (const auto & path : {table.partsPath() + "/" + clone.name, table.detachedPath() + "/" + clone.uid})
+    {
+        zk->create(path, serializeRecord(clone), zkutil::CreateMode::Persistent);
+        EXPECT_EQ(errorOf([&] { find_orphans({part.uid}); }), ErrorCodes::CORRUPTED_DATA);
+        zk->remove(path);
+    }
+
+    /// A reference without a record of its owner is damage.
+    addReference(part, other);
+    EXPECT_EQ(errorOf([&] { find_orphans({part.uid}); }), ErrorCodes::CORRUPTED_DATA);
+    zk->remove(table.referencesPath(part.uid) + "/" + other);
+    EXPECT_EQ(find_orphans({part.uid}).first, Set{part.uid});
+
+    /// A drop at the same time removes records.
+    EXPECT_EQ(errorOf([&]
+    {
+        table.findOrphans(*zk, first.joined, {part.uid}, [&]
+        {
+            zk->remove(table.markerPath());
+            return live;
+        });
+    }), ErrorCodes::TABLE_IS_READ_ONLY);
+}
+
+TEST_F(SharedMergeTreeCleaningTest, MergeWithoutRowsOwnsNothing)
+{
+    const auto part = insert(1);
+    /// No row was left, for example after a TTL. If the server is killed before it deletes what it has written for the new part, only
+    /// the `id` of the entry names the uid.
+    auto entry = makeEntry("merge", 'm');
+    entry.removed = {part};
+    append(entry);
+    closeEpoch(first);
+    const auto found = table.findOrphans(*zk, second.joined, {part.uid, entry.id}, [] { return SharedMergeTreeKeeper::UIDs{}; });
+    EXPECT_EQ(found.uids, SharedMergeTreeKeeper::UIDs{entry.id});
+}
+
+TEST_F(SharedMergeTreeCleaningTest, FeatureStopsSweep)
+{
+    const auto uid = insert(1).uid;
+    auto find_orphans = [&] { return table.findOrphans(*zk, first.joined, {uid}, [] { return SharedMergeTreeKeeper::UIDs{}; }).uids; };
+    closeEpoch(first);
+    EXPECT_EQ(find_orphans().size(), 1);
+
+    const auto format = zk->get("/t/format");
+    zk->set("/t/format", format + "feature: recovery\n");
+    EXPECT_NE(errorOf([&] { find_orphans(); }), 0);
+    EXPECT_TRUE(table.readSweepTimes(*zk, first.joined).has_features);
+
+    /// A newer server can keep objects for reasons that this one does not know.
+    zk->set("/t/format", format + "feature: future\n");
+    EXPECT_NE(errorOf([&] { find_orphans(); }), 0);
+    EXPECT_NE(errorOf([&] { table.readSweepTimes(*zk, first.joined); }), 0);
+}
+
+TEST_F(SharedMergeTreeCleaningTest, TimesOfSweep)
+{
+    auto write = [&](const String & error, const std::optional<SharedMergeTreeKeeper::Sweep> & sweep)
+    {
+        table.writeLastCleaning(*zk, first.joined, "r1", 10, error, sweep);
+    };
+    auto read = [&] { return parseRecord<LastCleaning>(zk->get("/t/last_cleaning")); };
+    EXPECT_FALSE(table.readSweepTimes(*zk, first.joined).swept);
+    write("", {});
+    EXPECT_FALSE(table.readSweepTimes(*zk, first.joined).swept);
+
+    /// A round without a sweep keeps the result of the last one, whether it was a good one or not.
+    write("", SharedMergeTreeKeeper::Sweep{5, "too many"});
+    for (const auto * error : {"", "error", ""})
+    {
+        write(error, {});
+        EXPECT_EQ(table.readSweepTimes(*zk, first.joined).swept, 5);
+        EXPECT_EQ(read().sweep_error, "too many");
+        EXPECT_TRUE(table.readSweepTimes(*zk, first.joined).has_error);
+    }
+    write("error", SharedMergeTreeKeeper::Sweep{6, ""});
+    EXPECT_EQ(read().swept, 6);
+    EXPECT_FALSE(read().sweep_error);
+    EXPECT_EQ(read().error, "error");
+    EXPECT_FALSE(table.readSweepTimes(*zk, first.joined).has_error);
+
+    Coordination::Stat stat;
+    zk->get(table.positionPath(second.owner.epoch), &stat);
+    EXPECT_GE(table.readSweepTimes(*zk, first.joined).last_change, stat.mtime / 1000);
+
+    zk->remove(table.markerPath());
+    EXPECT_EQ(errorOf([&] { table.readSweepTimes(*zk, first.joined); }), ErrorCodes::TABLE_IS_READ_ONLY);
+}
+
 TEST_F(SharedMergeTreeCleaningTest, RemoveEmptyEntries)
 {
     for (Int64 i = 1; i <= 250; ++i)
@@ -1073,6 +1227,259 @@ TEST_F(SharedMergeTreeCleaningTest, NothingNewWhileListIsLong)
         uids.push_back(AttemptID{String(32, 'e'), 'i', i}.toString());
     setList(uids);
     EXPECT_EQ(sequencesOf(find().garbage), (Numbers{6}));
+}
+
+class SharedMergeTreeRecoverableCleaningTest : public SharedMergeTreeCleaningTest
+{
+protected:
+    SharedMergeTreeRecoverableCleaningTest() : SharedMergeTreeCleaningTest(/*has_recovery=*/ true) { }
+
+    void setRecovery(Int64 position) const
+    {
+        zk->set(table.recoveryPath(), serializeRecord(Recovery{1, "on", position, String(32, '9') + "-f0", {}}));
+    }
+};
+
+/// Otherwise the newest state in the object storage could name objects that are gone.
+TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingAboveTheRecoveryPosition)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+    EXPECT_TRUE(find().garbage.empty());
+    setRecovery(2);
+    EXPECT_TRUE(find().garbage.empty());
+    setRecovery(3);
+    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{3}));
+}
+
+TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingIsDeletedAfterReplacement)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    const auto c = insert(3);
+    const auto d = insert(4);
+    merge({c, d}, "all_3_4_1");
+    insert(5);
+    setPositions(7);
+    setRecovery(7);
+
+    const auto found = find();
+    ASSERT_EQ(sequencesOf(found.garbage), (Numbers{3, 6}));
+    const auto begun = begin(found.garbage[0]);
+    ASSERT_TRUE(begun);
+    const auto list = getList();
+    const auto entries = zk->getChildren(table.logPath()).size();
+
+    zk->create(table.replacedPath(), "", zkutil::CreateMode::Persistent);
+    /// Its parts are in the list already, so nothing would be written before the objects are deleted.
+    EXPECT_EQ(errorOf([&] { begin(found.garbage[0]); }), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_EQ(errorOf([&] { begin(found.garbage[1]); }), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_THROW(finish(*begun), Coordination::Exception);
+    EXPECT_THROW(table.removeEntries(*zk, first.joined, found.empty_entries), Coordination::Exception);
+    EXPECT_EQ(getList(), list);
+    EXPECT_EQ(zk->getChildren(table.logPath()).size(), entries);
+}
+
+TEST_F(SharedMergeTreeRecoverableCleaningTest, EpochsAndRangesStayAfterReplacement)
+{
+    const String proofs = "/t/closed_epochs";
+    setVoidRanges("all", {{0, 3}});
+    const auto numbers = zk->get(table.blockNumbersPath("all"));
+    for (size_t i = 0; i < 150; ++i)
+        zk->create(proofs + "/" + fmt::format("{:032x}", 1000 + i), serializeRecord(ClosedEpoch{1, {}}), zkutil::CreateMode::Persistent);
+    zk->remove(table.activePath(second.owner.epoch));
+    const auto inactive = table.findInactiveEpochs(*zk, first.joined, 100);
+    ASSERT_EQ(inactive.size(), 1);
+    const auto entries = zk->getChildren(table.logPath()).size();
+    const auto closed = zk->getChildren(proofs).size();
+
+    zk->create(table.replacedPath(), "", zkutil::CreateMode::Persistent);
+    EXPECT_THROW(table.closeInactiveEpoch(*zk, first.joined, inactive.front(), makeClose(second)), Coordination::Exception);
+    EXPECT_THROW(table.compactClosedEpochs(*zk, first.joined), Coordination::Exception);
+    EXPECT_THROW(table.removeVoidRanges(*zk, first.joined), Coordination::Exception);
+    EXPECT_EQ(table.getEpochStatus(*zk, second.joined), SharedMergeTreeKeeper::EpochStatus::Open);
+    EXPECT_EQ(zk->getChildren(proofs).size(), closed);
+    EXPECT_EQ(zk->get(table.blockNumbersPath("all")), numbers);
+    EXPECT_EQ(zk->getChildren(table.logPath()).size(), entries);
+}
+
+TEST_F(SharedMergeTreeRecoverableCleaningTest, RecoveryLog)
+{
+    for (size_t i = 1; i <= 10; ++i)
+        insert(i);
+    setRecovery(0);
+    const auto czxid = first.joined.marker_czxid;
+    const auto last = static_cast<Int64>(zk->getChildren(table.logPath()).size()) - 1;
+    auto get_size = [&](Int64 number) { return zk->get(table.logPath(number)).size(); };
+
+    const auto read = table.readRecoveryLog(*zk, czxid, 1 << 20);
+    ASSERT_EQ(read.entries.size(), last);
+    for (Int64 i = 0; i < last; ++i)
+    {
+        EXPECT_EQ(read.entries[i].number, i + 1);
+        EXPECT_EQ(read.entries[i].text, zk->get(table.logPath(i + 1)));
+    }
+
+    /// At least one, also if it is larger than the limit.
+    EXPECT_EQ(table.readRecoveryLog(*zk, czxid, 1).entries.size(), 1);
+    EXPECT_EQ(table.readRecoveryLog(*zk, czxid, get_size(1) + get_size(2)).entries.size(), 2);
+    EXPECT_EQ(table.readRecoveryLog(*zk, czxid, get_size(1) + get_size(2) + get_size(3) - 1).entries.size(), 2);
+    EXPECT_EQ(table.readRecoveryLog(*zk, czxid, 1, /*last_entry=*/ 7).entries.size(), 7);
+    EXPECT_EQ(table.readRecoveryLog(*zk, czxid, 1, /*last_entry=*/ last + 5).entries.size(), last);
+    EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid + 1, 1); }), ErrorCodes::TABLE_IS_READ_ONLY);
+
+    const auto id = parseRecord<LogEntry>(read.entries[2].text).id;
+    EXPECT_TRUE(table.advanceRecovery(*zk, czxid, read, 3, id));
+    /// Another replica with the same delta is too late.
+    EXPECT_FALSE(table.advanceRecovery(*zk, czxid, read, 3, id));
+    EXPECT_EQ(errorOf([&] { table.advanceRecovery(*zk, czxid, read, 0, id); }), ErrorCodes::CORRUPTED_DATA);
+    const auto next = table.readRecoveryLog(*zk, czxid, 1);
+    EXPECT_EQ(next.recovery.position, 3);
+    EXPECT_EQ(next.recovery.id, id);
+    ASSERT_EQ(next.entries.size(), 1);
+    EXPECT_EQ(next.entries[0].number, 4);
+
+    zk->remove(table.logPath(5));
+    EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid, 1 << 20); }), ErrorCodes::CORRUPTED_DATA);
+}
+
+TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingIsWrittenAfterReplacement)
+{
+    insert(1);
+    setRecovery(0);
+    const auto czxid = first.joined.marker_czxid;
+    const auto read = table.readRecoveryLog(*zk, czxid, 1 << 20);
+    ASSERT_FALSE(read.is_replaced);
+    ASSERT_FALSE(read.entries.empty());
+
+    /// A request that comes late must not stop another generation.
+    table.setReplaced(*zk, czxid, 2);
+    EXPECT_FALSE(zk->exists(table.replacedPath()));
+    table.setReplaced(*zk, czxid, 1);
+    table.setReplaced(*zk, czxid, 1);
+    EXPECT_EQ(parseRecord<Replaced>(zk->get(table.replacedPath())).generation, 1);
+
+    const auto after = table.readRecoveryLog(*zk, czxid, 1 << 20);
+    EXPECT_TRUE(after.is_replaced);
+    EXPECT_TRUE(after.entries.empty());
+    EXPECT_THROW(table.advanceRecovery(*zk, czxid, read, 1, read.entries.front().number == 1 ? String(32, '8') + "-f0" : ""), Coordination::Exception);
+    EXPECT_EQ(after.recovery.position, 0);
+}
+
+/// The node appears after the last look, and before the write.
+TEST_F(SharedMergeTreeRecoverableCleaningTest, ReplacementBeforeAnnouncement)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    merge({a, b}, "all_1_2_1");
+    insert(3);
+    setPositions(4);
+    setRecovery(4);
+
+    const auto found = find();
+    ASSERT_EQ(found.garbage.size(), 1);
+    hooked->before_write = [&] { zk->create(table.replacedPath(), "", zkutil::CreateMode::Persistent); };
+    EXPECT_THROW(begin(found.garbage[0]), Coordination::Exception);
+    EXPECT_TRUE(getList().empty());
+}
+
+/// What `system.shared_merge_tree_garbage` shows.
+TEST_F(SharedMergeTreeCleaningTest, StatesOfGarbage)
+{
+    using Reader = SharedMergeTreeGarbageReader;
+    using State = Reader::State;
+    constexpr Int64 hour = 3600 * 1000;
+
+    const auto kept_by_other = insert(1);
+    const auto plain = insert(2);
+    const auto merged = merge({kept_by_other, plain}, "all_1_2_1");
+    auto drop = makeEntry("drop", 'f');
+    drop.void_ranges.emplace_back().partition = "all";
+    drop.void_ranges.back().last = 100;
+    drop.removed.push_back(insert(3));
+    const auto dropped = append(drop);
+    addReference(kept_by_other, String(32, 'f') + "-c0");
+
+    auto read = [&](Reader::Lifetimes lifetimes)
+    {
+        auto joined = std::make_shared<SharedMergeTreeSession::Joined>();
+        joined->keeper = zk;
+        joined->table = std::make_shared<const SharedMergeTreeKeeper>(marker, registry, /*has_recovery_=*/ false);
+        joined->epoch = first.joined;
+        Reader reader(joined, lifetimes);
+        Reader::Rows result;
+        while (auto rows = reader.readBatch())
+            result.insert(result.end(), rows->begin(), rows->end());
+        return result;
+    };
+    auto states = [](const Reader::Rows & rows)
+    {
+        VectorWithMemoryTracking<State> result;
+        for (const auto & row : rows)
+            result.push_back(row.state);
+        return result;
+    };
+    using States = VectorWithMemoryTracking<State>;
+
+    /// One replica has not passed the second entry, and the other one still reads the parts of the first.
+    setPosition(first, dropped, {merged});
+    setPosition(second, merged);
+    auto rows = read({0, 0});
+    ASSERT_EQ(rows.size(), 3);
+    EXPECT_EQ(states(rows), (States{State::WaitsForReplicas, State::WaitsForReplicas, State::WaitsForReplicas}));
+    EXPECT_EQ(rows[0].waits_for, Strings{"r1"});
+    EXPECT_EQ(rows[2].waits_for, Strings{"r2"});
+    EXPECT_EQ(rows[0].entry, merged);
+    EXPECT_EQ(rows[0].part.uid, kept_by_other.uid);
+    EXPECT_EQ(rows[0].references, 1);
+
+    setPositions(dropped);
+    EXPECT_EQ(states(read({0, 0})), (States{State::WaitsForReferences, State::Ready, State::Ready}));
+
+    /// Dropped parts have the longer one of both times.
+    rows = read({0, hour});
+    EXPECT_EQ(states(rows), (States{State::WaitsForReferences, State::Ready, State::WaitsForAge}));
+    EXPECT_EQ(rows[2].ready_time, rows[2].remove_time + hour);
+    rows = read({2 * hour, hour});
+    EXPECT_EQ(states(rows), (States{State::WaitsForReferences, State::WaitsForAge, State::WaitsForAge}));
+    EXPECT_EQ(rows[2].ready_time, rows[2].remove_time + 2 * hour);
+
+    Cleaning cleaning;
+    cleaning.uids.push_back(plain.uid);
+    zk->set(table.cleaningPath(), serializeRecord(cleaning));
+    EXPECT_EQ(states(read({hour, hour})), (States{State::WaitsForReferences, State::Deleting, State::WaitsForAge}));
+
+    /// The entry of a `retired` record is gone, so nothing but the references counts.
+    Retired retired;
+    static_cast<RemovedPart &>(retired) = kept_by_other;
+    zk->create(table.retiredPath(retired.uid), serializeRecord(retired), zkutil::CreateMode::Persistent);
+    zk->remove(table.logPath(merged));
+    zk->set(table.cleaningPath(), serializeRecord(Cleaning{}));
+    setPosition(second, -1);
+    rows = read({hour, hour});
+    EXPECT_EQ(states(rows), (States{State::WaitsForReplicas, State::WaitsForReferences}));
+    EXPECT_FALSE(rows[1].entry);
+    EXPECT_FALSE(rows[1].ready_time);
+
+    /// Damage of one record does not hide the others.
+    zk->set(table.positionPath(second.owner.epoch), "x");
+    rows = read({0, 0});
+    EXPECT_EQ(states(rows), (States{State::WaitsForReplicas, State::WaitsForReferences}));
+    EXPECT_EQ(rows[0].waits_for, Strings{"r2"});
+    EXPECT_NE(rows[0].exception.find(table.positionPath(second.owner.epoch)), String::npos);
+    zk->set(table.logPath(dropped), "x");
+    rows = read({0, 0});
+    EXPECT_EQ(states(rows), (States{State::Unknown, State::WaitsForReferences}));
+    EXPECT_EQ(rows[0].entry, dropped);
+    EXPECT_NE(rows[0].exception.find(table.logPath(dropped)), String::npos);
+
+    /// The path belongs to another table by now.
+    ++first.joined.marker_czxid;
+    EXPECT_THROW(read({0, 0}), Coordination::Exception);
 }
 
 }

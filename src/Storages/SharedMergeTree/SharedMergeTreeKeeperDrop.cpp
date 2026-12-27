@@ -15,7 +15,6 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int CORRUPTED_DATA;
-    extern const int SUPPORT_IS_DISABLED;
 }
 
 namespace
@@ -61,7 +60,7 @@ void checkChild(std::string_view parent, std::string_view name)
     else if (parent == "log")
         SharedMergeTreeKeeper::parseLogName(name);
     else if (parent == "mutations")
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot remove SharedMergeTree mutations yet");
+        RecordIO::checkMutationID(name);
 }
 
 /// Only these records can hold references.
@@ -280,7 +279,8 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
         return;
     for (const auto & name : top)
         if (name != dropping_name && name != "format" && name != "metadata" && name != "columns"
-            && name != "cleaning" && name != "cleaner" && name != "last_cleaning" && name != "recovery" && !isDirectory(name))
+            && name != "cleaning" && name != "cleaner" && name != "last_cleaning" && name != "recovery" && name != "replaced"
+            && !isDirectory(name))
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected node {}/{} under dropping table", tablePath(), name);
 
     /// A table has only two levels below its directories, with the extra

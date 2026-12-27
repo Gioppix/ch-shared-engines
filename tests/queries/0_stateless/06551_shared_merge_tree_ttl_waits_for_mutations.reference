@@ -1,0 +1,18 @@
+rows:	merged before the mutations
+16
+rows_where:	merged before the mutations
+16	58
+column_delete:	merged before the mutations
+14
+column_read:	merged before the mutations
+16	56
+group_by:	merged before the mutations
+1	46
+killed:	merged before the mutations
+0
+other:	merged before the mutations
+0
+cleared	1	0
+cleared	2	2
+cleared	1	0
+cleared	2	7

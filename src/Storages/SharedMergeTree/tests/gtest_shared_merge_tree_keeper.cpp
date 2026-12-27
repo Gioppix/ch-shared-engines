@@ -38,7 +38,9 @@ using Floor = SharedMergeTreeKeeper::Floor;
 using Committed = SharedMergeTreeKeeper::Committed;
 using Unknown = SharedMergeTreeKeeper::Unknown;
 using Refused = SharedMergeTreeKeeper::Refused;
+using Commit = SharedMergeTreeKeeper::Commit;
 using Insert = SharedMergeTreeKeeper::Insert;
+using Mutation = SharedMergeTreeKeeper::Mutation;
 using ExistingToken = SharedMergeTreeKeeper::ExistingToken;
 using TokenHashes = SharedMergeTreeKeeper::TokenHashes;
 using TokenState = SharedMergeTreeKeeper::TokenState;
@@ -129,6 +131,8 @@ public:
 class SharedMergeTreeKeeperTest : public ::testing::Test
 {
 protected:
+    explicit SharedMergeTreeKeeperTest(bool has_recovery = false) : table(marker, registry, has_recovery) { }
+
     zkutil::ZooKeeper::Ptr makeKeeper()
     {
         auto impl = std::make_unique<InterleavedKeeper>(zkutil::ZooKeeperArgs{});
@@ -142,7 +146,7 @@ protected:
     SharedMergeTreeKeeper::Creation creation = SharedMergeTreeKeeper::reserveIncarnation(*zk, "/smt", root.root_id);
     TableMarker marker{creation.incarnation(), "/smt", root.root_id, 16, {}};
     RegistryEntry registry{"/t", marker.incarnation, marker.root_id, "s3", "https://example.com", "test", "data/", 16, {}};
-    SharedMergeTreeKeeper table{marker, registry};
+    SharedMergeTreeKeeper table;
     Replica owner{String(32, 'c'), String(32, 'd'), String(32, 'e'), {}, {}};
     Epoch record{"r1", owner.server, "localhost", 1, {}, 1, zk->getNegotiatedSessionTimeoutMS(), String(32, 'b'), {}};
     SharedMergeTreeKeeper::JoinedEpoch joined{};
@@ -204,7 +208,7 @@ protected:
         auto next_registry = registry;
         next_marker.incarnation = next_registry.incarnation = reservation.incarnation();
         next_registry.table_path = path;
-        return SharedMergeTreeKeeper(next_marker, next_registry);
+        return SharedMergeTreeKeeper(next_marker, next_registry, /*has_recovery_=*/ false);
     }
 
     Coordination::Requests prepareAnother(const String & path) const
@@ -360,6 +364,29 @@ protected:
         return merge;
     }
 
+    /// Creates the nodes of a partition, as the first insert into it does.
+    void createPartition(const String & partition)
+    {
+        std::ignore = table.allocateInsert(client, joined, partition, {});
+    }
+
+    std::unique_ptr<Mutation> allocateMutation(const SharedMergeTreeKeeper::MutationsView & view, UInt64 number = 1)
+    {
+        return table.allocateMutation(client, joined, view, view.partitions, AttemptID{owner.epoch, 'f', number});
+    }
+
+    LogEntry mutationEntry(const Mutation & mutation, UInt64 number = 1) const
+    {
+        auto result = entry("mutation", 'f', number);
+        result.mutation = SharedMergeTree::Mutation{mutation.mutationID(), "text " + mutation.mutationID()};
+        return result;
+    }
+
+    size_t countBlocks(const String & partition) const
+    {
+        return zk->getChildren(table.blockNumbersPath(partition)).size();
+    }
+
     auto acquireJob(const LogEntry & merge, UInt64 number = 1)
     {
         Job job{"merge", merge.id, merge.added.empty() ? "all_0_1_1" : merge.added.front().part.name, {"all_0_0_0", "all_1_1_0"}, 1, {}};
@@ -424,7 +451,7 @@ TEST_F(SharedMergeTreeKeeperTest, PartitionAndJobsStartTogether)
     EXPECT_EQ(first->blockNumber(), 0);
 
     zk->set(table.jobsPath("all"), "", jobs.version);
-    SharedMergeTreeKeeper reopened(marker, registry);
+    SharedMergeTreeKeeper reopened(marker, registry, /*has_recovery_=*/ false);
     auto second = std::get<std::unique_ptr<Insert>>(reopened.allocateInsert(client, joined, "all", {}));
     EXPECT_EQ(second->blockNumber(), 1);
     Coordination::Stat after;
@@ -2070,12 +2097,32 @@ TEST_F(SharedMergeTreeKeeperTest, ReplaceIsOneCommitWithSeveralBlockNumbers)
 
     auto view = readPartition();
     {
-        /// Whoever gives up leaves nothing behind that holds back merges. That is more than one multi can create.
+        /// Whoever gives up leaves nothing behind that holds back merges.
         auto commit = allocate_replace(view, 250);
         EXPECT_EQ(commit->blockNumbers().size(), 250);
         EXPECT_TRUE(std::ranges::is_sorted(commit->blockNumbers()));
         EXPECT_LT(commit->blockNumber(), commit->blockNumbers().front());
         EXPECT_EQ(zk->getChildren(parent).size(), 251);
+    }
+    EXPECT_TRUE(zk->getChildren(parent).empty());
+
+    {
+        /// Another statement asks for a number before each request. If that was a drop between two of these numbers, it would remove only
+        /// some of the new parts.
+        Strings others;
+        std::function<void()> ask_for_number = [&]
+        {
+            others.push_back(zk->create(parent + "/block-", "", zkutil::CreateMode::EphemeralSequential));
+            keeper->before_write = ask_for_number;
+        };
+        keeper->before_write = ask_for_number;
+        const auto commit = allocate_replace(view, 250);
+        keeper->before_write = {};
+        EXPECT_FALSE(others.empty());
+        EXPECT_EQ(commit->blockNumbers().size(), 250);
+        EXPECT_EQ(commit->blockNumbers().back() - commit->blockNumber(), 250);
+        for (const auto & path : others)
+            zk->remove(path);
     }
     EXPECT_TRUE(zk->getChildren(parent).empty());
 
@@ -2173,6 +2220,204 @@ TEST_F(SharedMergeTreeKeeperTest, AdditionsToSeveralPartitionsAreOneCommit)
     EXPECT_TRUE(zk->getChildren(table.blockNumbersPath("b")).empty());
     EXPECT_FALSE(zk->exists(commit->fencePath()));
 }
+
+/// `MOVE PARTITION` from `table` to another one.
+class SharedMergeTreeKeeperMoveTest : public SharedMergeTreeKeeperTest
+{
+protected:
+    SharedMergeTreeKeeper::Creation reservation = reserve();
+    SharedMergeTreeKeeper other = anotherTable("/other", reservation);
+    Replica other_owner{String(32, '7'), String(32, 'd'), String(32, '8'), {}, {}};
+    SharedMergeTreeKeeper::JoinedEpoch other_joined{};
+    VectorWithMemoryTracking<RemovedPart> old_parts;
+    SharedMergeTreeKeeper::PartitionViews view;
+    std::unique_ptr<Commit> drop;
+    std::unique_ptr<Commit> commit;
+    LogEntry in;
+    LogEntry out;
+
+    void SetUp() override
+    {
+        SharedMergeTreeKeeperTest::SetUp();
+        other.createTable(*zk, createEntry(), reservation);
+        other_joined = other.join(*zk, other_owner, record, JoinMode::Create);
+        old_parts = insertParts(2);
+        view = readPartition();
+        drop = table.allocateDrop(client, joined, "all", view.at("all"));
+        prepare(1);
+    }
+
+    void prepare(UInt64 number)
+    {
+        out = entry("move out", 'f', number);
+        in = out;
+        in.type = "move in";
+        in.epoch = other_owner.epoch;
+        const AttemptID fence{other_owner.epoch, 'f', number};
+        in.id = fence.toString();
+        out.cross = {in.id, other.getMarker().incarnation};
+        in.cross = {out.id, marker.incarnation};
+        out.removed = old_parts;
+        out.void_ranges.push_back({{0, drop->blockNumber() - 1}, "all"});
+
+        commit.reset();
+        commit = other.allocateReplace(client, other_joined, fence, "all", nullptr, old_parts.size(), "move in");
+        for (const auto block : commit->blockNumbers())
+        {
+            auto & part = in.added.emplace_back().part;
+            part = insertEntry(block).added.front().part;
+            const AttemptID id{other_owner.epoch, 'c', number * 100 + static_cast<UInt64>(block)};
+            part.uid = id.toString();
+            part.blobs.front().key = id.blobKey(other.getMarker().incarnation, marker.shards, 0);
+        }
+    }
+
+    auto send()
+    {
+        Commit::MoveSource source{std::move(drop), out, pin(2), view, 0};
+        auto result = commit->send(in, pin(0), other.checkNoRecovery(*zk, table), nullptr, nullptr, /*metadata_version=*/ {}, &source);
+        drop = std::move(source.commit);
+        return result;
+    }
+
+    void expectMoved(bool is_moved) const
+    {
+        EXPECT_EQ(zk->getChildren(table.partsPath()).size(), is_moved ? 0 : 2);
+        EXPECT_EQ(zk->getChildren(other.partsPath()).size(), is_moved ? 2 : 0);
+        EXPECT_EQ(zk->exists(table.logPath(3)), is_moved);
+        EXPECT_EQ(zk->exists(other.logPath(1)), is_moved);
+        EXPECT_EQ(parseRecord<BlockNumbers>(zk->get(table.blockNumbersPath("all"))).void_ranges.empty(), !is_moved);
+    }
+
+    void expectNoFences() const
+    {
+        EXPECT_TRUE(zk->getChildren(table.blockNumbersPath("all")).empty());
+        EXPECT_TRUE(zk->getChildren(other.blockNumbersPath("all")).empty());
+        EXPECT_TRUE(zk->getChildren(other.tablePath() + "/attempts").empty());
+    }
+};
+
+TEST_F(SharedMergeTreeKeeperMoveTest, BothTablesChangeTogether)
+{
+    const auto result = send();
+    ASSERT_TRUE(std::holds_alternative<Committed>(result));
+    EXPECT_EQ(std::get<Committed>(result).sequence, 1);
+    EXPECT_EQ(std::get<Committed>(result).source_sequence, 3);
+    EXPECT_EQ(zk->get(table.logPath(3)), serializeRecord(out));
+    EXPECT_EQ(zk->get(other.logPath(1)), serializeRecord(in));
+    expectMoved(true);
+    expectNoFences();
+}
+
+TEST_F(SharedMergeTreeKeeperMoveTest, NeitherSideAlone)
+{
+    EXPECT_THROW(commit->send(in, pin(0)), Exception);
+    EXPECT_THROW(drop->send(out, pin(2), {}, nullptr, &view), Exception);
+    auto wrong = [&](auto && change)
+    {
+        const auto old_in = in;
+        const auto old_out = out;
+        change();
+        EXPECT_THROW(send(), Exception);
+        in = old_in;
+        out = old_out;
+        drop = table.allocateDrop(client, joined, "all", view.at("all"));
+        out.void_ranges.front().last = drop->blockNumber() - 1;
+    };
+    wrong([&] { in.cross->fence = AttemptID{owner.epoch, 'f', 55}.toString(); });
+    wrong([&] { out.cross->incarnation = marker.incarnation; });
+    wrong([&] { out.removed.pop_back(); });
+    expectMoved(false);
+}
+
+TEST_F(SharedMergeTreeKeeperMoveTest, RefusalNamesTheTable)
+{
+    /// A merge in the source.
+    const auto path = table.partsPath() + "/" + old_parts.front().name;
+    const auto data = zk->get(path);
+    zk->remove(path);
+    auto result = send();
+    ASSERT_TRUE(std::holds_alternative<Refused>(result));
+    EXPECT_EQ(std::get<Refused>(result).reason, Refused::Reason::MissingInput);
+    EXPECT_TRUE(std::get<Refused>(result).is_in_source);
+    zk->create(path, data, zkutil::CreateMode::Persistent);
+    expectMoved(false);
+
+    /// The block number in the source is still there, so it can be used again. A drop in the destination takes the other ones away.
+    ASSERT_TRUE(drop);
+    prepare(2);
+    zk->remove(other.blockNumbersPath("all") + "/" + zk->getChildren(other.blockNumbersPath("all")).front());
+    result = send();
+    ASSERT_TRUE(std::holds_alternative<Refused>(result));
+    EXPECT_EQ(std::get<Refused>(result).reason, Refused::Reason::Fence);
+    EXPECT_FALSE(std::get<Refused>(result).is_in_source);
+    expectMoved(false);
+
+    prepare(3);
+    ASSERT_TRUE(std::holds_alternative<Committed>(send()));
+    expectMoved(true);
+    expectNoFences();
+}
+
+TEST_F(SharedMergeTreeKeeperMoveTest, NoPartWithNewerSchema)
+{
+    /// The parts of the source can have columns now that the other table does not have.
+    zk->set(table.metadataPath(), "new schema");
+    const auto result = send();
+    ASSERT_TRUE(std::holds_alternative<Refused>(result));
+    EXPECT_EQ(std::get<Refused>(result).reason, Refused::Reason::Metadata);
+    EXPECT_TRUE(std::get<Refused>(result).is_in_source);
+    expectMoved(false);
+}
+
+TEST_F(SharedMergeTreeKeeperMoveTest, NoTableWithRecovery)
+{
+    /// Written by a newer version.
+    const auto path = other.tablePath() + "/recovery";
+    auto data = zk->get(path);
+    data.replace(data.find("off"), 3, "on");
+    zk->set(path, data);
+    EXPECT_THROW(send(), Exception);
+    expectMoved(false);
+}
+
+#if USE_LIBFIU
+TEST_F(SharedMergeTreeKeeperMoveTest, LostRequestAndLostReply)
+{
+    FailPointInjection::enableFailPoint("smt_commit_partition_zk_fail_before_op");
+    SCOPE_EXIT({ FailPointInjection::disableFailPoint("smt_commit_partition_zk_fail_before_op"); });
+    ASSERT_TRUE(std::holds_alternative<Unknown>(send()));
+    EXPECT_FALSE(drop);
+    EXPECT_EQ(commit->resolve(*zk), std::nullopt);
+    EXPECT_EQ(commit->getSourceSequence(), std::nullopt);
+    expectMoved(false);
+    commit.reset();
+    expectNoFences();
+
+    drop = table.allocateDrop(client, joined, "all", view.at("all"));
+    prepare(2);
+    FailPointInjection::enableFailPoint("smt_commit_partition_zk_fail_after_op");
+    SCOPE_EXIT({ FailPointInjection::disableFailPoint("smt_commit_partition_zk_fail_after_op"); });
+    ASSERT_TRUE(std::holds_alternative<Unknown>(send()));
+    EXPECT_EQ(commit->resolve(*zk), 1);
+    EXPECT_EQ(commit->getSourceSequence(), 3);
+    expectMoved(true);
+    commit.reset();
+    expectNoFences();
+}
+
+TEST_F(SharedMergeTreeKeeperMoveTest, SourceIsGoneBeforeTheOutcomeIsKnown)
+{
+    FailPointInjection::enableFailPoint("smt_commit_partition_zk_fail_after_op");
+    SCOPE_EXIT({ FailPointInjection::disableFailPoint("smt_commit_partition_zk_fail_after_op"); });
+    ASSERT_TRUE(std::holds_alternative<Unknown>(send()));
+    zk->removeRecursive(table.tablePath());
+    /// The fence of the destination decides, so the outcome does not depend on the other table.
+    EXPECT_EQ(commit->resolve(*zk), 1);
+    EXPECT_EQ(commit->getSourceSequence(), std::nullopt);
+    EXPECT_EQ(zk->getChildren(other.partsPath()).size(), 2);
+}
+#endif
 
 /// A merge that leaves no rows only removes its sources. If a TTL has decided that, an `ALTER` in between refuses it.
 TEST_F(SharedMergeTreeKeeperTest, MergeWithoutResult)
@@ -2679,7 +2924,7 @@ TEST_F(SharedMergeTreeKeeperTest, ValidateTableBeforeChangingMembership)
     auto close = closeEntry(next.epoch);
     auto wrong = registry;
     wrong.bucket = "different";
-    SharedMergeTreeKeeper misplaced(marker, wrong);
+    SharedMergeTreeKeeper misplaced(marker, wrong, /*has_recovery_=*/ false);
     EXPECT_THROW(misplaced.join(*zk, next, record, JoinMode::Attach, &close), Exception);
     EXPECT_THROW(misplaced.dropReplica(*zk, record.replica, owner, close), Exception);
     zk->set("/t/format", serializeRecord(Format{}) + "feature: unknown\n");
@@ -2694,7 +2939,7 @@ TEST_F(SharedMergeTreeKeeperTest, DistinctEpochsAcrossIncarnationsAndSessions)
     auto other_marker = marker;
     auto other_registry = registry;
     other_marker.incarnation = other_registry.incarnation = String(32, '1');
-    SharedMergeTreeKeeper other(other_marker, other_registry);
+    SharedMergeTreeKeeper other(other_marker, other_registry, /*has_recovery_=*/ false);
     const auto random = UUIDHelpers::generateV4();
     auto epoch = table.newEpoch(*zk, random);
     EXPECT_EQ(epoch, table.newEpoch(*zk, random));
@@ -3738,6 +3983,245 @@ TEST_F(SharedMergeTreeKeeperTest, DropLeavesUnreadableReferences)
     std::ranges::sort(left);
     std::ranges::sort(referrers);
     EXPECT_EQ(left, referrers);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, Mutation)
+{
+    for (const auto * partition : {"all", "other", "patch-0-all"})
+        createPartition(partition);
+    /// Another base, as after a recovery, and an unknown field, as of a later version.
+    zk->set(table.blockNumbersPath("other"), serializeRecord(BlockNumbers{100, {}, {}}));
+    SharedMergeTreeKeeper fresh(marker, registry, /*has_recovery_=*/ false);
+    auto insert = allocate();
+    ASSERT_EQ(insert->blockNumber(), 1);
+
+    auto view = fresh.readMutations(*zk);
+    std::ranges::sort(view.partitions);
+    ASSERT_EQ(view.partitions, (Strings{"all", "other"}));
+    auto mutation = fresh.allocateMutation(client, joined, view, view.partitions, AttemptID{owner.epoch, 'f', 1});
+    ASSERT_TRUE(mutation);
+    EXPECT_EQ(mutation->mutationID(), "0000000000");
+    EXPECT_EQ(mutation->blockNumbers(), (Mutation::BlockNumbers{{"all", 2}, {"other", 101}}));
+    const auto path = table.blockNumbersPath("other") + "/block-0000000001";
+    EXPECT_EQ(zk->get(path), serializeCommittingBlockOpToString(CommittingBlock::Op::Mutation));
+
+    const auto change = mutationEntry(*mutation);
+    EXPECT_THROW(mutation->send(entry("mutation", 'f', 1), pin(0), 0), Exception);
+    EXPECT_EQ(std::get<Committed>(mutation->send(change, pin(0), 0)).sequence, 1);
+    EXPECT_EQ(zk->get(table.logPath(1)), serializeRecord(change));
+    EXPECT_EQ(zk->get(table.mutationsPath() + "/0000000000"), "text 0000000000");
+    EXPECT_EQ(parseRecord<SharedMergeTree::Mutations>(zk->get(table.mutationsPath())).next, 1);
+    EXPECT_TRUE(zk->getChildren("/t/attempts").empty());
+    /// Only its own numbers are gone.
+    EXPECT_EQ(countBlocks("all"), 1);
+    EXPECT_EQ(countBlocks("other"), 0);
+    EXPECT_EQ(allocateMutation(table.readMutations(*zk))->mutationID(), "0000000001");
+}
+
+TEST_F(SharedMergeTreeKeeperTest, MutationsKeepTheVersionOfTheLastAlter)
+{
+    createPartition("all");
+    zk->set(table.mutationsPath(), "format version: 1\nnext: 0\naltered: 3\n");
+    auto mutation = allocateMutation(table.readMutations(*zk));
+    ASSERT_TRUE(std::holds_alternative<Committed>(mutation->send(mutationEntry(*mutation), pin(0), 0)));
+    const String expected = "format version: 1\nnext: 1\naltered: 3\n";
+    EXPECT_EQ(zk->get(table.mutationsPath()), expected);
+
+    /// As `KILL MUTATION` does it.
+    auto kill = entry("forget mutation", 'f', 2);
+    kill.forget_mutations.push_back("0000000000");
+    auto attempt = table.createAttempt(client, joined, AttemptID::parse(kill.id), kill.type);
+    ASSERT_TRUE(std::holds_alternative<Committed>(
+        attempt->send(kill, pin(0), {zkutil::makeRemoveRequest(table.mutationsPath() + "/0000000000", -1)})));
+    EXPECT_TRUE(zk->getChildren(table.mutationsPath()).empty());
+    EXPECT_EQ(zk->get(table.mutationsPath()), expected);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, MutationsKeepTheirOrder)
+{
+    createPartition("all");
+    const auto view = table.readMutations(*zk);
+    auto slow = allocateMutation(view, 1);
+    auto fast = allocateMutation(view, 2);
+    ASSERT_TRUE(slow && fast);
+    EXPECT_LT(slow->blockNumbers().at("all"), fast->blockNumbers().at("all"));
+    ASSERT_TRUE(std::holds_alternative<Committed>(fast->send(mutationEntry(*fast, 2), pin(0), 0)));
+
+    /// Its number is below the one of a committed mutation, so a part that has passed that one would never get it.
+    auto result = slow->send(mutationEntry(*slow, 1), pin(0), 0);
+    EXPECT_EQ(std::get<Refused>(result).reason, Refused::Reason::Mutations);
+    EXPECT_EQ(countBlocks("all"), 1);
+    slow.reset();
+    EXPECT_EQ(countBlocks("all"), 0);
+
+    EXPECT_FALSE(allocateMutation(view, 3));
+    EXPECT_EQ(countBlocks("all"), 0);
+    EXPECT_EQ(zk->getChildren(table.mutationsPath()).size(), 1);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, MutationSeesEveryPartition)
+{
+    createPartition("all");
+    const auto view = table.readMutations(*zk);
+    /// Rows of this insert are older than the mutation, which did not see their partition.
+    createPartition("other");
+    EXPECT_FALSE(allocateMutation(view));
+    EXPECT_EQ(countBlocks("all"), 0);
+    EXPECT_TRUE(zk->getChildren("/t/attempts").empty());
+    EXPECT_EQ(allocateMutation(table.readMutations(*zk))->blockNumbers().size(), 2);
+}
+
+TEST_F(SharedMergeTreeKeeperTest, MutationChecksMetadata)
+{
+    createPartition("all");
+    auto mutation = allocateMutation(table.readMutations(*zk));
+    zk->set(table.metadataPath(), "new metadata");
+    auto result = mutation->send(mutationEntry(*mutation), pin(0), 0);
+    EXPECT_EQ(std::get<Refused>(result).reason, Refused::Reason::Metadata);
+    EXPECT_TRUE(zk->getChildren(table.mutationsPath()).empty());
+}
+
+TEST_F(SharedMergeTreeKeeperTest, MutationReleasesItsBlockNumbers)
+{
+    createPartition("all");
+    createPartition("other");
+
+    /// The commit was refused, but the reply was lost. `resolve` proves that it has not happened, and releases only the attempt.
+    auto mutation = allocateMutation(table.readMutations(*zk));
+    keeper->fail_after_multi = true;
+    keeper->expected_result = Coordination::Error::ZBADVERSION;
+    ASSERT_TRUE(std::holds_alternative<Unknown>(mutation->send(mutationEntry(*mutation), pin(0), 1)));
+    EXPECT_FALSE(mutation->resolve(*zk));
+    EXPECT_EQ(countBlocks("all"), 1);
+    mutation.reset();
+    EXPECT_EQ(countBlocks("all"), 0);
+    EXPECT_EQ(countBlocks("other"), 0);
+
+    /// It has happened, and the reply was lost.
+    keeper->expected_result = Coordination::Error::ZOK;
+    mutation = allocateMutation(table.readMutations(*zk), 2);
+    keeper->fail_after_multi = true;
+    ASSERT_TRUE(std::holds_alternative<Unknown>(mutation->send(mutationEntry(*mutation, 2), pin(0), 0)));
+    EXPECT_EQ(mutation->resolve(*zk), 1);
+    mutation.reset();
+
+    /// The names of the numbers are lost. Nobody else could release them, so the session has to end.
+    const auto view = table.readMutations(*zk);
+    keeper->fail_after_multi = true;
+    EXPECT_THROW(allocateMutation(view, 3), std::bad_alloc);
+    EXPECT_TRUE(keeper->protected_allocation);
+    EXPECT_TRUE(zk->expired());
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropTableWithMutations)
+{
+    createPartition("all");
+    auto mutation = allocateMutation(table.readMutations(*zk));
+    ASSERT_TRUE(std::holds_alternative<Committed>(mutation->send(mutationEntry(*mutation), pin(0), 0)));
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+
+    zk->create(table.mutationsPath() + "/foreign", "", zkutil::CreateMode::Persistent);
+    EXPECT_THROW(table.finishDrop(*zk), Exception);
+    zk->remove(table.mutationsPath() + "/foreign");
+    table.finishDrop(*zk);
+    EXPECT_FALSE(zk->exists("/t"));
+}
+
+/// The table was created with recovery on. At this level nobody checks the state before a join.
+class SharedMergeTreeRecoverableKeeperTest : public SharedMergeTreeKeeperTest
+{
+protected:
+    SharedMergeTreeRecoverableKeeperTest() : SharedMergeTreeKeeperTest(/*has_recovery=*/ true) { }
+
+    auto open() const { return SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root, "r1"); }
+
+    Recovery getRecovery() const { return parseRecord<Recovery>(zk->get(table.recoveryPath())); }
+
+    void replace() const { zk->create(table.replacedPath(), "", zkutil::CreateMode::Persistent); }
+
+    size_t countEntries() const { return zk->getChildren(table.logPath()).size(); }
+};
+
+TEST_F(SharedMergeTreeRecoverableKeeperTest, TurnOnOnce)
+{
+    const auto opened = open();
+    ASSERT_EQ(opened.state, OpenState::Table);
+    EXPECT_TRUE(opened.table->hasRecovery());
+    EXPECT_EQ(opened.recovery.state, "starting");
+    EXPECT_EQ(opened.recovery.generation, 1);
+    EXPECT_EQ(opened.recovery.position, 0);
+    EXPECT_EQ(opened.recovery.id, createEntry().id);
+
+    /// The table was dropped and created again. The version of the new record is the same.
+    const auto data = zk->get(table.markerPath());
+    zk->remove(table.markerPath());
+    zk->create(table.markerPath(), data, zkutil::CreateMode::Persistent);
+    table.setRecoveryOn(*zk, opened, 0, createEntry().id);
+    EXPECT_EQ(getRecovery().state, "starting");
+
+    const auto again = open();
+    table.setRecoveryOn(*zk, again, 0, createEntry().id);
+    EXPECT_EQ(getRecovery().state, "on");
+    EXPECT_EQ(getRecovery().id, createEntry().id);
+
+    /// Another replica was faster, and the position has moved since.
+    auto recovery = getRecovery();
+    recovery.position = 5;
+    zk->set(table.recoveryPath(), serializeRecord(recovery));
+    table.setRecoveryOn(*zk, again, 0, createEntry().id);
+    EXPECT_EQ(getRecovery().position, 5);
+    EXPECT_EQ(open().recovery.state, "on");
+
+    /// The feature keeps older servers away, so the state needs it.
+    zk->set("/t/format", serializeRecord(Format{}));
+    EXPECT_EQ(open().state, OpenState::Damaged);
+}
+
+TEST_F(SharedMergeTreeRecoverableKeeperTest, NothingIsCommittedAfterReplacement)
+{
+    auto expect_refused = [&](const SharedMergeTreeKeeper::CommitResult & result)
+    {
+        ASSERT_TRUE(std::holds_alternative<Refused>(result));
+        EXPECT_EQ(std::get<Refused>(result).reason, Refused::Reason::Replaced);
+        EXPECT_EQ(std::get<Refused>(result).path, table.replacedPath());
+    };
+
+    const auto merge = prepareMerge();
+    auto job = acquireJob(merge);
+    auto insert = allocate();
+    auto mutation = allocateMutation(table.readMutations(*zk));
+    auto view = readPartition();
+    auto drop = table.allocateDrop(client, joined, "all", view.at("all"));
+    const auto lease = table.takeLease(*zk, joined);
+    ASSERT_TRUE(lease);
+    const auto hashes = createTokens(1);
+    const auto tokens = table.listTokens(*zk, [](const String &) { return false; });
+    ASSERT_EQ(tokens.size(), 1);
+    const auto entries = countEntries();
+    const auto parts = zk->getChildren(table.partsPath());
+
+    replace();
+    expect_refused(insert->send(insertWithTokens(*insert, 7, {"all_x"}), pin(0)));
+    expect_refused(job->send(merge, pin(0)));
+    expect_refused(mutation->send(mutationEntry(*mutation), pin(0), 0));
+    expect_refused(drop->send(dropEntry({}, {0, 3}), pin(0), {}, nullptr, &view));
+    EXPECT_THROW(table.appendEmptyEntry(*zk, joined, entry("empty", 'f', 8), entries - 1), Coordination::Exception);
+    EXPECT_THROW(table.removeTokens(*zk, joined, *lease, tokens), Coordination::Exception);
+    EXPECT_THROW(table.closeOwnEpoch(*zk, joined, closeEntry()), Coordination::Exception);
+    zk->remove(table.activePath(owner.epoch));
+    EXPECT_THROW(
+        table.removeMember(*zk, "r1", owner.epoch, closeEntry(table.newEpoch(*zk)), nullptr, observe()), Coordination::Exception);
+
+    EXPECT_EQ(countEntries(), entries);
+    EXPECT_EQ(zk->getChildren(table.partsPath()), parts);
+    EXPECT_TRUE(zk->exists(table.tokenPath(hashes[0])));
+    EXPECT_TRUE(zk->exists(table.epochPath(owner.epoch)));
+    EXPECT_TRUE(zk->exists(table.replicaPath("r1")));
+
+    /// The old side can still be removed.
+    EXPECT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    table.finishDrop(*zk);
+    EXPECT_FALSE(zk->exists("/t"));
 }
 
 TEST(SharedMergeTreeSequences, Numbering)

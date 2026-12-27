@@ -4,6 +4,7 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Common/MapWithMemoryTracking.h>
 
+#include <array>
 #include <mutex>
 
 
@@ -24,8 +25,8 @@ public:
 
     /// Whether a merge of this part would probably be refused or fail again.
     bool isPostponed(const String & part_name, UInt64 now) const;
-    /// Whether Keeper has said a moment ago that nothing can be merged there.
-    bool isPartitionPostponed(const String & partition_id, UInt64 now) const;
+    /// Whether Keeper has said a moment ago that nothing can be merged there, or mutated.
+    bool isPartitionPostponed(const String & partition_id, UInt64 now, bool for_mutations = false) const;
     void removeExpired(UInt64 now);
 
     /// Somebody has a job for these parts. For a foreign one nobody says when it ends without a result, so it is asked again later.
@@ -38,7 +39,7 @@ public:
     /// A merge that fails is tried again after a pause, which gets longer each time.
     void onFailed(const SharedMergeTree::Job & job, UInt64 now);
     /// According to Keeper nothing can be merged there, for example because an insert has not ended yet. Asks again a bit later.
-    void onNothingSelected(const String & partition_id, UInt64 now);
+    void onNothingSelected(const String & partition_id, UInt64 now, bool for_mutations = false);
 
 private:
     struct Failure
@@ -50,7 +51,8 @@ private:
     void postpone(const SharedMergeTree::Job & job, UInt64 until);
 
     mutable std::mutex mutex;
-    MapWithMemoryTracking<String, UInt64> postponed_partitions;
+    /// The second one is for mutations: often a partition has nothing to merge, but many parts to mutate.
+    std::array<MapWithMemoryTracking<String, UInt64>, 2> postponed_partitions;
     MapWithMemoryTracking<String, UInt64> postponed_parts;
     /// By the name of the part that the merge would have made.
     MapWithMemoryTracking<String, Failure> failures;

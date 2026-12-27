@@ -90,12 +90,17 @@ namespace DB
     ONCE(smt_add_part_sleep_after_add_before_commit) \
     ONCE(smt_sleep_in_constructor) \
     ONCE(smt_create_table_throw_after_join) \
+    ONCE(smt_create_table_throw_before_recovery_is_on) \
+    ONCE(smt_create_table_throw_before_recovery_starts) \
     REGULAR(smt_join_throw_before_request) \
     REGULAR(smt_join_out_of_memory) \
     REGULAR(smt_disconnect_like_crash) \
     ONCE(smt_join_throw_before_confirmation) \
     ONCE(smt_join_lose_reply) \
     REGULAR(smt_open_part_fail) \
+    REGULAR(smt_epoch_status_fail) \
+    REGULAR(smt_explain_missing_object_fail) \
+    PAUSEABLE_ONCE(smt_select_pause_before_read) \
     ONCE(smt_write_part_object_twice) \
     ONCE(smt_lose_part_object) \
     REGULAR(smt_keep_unknown_outcome) \
@@ -103,18 +108,35 @@ namespace DB
     REGULAR(smt_insert_memory_limit_after_commit) \
     PAUSEABLE(smt_session_pause) \
     PAUSEABLE(smt_updater_pause) \
+    PAUSEABLE(smt_updater_task_pause) \
+    PAUSEABLE(smt_remove_parts_pause) \
+    REGULAR(smt_load_parts_fail) \
+    REGULAR(smt_drop_table_throw_before_end) \
+    REGULAR(smt_recovery_throw_before_position) \
+    REGULAR(smt_recovery_write_base_always) \
     PAUSEABLE(smt_insert_pause_before_commit) \
     PAUSEABLE_ONCE(smt_insert_pause_before_send) \
     PAUSEABLE(smt_insert_pause_before_resolve) \
     ONCE(smt_position_write_lose_reply) \
     PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \
+    PAUSEABLE_ONCE(smt_attach_pause_before_commit) \
     PAUSEABLE_ONCE(smt_drop_partition_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_replace_partition_pause_before_block_numbers) \
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_move_partition_pause_after_copy) \
+    PAUSEABLE_ONCE(smt_move_partition_pause_before_commit) \
     REGULAR(smt_drop_partition_in_small_chunks) \
     PAUSEABLE_ONCE(smt_backup_pause_before_open) \
+    PAUSEABLE_ONCE(smt_backup_pause_before_parts) \
+    REGULAR(smt_backup_may_hold_no_entry) \
     REGULAR(smt_slow_deletion_of_objects) \
+    PAUSEABLE_ONCE(smt_sweep_pause_after_list) \
+    PAUSEABLE_ONCE(smt_sweep_pause_before_delete) \
+    PAUSEABLE_ONCE(smt_dropped_table_pause_before_delete) \
+    REGULAR(smt_dropped_tables_have_no_lifetime) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
+    ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \
     ONCE(smt_insert_retry_timeout) \
@@ -589,11 +611,23 @@ namespace DB
     PAUSEABLE_ONCE(smt_merge_commit_pause_after_state_swap) \
     PAUSEABLE_ONCE(smt_apply_log_pause_before_entry) \
     PAUSEABLE_ONCE(smt_merge_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_alter_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_mutation_pause_before_commit) \
+    REGULAR(smt_forget_done_mutations_early) \
+    PAUSEABLE_ONCE(smt_snapshot_pause_after_parts) \
+    PAUSEABLE_ONCE(smt_snapshot_pause_before_parts) \
+    REGULAR(smt_alter_passes_over_mutations) \
+    PAUSEABLE_ONCE(smt_merge_predicate_pause_before_log) \
     REGULAR(smt_merge_resolve_fail) \
     REGULAR(smt_merge_memory_limit) \
     REGULAR(smt_merge_lose_rows) \
+    REGULAR(smt_new_part_differs_from_files) \
+    REGULAR(smt_new_part_has_other_size_in_files) \
+    REGULAR(smt_new_part_loses_columns_substreams) \
+    REGULAR(smt_new_part_loses_stream) \
     ONCE(smt_write_manifest_fail) \
     ONCE(smt_assign_job_conflict) \
+    ONCE(smt_partition_fail_after_acknowledge) \
     PAUSEABLE_ONCE(smt_metadata_update_pause_before_apply) \
     PAUSEABLE(mt_pause_before_register_mutation) \
     PAUSEABLE(optimize_query_pause_before_storage_call) \

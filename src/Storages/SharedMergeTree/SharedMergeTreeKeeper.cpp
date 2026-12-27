@@ -179,8 +179,9 @@ void checkCreateResult(Error code, const Requests & ops, const Responses & respo
 
 /// Only Keeper knows the name of an ephemeral sequential node until we
 /// receive the response. Do not lose that name to a local memory limit.
-Error tryCreateSequentialFence(
-    zkutil::ZooKeeper & keeper, bool finalize_on_loss, const Requests & ops, Responses & responses, String & fence)
+/// `take_names` moves the names of the new nodes out of the responses.
+Error tryCreateFences(
+    zkutil::ZooKeeper & keeper, bool finalize_on_loss, const Requests & ops, Responses & responses, const std::function<void()> & take_names)
 {
     static const String reason = "Lost the name of a SharedMergeTree fence";
     responses.reserve(ops.size());
@@ -190,7 +191,7 @@ Error tryCreateSequentialFence(
         {
             auto code = tryWrite(keeper, ops, responses);
             if (code == Error::ZOK)
-                fence = std::move(dynamic_cast<Coordination::CreateResponse &>(*responses.back()).path_created);
+                take_names();
             return code;
         }
         catch (const Coordination::Exception &)
@@ -209,6 +210,17 @@ Error tryCreateSequentialFence(
             throw;
         }
     }
+}
+
+String takeName(const Coordination::ResponsePtr & response)
+{
+    return std::move(dynamic_cast<Coordination::CreateResponse &>(*response).path_created);
+}
+
+Error tryCreateSequentialFence(
+    zkutil::ZooKeeper & keeper, bool finalize_on_loss, const Requests & ops, Responses & responses, String & fence)
+{
+    return tryCreateFences(keeper, finalize_on_loss, ops, responses, [&] { fence = takeName(responses.back()); });
 }
 
 String createSequentialFence(zkutil::ZooKeeper & keeper, bool finalize_on_loss, const Requests & ops)
@@ -378,8 +390,8 @@ CommittingBlock SharedMergeTreeBlockNumbers::parse(std::string_view name, std::s
     return {op, fromNodeName(name)};
 }
 
-SharedMergeTreeKeeper::SharedMergeTreeKeeper(TableMarker marker_, RegistryEntry registry_)
-    : marker(std::move(marker_)), registry(std::move(registry_))
+SharedMergeTreeKeeper::SharedMergeTreeKeeper(TableMarker marker_, RegistryEntry registry_, bool has_recovery_)
+    : marker(std::move(marker_)), registry(std::move(registry_)), has_recovery(has_recovery_)
 {
     /// Validate even locally constructed identities before deriving paths from them.
     serializeRecord(marker);
@@ -478,6 +490,16 @@ String SharedMergeTreeKeeper::tokenPath(const String & hash) const
 {
     checkComponent(hash);
     return joinZooKeeperPath(tablePath(), "deduplication_hashes", hash);
+}
+
+String SharedMergeTreeKeeper::recoveryPath() const
+{
+    return joinZooKeeperPath(tablePath(), "recovery");
+}
+
+String SharedMergeTreeKeeper::replacedPath() const
+{
+    return joinZooKeeperPath(tablePath(), "replaced");
 }
 
 String SharedMergeTreeKeeper::cleanerPath() const
@@ -689,7 +711,14 @@ Requests SharedMergeTreeKeeper::prepareCreate(zkutil::ZooKeeper & keeper, const 
     else
         persistent(ops, tablePath());
     persistent(ops, markerPath(), serializeRecord(marker));
-    persistent(ops, tablePath() + "/format", serializeRecord(Format{}));
+    Format format;
+    Recovery recovery;
+    if (has_recovery)
+    {
+        format.features.emplace_back(Format::recovery);
+        recovery = {.generation = 1, .state = "starting", .position = 0, .id = create.id, .extensions = {}};
+    }
+    persistent(ops, tablePath() + "/format", serializeRecord(format));
     persistent(ops, metadataPath(), *create.metadata);
     persistent(ops, columnsPath(), *create.columns);
     for (const auto * dir : {"parts", "log", "block_numbers", "jobs", "attempts", "deduplication_hashes", "members", "epochs", "detached", "retired"})
@@ -698,7 +727,7 @@ Requests SharedMergeTreeKeeper::prepareCreate(zkutil::ZooKeeper & keeper, const 
     persistent(ops, tablePath() + "/cleaning", serializeRecord(Cleaning{}));
     persistent(ops, tablePath() + "/closed_epochs", serializeRecord(ClosedEpochs{}));
     closeFreshAuthor(ops, tablePath(), create);
-    persistent(ops, tablePath() + "/recovery", serializeRecord(Recovery{}));
+    persistent(ops, recoveryPath(), serializeRecord(recovery));
     persistent(ops, joinZooKeeperPath(marker.root, "tables", marker.incarnation), serializeRecord(registry));
     appendLog(ops, tablePath(), data);
     creation.state = Creation::State::Sent;
@@ -749,14 +778,26 @@ SharedMergeTreeKeeper::TableState SharedMergeTreeKeeper::readTableAt(
     }
     auto location = parseRecord<RegistryEntry>(reads[1].data);
     auto root_id = parseRecord<RootID>(reads[2].data);
-    parseRecord<Format>(reads[3].data);
+    const auto format = parseRecord<Format>(reads[3].data);
     if (stored.incarnation != incarnation || stored.root_id != root_id.root_id
         || location.incarnation != incarnation || location.table_path != path || location.root_id != stored.root_id
         || location.shards != stored.shards)
         throw Exception(ErrorCodes::METADATA_MISMATCH, "Inconsistent SharedMergeTree identities at {}", path);
 
     if (reads[4].error == Error::ZOK)
-        parseRecord<Recovery>(reads[4].data);
+    {
+        auto recovery = parseRecord<Recovery>(reads[4].data);
+        /// It cannot be turned off, so this is damage in both cases. With the feature, a statement would not wait for the object storage.
+        if ((recovery.state != "off") != format.has(Format::recovery))
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected SharedMergeTree recovery state {} at {}", recovery.state, paths[4]);
+        if (result)
+        {
+            result->recovery = std::move(recovery);
+            result->recovery_version = reads[4].stat.version;
+        }
+    }
+    if (result)
+        result->marker_czxid = reads[0].stat.czxid;
     if (!dropping && result)
     {
         result->metadata = std::move(reads[5].data);
@@ -768,7 +809,7 @@ SharedMergeTreeKeeper::TableState SharedMergeTreeKeeper::readTableAt(
 
     /// Carry original bytes, including optional fields, across the last replica's drop.
     return {std::move(stored), std::move(location), std::move(reads[0].data), std::move(reads[1].data),
-            reads[0].stat.czxid, reads[3].stat.version};
+            reads[0].stat.czxid, reads[3].stat.version, format.has(Format::recovery)};
 }
 
 SharedMergeTreeKeeper::TableState SharedMergeTreeKeeper::readTable(zkutil::ZooKeeper & keeper, bool dropping) const
@@ -854,7 +895,7 @@ SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpenOnce(
         if (incarnation.size() != 32 || incarnation.find_first_not_of("0123456789abcdef") != String::npos)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Invalid SharedMergeTree incarnation at {}", table_path);
         auto table = readTableAt(keeper, table_path, configured_root, incarnation, result.state == OpenState::Dropping, replica, &result);
-        result.table = std::make_unique<SharedMergeTreeKeeper>(std::move(table.identity), std::move(table.location));
+        result.table = std::make_unique<SharedMergeTreeKeeper>(std::move(table.identity), std::move(table.location), table.has_recovery);
         if (result.member)
         {
             auto state = readEpoch(keeper, *result.table, replica, &*result.member);
@@ -909,6 +950,32 @@ SharedMergeTreeKeeper::JoinedEpoch SharedMergeTreeKeeper::join(
     return {owner.epoch, reads[0].stat.czxid, reads[1].stat.czxid};
 }
 
+void SharedMergeTreeKeeper::setRecoveryOn(
+    zkutil::ZooKeeper & keeper, const OpenResult & opened, Int64 position, const String & id) const
+{
+    if (opened.recovery.state != "starting")
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The recovery of the table {} is {} instead of starting", tablePath(), opened.recovery.state);
+
+    auto recovery = opened.recovery;
+    recovery.state = "on";
+    recovery.position = position;
+    recovery.id = id;
+    /// The path can belong to another table by now, whose record can have the same version.
+    Requests ops{
+        checkIdentity(markerPath(), opened.marker_czxid),
+        zkutil::makeSetRequest(recoveryPath(), serializeRecord(recovery), opened.recovery_version)};
+    Responses responses;
+    const auto code = tryWrite(keeper, ops, responses);
+    if (code != Error::ZNONODE && code != Error::ZBADVERSION)
+        zkutil::KeeperMultiException::check(code, ops, responses);
+}
+
+void SharedMergeTreeKeeper::checkNotReplaced(Requests & ops) const
+{
+    if (has_recovery)
+        ops.emplace_back(makeCheckRequest(replacedPath(), -1, /*not_exists=*/ true));
+}
+
 UInt64 SharedMergeTreeKeeper::signPeriodMs(UInt64 owner_timeout_ms)
 {
     return (owner_timeout_ms + 2) / 3;
@@ -942,6 +1009,7 @@ SharedMergeTreeKeeper::CloseResult SharedMergeTreeKeeper::closeOwnEpoch(
     const auto active = activePath(joined.epoch);
     Requests ops;
     closeEpoch(ops, tablePath(), joined.epoch, joined.epoch_czxid, close, keeper.exists(active));
+    checkNotReplaced(ops);
     Responses responses;
     auto code = tryWrite(keeper, ops, responses);
     if (code == Error::ZNONODE || code == Error::ZBADVERSION || code == Error::ZNOTEMPTY)
@@ -1231,6 +1299,8 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     ops.emplace_back(table.checkMarker(markerPath()));
     ops.emplace_back(makeCheckRequest(tablePath() + "/format", table.format_version));
     ops.emplace_back(checkIdentity(name, stat.czxid, stat.version));
+    if (!owner)
+        checkNotReplaced(ops);
     if (must_not_exist)
         ops.emplace_back(makeCheckRequest(*must_not_exist, -1, true));
     const bool last = owner && names.size() == 1;
@@ -1334,6 +1404,38 @@ Int64 SharedMergeTreeKeeper::partitionBase(
     return bases.emplace(partition, base).first->second;
 }
 
+VectorWithMemoryTracking<Int64> SharedMergeTreeKeeper::readBases(zkutil::ZooKeeper & session, const Strings & partitions) const
+{
+    VectorWithMemoryTracking<Int64> result(partitions.size());
+    VectorWithMemoryTracking<size_t> missing;
+    Strings paths;
+    {
+        std::lock_guard lock(bases_mutex);
+        for (size_t i = 0; i < partitions.size(); ++i)
+        {
+            if (auto it = bases.find(partitions[i]); it != bases.end())
+            {
+                result[i] = it->second;
+                continue;
+            }
+            missing.push_back(i);
+            paths.push_back(blockNumbersPath(partitions[i]));
+        }
+    }
+    if (missing.empty())
+        return result;
+
+    auto reads = session.get(paths);
+    std::lock_guard lock(bases_mutex);
+    for (size_t i = 0; i < missing.size(); ++i)
+    {
+        const auto base = parseRecord<BlockNumbers>(reads[i].data).base;
+        result[missing[i]] = base;
+        bases.emplace(partitions[missing[i]], base);
+    }
+    return result;
+}
+
 SharedMergeTreeKeeper::Commit::Commit(
     std::shared_ptr<ZooKeeperWithFaultInjection> client_, std::shared_ptr<zkutil::ZooKeeper> session_,
     const SharedMergeTreeKeeper & table, const JoinedEpoch & joined_, Kind kind_, String partition_)
@@ -1344,6 +1446,7 @@ SharedMergeTreeKeeper::Commit::Commit(
     , incarnation(table.marker.incarnation)
     , root(table.marker.root)
     , shards(table.marker.shards)
+    , has_recovery(table.has_recovery)
     , epoch_path(table.epochPath(joined.epoch))
     , kind(kind_)
     , partition(std::move(partition_))
@@ -1532,6 +1635,7 @@ void SharedMergeTreeKeeper::appendEmptyEntry(
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an empty log entry by the joined epoch");
 
     Requests ops{checkEpoch(joined), makeCheckRequest(logPath(newest_entry + 1), -1, /*not_exists=*/ true)};
+    checkNotReplaced(ops);
     appendLog(ops, tablePath(), serializeRecord(entry));
     Responses responses;
     const auto code = tryWrite(keeper, ops, responses);
@@ -1596,6 +1700,7 @@ bool SharedMergeTreeKeeper::removeTokens(
                 ops.emplace_back(checkIdentity(path, node.czxid));
                 ops.emplace_back(makeRemoveRequest(path, -1));
             }
+            checkNotReplaced(ops);
             Responses responses;
             auto code = tryWrite(keeper, ops, responses);
             if (code == Error::ZOK)
@@ -1623,6 +1728,13 @@ bool SharedMergeTreeKeeper::removeTokens(
         }
     }
     return true;
+}
+
+void SharedMergeTreeKeeper::createPartition(
+    const std::shared_ptr<zkutil::ZooKeeper> & keeper, const JoinedEpoch & joined, const String & partition) const
+{
+    ZooKeeperWithFaultInjection client(keeper);
+    partitionBase(client, *keeper, joined, partition);
 }
 
 SharedMergeTreeKeeper::PartitionViews SharedMergeTreeKeeper::readPartitions(
@@ -1703,9 +1815,9 @@ std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateAt
 
 std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateReplace(
     std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const AttemptID & fence, const String & partition,
-    const PartitionView * view, size_t count) const
+    const PartitionView * view, size_t count, const String & type) const
 {
-    return allocateNewParts(std::move(client), joined, fence, partition, view, Strings(count, partition));
+    return allocateNewParts(std::move(client), joined, fence, partition, view, Strings(count, partition), type);
 }
 
 std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateAdditions(
@@ -1713,12 +1825,12 @@ std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateAd
 {
     if (partitions.empty())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "No parts to add to the table {}", tablePath());
-    return allocateNewParts(std::move(client), joined, fence, partitions.front(), /*view=*/ nullptr, partitions);
+    return allocateNewParts(std::move(client), joined, fence, partitions.front(), /*view=*/ nullptr, partitions, "replace");
 }
 
 std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateNewParts(
     std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const AttemptID & fence, const String & partition,
-    const PartitionView * view, Strings new_partitions) const
+    const PartitionView * view, Strings new_partitions, const String & type) const
 {
     const size_t count = new_partitions.size();
     auto session = client->getKeeper();
@@ -1737,7 +1849,7 @@ std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateNe
     {
         const Requests ops{
             checkEpoch(joined),
-            makeCreateRequest(path, serializeRecord(SharedMergeTree::Attempt{"replace", time(nullptr), {}}), zkutil::CreateMode::Ephemeral)};
+            makeCreateRequest(path, serializeRecord(SharedMergeTree::Attempt{type, time(nullptr), {}}), zkutil::CreateMode::Ephemeral)};
         Responses responses;
         const auto code = tryWrite(*replace->session, ops, responses);
         zkutil::KeeperMultiException::check(code, ops, responses);
@@ -1749,10 +1861,13 @@ std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateNe
     const size_t total = count + (view != nullptr);
     replace->block_paths.reserve(total);
     replace->new_blocks.reserve(count);
-    for (size_t start = 0; start < total; start += zkutil::MULTI_BATCH_SIZE)
+    if (total)
     {
+        /// One request for all of them, although it can be large, so that they follow each other. If another statement had a number in
+        /// between, a drop could remove some of the new parts and leave the others. The commit has more requests than this one.
         Requests ops{checkEpoch(joined)};
-        for (size_t i = start; i < std::min(start + zkutil::MULTI_BATCH_SIZE, total); ++i)
+        ops.reserve(total + 1);
+        for (size_t i = 0; i < total; ++i)
             ops.emplace_back(makeCreateRequest(
                 blockNumbersPath(get_partition(i)) + "/block-",
                 serializeCommittingBlockOpToString(view && !i ? CommittingBlock::Op::Unknown : CommittingBlock::Op::NewPart),
@@ -1775,6 +1890,21 @@ std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateNe
             replace->new_blocks.push_back(number);
     }
     return replace;
+}
+
+Requests SharedMergeTreeKeeper::checkNoRecovery(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & other) const
+{
+    const Strings paths{tablePath() + "/recovery", other.tablePath() + "/recovery"};
+    auto reads = keeper.get(paths);
+    Requests ops;
+    for (size_t i = 0; i < paths.size(); ++i)
+    {
+        if (const auto recovery = parseRecord<SharedMergeTree::Recovery>(reads[i].data); recovery.state != "off")
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                "Cannot move parts between two tables if one of them can be recovered from the object storage ({} is '{}')", paths[i], recovery.state);
+        ops.emplace_back(makeCheckRequest(paths[i], reads[i].stat.version));
+    }
+    return ops;
 }
 
 void SharedMergeTreeKeeper::removeEarlierFences(
@@ -1867,16 +1997,152 @@ std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, SharedMergeTreeKeep
             return ExistingToken{absent[index - first_token]};
     zkutil::KeeperMultiException::check(code, ops, responses);
     insert->block = numbers.fromNodeName(zkutil::zooKeeperNodeName(insert->fence));
-    if (insert->block >= (1LL << 30))
+    warnIfBlockIsHigh(insert->block, partition);
+    return insert;
+}
+
+void SharedMergeTreeKeeper::warnIfBlockIsHigh(Int64 block, const String & partition) const
+{
+    if (block >= (1LL << 30))
         LOG_WARNING(LogFrequencyLimiter(getLogger("SharedMergeTreeKeeper"), 60),
                     "At least half the block numbers for partition {} in {} are used", partition, tablePath());
-    return insert;
+}
+
+MapWithMemoryTracking<String, Int64> SharedMergeTreeKeeper::readFirstOpenBlocks(zkutil::ZooKeeper & keeper, const Strings & partitions) const
+{
+    Strings paths;
+    for (const auto & partition : partitions)
+        paths.push_back(blockNumbersPath(partition));
+    MapWithMemoryTracking<String, Int64> result;
+    if (paths.empty())
+        return result;
+
+    const auto partition_bases = readBases(keeper, partitions);
+    auto lists = keeper.getChildren(paths);
+    for (size_t i = 0; i < partitions.size(); ++i)
+    {
+        const SharedMergeTreeBlockNumbers numbers(partitions[i], partition_bases[i]);
+        for (const auto & name : lists[i].names)
+        {
+            const auto number = numbers.fromNodeName(name);
+            auto [it, inserted] = result.emplace(partitions[i], number);
+            if (!inserted)
+                it->second = std::min(it->second, number);
+        }
+    }
+    return result;
+}
+
+SharedMergeTreeKeeper::MutationsView SharedMergeTreeKeeper::readMutations(zkutil::ZooKeeper & keeper) const
+{
+    /// A Keeper node that lags would give a version that is refused again and again.
+    keeper.sync(tablePath());
+    const auto responses = keeper.multi({
+        zkutil::makeGetRequest(mutationsPath()),
+        zkutil::makeListRequest(joinZooKeeperPath(tablePath(), "block_numbers"))});
+    const auto & node = dynamic_cast<const Coordination::GetResponse &>(*responses.at(0));
+    const auto & list = dynamic_cast<const Coordination::ListResponse &>(*responses.at(1));
+
+    MutationsView view{parseRecord<Mutations>(node.data), node.stat.version, {}, list.stat.czxid, list.stat.cversion};
+    for (const auto & partition : list.names)
+        if (MergeTreePartInfo::getKind(partition) != MergeTreePartInfo::Kind::Patch)
+            view.partitions.push_back(partition);
+    return view;
+}
+
+std::unique_ptr<SharedMergeTreeKeeper::Mutation> SharedMergeTreeKeeper::allocateMutation(
+    std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const MutationsView & view,
+    const Strings & partitions, const AttemptID & fence) const
+{
+    auto session = client->getKeeper();
+    if (!session || session->expired())
+        throw Coordination::Exception(Error::ZSESSIONEXPIRED);
+    std::unique_ptr<Mutation> mutation(new Mutation(std::move(client), std::move(session), *this, joined));
+    mutation->mutation_id = fmt::format("{:010}", view.mutations.next);
+    mutation->next = view.mutations;
+    ++mutation->next.next;
+    mutation->version = view.version;
+
+    mutation->partitions_check
+        = checkIdentity(joinZooKeeperPath(tablePath(), "block_numbers"), view.partitions_czxid, -1, view.partitions_cversion);
+
+    /// The commit checks the version of `mutations` again. Here it saves block numbers that would be useless.
+    Requests ops{checkEpoch(joined), makeCheckRequest(mutationsPath(), view.version), mutation->partitions_check};
+    const size_t fence_index = ops.size();
+    ops.emplace_back(makeCreateRequest(
+        joinZooKeeperPath(tablePath(), "attempts", fence.toString()),
+        serializeRecord(SharedMergeTree::Attempt{"mutation", time(nullptr), {}}), zkutil::CreateMode::Ephemeral));
+    for (const auto & partition : partitions)
+        ops.emplace_back(makeCreateRequest(
+            blockNumbersPath(partition) + "/block-",
+            serializeCommittingBlockOpToString(CommittingBlock::Op::Mutation), zkutil::CreateMode::EphemeralSequential));
+
+    mutation->block_paths.reserve(partitions.size());
+    Responses responses;
+    auto code = tryCreateFences(*mutation->session, /* finalize_on_loss */ true, ops, responses, [&]
+    {
+        mutation->fence = takeName(responses[fence_index]);
+        for (size_t i = 0; i < partitions.size(); ++i)
+            mutation->block_paths.push_back(takeName(responses[fence_index + 1 + i]));
+    });
+    if (code == Error::ZBADVERSION)
+        if (const auto index = zkutil::getFailedOpIndex(code, responses); index > 0 && index < fence_index)
+            return nullptr;
+    zkutil::KeeperMultiException::check(code, ops, responses);
+
+    /// This session has created the numbers for this incarnation, so it also sees the bases of it.
+    const auto partition_bases = readBases(*mutation->session, partitions);
+    for (size_t i = 0; i < partitions.size(); ++i)
+    {
+        const SharedMergeTreeBlockNumbers block_numbers(partitions[i], partition_bases[i]);
+        const auto number = block_numbers.fromNodeName(zkutil::zooKeeperNodeName(mutation->block_paths[i]));
+        warnIfBlockIsHigh(number, partitions[i]);
+        mutation->numbers.emplace(partitions[i], number);
+    }
+    return mutation;
+}
+
+SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(const LogEntry & entry, Floor floor_, Int32 metadata_version)
+{
+    if (!entry.mutation || entry.mutation->id != mutation_id)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an entry with the mutation {} for {}", mutation_id, fence);
+    const bool is_alter = entry.type == "alter";
+    if (is_alter && entry.metadata_version != metadata_version + 1)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The ALTER with the mutation {} does not follow the metadata version {}", mutation_id, metadata_version);
+    if (is_alter)
+        next.altered = entry.metadata_version;
+
+    const auto table = zkutil::parentZooKeeperPath(marker);
+    const auto path = table + "/mutations";
+    Requests extra{makeSetRequest(path, serializeRecord(next), version)};
+    persistent(extra, joinZooKeeperPath(path, mutation_id), entry.mutation->text);
+    const size_t metadata_index = extra.size();
+    if (is_alter)
+    {
+        extra.emplace_back(makeSetRequest(table + "/metadata", *entry.metadata, metadata_version));
+        extra.emplace_back(makeSetRequest(table + "/columns", *entry.columns, -1));
+    }
+    const size_t partitions_index = extra.size();
+    if (is_alter)
+        extra.emplace_back(partitions_check);
+
+    /// The `set` checks the version already, and after it the version is another one.
+    auto result = Commit::send(entry, std::move(floor_), extra, /*tokens=*/ nullptr, /*partitions=*/ nullptr,
+        is_alter ? std::nullopt : std::optional(metadata_version));
+    if (auto * refused = std::get_if<Refused>(&result); refused && refused->extra_index)
+    {
+        if (*refused->extra_index == 0 || *refused->extra_index == partitions_index)
+            refused->reason = Refused::Reason::Mutations;
+        else if (*refused->extra_index >= metadata_index)
+            refused->reason = Refused::Reason::Metadata;
+    }
+    return result;
 }
 
 SharedMergeTreeKeeper::Commit::~Commit() noexcept
 {
-    /// If the commit is absent, the other block numbers can still be there.
-    if (state == State::Committed || (state == State::Absent && block_paths.empty()) || (fence.empty() && block_paths.empty()))
+    /// Besides the fence that decides, a commit can have more block numbers. If the commit is absent, they can still be there.
+    if (state == State::Committed || (block_paths.empty() && (state == State::Absent || fence.empty())))
         return;
     LockMemoryExceptionInThread lock(VariableContext::Global);
     if (state == State::Unknown)
@@ -1899,19 +2165,27 @@ SharedMergeTreeKeeper::Commit::~Commit() noexcept
         /// Removing even an unresolved fence prevents a late commit. It
         /// proves nothing here about a previous send and releases no blobs.
         /// A block path can recur in the next incarnation.
-        auto release = [&](const String & path)
+        Strings paths;
+        if (state != State::Absent && !fence.empty())
+            paths.push_back(fence);
+        paths.insert(paths.end(), block_paths.begin(), block_paths.end());
+        while (!paths.empty())
         {
-            const Requests ops{checkIdentity(marker, joined.marker_czxid), makeRemoveRequest(path, -1)};
+            Requests ops{checkIdentity(marker, joined.marker_czxid)};
+            for (const auto & path : paths)
+                ops.emplace_back(makeRemoveRequest(path, -1));
             Responses responses;
-            const auto code = session->tryMulti(ops, responses);
+            auto code = session->tryMulti(ops, responses);
+            if (code == Error::ZOK)
+                return;
             if (code != Error::ZNONODE && code != Error::ZBADVERSION)
                 zkutil::KeeperMultiException::check(code, ops, responses);
-        };
-        if (state != State::Absent)
-            release(fence);
-        /// One by one, because another statement can have removed some of them.
-        for (const auto & path : block_paths)
-            release(path);
+            const auto index = zkutil::getFailedOpIndex(code, responses);
+            /// The table is gone. Or an unresolved commit has happened, and has removed all of them.
+            if (index == 0 || (state == State::Unknown && index == 1))
+                return;
+            paths.erase(paths.begin() + index - 1);
+        }
         return;
     }
     catch (...)
@@ -1940,8 +2214,7 @@ SharedMergeTreeKeeper::Commit::~Commit() noexcept
     }
 }
 
-SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
-    const LogEntry & entry, Floor floor_, const Requests & extra, const TokenView * tokens, const PartitionViews * partitions)
+void SharedMergeTreeKeeper::Commit::check(const LogEntry & entry, const Floor & floor_) const
 {
     const bool can_send_again = kind == Kind::Drop || kind == Kind::Replace;
     if ((state != State::Allocated && !(can_send_again && state == State::Rejected)) || floor_.position < -1 || !floor_.pin)
@@ -1968,7 +2241,8 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
     }
     else if (kind == Kind::Replace)
     {
-        if (entry.type != "replace" || entry.id != zkutil::zooKeeperNodeName(fence) || entry.added.size() != new_blocks.size())
+        if ((entry.type != "replace" && entry.type != "move in") || entry.id != zkutil::zooKeeperNodeName(fence)
+            || entry.added.size() != new_blocks.size())
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected {} new parts for {}", new_blocks.size(), fence);
         for (size_t i = 0; i < new_blocks.size(); ++i)
         {
@@ -1983,7 +2257,8 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
     }
     if (kind == Kind::Drop || (kind == Kind::Replace && block))
     {
-        if ((kind == Kind::Drop && entry.type != "drop" && entry.type != "detach") || entry.void_ranges.size() != 1
+        if ((kind == Kind::Drop && entry.type != "drop" && entry.type != "detach" && entry.type != "move out")
+            || entry.type == "move in" || entry.void_ranges.size() != 1
             || entry.void_ranges.front().partition != partition
             || entry.void_ranges.front().first != 0 || entry.void_ranges.front().last != block - 1)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected a drop of all blocks below {} for {}", block, fence);
@@ -2002,23 +2277,40 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
             || !(adds_nothing ? entry.removed.front().name : entry.added.front().part.name).starts_with(partition + "_"))
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong SharedMergeTree job for {}", fence);
     }
-    else if (kind == Kind::Attempt && (entry.type == "merge" || entry.type == "mutate" || entry.type == "insert" || entry.type == "attach"
-        || entry.type == "replace" || (AttemptID::parse(entry.id).isFence() && entry.id != zkutil::zooKeeperNodeName(fence))))
+    else if ((kind == Kind::Attempt || kind == Kind::Mutation) && (entry.type == "merge" || entry.type == "mutate" || entry.type == "insert"
+        || entry.type == "attach" || entry.type == "replace" || entry.type == "move in" || entry.type == "move out"
+        || entry.mutation.has_value() != (kind == Kind::Mutation)
+        || (AttemptID::parse(entry.id).isFence() && entry.id != zkutil::zooKeeperNodeName(fence))))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong SharedMergeTree attempt for {}", fence);
+}
 
-    auto data = serializeRecord(entry);
+SharedMergeTreeKeeper::Commit::Layout SharedMergeTreeKeeper::Commit::append(
+    Requests & ops, const LogEntry & entry, const Requests & extra, const TokenView * tokens, const PartitionViews * partitions,
+    std::optional<Int32> metadata_version) const
+{
+    Layout layout;
+    layout.epoch = ops.size();
+    const auto data = serializeRecord(entry);
     const auto table = zkutil::parentZooKeeperPath(marker);
-    Requests ops{checkIdentity(epoch_path, joined.epoch_czxid)};
+    ops.emplace_back(checkIdentity(epoch_path, joined.epoch_czxid));
     ops.insert(ops.end(), extra.begin(), extra.end());
-    const size_t fence_index = ops.size();
+    layout.fence = ops.size();
     ops.emplace_back(makeRemoveRequest(fence, -1));
     for (const auto & path : block_paths)
         ops.emplace_back(makeRemoveRequest(path, -1));
-    const size_t metadata_index = ops.size();
+    layout.metadata = ops.size();
     if (kind == Kind::Block || (kind == Kind::Replace && !entry.added.empty()))
-        ops.emplace_back(makeCheckRequest(table + "/metadata", entry.added.front().part.metadata_version));
+    {
+        const auto written_version = entry.added.front().part.metadata_version;
+        if (metadata_version && *metadata_version < written_version)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "The part {} was written with the metadata version {}, which is newer than {}",
+                entry.added.front().part.name, written_version, *metadata_version);
+        metadata_version = metadata_version.value_or(written_version);
+    }
+    if (metadata_version)
+        ops.emplace_back(makeCheckRequest(table + "/metadata", *metadata_version));
 
-    const size_t first_input = ops.size();
+    layout.first_input = ops.size();
     for (const auto & part : entry.removed)
     {
         auto path = entry.isDetachedRemoval(part) ? joinZooKeeperPath(table, "detached", part.uid) : joinZooKeeperPath(table, "parts", part.name);
@@ -2033,7 +2325,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
         for (const auto & dep : part.deps)
             protected_owners.insert(dep.uid);
     }
-    const size_t first_output = ops.size();
+    layout.first_output = ops.size();
     auto add = [&](const PartRecord & part, const String & path)
     {
         part.checkOwnKeys(incarnation, shards);
@@ -2063,7 +2355,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
     for (const auto & part : entry.detached)
         add(part, joinZooKeeperPath(table, "detached", part.uid));
 
-    const size_t first_partition = ops.size();
+    layout.first_partition = ops.size();
     MapWithMemoryTracking<std::string_view, VectorWithMemoryTracking<BlockRange>> void_ranges;
     for (const auto & range : entry.void_ranges)
         void_ranges[range.partition].push_back(range);
@@ -2078,7 +2370,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
         ops.emplace_back(makeSetRequest(joinZooKeeperPath(table, "block_numbers", String(name)), serializeRecord(numbers), view.version));
     }
 
-    const size_t first_token = ops.size();
+    layout.first_token = ops.size();
     if (!entry.tokens.empty())
     {
         UnorderedMapWithMemoryTracking<std::string_view, Int64> replaced;
@@ -2106,8 +2398,61 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
             persistent(ops, path, token);
         }
     }
-    const size_t log_index = ops.size();
+    layout.replaced = ops.size();
+    if (has_recovery)
+        ops.emplace_back(makeCheckRequest(table + "/replaced", -1, /*not_exists=*/ true));
+    layout.log = ops.size();
     appendLog(ops, table, data);
+    return layout;
+}
+
+SharedMergeTreeKeeper::Refused SharedMergeTreeKeeper::Commit::getRefusal(const Layout & layout, size_t index, Error code, const String & path)
+{
+    using Reason = Refused::Reason;
+    Refused result{Reason::Other, code, path, {}};
+    if (index == layout.epoch)
+        result.reason = Reason::Epoch;
+    else if (index < layout.fence)
+        result.extra_index = index - layout.epoch - 1;
+    else if (index < layout.metadata)
+        result.reason = Reason::Fence;
+    else if (index < layout.first_input)
+        result.reason = Reason::Metadata;
+    else if (index < layout.first_output && code == Error::ZNONODE)
+        result.reason = Reason::MissingInput;
+    else if (index >= layout.first_output && index < layout.first_partition && code == Error::ZNODEEXISTS)
+        result.reason = Reason::ExistingOutput;
+    else if (index >= layout.first_partition && index < layout.first_token)
+        result.reason = Reason::Partition;
+    else if (index >= layout.first_token && index < layout.replaced)
+        result.reason = Reason::Token;
+    else if (index >= layout.replaced && index < layout.log)
+        result.reason = Reason::Replaced;
+    return result;
+}
+
+SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
+    const LogEntry & entry, Floor floor_, const Requests & extra, const TokenView * tokens, const PartitionViews * partitions,
+    std::optional<Int32> metadata_version, MoveSource * move_source)
+{
+    check(entry, floor_);
+    if (entry.type == "move out" || (entry.type == "move in") != (move_source != nullptr))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Both sides of a move have to be committed together, not only '{}'", entry.type);
+
+    Requests ops;
+    Layout source_layout;
+    if (move_source)
+    {
+        const auto & other = *move_source->commit;
+        const auto & out = move_source->entry;
+        other.check(out, move_source->floor);
+        if (out.type != "move out" || other.session != session || other.incarnation == incarnation || out.removed.size() != entry.added.size()
+            || (has_recovery && other.has_recovery) || out.cross->fence != entry.id || out.cross->incarnation != incarnation
+            || entry.cross->fence != out.id || entry.cross->incarnation != other.incarnation)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "The two sides of the move with the fence {} do not belong together", fence);
+        source_layout = other.append(ops, out, /*extra=*/ {}, /*tokens=*/ nullptr, &move_source->partitions, move_source->metadata_version);
+    }
+    const auto layout = append(ops, entry, extra, tokens, partitions, metadata_version);
 
     using Reason = Refused::Reason;
     if (client->expired() || client->getKeeper() != session)
@@ -2117,6 +2462,13 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
     }
     id = entry.id;
     floor = std::move(floor_);
+    if (move_source)
+    {
+        source = std::move(move_source->commit);
+        source->id = move_source->entry.id;
+        source->floor = std::move(move_source->floor);
+        source->state = State::Unknown;
+    }
     Responses responses;
     state = State::Unknown;
     try
@@ -2143,30 +2495,31 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
             state = State::Rejected;
             floor.pin.reset();
             const auto index = zkutil::getFailedOpIndex(code, responses);
-            Refused result{Reason::Other, code, ops.at(index)->getPath(), {}};
-            if (index == 0)
-                result.reason = Reason::Epoch;
-            else if (index < fence_index)
-                result.extra_index = index - 1;
-            else if (index < metadata_index)
-                result.reason = Reason::Fence;
-            else if (index < first_input)
-                result.reason = Reason::Metadata;
-            else if (index < first_output && code == Error::ZNONODE)
-                result.reason = Reason::MissingInput;
-            else if (index >= first_output && index < first_partition && code == Error::ZNODEEXISTS)
-                result.reason = Reason::ExistingOutput;
-            else if (index >= first_partition && index < first_token)
-                result.reason = Reason::Partition;
-            else if (index >= first_token && index < log_index)
-                result.reason = Reason::Token;
+            const bool is_in_source = index < layout.epoch;
+            auto result = getRefusal(is_in_source ? source_layout : layout, index, code, ops.at(index)->getPath());
+            result.is_in_source = is_in_source;
+            if (source)
+            {
+                source->state = State::Rejected;
+                source->floor.pin.reset();
+                /// It can be sent again, together with another commit.
+                move_source->commit = std::move(source);
+            }
             return result;
         }
-        const auto & created = dynamic_cast<const Coordination::CreateResponse &>(*responses.back());
-        auto sequence = parseLogName(zkutil::zooKeeperNodeName(created.path_created));
+        auto get_sequence = [&](size_t index)
+        {
+            return parseLogName(zkutil::zooKeeperNodeName(dynamic_cast<const Coordination::CreateResponse &>(*responses.at(index)).path_created));
+        };
+        const Committed result{get_sequence(layout.log), source ? std::optional(get_sequence(source_layout.log)) : std::nullopt};
         state = State::Committed;
         floor.pin.reset();
-        return Committed{sequence};
+        if (source)
+        {
+            source->state = State::Committed;
+            source->floor.pin.reset();
+        }
+        return result;
     }
     catch (...)
     {
@@ -2177,6 +2530,43 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
 }
 
 std::optional<Int64> SharedMergeTreeKeeper::Commit::resolve(zkutil::ZooKeeper & live_session)
+{
+    const bool is_source_unknown = source && source->state == State::Unknown;
+    if (state == State::Unknown)
+        resolved_sequence = resolveOwn(live_session);
+    else if (!is_source_unknown)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "An unresolved SharedMergeTree commit is required");
+    if (!is_source_unknown)
+        return resolved_sequence;
+
+    if (!resolved_sequence)
+    {
+        /// The multi needed the fence of this commit, which is gone for good.
+        source->state = State::Rejected;
+        source->floor.pin.reset();
+        return {};
+    }
+    try
+    {
+        source_sequence = source->resolveOwn(live_session);
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() != ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION)
+            throw;
+        /// The other table was dropped, or its epoch was closed and the entry is not in its log any more. Whoever has joined it since
+        /// then has read the parts without those of the move.
+        LOG_INFO(getLogger("SharedMergeTreeKeeper"), "The move {} was committed, but its entry in the other table is gone: {}", id, e.message());
+        source->state = State::Committed;
+        source->floor.pin.reset();
+        return resolved_sequence;
+    }
+    if (!source_sequence)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The move {} was committed only in one of its tables", id);
+    return resolved_sequence;
+}
+
+std::optional<Int64> SharedMergeTreeKeeper::Commit::resolveOwn(zkutil::ZooKeeper & live_session)
 {
     if (state != State::Unknown)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "An unresolved SharedMergeTree commit is required");

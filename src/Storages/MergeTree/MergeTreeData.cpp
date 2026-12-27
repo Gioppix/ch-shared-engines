@@ -1424,7 +1424,16 @@ ConditionSelectivityEstimatorPtr MergeTreeData::getConditionSelectivityEstimator
         [&](size_t part_index)
         {
             ProfileEvents::increment(ProfileEvents::LoadedStatistics);
-            parts_statistics[part_index] = parts[part_index].data_part->loadStatistics(required_columns_set, statistics_cache.get());
+            const auto & data_part = parts[part_index].data_part;
+            try
+            {
+                parts_statistics[part_index] = data_part->loadStatistics(required_columns_set, statistics_cache.get());
+            }
+            catch (...)
+            {
+                explainReadError(data_part);
+                throw;
+            }
         },
         [&](size_t part_index)
         {
@@ -6025,13 +6034,18 @@ private:
 
 }
 
+scope_guard MergeTreeData::claimTemporaryDataDirectory(const DiskPtr & disk, const String & directory) const
+{
+    return claimTemporaryPartDirectory(disk, directory, /*may_have_leftover=*/ false);
+}
+
 TemporaryDataOnDiskScopePtr MergeTreeData::createPartDiskTemporaryDataScope(const DiskPtr & disk, const TemporaryDataOnDiskSettings & settings) const
 {
     /// The `tmp_` prefix lets the cleanup of old temporary directories remove the directory left by a crash, and the
     /// postfix keeps the replicas sharing the table's directory apart.
     String postfix = getPostfixForTempPartName();
     String name = "tmp_data_" + (postfix.empty() ? "" : postfix + "_") + toString(UUIDHelpers::generateV4());
-    auto claim = claimTemporaryPartDirectory(disk, name, /*may_have_leftover=*/ false);
+    auto claim = claimTemporaryDataDirectory(disk, name);
 
     String directory = pathToGenericString(fs::path(relative_data_path) / name);
     disk->createDirectories(directory);
@@ -7238,6 +7252,180 @@ void checkKeysIndicesAndProjectionsBuildAsLoaded(const StorageInMemoryMetadata &
         ProjectionDescription::getProjectionFromAST(projection.definition_ast, columns, &metadata.partition_key, context);
 }
 
+/// The parts keep what was calculated from a column: the bounds of the TTL, projections, and indices. If a name in their definitions means
+/// another column after the ALTER, for example because the ALTER drops the column and creates one with its name, the new definitions are
+/// valid, but what the parts have would count for the new column: the TTL would delete rows by the values of the old column, and queries
+/// would return or skip rows by them.
+void checkUsedColumnsAreNotReplaced(
+    const AlterCommands & commands, const StorageInMemoryMetadata & old_metadata, const StorageInMemoryMetadata & new_metadata, bool share_nested_offsets)
+{
+    const auto & old_columns = old_metadata.columns;
+    const auto & new_columns = new_metadata.columns;
+
+    /// What has become of the columns of the old definition.
+    struct ColumnState
+    {
+        /// The last one, if the column was dropped.
+        String name;
+        bool is_dropped = false;
+    };
+    std::unordered_map<String, ColumnState> states;
+    for (const auto & column : old_columns)
+        states.emplace(column.name, ColumnState{.name = column.name});
+
+    auto is_now = [](const ColumnState & state, const String & name) { return !state.is_dropped && state.name == name; };
+    auto has_old_column = [&](const String & name)
+    {
+        return std::ranges::any_of(states, [&](const auto & item) { return is_now(item.second, name); });
+    };
+
+    NameSet dropped_indices;
+    NameSet dropped_projections;
+    for (const auto & command : commands)
+    {
+        if (command.ignore || command.clear || command.partition)
+            continue;
+
+        if (command.type == AlterCommand::DROP_INDEX)
+            dropped_indices.insert(command.index_name);
+        else if (command.type == AlterCommand::DROP_PROJECTION)
+            dropped_projections.insert(command.projection_name);
+        else if (command.type == AlterCommand::RENAME_COLUMN)
+        {
+            for (auto & [_, state] : states)
+                if (is_now(state, command.column_name))
+                    state.name = command.rename_to;
+        }
+        else if (command.type == AlterCommand::DROP_COLUMN)
+        {
+            const bool is_whole_nested = share_nested_offsets && !has_old_column(command.column_name);
+            for (auto & [_, state] : states)
+                if (is_now(state, command.column_name)
+                    || (is_whole_nested && !state.is_dropped && state.name.starts_with(command.column_name + ".")))
+                    state.is_dropped = true;
+        }
+    }
+
+    enum class User
+    {
+        Definition,
+        Index,
+        /// It has the name of its column, and does not follow the column after a rename.
+        ImplicitIndex,
+    };
+
+    auto check = [&](const NameSet & used_names, User kind, const String & user, std::string_view what_works)
+    {
+        for (const auto & used_name : used_names)
+        {
+            const auto old_column = old_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, used_name);
+            if (!old_column)
+                continue;
+
+            const String old_name = old_column->getNameInStorage();
+            const auto & state = states.at(old_name);
+            /// The test 05483 renames a column beside an index over its subcolumn. While the mutation is pending, the index is not read.
+            if (kind == User::Index && old_column->isSubcolumn() && !state.is_dropped && state.name != old_name)
+                continue;
+
+            /// The definitions follow the rename of a column, but they keep the names of its subcolumns.
+            const bool keeps_name = old_column->isSubcolumn() || kind == User::ImplicitIndex;
+            const auto new_column = new_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, keeps_name ? used_name : state.name);
+            if (!new_column)
+                continue;
+
+            const String new_name = new_column->getNameInStorage();
+            if (!state.is_dropped && new_name == state.name)
+                continue;
+
+            /// An index is not read for a part that does not have its column, so a new stored column may have the name of a dropped one.
+            if (kind != User::Definition && new_name == (kind == User::ImplicitIndex ? used_name : state.name) && !has_old_column(new_name)
+                && old_columns.hasPhysical(old_name) && new_columns.hasPhysical(new_name))
+                continue;
+
+            throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
+                "The name {} would mean another column after this ALTER, but {} uses it, and the existing parts would keep what was "
+                "calculated from the old column {}. {}",
+                backQuoteIfNeed(used_name), user, backQuoteIfNeed(old_name), what_works);
+        }
+    };
+
+    auto add_names = [](NameSet & names, const ASTPtr & expression)
+    {
+        if (!expression)
+            return;
+        RequiredSourceColumnsVisitor::Data data;
+        RequiredSourceColumnsVisitor(data).visit(expression);
+        names.merge(data.requiredColumns());
+    };
+    auto names_of_ttl = [&](const TTLDescription & ttl)
+    {
+        NameSet names;
+        add_names(names, ttl.expression_ast);
+        add_names(names, ttl.where_expression_ast);
+        return names;
+    };
+    auto names_of_table_ttl = [&](const TTLTableDescription & table_ttl)
+    {
+        NameSet names = names_of_ttl(table_ttl.rows_ttl);
+        for (const auto * ttls : {&table_ttl.rows_where_ttl, &table_ttl.move_ttl, &table_ttl.recompression_ttl, &table_ttl.group_by_ttl})
+            for (const auto & ttl : *ttls)
+                names.merge(names_of_ttl(ttl));
+        return names;
+    };
+    /// An expression reads the source of an ALIAS column, and the definition names the column itself. An identifier in a projection can
+    /// also be an alias of its query, and then it is no column.
+    auto names_of_projection = [](const ProjectionDescription & projection)
+    {
+        NameSet names(projection.required_columns.begin(), projection.required_columns.end());
+        IdentifierNameSet identifiers;
+        projection.definition_ast->collectIdentifierNames(identifiers);
+        names.insert(identifiers.begin(), identifiers.end());
+        return names;
+    };
+    auto names_in_index = [&](const IndexDescription & index)
+    {
+        NameSet names;
+        add_names(names, index.definition_ast->as<ASTIndexDeclaration &>().getExpression());
+        return names;
+    };
+    auto names_of_index = [&](const IndexDescription & index)
+    {
+        const auto required_columns = index.expression->getRequiredColumns();
+        NameSet names(required_columns.begin(), required_columns.end());
+        if (!index.isImplicitlyCreated())
+            names.merge(names_in_index(index));
+        return names;
+    };
+
+    static constexpr std::string_view other_name = "Use another name for the new column";
+    if (new_metadata.hasAnyTableTTL())
+        check(names_of_table_ttl(old_metadata.table_ttl), User::Definition, "the TTL of the table", other_name);
+
+    /// The bounds of the TTL of a column go together with the column.
+    for (const auto & [column_name, ttl] : old_metadata.column_ttls_by_name)
+        if (const auto & state = states.at(column_name); !state.is_dropped && new_metadata.column_ttls_by_name.contains(state.name))
+            check(names_of_ttl(ttl), User::Definition, fmt::format("the TTL of the column {}", backQuoteIfNeed(column_name)), other_name);
+
+    for (const auto & projection : old_metadata.projections)
+        if (new_metadata.projections.has(projection.name) && !dropped_projections.contains(projection.name))
+            check(names_of_projection(projection), User::Definition,
+                fmt::format("the projection {}", backQuoteIfNeed(projection.name)),
+                "Drop the projection first, then the column, and create both again");
+
+    for (const auto & index : old_metadata.secondary_indices)
+    {
+        if (!new_metadata.secondary_indices.has(index.name) || dropped_indices.contains(index.name))
+            continue;
+
+        const auto user = fmt::format("the index {}", backQuoteIfNeed(index.name));
+        if (index.isImplicitlyCreated())
+            check(names_in_index(index), User::ImplicitIndex, user, other_name);
+        check(names_of_index(index), User::Index, user,
+            index.isImplicitlyCreated() ? other_name : "Drop the index first, then the column, and create both again");
+    }
+}
+
 }
 
 void MergeTreeData::checkAlterIsPossible(const AlterCommands & commands, ContextPtr local_context) const
@@ -7637,6 +7825,9 @@ void MergeTreeData::checkAlterEligibility(const AlterCommands & commands, Contex
     if (local_context->getClientInfo().is_shared_catalog_internal && !SharedDatabaseCatalog::isInitialQuery(local_context))
         is_initial_alter = false;
 #endif
+
+    if (is_initial_alter)
+        checkUsedColumnsAreNotReplaced(commands, old_metadata, new_metadata, share_nested_offsets);
 
     /// With the strict setting every build of this ALTER already ran in the mode of loading.
     if (is_initial_alter && (!shouldThrowOnVariantTypeMismatch() || !shouldThrowOnDynamicTypeMismatch()))
@@ -10692,6 +10883,10 @@ MergeTreeData::getColumnDefaultnessStatsUnavailableReason(ContextPtr query_conte
     /// `serialization.json` describing source-type defaults while reads return the new
     /// type. The stat would mismatch the post-conversion default semantics.
     if (mutation_counters.num_alter > 0)
+        return ColumnDefaultnessStatsUnavailableReason::AlterMutations;
+
+    /// Other pending mutations change values too, such as `CLEAR COLUMN`. Here is no list of them, because one could be forgotten.
+    if (keepsDerivedDataExact() && !getUnfinishedMutationCommands().empty())
         return ColumnDefaultnessStatsUnavailableReason::AlterMutations;
 
     /// Masking policies rewrite values at read time without touching `serialization.json`,
@@ -16190,6 +16385,13 @@ MergeTreeData & MergeTreeData::checkStructureAndGetMergeTreeData(
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
             "REPLACE/ATTACH PARTITION FROM a source table with `leader_election` is not supported");
 
+    /// Its disk accepts only files of new parts of that table, and only the parts that this server has opened would be found.
+    /// `SharedMergeTree` itself takes the parts from the log of the source and copies the objects.
+    if (src_data->isSharedStorage() && !isSharedStorage())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "REPLACE/ATTACH PARTITION FROM a table with the engine {} into a table with the engine {} is not supported yet. Use INSERT ... SELECT",
+            src_data->getName(), getName());
+
     if (my_snapshot->getColumns().getAllPhysical().sizeOfDifference(src_snapshot->getColumns().getAllPhysical()))
         throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS, "Tables have different structure");
 
@@ -18684,6 +18886,7 @@ MergeTreeData::createStorageSnapshot(const StorageMetadataPtr & metadata_snapsho
 
     RangesInDataPartsPtr query_ranges;
     DataPartsVectorPtr query_parts;
+    SharedMergeTreeMutationsPtr mutations_before_parts;
     if (const auto & uk_read_snapshot = snapshot_data->uk_read_snapshot)
     {
         /// Not every Active part: a UNIQUE KEY commit publishes its part Active before its commit point.
@@ -18692,7 +18895,7 @@ MergeTreeData::createStorageSnapshot(const StorageMetadataPtr & metadata_snapsho
         query_parts = std::make_shared<const DataPartsVector>(std::move(parts));
     }
     else
-        std::tie(query_ranges, query_parts) = getPartsForStorageSnapshot(query_context);
+        std::tie(query_ranges, query_parts, mutations_before_parts) = getPartsForStorageSnapshot(query_context);
     snapshot_data->parts = query_ranges;
 
     auto parts_info = getPartsSnapshotInfo(*query_parts);
@@ -18713,6 +18916,7 @@ MergeTreeData::createStorageSnapshot(const StorageMetadataPtr & metadata_snapsho
         .need_patch_parts = apply_patch_parts,
         .has_lightweight_delete_parts = parts_info.has_lightweight_delete_parts,
         .max_mutation_versions_are_locked_by_query = max_mutation_versions_are_locked_by_query,
+        .mutations_before_parts = std::move(mutations_before_parts),
     };
 
     snapshot_data->mutations_snapshot = getMutationsSnapshot(params);
