@@ -74,7 +74,7 @@ sql "SELECT state, last_error FROM system.shared_merge_tree_dropped WHERE incarn
 echo "-- another server has the lease of this table, and another table was in another bucket"
 sql "INSERT INTO system.zookeeper (name, path, value) VALUES
     ('cleaner', '$root/dropped_tables/$kept', 'format version: 1\nepoch: $(printf 'e%.0s' {1..32})\n')"
-elsewhere=$(sql "SELECT lower(hex(MD5('$CLICKHOUSE_DATABASE')))")
+elsewhere=$(sql "SELECT lower(hex(sipHash128('$CLICKHOUSE_DATABASE')))")
 sql "INSERT INTO system.zookeeper (name, path, value)
     SELECT '$elsewhere', '$root/dropped_tables', replaceOne(replaceAll(value, '$kept', '$elsewhere'), '\nbucket: ', '\nbucket: other-')
     FROM system.zookeeper WHERE path = '$root/dropped_tables' AND name = '$kept'"
