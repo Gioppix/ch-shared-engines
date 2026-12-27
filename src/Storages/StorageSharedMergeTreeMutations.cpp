@@ -325,6 +325,7 @@ bool StorageSharedMergeTree::findDoneMutations(const SharedMergeTreeSession::Joi
     const auto versions = getFirstVersions(snapshot);
 
     bool waits_for_block = false;
+    bool has_done = false;
     const auto now = time(nullptr);
     std::lock_guard lock(mutation_statuses_mutex);
     for (const auto & entry : unfinished)
@@ -340,10 +341,14 @@ bool StorageSharedMergeTree::findDoneMutations(const SharedMergeTreeSession::Joi
         auto & status = mutation_statuses[entry->znode_name];
         status.is_done = true;
         status.finish_time = now;
-        status.done_position = snapshot.position;
+        status.done_position = snapshot.last_removal;
+        has_done = true;
         LOG_INFO(log, "The mutation {} is done", entry->znode_name);
     }
     mutation_statuses_changed.notify_all();
+    /// For the statements on other replicas that wait for all of them.
+    if (has_done)
+        updater->publishPosition(snapshot.last_removal);
     return waits_for_block;
 }
 

@@ -59,6 +59,8 @@ public:
     struct Snapshot
     {
         Int64 position = -1;
+        /// The last entry that has removed parts or changed the mutations. Whatever is mutated now was mutated after this entry already.
+        Int64 last_removal = -1;
         VectorWithMemoryTracking<PartState> parts;
         SharedMergeTreeMutationsPtr mutations;
     };
@@ -153,6 +155,8 @@ public:
     void resolveCommits(std::optional<UInt64> max_ms = {});
     /// For new marks of the attempts.
     void schedulePositionWrite();
+    /// Does not wait for the end of the period, because a statement can wait until all replicas have applied the entry.
+    void publishPosition(Int64 entry);
 
 private:
     struct TrackedPart
@@ -265,6 +269,8 @@ private:
     /// The current state. Guarded by the lock of the parts of the storage, like the parts that are opened.
     TrackedParts parts;
     std::atomic<Int64> position = -1;
+    /// Changes together with the parts.
+    Int64 last_removal = -1;
     std::atomic<UInt64> unopened_generation = 0;
     std::atomic<size_t> unopened_count = 0;
     /// Replaced under the lock of the parts too, so with this lock it fits to them. Taken last.
@@ -293,6 +299,8 @@ private:
     /// False after a write that has failed, because only its reply can be lost.
     bool is_published_known = false;
     time_t next_position_write = 0;
+    /// Until this position is published, the period does not count.
+    std::atomic<Int64> awaited_position = -1;
 
     mutable std::mutex state_mutex;
     std::condition_variable state_changed;
