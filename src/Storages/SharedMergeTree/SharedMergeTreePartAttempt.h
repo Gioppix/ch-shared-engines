@@ -84,6 +84,13 @@ public:
     /// The record of the finished part under its final name. For a part with full storage, this writes the manifest.
     SharedMergeTree::PartRecord makeRecord(IMergeTreeDataPart & part);
 
+    /// The record of a part, live or detached, that has the rows of `source` and uses its objects. It has none of its own.
+    SharedMergeTree::PartRecord makeClone(const SharedMergeTree::PartRecord & source) const;
+    /// The same for a part that is attached under a new name. The block numbers that are stored in it do not count any more. For
+    /// a part with full storage only the manifest can say so, so this writes a new one. `manifest` is the one of `source`.
+    SharedMergeTree::PartRecord makeAttached(
+        const SharedMergeTree::PartRecord & source, const String & name, SharedMergeTree::Manifest manifest);
+
     /// After `makeRecord`, for the log entry: the bytes that the metadata hash covers. With them, a replica opens a packed part
     /// without a request to object storage. Returns nothing if they are longer than `max_bytes` or the limit of an entry.
     std::optional<String> takeSmallFiles();

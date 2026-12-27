@@ -371,6 +371,12 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
 
     if (is_packed)
     {
+        const auto invalidated = std::ranges::find(manifest.files, IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, &File::path);
+        if (invalidated != manifest.files.end())
+        {
+            record.invalidated_columns = std::move(invalidated->data);
+            manifest.files.erase(invalidated);
+        }
         if (!manifest.files.empty())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The file {} of the new packed part {} has no object", manifest.files.front().path, part.name);
         record.blobs = std::move(manifest.blobs);
@@ -378,6 +384,41 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
     }
     else
         writeManifest(manifest, record);
+    return record;
+}
+
+PartRecord SharedMergeTreePartAttempt::makeClone(const PartRecord & source) const
+{
+    PartRecord record = source;
+    record.uid = id_string;
+    record.created = time(nullptr);
+    if (source.own_blobs)
+        record.deps.push_back({source.uid, writer->incarnation, source.own_blobs, source.own_bytes});
+    record.own_blobs = 0;
+    record.own_bytes = 0;
+    return record;
+}
+
+PartRecord SharedMergeTreePartAttempt::makeAttached(const PartRecord & source, const String & name, Manifest manifest)
+{
+    auto record = makeClone(source);
+    record.name = name;
+
+    WriteBufferFromOwnString invalidated;
+    IMergeTreeDataPart::writeInvalidatedSystemColumns(invalidated, IMergeTreeDataPart::getSystemColumnsToInvalidate(
+        MergeTreePartInfo::fromPartName(name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING)));
+    if (!record.manifest)
+    {
+        record.invalidated_columns = invalidated.str();
+        return record;
+    }
+
+    manifest.uid = id_string;
+    std::erase_if(manifest.files, [](const auto & file) { return file.path == IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME; });
+    manifest.files.push_back({IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, invalidated.str()});
+    std::ranges::sort(manifest.files, {}, &File::path);
+    record.removeUnusedOwners(manifest);
+    writeManifest(manifest, record);
     return record;
 }
 
