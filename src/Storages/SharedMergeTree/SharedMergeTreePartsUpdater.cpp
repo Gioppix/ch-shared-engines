@@ -79,6 +79,7 @@ constexpr size_t pinned_position_period_ms = 100;
 constexpr auto cancellation_period = std::chrono::milliseconds(100);
 /// How long a task of the background schedule pool waits for another thread that applies the log.
 constexpr auto max_background_wait = std::chrono::seconds(5);
+constexpr auto max_wait_until_busy = std::chrono::milliseconds(500);
 
 size_t getRetryDelay(size_t failures)
 {
@@ -124,14 +125,16 @@ SharedMergeTreePartsUpdater::SharedMergeTreePartsUpdater(StorageSharedMergeTree 
         CurrentMetrics::MergeTreePartsLoaderThreadsScheduled,
         max_opening_threads, /*max_free_threads=*/ 0, /*queue_size=*/ 0)
 {
+    /// Tasks of the common pool wait for what these do, so they need threads that nobody else can take.
+    auto own_pool = context_->getSharedMergeTreeSchedulePool();
     auto pool = context_->getSchedulePool();
-    opening_task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater, opening)", [this] { scheduleAllOpenings(); });
+    opening_task = own_pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater, opening)", [this] { scheduleAllOpenings(); });
     opening_task->deactivate();
     resolving_task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater, resolving)", [this] { resolveCommits(); });
     resolving_task->deactivate();
     forgetting_task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater, removed parts)", [this] { forgetRemovedParts(); });
     forgetting_task->deactivate();
-    task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater)", [this]
+    task = own_pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater)", [this]
     {
         FailPointInjection::pauseFailPoint(FailPoints::smt_updater_task_pause);
         run();
@@ -1226,6 +1229,12 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::applyToHeadIn
         }
     }
     return getSnapshot(partition_ids);
+}
+
+bool SharedMergeTreePartsUpdater::isBusy() const
+{
+    std::unique_lock lock(apply_mutex, max_wait_until_busy);
+    return !lock;
 }
 
 void SharedMergeTreePartsUpdater::acknowledge(Int64 entry, const String & id, Durability durability)

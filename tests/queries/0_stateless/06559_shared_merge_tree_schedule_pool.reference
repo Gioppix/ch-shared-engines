@@ -1,0 +1,3 @@
+shared_merge_tree	SharedMergeTreePartsUpdater
+shared_merge_tree	SharedMergeTreePartsUpdater, opening
+shared_merge_tree	SharedMergeTreeSession

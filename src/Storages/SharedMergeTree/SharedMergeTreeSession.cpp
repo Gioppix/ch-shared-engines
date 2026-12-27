@@ -221,7 +221,7 @@ SharedMergeTreeSession::SharedMergeTreeSession(
     , readonly_start_time(time(nullptr))
     , readonly_metric(CurrentMetrics::ReadonlyReplica)
 {
-    task = context->getSchedulePool()->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreeSession)", [this] { run(); });
+    task = context->getSharedMergeTreeSchedulePool()->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreeSession)", [this] { run(); });
     task->deactivate();
 }
 
