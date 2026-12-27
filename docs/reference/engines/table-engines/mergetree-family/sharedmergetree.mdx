@@ -10,7 +10,7 @@ The replicas of a `SharedMergeTree` table share one copy of the data. The data i
 There is one engine for each engine of the `MergeTree` family: `SharedMergeTree`, `SharedReplacingMergeTree`, `SharedSummingMergeTree`, `SharedAggregatingMergeTree`, `SharedCollapsingMergeTree`, `SharedVersionedCollapsingMergeTree`, `SharedCoalescingMergeTree` and `SharedGraphiteMergeTree`.
 
 <Note>
-The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: `UPDATE`, `DELETE` and other mutations, every `ALTER` of the structure, `ATTACH PARTITION ... FROM`, `REPLACE`, `MOVE`, `FREEZE` and `FETCH` of partitions, `OPTIMIZE ... DRY RUN`, `BACKUP` and `RESTORE`.
+The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: `UPDATE`, `DELETE` and other mutations, every `ALTER` of the structure, `ATTACH PARTITION ... FROM`, `REPLACE`, `MOVE`, `FREEZE` and `FETCH` of partitions, `CREATE TABLE ... CLONE AS`, `OPTIMIZE ... DRY RUN`, `BACKUP` and `RESTORE`.
 </Note>
 
 ## Create a table {#create-a-table}
@@ -39,7 +39,7 @@ The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` d
 
 `DROP TABLE` on one server removes only this replica. The last replica also drops the table, and its data cannot be read any more. In a `Replicated` database, `DROP TABLE` is executed on all servers, so it always drops the table.
 
-The objects of the table are deleted later, but there is no way back, see [How long removed data stays](#how-long-removed-data-stays).
+If the wrong table was dropped in an `Atomic` database, [`UNDROP TABLE`](/reference/statements/undrop) brings it back. This works only after a `DROP TABLE` without `SYNC`, and only for the time in the server setting `database_atomic_delay_before_drop_table_sec`, 8 minutes by default. After that there is no way back, and the objects of the table are deleted later, see [How long removed data stays](#how-long-removed-data-stays).
 
 If a server is gone for good, its name stays registered:
 
@@ -80,7 +80,9 @@ The first two are settings of the table. For dropped parts the larger one of the
 ALTER TABLE events ON CLUSTER my_cluster MODIFY SETTING shared_merge_tree_dropped_parts_lifetime = 0;
 ```
 
-`shared_merge_tree_dropped_tables_lifetime` is a server setting. Any server with a table of this family on the same disk can delete the objects of a dropped table, so the shortest time of all servers counts. **This time is no way back.** `DROP TABLE` removes the list of the parts from ClickHouse Keeper, and without it nobody can tell which objects belonged to the table at the end. `system.shared_merge_tree_dropped` shows the dropped tables whose objects are not all deleted yet.
+`shared_merge_tree_dropped_tables_lifetime` is a server setting. Any server with a table of this family on the same disk can delete the objects of a dropped table, so the shortest time of all servers counts. It begins when the last replica is removed from ClickHouse Keeper, so when `UNDROP TABLE` does not work any more. **This time is no way back.** The list of the parts is gone from ClickHouse Keeper then, and without it nobody can tell which objects belonged to the table at the end.
+
+`system.shared_merge_tree_dropped` shows the dropped tables. A table stays there for some time after all its objects are deleted, because an upload can arrive late: for seven more of these periods, and for at least one day.
 
 ## Stop the deletion of objects {#stop-the-deletion-of-objects}
 
