@@ -301,7 +301,11 @@ void SharedMergeTreeSink::finishDelayedParts()
                     query_status->checkTimeLimit();
 
                 new_part.attempt->keepSmallFiles(*new_part.temp_part->part, max_bytes);
+                /// `finalize` drops it if it also has the columns `_block_number` and `_block_offset`, so that it is read from the files
+                /// later. `setBlockNumber` adds these two columns without a request to the object storage.
+                const auto minmax_index = new_part.temp_part->part->getMinMaxIndex();
                 new_part.temp_part->finalize();
+                new_part.temp_part->part->setMinMaxIndex(minmax_index);
                 new_part.temp_part->part->getDataPartStorage().commitTransaction();
 
                 const auto result = commit(new_part);
@@ -763,9 +767,7 @@ std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
     /// Each request has a new block number, so the part gets a new name. No entry with the old one is or will be in the log.
     storage.updater->removeLocalPart(attempt.uid());
     /// The level stays: with `optimize_on_insert` the engines that merge rows create parts of the level 1.
-    part->info.min_block = insert->blockNumber();
-    part->info.max_block = insert->blockNumber();
-    part->setName(part->getNewName(part->info));
+    StorageSharedMergeTree::setBlockNumber(*part, insert->blockNumber());
     StorageSharedMergeTree::moveToFinalDirectory(*part, attempt.uid());
     record.name = part->name;
 

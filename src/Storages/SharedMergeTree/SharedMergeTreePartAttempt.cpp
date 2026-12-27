@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 
+#include <Core/SettingsEnums.h>
 #include <DataTypes/IDataType.h>
 #include <DataTypes/Serializations/ISerialization.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
@@ -161,7 +162,7 @@ String getFileContents(const IMergeTreeDataPart & part, const String & name, con
         }
     }
 
-    /// With `part_minmax_index_columns = 'with_block_number_offset'`, the index in memory is corrected after it was written.
+    /// The value in memory can be written in another way than the one in the file.
     String contents;
     auto in = part.getDataPartStorage().readFile(name, getReadSettings(), std::nullopt);
     readStringUntilEOF(contents, *in);
@@ -183,7 +184,9 @@ void fillPartition(const IMergeTreeDataPart & part, PartRecord & record)
 
     const auto index = part.getMinMaxIndex();
     size_t i = 0;
-    for (const auto & [column, type] : MergeTreeData::getMinMaxColumns(*metadata, part.storage.getSettings()))
+    /// Without `_block_number` and `_block_offset`. They change if the part gets another block number, and the files keep the old ones.
+    for (const auto & [column, type] : MergeTreeData::getMinMaxColumns(
+        *metadata, part.storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY))
     {
         String name = "minmax_" + escapeForFileName(column) + ".idx";
         if (!part.checksums.has(name))
