@@ -7,14 +7,17 @@
 #include <Interpreters/MutationsInterpreter.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/ASTAlterQuery.h>
+#include <Parsers/ASTAssignment.h>
+#include <Storages/IndicesDescription.h>
+#include <Storages/MergeTree/Compaction/PartsCollectors/Common.h>
 #include <Storages/MergeTree/MergeTreeMutationStatus.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/ReadColumns.h>
 #include <Common/Exception.h>
 #include <Common/ErrorCodes.h>
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
-#include <Common/Stopwatch.h>
 #include <Common/thread_local_rng.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -31,12 +34,15 @@ namespace ErrorCodes
 {
     extern const int ABORTED;
     extern const int CANNOT_ASSIGN_ALTER;
+    extern const int CANNOT_KILL;
     extern const int KEEPER_EXCEPTION;
+    extern const int LOGICAL_ERROR;
     extern const int TABLE_IS_READ_ONLY;
 }
 
 namespace FailPoints
 {
+    extern const char smt_alter_passes_over_mutations[];
     extern const char smt_forget_done_mutations_early[];
     extern const char smt_mutation_pause_before_commit[];
 }
@@ -68,21 +74,63 @@ constexpr size_t max_forgotten_mutations_in_entry = 100;
 /// read as if there was nothing to change in it. And a client can still wait for the mutation.
 constexpr time_t min_age_of_forgotten_mutation = 300;
 
-using FirstVersions = UnorderedMapWithMemoryTracking<String, Int64>;
+/// The lowest versions of the parts of each partition. A patch part changes no other part by itself, so it is left out.
+struct FirstVersions
+{
+    UnorderedMapWithMemoryTracking<String, Int64> data;
+    UnorderedMapWithMemoryTracking<String, Int64> metadata;
+};
 
-/// The lowest data version of the parts of each partition. A patch part changes no other part by itself, so it is left out.
 FirstVersions getFirstVersions(const SharedMergeTreePartsUpdater::Snapshot & snapshot)
 {
+    auto add = [](auto & versions, const String & partition, Int64 version)
+    {
+        auto [it, inserted] = versions.emplace(partition, version);
+        if (!inserted)
+            it->second = std::min(it->second, version);
+    };
+
     FirstVersions result;
     for (const auto & part : snapshot.parts)
     {
         if (part.info.isPatch())
             continue;
-        auto [it, inserted] = result.emplace(part.info.getPartitionId(), part.info.getDataVersion());
-        if (!inserted)
-            it->second = std::min(it->second, part.info.getDataVersion());
+        const auto partition = part.info.getPartitionId();
+        add(result.data, partition, part.info.getDataVersion());
+        add(result.metadata, partition, part.record->metadata_version);
     }
     return result;
+}
+
+/// Whether nothing is lost if parts that the mutation of an `ALTER` has not reached stay as they are. A new kind of command has to be
+/// thought about before it is added here. For example, a part finds the files of an index by its name, so after `DROP INDEX` they could be
+/// taken for those of a new index.
+bool canForgetBeforeItIsDone(const MutationCommands & commands)
+{
+    return std::ranges::all_of(commands, [](const auto & command)
+    {
+        /// Readers go by the type in the part.
+        return command.type == MutationCommand::READ_COLUMN || command.type == MutationCommand::MATERIALIZE_TTL;
+    });
+}
+
+/// The file of an automatic index has the name of its column. It would stay in the part and answer for the next column with this name. An index
+/// over the changed column is calculated again by a merge or by `MATERIALIZE INDEX`.
+void addDropsOfAutomaticIndexes(const MutationCommand & command, const NamesAndTypesList & columns, MutationCommands & commands)
+{
+    if (command.type != MutationCommand::DROP_COLUMN && command.type != MutationCommand::RENAME_COLUMN && command.type != MutationCommand::READ_COLUMN)
+        return;
+
+    auto add_drop = [&](const String & column)
+    {
+        const String index = IMPLICITLY_ADDED_MINMAX_INDEX_PREFIX + column;
+        commands.push_back({.type = MutationCommand::DROP_INDEX, .index_name = index, .column_name = index});
+    };
+    add_drop(command.column_name);
+    /// The members of a `Nested`.
+    for (const auto & column : columns)
+        if (column.name.starts_with(command.column_name + "."))
+            add_drop(column.name);
 }
 
 /// Whether `versions` has a number below the one of the mutation in one of its partitions.
@@ -95,6 +143,135 @@ bool hasLower(const auto & versions, const ReplicatedMergeTreeMutationEntry & mu
     });
 }
 
+/// Whether a part still needs the mutation. For the one of an `ALTER` the number is not enough: a part that was inserted with the old structure
+/// can have a higher one, see `SharedMergeTreeMutations::findMissedAlter`.
+bool isNeeded(const ReplicatedMergeTreeMutationEntry & mutation, const FirstVersions & versions)
+{
+    return hasLower(versions.data, mutation)
+        || (mutation.isAlterMutation() && std::ranges::any_of(mutation.block_numbers, [&](const auto & number)
+        {
+            const auto it = versions.metadata.find(number.first);
+            return it != versions.metadata.end() && it->second < mutation.alter_version;
+        }));
+}
+
+NameSet getWrittenColumns(const MutationCommands & commands)
+{
+    NameSet res;
+    for (const auto & command : commands)
+    {
+        if (command.type == MutationCommand::READ_COLUMN || command.type == MutationCommand::DROP_COLUMN
+            || command.type == MutationCommand::MATERIALIZE_COLUMN)
+            res.insert(command.column_name);
+        if (const auto alter = command.ast(); alter && alter->update_assignments)
+            for (const auto & assignment : alter->update_assignments->children)
+                res.insert(assignment->as<const ASTAssignment &>().column_name);
+    }
+    return res;
+}
+
+/// Of columns and subcolumns, and also of functions' parameters.
+IdentifierNameSet getNamesInTTLs(const StorageInMemoryMetadata & metadata)
+{
+    IdentifierNameSet res;
+    if (const auto & ttl = metadata.getTableTTLs().definition_ast)
+        ttl->collectIdentifierNames(res);
+    for (const auto & column : metadata.getColumns())
+        if (column.ttl)
+            column.ttl->collectIdentifierNames(res);
+    return res;
+}
+
+/// `MutateTask` compares names to find out what depends on a column that it writes, so it misses an index or a TTL that reads only a subcolumn,
+/// such as `a.x` of a `Tuple` or `a.size0` of an `Array`. The index is left out of the new part, and a merge or `MATERIALIZE INDEX` builds it
+/// again. The times of all TTLs are calculated from the new values.
+/// A TTL that has cleared a column is finished for the whole part, so it is also calculated if the column gets new values.
+void addCommandsForDependentData(const StorageInMemoryMetadata & metadata, MutationCommands & commands)
+{
+    const auto & columns = metadata.getColumns();
+    NameSet changed = getWrittenColumns(commands);
+
+    /// Also if the column is calculated from a changed one.
+    auto is_changed = [&](const String & column)
+    {
+        SharedMergeTree::ReadColumns read(columns);
+        read.add(column);
+        return std::ranges::any_of(read.get(), [&](const auto & entry) { return changed.contains(entry.first); });
+    };
+    auto reads_changed_subcolumn = [&](const auto & names)
+    {
+        return std::ranges::any_of(names, [&](const String & name)
+        {
+            const auto column = columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, name);
+            return column && column->isSubcolumn() && is_changed(column->getNameInStorage());
+        });
+    };
+
+    bool executes_ttl = std::ranges::contains(commands, MutationCommand::MATERIALIZE_TTL, &MutationCommand::type);
+    const auto ttl_names = getNamesInTTLs(metadata);
+    if (!executes_ttl
+        && (reads_changed_subcolumn(ttl_names)
+            || std::ranges::any_of(columns, [&](const auto & column) { return column.ttl && is_changed(column.name); })))
+    {
+        commands.push_back({.type = MutationCommand::MATERIALIZE_TTL});
+        executes_ttl = true;
+    }
+    /// The TTL of a column clears its values.
+    if (executes_ttl || std::ranges::any_of(ttl_names, [&](const auto & name) { return changed.contains(name); }))
+        for (const auto & column : columns)
+            if (column.ttl)
+                changed.insert(column.name);
+
+    for (const auto & index : metadata.getSecondaryIndices())
+        if (reads_changed_subcolumn(index.expression->getRequiredColumns()))
+            commands.push_back({.type = MutationCommand::DROP_INDEX, .index_name = index.name, .column_name = index.name});
+}
+
+}
+
+/// The order of a TTL and a mutation matters if one of them reads what the other one writes. A TTL that deletes rows writes nothing that stays,
+/// so only a mutation that writes one of its inputs holds it back. The TTL of a column changes values, and `GROUP BY` changes rows. The
+/// predicate of a mutation can read them: a row that the user has deleted would stay, because its value was cleared first. So every mutation
+/// holds back such a TTL.
+bool StorageSharedMergeTree::isTTLHeldBack(const MergeTreePartInfo & info, const StorageInMemoryMetadata & metadata) const
+{
+    /// Also for a projection, whose metadata has no version.
+    if (!metadata.hasAnyTTL())
+        return false;
+    auto mutations = updater->getMutations();
+    if (mutations->empty())
+        return false;
+
+    const auto version = metadata.getMetadataVersion();
+    std::lock_guard lock(ttl_holders_mutex);
+    if (ttl_holders_version != version || ttl_holders_mutations != mutations)
+    {
+        const bool changes_rows = metadata.hasAnyColumnTTL() || metadata.hasAnyGroupByTTL();
+        SharedMergeTree::ReadColumns inputs(metadata.getColumns());
+        for (const auto & name : getNamesInTTLs(metadata))
+            inputs.add(name);
+        auto is_holder = [&](const ReplicatedMergeTreeMutationEntry & entry)
+        {
+            return changes_rows || std::ranges::any_of(getWrittenColumns(entry.commands), [&](const auto & name) { return inputs.get().contains(name); });
+        };
+
+        UnorderedMapWithMemoryTracking<String, Int64> holders;
+        for (const auto & [_, entry] : mutations->getEntries())
+        {
+            if (!is_holder(*entry))
+                continue;
+            for (const auto & [partition_id, block_number] : entry->block_numbers)
+            {
+                auto & last = holders[partition_id];
+                last = std::max(last, block_number);
+            }
+        }
+        ttl_holders = std::move(holders);
+        ttl_holders_version = version;
+        ttl_holders_mutations = std::move(mutations);
+    }
+    const auto it = ttl_holders.find(info.getPartitionId());
+    return it != ttl_holders.end() && it->second > info.getDataVersion();
 }
 
 Strings StorageSharedMergeTree::getPartitionsToMutate(
@@ -119,7 +296,7 @@ Strings StorageSharedMergeTree::getPartitionsToMutate(
 }
 
 Int64 StorageSharedMergeTree::commitMutation(
-    ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, const CheckMutations & check_mutations,
+    ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, const WaitForMutations & wait_for_mutations,
     const ContextPtr & query_context, const CheckCancelled & check_cancelled)
 {
     /// The interpreter has checked the commands against this one.
@@ -148,7 +325,10 @@ Int64 StorageSharedMergeTree::commitMutation(
         {
             /// The replica knows all mutations of `view` after this. With a newer one, the commit is refused.
             updater->waitForHead(joined, check_cancelled);
-            check_mutations();
+            /// A job of an earlier mutation would run with the new structure, but without the commands of this mutation. It would take
+            /// a renamed column for one that was dropped.
+            if (wait_for_mutations())
+                continue;
         }
         const auto partitions = getPartitionsToMutate(view, mutation.commands, query_context);
         const auto fence = session->makeFence(*joined);
@@ -197,8 +377,14 @@ Int64 StorageSharedMergeTree::commitMutation(
                 case Refused::Reason::Metadata:
                     if (schema)
                         throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER, "Another ALTER of the table was faster. Repeat the query");
-                    /// The new structure has to be known here before the commands can be checked again.
+                    /// The new structure has to be known here before the commands can be checked again. An `ALTER` changes the node
+                    /// together with the log. If the log has nothing new, every further try would be refused too.
                     updater->waitForHead(joined, check_cancelled);
+                    if (const auto newest = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+                        newest->getMetadataVersion() == checked_version)
+                        throw Exception(ErrorCodes::KEEPER_EXCEPTION,
+                            "The mutation was not created, because Keeper has refused it at the path {}, but the log has no newer structure than "
+                            "the version {}", refused.path, checked_version);
                     break;
                 case Refused::Reason::Epoch:
                     updater->handleClosedEpoch(*joined);
@@ -243,7 +429,7 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
     /// So every replica, and every retry here, understands the same partitions.
     resolvePartitionIdsOfScopedCommands(mutation.commands, query_context);
 
-    const auto entry = commitMutation(mutation, /*schema=*/ nullptr, /*check_mutations=*/ {}, query_context, check_cancelled);
+    const auto entry = commitMutation(mutation, /*schema=*/ nullptr, /*wait_for_mutations=*/ {}, query_context, check_cancelled);
     updater->waitForEntry(entry, check_cancelled);
     waitForDoneMutation(mutation.znode_name, query_context->getSettingsRef()[Setting::mutations_sync], check_cancelled);
 }
@@ -283,13 +469,16 @@ void StorageSharedMergeTree::waitForDoneMutation(const String & id, UInt64 mutat
         waitForActiveReplicas(done_position, check_cancelled);
 }
 
-void StorageSharedMergeTree::waitForMutationsOfAlters(std::chrono::milliseconds timeout, const CheckCancelled & check_cancelled)
+bool StorageSharedMergeTree::waitForMutationsBeforeAlter(
+    bool only_of_alters, std::chrono::steady_clock::time_point deadline, const CheckCancelled & check_cancelled)
 {
-    const Stopwatch watch;
+    fiu_do_on(FailPoints::smt_alter_passes_over_mutations, { return false; });
+
+    bool has_waited = false;
     const auto mutations = updater->getMutations();
     for (const auto & [id, entry] : mutations->getEntries())
     {
-        if (!entry->isAlterMutation())
+        if (only_of_alters && !entry->isAlterMutation())
             continue;
 
         std::unique_lock lock(mutation_statuses_mutex);
@@ -300,13 +489,17 @@ void StorageSharedMergeTree::waitForMutationsOfAlters(std::chrono::milliseconds 
             /// Or it was killed.
             if ((it != mutation_statuses.end() && it->second.is_done) || !updater->getMutations()->getEntries().contains(id))
                 break;
-            if (watch.elapsedMilliseconds() >= static_cast<UInt64>(timeout.count()))
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
                 throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
-                    "The mutation {} of an earlier ALTER is not done yet. Repeat the query when it is done, see system.mutations{}",
-                    id, it == mutation_statuses.end() || it->second.latest_fail_reason.empty() ? "" : ". Its last error: " + it->second.latest_fail_reason);
-            mutation_statuses_changed.wait_for(lock, std::chrono::milliseconds(max_wait_ms));
+                    "The ALTER has to wait for the {} {}, which is not done yet. Repeat the query when it is done, see system.mutations{}",
+                    entry->isAlterMutation() ? "mutation of an earlier ALTER" : "earlier mutation", id,
+                    it == mutation_statuses.end() || it->second.latest_fail_reason.empty() ? "" : ". Its last error: " + it->second.latest_fail_reason);
+            has_waited = true;
+            mutation_statuses_changed.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(max_wait_ms)));
         }
     }
+    return has_waited;
 }
 
 void StorageSharedMergeTree::runMutationsTask()
@@ -348,7 +541,7 @@ bool StorageSharedMergeTree::findDoneMutations(const SharedMergeTreeSession::Joi
 
     /// Without a request, as long as this server knows a part that is not mutated.
     const auto known_versions = getFirstVersions(snapshot);
-    std::erase_if(unfinished, [&](const auto & entry) { return hasLower(known_versions, *entry); });
+    std::erase_if(unfinished, [&](const auto & entry) { return isNeeded(*entry, known_versions); });
     if (unfinished.empty())
         return false;
 
@@ -360,11 +553,7 @@ bool StorageSharedMergeTree::findDoneMutations(const SharedMergeTreeSession::Joi
     /// The order is important. A block that is not open any more was either committed, and then its part is in the log, or it will
     /// never exist. And every later block has a higher number than the mutation.
     const auto open_blocks = joined->table->readFirstOpenBlocks(*joined->keeper, Strings(partitions.begin(), partitions.end()));
-    snapshot = updater->applyToHead(joined, partitions, [&]
-    {
-        if (shutdown_called)
-            throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
-    });
+    snapshot = updater->applyToHeadInBackground(joined, partitions);
     const auto versions = getFirstVersions(snapshot);
 
     bool waits_for_block = false;
@@ -374,7 +563,7 @@ bool StorageSharedMergeTree::findDoneMutations(const SharedMergeTreeSession::Joi
     for (const auto & entry : unfinished)
     {
         /// The next entry that changes these parts schedules the task again.
-        if (hasLower(versions, *entry))
+        if (isNeeded(*entry, versions))
             continue;
         if (hasLower(open_blocks, *entry))
         {
@@ -408,7 +597,8 @@ Strings StorageSharedMergeTree::getPartitionsWithMutations(UInt64 max_bytes)
     {
         const auto partition_id = part.info.getPartitionId();
         if (part.part && !partitions.contains(partition_id) && part.record->bytes <= max_bytes
-            && snapshot.mutations->getNextMutationVersion(partition_id, part.info.getDataVersion())
+            && (snapshot.mutations->getNextMutationVersion(partition_id, part.info.getDataVersion())
+                || snapshot.mutations->findMissedAlter(part.info, part.record->metadata_version))
             && !merge_hints.isPostponed(part.record->name, now)
             && !merge_hints.isPartitionPostponed(partition_id, now, SharedMergeTreeMergeHints::Work::Mutation))
             partitions.insert(partition_id);
@@ -419,6 +609,37 @@ Strings StorageSharedMergeTree::getPartitionsWithMutations(UInt64 max_bytes)
     return result;
 }
 
+std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::selectMergeAfterMissedAlter(
+    const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, UInt64 max_bytes, const CheckCancelled & check_cancelled)
+{
+    auto has_missed_alter = [&](const SharedMergeTreePartsUpdater::Snapshot & snapshot, const SharedMergeTreePartsUpdater::PartState & part)
+    {
+        return part.part && part.record->bytes <= max_bytes && snapshot.mutations->findMissedAlter(part.info, part.record->metadata_version);
+    };
+    const auto known = updater->getSnapshot({partition_id});
+    if (std::ranges::none_of(known.parts, [&](const auto & part) { return has_missed_alter(known, part); }))
+        return {};
+
+    auto selected = selectMerge(joined, partition_id, [&](const MergeCandidates & candidates) -> std::expected<MergeSelectorChoices, SelectMergeFailure>
+    {
+        const auto now = SharedMergeTreeMergeHints::getTime();
+        for (const auto & part : candidates.snapshot->parts)
+        {
+            if (!has_missed_alter(*candidates.snapshot, part) || merge_hints.isPostponed(part.record->name, now)
+                || !candidates.predicate->canUsePartInMerges(part.record->name, part.info))
+                continue;
+            auto ranges = constructPartsRanges({{part.part}}, candidates.metadata_snapshot, getStoragePolicy(), time(nullptr));
+            return MergeSelectorChoices{MergeSelectorChoice{.range = std::move(ranges.at(0)), .range_patches = {}, .merge_type = MergeType::Regular}};
+        }
+        return std::unexpected(SelectMergeFailure{
+            SelectMergeFailure::Reason::CANNOT_SELECT, PreformattedMessage::create("No part has to be merged alone after an ALTER")});
+    }, check_cancelled, /*in_schedule_pool=*/ true);
+    if (!selected)
+        return {};
+    LOG_DEBUG(log, "The part {} was inserted with the structure from before an ALTER, so it is merged alone", selected->job.inputs.front());
+    return std::move(*selected);
+}
+
 std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::selectMutation(
     const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, UInt64 max_bytes, const CheckCancelled & check_cancelled)
 {
@@ -426,8 +647,9 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
     SharedMergeTreeMergeTask::Selected res;
     res.table_lock = lockForShare(RWLockImpl::NO_QUERY, (*settings)[MergeTreeSetting::lock_acquire_timeout_for_background_operations]);
 
-    const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled, /*for_mutations=*/ true);
+    const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled, /*in_schedule_pool=*/ true, /*for_mutations=*/ true);
     res.metadata_snapshot = candidates.metadata_snapshot;
+    res.read_time = candidates.read_time;
     const auto now = SharedMergeTreeMergeHints::getTime();
     for (const auto & listed : candidates.predicate->getPartition(partition_id).jobs)
         merge_hints.onListedJob(listed.job, now);
@@ -441,7 +663,8 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
     /// All replicas see the same parts, so each of them begins with another one.
     VectorWithMemoryTracking<const SharedMergeTreePartsUpdater::PartState *> parts;
     for (const auto & part : candidates.snapshot->parts)
-        if (part.part && part.record->bytes <= max_bytes && !merge_hints.isPostponed(part.record->name, now))
+        if (part.part && part.record->bytes <= max_bytes && !merge_hints.isPostponed(part.record->name, now)
+            && !candidates.predicate->getMutations().findMissedAlter(part.info, part.record->metadata_version))
             parts.push_back(&part);
     std::ranges::shuffle(parts, thread_local_rng);
 
@@ -460,10 +683,20 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
     if (!source)
         return {};
 
+    const auto & mutations = candidates.predicate->getMutations();
+    const auto metadata_version = res.metadata_snapshot->getMetadataVersion();
+    auto passed_over_alter = mutations.findPassedOverAlter(source->info, source->record->metadata_version, *version, metadata_version);
+    fiu_do_on(FailPoints::smt_alter_passes_over_mutations, { passed_over_alter = nullptr; });
+    if (passed_over_alter)
+        throw Exception(ErrorCodes::LOGICAL_ERROR,
+            "The part {} with the metadata version {} cannot be mutated to the version {} with the metadata version {}, because the "
+            "mutation {} of an ALTER comes later",
+            source->record->name, source->record->metadata_version, *version, metadata_version, passed_over_alter->znode_name);
+
     const bool count_affected_rows = (*settings)[MergeTreeSetting::count_affected_rows_in_mutations];
     auto commands = std::make_shared<MutationCommands>();
     res.mutation.emplace();
-    for (const auto & entry : candidates.predicate->getMutations().getEntriesFor(source->info, *version))
+    for (const auto & entry : mutations.getEntriesFor(source->info, *version))
     {
         res.mutation->ids.push_back(entry->znode_name);
         for (size_t i = 0; i < entry->commands.size(); ++i)
@@ -471,10 +704,12 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
             auto & command = commands->emplace_back(entry->commands[i]);
             if (count_affected_rows)
                 command.command_identifier = MutationCommandIdentifier{parse<UInt64>(entry->znode_name), i};
+            addDropsOfAutomaticIndexes(entry->commands[i], source->part->getColumns(), *commands);
         }
         if (entry->isAlterMutation())
             res.mutation->alter_version = entry->alter_version;
     }
+    addCommandsForDependentData(*res.metadata_snapshot, *commands);
     res.mutation->commands = std::move(commands);
     res.mutation->source = source->record;
 
@@ -652,6 +887,18 @@ CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id
         if (shutdown_called)
             throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     };
+    /// Readers and merges learn from the mutation of an `ALTER` how to read a part that it has not reached. Without it, a renamed column
+    /// would be read as defaults. Once all parts have the new structure, no other one can be added.
+    updater->waitForHead(session->getJoined(), check_cancelled);
+    const auto snapshot = updater->getSnapshot();
+    const auto & entries = snapshot.mutations->getEntries();
+    if (const auto it = entries.find(mutation_id); it != entries.end() && it->second->isAlterMutation() && !canForgetBeforeItIsDone(it->second->commands))
+        for (const auto & part : snapshot.parts)
+            if (part.record->metadata_version < it->second->alter_version)
+                throw Exception(ErrorCodes::CANNOT_KILL,
+                    "The mutation {} belongs to an ALTER and has not reached the part {} yet. Without it, the values of dropped or renamed "
+                    "columns of the part would be lost or come back. Wait until it is done, or drop the part if the mutation fails each time",
+                    mutation_id, part.record->name);
     return forgetMutations({mutation_id}, check_cancelled) ? CancellationCode::CancelSent : CancellationCode::NotFound;
 }
 
@@ -722,7 +969,9 @@ std::vector<MergeTreeMutationStatus> StorageSharedMergeTree::getMutationsStatus(
         if (!status.is_done)
             for (const auto & part : snapshot.parts)
                 if (const auto it = entry->block_numbers.find(part.info.getPartitionId());
-                    it != entry->block_numbers.end() && part.info.getDataVersion() < it->second)
+                    it != entry->block_numbers.end()
+                        && (part.info.getDataVersion() < it->second
+                            || (entry->isAlterMutation() && !part.info.isPatch() && part.record->metadata_version < entry->alter_version)))
                     status.parts_to_do_names.push_back(part.record->name);
 
         for (size_t i = 0; i < entry->commands.size(); ++i)

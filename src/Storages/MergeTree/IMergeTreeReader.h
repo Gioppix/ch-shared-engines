@@ -286,6 +286,11 @@ protected:
     /// drops their column. Its files are still in the part, and they must not be read for them.
     NameSet columns_read_in_place_of_dropped;
 
+    /// The names of the subcolumns of `columns_to_read` whose column is in the part, but with another type that does not have them,
+    /// because a mutation that changes the type is pending. The files of the column must not be read for them as if they had the new type:
+    /// `a.size` of a `String` would interpret the numbers of a `UInt64`. They are taken from the whole column after its conversion.
+    NameSet subcolumns_missing_from_type_in_part;
+
     /// Returns true if the column at position @pos in columns_to_read is a system column that was invalidated.
     [[nodiscard]] bool isSystemColumnInvalidated(size_t pos) const;
 
@@ -387,6 +392,7 @@ private:
         SerializationPtr serialization;
         bool frozen = false; /// absent from the part, with a marker of the type whose default the values are
         bool in_place_of_dropped = false; /// absent from the part because a pending mutation drops its column
+        bool missing_from_type_in_part = false; /// a subcolumn that the type of its column in the part does not have
     };
 
     /// Resolves both at once: they share the lookup of the column in the part and, for a subcolumn, the

@@ -75,6 +75,8 @@ struct StateName
     bool operator==(const StateName &) const = default;
 };
 
+/// The entries of the log after `from`.
+String getDeltaName(UInt64 generation, Int64 from);
 String getGenerationEndName(UInt64 generation);
 String getGenerationStartName(UInt64 generation);
 /// The object contains the `RootID` of the attempt.

@@ -1,7 +1,11 @@
+#include <Storages/MergeTree/MergeTreeDataFormatVersion.h>
+#include <Storages/MergeTree/MergeTreePartInfo.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperRequests.h>
 
 #include <Common/Exception.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -15,6 +19,7 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
@@ -31,9 +36,14 @@ namespace
 /// An entry can contain small files, so more of them would make the replies of Keeper long.
 constexpr size_t entries_in_one_read = 16;
 constexpr size_t records_in_one_read = 100;
+constexpr size_t tokens_in_one_read = 1000;
 /// So many can be left over by failures before nothing new is begun. The parts of one entry are never
 /// separated, so this keeps the node far below the limit of a request.
 constexpr size_t max_uids_in_list = 1000;
+/// Each change of the list lets a join that runs at the same time begin again, so it is changed rarely.
+constexpr size_t min_proofs_to_compact = zkutil::MULTI_BATCH_SIZE;
+/// 400 KB, far below the limit of a request.
+constexpr size_t max_epochs_in_list = 10000;
 
 void checkRead(const auto & read, const String & path)
 {
@@ -57,14 +67,7 @@ void checkMarkerRead(const auto & read, const String & path, Int64 czxid, const 
         throwDropped(table);
 }
 
-void checkDependencies(const RemovedPart & part)
-{
-    /// The references have to go together with the record. Leave both until that is supported.
-    if (!part.deps.empty())
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot clean the part {}, because it uses objects of other parts", part.uid);
-}
-
-UnorderedSetWithMemoryTracking<String> toSet(const VectorWithMemoryTracking<String> & uids)
+UnorderedSetWithMemoryTracking<String> toSet(const auto & uids)
 {
     return {uids.begin(), uids.end()};
 }
@@ -72,7 +75,7 @@ UnorderedSetWithMemoryTracking<String> toSet(const VectorWithMemoryTracking<Stri
 }
 
 SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
-    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries) const
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries, Holding & holding) const
 {
     /// The order is the proof: the records first, the positions afterwards, and the references at last (`beginCleaning`), all
     /// of it in this session. An epoch that is created after the list was read never sees the parts of these records.
@@ -135,11 +138,17 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
     GarbageList result;
     const Int64 newest = sequences.back();
     result.newest_entry = newest;
+    if (!holding.holds_all && std::ranges::any_of(being_deleted, [&](const auto & uid) { return !holding.being_deleted.contains(uid); }))
+        holding.entries.clear();
+    /// While everything is held, nobody looks at who has begun what.
+    holding.being_deleted = holding.holds_all ? UnorderedSetWithMemoryTracking<String>{} : being_deleted;
+    std::erase_if(holding.entries, [&](const auto & entry) { return !std::ranges::binary_search(sequences, entry.first); });
     /// An entry in use is only read to see that nobody deletes what is still in use. These have a limit of their own, because
     /// a long query can hold the oldest ones, and that must not hold back all the others.
     VectorWithMemoryTracking<Int64> selected;
     size_t unused_entries = 0;
     size_t used_entries = 0;
+    bool is_newest_empty = false;
     for (const auto sequence : sequences)
     {
         if (sequence > passed_by_all)
@@ -147,6 +156,11 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
         const bool is_used = in_use.contains(sequence);
         if (is_used && (being_deleted.empty() || sequence == newest))
             continue;
+        if (const auto held = holding.entries.find(sequence); !is_used && held != holding.entries.end() && holding.holds(held->second))
+        {
+            ++result.held;
+            continue;
+        }
         auto & count = is_used ? used_entries : unused_entries;
         if (count == max_entries)
             continue;
@@ -165,7 +179,9 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
             if (responses[i].error == Error::ZNONODE)
                 continue;
             checkRead(responses[i], entries[i]);
-            Garbage garbage{selected[start + i], parseRecord<LogEntry>(responses[i].data).removed, keeper.getClientID()};
+            auto entry = parseRecord<LogEntry>(responses[i].data);
+            const Holding::Entry age{responses[i].stat.ctime, hasDroppedParts(entry)};
+            Garbage garbage{selected[start + i], std::move(entry.removed), keeper.getClientID()};
             if (in_use.contains(*garbage.sequence))
             {
                 if (is_begun(garbage))
@@ -173,20 +189,41 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
                         "Objects of the parts that the log entry {} removes are being deleted, although a replica still uses them", entries[i]);
                 continue;
             }
-            if (*garbage.sequence == newest)
-            {
-                result.is_newest_garbage = !garbage.parts.empty();
-                result.is_finished = garbage.parts.empty() && sequences.size() == 1 && lists[1].names.empty();
-                continue;
-            }
+            const bool is_newest = *garbage.sequence == newest;
             if (garbage.parts.empty())
-                result.empty_entries.push_back(*garbage.sequence);
+            {
+                if (is_newest)
+                    is_newest_empty = true;
+                else
+                    result.empty_entries.push_back(*garbage.sequence);
+            }
+            else if (holding.holds_all || (holding.holds(age) && !is_begun(garbage)))
+            {
+                holding.entries.insert_or_assign(*garbage.sequence, age);
+                ++result.held;
+                ++result.newly_held;
+            }
+            else if (is_newest)
+                result.is_newest_garbage = true;
             else
                 result.garbage.push_back(std::move(garbage));
         }
     }
 
-    const auto & retired = lists[1].names;
+    /// These parts have waited already before their entry has gone.
+    auto & retired = lists[1].names;
+    result.is_finished = sequences.size() == result.held + is_newest_empty && !(holding.holds_all && result.held + retired.size());
+    if (holding.holds_all)
+    {
+        result.held += retired.size();
+        retired.clear();
+    }
+    else
+    {
+        const auto existing = toSet(retired);
+        std::erase_if(holding.referenced, [&](const auto & uid) { return !existing.contains(uid); });
+        std::erase_if(retired, [&](const auto & uid) { return holding.referenced.contains(uid); });
+    }
     for (size_t start = 0; start < retired.size(); start += records_in_one_read)
     {
         Strings records;
@@ -202,8 +239,13 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
         {
             if (referrers[i].error != Error::ZNONODE)
                 checkRead(referrers[i], references[i]);
-            if (responses[i].error == Error::ZNONODE || (referrers[i].error == Error::ZOK && !referrers[i].names.empty()))
+            if (responses[i].error == Error::ZNONODE)
                 continue;
+            if (referrers[i].error == Error::ZOK && !referrers[i].names.empty())
+            {
+                holding.referenced.insert(retired[start + i]);
+                continue;
+            }
             checkRead(responses[i], records[i]);
             const auto record = parseRecord<Retired>(responses[i].data);
             if (record.uid != retired[start + i])
@@ -212,13 +254,160 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
         }
     }
 
-    for (const auto & garbage : result.garbage)
-        for (const auto & part : garbage.parts)
-            checkDependencies(part);
     if (being_deleted.size() > max_uids_in_list)
-        std::erase_if(result.garbage, [&](const auto & garbage) { return !is_begun(garbage); });
+    {
+        if (std::erase_if(result.garbage, [&](const auto & garbage) { return !is_begun(garbage); }))
+            result.is_finished = false;
+    }
     else
         std::ranges::stable_partition(result.garbage, is_begun);
+    return result;
+}
+
+SharedMergeTreeKeeper::Orphans SharedMergeTreeKeeper::findOrphans(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const UIDs & candidates, const std::function<UIDs()> & get_live) const
+{
+    /// The order is the proof. The objects were listed first, so the epoch of each of them was there before this function. Then come
+    /// the marks: no commit of a uid below them can succeed any more. So whoever owns such a uid has its record by now, and records
+    /// only move from the live or detached parts to the log and from there to `retired`. They are read in this order.
+    Orphans result;
+    result.session_id = keeper.getClientID();
+    keeper.sync(tablePath());
+
+    /// An epoch moves from the first list to the second one, and then into the record of the third read, so all are read at once.
+    const auto epochs_path = tablePath() + "/epochs";
+    const auto closed_path = tablePath() + "/closed_epochs";
+    const Requests requests{
+        zkutil::makeGetRequest(markerPath()), zkutil::makeListRequest(epochs_path),
+        zkutil::makeListRequest(closed_path), zkutil::makeGetRequest(closed_path), zkutil::makeGetRequest(tablePath() + "/format")};
+    Responses responses;
+    keeper.tryMulti(requests, responses);
+    for (size_t i = 0; i < requests.size(); ++i)
+    {
+        const auto error = responses.at(i)->error;
+        if (i == 0 && error == Error::ZNONODE)
+            throwDropped(tablePath());
+        if (error == Error::ZNONODE)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", requests[i]->getPath());
+        if (error != Error::ZOK)
+            throw Coordination::Exception::fromPath(error, requests[i]->getPath());
+    }
+    if (dynamic_cast<const Coordination::GetResponse &>(*responses[0]).stat.czxid != joined.marker_czxid)
+        throwDropped(tablePath());
+    /// With a feature, for example the recovery, other places can name an object, too.
+    if (!parseRecord<Format>(dynamic_cast<const Coordination::GetResponse &>(*responses[4]).data).features.empty())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot say which objects of the table {} belong to nobody, because it has features", tablePath());
+    const auto open = toSet(dynamic_cast<const Coordination::ListResponse &>(*responses[1]).names);
+    auto closed = toSet(dynamic_cast<const Coordination::ListResponse &>(*responses[2]).names);
+    for (const auto & epoch : parseRecord<ClosedEpochs>(dynamic_cast<const Coordination::GetResponse &>(*responses[3]).data).epochs)
+        closed.insert(epoch);
+
+    /// Only the epochs that wrote a candidate matter.
+    UnorderedSetWithMemoryTracking<String> epochs;
+    for (const auto & uid : candidates)
+        if (const auto id = AttemptID::parse(uid); open.contains(id.epoch))
+            epochs.insert(id.epoch);
+    Strings positions;
+    Strings position_epochs;
+    for (const auto & epoch : epochs)
+    {
+        if (closed.contains(epoch))
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The epoch {} of the table {} is open and closed", epoch, tablePath());
+        position_epochs.push_back(epoch);
+        positions.push_back(positionPath(epoch));
+    }
+    auto reads = keeper.tryGet(positions);
+    UnorderedMapWithMemoryTracking<String, Resolved> marks;
+    for (size_t i = 0; i < positions.size(); ++i)
+    {
+        /// It was closed just now. The next sweep sees the proof.
+        if (reads[i].error == Error::ZNONODE)
+            continue;
+        checkRead(reads[i], positions[i]);
+        marks.emplace(position_epochs[i], parseRecord<Position>(reads[i].data).resolved);
+    }
+
+    for (const auto & uid : candidates)
+    {
+        const auto id = AttemptID::parse(uid);
+        if (closed.contains(id.epoch))
+            result.uids.insert(uid);
+        else if (!open.contains(id.epoch))
+            result.unknown.insert(uid);
+        else if (const auto mark = marks.find(id.epoch); mark != marks.end() && id.counter < mark->second[SharedMergeTreeAttempts::getIndex(id.kind)])
+            result.uids.insert(uid);
+    }
+    auto erase_owned = [&](const String & uid) { result.uids.erase(uid); };
+    if (result.uids.empty())
+        return result;
+
+    const auto live = get_live();
+    if (keeper.getClientID() != result.session_id)
+        throw Coordination::Exception(Error::ZSESSIONEXPIRED, "The orphans of the table {} were searched in several sessions", tablePath());
+    std::ranges::for_each(live, erase_owned);
+    if (result.uids.empty())
+        return result;
+
+    std::ranges::for_each(keeper.getChildren(detachedPath()), erase_owned);
+
+    auto entries = keeper.getChildren(logPath());
+    std::ranges::sort(entries);
+    for (size_t start = 0; start < entries.size() && !result.uids.empty(); start += entries_in_one_read)
+    {
+        Strings paths;
+        for (size_t i = start; i < std::min(start + entries_in_one_read, entries.size()); ++i)
+            paths.push_back(logPath() + "/" + entries[i]);
+        auto records = keeper.tryGet(paths);
+        for (size_t i = 0; i < paths.size(); ++i)
+        {
+            /// A cleaner has removed it. Its parts are in `retired`, or their objects are gone.
+            if (records[i].error == Error::ZNONODE)
+                continue;
+            checkRead(records[i], paths[i]);
+            for (const auto & part : parseRecord<LogEntry>(records[i].data).removed)
+                erase_owned(part.uid);
+        }
+    }
+    std::ranges::for_each(keeper.getChildren(tablePath() + "/retired"), erase_owned);
+    if (result.uids.empty())
+        return result;
+
+    /// Nothing below can be true unless something is damaged. Then each deletion would be one too many.
+    Strings parts = keeper.getChildren(partsPath());
+    for (size_t start = 0; start < parts.size(); start += records_in_one_read)
+    {
+        Strings paths;
+        for (size_t i = start; i < std::min(start + records_in_one_read, parts.size()); ++i)
+            paths.push_back(partsPath() + "/" + parts[i]);
+        auto records = keeper.tryGet(paths);
+        for (size_t i = 0; i < paths.size(); ++i)
+        {
+            if (records[i].error == Error::ZNONODE)
+                continue;
+            checkRead(records[i], paths[i]);
+            const auto record = parseRecord<PartRecord>(records[i].data);
+            if (result.uids.contains(record.uid)
+                || std::ranges::any_of(record.deps, [&](const auto & dep) { return result.uids.contains(dep.uid); }))
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "The live part {} uses objects that seem to belong to nobody", paths[i]);
+        }
+    }
+    const Strings uids(result.uids.begin(), result.uids.end());
+    Strings references;
+    for (const auto & uid : uids)
+        references.push_back(referencesPath(uid));
+    auto referrers = keeper.tryGetChildren(references);
+    for (size_t i = 0; i < references.size(); ++i)
+    {
+        if (referrers[i].error == Error::ZNONODE)
+            continue;
+        checkRead(referrers[i], references[i]);
+        if (!referrers[i].names.empty())
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "There are references to {}, which has no record", uids[i]);
+    }
+
+    /// After a drop, missing records would prove nothing.
+    auto last_reads = keeper.tryGet(Strings{markerPath()});
+    checkMarkerRead(last_reads[0], markerPath(), joined.marker_czxid, tablePath());
     return result;
 }
 
@@ -233,7 +422,7 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
     const auto record_path = garbage.sequence ? logPath(*garbage.sequence) : retiredPath(garbage.parts.at(0).uid);
     while (true)
     {
-        CleaningPlan result{.garbage = garbage, .unreferenced = {}, .referenced = {}, .list = {}, .list_version = 0, .has_changed_list = false};
+        CleaningPlan result{.garbage = garbage, .unreferenced = {}, .referenced = {}, .list = {}, .list_version = 0, .has_changed_list = false, .empty_references = {}};
         Coordination::Stat stat;
         result.list = parseRecord<Cleaning>(keeper.get(cleaningPath(), &stat));
         result.list_version = stat.version;
@@ -242,23 +431,40 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
         /// Nobody can add a reference to a part that is in no table, so what has none now never gets one. The marker is read
         /// together with them: after a drop, missing references would prove nothing.
         Strings paths;
+        Strings own_references;
         for (const auto & part : garbage.parts)
+        {
             paths.push_back(referencesPath(part.uid));
+            for (const auto & dep : part.deps)
+                own_references.push_back(referencePath(dep.uid, part.uid));
+        }
         paths.push_back(markerPath());
         auto references = keeper.tryGetChildren(paths);
         checkMarkerRead(references[garbage.parts.size()], paths.back(), joined.marker_czxid, tablePath());
+
+        /// They go together with the record of their part. Without one of them, somebody could have deleted objects that were in use.
+        auto existing_references = keeper.exists(own_references);
+        for (size_t i = 0; i < own_references.size(); ++i)
+        {
+            if (existing_references[i].error == Error::ZOK)
+                continue;
+            if (!keeper.exists(record_path))
+                return {};
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing reference {} of a part that {} removes", own_references[i], record_path);
+        }
 
         const size_t listed = result.list.uids.size();
         for (size_t i = 0; i < garbage.parts.size(); ++i)
         {
             const auto & part = garbage.parts[i];
-            checkDependencies(part);
             if (references[i].error != Error::ZNONODE)
                 checkRead(references[i], paths[i]);
             const bool is_listed = being_deleted.contains(part.uid);
             if (references[i].error == Error::ZNONODE || references[i].names.empty())
             {
                 result.unreferenced.push_back(part);
+                if (references[i].error == Error::ZOK)
+                    result.empty_references.push_back(paths[i]);
                 if (!is_listed)
                     result.list.uids.push_back(part.uid);
                 continue;
@@ -315,6 +521,12 @@ bool SharedMergeTreeKeeper::finishCleaning(zkutil::ZooKeeper & keeper, const Joi
         std::erase_if(list.uids, [&](const auto & uid) { return deleted.contains(uid); });
         ops.emplace_back(zkutil::makeSetRequest(cleaningPath(), serializeRecord(list), plan.list_version));
     }
+    /// The objects of these parts are gone, so they do not use the ones of others any more. Afterwards the owners can go, too.
+    for (const auto & part : plan.unreferenced)
+        for (const auto & dep : part.deps)
+            ops.emplace_back(zkutil::makeRemoveRequest(referencePath(dep.uid, part.uid), -1));
+    for (const auto & path : plan.empty_references)
+        ops.emplace_back(zkutil::makeRemoveRequest(path, -1));
 
     Responses responses;
     const auto code = tryWrite(keeper, ops, responses);
@@ -331,6 +543,175 @@ bool SharedMergeTreeKeeper::finishCleaning(zkutil::ZooKeeper & keeper, const Joi
     if (failed != list_index || code != Error::ZBADVERSION)
         zkutil::KeeperMultiException::check(code, ops, responses);
     return false;
+}
+
+bool SharedMergeTreeKeeper::InactiveEpoch::isUnusedUntil(const InactiveEpoch & later) const
+{
+    return epoch == later.epoch && czxid == later.czxid && pzxid == later.pzxid && position_version == later.position_version
+        && (is_behind || alive_version == later.alive_version);
+}
+
+VectorWithMemoryTracking<SharedMergeTreeKeeper::InactiveEpoch> SharedMergeTreeKeeper::findInactiveEpochs(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, UInt64 max_log_entries) const
+{
+    Strings epochs;
+    if (keeper.tryGetChildren(tablePath() + "/epochs", epochs) == Error::ZNONODE)
+        throwDropped(tablePath());
+    std::erase(epochs, joined.epoch);
+    Strings active_paths;
+    for (const auto & epoch : epochs)
+        active_paths.push_back(activePath(epoch));
+    auto active = keeper.exists(active_paths);
+    Strings candidates;
+    for (size_t i = 0; i < epochs.size(); ++i)
+        if (active[i].error == Error::ZNONODE)
+            candidates.push_back(epochs[i]);
+    if (candidates.empty())
+        return {};
+
+    /// The newest entry and the position have to be of the same moment, and so do `active` and what changes when it is created.
+    static constexpr size_t first_epoch = 2;
+    static constexpr size_t reads_for_epoch = 4;
+    Requests requests{zkutil::makeGetRequest(markerPath()), zkutil::makeListRequest(logPath())};
+    for (const auto & epoch : candidates)
+    {
+        requests.push_back(zkutil::makeGetRequest(epochPath(epoch)));
+        requests.push_back(zkutil::makeGetRequest(activePath(epoch)));
+        requests.push_back(zkutil::makeGetRequest(alivePath(epoch)));
+        requests.push_back(zkutil::makeGetRequest(positionPath(epoch)));
+    }
+    /// The returned code only repeats the first error of a single read. These are checked below.
+    Responses responses;
+    keeper.tryMulti(requests, responses);
+    auto get = [&](size_t index) -> const Coordination::GetResponse &
+    {
+        return dynamic_cast<const Coordination::GetResponse &>(*responses.at(index));
+    };
+
+    for (size_t i = 0; i < first_epoch; ++i)
+    {
+        const auto error = responses.at(i)->error;
+        if (error == Error::ZNONODE)
+            throwDropped(tablePath());
+        if (error != Error::ZOK)
+            throw Coordination::Exception::fromPath(error, requests[i]->getPath());
+    }
+    if (get(0).stat.czxid != joined.marker_czxid)
+        throwDropped(tablePath());
+    Int64 newest = -1;
+    for (const auto & name : dynamic_cast<const Coordination::ListResponse &>(*responses[1]).names)
+        newest = std::max(newest, parseLogName(name));
+
+    VectorWithMemoryTracking<InactiveEpoch> result;
+    for (size_t i = 0; i < candidates.size(); ++i)
+    {
+        const size_t index = first_epoch + reads_for_epoch * i;
+        for (size_t j = 0; j < reads_for_epoch; ++j)
+            if (const auto error = responses.at(index + j)->error; error != Error::ZOK && error != Error::ZNONODE)
+                throw Coordination::Exception::fromPath(error, requests[index + j]->getPath());
+        /// It was closed since the list was read, or the replica is back.
+        if (responses[index]->error == Error::ZNONODE || responses[index + 1]->error == Error::ZOK)
+            continue;
+        for (size_t j = 2; j < reads_for_epoch; ++j)
+            if (responses[index + j]->error == Error::ZNONODE)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", requests[index + j]->getPath());
+
+        const auto & node = get(index);
+        const auto record = parseRecord<Epoch>(node.data);
+        const auto position = parseRecord<Position>(get(index + 3).data);
+        InactiveEpoch epoch;
+        epoch.epoch = candidates[i];
+        epoch.replica = record.replica;
+        epoch.session_timeout_ms = record.session_timeout_ms;
+        epoch.czxid = node.stat.czxid;
+        epoch.pzxid = node.stat.pzxid;
+        epoch.alive_version = get(index + 2).stat.version;
+        epoch.position_version = get(index + 3).stat.version;
+        /// A replica that is still joining has applied nothing and holds back the whole log.
+        epoch.is_behind = position.applied < 0 || static_cast<UInt64>(std::max<Int64>(0, newest - position.applied)) > max_log_entries;
+        result.push_back(std::move(epoch));
+    }
+    return result;
+}
+
+bool SharedMergeTreeKeeper::closeInactiveEpoch(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const InactiveEpoch & epoch, const LogEntry & close) const
+{
+    if (close.type != "close epoch" || close.closed != epoch.epoch || close.epoch != joined.epoch || epoch.epoch == joined.epoch)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected a log entry of epoch {} that closes epoch {}", joined.epoch, epoch.epoch);
+
+    const auto path = epochPath(epoch.epoch);
+    const auto proof = tablePath() + "/closed_epochs/" + epoch.epoch;
+    const Requests ops{
+        checkEpoch(joined),
+        /// Not the version of the children: each sign of life changes that one, too.
+        zkutil::makeCheckRequest(path, -1, false, Coordination::Stat{
+            .czxid = epoch.czxid, .mzxid = -1, .ctime = -1, .mtime = -1, .version = -1, .cversion = -1,
+            .aversion = -1, .ephemeralOwner = -1, .dataLength = -1, .numChildren = -1, .pzxid = epoch.pzxid}),
+        zkutil::makeRemoveRequest(alivePath(epoch.epoch), epoch.is_behind ? -1 : epoch.alive_version),
+        /// A replica that has written a position since then has caught up, or at least it tries to.
+        zkutil::makeRemoveRequest(positionPath(epoch.epoch), epoch.position_version),
+        /// Fails if `active` is there.
+        zkutil::makeRemoveRequest(path, -1),
+        zkutil::makeCreateRequest(proof, serializeRecord(ClosedEpoch{close.created, {}}), zkutil::CreateMode::Persistent),
+        zkutil::makeCreateRequest(tablePath() + "/log/log-", serializeRecord(close), zkutil::CreateMode::PersistentSequential)};
+    Responses responses;
+    const auto code = tryWrite(keeper, ops, responses);
+    if (code == Error::ZOK)
+        return true;
+    if (code != Error::ZNONODE && code != Error::ZBADVERSION && code != Error::ZNOTEMPTY)
+        zkutil::KeeperMultiException::check(code, ops, responses);
+    if (zkutil::getFailedOpIndex(code, responses) == 0)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The epoch {} of the table {} was closed", joined.epoch, tablePath());
+    return false;
+}
+
+SharedMergeTreeKeeper::CompactResult SharedMergeTreeKeeper::compactClosedEpochs(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
+{
+    const auto list_path = tablePath() + "/closed_epochs";
+    Coordination::Stat stat;
+    if (!keeper.exists(list_path, &stat))
+        throwDropped(tablePath());
+    if (static_cast<size_t>(stat.numChildren) < min_proofs_to_compact)
+        return CompactResult::Nothing;
+
+    const Requests requests{zkutil::makeGetRequest(markerPath()), zkutil::makeGetRequest(list_path), zkutil::makeListRequest(list_path)};
+    Responses responses;
+    keeper.tryMulti(requests, responses);
+    for (size_t i = 0; i < requests.size(); ++i)
+    {
+        const auto error = responses.at(i)->error;
+        if (error == Error::ZNONODE)
+            throwDropped(tablePath());
+        if (error != Error::ZOK)
+            throw Coordination::Exception::fromPath(error, requests[i]->getPath());
+    }
+    if (dynamic_cast<const Coordination::GetResponse &>(*responses[0]).stat.czxid != joined.marker_czxid)
+        throwDropped(tablePath());
+    const auto & list = dynamic_cast<const Coordination::GetResponse &>(*responses[1]);
+    const auto & nodes = dynamic_cast<const Coordination::ListResponse &>(*responses[2]).names;
+    auto closed = parseRecord<ClosedEpochs>(list.data);
+    if (closed.epochs.size() >= max_epochs_in_list)
+        return CompactResult::Full;
+
+    const size_t moved = std::min({nodes.size(), max_epochs_in_list - closed.epochs.size(), zkutil::MULTI_BATCH_SIZE});
+    Requests ops{checkMarker(joined)};
+    for (size_t i = 0; i < moved; ++i)
+    {
+        closed.epochs.push_back(nodes[i]);
+        ops.emplace_back(zkutil::makeRemoveRequest(list_path + "/" + nodes[i], -1));
+    }
+    ops.emplace_back(zkutil::makeSetRequest(list_path, serializeRecord(closed), list.stat.version));
+    Responses results;
+    const auto code = tryWrite(keeper, ops, results);
+    if (code == Error::ZOK)
+        return CompactResult::Moved;
+    if (code != Error::ZNONODE && code != Error::ZBADVERSION)
+        zkutil::KeeperMultiException::check(code, ops, results);
+    if (zkutil::getFailedOpIndex(code, results) == 0)
+        throwDropped(tablePath());
+    return CompactResult::Nothing;
 }
 
 void SharedMergeTreeKeeper::removeEntries(
@@ -358,6 +739,193 @@ void SharedMergeTreeKeeper::removeEntries(
             batch.erase(batch.begin() + failed - 1);
         }
     }
+}
+
+SharedMergeTreeKeeper::VoidRangeCleaning SharedMergeTreeKeeper::removeVoidRanges(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const std::function<void()> & check_cancelled) const
+{
+    /// The order is the proof: after `sync` the ranges first and the tokens afterwards, all of it in this session. A token that is
+    /// created later has a block that nobody had resolved when the ranges were read, so it is in none of them. In the other order,
+    /// an insert and a drop of its part could come in between. Then the range would seem to have no token, and without the range
+    /// this token suppresses a retry although the rows are gone.
+    auto partitions = readAllPartitions(keeper, joined);
+    std::erase_if(partitions, [](const auto & item) { return item.second.numbers.void_ranges.empty(); });
+    VoidRangeCleaning result;
+    if (partitions.empty())
+        return result;
+
+    MapWithMemoryTracking<String, VectorWithMemoryTracking<std::optional<TokenNode>>> last_tokens;
+    for (const auto & [partition, view] : partitions)
+        last_tokens[partition].resize(view.numbers.void_ranges.size());
+
+    if (check_cancelled)
+        check_cancelled();
+    const auto hashes = keeper.getChildren(tablePath() + "/deduplication_hashes");
+    for (size_t start = 0; start < hashes.size(); start += tokens_in_one_read)
+    {
+        if (check_cancelled)
+            check_cancelled();
+        Strings paths;
+        for (size_t i = start; i < std::min(start + tokens_in_one_read, hashes.size()); ++i)
+            paths.push_back(tokenPath(hashes[i]));
+        auto reads = keeper.tryGet(paths);
+        for (size_t i = 0; i < paths.size(); ++i)
+        {
+            if (reads[i].error == Error::ZNONODE)
+                continue;
+            checkRead(reads[i], paths[i]);
+            const auto token = parseRecord<Token>(reads[i].data);
+            const auto info = MergeTreePartInfo::fromPartName(token.name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
+            const auto it = partitions.find(info.getPartitionId());
+            if (it == partitions.end())
+                continue;
+            const auto & ranges = it->second.numbers.void_ranges;
+            for (size_t range = 0; range < ranges.size(); ++range)
+            {
+                if (token.block < ranges[range].first || token.block > ranges[range].last)
+                    continue;
+                auto & last = last_tokens.at(it->first)[range];
+                if (!last || last->czxid < reads[i].stat.czxid)
+                    last = TokenNode{hashes[start + i], reads[i].stat.czxid, reads[i].stat.ctime};
+            }
+        }
+    }
+
+    for (auto & [partition, view] : partitions)
+    {
+        const auto & tokens = last_tokens.at(partition);
+        auto numbers = view.numbers;
+        numbers.void_ranges.clear();
+        for (size_t range = 0; range < tokens.size(); ++range)
+        {
+            if (!tokens[range])
+                continue;
+            numbers.void_ranges.push_back(view.numbers.void_ranges[range]);
+            result.last_tokens.push_back(*tokens[range]);
+        }
+        if (numbers.void_ranges.size() == tokens.size())
+            continue;
+
+        if (check_cancelled)
+            check_cancelled();
+        const Requests ops{checkMarker(joined), zkutil::makeSetRequest(blockNumbersPath(partition), serializeRecord(numbers), view.version)};
+        Responses responses;
+        const auto code = tryWrite(keeper, ops, responses);
+        if (code == Error::ZOK)
+        {
+            result.removed += tokens.size() - numbers.void_ranges.size();
+            continue;
+        }
+        if (code != Error::ZNONODE && code != Error::ZBADVERSION)
+            zkutil::KeeperMultiException::check(code, ops, responses);
+        if (zkutil::getFailedOpIndex(code, responses) == 0)
+            throwDropped(tablePath());
+        if (code != Error::ZBADVERSION)
+            zkutil::KeeperMultiException::check(code, ops, responses);
+        result.is_finished = false;
+    }
+    return result;
+}
+
+void SharedMergeTreeKeeper::writeLastCleaning(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & replica, Int64 now, std::string_view error,
+    const std::optional<Sweep> & sweep) const
+{
+    auto shorten = [](std::string_view text)
+    {
+        size_t size = std::min(text.size(), LastCleaning::max_error_size);
+        /// Not in the middle of a character of UTF-8.
+        while (size && size < text.size() && (static_cast<UInt8>(text[size]) & 0xC0) == 0x80)
+            --size;
+        return String(text.substr(0, size));
+    };
+
+    const auto path = lastCleaningPath();
+    String data;
+    Coordination::Stat stat;
+    const bool exists = keeper.tryGet(path, data, &stat);
+
+    LastCleaning record;
+    if (exists)
+    {
+        try
+        {
+            record = parseRecord<LastCleaning>(data);
+        }
+        catch (const Exception & e)
+        {
+            /// A good round repairs it. The time of the last sweep is lost then, so the next one comes earlier.
+            if (!error.empty() || !isDamagedRecord(e))
+                throw;
+        }
+    }
+    record.replica = replica;
+    record.error.reset();
+    if (error.empty())
+        record.finished = now;
+    else
+        record.error = shorten(error);
+    if (sweep)
+    {
+        record.swept = sweep->started;
+        record.sweep_error.reset();
+        if (!sweep->error.empty())
+            record.sweep_error = shorten(sweep->error);
+    }
+
+    /// With the marker, because the path can belong to another table by now.
+    const Requests ops{
+        checkMarker(joined),
+        exists ? zkutil::makeSetRequest(path, serializeRecord(record), stat.version)
+               : zkutil::makeCreateRequest(path, serializeRecord(record), zkutil::CreateMode::Persistent)};
+    Responses responses;
+    const auto code = tryWrite(keeper, ops, responses);
+    /// Another cleaner has just written it.
+    if (code == Error::ZOK || code == Error::ZNODEEXISTS)
+        return;
+    if (code != Error::ZNONODE && code != Error::ZBADVERSION)
+        zkutil::KeeperMultiException::check(code, ops, responses);
+    if (zkutil::getFailedOpIndex(code, responses) == 0)
+        throwDropped(tablePath());
+    if (code != Error::ZBADVERSION)
+        zkutil::KeeperMultiException::check(code, ops, responses);
+}
+
+SharedMergeTreeKeeper::SweepTimes SharedMergeTreeKeeper::readSweepTimes(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
+{
+    keeper.sync(tablePath());
+    auto lists = keeper.getChildren(Strings{logPath(), tablePath() + "/epochs"});
+    const auto newest = std::ranges::max_element(lists[0].names, {}, parseLogName);
+    if (newest == lists[0].names.end())
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The log of the table {} is empty", tablePath());
+
+    Strings paths{markerPath(), lastCleaningPath(), tablePath() + "/format", logPath() + "/" + *newest};
+    const size_t first_position = paths.size();
+    for (const auto & epoch : lists[1].names)
+        paths.push_back(positionPath(epoch));
+    auto reads = keeper.tryGet(paths);
+    checkMarkerRead(reads[0], paths[0], joined.marker_czxid, tablePath());
+
+    SweepTimes result;
+    if (reads[1].error != Error::ZNONODE)
+    {
+        checkRead(reads[1], paths[1]);
+        const auto last = parseRecord<LastCleaning>(reads[1].data);
+        result.swept = last.swept;
+        result.has_error = last.sweep_error.has_value();
+    }
+    checkRead(reads[2], paths[2]);
+    result.has_features = !parseRecord<Format>(reads[2].data).features.empty();
+    /// Without entries that wait for cleaning, a replica writes its position only after a discard. An entry or an epoch can be gone
+    /// since the lists were read. Then there is another one that is newer.
+    for (size_t i = first_position - 1; i < paths.size(); ++i)
+    {
+        if (reads[i].error == Error::ZNONODE)
+            continue;
+        checkRead(reads[i], paths[i]);
+        result.last_change = std::max(result.last_change, reads[i].stat.mtime / 1000);
+    }
+    return result;
 }
 
 }

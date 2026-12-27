@@ -1,0 +1,14 @@
+1_0_0_0	Packed
+1_1_1_0	Full
+2_0_0_0	Packed
+5010	12997545	6623695107295084668
+5010	12997545	6623695107295084668
+0	0	0
+-- the entry of the statement
+drop	1_6_6_0 1_7_7_0
+2 parts are in parts. Projections were left out
+-- the parts in a table of clickhouse-local, and copied back
+Packed	10
+Full	5000
+1
+5010	12997545	6623695107295084668

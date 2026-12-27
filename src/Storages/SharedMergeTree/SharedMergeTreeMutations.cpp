@@ -3,6 +3,8 @@
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Common/Exception.h>
 
+#include <algorithm>
+
 
 namespace DB
 {
@@ -13,9 +15,9 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
 }
 
-SharedMergeTreeMutations::EntryPtr SharedMergeTreeMutations::parse(const SharedMergeTree::Mutation & mutation)
+std::shared_ptr<ReplicatedMergeTreeMutationEntry> SharedMergeTreeMutations::parse(const SharedMergeTree::Mutation & mutation)
 {
-    return std::make_shared<const ReplicatedMergeTreeMutationEntry>(ReplicatedMergeTreeMutationEntry::parse(mutation.text, mutation.id));
+    return std::make_shared<ReplicatedMergeTreeMutationEntry>(ReplicatedMergeTreeMutationEntry::parse(mutation.text, mutation.id));
 }
 
 void SharedMergeTreeMutations::add(EntryPtr entry)
@@ -105,6 +107,28 @@ std::optional<Int64> SharedMergeTreeMutations::chooseVersion(const MergeTreePart
             break;
     }
     return chosen;
+}
+
+SharedMergeTreeMutations::EntryPtr SharedMergeTreeMutations::findPassedOverAlter(
+    const MergeTreePartInfo & part, Int32 part_metadata_version, Int64 version, Int32 metadata_version) const
+{
+    if (auto in_partition = by_partition.find(part.getPartitionId()); in_partition != by_partition.end())
+        for (auto it = in_partition->second.upper_bound(version); it != in_partition->second.end(); ++it)
+            if (const auto alter_version = it->second->alter_version; alter_version > part_metadata_version && alter_version <= metadata_version)
+                return it->second;
+    return nullptr;
+}
+
+SharedMergeTreeMutations::EntryPtr SharedMergeTreeMutations::findMissedAlter(const MergeTreePartInfo & part, Int32 part_metadata_version) const
+{
+    /// Usually all that this function does.
+    if (!alter_mutations || part_metadata_version >= altered)
+        return nullptr;
+    if (auto in_partition = by_partition.find(part.getPartitionId()); in_partition != by_partition.end())
+        for (auto it = in_partition->second.begin(); it != in_partition->second.end() && it->first <= part.getDataVersion(); ++it)
+            if (it->second->alter_version > part_metadata_version)
+                return it->second;
+    return nullptr;
 }
 
 VectorWithMemoryTracking<SharedMergeTreeMutations::EntryPtr> SharedMergeTreeMutations::getEntriesFor(const MergeTreePartInfo & part, Int64 version) const

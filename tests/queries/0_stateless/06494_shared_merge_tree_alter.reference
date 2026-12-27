@@ -41,6 +41,8 @@ i1	k UInt64 , d DateTime , a UInt64 7, y UInt64
 k	k	d + toIntervalYear(1)
 i2	k UInt64 , d DateTime , a UInt64 7, y UInt64 
 k	k	d + toIntervalYear(1)
+-- on a replica that is behind, in a query that keeps no metadata
+ALTER_OF_COLUMN_IS_FORBIDDEN
 -- every entry of an ALTER has the next version
 [1,2,3,4]
 4

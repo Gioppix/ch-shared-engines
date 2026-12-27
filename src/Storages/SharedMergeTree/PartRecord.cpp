@@ -22,9 +22,14 @@ bool isLowerHex(std::string_view text)
     return text.find_first_not_of("0123456789abcdef") == std::string_view::npos;
 }
 
+void checkHash(std::string_view hash, const char * what)
+{
+    require(hash.size() == 32 && isLowerHex(hash), what);
+}
+
 void checkMetadataHash(std::string_view hash)
 {
-    require(hash.size() == 32 && isLowerHex(hash), "metadata hash");
+    checkHash(hash, "metadata hash");
 }
 
 String decodeHex(std::string_view text)
@@ -261,6 +266,7 @@ template <> struct Codec<PartRecord>
         io.field("bytes", r.bytes);
         io.field("uncompressed bytes", r.uncompressed_bytes);
         io.field("metadata version", r.metadata_version);
+        io.optional("ttl hash", r.ttl_hash);
         partitionField(io, r.partition);
         io.each("minmax", r.minmax, [](auto & row, auto & file)
         {
@@ -298,6 +304,8 @@ template <> struct Codec<PartRecord>
         /// The block numbers in a patch part are its content, so they always count.
         require(!r.invalidated_columns || (!r.invalidated_columns->empty() && !parsePartName(r.name).isPatch()), "invalidated columns");
         checkMetadataHash(r.metadata_hash);
+        if (r.ttl_hash)
+            checkHash(*r.ttl_hash, "ttl hash");
         UnorderedSetWithMemoryTracking<std::string_view> projection_names;
         for (const auto & projection : r.projections)
         {
@@ -328,6 +336,14 @@ void PartRecord::checkManifest(const Manifest & contents) const
         for (const auto & file : contents.files)
             require(file.path != invalidated_columns_file, "invalidated columns");
     checkOwners(*this, &contents.blobs);
+}
+
+void PartRecord::removeUnusedOwners(const Manifest & contents)
+{
+    UnorderedSetWithMemoryTracking<String> used;
+    for (const auto & blob : contents.blobs)
+        used.emplace(parseKey(blob.key).uid);
+    std::erase_if(deps, [&](const auto & dep) { return !used.contains(dep.uid); });
 }
 
 void PartRecord::checkOwnKeys(std::string_view incarnation, UInt64 shards, const Manifest * contents) const
@@ -383,7 +399,7 @@ void checkManifestFields(const Manifest & contents)
 template <> Manifest parseRecord<Manifest>(std::string_view text)
 {
     Manifest result;
-    Reader reader(text, Reader::Kind::Manifest);
+    Reader reader(text, Reader::Kind::Payload);
     reader.field("uid", result.uid);
     blobFields(reader, result.blobs);
     reader.each("file", result.files, [&](Columns & row, File & file)

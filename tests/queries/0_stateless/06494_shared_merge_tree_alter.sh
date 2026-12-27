@@ -20,15 +20,24 @@ function sql()
         --materialize_ttl_after_modify 0 --allow_suspicious_primary_key 0 -q "$1" 2>&1
 }
 
+function wait_for()
+{
+    for _ in {1..600}; do
+        [[ $(sql "$1") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: $1"
+}
+
 # Only the name of the error.
 function error_of()
 {
-    sql "$1" | grep -oE -m1 'CANNOT_ASSIGN_ALTER|METADATA_MISMATCH|NOT_IMPLEMENTED|INCOMPATIBLE_COLUMNS|UNKNOWN_STATUS_OF_TRANSACTION|CORRUPTED_DATA|DUPLICATE_COLUMN'
+    sql "$1" | grep -oE -m1 'CANNOT_ASSIGN_ALTER|METADATA_MISMATCH|NOT_IMPLEMENTED|INCOMPATIBLE_COLUMNS|UNKNOWN_STATUS_OF_TRANSACTION|CORRUPTED_DATA|DUPLICATE_COLUMN|ALTER_OF_COLUMN_IS_FORBIDDEN'
 }
 
 function disable_failpoints()
 {
-    for name in smt_insert_pause_before_commit smt_alter_pause_before_commit; do
+    for name in smt_insert_pause_before_commit smt_alter_pause_before_commit smt_updater_task_pause; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -53,7 +62,7 @@ sql "ALTER TABLE t1 ADD COLUMN a UInt64 DEFAULT k * 10, ADD COLUMN b String"
 sql "INSERT INTO t2 (k, d, b) SELECT number, now(), 'new' FROM numbers(3, 3)"
 sql "SELECT k, a, b FROM t1 ORDER BY k"
 sql "ALTER TABLE t2 ADD COLUMN c UInt64, MODIFY ORDER BY (k, c)"
-sql "ALTER TABLE t1 ADD INDEX i a TYPE minmax, ADD PROJECTION p (SELECT b, count() GROUP BY b), ADD CONSTRAINT positive CHECK k < 100"
+sql "ALTER TABLE t1 ADD INDEX i a TYPE minmax, ADD PROJECTION p (SELECT a, count() GROUP BY a), ADD CONSTRAINT positive CHECK k < 100"
 sql "ALTER TABLE t2 MODIFY COLUMN b DEFAULT 'x', MODIFY TTL d + INTERVAL 1 YEAR"
 sql "SELECT count(), sum(a) FROM t2"
 show_structure t1 t2
@@ -117,6 +126,23 @@ wait
 cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-alter"
 rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-alter"
 show_structure i1 i2
+
+echo "-- on a replica that is behind, in a query that keeps no metadata"
+for i in 1 2; do
+    sql "CREATE TABLE b$i (k UInt64, v Int64, w Int64 ALIAS v + 1) ENGINE = SharedMergeTree('$path/b', '$i') ORDER BY k $settings"
+done
+# Every `ALTER` applies the log before its commit. So the first one has to pass that point before the log is stopped for both replicas. The second
+# one waits for the log then, and has already seen the old structure.
+sql "SYSTEM ENABLE FAILPOINT smt_alter_pause_before_commit"
+sql "ALTER TABLE b1 ADD INDEX iw w TYPE minmax" &
+sql "SYSTEM WAIT FAILPOINT smt_alter_pause_before_commit PAUSE"
+sql "SYSTEM ENABLE FAILPOINT smt_updater_task_pause"
+sql "SYSTEM DISABLE FAILPOINT smt_alter_pause_before_commit"
+wait_for "SELECT count() = 1 FROM system.zookeeper WHERE path = '$path/b/log' AND value LIKE '%type: alter%'"
+error_of "SET enable_shared_storage_snapshot_in_query = 0; ALTER TABLE b2 MODIFY COLUMN w ALIAS v + 2" &
+wait_for "SELECT count() = 1 FROM system.processes WHERE current_database = currentDatabase() AND query LIKE 'ALTER TABLE b2 MODIFY%' AND elapsed > 1"
+sql "SYSTEM DISABLE FAILPOINT smt_updater_task_pause"
+wait
 
 echo "-- every entry of an ALTER has the next version"
 sql "SELECT groupArray(toUInt32(extract(value, 'metadata version: (\\d+)'))) FROM

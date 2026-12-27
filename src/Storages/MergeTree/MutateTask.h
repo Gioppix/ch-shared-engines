@@ -50,6 +50,10 @@ public:
     /// The part that is written, after the first step and before the last one. Null if the source part is cloned.
     [[nodiscard]] MergeTreeData::MutableDataPartPtr getUnfinishedPart() const;
 
+    /// Whether the new part has the TTL bounds of its source. Otherwise some were calculated, or all of them, see
+    /// `MergeTreeData::keepsDerivedDataExact`.
+    [[nodiscard]] bool keepsTTLBounds() const;
+
     [[nodiscard]] const HardlinkedFiles & getHardlinkedFiles() const;
 
     /// Get the number of affected rows by each delete and update command.

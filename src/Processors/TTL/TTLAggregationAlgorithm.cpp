@@ -104,6 +104,7 @@ TTLAggregationAlgorithm::TTLAggregationAlgorithm(
     const StorageMetadataPtr & metadata_snapshot_)
     : ITTLAlgorithm(ttl_expressions_, addImplicitlyAggregatedColumns(description_, header_, storage_.getContext()), old_ttl_info_, current_time_, force_)
     , header(header_)
+    , calculates_missing_bounds(!old_ttl_info_.initialized() && storage_.keepsDerivedDataExact())
 {
     const auto & context = storage_.getContext();
     const auto & storage_columns = metadata_snapshot_->getColumns();
@@ -361,7 +362,7 @@ void TTLAggregationAlgorithm::execute(Block & block)
     restoreSortOrder(block);
 
     /// If some rows were aggregated we have to recalculate ttl info's
-    if (some_rows_were_aggregated)
+    if (some_rows_were_aggregated || calculates_missing_bounds)
     {
         auto ttl_column_after_aggregation = executeExpressionAndGetColumn(ttl_expressions.expression, block, description.result_column);
         auto where_column_after_aggregation = executeExpressionAndGetColumn(ttl_expressions.where_expression, block, description.where_result_column);
@@ -583,7 +584,7 @@ void TTLAggregationAlgorithm::restoreSortOrder(Block & block)
 
 void TTLAggregationAlgorithm::finalize(const MutableDataPartPtr & data_part) const
 {
-    if (new_ttl_info.finished())
+    if (new_ttl_info.finished() || calculates_missing_bounds)
     {
         data_part->ttl_infos.group_by_ttl[description.result_column] = new_ttl_info;
         data_part->ttl_infos.updatePartMinMaxTTL(new_ttl_info);

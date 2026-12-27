@@ -1,0 +1,10 @@
+-- the objects of a merged part are deleted, and the replica has nothing more to write
+0
+-- its upload arrives a second time
+1
+-- it is deleted without a write
+0
+1
+-- a damaged time of the last sweep does not end the sweeps
+1
+200	19900

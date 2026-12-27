@@ -204,7 +204,7 @@ void SharedMergeTreeMergeTask::prepare()
         selected.mutation ? PartLogElement::MUTATE_PART_START : PartLogElement::MERGE_PARTS_START, {}, 0, selected.future_part->name,
         new_part, selected.future_part->parts, merge_list_entry.get(), {}, selected.mutation ? selected.mutation->ids : Strings{}, {});
 
-    const auto time_of_merge = time(nullptr);
+    const auto time_of_merge = selected.read_time;
     if (selected.mutation)
     {
         mutate_task = storage.merger_mutator.mutatePartToTemporaryPart(
@@ -250,6 +250,7 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
         added.part = selected.mutation
             ? selected.attempt->makeRecord(*new_part, selected.mutation->source.get(), selected.mutation->alter_version)
             : selected.attempt->makeRecord(*new_part);
+        selected.attempt->checkPart(*new_part);
         added.small_files = selected.attempt->takeSmallFiles();
     }
     entry.resolved = joined.attempts->getResolved();
@@ -318,6 +319,20 @@ void SharedMergeTreeMergeTask::finishPart()
     /// The entry of a mutation always adds a part. A merge removes an empty one later.
     if (!mutate_task && !new_part->rows_count)
         StorageSharedMergeTree::forgetPart(std::exchange(new_part, nullptr));
+    else
+        new_part->setTTLHash(getTTLHashOfNewPart());
+}
+
+String SharedMergeTreeMergeTask::getTTLHashOfNewPart() const
+{
+    const auto hash = storage.getTTLHash(*selected.metadata_snapshot);
+    const auto & sources = selected.future_part->parts;
+    if (hash.empty() || std::ranges::all_of(sources, [&](const auto & part) { return part->getTTLHash() == hash; }))
+        return hash;
+    /// Some source has bounds of other TTLs. Either all were calculated again, or nobody knows what the ones in the new part belong to. The old
+    /// hash is not kept: the same TTL can come back after the column that it reads was dropped and added again.
+    const bool has_calculated = mutate_task ? !mutate_task->keepsTTLBounds() : (*merge_list_entry)->is_removing_expired_values.load();
+    return has_calculated ? hash : String();
 }
 
 void SharedMergeTreeMergeTask::commit()
@@ -403,11 +418,9 @@ std::optional<Int64> SharedMergeTreeMergeTask::send(const LogEntry & entry)
     selected.assignment->handOver();
     selected.assignment.reset();
 
-    /// The merge has removed or combined rows by a TTL that somebody can have changed in the meantime.
+    /// The merge or the mutation has removed or combined rows by a TTL that somebody can have changed in the meantime.
     std::optional<Int32> metadata_version;
-    const bool materializes_ttl = selected.mutation
-        && std::ranges::contains(*selected.mutation->commands, MutationCommand::MATERIALIZE_TTL, &MutationCommand::type);
-    if (drops_all_rows || materializes_ttl || (*merge_list_entry)->is_removing_expired_values.load())
+    if (drops_all_rows || (mutate_task && !mutate_task->keepsTTLBounds()) || (*merge_list_entry)->is_removing_expired_values.load())
         metadata_version = selected.metadata_snapshot->getMetadataVersion();
     const auto result = commit->send(entry, storage.updater->pinFloor(), /*extra=*/ {}, /*tokens=*/ nullptr, /*partitions=*/ nullptr, metadata_version);
     if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
@@ -511,6 +524,9 @@ std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMer
         if (give_up)
         {
             injectMemoryLimit();
+            /// It holds the name of its temporary directory. If the updater finds out that there is no such entry, the same range can be
+            /// merged again at once.
+            merge_task.reset();
             /// If the entry appears in the log, the part is used.
             storage.updater->addUnresolved({std::move(commit), std::move(attempt)});
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,

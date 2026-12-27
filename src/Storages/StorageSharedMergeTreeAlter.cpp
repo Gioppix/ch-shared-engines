@@ -8,11 +8,14 @@
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/MutationsInterpreter.h>
 #include <Interpreters/ProcessList.h>
+#include <Parsers/ASTAlterQuery.h>
+#include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTSetQuery.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/checkAlterOfDerivedData.h>
 #include <Storages/Statistics/Statistics.h>
 #include <base/sleep.h>
 #include <Common/Exception.h>
@@ -115,6 +118,7 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands
         new_settings->applyChanges(changes->as<const ASTSetQuery &>().changes, query_context, /*is_loading_from_existing_metadata=*/ true);
 
     checkDefinition(new_metadata, *new_settings);
+    SharedMergeTree::checkAlterOfDerivedData(commands, *old_metadata, new_metadata, query_context);
 
     /// The disk is a part of the table: all replicas have to use the same object storage.
     if ((*new_settings)[MergeTreeSetting::storage_policy].value != (*old_settings)[MergeTreeSetting::storage_policy].value
@@ -229,6 +233,10 @@ void StorageSharedMergeTree::alterSchema(
         throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
             "The table was altered by another query in the meantime (metadata version {}, but this query was checked against {}). Repeat the query",
             old_metadata->getMetadataVersion(), checked_metadata->getMetadataVersion());
+    /// With `enable_shared_storage_snapshot_in_query = 0` the query keeps no metadata, so both are the same, whatever the interpreter has seen.
+    /// The commit checks that it is still this version.
+    commands.validate(shared_from_this(), query_context);
+    checkAlterIsPossible(commands, query_context);
 
     /// Both keep that they are prepared.
     auto schema_commands = commands;
@@ -261,6 +269,13 @@ void StorageSharedMergeTree::alterSchema(
     mutation.commands = schema_commands.getMutationCommands(
         *old_metadata, query_settings[Setting::materialize_ttl_after_modify], query_context,
         /*with_alters=*/ false, (*settings)[MergeTreeSetting::share_nested_offsets]);
+    for (const auto & column : SharedMergeTree::getColumnsLeftInParts(schema_commands, *old_metadata, *new_metadata))
+    {
+        auto drop = make_intrusive<ASTAlterCommand>();
+        drop->type = ASTAlterCommand::DROP_COLUMN;
+        drop->column = drop->children.emplace_back(make_intrusive<ASTIdentifier>(column)).get();
+        mutation.commands.push_back(*MutationCommand::parse(*drop, /*parse_alter_commands=*/ true));
+    }
 
     /// For example, `ADD COLUMN IF NOT EXISTS` can have nothing to do.
     std::optional<Int64> entry;
@@ -270,21 +285,24 @@ void StorageSharedMergeTree::alterSchema(
         const auto change = getMetadataWithSchema(schema, old_metadata);
         checkDefinition(change.metadata, *settings);
         checkMetadataDoesNotExceedMaxQuerySize(getStorageID(), change.metadata, query_context);
-        /// As in the other engines. A mutation is executed with the current structure, and in that a later `ALTER` can have renamed the
-        /// column back, or added a new one with the name of the one that was dropped. A mutation that is done stays done, and the commit
-        /// checks that no other `ALTER` has come first.
-        waitForMutationsOfAlters(std::chrono::milliseconds(query_settings[Setting::lock_acquire_timeout].totalMilliseconds()), check_cancelled);
-        /// The interpreter has done it too, but with the mutations that this replica knew then. An `UPDATE` that reads a column would never
-        /// end after the column was dropped or renamed.
-        auto check_mutations = [&]
-        {
-            const auto unfinished = getUnfinishedMutationCommands();
-            for (const auto & command : schema_commands)
-                checkDropOrRenameCommandDoesntAffectInProgressMutations(command, unfinished, query_context);
-            checkAlterDoesntReorderInProgressMutationReads(schema_commands, unfinished, *old_metadata, change.metadata, query_context);
-        };
+        /// A mutation is executed with the current structure, and in that a later `ALTER` can have renamed a column, or added a new one with
+        /// the name of the one that was dropped. So the mutations of earlier `ALTER`s have to be done, as in the other engines, and an
+        /// `ALTER` that needs a mutation itself waits for every other mutation too. One that is done stays done, and the commit checks
+        /// that nothing new has come first.
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::milliseconds(query_settings[Setting::lock_acquire_timeout].totalMilliseconds());
         if (mutation.commands.empty())
         {
+            waitForMutationsBeforeAlter(/*only_of_alters=*/ true, deadline, check_cancelled);
+            /// The interpreter has done it too, but with the mutations that this replica knew then. An `UPDATE` that reads a column would
+            /// never end after the column was dropped, for example an `ALIAS`.
+            auto check_mutations = [&]
+            {
+                const auto unfinished = getUnfinishedMutationCommands();
+                for (const auto & command : schema_commands)
+                    checkDropOrRenameCommandDoesntAffectInProgressMutations(command, unfinished, query_context);
+                checkAlterDoesntReorderInProgressMutationReads(schema_commands, unfinished, *old_metadata, change.metadata, query_context);
+            };
             entry = commitAlter(joined, schema, check_mutations, check_cancelled);
         }
         else
@@ -300,40 +318,50 @@ void StorageSharedMergeTree::alterSchema(
             mutation.source_replica = session->getIdentity().replica;
             mutation.alter_version = schema.version;
             resolvePartitionIdsOfScopedCommands(mutation.commands, query_context);
-            entry = commitMutation(mutation, &schema, check_mutations, query_context, check_cancelled);
+            auto wait_for_mutations = [&] { return waitForMutationsBeforeAlter(/*only_of_alters=*/ false, deadline, check_cancelled); };
+            entry = commitMutation(mutation, &schema, wait_for_mutations, query_context, check_cancelled);
         }
     }
 
-    if (!local_commands.empty())
+    try
     {
-        /// They can name a new column.
-        if (entry)
-            updater->waitForEntry(*entry, check_cancelled);
-        alterLocally(local_commands, query_context, table_lock_holder);
-    }
-
-    /// `writeDefinition` needs the guard, and other statements do not have to wait for the rest.
-    table_lock_holder.unlock();
-    ddl_guard.reset();
-    if (!entry)
-        return;
-
-    updater->waitForEntry(*entry, check_cancelled);
-    const auto alter_sync = query_settings[Setting::alter_sync].value;
-    if (alter_sync)
-    {
-        std::unique_lock lock(metadata_mutex);
-        const auto generation = schema_generation;
-        while (written_generation < generation)
+        if (!local_commands.empty())
         {
-            check_cancelled();
-            definition_written.wait_for(lock, std::chrono::milliseconds(definition_retry_ms));
+            /// They can name a new column.
+            if (entry)
+                updater->waitForEntry(*entry, check_cancelled);
+            alterLocally(local_commands, query_context, table_lock_holder);
         }
+
+        /// `writeDefinition` needs the guard, and other statements do not have to wait for the rest.
+        table_lock_holder.unlock();
+        ddl_guard.reset();
+        if (!entry)
+            return;
+
+        updater->waitForEntry(*entry, check_cancelled);
+        const auto alter_sync = query_settings[Setting::alter_sync].value;
+        if (alter_sync)
+        {
+            std::unique_lock lock(metadata_mutex);
+            const auto generation = schema_generation;
+            while (written_generation < generation)
+            {
+                check_cancelled();
+                definition_written.wait_for(lock, std::chrono::milliseconds(definition_retry_ms));
+            }
+        }
+        if (!mutation.commands.empty())
+            waitForDoneMutation(mutation.znode_name, alter_sync, check_cancelled);
+        else if (alter_sync == 2)
+            waitForActiveReplicas(*entry, check_cancelled);
     }
-    if (!mutation.commands.empty())
-        waitForDoneMutation(mutation.znode_name, alter_sync, check_cancelled);
-    else if (alter_sync == 2)
-        waitForActiveReplicas(*entry, check_cancelled);
+    catch (Exception & e)
+    {
+        if (entry)
+            e.addMessage("The structure of the table is changed nevertheless, because the ALTER was committed as the log entry {}", *entry);
+        throw;
+    }
 }
 
 Int64 StorageSharedMergeTree::commitAlter(

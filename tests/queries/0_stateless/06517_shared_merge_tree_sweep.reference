@@ -1,0 +1,10 @@
+2
+2
+0
+-- the objects of two parts come back, and only one is allowed
+The objects of 2 parts belong to nobody, which is more than the setting `shared_merge_tree_max_orphaned_parts_in_sweep` (1) allows, so none of them was deleted. 
+2
+-- another replica allows more
+0
+200	19900
+200	19900

@@ -5,11 +5,13 @@
 
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/UUID.h>
 
 #include <exception>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -306,9 +308,11 @@ public:
     String tokenPath(const String & hash) const;
     String cleanerPath() const;
     String cleaningPath() const;
+    String lastCleaningPath() const;
     String retiredPath(const String & uid) const;
     /// Its children are the parts that use objects of this one.
     String referencesPath(const String & uid) const;
+    String referencePath(const String & owner, const String & referrer) const;
     String logPath() const;
     String logPath(Int64 sequence) const;
     static Int64 parseLogName(std::string_view name);
@@ -364,6 +368,8 @@ public:
     struct Lease
     {
         Int64 czxid;
+        /// By the clock of Keeper, in milliseconds.
+        Int64 ctime;
         /// False if another epoch or an earlier session of this one holds it.
         bool is_own;
     };
@@ -374,6 +380,8 @@ public:
     /// Removes only this node, never the one of a later holder.
     void removeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const;
     bool isLeaseHeld(zkutil::ZooKeeper & keeper, const Lease & lease) const;
+    /// Replaces the node, so that others see that the holder goes on. A write that grows. Returns nothing if the lease was lost.
+    std::optional<Lease> renewLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const;
 
     struct TokenNode
     {
@@ -394,6 +402,46 @@ public:
     bool removeTokens(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease, const TokenNodes & nodes,
         const std::function<void()> & check_cancelled = {}) const;
+
+    struct VoidRangeCleaning
+    {
+        /// False if a range was added meanwhile. Then try again.
+        bool is_finished = true;
+        size_t removed = 0;
+        /// For each range that has to stay the last token in it. While that one exists, the range cannot go.
+        TokenNodes last_tokens;
+    };
+
+    /// Removes each void range that no token has a block in. If one cannot be read, no range is removed.
+    VoidRangeCleaning removeVoidRanges(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const std::function<void()> & check_cancelled = {}) const;
+
+    struct Sweep
+    {
+        /// When it began, by the clock of Keeper in seconds. What was written later is the matter of the next one.
+        Int64 started = 0;
+        /// Why it has deleted nothing.
+        String error;
+    };
+
+    /// Writes how a round of cleaning has ended, with an empty `error` if it had none. Keeps the result of the last sweep if there
+    /// is no new one.
+    void writeLastCleaning(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & replica, Int64 now, std::string_view error,
+        const std::optional<Sweep> & sweep = {}) const;
+
+    struct SweepTimes
+    {
+        /// Of the last sweep, if there was one.
+        std::optional<Int64> swept;
+        /// It has found too much and deleted nothing.
+        bool has_error = false;
+        /// When somebody has written to the table or discarded something for the last time. Both by the clock of Keeper, in seconds.
+        Int64 last_change = 0;
+        /// Then `findOrphans` refuses the table.
+        bool has_features = false;
+    };
+    SweepTimes readSweepTimes(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
     /// What a statement needs to know that takes rows out of a partition.
     struct PartitionView
@@ -433,14 +481,53 @@ public:
         /// another entry has to follow before they can go.
         bool is_newest_garbage = false;
         Int64 newest_entry = -1;
-        /// Nothing is left, not even something that has to wait: the log has only one entry, which
-        /// each open epoch has passed and which has removed no part, and there is no `retired` record.
+        /// Nothing is left, not even something that has to wait for a replica: each open epoch has passed all entries of the log, and
+        /// these are only the newest one, if it has removed no part, and the ones that are too young. A `retired` record can still
+        /// wait for its last reference. It goes when a part is deleted, so there is a round then. While `Holding::holds_all` is set,
+        /// there must not be any entry that is too young, and no `retired` record.
         bool is_finished = false;
+        /// Garbage that has to wait because of `Holding`.
+        size_t held = 0;
+        /// The ones of them that were read just now. If there are any, another call can find more.
+        size_t newly_held = 0;
+    };
+
+    /// Which garbage with parts has to stay for now, although nobody needs it. This is only a delay. Whether something can go
+    /// at all never depends on it.
+    struct Holding
+    {
+        struct Entry
+        {
+            Int64 ctime = 0;
+            /// A statement has dropped or replaced the parts, and nothing has taken over their rows.
+            bool is_dropped = false;
+        };
+
+        bool holds_all = false;
+        /// In milliseconds by the clock of Keeper. An entry that is younger stays.
+        Int64 max_ctime = std::numeric_limits<Int64>::max();
+        Int64 max_ctime_of_dropped = std::numeric_limits<Int64>::max();
+        /// The entries that were held before, so that they are not read in each round and do not take the place of others.
+        MapWithMemoryTracking<Int64, Entry> entries;
+        /// The uids that were being deleted then. A new one can belong to an entry that is held here, if it is old enough for another
+        /// replica. If that one has died, somebody has to finish the deletion.
+        UnorderedSetWithMemoryTracking<String> being_deleted;
+        /// The `retired` records that had a reference when they were read. They can be many, and stay for months, so they are not
+        /// read in each round. The caller removes what it has released the last reference of, and forgets all of them sometimes,
+        /// because other replicas release references too.
+        UnorderedSetWithMemoryTracking<String> referenced;
+
+        /// How many milliseconds are missing until the entry is old enough. Not positive if it is.
+        Int64 getMissingAge(const Entry & entry) const
+        {
+            return entry.ctime - (entry.is_dropped ? max_ctime_of_dropped : max_ctime);
+        }
+        bool holds(const Entry & entry) const { return holds_all || getMissingAge(entry) > 0; }
     };
 
     /// Reads at most `max_entries` entries, the oldest first, and as many that are still in use. What it
     /// finds stays garbage forever, but only the same session can begin to clean it.
-    GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries) const;
+    GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries, Holding & holding) const;
 
     /// The division of the parts of one `Garbage`.
     struct CleaningPlan
@@ -454,6 +541,8 @@ public:
         Int32 list_version = 0;
         /// False if all of the parts were announced before.
         bool has_changed_list = false;
+        /// Nodes for references to the unreferenced parts. They are empty now, and nobody can add a reference any more.
+        Strings empty_references;
     };
 
     /// Announces the deletion of the unreferenced parts, so that an audit does not miss their objects.
@@ -470,6 +559,63 @@ public:
     /// A lost reply does no harm. A write that grows.
     void appendEmptyEntry(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const SharedMergeTree::LogEntry & entry, Int64 newest_entry) const;
+
+    /// An open epoch without `active`, so its replica has no session. All of this was read at the same moment.
+    struct InactiveEpoch
+    {
+        String epoch;
+        String replica;
+        UInt64 session_timeout_ms = 0;
+        Int64 czxid = 0;
+        /// Each reconnect changes it, also one whose session has ended again. The end of a session does not.
+        Int64 pzxid = 0;
+        Int32 alive_version = 0;
+        Int32 position_version = 0;
+        /// The replica holds back too much of the log. Then a sign of life does not protect its epoch.
+        bool is_behind = false;
+
+        /// Whether nobody has used the epoch between this read and the later one.
+        bool isUnusedUntil(const InactiveEpoch & later) const;
+    };
+
+    /// The own epoch is never one of them. A stale read does no harm: `closeInactiveEpoch` compares all of it again.
+    VectorWithMemoryTracking<InactiveEpoch> findInactiveEpochs(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, UInt64 max_log_entries) const;
+    /// Only after the whole cutoff, with what was read when it began. Afterwards nothing that was written under this epoch can be
+    /// committed, and cleaning does not wait for the replica. The replica stays a member and joins again when it comes back.
+    /// Returns false if somebody has used the epoch since, or if it is closed already. A write that grows.
+    bool closeInactiveEpoch(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const InactiveEpoch & epoch, const SharedMergeTree::LogEntry & close) const;
+
+    enum class CompactResult
+    {
+        /// There are only a few nodes, or somebody else has changed the list at the same time.
+        Nothing,
+        /// This has written the list. More nodes can be left.
+        Moved,
+        /// The list has no room, so the nodes stay.
+        Full,
+    };
+    /// Moves the proofs that epochs were closed from their own nodes into one list, if there are many. No proof is ever lost.
+    /// A write that grows.
+    CompactResult compactClosedEpochs(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
+    using UIDs = UnorderedSetWithMemoryTracking<String>;
+
+    struct Orphans
+    {
+        /// No record names them, and none ever will. Only the session that has found them may delete their objects.
+        UIDs uids;
+        /// Keeper has neither the epoch of these uids nor the proof that it was closed, so it has lost writes. Nobody may delete them.
+        UIDs unknown;
+        Int64 session_id = 0;
+    };
+
+    /// Which of the uids belong to nobody. Their objects must have been listed before the call. `get_live` applies the log to its
+    /// head in the same session and returns the uids of all live parts. Throws if anything contradicts the result, for example
+    /// a reference to a part without a record.
+    Orphans findOrphans(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const UIDs & candidates, const std::function<UIDs()> & get_live) const;
 
     /// What Keeper shows about one replica.
     struct ReplicaStatus
@@ -502,6 +648,9 @@ public:
     /// Each name in the table, and each open epoch without a name, which is damage. Only for those who watch the table: not all
     /// of it is read at the same moment, so it proves nothing.
     ReplicaStatuses readReplicas(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
+    /// Nothing if no round of cleaning has ended yet. If the record is damaged, `error` says so.
+    std::optional<SharedMergeTree::LastCleaning> readLastCleaning(zkutil::ZooKeeper & keeper) const;
 
     /// The number of the last entry of the log. The names of all entries can be a long list, so this looks for it above the
     /// position of the own epoch: no later entry is ever removed as long as that is open. Returns nothing if it was closed.
@@ -565,7 +714,8 @@ public:
         /// back everything that could add a part below it. Use the exact input and output records in the
         /// entry. Extra operations follow the epoch check and precede the
         /// removals and creates. On refusal their index is relative to extra.
-        /// Raise the acknowledged minimum to the committed sequence before
+        /// A part can use the objects of another one only if the entry removes that one, or a part that uses them too. Then this
+        /// creates the reference. Raise the acknowledged minimum to the committed sequence before
         /// returning success. An unknown outcome keeps the floor pinned.
         /// Creates each token of the entry. One that is `Void` in `tokens` is replaced.
         /// Adds the void ranges of the entry to `partitions`, which needs each partition that has one.
@@ -591,7 +741,7 @@ public:
             return fence;
         }
 
-        /// Only of an insert or of `allocateDrop`.
+        /// Only of an insert, `allocateDrop` or `allocateAttach`.
         Int64 blockNumber() const
         {
             return block;
@@ -626,6 +776,7 @@ public:
         JoinedEpoch joined;
         String marker;
         String incarnation;
+        String root;
         UInt64 shards;
         String epoch_path;
         Kind kind;
@@ -704,6 +855,8 @@ public:
 
         /// The entry contains the mutation with its id. If it is the one of an `ALTER`, this also replaces the structure of the table.
         /// `metadata_version` is the version that the table has to have before.
+        /// An `ALTER` is also refused with the reason `Mutations` if there is a new partition. Its parts can have the old structure, and
+        /// without a number of the mutation there, nobody would ever convert them. For another mutation, a new partition comes later.
         CommitResult send(const SharedMergeTree::LogEntry & entry, Floor floor_, Int32 metadata_version);
 
     private:
@@ -717,6 +870,8 @@ public:
         BlockNumbers numbers;
         SharedMergeTree::Mutations next;
         Int32 version = 0;
+        /// That no partition was created after the view.
+        Coordination::RequestPtr partitions_check;
     };
 
     /// Takes a block number in each of `partitions`, which are some of `view`. Returns nullptr if there is another mutation or
@@ -741,6 +896,10 @@ public:
     std::unique_ptr<Commit> allocateDrop(
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition,
         const PartitionView & view) const;
+
+    /// The block number of one attached part.
+    std::unique_ptr<Commit> allocateAttach(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const;
 
     /// Removes each fence below the one of the drop whose operation can add a part. After that, only merges can change the parts
     /// below it. The operations notice it and take a new block number.

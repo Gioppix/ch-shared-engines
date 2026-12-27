@@ -279,7 +279,11 @@ void SharedMergeTreeSink::finishDelayedParts()
                     query_status->checkTimeLimit();
 
                 new_part.attempt->keepSmallFiles(*new_part.temp_part->part, max_bytes);
+                /// `finalize` drops it if it also has the columns `_block_number` and `_block_offset`, so that it is read from the files
+                /// later. `setBlockNumber` adds these two columns without a request to the object storage.
+                const auto minmax_index = new_part.temp_part->part->getMinMaxIndex();
                 new_part.temp_part->finalize();
+                new_part.temp_part->part->setMinMaxIndex(minmax_index);
                 new_part.temp_part->part->getDataPartStorage().commitTransaction();
 
                 const auto result = commit(new_part);
@@ -515,6 +519,7 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
     const auto uid = attempt.uid();
     const auto tokens = getTokens(new_part);
 
+    part->setTTLHash(storage.getTTLHash(*metadata_snapshot));
     auto record = attempt.makeRecord(*part);
     const auto small_files = attempt.takeSmallFiles();
 
@@ -691,9 +696,7 @@ std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
     /// Each request has a new block number, so the part gets a new name. No entry with the old one is or will be in the log.
     storage.updater->removeLocalPart(attempt.uid());
     /// The level stays: with `optimize_on_insert` the engines that merge rows create parts of the level 1.
-    part->info.min_block = insert->blockNumber();
-    part->info.max_block = insert->blockNumber();
-    part->setName(part->getNewName(part->info));
+    StorageSharedMergeTree::setBlockNumber(*part, insert->blockNumber());
     StorageSharedMergeTree::moveToFinalDirectory(*part, attempt.uid());
     record.name = part->name;
 
@@ -748,12 +751,18 @@ std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Metadata)
     {
         insert.reset();
+        const auto refused_version = checked_metadata_version.value_or(record.metadata_version);
         const auto query_status = context->getProcessListElement();
         checked_metadata_version = storage.getMetadataVersionForCommit(joined_ptr, *metadata_snapshot, [&]
         {
             if (query_status)
                 query_status->checkTimeLimit();
         });
+        /// An `ALTER` changes the node together with the log, so by now the version is a higher one. Otherwise somebody else has changed the
+        /// node, and every further try would be refused too.
+        if (*checked_metadata_version == refused_version)
+            throw Coordination::Exception(refused.code,
+                "Keeper has refused it at the path {}, but the log has no newer structure than the version {}", refused.path, refused_version);
         LOG_DEBUG(storage.log, "The table was altered while the part {} was written. It is committed with the metadata version {}",
             part->name, *checked_metadata_version);
         return Refusal::Metadata;

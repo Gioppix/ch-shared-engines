@@ -256,6 +256,10 @@ public:
     void setMetadataVersion(int32_t metadata_version_) noexcept { metadata_version = metadata_version_; }
     void writeMetadataVersion(ContextPtr local_context, int32_t metadata_version, bool sync);
 
+    /// Only for `SharedMergeTree`: the hash of the TTLs with which the bounds in `ttl_infos` were calculated. Empty if nobody knows.
+    const String & getTTLHash() const { return ttl_hash; }
+    void setTTLHash(String ttl_hash_) noexcept { ttl_hash = std::move(ttl_hash_); }
+
     const NamesAndTypesList & getColumns() const { return shared_part_columns->columns; }
 
     /// The hash (see `ReplicatedMergeTreePartHeader`) of the `columns.txt` of the part as stored, set only when the
@@ -573,6 +577,7 @@ public:
 
     /// Version of part metadata (columns, pk and so on). Managed properly only for replicated merge tree.
     int32_t metadata_version{};
+    String ttl_hash;
 
     /// The number of temporary projection block.
     /// It is set while rebuilding projections in merges or mutations.

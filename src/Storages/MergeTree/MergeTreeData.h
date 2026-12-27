@@ -1037,11 +1037,13 @@ public:
     std::optional<Int64> getMinPartDataVersion() const;
 
     /// Returns all detached parts
-    DetachedPartsInfo getDetachedParts() const;
+    virtual DetachedPartsInfo getDetachedParts() const;
 
     static void validateDetachedPartName(const String & name);
+    /// The name in `PART 'name'` of a statement.
+    static String getPartNameFromAST(const ASTPtr & partition);
 
-    void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr context);
+    virtual void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr context);
 
     /// Execute a merge of the specified parts to a temporary directory without committing.
     /// Used by OPTIMIZE ... DRY RUN PARTS.
@@ -1638,6 +1640,21 @@ public:
     /// Whether the parts store the times of the last TTL merges, see the setting `persist_ttl_merge_times`.
     virtual bool persistsTTLMergeTimes(const MergeTreeSettings & settings) const;
 
+    /// Whether the bounds at which rows and values of the part expire were calculated with the TTLs in `metadata`. Otherwise nothing may be
+    /// deleted by them, and whoever applies a TTL calculates them again.
+    virtual bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & /*part*/, const StorageInMemoryMetadata & /*metadata*/) const { return true; }
+
+    /// Whether a mutation that a part with this name has not behind it gives another result if the TTLs of the table are applied first. Then
+    /// they have to wait: for example, the mutation can move the time at which a row expires.
+    virtual bool isTTLHeldBack(const MergeTreePartInfo & /*info*/, const StorageInMemoryMetadata & /*metadata*/) const { return false; }
+
+    /// Whether nothing that was calculated from other values of a column ever answers for it: projections, indexes, the numbers of default
+    /// values and the bounds of TTLs. So each merge and mutation calculates all of them again that depend on a column that it writes.
+    virtual bool keepsDerivedDataExact() const { return false; }
+
+    /// Otherwise a mutation always shares the files that stay the same with its source, whatever `always_use_copy_instead_of_hardlinks` says.
+    virtual bool supportsCopyInsteadOfHardlinks() const { return true; }
+
     String getRelativeDataPath() const { return relative_data_path; }
 
     /// Get table path on disk
@@ -1957,6 +1974,9 @@ public:
     /// beside the parts rather than inside one. The directory is claimed as a temporary one, so that the cleanup of old
     /// temporary directories skips it while it is in use, and the scope removes it when destroyed.
     TemporaryDataOnDiskScopePtr createPartDiskTemporaryDataScope(const DiskPtr & disk, const TemporaryDataOnDiskSettings & settings) const;
+
+    /// Claims the name of such a directory before it is created. The guard is released after the directory was removed.
+    virtual scope_guard claimTemporaryDataDirectory(const DiskPtr & disk, const String & directory) const;
 
     /// Throws if the current query is cancelled or exceeds `max_execution_time`, whatever its `timeout_overflow_mode`.
     void waitForOutdatedPartsToBeLoaded() const;
