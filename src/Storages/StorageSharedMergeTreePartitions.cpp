@@ -3,6 +3,7 @@
 #include <Core/Settings.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DDLTask.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Parsers/ASTPartition.h>
@@ -86,6 +87,19 @@ constexpr size_t max_parts_of_drop = 10000;
 constexpr size_t max_parts_of_detach = 1000;
 constexpr size_t max_parts_of_replace = 1000;
 
+/// A statement with several commits calls it before the first of them, because only the last one contains the operations of the database.
+void checkKeeperOfDatabase(const ZooKeeperMetadataTransactionPtr & database_transaction, const SharedMergeTreeSession::Joined & joined)
+{
+    if (!database_transaction || database_transaction->isExecuted())
+        return;
+    const auto & database_cluster = database_transaction->getZooKeeper()->getArgs().zookeeper_name;
+    const auto & table_cluster = joined.keeper->getArgs().zookeeper_name;
+    if (database_cluster != table_cluster)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "The table is in the Keeper cluster '{}', but its Replicated database is in '{}', so the statement cannot be one transaction",
+            table_cluster, database_cluster);
+}
+
 }
 
 /// One statement that takes parts out of the table, or puts detached ones back. Repeating any step of it does no harm.
@@ -123,6 +137,17 @@ public:
             throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     }
 
+    /// For a statement from the log of a `Replicated` database. Its last commit also finishes the entry of the database. Otherwise a server
+    /// that dies between the two would leave an entry that another replica executes again. Each commit before that checks that this
+    /// replica still executes the entry: after the end of a session, another one can have finished it, and new rows would be removed.
+    void setDatabaseTransaction(const ContextPtr & context, bool finishes_entry_)
+    {
+        database_transaction = context->getZooKeeperMetadataTransaction();
+        finishes_entry = finishes_entry_;
+        if (database_transaction && !database_transaction->isExecuted())
+            active_node_path = database_transaction->getActiveNodePath();
+    }
+
     /// Calls `step` until it returns true, also in a new session.
     /// `after_unknown_outcome` tells the user what to do if nobody knows whether it was committed.
     void run(const String & what, const std::function<bool(const JoinedPtr &)> & step,
@@ -152,6 +177,8 @@ public:
                     sent.reset();
                     if (sequence)
                     {
+                        if (resolved.is_last)
+                            database_ops.clear();
                         setCommitted(*sequence, resolved.id, std::move(resolved.new_parts));
                         if (const auto source_sequence = resolved.commit->getSourceSequence())
                             resolved.source->updater->acknowledge(*source_sequence, resolved.source_id);
@@ -193,6 +220,9 @@ public:
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
                 "Unknown whether {} was finished, because the reply of Keeper was lost: {}. {}", what, e.message(), after_unknown_outcome);
         }
+        /// Keeper has refused the last commit, and then nothing was left to do. The database does the same for a statement without a commit.
+        if (!database_ops.empty())
+            database_transaction->getZooKeeper()->multi(std::exchange(database_ops, {}));
     }
 
     /// Without `id` it gets the one of a new fence.
@@ -226,6 +256,14 @@ public:
         {
             try
             {
+                auto extra = source ? source->checks : Coordination::Requests{};
+                if (is_last && finishes_entry)
+                {
+                    takeDatabaseOperations(joined);
+                    extra.insert(extra.end(), database_ops.begin(), database_ops.end());
+                }
+                else if (!active_node_path.empty())
+                    extra.push_back(zkutil::makeCheckRequest(active_node_path, -1));
                 /// The entry can be applied before the reply arrives.
                 for (const auto & [attempt, part] : new_parts)
                 {
@@ -234,7 +272,7 @@ public:
                     attempt->setSent();
                 }
                 return commit->send(
-                    entry, storage.updater->pinFloor(), source ? source->checks : Coordination::Requests{}, /*tokens=*/ nullptr, &views,
+                    entry, storage.updater->pinFloor(), extra, /*tokens=*/ nullptr, &views,
                     source ? &source->commit : nullptr);
             }
             catch (...)
@@ -246,6 +284,8 @@ public:
         }();
         if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
         {
+            if (is_last)
+                database_ops.clear();
             setCommitted(committed->sequence, entry.id, std::exchange(new_parts, {}));
             if (source)
                 source->storage.updater->acknowledge(committed->source_sequence.value(), source_id);
@@ -321,6 +361,15 @@ private:
         String source_id;
     };
 
+    /// They stay here until they are committed, because a request that was refused is sent again with them.
+    void takeDatabaseOperations(const SharedMergeTreeSession::Joined & joined)
+    {
+        if (!database_transaction || database_transaction->isExecuted())
+            return;
+        checkKeeperOfDatabase(database_transaction, joined);
+        database_transaction->moveOpsTo(database_ops);
+    }
+
     /// Takes the parts over, so that no caller can discard them after an exception: they are parts of the table now.
     void setCommitted(Int64 sequence, const String & id, NewParts new_parts)
     {
@@ -336,6 +385,11 @@ private:
     StorageSharedMergeTree & storage;
     const Settings & settings;
     const QueryStatusPtr query_status;
+
+    ZooKeeperMetadataTransactionPtr database_transaction;
+    bool finishes_entry = false;
+    String active_node_path;
+    Coordination::Requests database_ops;
 
     /// The last request, if its outcome is not known.
     std::optional<Sent> sent;
@@ -418,20 +472,24 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::dropPartitions");
     Strings partition_ids;
-    if (partition_id)
-        partition_ids.push_back(*partition_id);
-    else
-        PartitionStatement(*this, query_context).run("the search for all partitions", [&](const JoinedPtr & joined)
-        {
-            partition_ids.clear();
+    PartitionStatement(*this, query_context).run("the search for partitions", [&](const JoinedPtr & joined)
+    {
+        checkKeeperOfDatabase(query_context->getZooKeeperMetadataTransaction(), *joined);
+        partition_ids.clear();
+        if (partition_id)
+            partition_ids.push_back(*partition_id);
+        else
             for (const auto & [id, view] : joined->table->readAllPartitions(*joined->keeper, joined->epoch))
                 partition_ids.push_back(id);
-            return true;
-        });
+        return true;
+    });
 
     for (const auto & id : partition_ids)
     {
         PartitionStatement statement(*this, query_context);
+        /// If the server dies before that, another replica begins again. This removes also what was inserted since, but until then
+        /// nobody was told that the statement is finished.
+        statement.setDatabaseTransaction(query_context, /*finishes_entry=*/ id == partition_ids.back());
         statement.run(fmt::format("the {} of the partition {}", detach ? "detach" : "drop", id),
             [&](const JoinedPtr & joined) { return tryDropPartition(joined, id, detach, statement); });
     }
@@ -1047,10 +1105,13 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
     checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, command);
 
     PartitionStatement statement(*this, query_context);
+    statement.setDatabaseTransaction(query_context, /*finishes_entry=*/ true);
     CopiedParts copies;
     SCOPE_EXIT_MEMORY_SAFE({ statement.discardCopies(copies); });
     statement.run(command, [&](const JoinedPtr & joined)
     {
+        /// Before the parts are copied.
+        checkKeeperOfDatabase(query_context->getZooKeeperMetadataTransaction(), *joined);
         /// After the end of a session, one of the tables is faster than the other. This error is tried again.
         const auto source_joined = source.session->tryGetJoinedForInsert();
         if (!source_joined || source_joined->keeper != joined->keeper)
