@@ -41,7 +41,7 @@ function convert()
     sql "SELECT count(), sum(k) FROM shared_$1"
 }
 
-replicated="ReplicatedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/source', '1')"
+replicated="ReplicatedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/source', '1')"
 for storage in packed full; do
     for engine in MergeTree "$replicated"; do
         name="$storage${engine%%MergeTree*}"
