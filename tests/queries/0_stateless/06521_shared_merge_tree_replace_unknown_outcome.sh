@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tags: zookeeper, no-fasttest, no-parallel
 # no-fasttest: needs S3
-# no-parallel: a statement of another test could use up the failpoint, and here nothing is tried again
+# no-parallel: failpoints
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -22,7 +22,7 @@ function expect()
 
 function cleanup()
 {
-    sql "SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_before_op; SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_after_op;
+    sql "SYSTEM DISABLE FAILPOINT smt_commit_partition_zk_fail_before_op; SYSTEM DISABLE FAILPOINT smt_commit_partition_zk_fail_after_op;
         SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome" > /dev/null
 }
 trap cleanup EXIT
@@ -44,7 +44,7 @@ function show()
 function lose()
 {
     sql "SYSTEM ENABLE FAILPOINT smt_keep_unknown_outcome"
-    sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_$1_op"
+    sql "SYSTEM ENABLE FAILPOINT smt_commit_partition_zk_fail_$1_op"
     expect "UNKNOWN_STATUS_OF_TRANSACTION" "$2 SETTINGS keeper_max_retries = 0"
     echo "$(count_unresolved) unknown"
     sql "SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome"
@@ -82,3 +82,5 @@ echo "-- nothing is left over from them"
 sql "ALTER TABLE r1 ATTACH PARTITION ID 'all'"
 sql "ALTER TABLE r1 REPLACE PARTITION ID 'all' FROM source"
 show
+# The audit after the tests expects only objects of `SharedMergeTree` in the bucket.
+sql "DROP TABLE source SYNC"

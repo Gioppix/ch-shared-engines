@@ -52,6 +52,8 @@ namespace FailPoints
     extern const char smt_commit_write_zk_fail_after_op[];
     extern const char smt_commit_merge_mutate_zk_fail_before_op[];
     extern const char smt_commit_merge_mutate_zk_fail_after_op[];
+    extern const char smt_commit_partition_zk_fail_before_op[];
+    extern const char smt_commit_partition_zk_fail_after_op[];
 }
 
 using namespace SharedMergeTree;
@@ -2098,6 +2100,8 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
             fiu_do_on(FailPoints::smt_commit_write_zk_fail_before_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
         else if (kind == Kind::Job)
             fiu_do_on(FailPoints::smt_commit_merge_mutate_zk_fail_before_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
+        else if (kind == Kind::Drop || kind == Kind::Replace)
+            fiu_do_on(FailPoints::smt_commit_partition_zk_fail_before_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
 
         auto code = tryWrite(*session, ops, responses, client.get());
 
@@ -2105,6 +2109,8 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
             fiu_do_on(FailPoints::smt_commit_write_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
         else if (kind == Kind::Job)
             fiu_do_on(FailPoints::smt_commit_merge_mutate_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
+        else if (kind == Kind::Drop || kind == Kind::Replace)
+            fiu_do_on(FailPoints::smt_commit_partition_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
 
         if (code != Error::ZOK)
         {

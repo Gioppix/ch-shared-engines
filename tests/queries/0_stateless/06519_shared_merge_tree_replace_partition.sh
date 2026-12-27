@@ -44,7 +44,7 @@ for storage in packed full; do
         sql "CREATE TABLE ${storage}_$i ($columns) ENGINE = SharedMergeTree('$path', '$i') $shared"
     done
     sql "CREATE TABLE ${storage}_shared ($columns) ENGINE = SharedMergeTree('${path}_other', '1') $shared"
-    sql "CREATE TABLE ${storage}_local ($columns) ENGINE = MergeTree ${common/s3_cache/default}"
+    sql "CREATE TABLE ${storage}_local ($columns) ENGINE = MergeTree ${common/s3_cache/default}, enable_block_number_column = 1, enable_block_offset_column = 1"
     sql "CREATE TABLE ${storage}_replacing ($columns) ENGINE = ReplacingMergeTree $common, deduplicate_merge_projection_mode = 'rebuild'"
     # The source has a higher version of its metadata than the target. The number means nothing there.
     sql "ALTER TABLE ${storage}_local ADD COLUMN x UInt8"
@@ -55,6 +55,8 @@ for storage in packed full; do
         sql "INSERT INTO ${storage}_$source SELECT 1, number + 100, 'x' FROM numbers(100)"
         sql "INSERT INTO ${storage}_$source SELECT 2, 7, 'y'"
     done
+    # Rewrites the archives of the packed parts in alphabetical order. They begin with `_block_number` then, not with the metadata.
+    sql "ALTER TABLE ${storage}_local REPLACE PARTITION 1 FROM ${storage}_local"
     sql "SYSTEM START MERGES ${storage}_replacing"
     sql "OPTIMIZE TABLE ${storage}_replacing PARTITION 1 FINAL"
 
@@ -69,7 +71,7 @@ for storage in packed full; do
     sql "SELECT p, count() FROM ${storage}_2 GROUP BY p ORDER BY p SETTINGS optimize_use_projections = 1, force_optimize_projection = 1"
 
     echo "-- the source can go"
-    sql "DROP TABLE ${storage}_shared SYNC"
+    sql "ALTER TABLE ${storage}_shared DROP PARTITION 1"
     sql "TRUNCATE TABLE ${storage}_local"
     show $storage
     sql "CHECK TABLE ${storage}_2 SETTINGS check_query_single_value_result = 1"
@@ -113,4 +115,6 @@ for storage in packed full; do
     echo "-- without parts in the source, only if this is allowed"
     sql "ALTER TABLE ${storage}_1 REPLACE PARTITION 1 FROM ${storage}_local SETTINGS allow_replace_partition_from_empty_source = 1"
     show $storage
+    # The audit after the tests expects only objects of `SharedMergeTree` in the bucket.
+    sql "DROP TABLE ${storage}_replacing SYNC"
 done

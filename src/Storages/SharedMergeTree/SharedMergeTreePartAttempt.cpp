@@ -80,7 +80,9 @@ void collectFiles(const IMetadataStorage & metadata, const std::string & directo
 
 /// The archive begins with its index and the files that are read to open the part. They are followed by the other marks and the
 /// primary index, and then by the data. Returns the ends of the first two groups.
-std::pair<UInt64, UInt64> getEndsOfHead(const PackedFilesIO::Index & index)
+/// A copy can have its files in any order, for example if the other table has rewritten the archive. Then it takes more requests to
+/// open the part until it is merged.
+std::pair<UInt64, UInt64> getEndsOfHead(const PackedFilesIO::Index & index, bool is_copy)
 {
     struct File
     {
@@ -101,11 +103,12 @@ std::pair<UInt64, UInt64> getEndsOfHead(const PackedFilesIO::Index & index)
     };
 
     auto it = files.begin();
-    UInt64 metadata_end = 0;
+    if (it == files.end() || (!is_copy && !isMetadataFile(it->name)))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The archive of a new part does not begin with its metadata files");
+    /// The end of the index.
+    UInt64 metadata_end = it->offset;
     for (; it != files.end() && isMetadataFile(it->name); ++it)
         metadata_end = it->offset + it->size;
-    if (!metadata_end)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "The archive of a new part does not begin with its metadata files");
 
     /// Those of the first column, which `loadIndexGranularity` reads when a part is opened. The other marks are read by queries.
     if (it != files.end() && is_marks(it->name))
@@ -125,8 +128,8 @@ PackedFilesIO::Index getArchiveIndex(const IMergeTreeDataPart & part)
     const auto & storage = assert_cast<const DataPartStorageOnDiskPacked &>(part.getDataPartStorage());
     PackedFilesIO::Index res;
     for (auto it = storage.iterate(); it->isValid(); it->next())
-        /// A projection is a directory with an archive of its own.
-        if (it->isFile())
+        /// A projection is a directory with an archive of its own. Some files are next to the archive.
+        if (it->isFile() && !DataPartStorageOnDiskPacked::files_written_separately.contains(it->name()))
             res.emplace(it->name(), storage.getFileOffsetAndSize(it->name()));
     return res;
 }
@@ -135,7 +138,7 @@ PackedFilesIO::Index getArchiveIndex(const IMergeTreeDataPart & part)
 /// written. They are not read again, because then the hash would fit whatever has changed them on the way.
 std::pair<String, UInt64> takeHead(IMergeTreeDataPart & part, const IDisk & disk, bool is_copy)
 {
-    const auto [metadata_end, index_end] = getEndsOfHead(getArchiveIndex(part));
+    const auto [metadata_end, index_end] = getEndsOfHead(getArchiveIndex(part), is_copy);
     auto & storage = assert_cast<DataPartStorageOnDiskPacked &>(part.getDataPartStorage());
     String metadata;
     if (is_copy)
@@ -467,7 +470,7 @@ void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, UInt6
     auto keep_head = [](IMergeTreeDataPart & new_part)
     {
         if (auto * storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&new_part.getDataPartStorage()))
-            storage->keepWrittenHead([](const PackedFilesIO::Index & index) { return getEndsOfHead(index).first; });
+            storage->keepWrittenHead([](const PackedFilesIO::Index & index) { return getEndsOfHead(index, /*is_copy=*/ false).first; });
     };
     keep_head(part);
     /// An insert has written them by now, but not their archives. A merge creates them later, from the storage of the part.

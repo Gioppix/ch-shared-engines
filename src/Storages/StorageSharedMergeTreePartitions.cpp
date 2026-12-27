@@ -585,9 +585,8 @@ StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::copyPart(
     attempt = startPart(joined, 'c', directory);
 
     IDataPartStorage::ClonePartParams params;
-    params.copy_instead_of_hardlink = true;
-    /// Without it, the archive of a packed part would have to be written again, and all of its data would go through this server.
-    /// The version in the record is the one that counts.
+    /// Otherwise the archive of a packed part would be written again, and all of its data would go through this server. The version in
+    /// the record is the one that counts. For the same reason `copy_instead_of_hardlink` is not set. Nothing is ever linked here.
     params.keep_metadata_version = true;
     params.invalidated_columns_to_write = IMergeTreeDataPart::getSystemColumnsToInvalidate(source->info);
     params.invalidated_columns_to_write.insert(source->invalidated_system_columns.begin(), source->invalidated_system_columns.end());
