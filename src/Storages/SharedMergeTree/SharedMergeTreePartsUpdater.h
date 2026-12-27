@@ -94,10 +94,10 @@ public:
     /// Applies the log up to the head in the session of `joined_`, and returns the parts of these partitions. Throws if
     /// `joined_` is not the current one any more.
     Snapshot applyToHead(const JoinedPtr & joined_, const NameSet & partition_ids, const CheckCancelled & check_cancelled);
-    /// The same for a task of the background schedule pool. It must not wait for `task`, which needs a thread of the same pool: many
-    /// tables at once could take all threads, and then nobody would ever read the log. So this thread applies the log itself, and
-    /// throws if another one does that for too long. Not for queries, because the memory limit of a query, or its end, could stop it
-    /// in the middle.
+    /// The same for a task of the background schedule pool. It must not wait for `task`, which needs a thread of the same pool: if the
+    /// tasks that wait take all threads, nobody ever reads the log. The pool runs only a part of its threads for one type of tasks, but
+    /// that does not help if it is small or if several types wait. So this thread applies the log itself, and throws if another one does
+    /// that for too long. Not for queries, because the memory limit of a query, or its end, could stop it in the middle.
     Snapshot applyToHeadInBackground(const JoinedPtr & joined_, const NameSet & partition_ids);
     /// The same without the parts. Returns false after the timeout.
     bool waitForHead(const JoinedPtr & joined_, const CheckCancelled & check_cancelled, std::optional<UInt64> timeout_ms = {});

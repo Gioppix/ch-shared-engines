@@ -8,7 +8,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/../shell_config.sh
 
 # A merge is selected on a thread of the background schedule pool, and the task that reads the log needs one too. If the selection waited
-# for that task, many tables at once could take all threads, and then none of them would ever go on. Here the task gets no thread at all.
+# for that task, many tables at once could take all threads of a small pool, and then none of them would ever go on. Here the task gets
+# no thread at all.
 # The table is not dropped at the end: the merge gate compares it with the object storage after the test.
 
 function sql()
