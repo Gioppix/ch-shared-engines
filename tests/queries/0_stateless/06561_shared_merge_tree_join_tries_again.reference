@@ -19,3 +19,5 @@ TABLE_IS_READ_ONLY
 2
 3
 4
+-- one error of the other kind after several short pauses does not make the pause much longer
+4

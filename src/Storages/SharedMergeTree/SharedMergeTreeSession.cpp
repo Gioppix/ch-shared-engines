@@ -1279,8 +1279,9 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::findPaus
 UInt64 SharedMergeTreeSession::pauseAfterFailedJoin(const String & error, bool ends_by_itself)
 {
     auto & failed = failed_joins;
+    /// From the last pause, not from the count: many short pauses must not make the first long one longer.
     const UInt64 min_pause_ms = ends_by_itself ? min_retry_ms : min_pause_after_error_ms;
-    failed.pause_ms = std::min(max_pause_after_error_ms, min_pause_ms << std::min<size_t>(failed.count, 20));
+    failed.pause_ms = std::clamp(2 * failed.pause_ms, min_pause_ms, max_pause_after_error_ms);
     ++failed.count;
     /// No statement waits for a long pause.
     failed.ends_by_itself = ends_by_itself && failed.pause_ms <= max_retry_ms;

@@ -126,3 +126,16 @@ sql "INSERT INTO t VALUES (4)"
 # 0.2 + 0.4 + 0.8 + 1.6 + 3.2 seconds. A slow server only makes it longer.
 sql "SELECT max(ctime) - min(ctime) >= 5 FROM (SELECT ctime FROM system.zookeeper WHERE path = '$path/closed_epochs' ORDER BY czxid LIMIT 6 OFFSET $closed)"
 sql "SELECT k FROM t ORDER BY k"
+
+echo "-- one error of the other kind after several short pauses does not make the pause much longer"
+sql "DETACH TABLE t"
+closed=$(count_closed_epochs)
+sql "SYSTEM ENABLE FAILPOINT smt_load_parts_out_of_memory"
+sql "ATTACH TABLE t"
+wait_for "SELECT count() >= $closed + 5 FROM system.zookeeper WHERE path = '$path/closed_epochs'"
+sql "SYSTEM ENABLE FAILPOINT smt_load_parts_fail"
+sql "SYSTEM DISABLE FAILPOINT smt_load_parts_out_of_memory"
+wait_for "SELECT zookeeper_exception LIKE '%Injected failure%' FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
+sql "SYSTEM DISABLE FAILPOINT smt_load_parts_fail"
+wait_for_join
+sql "SELECT count() FROM t"
