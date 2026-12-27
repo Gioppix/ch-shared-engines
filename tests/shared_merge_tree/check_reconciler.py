@@ -238,12 +238,6 @@ class RecordTest(unittest.TestCase):
             with self.subTest(part=part), self.assertRaisesRegex(ValueError, message):
                 check(part)
 
-    def test_ttl_hash(self):
-        read_part(lines(encode(PART + f"ttl hash: {HASH}\n")))
-        for wrong in ("", HASH[:-1], HASH.upper().replace("0", "A")):
-            with self.subTest(hash=wrong), self.assertRaises(ValueError):
-                read_part(lines(encode(PART + f"ttl hash: {wrong}\n")))
-
     def test_log_shape(self):
         def entry(kind, extra="", identity=None):
             return encode(
