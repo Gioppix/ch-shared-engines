@@ -96,23 +96,23 @@ cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-first3"
 grep -o -m1 'QUERY_WAS_CANCELLED' "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-second3"
 show 3
 
-echo "-- with a TTL there is another merge only if some rows have expired since the other one began"
+echo "-- with a TTL there is another merge only if the other one has left expired rows"
 table=e
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE/e"
 for i in 1 2; do
     sql "CREATE TABLE e$i (p UInt8, k UInt64, t DateTime) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k TTL t
         SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
+# Its merge leaves them, like one that has begun before they expired.
+sql "SYSTEM STOP TTL MERGES e1"
 for partition in 4 5; do
+    expires='2000-01-01 00:00:00'
+    [[ $partition == 5 ]] && expires='2100-01-01 00:00:00'
     sql "INSERT INTO e1 SELECT $partition, number, '2100-01-01 00:00:00' FROM numbers(10)"
-    seconds=5
-    [[ $partition == 5 ]] && seconds=1000000
-    expires=$(sql "SELECT toUnixTimestamp(now() + $seconds)")
-    sql "INSERT INTO e1 SELECT $partition, number, fromUnixTimestamp($expires) FROM numbers(5, 10)"
+    sql "INSERT INTO e1 SELECT $partition, number, '$expires' FROM numbers(5, 10)"
     sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
     optimize 1 $partition FINAL first$partition
     sql "SYSTEM WAIT FAILPOINT smt_merge_pause_before_commit PAUSE"
-    [[ $partition == 4 ]] && wait_for "SELECT now() > fromUnixTimestamp($expires)"
     optimize 2 $partition FINAL second$partition
     wait_until_it_waits second$partition
     sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"

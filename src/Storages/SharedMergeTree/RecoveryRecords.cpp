@@ -1,0 +1,134 @@
+#include <Storages/SharedMergeTree/RecoveryRecords.h>
+#include <Storages/SharedMergeTree/RecordIO.h>
+
+
+namespace DB::SharedMergeTree
+{
+
+using namespace RecordIO;
+
+namespace
+{
+
+constexpr size_t generation_digits = 10;
+constexpr size_t position_digits = 20;
+constexpr size_t id_size = 32;
+
+/// Numbers in names have leading zeros, so that a listing has them in the right order.
+template <typename T>
+T fixedNumber(std::string_view text, std::string_view field)
+{
+    require(std::ranges::all_of(text, isNumericASCII), field);
+    const auto first = text.find_first_not_of('0');
+    return number<T>(first == std::string_view::npos ? "0" : text.substr(first));
+}
+
+String checkGeneration(UInt64 generation)
+{
+    /// The generation 0 is the one of a table that was never on.
+    require(generation != 0 && generation < 10'000'000'000ULL, "generation");
+    return fmt::format("{:0{}}", generation, generation_digits);
+}
+
+}
+
+StateName StateName::parse(std::string_view text)
+{
+    constexpr std::string_view first_prefix = "first-";
+    constexpr std::string_view base_prefix = "base-";
+
+    StateName result;
+    result.is_first = text.starts_with(first_prefix);
+    require(result.is_first || text.starts_with(base_prefix), "name of a state");
+    text.remove_prefix(result.is_first ? first_prefix.size() : base_prefix.size());
+
+    require(text.size() == generation_digits + 1 + position_digits + 1 + id_size && text[generation_digits] == '-'
+            && text[generation_digits + 1 + position_digits] == '-', "name of a state");
+    result.generation = fixedNumber<UInt64>(text.substr(0, generation_digits), "generation");
+    result.position = fixedNumber<Int64>(text.substr(generation_digits + 1, position_digits), "position");
+    result.id = text.substr(generation_digits + 1 + position_digits + 1);
+    checkGeneration(result.generation);
+    checkUUID(result.id);
+    return result;
+}
+
+String StateName::toString() const
+{
+    checkUUID(id);
+    require(position >= 0, "position");
+    return fmt::format("{}-{}-{:0{}}-{}", is_first ? "first" : "base", checkGeneration(generation), position, position_digits, id);
+}
+
+String getGenerationEndName(UInt64 generation)
+{
+    return "generation-" + checkGeneration(generation);
+}
+
+String getGenerationStartName(UInt64 generation)
+{
+    return "start-" + checkGeneration(generation);
+}
+
+String getRecoveryAttemptName(const String & incarnation)
+{
+    checkUUID(incarnation);
+    return "attempt-" + incarnation;
+}
+
+template <> struct Codec<GenerationEnd>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.field("decision", r.decision);
+        require(r.decision == "closed" || r.decision == "disabled", "decision");
+    }
+};
+
+template <> struct Codec<GenerationStart>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.field("first", r.first);
+        require(StateName::parse(r.first).is_first, "first");
+    }
+};
+
+template <> struct Codec<IncarnationEnd>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.field("decision", r.decision);
+        io.field("root id", r.root_id);
+        io.optional("successor", r.successor);
+        require(r.decision == "dropped" || r.decision == "successor", "decision");
+        checkUUID(r.root_id);
+        require(r.successor.has_value() == (r.decision == "successor"), "successor");
+        if (r.successor)
+            checkUUID(*r.successor);
+    }
+};
+
+template <> struct Codec<Predecessors>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.each("predecessor", r.predecessors, [](auto & row, auto & predecessor)
+        {
+            row(predecessor.incarnation, predecessor.root_id, predecessor.shards);
+            checkUUID(predecessor.incarnation);
+            checkUUID(predecessor.root_id);
+            require(predecessor.shards >= 1 && predecessor.shards <= 256, "shards");
+        });
+        require(!r.predecessors.empty(), "predecessor");
+        for (size_t i = 0; i < r.predecessors.size(); ++i)
+            for (size_t j = 0; j < i; ++j)
+                require(r.predecessors[i].incarnation != r.predecessors[j].incarnation, "duplicate predecessor");
+    }
+};
+
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(GenerationEnd);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(GenerationStart);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(IncarnationEnd);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(Predecessors);
+
+}
