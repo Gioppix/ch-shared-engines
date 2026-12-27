@@ -1132,8 +1132,13 @@ TEST_F(SharedMergeTreeCleaningTest, FeatureStopsSweep)
     closeEpoch(first);
     EXPECT_EQ(find_orphans().size(), 1);
 
+    const auto format = zk->get("/t/format");
+    zk->set("/t/format", format + "feature: recovery\n");
+    EXPECT_NE(errorOf([&] { find_orphans(); }), 0);
+    EXPECT_TRUE(table.readSweepTimes(*zk, first.joined).has_features);
+
     /// A newer server can keep objects for reasons that this one does not know.
-    zk->set("/t/format", zk->get("/t/format") + "feature: recovery\n");
+    zk->set("/t/format", format + "feature: future\n");
     EXPECT_NE(errorOf([&] { find_orphans(); }), 0);
     EXPECT_NE(errorOf([&] { table.readSweepTimes(*zk, first.joined); }), 0);
 }
