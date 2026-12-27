@@ -7,10 +7,14 @@
 Keeper works, but the log of the table has N entries, at least twice as many as the setting `shared_merge_tree_max_log_entries` (3), because the replica 2 has applied it only to the entry N of N
 1	1
 1
--- the replica that inserts does not advance: it has seen a short log, and only its own commits tell it more
+-- the replica that inserts does not advance: the log was short when it has read it
 (TABLE_IS_READ_ONLY)
 Keeper works, but the log of the table has N entries, at least twice as many as the setting `shared_merge_tree_max_log_entries` (3), because the replica 1 has applied it only to the entry N of N
 1	1
+1
+-- the same if the replies of its commits are lost, and for a replica that has not inserted for some time
+nothing was inserted. Keeper works, but the log of the table
+nothing was inserted. Keeper works, but the log of the table
 1
 -- nobody is behind, but nothing is cleaned
 (TABLE_IS_READ_ONLY)

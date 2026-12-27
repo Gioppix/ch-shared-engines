@@ -677,6 +677,10 @@ String SharedMergeTreeKeeper::explainLongLog(
         return position < 0 || static_cast<UInt64>(std::max<Int64>(0, newest_entry - position)) > max_log_entries;
     };
 
+    /// The replica that asks can be stuck, so it does not know the newest entry. The numbers have no gaps.
+    if (const Int64 limit = applied + static_cast<Int64>(max_log_entries) + 1; newest_entry < limit && keeper.exists(logPath(limit)))
+        newest_entry = limit;
+
     const auto epochs = keeper.getChildren(tablePath() + "/epochs");
     Strings paths;
     for (const auto & epoch : epochs)
