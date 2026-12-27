@@ -250,6 +250,9 @@ private:
             /// The next round looks again.
             if (age_ms < std::min(max_wait_for_records_ms, lifetime_ms))
                 return;
+            /// The records of such a table have to be in the object storage before they go from Keeper, and another table can use them.
+            /// Only whoever drops the table, or creates one at the same path, takes care of that.
+            checkHasNoRecovery(incarnation, /*has_objects=*/ false);
             fiu_do_on(FailPoints::smt_drop_table_throw_before_cleanup,
             {
                 throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the nodes of a dropped table are removed");

@@ -460,17 +460,20 @@ def test_objects_of_dropped_tables_are_deleted():
         node1.stop_clickhouse(kill=True)
         drop.result()
 
-    # The other server finishes the drop as soon as the time has passed, and removes the parent with the UUID. The data stays.
+    # The time has passed, but the other server neither finishes the drop nor deletes anything: the last records of a table that can be
+    # recovered may be only in Keeper.
     write_config(node2, 0)
     reload_config(node2, 0)
-    wait_for(node2, dropped, "deleting objects\t1")
-    assert node2.query(f"SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = '{uuid}'") == "0\n"
+    wait_for(node2, dropped, "removing records\t1")
     wait_for_deletion(node2, {incarnation})
+    assert node2.query(f"SELECT count() FROM system.zookeeper WHERE path = '{path}' AND name = 'dropping-{incarnation}'") == "1\n"
     assert count_objects() == 5
 
+    # Now it goes on. It leaves the parent, because it does not know who has created it.
     node2.query("SYSTEM ENABLE FAILPOINT smt_dropped_table_pause_before_delete")
     cluster.minio_client.remove_object(cluster.minio_bucket, recovery)
     node2.query("SYSTEM WAIT FAILPOINT smt_dropped_table_pause_before_delete PAUSE")
+    assert node2.query(f"SELECT numChildren FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = '{uuid}'") == "0\n"
     assert count_objects() == 4
     node2.stop_clickhouse(kill=True)
 
