@@ -542,7 +542,16 @@ bool MergeTreeDataSelectExecutor::hasFewerMarksToReadThan(
     {
         try
         {
-            part_marks[part_index] = probe_part(parts[part_index]);
+            try
+            {
+                part_marks[part_index] = probe_part(parts[part_index]);
+            }
+            catch (...)
+            {
+                const auto & data_part = parts[part_index].data_part;
+                data_part->storage.explainReadError(data_part);
+                throw;
+            }
         }
         catch (...)
         {
@@ -2089,7 +2098,16 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
 
         processPartsInParallel(parts_with_ranges.size(), num_threads, settings[Setting::use_concurrency_control] && settings[Setting::use_concurrency_control_for_indexes], [&](size_t part_index)
         {
-            process_part(part_index);
+            try
+            {
+                process_part(part_index);
+            }
+            catch (...)
+            {
+                const auto & data_part = parts_with_ranges[part_index].data_part;
+                data_part->storage.explainReadError(data_part);
+                throw;
+            }
             return true;
         });
 
