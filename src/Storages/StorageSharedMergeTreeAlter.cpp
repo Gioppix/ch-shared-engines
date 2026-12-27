@@ -15,6 +15,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/checkAlterOfDerivedData.h>
 #include <Storages/Statistics/Statistics.h>
 #include <base/sleep.h>

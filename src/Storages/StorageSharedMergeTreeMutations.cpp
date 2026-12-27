@@ -14,6 +14,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/ReadColumns.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Common/Exception.h>
 #include <Common/ErrorCodes.h>
 #include <Common/FailPoint.h>
