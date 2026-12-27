@@ -106,11 +106,11 @@ create full full 1 "$recovery, min_bytes_for_full_part_storage = 0, min_rows_for
 create packed packed 1 "$recovery, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
 create packed_without packed_without 1 "min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
 for table in full packed packed_without; do
-    sql "INSERT INTO $table SELECT number, number FROM numbers(10)"
+    sql "INSERT INTO $table VALUES (1, 1), (2, 2)"
     # A duplicate of it, and a part without a token.
-    sql "INSERT INTO $table SELECT number, number FROM numbers(10)"
-    sql "INSERT INTO $table SETTINGS insert_deduplicate = 0 SELECT number, number FROM numbers(10)"
-    sql "SELECT '$table', count(), uniqExact(k) FROM $table"
+    sql "INSERT INTO $table VALUES (1, 1), (2, 2)"
+    sql "INSERT INTO $table SETTINGS insert_deduplicate = 0 VALUES (3, 3)"
+    sql "SELECT '$table', count(), sum(k) FROM $table"
 done
 # The log entry of a part with full storage contains the manifest, and the manifest contains the small files. So the token of the
 # first insert is there twice.
