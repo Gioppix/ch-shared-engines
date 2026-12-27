@@ -166,7 +166,10 @@ public:
     void waitForQuery(bool sequential_consistency, const JoinedPtr & joined_, const CheckCancelled & check_cancelled);
     /// All parts at one position, opened. With a partition only its parts, so that an unreadable part of another one does not
     /// matter.
-    MergeTreeData::DataPartsVector getOpenedParts(const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {});
+    /// `mutations_of_state` gets the mutations at the same position.
+    MergeTreeData::DataPartsVector getOpenedParts(
+        const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {},
+        SharedMergeTreeMutationsPtr * mutations_of_state = nullptr);
     /// Never null.
     SharedMergeTreeMutationsPtr getMutations() const;
     /// Changes with each part that is added without being opened.

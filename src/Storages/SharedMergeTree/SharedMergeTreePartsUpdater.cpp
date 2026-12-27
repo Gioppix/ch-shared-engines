@@ -1302,7 +1302,7 @@ bool SharedMergeTreePartsUpdater::isAnyPartInUse() const
 }
 
 MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(
-    const CheckCancelled & check_cancelled, const std::optional<String> & partition_id)
+    const CheckCancelled & check_cancelled, const std::optional<String> & partition_id, SharedMergeTreeMutationsPtr * mutations_of_state)
 {
     while (true)
     {
@@ -1311,6 +1311,8 @@ MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(
         {
             auto lock = storage.readLockParts();
             std::lock_guard opening_lock(opening_mutex);
+            if (mutations_of_state)
+                *mutations_of_state = getMutations();
             for (const auto & [info, part] : parts)
             {
                 if (partition_id && info.getPartitionId() != *partition_id)
