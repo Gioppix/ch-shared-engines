@@ -1009,7 +1009,8 @@ void BackupCoordinationOnCluster::addSharedMergeTreeReplica(const String & table
 
     WriteBufferFromOwnString out;
     out << "position: " << replica.position << "\nmetadata version: " << replica.metadata_version
-        << "\nhost: " << escape << current_host << "\ndata path: " << escape << replica.data_path_in_backup << "\n";
+        << "\nhost: " << escape << current_host << "\ndata path: " << escape << replica.data_path_in_backup
+        << "\npartitions: " << escape << replica.partitions << "\n";
     const String value = out.str();
 
     with_retries.retryLoop("addSharedMergeTreeReplica",
@@ -1042,7 +1043,8 @@ std::vector<IBackupCoordination::SharedMergeTreeReplica> BackupCoordinationOnClu
             String host;
             ReadBufferFromOwnString in(zk->get(table_path + "/" + escaped_replica_name));
             in >> "position: " >> replica.position >> "\nmetadata version: " >> replica.metadata_version
-                >> "\nhost: " >> escape >> host >> "\ndata path: " >> escape >> replica.data_path_in_backup >> "\n";
+                >> "\nhost: " >> escape >> host >> "\ndata path: " >> escape >> replica.data_path_in_backup
+                >> "\npartitions: " >> escape >> replica.partitions >> "\n";
         }
     });
     return res;

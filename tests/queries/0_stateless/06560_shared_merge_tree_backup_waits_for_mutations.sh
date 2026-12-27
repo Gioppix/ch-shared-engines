@@ -157,5 +157,13 @@ for name in full "$database.full"; do
     sql "BACKUP TABLE $name TO $(backup "$name.2")" | result
 done
 sql "DROP DATABASE $database SYNC"
+
+echo "-- a default names the database, which has another name in the backup"
+sql "CREATE DATABASE $database"
+sql "CREATE DICTIONARY $database.d (k UInt64, v String) PRIMARY KEY k SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)"
+sql "CREATE TABLE $database.t (k UInt64, v String DEFAULT dictGet('$database.d', 'v', k)) ENGINE = SharedMergeTree('$path/named', '1') ORDER BY k
+    SETTINGS storage_policy = 's3_cache'"
+sql "BACKUP DATABASE $database AS ${database}_new TO $(backup database)" | result
+sql "DROP DATABASE $database SYNC"
 rm "$log"
 # Tables with rows stay, so that the audit finds the record of each object.

@@ -49,7 +49,7 @@ for i in 1 2; do
         SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
             old_parts_lifetime = 0, shared_merge_tree_dropped_parts_lifetime = 0, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0"
 done
-for i in 1 2 3 4 5; do
+for i in 1 2 3 4 5 6 7; do
     sql "CREATE TABLE m$i (k UInt64, PROJECTION p (SELECT sum(k))) ENGINE = MergeTree PARTITION BY k % 2 ORDER BY k"
 done
 
@@ -62,6 +62,19 @@ sql "RESTORE TABLE r1 AS m1, TABLE r2 AS m2 FROM $s3_backup SETTINGS allow_diffe
 rows m1
 rows m2
 sql "SELECT sum(k) FROM m1 SETTINGS force_optimize_projection = 1"
+
+echo "-- the writer has only its own partitions, so they have to be the same for both"
+function back_up_both()
+{
+    echo "$1: $(sql "BACKUP $1 TO $(backup "$2")" | grep -oE "BACKUP_CREATED|with different partitions|\(CANNOT_BACKUP_TABLE\)" | uniq | paste -sd ' ')"
+}
+back_up_both "TABLE r1, TABLE r2 PARTITION '1'" both1
+back_up_both "TABLE r1 PARTITION '1', TABLE r2" both2
+back_up_both "TABLE r1 PARTITION '0', TABLE r2 PARTITION '1'" both3
+back_up_both "TABLE r1 PARTITIONS '0', '1', TABLE r2 PARTITIONS '1', '0'" both4
+sql "RESTORE TABLE r1 AS m6, TABLE r2 AS m7 FROM $(backup both4) SETTINGS allow_different_table_def = 1" | status
+rows m6
+rows m7
 
 echo "-- one partition"
 sql "BACKUP TABLE r2 PARTITION '1' TO $(backup partition)" | status

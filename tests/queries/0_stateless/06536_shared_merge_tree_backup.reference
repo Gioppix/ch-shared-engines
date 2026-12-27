@@ -4,6 +4,14 @@ RESTORED
 m1	4	[1,2,4,6]
 m2	4	[1,2,4,6]
 13
+-- the writer has only its own partitions, so they have to be the same for both
+TABLE r1, TABLE r2 PARTITION '1': with different partitions (CANNOT_BACKUP_TABLE)
+TABLE r1 PARTITION '1', TABLE r2: with different partitions (CANNOT_BACKUP_TABLE)
+TABLE r1 PARTITION '0', TABLE r2 PARTITION '1': with different partitions (CANNOT_BACKUP_TABLE)
+TABLE r1 PARTITIONS '0', '1', TABLE r2 PARTITIONS '1', '0': BACKUP_CREATED
+RESTORED
+m6	4	[1,2,4,6]
+m7	4	[1,2,4,6]
 -- one partition
 BACKUP_CREATED
 RESTORED

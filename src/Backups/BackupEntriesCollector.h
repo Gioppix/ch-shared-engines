@@ -62,7 +62,7 @@ public:
     /// being backed up explicitly.
     [[nodiscard]] bool isTableDataExplicitlySelectedForBackup(const QualifiedTableName & table_name) const;
 
-    /// The definition of a table as it is stored in the backup, but with the original names. Null if the backup has none.
+    /// The definition of a table that is stored in the backup, before it is adjusted and before names are changed. Null if the backup has none.
     ASTPtr tryGetCreateTableQuery(const QualifiedTableName & table_name) const;
 
     /// Adds a backup entry which will be later returned by run().
