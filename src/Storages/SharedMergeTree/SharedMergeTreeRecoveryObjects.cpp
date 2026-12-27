@@ -84,10 +84,13 @@ void SharedMergeTreeRecoveryObjects::writeIfAbsent(const String & name, const St
 
 std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const String & name) const
 {
+    auto settings = read_settings;
+    settings.enable_filesystem_cache = false;
+
     const String path = directory + name;
     if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
         return {};
-    return storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), read_settings, max_object_size).data;
+    return storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), settings, max_object_size).data;
 }
 
 String SharedMergeTreeRecoveryObjects::writeContentOnce(const String & name, const String & content) const
