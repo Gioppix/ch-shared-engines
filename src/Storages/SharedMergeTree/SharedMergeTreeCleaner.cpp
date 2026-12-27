@@ -281,13 +281,15 @@ void SharedMergeTreeCleaner::run()
     if (had_lease)
         writeLastCleaning(*current);
     if (!is_done)
-    {
         scheduleNextRun();
+    if (!had_lease || !round_error.empty())
         return;
-    }
+    /// A good round has removed all that could go. In a busy table something new waits always, but not for longer than since now.
     std::lock_guard lock(mutex);
-    if (due_events == seen_events)
+    if (is_done && due_events == seen_events)
         due.reset();
+    else
+        due.emplace();
 }
 
 void SharedMergeTreeCleaner::rememberError(String message)

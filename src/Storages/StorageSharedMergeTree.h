@@ -60,6 +60,7 @@ public:
 
     /// For the asynchronous metrics.
     UInt64 getObjectsDeletedInLastHour() const;
+    UInt64 getSecondsSinceCleaningIsDue() const;
 
     bool supportsReplication() const override { return true; }
     bool supportsDeduplication() const override { return true; }

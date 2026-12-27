@@ -563,6 +563,11 @@ UInt64 StorageSharedMergeTree::getObjectsDeletedInLastHour() const
     return cleaner->getObjectsDeletedInLastHour();
 }
 
+UInt64 StorageSharedMergeTree::getSecondsSinceCleaningIsDue() const
+{
+    return cleaner->getSecondsSinceDue().value_or(0);
+}
+
 void StorageSharedMergeTree::getReplicaDelays(time_t & out_absolute_delay, time_t & out_relative_delay)
 {
     session->getJoined();

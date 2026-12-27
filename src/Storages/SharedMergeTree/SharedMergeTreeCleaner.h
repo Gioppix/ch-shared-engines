@@ -141,7 +141,7 @@ private:
     bool is_complete = false;
     /// By `wakeup`. Then the tokens are also read if there is no new one.
     bool is_round_requested = false;
-    /// Runs since something was committed that no round has finished yet.
+    /// Runs since the last round of this replica without an error, if something has to go since then.
     std::optional<Stopwatch> due;
     /// Counts what makes a round due.
     UInt64 due_events = 0;
