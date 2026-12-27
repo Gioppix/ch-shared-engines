@@ -38,6 +38,8 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_new_part_differs_from_files[];
+    extern const char smt_new_part_has_other_size_in_files[];
+    extern const char smt_new_part_loses_columns_substreams[];
     extern const char smt_new_part_loses_stream[];
     extern const char smt_write_manifest_fail[];
 }
@@ -407,6 +409,14 @@ void SharedMergeTreePartAttempt::checkPart(IMergeTreeDataPart & part) const
         for (auto & file : parseRecord<Manifest>(small_files).files)
             files.emplace(std::move(file.path), std::move(file.data));
     }
+
+    fiu_do_on(FailPoints::smt_new_part_has_other_size_in_files,
+    {
+        auto checksums = part.checksums;
+        ++checksums.files.begin()->second.file_size;
+        files["checksums.txt"] = checksums.getSerializedString();
+    });
+    fiu_do_on(FailPoints::smt_new_part_loses_columns_substreams, { files.erase(IMergeTreeDataPart::COLUMNS_SUBSTREAMS_FILE_NAME); });
 
     auto check = [&](const String & name, bool is_same)
     {

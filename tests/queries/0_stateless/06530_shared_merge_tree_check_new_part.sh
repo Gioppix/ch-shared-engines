@@ -16,7 +16,7 @@ function sql()
 
 function disable_failpoints()
 {
-    for name in smt_new_part_loses_stream smt_new_part_differs_from_files; do
+    for name in smt_new_part_loses_stream smt_new_part_differs_from_files smt_new_part_has_other_size_in_files smt_new_part_loses_columns_substreams; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -42,10 +42,12 @@ for table in "packed" "full, min_rows_for_wide_part = 0, min_bytes_for_wide_part
     sql "SYSTEM DISABLE FAILPOINT smt_new_part_loses_stream"
     show "$name"
 
-    sql "SYSTEM ENABLE FAILPOINT smt_new_part_differs_from_files"
-    sql "OPTIMIZE TABLE $name FINAL SETTINGS optimize_throw_if_noop = 1" | grep -o -m1 'The file checksums.txt of the new part .* does not describe' | sed 's/([^)]*)/(uid)/'
-    sql "SYSTEM DISABLE FAILPOINT smt_new_part_differs_from_files"
-    show "$name"
+    for failpoint in smt_new_part_differs_from_files smt_new_part_has_other_size_in_files smt_new_part_loses_columns_substreams; do
+        sql "SYSTEM ENABLE FAILPOINT $failpoint"
+        sql "OPTIMIZE TABLE $name FINAL SETTINGS optimize_throw_if_noop = 1" | grep -o -m1 'The file [a-z_.]* of the new part .* does not describe' | sed 's/([^)]*)/(uid)/'
+        sql "SYSTEM DISABLE FAILPOINT $failpoint"
+        show "$name"
+    done
 
     sql "OPTIMIZE TABLE $name FINAL SETTINGS optimize_throw_if_noop = 1"
     show "$name"
