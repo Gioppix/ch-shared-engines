@@ -1726,10 +1726,13 @@ std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateRe
     const size_t total = count + (view != nullptr);
     replace->block_paths.reserve(total);
     replace->new_blocks.reserve(count);
-    for (size_t start = 0; start < total; start += zkutil::MULTI_BATCH_SIZE)
+    if (total)
     {
+        /// One request for all of them, although it can be large, so that they follow each other. If another statement had a number in
+        /// between, a drop could remove some of the new parts and leave the others. The commit has more requests than this one.
         Requests ops{checkEpoch(joined)};
-        for (size_t i = start; i < std::min(start + zkutil::MULTI_BATCH_SIZE, total); ++i)
+        ops.reserve(total + 1);
+        for (size_t i = 0; i < total; ++i)
             ops.emplace_back(makeCreateRequest(
                 blockNumbersPath(partition) + "/block-",
                 serializeCommittingBlockOpToString(view && !i ? CommittingBlock::Op::Unknown : CommittingBlock::Op::NewPart),
