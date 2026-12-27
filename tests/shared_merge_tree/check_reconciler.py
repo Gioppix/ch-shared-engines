@@ -1,7 +1,9 @@
 """Small offline regression cases for the audit. No Keeper or S3 service is used."""
 
+import re
 import threading
 import unittest
+import zlib
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO
@@ -867,6 +869,7 @@ class AuditTest(unittest.TestCase):
         self.add_second_table()
         for inc, table in ((INC, "/t"), ("e" * 32, "/u")):
             self.nodes[f"/root/dropped_tables/{inc}"] = self.nodes.pop(f"/root/tables/{inc}")
+            self.put_end(inc)
             for path in [path for path in self.nodes if path.startswith(table + "/")]:
                 del self.nodes[path]
         for key in [key for key in self.objects if not key.startswith("recovery/")]:
@@ -2102,10 +2105,12 @@ class AuditTest(unittest.TestCase):
         registry = f"/root/tables/{INC}"
         self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(registry).replace("shards: 1", "shards: 256")
         self.remove_table()
+        end = self.put_end()
         self.objects.pop(BLOB)
         self.objects[TABLE] = self.objects[TABLE].replace(b"shards: 1", b"shards: 256")
         self.assertEqual(self.audit(), (0, ""))
         self.nodes.pop(f"/root/dropped_tables/{INC}")
+        self.objects.pop(end)
         self.assertEqual(self.audit(), (0, ""))
 
     def test_unregistered(self):
@@ -2135,12 +2140,19 @@ class AuditTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.audit()
 
+    def put_end(self, inc=INC, text=f"decision: dropped\nroot id: {EPOCH}\n"):
+        """The drop of a table says in the object storage that it has decided."""
+        path = f"recovery/{inc}/end"
+        self.objects[path] = encode(text)
+        return path
+
     def remove_table(self):
         self.nodes = {path: value for path, value in self.nodes.items() if not path.startswith("/t/")}
 
     def test_drop_path_reuse(self):
         dropped = f"/root/dropped_tables/{INC}"
         self.nodes[dropped] = self.nodes.pop(f"/root/tables/{INC}")
+        self.put_end()
         self.nodes.pop(f"/t/table-{INC}")
         self.objects.pop(BLOB)
         for retain in (True, False):
@@ -2190,12 +2202,15 @@ class AuditTest(unittest.TestCase):
     def test_dropped_age(self):
         self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(f"/root/tables/{INC}")
         self.remove_table()
+        self.assertIn("missing end of the recovery", self.audit(object_age=3600, gc_seconds=60)[1])
+        self.put_end()
         self.assertEqual(self.audit(object_age=3600, gc_seconds=60), (0, ""))
         self.assertIn("orphan", self.audit(age=120, object_age=3600, gc_seconds=60)[1])
         self.assertEqual(self.audit(age=120, gc_seconds=60), (0, ""))
 
     def test_dropped_with_live_marker(self):
         self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(f"/root/tables/{INC}")
+        self.put_end()
         self.objects.pop(BLOB)
         self.assertIn("live marker", self.audit()[1])
         self.nodes[f"/t/table-{EPOCH}"] = self.nodes.pop(f"/t/table-{INC}")
@@ -2210,7 +2225,7 @@ class AuditTest(unittest.TestCase):
             self.nodes[f"/root/dropped_tables/{inc}"] = self.nodes[f"/root/tables/{INC}"].replace(INC, inc)
             marker = TABLE.replace(INC, inc)
             self.objects[marker] = self.objects[TABLE].replace(INC.encode(), inc.encode())
-            retained.append((inc, marker))
+            retained += [(inc, marker), (inc, self.put_end(inc))]
         data = f"00/{inc}/{CREATOR}/i9/0"
         self.objects[data] = b"old"
         retained.append((inc, data))
@@ -2222,8 +2237,8 @@ class AuditTest(unittest.TestCase):
             self.output.getvalue().splitlines(),
             [f"not deleted {owner} {key} bytes={len(self.objects[key])}" for owner, key in sorted(retained)]
             + [
-                f"retained incarnations=2 objects=3 bytes={total}",
-                "tables=3 parts=1 refs=0 objects=5 uploads=0 errors=0",
+                f"retained incarnations=2 objects=5 bytes={total}",
+                "tables=3 parts=1 refs=0 objects=7 uploads=0 errors=0",
             ],
         )
         for extra in (
@@ -2369,6 +2384,7 @@ class AuditTest(unittest.TestCase):
         schema = SCHEMA.decode().replace("\n", "\\n")
         self.objects |= {
             BLOB: archive,
+            f"recovery_index/{zlib.crc32(b'/t'):08x}/{INC}": encode("path: /t\nend\n"),
             f"recovery/{INC}/start-0000000001": encode(f"first: {first}\n"),
             f"recovery/{INC}/{first}": encode(
                 f"incarnation: {INC}\ngeneration: 1\nposition: 0\nid: {CREATOR}-f0\nmetadata version: 0\n"
@@ -2495,7 +2511,7 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(gc_seconds=10, age=20, object_age=20), (0, ""))
         # Without recovery all of this is allowed.
         off = {"/t/format": "layout version: 1\n", "/t/recovery": self.recovery_off}
-        others = {key for key in self.objects if key.startswith("recovery/") and key != TABLE}
+        others = {key for key in self.objects if key.startswith("recovery") and key != TABLE}
         with patch.dict(self.nodes, off), patch.dict(self.objects):
             for key in others:
                 self.objects.pop(key)
@@ -2757,6 +2773,113 @@ class AuditTest(unittest.TestCase):
                 with self.subTest(size=len(changed)), patch.dict(self.objects, {path: changed}):
                     with self.assertRaises(ValueError):
                         self.audit()
+
+    def test_recovery_of_dropped_tables(self):
+        """What the chain says about a dropped table has to be the whole table, and its blobs have to be there."""
+        texts = self.write_deltas()
+        index, end = f"recovery_index/{zlib.crc32(b'/t'):08x}/{INC}", f"recovery/{INC}/end"
+        last = BLOB.replace("/i0/", "/i1/")
+        with patch.dict(self.objects):
+            self.put_end()
+            self.assertIn(f"{INC} is still there, but {end} says dropped", self.audit()[1])
+        with patch.dict(self.objects):
+            self.objects.pop(index)
+            self.assertIn(f"missing entry of {INC} in the index by path", self.audit()[1])
+
+        self.nodes[f"/root/dropped_tables/{INC}"] = self.nodes.pop(f"/root/tables/{INC}")
+        self.remove_table()
+        self.assertEqual(
+            self.audit(expect_retained_drops=True), (1, f"missing end of the recovery of {INC}, which was dropped")
+        )
+        self.put_end()
+        self.assertEqual(self.audit(expect_retained_drops=True), (0, ""))
+        self.assertNotIn("not in the chain", self.output.getvalue())
+        for path in (index, end):
+            self.assertIn(f"not deleted {INC} {path} ", self.output.getvalue())
+
+        old = texts[1].decode().split("add: p_1_1_1\n")[1].split("\n\n")[0] + "\n"
+        new = texts[3].decode().split("add: p_2_2_1\n")[1].split("\n\n")[0] + "\n"
+        uid = UID.replace("-i0", "-i1")
+        delta = f"recovery/{INC}/delta-0000000001-{1:020d}"
+        start = f"recovery/{INC}/start-0000000001"
+        at_drop = f"p_2_2_1 was in parts of {INC} at its drop, but {uid} has"
+        other = "9" * 32
+        for changes, message in (
+            ({last: None}, f"{at_drop} 0 of 1 blobs"),
+            ({last: self.objects[last] + b"x"}, f"{at_drop} wrong total bytes"),
+            ({last[:-1] + "1": b"x"}, f"{at_drop} 2 of 1 blobs"),
+            ({last: None, last[:-1] + "1": self.objects[last]}, f"{at_drop} 1 of 1 blobs"),
+            ({start: None}, f"missing start of the recovery of {INC}"),
+            ({index: None}, f"missing entry of {INC} in the index by path"),
+            ({path: None for path in self.objects if re.match(f"recovery/{INC}/[^te]", path)}, "missing start"),
+            ({index: encode("path: /u\nend\n")}, "is for /u, but the table is /t"),
+            (
+                {index: None, f"recovery_index/00000000/{INC}": self.objects[index]},
+                "is for /t, but the table is /t",
+            ),
+            ({f"recovery_index/{zlib.crc32(b'/t'):08x}/{other}": self.objects[index]}, "orphan recovery_index/"),
+            (
+                {end: encode(f"decision: successor\nroot id: {EPOCH}\nsuccessor: {other}\n")},
+                "was dropped, but",
+            ),
+            ({end: encode(f"decision: dropped\nroot id: {other}\n")}, "was written for another root"),
+        ):
+            with self.subTest(message=message), patch.dict(self.objects, changes):
+                for path in [path for path, data in self.objects.items() if data is None]:
+                    self.objects.pop(path)
+                self.assertIn(message, self.audit(expect_retained_drops=True)[1])
+        # The blobs of what was removed before are of no interest. Those that the chain does not know may be of a failed insert.
+        for path, line in ((BLOB, ""), (delta, f"not in the chain of dropped {INC}: {uid}")):
+            with self.subTest(path=path), patch.dict(self.objects):
+                self.objects.pop(path)
+                self.assertEqual(self.audit(expect_retained_drops=True), (0, ""))
+                self.assertIn(line, self.output.getvalue())
+        # The same with a base, and with a part that uses blobs of another one that is not there any more.
+        clone = new.replace("p_2_2_1", "p_9_9_1").replace(uid, f"{EPOCH}-c9")
+        clone = "".join(
+            "own blobs: 0\n"
+            if line.startswith("own blobs: ")
+            else "own bytes: 0\n"
+            if line.startswith("own bytes: ")
+            else line
+            for line in clone.splitlines(keepends=True)
+        )
+        size = len(self.objects[last])
+        clone += f"dep: {uid}\t{INC}\t1\t{size}\ndep: {EPOCH}-i7\t{other}\t1\t4\n"
+        with patch.dict(self.objects):
+            self.objects.pop(delta)
+            self.put_base(3, uid, [("detached", clone)])
+            self.assertEqual(self.audit(expect_retained_drops=True), (0, ""))
+            self.objects.pop(last)
+            self.assertIn(
+                f"p_9_9_1 was in detached of {INC} at its drop, but {uid} has 0 of 1",
+                self.audit(expect_retained_drops=True)[1],
+            )
+        with patch.dict(self.objects):
+            self.put_base(1, UID, [("part", old)])
+            self.objects.pop(BLOB)
+            self.assertEqual(self.audit(expect_retained_drops=True), (0, ""))
+            self.objects.pop(delta)
+            self.assertIn(
+                f"p_1_1_1 was in parts of {INC} at its drop, but {UID} has 0 of 1",
+                self.audit(expect_retained_drops=True)[1],
+            )
+
+        data = self.objects[index]
+        for path, changed in (
+            (index, data[:-4]),
+            (index, data[:-1]),
+            (index, encode("end\n")),
+            (index, encode("path: /t\nxxx\n")),
+            (end, encode(f"decision: closed\nroot id: {EPOCH}\n")),
+            (end, encode(f"decision: dropped\nroot id: {EPOCH}\nsuccessor: {other}\n")),
+            (end, encode(f"decision: successor\nroot id: {EPOCH}\n")),
+            (end, encode("decision: dropped\nroot id: x\n")),
+            (end, encode("decision: dropped\n")),
+        ):
+            with self.subTest(path=path, size=len(changed)), patch.dict(self.objects, {path: changed}):
+                with self.assertRaises(ValueError):
+                    self.audit(expect_retained_drops=True)
 
     def test_recovery_deltas(self):
         self.write_deltas()
