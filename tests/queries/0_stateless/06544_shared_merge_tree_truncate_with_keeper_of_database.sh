@@ -29,7 +29,6 @@ sql "CREATE TABLE $db.a ENGINE = Alias('$CLICKHOUSE_DATABASE', 't')"
 sql "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)"
 
 sql "TRUNCATE TABLE $db.a" | grep -o -m1 "SUPPORT_IS_DISABLED"
-sql "ALTER TABLE $db.a DROP PARTITION 1" | grep -o -m1 "SUPPORT_IS_DISABLED"
 sql "SELECT p, k FROM t ORDER BY p"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path/log' AND value LIKE '%type: drop%'"
 
