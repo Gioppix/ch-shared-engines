@@ -1,4 +1,5 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
+#include <IO/SharedThreadPools.h>
 #include <IO/WriteBufferFromFileBase.h>
 #include <Storages/SharedMergeTree/RecoveryChain.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
@@ -870,8 +871,10 @@ TEST_F(SharedMergeTreeRecoveryBase, NothingIsDeleted)
     EXPECT_EQ(list(""), all);
 }
 
+/// They are read in parallel.
 TEST_F(SharedMergeTreeRecoveryChain, ManyDeltas)
 {
+    getIOThreadPool().initializeWithDefaultSettingsIfNotInitialized();
     start(writeState(true, 0, 'd'));
     for (Int64 i = 0; i < 9; ++i)
         writeDelta(i, i + 1);
