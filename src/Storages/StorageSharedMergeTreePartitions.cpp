@@ -873,11 +873,17 @@ void StorageSharedMergeTree::checkHasSameDefaults(
             if (!part->tryGetColumn(column.name) && (different_base || different.contains(column.name)))
             {
                 const auto & name = different.contains(column.name) ? column.name : *different_base;
+                const auto column_name = backQuote(column.name);
+                /// Both write the values of the source into its parts. `MATERIALIZE COLUMN` needs a default.
+                const auto * source_column = source_metadata.getColumns().tryGet(column.name);
+                const auto way_out = source_column && source_column->default_desc.expression
+                    ? fmt::format("MATERIALIZE COLUMN {}", column_name)
+                    : fmt::format("UPDATE {} = {} WHERE 1", column_name, column_name);
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
                     "Cannot execute {}, because the part {} is older than the column {}, so the default of the table is calculated for it while "
-                    "reading. The definitions of {} are different: '{}' here and '{}' in {}. Run ALTER TABLE ... MATERIALIZE COLUMN {} there first",
-                    command, part->name, backQuote(column.name), backQuote(name), get_default(metadata, name), get_default(source_metadata, name),
-                    source.getStorageID().getNameForLogs(), backQuote(column.name));
+                    "reading. The definitions of {} are different: '{}' here and '{}' in {}. Run ALTER TABLE ... {} there first",
+                    command, part->name, column_name, backQuote(name), get_default(metadata, name), get_default(source_metadata, name),
+                    source.getStorageID().getNameForLogs(), way_out);
             }
 }
 
