@@ -152,8 +152,8 @@ void checkKeeperOfDatabase(const ZooKeeperMetadataTransactionPtr & database_tran
 {
     throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
         "The table {} was empty when the RESTORE has begun, but now it has rows that this RESTORE has not written. Another RESTORE or an INSERT "
-        "has added them, for example a materialized view that reads from Kafka. Nothing of this table was restored by this RESTORE. With the "
-        "setting `allow_non_empty_tables` = 1 the rows of the backup are added to them, a second time if they came from another RESTORE",
+        "has added them, for example a materialized view that reads from Kafka. Nothing of this table was restored by this RESTORE. "
+        "Only a table that existed before the RESTORE can accept additional rows with `allow_non_empty_tables` = 1",
         table_id.getNameForLogs());
 }
 
@@ -2003,10 +2003,11 @@ void StorageSharedMergeTree::restoreDataFromBackup(
     PartitionStatement statement(*this, context);
     const auto joined = session->getJoined();
     updater->waitForHead(joined, [&] { statement.checkCancelled(); });
+    const bool existed_before = restorer.getTableOfData(*this, data_path_in_backup).existed_before;
     if (!updater->getSnapshot().parts.empty())
     {
         /// The path was written by hand and belongs to a living table. The rows can be the ones of the backup.
-        if (!restorer.getTableOfData(*this, data_path_in_backup).existed_before)
+        if (!existed_before)
             throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
                 "The RESTORE has created the table {}, but there is data at its path {} in Keeper already, so this is a replica of another table. "
                 "Restore under another path", getStorageID().getNameForLogs(), zookeeper_info.path);
@@ -2044,9 +2045,10 @@ void StorageSharedMergeTree::restoreDataFromBackup(
     if (has_mutations)
         checkMutationsInBackup(*backup, joinBackupPath(data_path_in_backup, mutations_name), selected, getStorageID());
 
+    /// Another replica can add the rows of the backup after the check above. Enforce the same condition in the first commit.
     const auto parts = std::make_shared<PartsOfRestore>(
         std::static_pointer_cast<StorageSharedMergeTree>(shared_from_this()), backup, context, joined, metadata_snapshot, definition,
-        /*needs_empty_table=*/ !restorer.isNonEmptyTableAllowed(), selected.size());
+        /*needs_empty_table=*/ !existed_before || !restorer.isNonEmptyTableAllowed(), selected.size());
     for (const auto & [info, path] : selected)
         restorer.addDataRestoreTask([parts, info, path, current_component = Coordination::getCurrentComponent()]
         {
