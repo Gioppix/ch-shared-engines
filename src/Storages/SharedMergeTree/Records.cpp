@@ -3,6 +3,9 @@
 #include <Common/quoteString.h>
 #include <IO/Deflate/Checksums.h>
 
+#include <algorithm>
+#include <array>
+#include <charconv>
 #include <limits>
 
 
@@ -80,6 +83,42 @@ String AttemptID::blobKey(std::string_view incarnation, UInt64 shards, UInt64 nu
     auto uid = toString();
     auto shard = Deflate::crc32(0, uid.data(), uid.size()) % shards;
     return fmt::format("{:02x}/{}/{}/{}{}/{}", shard, incarnation, epoch, kind, counter, number_);
+}
+
+std::optional<AttemptID> AttemptID::tryParseBlobKey(std::string_view key, std::string_view incarnation, UInt64 shards)
+{
+    auto rest = key;
+    std::array<std::string_view, 5> components;
+    for (auto & component : components)
+    {
+        const auto end = std::min(rest.find('/'), rest.size());
+        component = rest.substr(0, end);
+        rest.remove_prefix(std::min(end + 1, rest.size()));
+    }
+    const auto epoch_text = components[2];
+    const auto kind_and_counter = components[3];
+    if (epoch_text.size() != 32 || epoch_text.find_first_not_of("0123456789abcdef") != std::string_view::npos
+        || kind_and_counter.empty() || !std::string_view("iumc").contains(kind_and_counter.front()))
+        return {};
+
+    auto try_parse = [](std::string_view text) -> std::optional<UInt64>
+    {
+        UInt64 value = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (error != std::errc{} || end != text.data() + text.size())
+            return {};
+        return value;
+    };
+    const auto counter_value = try_parse(kind_and_counter.substr(1));
+    const auto number_value = try_parse(components[4]);
+    if (!counter_value || !number_value)
+        return {};
+
+    /// This also compares the shard and the incarnation, and refuses other spellings of a number and further components.
+    AttemptID result{String(epoch_text), kind_and_counter.front(), *counter_value};
+    if (result.blobKey(incarnation, shards, *number_value) != key)
+        return {};
+    return result;
 }
 
 template <> struct Codec<RootID>
@@ -357,8 +396,12 @@ template <> struct Codec<LastCleaning>
         io.optional("finished", r.finished);
         io.field("replica", r.replica);
         io.optional("error", r.error);
+        io.optional("swept", r.swept);
+        io.optional("sweep error", r.sweep_error);
         require(!r.replica.empty(), "replica");
-        require(!r.error || (!r.error->empty() && r.error->size() <= LastCleaning::max_error_size), "error");
+        for (const auto & error : {r.error, r.sweep_error})
+            require(!error || (!error->empty() && error->size() <= LastCleaning::max_error_size), "error");
+        require(r.swept || !r.sweep_error, "sweep error");
     }
 };
 

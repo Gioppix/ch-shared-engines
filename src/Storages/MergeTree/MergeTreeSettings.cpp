@@ -2186,8 +2186,9 @@ soon.
 )", 0, \
         {"27.1", 24 * 60 * 60, 24 * 60 * 60, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_deleted_objects_per_hour, 1000000, R"(
-The number of objects of merged and dropped parts that a replica of a
-`SharedMergeTree` table deletes from the object storage in one hour. When it is
+The number of objects of merged and dropped parts, and of objects that belong to
+no part, that a replica of a `SharedMergeTree` table deletes from the object
+storage in one hour. When it is
 reached, the rest has to wait. It slows down the damage that a defect can do.
 `0` means no limit.
 
@@ -2195,6 +2196,31 @@ If a table needs more than that all the time, its log in ClickHouse Keeper grows
 without end, so raise the setting for such a table.
 )", 0, \
         {"27.1", 1000000, 1000000, "New setting"}) \
+    DECLARE(Seconds, shared_merge_tree_sweep_period, 24 * 60 * 60, R"(
+For `SharedMergeTree` only. The time in seconds between two sweeps of a table.
+A sweep lists all objects of the table in the object storage and deletes the ones
+that belong to no part, for example those of a server that was killed during an
+insert. After the last write to a table, the sweeps go on for seven such periods
+and `shared_merge_tree_orphaned_objects_lifetime`, and then end. `0` means no
+sweeps. `SYSTEM START CLEANUP` begins a sweep at once. Without the name of a
+table it does so for all tables of the server at the same time, so name the
+tables if the object storage is under load.
+)", 0, \
+        {"27.1", 24 * 60 * 60, 24 * 60 * 60, "New setting"}) \
+    DECLARE(Seconds, shared_merge_tree_orphaned_objects_lifetime, 3 * 24 * 60 * 60, R"(
+For `SharedMergeTree` only. A sweep leaves objects that belong to no part alone
+until they are that old, in seconds. What may be deleted does not depend on it.
+It only gives time to notice a mistake.
+)", 0, \
+        {"27.1", 3 * 24 * 60 * 60, 3 * 24 * 60 * 60, "New setting"}) \
+    DECLARE(UInt64, shared_merge_tree_max_orphaned_parts_in_sweep, 1000, R"(
+For `SharedMergeTree` only. A sweep that finds the objects of more parts than
+that which belong to nobody deletes none of them and reports an error, because
+there should be only a few. There can be more after the deletion of objects was
+switched off for a long time. Raise the setting after you have looked at them.
+`0` means no limit.
+)", 0, \
+        {"27.1", 1000, 1000, "New setting"}) \
     DECLARE(Bool, shared_merge_tree_use_zookeeper_connection_pool, false, R"(
 If enabled, SharedMergeTree uses one of server-level pooled ZooKeeper sessions.
 )", 0, \
