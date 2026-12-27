@@ -98,6 +98,8 @@ public:
 
     /// Whether `part` has a calculated rows TTL that has expired at `time` for all its rows.
     static bool isRowsTTLExpired(const IMergeTreeDataPart & part, time_t time);
+    /// Whether a merge of the type `TTLDrop` drops all rows of its sources, so that it does not have to read them.
+    static bool dropsAllRowsByTTL(const FutureMergedMutatedPart & future_part, const StorageInMemoryMetadata & metadata, time_t time);
 
     MergeTask(
         FutureMergedMutatedPartPtr future_part_,
@@ -157,6 +159,8 @@ public:
         }
 
     MergeTreeData::MutableDataPartPtr takeResultPart() { return std::exchange(global_ctx->result_part, nullptr); }
+    /// Known after the first step.
+    bool keepsAllRows() const { return global_ctx->rows_reduction == RowsReduction::None; }
 
     MergeTreeData::MutableDataPartPtr getUnfinishedPart()
     {

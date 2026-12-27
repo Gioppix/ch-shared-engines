@@ -44,7 +44,6 @@ namespace ErrorCodes
 namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsInt64 merge_with_ttl_timeout;
-    extern const MergeTreeSettingsBool persist_ttl_merge_times;
     extern const MergeTreeSettingsBool min_age_to_force_merge_on_partition_only;
     extern const MergeTreeSettingsUInt64 min_age_to_force_merge_seconds;
     extern const MergeTreeSettingsBool enable_max_bytes_limit_for_min_age_to_force_merge;
@@ -186,6 +185,7 @@ std::optional<time_t> getTTLMergeTime(const PartitionIdToTTLs & times, const Str
 
 void MergeTreeDataMergerMutator::updateTTLMergeTimes(const MergeSelectorChoices & choices, const MergeTreeSettingsPtr & settings, time_t current_time)
 {
+    std::lock_guard lock(ttl_merge_times_mutex);
     for (const auto & choice : choices)
     {
         chassert(!choice.range.empty());
@@ -233,6 +233,7 @@ void MergeTreeDataMergerMutator::updateTTLMergeTimes(const MergeSelectorChoices 
 
 void MergeTreeDataMergerMutator::rollbackTTLMergeTime(const String & partition_id, MergeType merge_type)
 {
+    std::lock_guard lock(ttl_merge_times_mutex);
     const auto restore = [&partition_id](PartitionIdToTTLs & times, std::unordered_map<String, TTLMergeTimeAdvance> & advances)
     {
         auto advance = advances.find(partition_id);
@@ -280,12 +281,13 @@ CollectedPartsRanges MergeTreeDataMergerMutator::collectRangesAndStatistics(
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::MergerMutatorsGetPartsForMergeElapsedMicroseconds);
     auto collected = parts_collector->grabAllPossibleRanges(metadata_snapshot, storage_policy, current_time, partitions_hint, series_log);
 
+    std::lock_guard lock(ttl_merge_times_mutex);
     applyInMemoryTTLMergeTimes(
         collected.partitions_stats,
         delete_ttl_merge_times_by_partition,
         group_by_ttl_merge_times_by_partition,
         recompress_ttl_merge_times_by_partition,
-        /*use_stored_times=*/settings[MergeTreeSetting::persist_ttl_merge_times]);
+        /*use_stored_times=*/data.persistsTTLMergeTimes(settings));
 
     return collected;
 }
