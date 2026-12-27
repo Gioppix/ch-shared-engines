@@ -583,7 +583,7 @@ namespace ErrorCodes
     extern const int MEMORY_LIMIT_EXCEEDED;
 }
 
-static String getPartNameFromAST(const ASTPtr & partition)
+String MergeTreeData::getPartNameFromAST(const ASTPtr & partition)
 {
     const auto * literal = partition->as<ASTLiteral>();
     if (!literal)
@@ -6025,13 +6025,18 @@ private:
 
 }
 
+scope_guard MergeTreeData::claimTemporaryDataDirectory(const DiskPtr & disk, const String & directory) const
+{
+    return claimTemporaryPartDirectory(disk, directory, /*may_have_leftover=*/ false);
+}
+
 TemporaryDataOnDiskScopePtr MergeTreeData::createPartDiskTemporaryDataScope(const DiskPtr & disk, const TemporaryDataOnDiskSettings & settings) const
 {
     /// The `tmp_` prefix lets the cleanup of old temporary directories remove the directory left by a crash, and the
     /// postfix keeps the replicas sharing the table's directory apart.
     String postfix = getPostfixForTempPartName();
     String name = "tmp_data_" + (postfix.empty() ? "" : postfix + "_") + toString(UUIDHelpers::generateV4());
-    auto claim = claimTemporaryPartDirectory(disk, name, /*may_have_leftover=*/ false);
+    auto claim = claimTemporaryDataDirectory(disk, name);
 
     String directory = pathToGenericString(fs::path(relative_data_path) / name);
     disk->createDirectories(directory);
@@ -6960,7 +6965,8 @@ void MergeTreeData::dropAllData()
     resetColumnSizes();
     unregisterFromMergeSelection(settings_ptr);
 
-    auto detached_parts = getDetachedParts();
+    /// Only the directories of this server. An engine that keeps its detached parts elsewhere decides itself about them.
+    auto detached_parts = MergeTreeData::getDetachedParts();
     for (const auto & part : detached_parts)
     {
         bool is_zero_copy = supportsReplication() && part.disk->supportZeroCopyReplication()
@@ -16188,6 +16194,11 @@ MergeTreeData & MergeTreeData::checkStructureAndGetMergeTreeData(
     if (src_data->hasLeaderElection())
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
             "REPLACE/ATTACH PARTITION FROM a source table with `leader_election` is not supported");
+
+    /// Its disk accepts only files of new parts of that table, and only the parts that this server has opened would be found.
+    if (src_data->isSharedStorage())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "REPLACE/ATTACH PARTITION FROM a table with the engine {} is not supported yet. Use INSERT ... SELECT", src_data->getName());
 
     if (my_snapshot->getColumns().getAllPhysical().sizeOfDifference(src_snapshot->getColumns().getAllPhysical()))
         throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS, "Tables have different structure");

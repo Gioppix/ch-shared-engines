@@ -13,7 +13,6 @@
 namespace DB::ErrorCodes
 {
     extern const int CORRUPTED_DATA;
-    extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
 }
 
@@ -975,15 +974,69 @@ TEST_F(SharedMergeTreeCleaningTest, DropDuringBegin)
     EXPECT_TRUE(getList().empty());
 }
 
-TEST_F(SharedMergeTreeCleaningTest, PartWithDependenciesIsRefused)
+TEST_F(SharedMergeTreeCleaningTest, OwnerGoesAfterTheLastPartThatUsesIt)
 {
-    auto a = insert(1);
-    const auto b = insert(2);
-    a.deps.push_back({AttemptID{String(32, 'e'), 'i', 1}.toString(), marker.incarnation, 1, 100});
-    merge({a, b}, "all_1_2_1");
-    insert(3);
-    setPositions(4);
-    EXPECT_EQ(errorOf([&] { find(); }), ErrorCodes::SUPPORT_IS_DISABLED);
+    /// Like two mutations one after the other: the second part uses the object of the first one, and so does the third.
+    const auto a = insert(1);
+    auto b = insert(2);
+    b.deps.push_back({a.uid, marker.incarnation, a.own_blobs, a.own_bytes});
+    const auto last = AttemptID{String(32, 'e'), 'm', 1}.toString();
+    addReference(a, b.uid);
+    addReference(a, last);
+    merge({a}, "all_1_1_1");
+    merge({b}, "all_2_2_1");
+    insert(5);
+    setPositions(5);
+
+    auto clean_all = [&]
+    {
+        size_t count = 0;
+        /// Unlike `find`, it does not forget what was seen before.
+        const auto found = table.findGarbage(*zk, first.joined, 1000, holding);
+        for (const auto & garbage : found.garbage)
+        {
+            const auto cleaning = begin(garbage);
+            EXPECT_TRUE(cleaning && finish(*cleaning));
+            ++count;
+        }
+        return count;
+    };
+    EXPECT_EQ(clean_all(), 2);
+    EXPECT_TRUE(zk->exists(table.retiredPath(a.uid)));
+    EXPECT_EQ(zk->getChildren(table.referencesPath(a.uid)), Strings{last});
+    /// It is remembered and not read again, and waiting for it does not keep the cleaner busy.
+    EXPECT_EQ(clean_all(), 0);
+    EXPECT_TRUE(holding.referenced.contains(a.uid));
+
+    zk->remove(table.referencePath(a.uid, last));
+    EXPECT_EQ(clean_all(), 0);
+    holding.referenced.erase(a.uid);
+    EXPECT_EQ(clean_all(), 1);
+    EXPECT_FALSE(zk->exists(table.retiredPath(a.uid)));
+    EXPECT_FALSE(zk->exists(table.referencesPath(a.uid)));
+    EXPECT_TRUE(getList().empty());
+}
+
+TEST_F(SharedMergeTreeCleaningTest, MissingReferenceStopsCleaning)
+{
+    const auto a = insert(1);
+    auto b = insert(2);
+    b.deps.push_back({a.uid, marker.incarnation, a.own_blobs, a.own_bytes});
+    const auto sequence = merge({b}, "all_2_2_1");
+    insert(4);
+    setPositions(sequence + 1);
+
+    /// Somebody could have deleted the object of the first part while the second one was in use.
+    EXPECT_EQ(errorOf([&] { begin(find().garbage.at(0)); }), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_TRUE(getList().empty());
+
+    /// It is not damage if another cleaner has finished the entry meanwhile.
+    addReference(a, b.uid);
+    const auto garbage = find().garbage.at(0);
+    const auto other = begin(garbage);
+    ASSERT_TRUE(other && finish(*other));
+    EXPECT_FALSE(zk->exists(table.referencePath(a.uid, b.uid)));
+    EXPECT_FALSE(begin(garbage));
 }
 
 TEST_F(SharedMergeTreeCleaningTest, RemoveEmptyEntries)

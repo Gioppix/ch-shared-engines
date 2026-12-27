@@ -196,6 +196,14 @@ struct DetachedPartInfo : public MergeTreePartInfo
     /// because their on-disk name is not a parsable part name.
     bool has_try_suffix{};
 
+    /// Set by an engine whose detached parts have no directories. Otherwise both are read from the directory.
+    struct Record
+    {
+        UInt64 bytes_on_disk = 0;
+        time_t modification_time = 0;
+    };
+    std::optional<Record> record{};
+
     static constexpr auto DETACH_REASONS = std::to_array<std::string_view>({
         "broken",
         "unexpected",

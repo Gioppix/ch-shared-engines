@@ -1,0 +1,10 @@
+-- the attached part uses the object of the old one
+1	10	45
+2	10	45
+3	2	3
+-- r2 releases it and is lost
+1
+-- r1 deletes the object
+0
+2	10	45
+3	2	3

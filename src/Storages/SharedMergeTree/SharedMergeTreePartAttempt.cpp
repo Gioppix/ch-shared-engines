@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 
+#include <Core/SettingsEnums.h>
 #include <DataTypes/IDataType.h>
 #include <DataTypes/Serializations/ISerialization.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
@@ -161,7 +162,7 @@ String getFileContents(const IMergeTreeDataPart & part, const String & name, con
         }
     }
 
-    /// With `part_minmax_index_columns = 'with_block_number_offset'`, the index in memory is corrected after it was written.
+    /// The value in memory can be written in another way than the one in the file.
     String contents;
     auto in = part.getDataPartStorage().readFile(name, getReadSettings(), std::nullopt);
     readStringUntilEOF(contents, *in);
@@ -183,7 +184,9 @@ void fillPartition(const IMergeTreeDataPart & part, PartRecord & record)
 
     const auto index = part.getMinMaxIndex();
     size_t i = 0;
-    for (const auto & [column, type] : MergeTreeData::getMinMaxColumns(*metadata, part.storage.getSettings()))
+    /// Without `_block_number` and `_block_offset`. They change if the part gets another block number, and the files keep the old ones.
+    for (const auto & [column, type] : MergeTreeData::getMinMaxColumns(
+        *metadata, part.storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY))
     {
         String name = "minmax_" + escapeForFileName(column) + ".idx";
         if (!part.checksums.has(name))
@@ -247,10 +250,11 @@ bool SharedMergeTreePartDirectories::tryAdd(const String & directory, const Writ
     return writers.emplace(directory, writer).second;
 }
 
-void SharedMergeTreePartDirectories::remove(const String & directory)
+void SharedMergeTreePartDirectories::remove(const String & directory, const WriterPtr & writer)
 {
     std::lock_guard lock(mutex);
-    writers.erase(directory);
+    if (auto it = writers.find(directory); it != writers.end() && it->second == writer)
+        writers.erase(it);
 }
 
 VectorWithMemoryTracking<String> SharedMergeTreePartDirectories::getKeys(const Writer & writer) const
@@ -267,11 +271,10 @@ std::unique_ptr<SharedMergeTreePartAttempt> SharedMergeTreePartAttempt::tryStart
     if (!directories->tryAdd(directory, writer))
         return nullptr;
 
-    scope_guard remove_directory([&] { directories->remove(directory); });
-    std::unique_ptr<SharedMergeTreePartAttempt> res(new SharedMergeTreePartAttempt(
-        directories, std::move(disk), std::move(joined), kind, directory, std::move(on_discard), std::move(log), std::move(writer)));
-    remove_directory.release();
-    return res;
+    /// If the entry stayed, this server could not merge the same parts again. So the guard allocates nothing, and `writer` is copied below.
+    SCOPE_FAIL({ directories->remove(directory, writer); });
+    return std::unique_ptr<SharedMergeTreePartAttempt>(new SharedMergeTreePartAttempt(
+        directories, std::move(disk), std::move(joined), kind, directory, std::move(on_discard), std::move(log), writer));
 }
 
 SharedMergeTreePartAttempt::SharedMergeTreePartAttempt(
@@ -308,7 +311,7 @@ SharedMergeTreePartAttempt::~SharedMergeTreePartAttempt()
     if (state == State::Writing)
         discard();
     /// If the outcome of the commit stayed unknown, only the objects are kept.
-    directories->remove(writing_directory);
+    directories->remove(writing_directory, writer);
 }
 
 PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
@@ -369,6 +372,12 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
 
     if (is_packed)
     {
+        const auto invalidated = std::ranges::find(manifest.files, IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, &File::path);
+        if (invalidated != manifest.files.end())
+        {
+            record.invalidated_columns = std::move(invalidated->data);
+            manifest.files.erase(invalidated);
+        }
         if (!manifest.files.empty())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The file {} of the new packed part {} has no object", manifest.files.front().path, part.name);
         /// If Keeper is lost before the state of the table contains the insert, the keys alone do not tell which object is which
@@ -380,6 +389,41 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
     }
     else
         small_files = writeManifest(manifest, record);
+    return record;
+}
+
+PartRecord SharedMergeTreePartAttempt::makeClone(const PartRecord & source) const
+{
+    PartRecord record = source;
+    record.uid = id_string;
+    record.created = time(nullptr);
+    if (source.own_blobs)
+        record.deps.push_back({source.uid, writer->incarnation, source.own_blobs, source.own_bytes});
+    record.own_blobs = 0;
+    record.own_bytes = 0;
+    return record;
+}
+
+PartRecord SharedMergeTreePartAttempt::makeAttached(const PartRecord & source, const String & name, Manifest manifest)
+{
+    auto record = makeClone(source);
+    record.name = name;
+
+    WriteBufferFromOwnString invalidated;
+    IMergeTreeDataPart::writeInvalidatedSystemColumns(invalidated, IMergeTreeDataPart::getSystemColumnsToInvalidate(
+        MergeTreePartInfo::fromPartName(name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING)));
+    if (!record.manifest)
+    {
+        record.invalidated_columns = invalidated.str();
+        return record;
+    }
+
+    manifest.uid = id_string;
+    std::erase_if(manifest.files, [](const auto & file) { return file.path == IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME; });
+    manifest.files.push_back({IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, invalidated.str()});
+    std::ranges::sort(manifest.files, {}, &File::path);
+    record.removeUnusedOwners(manifest);
+    writeManifest(manifest, record);
     return record;
 }
 
@@ -454,7 +498,7 @@ void SharedMergeTreePartAttempt::setCommitted()
             tryLogCurrentException(log, "Cannot delete the objects of an empty merged part");
         }
     }
-    directories->remove(writing_directory);
+    directories->remove(writing_directory, writer);
     joined->attempts->commit(writer->id.kind, writer->id.counter);
 }
 
@@ -477,7 +521,7 @@ void SharedMergeTreePartAttempt::discard() noexcept
     try
     {
         LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
-        directories->remove(writing_directory);
+        directories->remove(writing_directory, writer);
         joined->attempts->discard(writer->id.kind, writer->id.counter);
         on_discard();
         deleteObjects();
