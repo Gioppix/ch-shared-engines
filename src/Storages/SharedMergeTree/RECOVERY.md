@@ -12,7 +12,7 @@ Keeper with three nodes survives the loss of one. This document is about losing 
 |---|---|
 | Inserts up to the recovery position | back, automatically |
 | Inserts acknowledged after it, normally those of about the last 30 s | the blobs are found and offered as detached parts. The operator decides |
-| `DROP`, `TRUNCATE`, `DETACH`, `ATTACH`, `RESTORE`, `REPLACE`, `ALTER`, mutations, lightweight updates and deletes, `DROP TABLE` | an acknowledged statement is never undone |
+| `DROP`, `TRUNCATE`, `DETACH`, `ATTACH`, `RESTORE`, `REPLACE`, `ALTER`, mutations, `KILL MUTATION`, lightweight updates and deletes, `DROP TABLE` | an acknowledged statement is never undone |
 | `MOVE PARTITION TO TABLE` | the same, and it happens in both tables or in neither |
 | Merges and mutations of single parts after the position | run again, their sources are still there. With a function that is not deterministic, a repeated mutation can give another result than queries saw before |
 

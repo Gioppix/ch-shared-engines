@@ -369,9 +369,14 @@ void StorageSharedMergeTree::alterSchema(
         table_lock_holder.unlock();
         ddl_guard.reset();
         if (!entry)
+        {
+            /// An earlier statement can have done everything without being confirmed.
+            waitForRecovery(updater->getPosition());
             return;
+        }
 
         updater->waitForEntry(*entry, check_cancelled);
+        waitForRecovery(*entry);
         const auto alter_sync = query_settings[Setting::alter_sync].value;
         if (alter_sync)
         {
@@ -430,7 +435,7 @@ Int64 StorageSharedMergeTree::commitAlter(
 
         auto finish = [&](Int64 sequence)
         {
-            updater->acknowledge(sequence, entry.id);
+            updater->acknowledge(sequence, entry.id, SharedMergeTreePartsUpdater::Durability::Keeper);
             LOG_INFO(log, "Altered the table to the metadata version {} with the log entry {}", schema.version, sequence);
             return sequence;
         };
@@ -447,6 +452,8 @@ Int64 StorageSharedMergeTree::commitAlter(
                 LOG_DEBUG(log, "There is a new mutation, checking the ALTER again");
                 continue;
             }
+            if (refused->reason == SharedMergeTreeKeeper::Refused::Reason::Replaced)
+                recovery->throwReplaced();
             if (refused->reason == SharedMergeTreeKeeper::Refused::Reason::Epoch)
             {
                 updater->handleClosedEpoch(*joined);

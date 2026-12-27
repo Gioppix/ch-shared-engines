@@ -638,6 +638,7 @@ class AuditTest(unittest.TestCase):
     recovery_off = "generation: 0\nstate: off\nposition: 0\n"
 
     def setUp(self):
+        self.metadata_version = 2
         self.nodes = {
             "/root/id": f"root id: {EPOCH}\n",
             f"/root/tables/{INC}": IDENTITY + "T: /t\nobject storage: s3\nendpoint: test\nbucket: b\nprefix: \n",
@@ -694,6 +695,7 @@ class AuditTest(unittest.TestCase):
             ctime=(now.timestamp() - age) * 1000,
             ephemeralOwner=0,
         )
+        metadata = SimpleNamespace(**(vars(stat) | {"version": self.metadata_version}))
         ephemeral = SimpleNamespace(**(vars(stat) | {"ephemeralOwner": 1234}))
         later = SimpleNamespace(**(vars(stat) | {"czxid": 2, "mzxid": 2}))
 
@@ -725,6 +727,8 @@ class AuditTest(unittest.TestCase):
                 return SimpleNamespace(**(vars(stat) | {"czxid": 0, "mzxid": 0}))
             if path in (f"/t/epochs/{EPOCH}", f"/t/epochs/{EPOCH}/alive", f"/t/epochs/{EPOCH}/position"):
                 return SimpleNamespace(**(vars(stat) | {"czxid": 0, "mzxid": 0}))
+            if path == "/t/metadata":
+                return metadata
             return later if path == late_join else stat
 
         def get(path):
@@ -2494,6 +2498,7 @@ class AuditTest(unittest.TestCase):
         part = part.replace(HASH, siphash128(archive[:1]))
         entry = self.nodes["/t/log/log-0000000001"].replace(PART, part)
         first = f"first-0000000001-{0:020d}-{'7' * 32}"
+        self.metadata_version = 0
         self.nodes |= {
             "/t/format": "layout version: 1\nfeature: recovery\n",
             "/t/recovery": f"generation: 1\nstate: on\nposition: 0\nid: {CREATOR}-f0\n",
@@ -2895,6 +2900,84 @@ class AuditTest(unittest.TestCase):
                 with self.subTest(size=len(changed)), patch.dict(self.objects, {path: changed}):
                     with self.assertRaises(ValueError):
                         self.audit()
+
+    def test_recovery_of_mutations(self):
+        """Entry 4 is a mutation, 5 an `ALTER` with another one, and 6 removes the first one."""
+        self.write_deltas()
+        log = "/t/log/log-000000000"
+        last_id = UID.replace("-i0", "-i1")
+        schema = SCHEMA.decode().replace("\n", "\\n")
+        entries = {
+            4: ("mutation", "mutation: 0000000000\tcommands: DELETE\\n\n"),
+            5: (
+                "alter",
+                f"metadata: {schema}\ncolumns: a UInt32\nmetadata version: 1\nmutation: 0000000001\tcommands: ALTER\\n\n",
+            ),
+            6: ("forget mutation", "forget mutation: 0000000000\n"),
+        }
+        for seq, (kind, text) in entries.items():
+            self.nodes[f"{log}{seq}"] = (
+                f"type: {kind}\nepoch: {EPOCH}\nid: {EPOCH}-f{seq}\nresolved: 2\t0\t0\t0\nreplica: r\ncreated: 2\n{text}"
+            )
+        self.nodes |= {
+            "/t/columns": b"a UInt32",
+            "/t/mutations": "next: 2\naltered: 1\n",
+            "/t/mutations/0000000001": b"commands: ALTER\n",
+            f"/t/epochs/{EPOCH}/position": "writes: 1\napplied: 6\nresolved: 2\t0\t0\t0\n",
+            "/t/recovery": f"generation: 1\nstate: on\nposition: 6\nid: {EPOCH}-f6\n",
+        }
+        self.metadata_version = 1
+        self.put_delta(last_id, {seq: encode(self.nodes[f"{log}{seq}"]) for seq in entries})
+        self.assertEqual(self.audit(), (0, ""))
+
+        for nodes, message in (
+            ({"/t/mutations": "next: 3\naltered: 1\n"}, "other next of"),
+            ({"/t/mutations": "next: 2\n"}, "other altered of"),
+            ({"/t/mutations/0000000001": b"commands: DELETE\n"}, "other mutations of"),
+            ({"/t/mutations/0000000000": b"commands: DELETE\n"}, "other mutations of"),
+            ({"/t/columns": b"a UInt64"}, "other columns of"),
+        ):
+            with self.subTest(nodes=nodes), patch.dict(self.nodes, nodes):
+                self.assertIn(f"{message} {INC} in Keeper than in the chain", self.audit()[1])
+        with patch.dict(self.nodes):
+            self.nodes.pop("/t/mutations/0000000001")
+            self.assertIn("other mutations of", self.audit()[1])
+        with patch.object(self, "metadata_version", 2):
+            self.assertIn("other metadata version of", self.audit()[1])
+
+        # The same from a base instead of the entries.
+        part = self.nodes["/t/parts/p_2_2_1"].removeprefix("format version: 1\n")
+        before = "metadata version: 0", "columns: a UInt64", "next: 0\n"
+        after = "metadata version: 1", "columns: a UInt32", "next: 2\naltered: 1\nmutation: 0000000001\tcommands: ALTER\\n\n"
+
+        def change(text):
+            for old, new in zip(before, after, strict=True):
+                self.assertIn(old, text)
+                text = text.replace(old, new)
+            return text
+
+        with patch.dict(self.objects):
+            self.put_base(6, f"{EPOCH}-f6", [("part", part)], change=change)
+            self.assertEqual(self.audit(), (0, ""))
+        for old, new, message in (
+            ("next: 2", "next: 3", "other next of"),
+            ("altered: 1\n", "", "other altered of"),
+            ("commands: ALTER", "commands: DELETE", "other mutations of"),
+            ("metadata version: 1", "metadata version: 2", "other metadata version of"),
+        ):
+            with self.subTest(message=message), patch.dict(self.objects):
+                self.put_base(6, f"{EPOCH}-f6", [("part", part)], change=lambda text: change(text).replace(old, new))
+                self.assertIn(message, self.audit()[1])
+        # A base that does not know the mutation that a later entry removes.
+        with patch.dict(self.objects):
+            self.put_base(3, last_id, [("part", part)])
+            self.assertEqual(self.audit(), (0, ""))
+            path = next(path for path in self.objects if "/delta-" in path and path.endswith("3"))
+            with patch.dict(self.nodes):
+                self.nodes[f"{log}6"] = self.nodes[f"{log}6"].replace("0000000000", "0000000007")
+                self.objects.pop(path)
+                self.put_delta(last_id, {seq: encode(self.nodes[f"{log}{seq}"]) for seq in entries})
+                self.assertIn("entry 6 removes the mutation 0000000007", self.audit()[1])
 
     def test_recovery_of_dropped_tables(self):
         """What the chain says about a dropped table has to be the whole table, and its blobs have to be there."""
