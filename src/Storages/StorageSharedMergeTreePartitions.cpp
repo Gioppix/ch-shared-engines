@@ -824,7 +824,8 @@ bool StorageSharedMergeTree::tryMovePartition(
     const auto & source_table = *source_joined->table;
     const auto check_cancelled = [&] { statement.checkCancelled(); };
     const PartitionStatement source_statement(source, query_context);
-    const auto metadata_version = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true)->getMetadataVersion();
+    const auto metadata_snapshot = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    const auto metadata_version = metadata_snapshot->getMetadataVersion();
 
     /// The parts below this block number, opened, in the order of their blocks. As long as they are held, nobody deletes their objects.
     auto get_parts = [&](Int64 end)
@@ -851,8 +852,8 @@ bool StorageSharedMergeTree::tryMovePartition(
         for (const auto & part : parts)
             data_parts.push_back(part.part);
         source.assertNoPatchesForParts(data_parts, /*patches=*/ {}, command);
-        source.assertNoUnappliedMetadataMutationsForParts(
-            data_parts, source.getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true), command);
+        const auto source_metadata_snapshot = source.getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+        source.assertNoUnappliedMetadataMutationsForParts(data_parts, source_metadata_snapshot, command);
         checkCanCopy(data_parts, command);
 
         bool has_copied = false;
@@ -958,8 +959,8 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
     const auto source_lock = source.lockForShare(query_context->getCurrentQueryId(), query_settings[Setting::lock_acquire_timeout]);
 
     const auto metadata_snapshot = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
-    checkStructureAndGetMergeTreeData(
-        source, source.getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true), metadata_snapshot);
+    const auto source_metadata_snapshot = source.getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    checkStructureAndGetMergeTreeData(source, source_metadata_snapshot, metadata_snapshot);
     if (zookeeper_info.zookeeper_name != source.zookeeper_info.zookeeper_name)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "Cannot move a partition between tables in different Keeper clusters ('{}' and '{}'), because it is one transaction",

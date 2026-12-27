@@ -951,6 +951,11 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::applyToHead(
     return getSnapshot(partition_ids);
 }
 
+void SharedMergeTreePartsUpdater::schedule()
+{
+    task->schedule();
+}
+
 void SharedMergeTreePartsUpdater::acknowledge(Int64 entry, const String & id)
 {
     {

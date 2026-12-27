@@ -2234,13 +2234,13 @@ std::optional<Int64> SharedMergeTreeKeeper::Commit::resolve(zkutil::ZooKeeper & 
 {
     const bool is_source_unknown = source && source->state == State::Unknown;
     if (state == State::Unknown)
-        sequence = resolveOwn(live_session);
+        resolved_sequence = resolveOwn(live_session);
     else if (!is_source_unknown)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "An unresolved SharedMergeTree commit is required");
     if (!is_source_unknown)
-        return sequence;
+        return resolved_sequence;
 
-    if (!sequence)
+    if (!resolved_sequence)
     {
         /// The multi needed the fence of this commit, which is gone for good.
         source->state = State::Rejected;
@@ -2260,11 +2260,11 @@ std::optional<Int64> SharedMergeTreeKeeper::Commit::resolve(zkutil::ZooKeeper & 
         LOG_INFO(getLogger("SharedMergeTreeKeeper"), "The move {} was committed, but its entry in the other table is gone: {}", id, e.message());
         source->state = State::Committed;
         source->floor.pin.reset();
-        return sequence;
+        return resolved_sequence;
     }
     if (!source_sequence)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "The move {} was committed only in one of its tables", id);
-    return sequence;
+    return resolved_sequence;
 }
 
 std::optional<Int64> SharedMergeTreeKeeper::Commit::resolveOwn(zkutil::ZooKeeper & live_session)

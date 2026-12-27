@@ -783,7 +783,7 @@ public:
         String id;
         Floor floor{-1, {}};
         /// Set by `resolve`.
-        std::optional<Int64> sequence;
+        std::optional<Int64> resolved_sequence;
         std::optional<Int64> source_sequence;
         /// Of a move, from `send` until the outcome is known.
         std::unique_ptr<Commit> source;
