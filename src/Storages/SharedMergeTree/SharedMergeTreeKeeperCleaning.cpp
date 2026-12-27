@@ -409,8 +409,8 @@ SharedMergeTreeKeeper::Orphans SharedMergeTreeKeeper::findOrphans(
     }
 
     /// After a drop, missing records would prove nothing.
-    const auto marker = keeper.tryGet(Strings{markerPath()});
-    checkMarkerRead(marker[0], markerPath(), joined.marker_czxid, tablePath());
+    auto last_reads = keeper.tryGet(Strings{markerPath()});
+    checkMarkerRead(last_reads[0], markerPath(), joined.marker_czxid, tablePath());
     return result;
 }
 
