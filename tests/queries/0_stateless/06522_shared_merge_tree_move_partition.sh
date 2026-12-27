@@ -147,6 +147,9 @@ for storage in packed full; do
     expect "NOT_IMPLEMENTED" "ALTER TABLE ${storage}_s1 MOVE PARTITION 2 TO DISK 'default'"
     sql "CREATE TABLE ${storage}_wrong (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path/wrong', '1') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
     expect "INCOMPATIBLE_COLUMNS" "ALTER TABLE ${storage}_s1 MOVE PARTITION 2 TO TABLE ${storage}_wrong"
+    sql "CREATE TABLE ${storage}_recoverable (p UInt8, k UInt64, v String, PROJECTION c (SELECT p, count() GROUP BY p)) ENGINE = SharedMergeTree('$path/recoverable', '1')
+        PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 30"
+    expect "NOT_IMPLEMENTED" "ALTER TABLE ${storage}_s1 MOVE PARTITION 2 TO TABLE ${storage}_recoverable"
     sql "ALTER TABLE ${storage}_s1 MOVE PARTITION 9 TO TABLE ${storage}_d1"
     sql "SELECT * FROM ${storage}_s2 WHERE p = 2"
 done

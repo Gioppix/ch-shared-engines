@@ -246,9 +246,13 @@ bool SharedMergeTreeSink::upload(NewPart & new_part)
     new_part.temp_part.reset();
     new_part.attempt.reset();
     /// The epoch is the one from the beginning of the upload. If it is closed before the commit, the commit is refused.
+    const auto joined = waitUntilJoined();
+    std::vector<std::pair<String, String>> extra_files;
+    if (joined->table->hasRecovery())
+        extra_files.emplace_back(InsertTokens::file_name, serializeRecord(InsertTokens{getTokens(new_part), {}}));
     new_part.temp_part = storage.writer.writeTempPart(
         new_part.block, metadata_snapshot, context, /*may_have_leftover=*/ true, /*defer_fsync=*/ false, /*txn=*/ nullptr,
-        [&](const String & directory) { new_part.attempt = storage.startPart(waitUntilJoined(), 'i', directory); });
+        [&](const String & directory) { new_part.attempt = storage.startPart(joined, 'i', directory); }, std::move(extra_files));
     return new_part.temp_part->part != nullptr;
 }
 

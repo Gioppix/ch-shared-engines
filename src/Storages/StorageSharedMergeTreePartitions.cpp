@@ -1059,6 +1059,13 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
         if (source_joined->table->getMarker().incarnation == joined->table->getMarker().incarnation)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "{} and {} are replicas of the same table",
                 source.getStorageID().getNameForLogs(), getStorageID().getNameForLogs());
+        /// The state of each table in the object storage goes on separately, so after a recovery the rows could be in none of them or in both.
+        /// The commit checks it again, but nothing has to be copied before that.
+        if (source_joined->table->hasRecovery() || joined->table->hasRecovery())
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                "Cannot move a partition from {} to {}, because one of them can be recovered from the object storage "
+                "(`shared_merge_tree_recovery_period_seconds`). Use `ATTACH PARTITION ... FROM` and `DROP PARTITION`",
+                source.getStorageID().getNameForLogs(), getStorageID().getNameForLogs());
 
         /// A part can only be committed under the epoch that has written it.
         if (!copies.empty() && copies.front().new_part.attempt->getJoined().epoch.epoch != joined->epoch.epoch)

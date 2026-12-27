@@ -44,7 +44,7 @@ private:
 class SharedMergeTreeKeeper
 {
 public:
-    SharedMergeTreeKeeper(SharedMergeTree::TableMarker marker_, SharedMergeTree::RegistryEntry registry_);
+    SharedMergeTreeKeeper(SharedMergeTree::TableMarker marker_, SharedMergeTree::RegistryEntry registry_, bool has_recovery_ = false);
 
     enum class OpenState
     {
@@ -121,6 +121,10 @@ public:
     /// object. Keeper could have lost a committed table after a lost reply.
     bool resolveCreate(zkutil::ZooKeeper & keeper, Creation & creation) const;
     String newEpoch(const zkutil::ZooKeeper & keeper, const UUID & random = UUIDHelpers::generateV4()) const;
+
+    /// For a table that was opened with the state `starting`, after its generation has got a first state in the object storage. Nobody
+    /// joins before. If somebody else was faster, nothing changes. Open the table again in both cases.
+    void setRecoveryOn(zkutil::ZooKeeper & keeper, const OpenResult & opened, Int64 position, const String & id) const;
 
     enum class JoinMode
     {
@@ -291,6 +295,9 @@ public:
         return registry;
     }
 
+    /// Whether the table has the feature `recovery`. It is the same for all epochs that can write.
+    bool hasRecovery() const { return has_recovery; }
+
     String metadataPath() const;
     String columnsPath() const;
     String partsPath() const;
@@ -305,6 +312,9 @@ public:
     String markerPath() const;
     String epochPath(const String & epoch) const;
     String tokenPath(const String & hash) const;
+    String recoveryPath() const;
+    /// Exists after the table was recovered in another Keeper. Then nothing may be committed or deleted here.
+    String replacedPath() const;
     String cleanerPath() const;
     String cleaningPath() const;
     String lastCleaningPath() const;
@@ -688,6 +698,8 @@ public:
             Token,
             /// Another statement has taken rows out of the partition. Call `readPartitions` again.
             Partition,
+            /// The table was recovered in another Keeper, and everything goes on there.
+            Replaced,
             Other,
         };
         Reason reason;
@@ -802,6 +814,7 @@ public:
             size_t first_output = 0;
             size_t first_partition = 0;
             size_t first_token = 0;
+            size_t replaced = 0;
             size_t log = 0;
         };
 
@@ -819,6 +832,7 @@ public:
         String incarnation;
         String root;
         UInt64 shards;
+        bool has_recovery;
         String epoch_path;
         Kind kind;
         String partition;
@@ -912,6 +926,7 @@ private:
         String registry_data;
         Int64 marker_czxid;
         Int32 format_version;
+        bool has_recovery;
         Coordination::RequestPtr checkMarker(const String & path) const;
     };
 
@@ -921,6 +936,8 @@ private:
         zkutil::ZooKeeper & keeper, const String & path, const String & root, const String & incarnation,
         bool dropping, const String & replica, OpenResult * result);
     TableState readTable(zkutil::ZooKeeper & keeper, bool dropping = false) const;
+    /// Part of every multi that commits, removes a record or prepares that. Not of `DROP TABLE`, and not of a join.
+    void checkNotReplaced(Coordination::Requests & ops) const;
     void checkCreation(const Creation & creation) const;
 
     struct LeaveResult
@@ -942,6 +959,7 @@ private:
     mutable UnorderedMapWithMemoryTracking<String, Int64> bases;
     SharedMergeTree::TableMarker marker;
     SharedMergeTree::RegistryEntry registry;
+    bool has_recovery;
 };
 
 struct SharedMergeTreeKeeper::OpenResult
@@ -961,6 +979,9 @@ struct SharedMergeTreeKeeper::OpenResult
     String metadata;
     String columns;
     Int32 metadata_version = 0;
+    Int64 marker_czxid = 0;
+    SharedMergeTree::Recovery recovery;
+    Int32 recovery_version = 0;
 };
 
 }
