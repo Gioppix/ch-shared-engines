@@ -437,16 +437,18 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
                 return cannot_select(PreformattedMessage::create("Another merge has merged the partition"));
 
             position = snapshot->position;
-            const auto & partition = candidates.predicate->getPartition(partition_id);
-            is_busy = std::ranges::any_of(snapshot->parts, [](const auto & part) { return !part.part; })
-                || std::ranges::any_of(partition.committing_blocks, [&](const auto & block) { return block.number <= first->max_block; })
-                || std::ranges::any_of(partition.jobs, [&](const auto & listed)
-                {
-                    return std::ranges::any_of(listed.job.inputs, [&](const auto & input)
+            /// A partition without any insert so far has nothing to wait for.
+            const auto * partition = candidates.predicate->tryGetPartition(partition_id);
+            is_busy = partition
+                && (std::ranges::any_of(snapshot->parts, [](const auto & part) { return !part.part; })
+                    || std::ranges::any_of(partition->committing_blocks, [&](const auto & block) { return block.number <= first->max_block; })
+                    || std::ranges::any_of(partition->jobs, [&](const auto & listed)
                     {
-                        return MergeTreePartInfo::fromPartName(input, format_version).min_block <= first->max_block;
-                    });
-                });
+                        return std::ranges::any_of(listed.job.inputs, [&](const auto & input)
+                        {
+                            return MergeTreePartInfo::fromPartName(input, format_version).min_block <= first->max_block;
+                        });
+                    }));
         }
 
         const auto collector = std::make_shared<SharedMergeTreePartsCollector>(
