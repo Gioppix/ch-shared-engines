@@ -35,6 +35,7 @@
 #include <Storages/StorageProxy.h>
 
 #include <Poco/Timestamp.h>
+#include <Common/FailPoint.h>
 #include <Common/OpenTelemetryTraceContext.h>
 #include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
@@ -94,6 +95,11 @@ namespace ErrorCodes
     extern const int TOO_MANY_SIMULTANEOUS_QUERIES;
     extern const int NO_ZOOKEEPER;
     extern const int UNKNOWN_FORMAT_VERSION;
+}
+
+namespace FailPoints
+{
+    extern const char ddl_worker_short_wait_for_durability[];
 }
 
 constexpr const char * TASK_PROCESSED_OUT_REASON = "Task has been already processed";
@@ -388,7 +394,8 @@ void DDLWorker::scheduleTasks(bool reinitialized)
                 chassert(task->was_executed);
                 /// Status must be written (but finished/ node may not exist if entry was deleted).
                 /// If someone is deleting entry concurrently, then /active status dir must not exist.
-                chassert(zookeeper->exists(task->getFinishedNodePath()) || !zookeeper->exists(zkutil::joinZooKeeperPath(task->entry_path, "active")));
+                chassert(!task->is_reported || zookeeper->exists(task->getFinishedNodePath())
+                    || !zookeeper->exists(zkutil::joinZooKeeperPath(task->entry_path, "active")));
                 ++task_it;
             }
             else if (task->was_executed)
@@ -663,6 +670,8 @@ bool DDLWorker::tryExecuteQuery(DDLTaskBase & task, const ZooKeeperPtr & zookeep
             /// but some queries does not support it, so we have to do it here.
             if (!txn->isExecuted())
                 txn->commit();
+            for (auto & op : txn->takeDeferredReport())
+                task.ops.push_back(std::move(op));
         }
     }
     catch (const DB::Exception & e)
@@ -809,12 +818,13 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
             LOG_DEBUG(log, "Executing query: {}", task.query_for_logging);
 
             StoragePtr storage;
+            auto table_id = StorageID::createEmpty();
             if (auto * query_with_table = dynamic_cast<ASTQueryWithTableAndOutput *>(task.query.get()); query_with_table)
             {
                 if (query_with_table->table)
                 {
                     /// It's not CREATE DATABASE
-                    auto table_id = context->tryResolveStorageID(*query_with_table, Context::ResolveOrdinary);
+                    table_id = context->tryResolveStorageID(*query_with_table, Context::ResolveOrdinary);
                     storage = DatabaseCatalog::instance().tryGetTable(table_id, context);
                 }
 
@@ -830,6 +840,12 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
                 storage.reset();
                 retriable = !tryExecuteQuery(task, zookeeper, internal_query);
             }
+            storage.reset();
+
+            /// If this replica has committed the task together with its report, nothing is left. Otherwise the engine has deferred the report,
+            /// or another replica has executed the task.
+            if (task.execution_status.code == 0 && !task.ops.empty() && dynamic_cast<DatabaseReplicatedTask *>(&task))
+                waitForDurability(task, table_id);
         }
         catch (const Coordination::Exception &)
         {
@@ -889,10 +905,39 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
     /// Active node was removed in multi ops
     active_node->setAlreadyRemoved();
 
-    task.createSyncedNodeIfNeed(zookeeper);
+    if (task.is_reported)
+        task.createSyncedNodeIfNeed(zookeeper);
     updateMaxDDLEntryID(task.entry_name);
     task.completely_processed = true;
     subsequent_errors_count = 0;
+}
+
+void DDLWorker::waitForDurability(DDLTaskBase & task, const StorageID & table_id)
+{
+    /// The default of `distributed_ddl_task_timeout`: after that, the client has given up.
+    UInt64 max_wait_ms = 180'000;
+    UInt64 min_wait_ms = 10'000;
+    fiu_do_on(FailPoints::ddl_worker_short_wait_for_durability, { max_wait_ms = min_wait_ms = 3'000; });
+    const UInt64 timeout_ms = std::max(min_wait_ms, max_wait_ms - std::min(max_wait_ms, task.waited_for_initial_query_ms));
+    try
+    {
+        DatabaseCatalog::instance().getTable(table_id, context)->waitForDurability(timeout_ms, [this]
+        {
+            if (stop_flag)
+                throw Exception(ErrorCodes::UNFINISHED, "Replication was stopped");
+        });
+    }
+    catch (Exception & e)
+    {
+        e.addMessage("The query was committed nevertheless, as the entry {} of the database", task.entry_name);
+        /// The worker takes the entry over, see `DatabaseReplicatedDDLWorker::initAndCheckTask`.
+        if (task.is_initial_query || stop_flag)
+            throw;
+        tryLogCurrentException(log, fmt::format("The entry {} is not reported as finished, because the change of the table {} is not safe yet",
+            task.entry_name, table_id.getNameForLogs()));
+        task.is_reported = false;
+        std::erase_if(task.ops, [&](const auto & op) { return op->getPath() == task.getFinishedNodePath(); });
+    }
 }
 
 

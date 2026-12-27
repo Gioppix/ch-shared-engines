@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-parallel, no-replicated-database
+# no-fasttest: needs S3
+# no-parallel: failpoints
+# no-replicated-database: creates its own database with this engine
+
+# Otherwise the output of a statement has log lines of the server.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+# A `Replicated` database reports a `TRUNCATE` of a table with recovery only when the object storage has its log entry. The operations of the
+# database that stop a second execution are committed before that, together with the entry.
+
+db="${CLICKHOUSE_DATABASE}_replicated"
+db_path="/test/$CLICKHOUSE_DATABASE/db"
+table_path="/clickhouse/tables/$CLICKHOUSE_DATABASE/s1/t"
+result="${CLICKHOUSE_TMP}/truncate_$CLICKHOUSE_DATABASE.txt"
+
+function sql()
+{
+    $CLICKHOUSE_CLIENT --distributed_ddl_output_mode none_only_active --insert_keeper_fault_injection_probability 0 --async_insert 0 \
+        --database_replicated_allow_replicated_engine_arguments 3 "${@:2}" -q "$1" 2>&1
+}
+
+function disable_failpoints()
+{
+    sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+    sql "SYSTEM DISABLE FAILPOINT ddl_worker_short_wait_for_durability"
+}
+trap disable_failpoints EXIT
+
+function wait_for()
+{
+    for _ in {1..600}; do
+        [[ $(sql "$1") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: $1"
+}
+
+function get_last_entry()
+{
+    sql "SELECT max(name) FROM system.zookeeper WHERE path = '$db_path/log'"
+}
+
+# Returns when it is committed.
+function start_truncate()
+{
+    local before
+    before=$(get_last_entry)
+    sql "TRUNCATE TABLE $db.t" --query_id "$1" > "$result" &
+    wait_for "SELECT max(name) != '$before' FROM system.zookeeper WHERE path = '$db_path/log'"
+    entry=$(get_last_entry)
+    wait_for "SELECT count() FROM system.zookeeper WHERE path = '$db_path/log/$entry' AND name = 'committed'"
+}
+
+function show_reports()
+{
+    sql "SELECT 'reported by', count() FROM system.zookeeper WHERE path = '$db_path/log/$entry/finished'"
+}
+
+function wait_for_report()
+{
+    wait_for "SELECT count() FROM system.zookeeper WHERE path = '$db_path/log/$entry/finished'"
+}
+
+# It is committed, too, and waits. A second execution of the `TRUNCATE` would remove this row.
+function insert_later()
+{
+    sql "INSERT INTO $db.t VALUES ($1)" > /dev/null &
+    wait_for "SELECT groupArray(k) = [$1] FROM $db.t"
+}
+
+function get_error()
+{
+    # The own error is the last one.
+    grep -oE "\([A-Z_]{8,}\)" "$result" | tail -n 1
+}
+
+sql "CREATE DATABASE $db ENGINE = Replicated('$db_path', 's1', 'r1')"
+sql "CREATE TABLE $db.t (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{shard}/t', '{replica}') ORDER BY k
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
+        shared_merge_tree_recovery_period_seconds = 10000"
+sql "CREATE TABLE $db.other (k UInt64) ENGINE = MergeTree ORDER BY k"
+
+echo "-- the report waits"
+sql "INSERT INTO $db.t VALUES (1)"
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
+start_truncate "${CLICKHOUSE_DATABASE}_1"
+insert_later 2
+show_reports
+sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+wait
+cat "$result"
+show_reports
+sql "SELECT k FROM $db.t"
+
+echo "-- the statement is killed before that. The worker of the database reports it"
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
+start_truncate "${CLICKHOUSE_DATABASE}_2"
+insert_later 3
+sql "KILL QUERY WHERE query_id = '${CLICKHOUSE_DATABASE}_2' SYNC FORMAT Null"
+wait_for "SELECT count() = 0 FROM system.processes WHERE query_id = '${CLICKHOUSE_DATABASE}_2'"
+get_error
+show_reports
+sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+wait
+wait_for_report
+show_reports
+sql "SELECT k FROM $db.t"
+
+echo "-- the database is stopped before that"
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
+start_truncate "${CLICKHOUSE_DATABASE}_3"
+insert_later 4
+sql "DETACH DATABASE $db"
+wait
+show_reports
+sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+sql "ATTACH DATABASE $db"
+wait_for_report
+show_reports
+wait_for "SELECT count() FROM $db.t"
+sql "SELECT k FROM $db.t"
+
+echo "-- it takes too long, so the entry is never reported, and the next ones get through"
+sql "SYSTEM ENABLE FAILPOINT ddl_worker_short_wait_for_durability"
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
+start_truncate "${CLICKHOUSE_DATABASE}_4"
+wait
+get_error
+grep -o -m1 "The query was committed nevertheless" "$result"
+sql "ALTER TABLE $db.other ADD COLUMN v UInt64"
+sql "DROP TABLE $db.t"
+sql "SELECT name FROM system.columns WHERE database = '$db' AND table = 'other' ORDER BY name"
+sql "SELECT name FROM system.tables WHERE database = '$db'"
+show_reports
+disable_failpoints
+# Dropping the last replica writes to the object storage, too.
+wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '/clickhouse/tables/$CLICKHOUSE_DATABASE/s1' AND name = 't'"
+
+sql "DROP DATABASE $db"
+rm "$result"

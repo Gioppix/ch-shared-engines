@@ -133,6 +133,10 @@ struct DDLTaskBase
     ExecutionStatus execution_status;
     bool was_executed = false;
 
+    /// Only for `DatabaseReplicated`, see `DDLWorker::waitForDurability`.
+    UInt64 waited_for_initial_query_ms = 0;
+    bool is_reported = true;
+
     std::atomic_bool completely_processed = false;
 
     DDLTaskBase(const String & name, const String & path) : entry_name(name), entry_path(path) {}
@@ -233,6 +237,9 @@ class ZooKeeperMetadataTransaction
     String task_path;
     String active_node_path;
     Coordination::Requests ops;
+    /// The operations at these paths report the query to others, see `moveOpsBeforeReportTo`.
+    Strings report_paths;
+    bool is_report_deferred = false;
 
     using FinalizerCallback = std::function<void()>;
     FinalizerCallback finalizer;
@@ -279,6 +286,8 @@ public:
         ops.emplace_back(op);
     }
 
+    void setReportPaths(Strings paths) { report_paths = std::move(paths); }
+
     /// Allow to run arbitrary code after executing transaction
     void addFinalizer(FinalizerCallback && callback)
     {
@@ -299,6 +308,14 @@ public:
         ops.clear();
         state = COMMITTED;
     }
+
+    /// For an engine whose commit is not yet as safe as it promises for a query that is reported as finished. It commits everything that
+    /// makes the query effective and stops a second execution. The rest stays here. `DDLWorker` calls `IStorage::waitForDurability` and
+    /// then sends it.
+    void moveOpsBeforeReportTo(Coordination::Requests & other_ops);
+
+    /// Empty if the report was sent together with everything else.
+    Coordination::Requests takeDeferredReport();
 
     void commit();
 

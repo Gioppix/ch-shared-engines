@@ -172,7 +172,10 @@ public:
         database_transaction = context->getZooKeeperMetadataTransaction();
         finishes_entry = finishes_entry_;
         if (database_transaction && !database_transaction->isExecuted())
+        {
             active_node_path = database_transaction->getActiveNodePath();
+            is_report_deferred = storage.hasRecovery();
+        }
     }
 
     /// `repeat` for a statement, which returns when the object storage has its entry, if the table can be recovered from it.
@@ -184,7 +187,12 @@ public:
         repeat(what, step, after_unknown_outcome);
         /// A statement that is repeated can find nothing to do, because the first one was committed. But that one was not confirmed, so the
         /// object storage may not have its entry yet. After the last commit, the statement has waited for that already.
-        if (!has_last_commit)
+        if (is_report_deferred)
+        {
+            if (finishes_entry)
+                storage.commitBeforeReport(database_transaction);
+        }
+        else if (!has_last_commit)
             storage.waitForRecovery(storage.updater->getPosition());
     }
 
@@ -422,7 +430,10 @@ private:
         if (!database_transaction || database_transaction->isExecuted())
             return;
         checkKeeperOfDatabase(database_transaction, joined);
-        database_transaction->moveOpsTo(database_ops);
+        if (is_report_deferred)
+            database_transaction->moveOpsBeforeReportTo(database_ops);
+        else
+            database_transaction->moveOpsTo(database_ops);
     }
 
     /// Takes the parts over, so that no caller can discard them after an exception: they are parts of the table now.
@@ -431,7 +442,8 @@ private:
         has_committed = true;
         for (const auto & new_part : new_parts)
             new_part.attempt->setCommitted();
-        storage.updater->acknowledge(sequence, id);
+        storage.updater->acknowledge(sequence, id, is_report_deferred
+            ? SharedMergeTreePartsUpdater::Durability::Keeper : SharedMergeTreePartsUpdater::Durability::ObjectStorage);
         fiu_do_on(FailPoints::smt_partition_fail_after_acknowledge,
         {
             throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure after the log entry {} was committed", sequence);
@@ -446,6 +458,9 @@ private:
 
     ZooKeeperMetadataTransactionPtr database_transaction;
     bool finishes_entry = false;
+    /// The worker of the database waits for the object storage, and then it reports the entry. The operations that stop a second execution
+    /// cannot wait for that, so they are in the last commit.
+    bool is_report_deferred = false;
     String active_node_path;
     Coordination::Requests database_ops;
 
@@ -555,6 +570,15 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
         statement.setDatabaseTransaction(query_context, /*finishes_entry=*/ id == partition_ids.back());
         statement.run(fmt::format("the {} of the partition {}", detach ? "detach" : "drop", id),
             [&](const JoinedPtr & joined) { return tryDropPartition(joined, id, detach, statement); });
+    }
+
+    if (partition_ids.empty())
+    {
+        const auto transaction = query_context->getZooKeeperMetadataTransaction();
+        commitBeforeReport(transaction);
+        /// See `PartitionStatement::run`.
+        if (!transaction)
+            waitForRecovery(updater->getPosition());
     }
 }
 

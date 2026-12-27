@@ -14,6 +14,7 @@
 #include <Storages/StorageMaterializedView.h>
 #include <Common/FailPoint.h>
 #include <Common/OpenTelemetryTraceContext.h>
+#include <Common/Stopwatch.h>
 #include <Common/saturatedDuration.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperPathUtils.h>
@@ -808,10 +809,28 @@ DDLTaskPtr DatabaseReplicatedDDLWorker::initAndCheckTask(const String & entry_na
         }
     }
 
-    if (!zookeeper->exists(zkutil::joinZooKeeperPath(entry_path, "committed")))
+    String committed_by;
+    if (!zookeeper->tryGet(zkutil::joinZooKeeperPath(entry_path, "committed"), committed_by))
     {
         out_reason = fmt::format("Entry {} hasn't been committed", entry_name);
         return {};
+    }
+
+    /// Some engines commit the initial query before they report it, see `ZooKeeperMetadataTransaction::moveOpsBeforeReportTo`. If it has
+    /// failed in between, for example because it was killed or because the server was restarted, this thread has to finish the entry.
+    if (!dry_run && committed_by == task->host_id_str && !zookeeper->exists(task->getFinishedNodePath()))
+    {
+        LOG_TRACE(log, "Waiting for the initial query to report the entry {}", entry_name);
+        Stopwatch watch;
+        {
+            std::unique_lock lock{mutex};
+            while (foreground_tasks && !stop_flag)
+                foreground_tasks_finished.wait_for(lock, std::chrono::seconds(1));
+        }
+        if (stop_flag)
+            throw Exception(ErrorCodes::UNFINISHED, "Replication was stopped");
+        task->waited_for_initial_query_ms = watch.elapsedMilliseconds();
+        task->is_initial_query = task->is_initial_query && zookeeper->exists(task->getFinishedNodePath());
     }
 
     if (task->is_initial_query)
