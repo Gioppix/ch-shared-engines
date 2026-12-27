@@ -352,8 +352,11 @@ def run(k, bucket, endpoint, proxy):
     finished = time.monotonic()
     changes.join()
     assert result.returncode == 0 and finished > quiet, (result.stdout, result.stderr)
-    # Keeper also changes the parent when a node is written.
-    assert result.stderr.startswith(f"audit starts again: changed node {t}/epochs/{epoch}"), result.stderr
+    # Keeper also changes the parent when a node is written. The reading itself can notice the change, too.
+    lines = result.stderr.splitlines()
+    starts = {f"audit starts again: changed node {path}" for path in (f"{t}/epochs/{epoch}", position)}
+    noticed = {line.replace("audit starts again", "not counted") for line in starts}
+    assert lines and lines[-1] in starts and starts | noticed >= set(lines), result.stderr
     print("changing table", result.returncode)
     delete(data)
     check("missing", 1, "missing blob")
