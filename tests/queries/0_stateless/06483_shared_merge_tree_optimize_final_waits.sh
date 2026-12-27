@@ -105,7 +105,8 @@ for i in 1 2; do
 done
 for partition in 4 5; do
     sql "INSERT INTO e1 SELECT $partition, number, '2100-01-01 00:00:00' FROM numbers(10)"
-    seconds=$([[ $partition == 4 ]] && echo 5 || echo 1000000)
+    seconds=5
+    [[ $partition == 5 ]] && seconds=1000000
     expires=$(sql "SELECT toUnixTimestamp(now() + $seconds)")
     sql "INSERT INTO e1 SELECT $partition, number, fromUnixTimestamp($expires) FROM numbers(5, 10)"
     sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
