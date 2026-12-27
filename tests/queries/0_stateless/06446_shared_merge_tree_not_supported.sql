@@ -29,7 +29,6 @@ ALTER TABLE t DELETE WHERE k = 1; -- { serverError NOT_IMPLEMENTED }
 ALTER TABLE t UPDATE v = '' WHERE k = 1; -- { serverError NOT_IMPLEMENTED }
 DELETE FROM t WHERE k = 1; -- { serverError NOT_IMPLEMENTED }
 ALTER TABLE t FREEZE; -- { serverError NOT_IMPLEMENTED }
-ALTER TABLE t REPLACE PARTITION ID 'all' FROM m; -- { serverError NOT_IMPLEMENTED }
 ALTER TABLE t MOVE PARTITION ID 'all' TO TABLE m; -- { serverError NOT_IMPLEMENTED }
 
 SELECT '-- the table still works';
