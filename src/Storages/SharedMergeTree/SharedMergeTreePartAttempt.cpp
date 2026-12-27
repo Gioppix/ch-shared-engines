@@ -44,6 +44,8 @@ namespace
 {
 
 constexpr auto partition_file = "partition.dat";
+/// For one log entry, whatever the setting allows for a part. An entry of an insert or a merge adds one part. Every replica reads it.
+constexpr UInt64 max_bytes_of_small_files_in_entry = 256 * 1024;
 
 bool isMetadataFile(std::string_view name)
 {
@@ -290,7 +292,7 @@ SharedMergeTreePartAttempt::~SharedMergeTreePartAttempt()
     directories->remove(writing_directory);
 }
 
-PartRecord SharedMergeTreePartAttempt::makeRecord(const IMergeTreeDataPart & part) const
+PartRecord SharedMergeTreePartAttempt::makeRecord(const IMergeTreeDataPart & part)
 {
     const bool is_packed = part.getDataPartStorage().getType() == MergeTreeDataPartStorageType::Packed;
 
@@ -349,9 +351,9 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(const IMergeTreeDataPart & par
     return record;
 }
 
-void SharedMergeTreePartAttempt::writeManifest(const Manifest & manifest, PartRecord & record) const
+void SharedMergeTreePartAttempt::writeManifest(const Manifest & manifest, PartRecord & record)
 {
-    const auto contents = serializeRecord(manifest);
+    auto contents = serializeRecord(manifest);
 
     /// The last object of the part.
     const auto key = directories->createKey(*writer);
@@ -369,20 +371,24 @@ void SharedMergeTreePartAttempt::writeManifest(const Manifest & manifest, PartRe
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while the manifest {} is written", key);
     });
     out->finalize();
+
+    if (contents.size() <= max_bytes_of_small_files)
+        kept_manifest = std::move(contents);
 }
 
-void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, size_t max_bytes)
+void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, UInt64 max_bytes)
 {
+    max_bytes_of_small_files = std::min(max_bytes, max_bytes_of_small_files_in_entry);
     if (auto * storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&part.getDataPartStorage()))
-        storage->keepWrittenHead(max_bytes);
+        storage->keepWrittenHead(max_bytes_of_small_files);
 }
 
 std::optional<String> SharedMergeTreePartAttempt::takeSmallFiles(IMergeTreeDataPart & part, const PartRecord & record)
 {
-    auto * storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&part.getDataPartStorage());
-    if (!storage)
-        return {};
-    auto head = storage->takeWrittenHead();
+    if (record.manifest)
+        return kept_manifest.empty() ? std::nullopt : std::make_optional(std::exchange(kept_manifest, {}));
+
+    auto head = assert_cast<DataPartStorageOnDiskPacked &>(part.getDataPartStorage()).takeWrittenHead();
     if (head.size() < record.metadata_end)
         return {};
     head.resize(record.metadata_end);
