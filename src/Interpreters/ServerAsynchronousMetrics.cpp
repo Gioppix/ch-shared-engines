@@ -673,7 +673,7 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
 
         new_values["SharedMergeTreeMaxTimeSinceCleaning"] = { max_time_since_cleaning, "Maximum number of seconds that a `SharedMergeTree` table of this server waits already for a round of cleaning that removes all it can. 0 if nothing waits. If it grows, no server cleans the table, or `last_cleaning` of the table in ClickHouse Keeper has an error." };
 
-        new_values["SharedMergeTreeMaxLogEntries"] = { max_log_entries, "Maximum number of entries in the log of a `SharedMergeTree` table in ClickHouse Keeper, across all such tables, when this server has read it for the last time. If it is above 10,000, no replica cleans the table, or one replica holds back the log: see `holds_cleaning` in `system.shared_merge_tree_epochs`. Each new part then costs every replica one more request to the object storage." };
+        new_values["SharedMergeTreeMaxLogEntries"] = { max_log_entries, "Maximum number of entries in the log of a `SharedMergeTree` table in ClickHouse Keeper, across all such tables, when this server has read it for the last time. It reads it only together with new entries, so on a table without writes the value can be old. If it is above 10,000, no replica cleans the table, or one replica holds back the log: see `holds_cleaning` in `system.shared_merge_tree_epochs`. Each new part then costs every replica one more request to the object storage." };
 
         new_values["MaxPartCountForPartition"] = { max_part_count_for_partition, "Maximum number of parts per partition across all partitions of all tables of MergeTree family. Values larger than 300 indicates misconfiguration, overload, or massive data loading." };
 

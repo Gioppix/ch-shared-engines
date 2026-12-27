@@ -410,7 +410,6 @@ template String serializeRecord<LogEntry>(const LogEntry &);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Attempt);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Job);
 
-
 bool hasDroppedParts(const LogEntry & entry)
 {
     /// The second step of a deletion (`DROP DETACHED PARTITION`) and patch parts that nobody needs any more have no void range.

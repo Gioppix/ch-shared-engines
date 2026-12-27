@@ -101,8 +101,8 @@ private:
         String exception;
         try
         {
-            /// NOLINT(storage-cast): `tables` is filled with already resolved storages.
             if (!reader)
+                /// NOLINT(storage-cast): `tables` is filled with already resolved storages.
                 reader = dynamic_cast<const StorageSharedMergeTree &>(*tables[next_table].storage).getGarbageReader();
             return reader->readBatch();
         }

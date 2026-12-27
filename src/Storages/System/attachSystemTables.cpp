@@ -3165,6 +3165,8 @@ is_session_expired:  0
 .description
 Contains a row for each replica of the `SharedMergeTree` tables on this server, as ClickHouse Keeper shows it. The replica can be on another server, or its server can be gone.
 
+A table that is not loaded yet, because its database has the setting `lazy_load_tables`, is not shown on this server, and the query does not load it.
+
 The objects of merged and dropped parts are kept in the object storage until each replica has applied the log entry that removes them, and no query on it reads them. This table shows which replica is behind, and which one holds back the cleaning.
 
 Each table needs a few requests to ClickHouse Keeper, so use conditions on `database` and `table`. If ClickHouse Keeper does not answer, the query does not fail, and the reason is in `exception`.
@@ -3204,6 +3206,8 @@ Contains the parts that were merged, mutated or dropped in the `SharedMergeTree`
 The rows are read from ClickHouse Keeper in batches, the oldest entries of the log first. A query with a `LIMIT` needs only a few requests, but a query that reads everything can read up to 200 MB for a table with a long log. So use conditions on `database` and `table`, and do not use this table for monitoring: the asynchronous metrics `SharedMergeTreeMaxTimeSinceCleaning` and `SharedMergeTreeMaxLogEntries` cost nothing.
 
 If ClickHouse Keeper does not answer, the query does not fail, and the reason is in `exception`.
+
+A table that is not loaded yet, because its database has the setting `lazy_load_tables`, is not shown on this server, and the query does not load it. It deletes nothing until it is loaded.
 
 The table is only for people. Not all of it is read at the same moment, so never delete objects because of what it shows.
 
