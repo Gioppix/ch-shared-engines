@@ -29,7 +29,7 @@ function create()
 {
     sql "CREATE TABLE $1$2 (k UInt64, s String, PROJECTION p (SELECT s, count() GROUP BY s))
         ENGINE = SharedMergeTree('$path/$1', '$2') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_rows_for_full_part_storage = 0,
+        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_rows_for_full_part_storage = 0,
             min_rows_for_wide_part = 0, $3"
 }
 
