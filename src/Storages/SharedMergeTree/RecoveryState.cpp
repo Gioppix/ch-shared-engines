@@ -61,10 +61,6 @@ void checkState(const TableState & state)
         require(last_blocks.emplace(partition.id, partition.last_block).second, "duplicate partition");
     }
 
-    checkUnique(state.segments, "duplicate segment");
-    for (const auto & segment : state.segments)
-        checkUUID(segment);
-
     UnorderedSetWithMemoryTracking<std::string_view> names;
     UnorderedSetWithMemoryTracking<std::string_view> uids;
     auto check_part = [&](const TableState::Part & part)
@@ -73,7 +69,7 @@ void checkState(const TableState & state)
         const auto it = last_blocks.find(info.getPartitionId());
         require(it != last_blocks.end() && info.max_block <= it->second, "block of a part");
         require(uids.emplace(part.uid).second, "duplicate uid");
-        require(part.segment < state.segments.size(), "segment of a part");
+        require(part.segment < state.segments, "segment of a part");
     };
     for (const auto & part : state.parts)
     {
@@ -214,9 +210,16 @@ template <> struct Codec<TableState>
         io.field("next", r.next_mutation);
         io.optional("altered", r.altered);
         io.field("token window", r.token_window);
+        /// Without a part, there is none.
+        std::optional<UInt64> segments;
+        if (r.segments)
+            segments = r.segments;
+        io.optional("segments", segments);
+        require(segments != 0, "segments");
+        if constexpr (!std::is_const_v<std::remove_reference_t<decltype(r)>>)
+            r.segments = segments.value_or(0);
         io.each("mutation", r.mutations, [](auto & row, auto & mutation) { row(mutation.id, mutation.text); });
         io.each("partition", r.partitions, [](auto & row, auto & partition) { row(partition.id, partition.last_block); });
-        io.list("segment", r.segments);
         io.each("part", r.parts, [](auto & row, auto & part) { row(part.name, part.uid, part.segment); });
         io.each("detached", r.detached, [](auto & row, auto & part) { row(part.uid, part.name, part.segment); });
         io.each("token", r.tokens, [](auto & row, auto & token) { row(token.hash, token.name, token.uid, token.block); });
@@ -294,6 +297,8 @@ void StateFold::applyEpochs(const LogEntry & entry)
     if (entry.type == "create")
         author.closed = true;
 
+    /// Its committed uids stay for ever, also if nothing can be added to them any more. A recovery offers all inserts at or above the mark
+    /// that are not among them, so without them, it would offer parts that are in the table.
     if (entry.closed)
     {
         auto & closed = epochs[*entry.closed].closed;
@@ -418,28 +423,10 @@ FoldedState StateFold::finish() &&
 {
     FoldedState result;
 
-    /// Only the segments that are still used, in their old order.
-    VectorWithMemoryTracking<UInt64> new_indexes(state.segments.size(), TableState::no_segment);
-    for (const auto * locations : {&parts, &detached})
-        for (const auto & [_, location] : *locations)
-            if (location.segment != TableState::no_segment)
-                new_indexes.at(location.segment) = 0;
-    VectorWithMemoryTracking<String> segments;
-    for (size_t i = 0; i < new_indexes.size(); ++i)
-    {
-        if (new_indexes[i] == TableState::no_segment)
-            continue;
-        new_indexes[i] = segments.size();
-        segments.emplace_back(std::move(state.segments[i]));
-    }
-    state.segments = std::move(segments);
-
     auto move_part = [&](String name, String uid, UInt64 segment) -> TableState::Part
     {
         if (segment == TableState::no_segment)
             result.records.emplace_back(std::move(records.at(uid)));
-        else
-            segment = new_indexes[segment];
         return {std::move(name), std::move(uid), segment};
     };
     for (auto & [name, location] : parts)

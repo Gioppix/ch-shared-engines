@@ -74,7 +74,9 @@ bool SharedMergeTreeDroppedTable::isRecordLeft(zkutil::ZooKeeper & keeper) const
 void SharedMergeTreeDroppedTable::finishDrop(zkutil::ZooKeeper & keeper, const std::function<void()> & check_cancelled) const
 {
     /// It proves again what it finds, and stops if the path belongs to another table by now.
-    SharedMergeTreeKeeper({registry.incarnation, root, registry.root_id, registry.shards, {}}, registry).finishDrop(keeper, check_cancelled);
+    /// The caller has looked for the objects of a recovery, and there are none.
+    SharedMergeTreeKeeper({registry.incarnation, root, registry.root_id, registry.shards, {}}, registry, /*has_recovery_=*/ false)
+        .finishDrop(keeper, check_cancelled);
 }
 
 void SharedMergeTreeDroppedTable::removeEmptyParents(zkutil::ZooKeeper & keeper, const String & table_path, const String & owned)

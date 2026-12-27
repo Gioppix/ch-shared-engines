@@ -372,12 +372,13 @@ SharedMergeTreeKeeper::Orphans SharedMergeTreeKeeper::findOrphans(
         return result;
 
     /// Nothing below can be true unless something is damaged. Then each deletion would be one too many.
-    Strings parts = keeper.getChildren(partsPath());
+    Strings parts;
+    for (const auto & directory : {partsPath(), detachedPath()})
+        for (const auto & name : keeper.getChildren(directory))
+            parts.push_back(directory + "/" + name);
     for (size_t start = 0; start < parts.size(); start += records_in_one_read)
     {
-        Strings paths;
-        for (size_t i = start; i < std::min(start + records_in_one_read, parts.size()); ++i)
-            paths.push_back(partsPath() + "/" + parts[i]);
+        const Strings paths(parts.begin() + start, parts.begin() + std::min(start + records_in_one_read, parts.size()));
         auto records = keeper.tryGet(paths);
         for (size_t i = 0; i < paths.size(); ++i)
         {
@@ -387,7 +388,7 @@ SharedMergeTreeKeeper::Orphans SharedMergeTreeKeeper::findOrphans(
             const auto record = parseRecord<PartRecord>(records[i].data);
             if (result.uids.contains(record.uid)
                 || std::ranges::any_of(record.deps, [&](const auto & dep) { return result.uids.contains(dep.uid); }))
-                throw Exception(ErrorCodes::CORRUPTED_DATA, "The live part {} uses objects that seem to belong to nobody", paths[i]);
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "The part {} uses objects that seem to belong to nobody", paths[i]);
         }
     }
     const Strings uids(result.uids.begin(), result.uids.end());
@@ -838,6 +839,65 @@ SharedMergeTreeKeeper::VoidRangeCleaning SharedMergeTreeKeeper::removeVoidRanges
         result.is_finished = false;
     }
     return result;
+}
+
+String SharedMergeTreeKeeper::explainLongLog(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & own_replica, Int64 applied, Int64 newest_entry,
+    UInt64 max_log_entries) const
+{
+    auto is_late = [&](Int64 position)
+    {
+        return position < 0 || static_cast<UInt64>(std::max<Int64>(0, newest_entry - position)) > max_log_entries;
+    };
+
+    /// The replica that asks can be stuck, so it does not know the newest entry. The numbers have no gaps.
+    if (const Int64 limit = applied + static_cast<Int64>(max_log_entries) + 1; newest_entry < limit && keeper.exists(logPath(limit)))
+        newest_entry = limit;
+
+    const auto epochs = keeper.getChildren(tablePath() + "/epochs");
+    Strings paths;
+    for (const auto & epoch : epochs)
+    {
+        if (epoch == joined.epoch)
+            continue;
+        paths.push_back(epochPath(epoch));
+        paths.push_back(positionPath(epoch));
+    }
+    auto reads = keeper.tryGet(paths);
+    Int64 lowest = applied;
+    String replica = own_replica;
+    for (size_t i = 0; i < paths.size(); i += 2)
+    {
+        /// The epoch was closed since the list was read.
+        if (reads[i].error == Error::ZNONODE || reads[i + 1].error == Error::ZNONODE)
+            continue;
+        checkRead(reads[i], paths[i]);
+        checkRead(reads[i + 1], paths[i + 1]);
+        const auto position = parseRecord<Position>(reads[i + 1].data).applied;
+        if (position >= lowest)
+            continue;
+        lowest = position;
+        replica = parseRecord<Epoch>(reads[i].data).replica;
+    }
+    if (lowest < 0)
+        return fmt::format("the replica {} has not finished joining the table and needs all of it", replica);
+    if (is_late(lowest))
+        return fmt::format("the replica {} has applied it only to the entry {} of {}", replica, lowest, newest_entry);
+
+    if (has_recovery)
+        if (const auto recovery = parseRecord<Recovery>(keeper.get(recoveryPath())); is_late(recovery.position))
+            return fmt::format("the state of the table in the object storage contains it only to the entry {} of {}, and a recovery without "
+                "Keeper needs the rest", recovery.position, newest_entry);
+
+    /// No replica is behind, so nobody should remove one.
+    String data;
+    if (!keeper.tryGet(lastCleaningPath(), data))
+        return "its entries wait for the cleaner, and no round of cleaning has ended yet";
+    const auto last_cleaning = parseRecord<LastCleaning>(data);
+    if (last_cleaning.error)
+        return fmt::format("its entries wait for the cleaner, and the last round of cleaning on the replica {} has failed: {}",
+            last_cleaning.replica, *last_cleaning.error);
+    return "its entries wait for the cleaner, which keeps the parts that they have removed for some time, or as long as somebody uses them";
 }
 
 void SharedMergeTreeKeeper::writeLastCleaning(

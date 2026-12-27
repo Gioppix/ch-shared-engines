@@ -86,6 +86,23 @@ public:
     };
     using JoinedPtr = std::shared_ptr<const Joined>;
 
+    /// Why nothing may be committed in a table with recovery, see `SharedMergeTreeRecovery`.
+    struct RecoveryProblem
+    {
+        String reason;
+        /// The table was recovered in another Keeper. Then it can still be joined and read here.
+        bool is_replaced = false;
+        bool ends_by_itself = false;
+    };
+
+    /// The epoch under which this server has its parts: as long as it is open, other replicas keep their objects. It can be closed
+    /// already, and it can belong to an earlier session.
+    struct Protector
+    {
+        std::shared_ptr<const SharedMergeTreeKeeper> table;
+        SharedMergeTreeKeeper::JoinedEpoch epoch;
+    };
+
     /// How the storage takes part in joining.
     struct Callbacks
     {
@@ -93,6 +110,13 @@ public:
         std::function<void(const SharedMergeTreeKeeper::OpenResult &, bool is_create)> check_table;
         /// For a table with the feature `recovery`.
         std::function<SharedMergeTreeRecoveryObjects(const String & incarnation)> get_recovery_objects;
+        /// In each new session, before anything is committed in it.
+        std::function<std::optional<RecoveryProblem>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &, Int64 marker_czxid)> check_recovery;
+        /// After the last replica has left a table, and before its nodes are removed. Returns false if they have to stay.
+        std::function<bool(zkutil::ZooKeeper &, const SharedMergeTreeKeeper::OpenResult &, const std::function<void()> & check_cancelled)>
+            finish_recovery;
+        /// Whether `check_recovery` has to look again.
+        std::function<bool()> has_recovery_problem;
         /// Reads the parts in the new epoch. Returns the number of the last entry of the log that they contain.
         std::function<Int64(const Joined &)> load;
         /// The parts that were loaded become the parts of the table. Called before anybody else gets the new epoch.
@@ -100,6 +124,8 @@ public:
         /// The epoch goes on in a new session, so the parts are still the right ones. Returns why this is not possible, if Keeper
         /// does not have everything that it has confirmed before.
         std::function<std::optional<String>(const JoinedPtr &)> resume;
+        /// See the setting `shared_merge_tree_max_log_entries`.
+        std::function<UInt64()> get_max_log_entries;
         /// Before a join with a new epoch. Returns which entries of the log are missing although this process knows them.
         std::function<std::optional<String>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &)> find_lost_entries;
         /// `can_read` is false if other replicas do not have to keep the data of this one any more.
@@ -122,6 +148,13 @@ public:
 
     /// Looks at the epoch as soon as possible, without waiting for its watch.
     void schedule();
+
+    /// For a replica that is too far behind the log. Without an open epoch, it holds back nobody. It joins again from the set of parts.
+    /// `was_in_vain` is true if it has not caught up since the last join. Then it waits longer each time. Returns false if the epoch
+    /// can still be open.
+    bool closeLateEpoch(const Joined & current, bool was_in_vain);
+    /// The last join has helped, so the next one does not have to wait.
+    void onLogApplied();
 
     /// The table that `SYSTEM RESTORE REPLICA` has joined.
     struct RestoredTable
@@ -194,6 +227,11 @@ public:
 
     /// The id of a new fence of this epoch. All fences take their numbers from here, so no two of them are the same.
     SharedMergeTree::AttemptID makeFence(const Joined & current);
+
+    /// Called while the exception of a failed read is handled, usually because an object of the part was not found. Returns the
+    /// exception for the client: the object was deleted because the epoch was closed that has to protect it, or it is lost, or nobody
+    /// knows. Without `protector` it is known that the epoch was closed.
+    std::exception_ptr explainMissingObject(const String & part_name, const std::optional<Protector> & protector);
 
     JoinedPtr tryGetJoined() const;
     /// Throws an exception with the reason if the replica is readonly.
@@ -283,9 +321,16 @@ private:
     /// If Keeper was restored from an older snapshot, it does not have everything that it has confirmed to this process. Only for
     /// a process whose last epoch is gone, so before it joins with a new one.
     std::optional<String> findLostWrites(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table) const;
-    /// Goes on with the epoch `held` in a new session. Returns nothing if the replica is connected again, or if the epoch was
-    /// closed. Then `held` is empty.
-    std::optional<Obstacle> reconnect(const zkutil::ZooKeeperPtr & keeper);
+    std::optional<Obstacle> findRecoveryProblem(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, bool * is_replaced = nullptr) const;
+    /// Whether nobody has begun to recover the table in another Keeper. Sets a watch for that.
+    bool isRecoveryGood(const Joined & current);
+    /// Whether `active` of the epoch `held` belongs to this session. Then others see that the process is there, and nothing has to be
+    /// written for that.
+    bool isActiveInSession(zkutil::ZooKeeper & keeper) const;
+    /// Goes on with the epoch `held`, in a new session or after an obstacle. Returns nothing if the replica is connected again, or if
+    /// the epoch was closed. Then `held` is empty.
+    std::optional<Obstacle> reconnect(const zkutil::ZooKeeperPtr & keeper, bool is_active);
 
     /// The two cases of `SYSTEM RESTORE REPLICA`.
     enum class RestoreMethod
@@ -314,10 +359,11 @@ private:
     void answerRestore(const RestoreRequestPtr & request, std::exception_ptr error);
     /// Another table was created at the path after this process had joined the one that was there. Not known after a restart.
     bool isOtherTable(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table) const;
-    /// Returns nothing if the replica has joined, and otherwise the milliseconds to wait, because Keeper is out of memory.
+    /// Returns nothing if the replica has joined, and otherwise the milliseconds to wait, because Keeper is out of memory. Without
+    /// `can_write` it can be read afterwards, but nobody gets the epoch from `tryGetJoined`.
     [[nodiscard]] std::optional<UInt64> join(
         const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode,
-        const std::optional<SharedMergeTreeKeeper::Observation> & observation);
+        const std::optional<SharedMergeTreeKeeper::Observation> & observation, bool can_write = true);
 
     /// For an epoch that this process has created without getting the reply. A join can take long, for example while Keeper has
     /// no memory, so it sends signs of life for this epoch, too.
@@ -326,6 +372,10 @@ private:
     /// returns the milliseconds until the next one. Returns nothing if the epoch was closed.
     std::optional<UInt64> signLife(zkutil::ZooKeeper & keeper);
     void forgetHeld();
+    /// The parts could not be loaded in the epoch `held`, so it holds back the whole log. This must not go on for ever.
+    void closeUnloadedEpoch(const zkutil::ZooKeeperPtr & keeper);
+    /// The pause after a join that has not helped a replica that is too far behind.
+    std::optional<Obstacle> findPauseBeforeJoin() const;
     /// Returns false if the epoch can still be open.
     bool closeEpoch(const Joined & current);
 
@@ -358,6 +408,11 @@ private:
     bool readonly_ends_by_itself;
     time_t readonly_start_time = 0;
     std::optional<CurrentMetrics::Increment> readonly_metric;
+
+    /// The joins since the replica has caught up with the log for the last time, and the time since the epoch of the last one was
+    /// closed because of the length of the log.
+    size_t joins_in_vain = 0;
+    Stopwatch since_join_in_vain;
 
     /// The number for the next entry that an own epoch writes without a block number. Joining uses 0.
     std::atomic<UInt64> next_fence = 1;

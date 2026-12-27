@@ -1,0 +1,27 @@
+-- the last replica writes the entries of the log
+1
+0 0
+1 1
+to: the last entry before the drop
+decision: dropped
+0
+-- a drop that was interrupted is finished by the next CREATE, which writes the end first
+Injected failure before the end of the dropped table
+(BAD_ARGUMENTS)
+has its data in the bucket
+while finishing the drop of the previous table
+1 0
+1
+1 1
+1	0
+-- the object that identifies the table is missing: the drop ends with the reason, and goes on when the object is there
+(FILE_DOESNT_EXIST)
+/table of the table at
+0 0
+1
+-- the table was recovered in another place, so its nodes and objects stay
+3
+(TABLE_IS_READ_ONLY)
+was recovered in another place, so its nodes stay here
+0
+0

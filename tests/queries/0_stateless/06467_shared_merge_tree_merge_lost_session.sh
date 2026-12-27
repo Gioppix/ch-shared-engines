@@ -154,7 +154,7 @@ wait
 grep -o -m1 'UNKNOWN_STATUS_OF_TRANSACTION' "$result" || cat "$result"
 sql "SYSTEM FLUSH LOGS text_log"
 sql "SELECT count() FROM system.text_log WHERE event_date >= yesterday() AND event_time_microseconds >= '$start'
-    AND position(logger_name, '$CLICKHOUSE_DATABASE.r1') > 0 AND message LIKE 'The part % was not committed, and this is final%'"
+    AND position(logger_name, '$CLICKHOUSE_DATABASE.r1') > 0 AND message LIKE 'The commit of the part % has failed, and this is final%'"
 sql "ATTACH TABLE r1"
 wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase()"
 sql "OPTIMIZE TABLE r2 PARTITION 4 SETTINGS optimize_throw_if_noop = 1"

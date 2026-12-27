@@ -45,6 +45,8 @@ public:
     const ByPartition & getByPartition() const { return by_partition; }
     /// Of the ones that belong to an `ALTER`.
     bool hasAlterMutations() const { return alter_mutations != 0; }
+    /// `CLEAR` in one partition: it does not belong to an `ALTER` of the structure, but readers have to know it.
+    bool hasClearMutations() const { return clear_mutations != 0; }
     /// The metadata version of the last `ALTER` that had a mutation, also if the mutation was forgotten. 0 if there was none. A part that
     /// was written with a lower one and is not in the table yet can never be added: no mutation would convert it.
     Int32 getAltered() const { return altered; }
@@ -90,6 +92,7 @@ private:
     ByID by_id;
     ByPartition by_partition;
     size_t alter_mutations = 0;
+    size_t clear_mutations = 0;
     Int32 altered = 0;
 };
 

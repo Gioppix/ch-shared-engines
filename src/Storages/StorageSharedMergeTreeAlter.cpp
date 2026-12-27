@@ -15,6 +15,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/checkAlterOfDerivedData.h>
 #include <Storages/Statistics/Statistics.h>
 #include <base/sleep.h>
@@ -307,18 +308,18 @@ void StorageSharedMergeTree::alterSchema(
         /// that nothing new has come first.
         const auto deadline = std::chrono::steady_clock::now()
             + std::chrono::milliseconds(query_settings[Setting::lock_acquire_timeout].totalMilliseconds());
+        /// The interpreter has done it too, but with the mutations that this replica knew then. An `UPDATE` that reads a column would never
+        /// end after the column was dropped, for example an `ALIAS`.
+        auto check_mutations = [&]
+        {
+            const auto unfinished = getUnfinishedMutationCommands();
+            for (const auto & command : schema_commands)
+                checkDropOrRenameCommandDoesntAffectInProgressMutations(command, unfinished, query_context);
+            checkAlterDoesntReorderInProgressMutationReads(schema_commands, unfinished, *old_metadata, change.metadata, query_context);
+        };
         if (mutation.commands.empty())
         {
             waitForMutationsBeforeAlter(/*only_of_alters=*/ true, deadline, check_cancelled);
-            /// The interpreter has done it too, but with the mutations that this replica knew then. An `UPDATE` that reads a column would
-            /// never end after the column was dropped, for example an `ALIAS`.
-            auto check_mutations = [&]
-            {
-                const auto unfinished = getUnfinishedMutationCommands();
-                for (const auto & command : schema_commands)
-                    checkDropOrRenameCommandDoesntAffectInProgressMutations(command, unfinished, query_context);
-                checkAlterDoesntReorderInProgressMutationReads(schema_commands, unfinished, *old_metadata, change.metadata, query_context);
-            };
             entry = commitAlter(joined, schema, check_mutations, check_cancelled);
         }
         else
@@ -335,12 +336,20 @@ void StorageSharedMergeTree::alterSchema(
             resolvePartitionIdsOfScopedCommands(mutation.commands, query_context);
             if (is_in_partition)
             {
-                /// It changes values and not the structure, like an `UPDATE`.
-                entry = commitMutation(mutation, /*schema=*/ nullptr, schema.version - 1, /*wait_for_mutations=*/ {}, query_context, check_cancelled);
+                /// It changes values and not the structure, like an `UPDATE`. But an unfinished `UPDATE` of the same column would win if it
+                /// is applied while reading.
+                auto check_earlier = [&]
+                {
+                    check_mutations();
+                    return false;
+                };
+                entry = commitMutation(mutation, /*schema=*/ nullptr, schema.version - 1, check_earlier, query_context, check_cancelled);
             }
             else
             {
                 mutation.alter_version = schema.version;
+                /// A job of an earlier mutation would run with the new structure, but without the commands of this mutation. It would take a
+                /// renamed column for one that was dropped.
                 auto wait_for_mutations = [&] { return waitForMutationsBeforeAlter(/*only_of_alters=*/ false, deadline, check_cancelled); };
                 entry = commitMutation(mutation, &schema, schema.version - 1, wait_for_mutations, query_context, check_cancelled);
             }
@@ -361,9 +370,14 @@ void StorageSharedMergeTree::alterSchema(
         table_lock_holder.unlock();
         ddl_guard.reset();
         if (!entry)
+        {
+            /// An earlier statement can have done everything without being confirmed.
+            waitForRecovery(updater->getPosition());
             return;
+        }
 
         updater->waitForEntry(*entry, check_cancelled);
+        waitForRecovery(*entry);
         const auto alter_sync = query_settings[Setting::alter_sync].value;
         if (alter_sync)
         {
@@ -422,7 +436,7 @@ Int64 StorageSharedMergeTree::commitAlter(
 
         auto finish = [&](Int64 sequence)
         {
-            updater->acknowledge(sequence, entry.id);
+            updater->acknowledge(sequence, entry.id, SharedMergeTreePartsUpdater::Durability::Keeper);
             LOG_INFO(log, "Altered the table to the metadata version {} with the log entry {}", schema.version, sequence);
             return sequence;
         };
@@ -439,6 +453,8 @@ Int64 StorageSharedMergeTree::commitAlter(
                 LOG_DEBUG(log, "There is a new mutation, checking the ALTER again");
                 continue;
             }
+            if (refused->reason == SharedMergeTreeKeeper::Refused::Reason::Replaced)
+                recovery->throwReplaced();
             if (refused->reason == SharedMergeTreeKeeper::Refused::Reason::Epoch)
             {
                 updater->handleClosedEpoch(*joined);

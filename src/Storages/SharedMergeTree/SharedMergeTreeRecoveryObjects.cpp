@@ -23,6 +23,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int CANNOT_READ_ALL_DATA;
+    extern const int CANNOT_UNLINK;
     extern const int FILE_ALREADY_EXISTS;
     extern const int LOGICAL_ERROR;
     extern const int S3_ERROR;
@@ -109,6 +110,20 @@ VectorWithMemoryTracking<String> SharedMergeTreeRecoveryObjects::list() const
         names.emplace_back(child->relative_path.substr(directory.size()));
     }
     return names;
+}
+
+bool SharedMergeTreeRecoveryObjects::remove(const VectorWithMemoryTracking<String> & names) const
+{
+    if (!SharedMergeTree::isObjectDeletionEnabled())
+        return false;
+    StoredObjects objects;
+    for (const auto & name : names)
+        objects.emplace_back(directory + name);
+    const auto removed = SharedMergeTree::removeObjects(storage, objects);
+    if (removed.size() != objects.size())
+        throw Exception(ErrorCodes::CANNOT_UNLINK, "The object storage has deleted only {} of {} objects in {}. The first one of them is {}",
+            removed.size(), objects.size(), directory, names.front());
+    return true;
 }
 
 std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const String & name) const

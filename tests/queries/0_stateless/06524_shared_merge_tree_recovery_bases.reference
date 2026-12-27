@@ -1,0 +1,13 @@
+-- deltas only, because the table is small
+-- the first base
+0	140	17945
+0	140	17945
+-- the next one takes over parts from it, but not the ones that are gone
+0	125	16115
+0	125	16115
+-- a replica starts from a base, and everybody goes on from there
+0	125	16115
+0	125	16115
+0	111	15255
+0	111	15255
+0

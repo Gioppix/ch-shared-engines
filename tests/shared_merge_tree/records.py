@@ -338,6 +338,21 @@ def read_start(data):
     return first
 
 
+def read_delta(data):
+    """An object `delta-<generation>-<from>`. Returns the id of the entry before it, and the entries as they were in Keeper."""
+    head, _, body = data.partition(b"\n\n")
+    fields = record(lines(head + b"\n"), {"from id": 1, "to": 1}, repeated={"entry": 2})
+    entries = {}
+    for sequence, size in fields["entry"]:
+        text, body = body[: number(size)], body[number(size) :]
+        require(len(text) == number(size), "a delta that was cut")
+        entries[number(sequence, 63)] = text
+    require(not body, "a delta with more than its entries")
+    numbers = [number(sequence, 63) for sequence, _ in fields["entry"]]
+    require(numbers and numbers == list(range(numbers[0], number(fields["to"], 63) + 1)), "a delta with a gap")
+    return fields["from id"], entries
+
+
 def read_state(data):
     """An object `first-...` or `base-...`, see "The format of a state" in `RECOVERY.md`."""
     end = b"end\n"
@@ -358,11 +373,10 @@ def read_state(data):
             ),
             1,
         ),
-        {"altered": 1},
+        {"altered": 1, "segments": 1},
         {
             "mutation": 2,
             "partition": 2,
-            "segment": 1,
             "part": 3,
             "detached": 3,
             "token": 4,
@@ -373,7 +387,27 @@ def read_state(data):
     for key in ("generation", "metadata version", "next", "token window"):
         number(fields[key])
     number(fields["position"], 63)
+    if "segments" in fields:
+        require(number(fields["segments"]) > 0, "no segments")
     return fields
+
+
+def read_segment(data):
+    """An object `segment-...` with the records of parts. A state names the parts and the numbers of its segments."""
+    end = b"end\n"
+    require(data.endswith(b"\n" + end), "a recovery segment that was cut")
+    source = lines(data[: -len(end)])
+    parts = {}
+    for line in source:
+        require(line is not None and line[0] == "part" and len(line[1]) == 1, "expected a part in a segment")
+        # The files of a part can be there, too, as in an entry of the log.
+        part = read_part(source, nested="add")
+        require(
+            part.uid == line[1][0] and part.uid not in parts, f"wrong or repeated part {part.uid} in a segment"
+        )
+        parts[part.uid] = part
+    require(parts, "empty segment")
+    return parts
 
 
 def read_insert_tokens(data):
@@ -475,6 +509,12 @@ class LogEntry(NamedTuple):
     unused_uid: str | None
     # For each kind of part, the author has finished every attempt with a lower number.
     resolved: dict[str, int]
+    id: str
+    # The metadata, the columns and the metadata version, in an entry that changes them.
+    schema: tuple[str, str, int] | None
+    # The number and the text of a new mutation, and the numbers of those that the entry removes.
+    mutation: tuple[str, str] | None
+    forgotten: list[str]
 
 
 def check_ranges(kind, additions, removals, voids):
@@ -612,4 +652,8 @@ def read_log(data, sequence):
         voids,
         unused_uid,
         resolved,
+        fields["id"],
+        (fields["metadata"], fields["columns"], number(fields["metadata version"])) if "metadata" in fields else None,
+        tuple(fields["mutation"]) if "mutation" in fields else None,
+        [mutation for (mutation,) in fields["forget mutation"]],
     )
