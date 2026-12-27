@@ -250,7 +250,8 @@ private:
     using CheckCancelled = SharedMergeTreePartsUpdater::CheckCancelled;
 
     /// What a merge in one partition can be selected from. All of it was read in the session of `joined`, see section 9 of
-    /// `ARCHITECTURE.md` for the order.
+    /// `ARCHITECTURE.md` for the order. `in_schedule_pool` says that this is a task of the background schedule pool, which must not wait
+    /// for another task.
     struct MergeCandidates
     {
         SharedMergeTreeSession::JoinedPtr joined;
@@ -259,7 +260,8 @@ private:
         StorageMetadataPtr metadata_snapshot;
     };
     MergeCandidates readMergeCandidates(
-        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled) const;
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
+        bool in_schedule_pool) const;
     /// Returns nothing if the partition has changed after the candidates were read.
     std::unique_ptr<SharedMergeTreeJobs::Assignment> tryAssign(
         const MergeCandidates & candidates, const String & partition_id, const SharedMergeTree::Job & job) const;
@@ -269,7 +271,7 @@ private:
     /// partition at the same moment. Then the parts have to be selected again.
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectMerge(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
-        const CheckCancelled & check_cancelled);
+        const CheckCancelled & check_cancelled, bool in_schedule_pool);
     /// What `OPTIMIZE` asks for.
     struct OptimizeOptions
     {
