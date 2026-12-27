@@ -1644,9 +1644,13 @@ public:
     /// Whether the parts store the times of the last TTL merges, see the setting `persist_ttl_merge_times`.
     virtual bool persistsTTLMergeTimes(const MergeTreeSettings & settings) const;
 
-    /// Whether the bounds at which rows and values of the part expire were calculated with the TTLs in `metadata`. Otherwise nothing may be
-    /// deleted by them, and whoever applies a TTL calculates them again.
-    virtual bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & /*part*/, const StorageInMemoryMetadata & /*metadata*/) const { return true; }
+    /// Whether the bounds at which rows, or values of columns, of the part expire were calculated with the TTLs in `metadata`. Otherwise nothing
+    /// may be deleted by them, and whoever applies a TTL calculates them again.
+    virtual bool hasBoundsOfCurrentTTL(
+        const IMergeTreeDataPart & /*part*/, const StorageInMemoryMetadata & /*metadata*/, DataTTLKind /*kind*/) const
+    {
+        return true;
+    }
 
     /// Whether a mutation that a part with this name has not behind it gives another result if the TTLs of the table are applied first. Then
     /// they have to wait: for example, the mutation can move the time at which a row expires.

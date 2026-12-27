@@ -929,7 +929,7 @@ StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::copyPart(
     part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
     part->setMetadataVersion(metadata_version);
     /// Empty if the source has another engine. Then nobody knows by which TTL its bounds were calculated, and a merge calculates them again.
-    part->setTTLHash(source->getTTLHash());
+    part->setTTLHashes(source->getTTLHashes());
     part->modification_time = time(nullptr);
     part->version->loadAndUpdateMetadata();
     result.record = attempt->makeRecord(*part, /*source=*/ nullptr, /*min_metadata_version=*/ 0, /*is_copy=*/ true);

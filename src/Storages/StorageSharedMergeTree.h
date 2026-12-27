@@ -101,12 +101,12 @@ public:
     /// `RENAME COLUMN`, the query would read defaults from it.
     StorageSnapshotPtr getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const override;
 
-    bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata) const override;
+    bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata, DataTTLKind kind) const override;
     bool isTTLHeldBack(const MergeTreePartInfo & info, const StorageInMemoryMetadata & metadata) const override;
     bool keepsDerivedDataExact() const override { return true; }
 
-    /// `ttl hash` of a part that has bounds of the TTLs in `metadata`. Empty if there are none that delete or change something.
-    String getTTLHash(const StorageInMemoryMetadata & metadata) const;
+    /// Of a part that has bounds of the TTLs in `metadata`.
+    DataTTLHashes getTTLHashes(const StorageInMemoryMetadata & metadata) const;
 
     /// The parts share objects in the object storage, and a record in Keeper says who uses them. No file system limits the number of links.
     bool supportsCopyInsteadOfHardlinks() const override { return false; }
@@ -562,10 +562,10 @@ private:
     MapWithMemoryTracking<String, MutationStatus> mutation_statuses;
     BackgroundSchedulePoolTaskHolder mutations_task;
 
-    /// The last result of `getTTLHash`.
-    mutable std::mutex ttl_hash_mutex;
-    mutable Int32 ttl_hash_version = -1;
-    mutable String ttl_hash;
+    /// The last result of `getTTLHashes`.
+    mutable std::mutex ttl_hashes_mutex;
+    mutable Int32 ttl_hashes_version = -1;
+    mutable DataTTLHashes ttl_hashes;
 
     /// The last mutation of each partition that holds back the TTLs of one metadata version, by its block number. See `isTTLHeldBack`.
     mutable std::mutex ttl_holders_mutex;
