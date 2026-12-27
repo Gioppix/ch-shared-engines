@@ -213,7 +213,7 @@ SharedMergeTreeSession::OpenResult SharedMergeTreeSession::open(zkutil::ZooKeepe
     return SharedMergeTreeKeeper::tryOpen(keeper, identity.table_path, identity.root, identity.replica);
 }
 
-std::exception_ptr SharedMergeTreeSession::explainMissingObject(const String & part_name, const JoinedPtr & protector)
+std::exception_ptr SharedMergeTreeSession::explainMissingObject(const String & part_name, const std::optional<Protector> & protector)
 {
     using EpochStatus = SharedMergeTreeKeeper::EpochStatus;
 

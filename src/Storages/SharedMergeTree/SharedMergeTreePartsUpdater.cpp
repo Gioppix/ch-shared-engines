@@ -345,7 +345,7 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
             std::lock_guard lock(state_mutex);
             parts_of_closed_epochs.splice(parts_of_closed_epochs.end(), removed_parts_in_use);
             parts_of_closed_epochs.remove_if([](const auto & entry) { return !entry.isInUse(); });
-            protector = joined_;
+            protector.emplace(joined_->table, joined_->epoch);
         }
         /// The entries before this position were not applied here, and their tokens are not known.
         storage.cleaner->onNewEpoch();
@@ -479,16 +479,16 @@ void SharedMergeTreePartsUpdater::deactivate(bool can_read)
     state_changed.notify_all();
 }
 
-SharedMergeTreePartsUpdater::JoinedPtr SharedMergeTreePartsUpdater::tryGetProtector(const IMergeTreeDataPart & part) const
+std::optional<SharedMergeTreeSession::Protector> SharedMergeTreePartsUpdater::tryGetProtector(const IMergeTreeDataPart & part) const
 {
     std::lock_guard lock(state_mutex);
     for (const auto & entry : parts_of_closed_epochs)
         if (std::ranges::any_of(entry.parts, [&](const auto & removed) { return removed.lock().get() == &part; }))
-            return nullptr;
+            return std::nullopt;
     return protector;
 }
 
-SharedMergeTreePartsUpdater::JoinedPtr SharedMergeTreePartsUpdater::getProtector() const
+std::optional<SharedMergeTreeSession::Protector> SharedMergeTreePartsUpdater::getProtector() const
 {
     std::lock_guard lock(state_mutex);
     return protector;

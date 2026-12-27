@@ -81,6 +81,14 @@ public:
     };
     using JoinedPtr = std::shared_ptr<const Joined>;
 
+    /// The epoch under which this server has its parts: as long as it is open, other replicas keep their objects. It can be closed
+    /// already, and it can belong to an earlier session.
+    struct Protector
+    {
+        std::shared_ptr<const SharedMergeTreeKeeper> table;
+        SharedMergeTreeKeeper::JoinedEpoch epoch;
+    };
+
     /// How the storage takes part in joining.
     struct Callbacks
     {
@@ -179,7 +187,7 @@ public:
     /// Called while the exception of a read is handled that has not found an object of the part. Returns the exception for the client:
     /// the object was deleted because the epoch was closed that has to protect it, or it is lost, or nobody knows. Without
     /// `protector` it is known that the epoch was closed.
-    std::exception_ptr explainMissingObject(const String & part_name, const JoinedPtr & protector);
+    std::exception_ptr explainMissingObject(const String & part_name, const std::optional<Protector> & protector);
 
     JoinedPtr tryGetJoined() const;
     /// Throws an exception with the reason if the replica is readonly.
