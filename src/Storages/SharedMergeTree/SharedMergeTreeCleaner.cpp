@@ -34,6 +34,7 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_cleaner_pause_after_entry[];
+    extern const char smt_finish_cleaning_zk_fail_after_op[];
     extern const char smt_slow_deletion_of_objects[];
 }
 
@@ -197,6 +198,8 @@ void SharedMergeTreeCleaner::onNewEpoch()
     is_complete = false;
     ++generation;
     must_check_ranges = true;
+    /// The entries that closed other epochs in the meantime do not reach `onEntry`.
+    must_check_references = true;
     /// The table can have garbage that nobody has removed yet.
     setDue();
     scheduleNextRun();
@@ -574,20 +577,24 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeGarbage(const Join
         if (const auto outcome = deleteObjects(current, held, plan->unreferenced); outcome != Outcome::Done)
             return outcome;
 
+        /// Before the request, because its reply can get lost, and nothing reminds of these owners after that.
+        for (const auto & part : plan->unreferenced)
+            for (const auto & dep : part.deps)
+                holding.referenced.erase(dep.uid);
+
         bool is_finished = false;
         if (!tryWrite(current, [&]
             {
                 is_finished = current.table->finishCleaning(*current.keeper, current.epoch, *plan);
+                fiu_do_on(FailPoints::smt_finish_cleaning_zk_fail_after_op,
+                {
+                    throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected failure after the cleaning is finished");
+                });
                 return is_finished;
             }))
             return Outcome::Stop;
         if (is_finished)
-        {
-            for (const auto & part : plan->unreferenced)
-                for (const auto & dep : part.deps)
-                    holding.referenced.erase(dep.uid);
             return Outcome::Done;
-        }
         /// Another cleaner has changed the list. The parts are divided again, and to delete an object twice does no harm.
     }
 }
