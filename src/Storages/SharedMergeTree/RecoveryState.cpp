@@ -181,6 +181,8 @@ void nestedParts(Writer & writer, const Segment & segment)
 
 template <> struct Codec<Segment>
 {
+    static constexpr bool has_end_mark = true;
+
     void operator()(auto & io, auto & r) const
     {
         nestedParts(io, r);
@@ -198,6 +200,8 @@ template <> Segment parseRecord<Segment>(std::string_view text)
 
 template <> struct Codec<TableState>
 {
+    static constexpr bool has_end_mark = true;
+
     void operator()(auto & io, auto & r) const
     {
         io.field("incarnation", r.incarnation);

@@ -15,6 +15,7 @@
 
 namespace DB::ErrorCodes
 {
+    extern const int CANNOT_READ_ALL_DATA;
     extern const int CORRUPTED_DATA;
     extern const int NETWORK_ERROR;
     extern const int SUPPORT_IS_DISABLED;
@@ -232,7 +233,7 @@ TEST(SharedMergeTreeRecoveryRecords, RoundTrip)
     check(dropped, "format version: 1\ndecision: dropped\nroot id: " + root_a + "\n");
     check(replaced, "format version: 1\ndecision: successor\nroot id: " + root_b + "\nsuccessor: " + successor + "\n");
     check(Predecessors{{{root_a, root_b, 16}, {root_b, root_b, 1}}, {}},
-        "format version: 1\npredecessor: " + root_a + "\t" + root_b + "\t16\npredecessor: " + root_b + "\t" + root_b + "\t1\n");
+        "format version: 1\npredecessor: " + root_a + "\t" + root_b + "\t16\npredecessor: " + root_b + "\t" + root_b + "\t1\nend\n");
 }
 
 template <typename T>
@@ -256,9 +257,25 @@ TEST(SharedMergeTreeRecoveryRecords, Damaged)
     /// A successor without its name, and a name without a successor.
     expectDamaged<IncarnationEnd>("decision: successor\nroot id: " + root_a + "\n");
     expectDamaged<IncarnationEnd>("decision: dropped\nroot id: " + root_a + "\nsuccessor: " + successor + "\n");
-    expectDamaged<Predecessors>("");
+    expectDamaged<Predecessors>("end\n");
     const String line = "predecessor: " + root_a + "\t" + root_b + "\t16\n";
-    expectDamaged<Predecessors>(line + line);
+    expectDamaged<Predecessors>(line + line + "end\n");
+}
+
+/// Whoever reads a part of an object must not take it for a smaller table.
+template <typename T>
+void expectNoShorterOne(const String & text)
+{
+    for (size_t size = 0; size < text.size(); ++size)
+        EXPECT_THROW(parseRecord<T>(text.substr(0, size)), Exception) << size;
+    EXPECT_NO_THROW(parseRecord<T>(text));
+}
+
+TEST(SharedMergeTreeRecoveryRecords, Cut)
+{
+    expectNoShorterOne<Predecessors>(serializeRecord(Predecessors{{{root_a, root_b, 16}, {root_b, root_b, 1}}, {}}));
+    expectNoShorterOne<IncarnationEnd>(serializeRecord(replaced));
+    expectNoShorterOne<GenerationStart>(serializeRecord(GenerationStart{candidate, {}}));
 }
 
 TEST(SharedMergeTreeRecoveryRecords, Names)
@@ -580,8 +597,10 @@ TEST(SharedMergeTreeRecoveryState, Formats)
         "partition: all\t1\nsegment: " + String(32, '0') + "\n"
         "part: all_0_0_0\t" + epoch_a + "-i0\t0\npart: all_1_1_0\t" + epoch_a + "-i1\t0\n"
         "token: x\tall_0_0_0\t" + epoch_a + "-i0\t0\ntoken: y\tall_1_1_0\t" + epoch_a + "-i1\t1\n"
-        "epoch: " + epoch_a + "\topen\t0\nepoch: " + creator + "\tclosed\t0\ncommitted: " + epoch_a + "-i0\ncommitted: " + epoch_a + "-i1\n");
+        "epoch: " + epoch_a + "\topen\t0\nepoch: " + creator + "\tclosed\t0\ncommitted: " + epoch_a + "-i0\ncommitted: " + epoch_a + "-i1\nend\n");
     EXPECT_EQ(serializeRecord(parseRecord<TableState>(text)), text);
+    expectNoShorterOne<TableState>(text);
+    expectNoShorterOne<Segment>(segment_text);
     auto change = [](String value, const String & from, const String & to) { return value.replace(value.find(from), from.size(), to); };
     /// A part without a segment, above the last block, and an insert below the mark.
     EXPECT_THROW(parseRecord<TableState>(change(text, "-i1\t0\n", "-i1\t1\n")), Exception);
@@ -596,8 +615,8 @@ TEST(SharedMergeTreeRecoveryState, Formats)
     const auto parsed = parseRecord<Delta>(delta_text);
     EXPECT_EQ(serializeRecord(parsed), delta_text);
     EXPECT_EQ(parsed.entries.at(1).text, delta.entries[1].text);
-    /// A cut object, and a gap.
-    EXPECT_THROW(parseRecord<Delta>(delta_text.substr(0, delta_text.size() - 1)), Exception);
+    expectNoShorterOne<Delta>(delta_text);
+    /// A gap.
     EXPECT_THROW(parseRecord<Delta>(change(change(delta_text, "to: 2", "to: 3"), "entry: 2", "entry: 3")), Exception);
 }
 
@@ -784,7 +803,15 @@ TEST_F(SharedMergeTreeRecoveryChain, SizeOfWhatWasRead)
 {
     const auto first = writeState(true, 3, 'd');
     storage->cut_last_line = true;
-    EXPECT_THROW(makeObjects().tryRead<TableState>(first), Exception);
+    try
+    {
+        makeObjects().tryRead<TableState>(first);
+        FAIL();
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::CANNOT_READ_ALL_DATA) << e.message();
+    }
     storage->cut_last_line = false;
     EXPECT_TRUE(makeObjects().tryRead<TableState>(first));
 

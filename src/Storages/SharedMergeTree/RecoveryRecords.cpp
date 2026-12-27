@@ -116,6 +116,8 @@ template <> struct Codec<IncarnationEnd>
 
 template <> struct Codec<Predecessors>
 {
+    static constexpr bool has_end_mark = true;
+
     void operator()(auto & io, auto & r) const
     {
         io.each("predecessor", r.predecessors, [](auto & row, auto & predecessor)
