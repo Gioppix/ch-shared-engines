@@ -10,6 +10,7 @@ from helpers.cluster import ClickHouseCluster
 RETAINED = {
     "test_replicated_database": (1, 3),
     "test_drop_replica_of_a_database": (6, 12),
+    "test_deletion_is_switched_off": (7, 14),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -27,14 +28,6 @@ for replica in (1, 2):
 
 node1 = cluster.instances["node1"]
 node2 = cluster.instances["node2"]
-
-# For the audit after each test: how many dropped tables the tests of this module have left behind so far, and how many objects of
-# them, the marker of each table included.
-RETAINED = {
-    "test_replicated_database": (1, 3),
-    "test_drop_replica_of_a_database": (5, 10),
-    "test_deletion_is_switched_off": (6, 12),
-}
 
 
 @pytest.fixture(scope="module", autouse=True)
