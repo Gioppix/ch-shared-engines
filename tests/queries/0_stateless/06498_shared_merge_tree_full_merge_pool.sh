@@ -69,3 +69,6 @@ echo "-- all parts are merged as soon as there are free slots"
 sql "SYSTEM DISABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
 wait_for "SELECT countIf(partition != '0') = $slots + 3 FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND active"
 sql "SELECT count() = 10 * ($slots + 3) + 5, sum(k) = 55 * ($slots + 3) + 15 FROM r1"
+
+# The table stays. A merge in the background would stop at the failpoint of a later test, and that one would wait for its own merge.
+sql "SYSTEM STOP MERGES r1"

@@ -76,3 +76,6 @@ sql "SELECT part_name, count() FROM system.part_log
 echo "-- a replica that was away has the same rows"
 sql "ATTACH TABLE r3"
 sql "SELECT count(), sum(k), uniqExact(p, k) FROM r3 SETTINGS select_sequential_consistency = 1"
+
+# The tables stay. A merge in the background would stop at the failpoint of a later test, and that one would wait for its own merge.
+for table in r1 r2 r3; do sql "SYSTEM STOP MERGES $table"; done
