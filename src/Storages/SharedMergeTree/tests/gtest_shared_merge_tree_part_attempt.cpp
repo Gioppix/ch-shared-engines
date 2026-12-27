@@ -51,4 +51,26 @@ TEST_F(SharedMergeTreePartDirectoriesTest, OldAttemptKeepsDirectoryOfNewOne)
     EXPECT_TRUE(tryAdd(first));
 }
 
+/// Only the entry of a merge keeps the next one out of its directory. Otherwise a file of one could get a key of the other.
+TEST_F(SharedMergeTreePartDirectoriesTest, MergeOfNewEpochWaitsForStoppedOne)
+{
+    const auto first = makeWriter(1);
+    const auto second = makeWriter(2);
+    const auto third = makeWriter(3);
+
+    /// 1. The first merge is discarded, the second one begins, and then the first attempt is destroyed.
+    ASSERT_TRUE(tryAdd(first));
+    remove(first);
+    ASSERT_TRUE(tryAdd(second));
+    remove(first);
+
+    /// 2. The epoch ends. The second merge is told to stop, but it still runs when a merge of the new epoch selects the same parts.
+    EXPECT_FALSE(tryAdd(third));
+
+    /// 3. The second merge creates one more file before it stops.
+    directories.createKey("store/table/tmp_merge_1_0_1_1/data.bin");
+    EXPECT_EQ(getNumberOfKeys(second), 1);
+    EXPECT_EQ(getNumberOfKeys(third), 0);
+}
+
 }
