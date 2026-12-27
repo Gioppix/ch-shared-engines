@@ -775,6 +775,25 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     return results;
 }
 
+void StorageSharedMergeTree::checkHasSameTypes(
+    const NamesAndTypesList & columns, const NamesAndTypesList & source_columns, const String & source_name, const String & command)
+{
+    MapWithMemoryTracking<std::string_view, const IDataType *> source_types;
+    for (const auto & column : source_columns)
+        source_types.emplace(column.name, column.type.get());
+    for (const auto & column : columns)
+    {
+        const auto it = source_types.find(column.name);
+        if (it == source_types.end() || it->second->getName() == column.type->getName())
+            continue;
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "Cannot execute {}, because the column {} has the type {} here and {} in {}. The stored values are the same, but keys, indexes, "
+            "projections, TTLs and defaults can calculate something else from them, for example the hour in another time zone. Give both the same "
+            "type, or use INSERT ... SELECT",
+            command, backQuote(column.name), column.type->getName(), it->second->getName(), source_name);
+    }
+}
+
 void StorageSharedMergeTree::checkHasSameTTL(
     const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata, const String & command)
 {
@@ -1179,10 +1198,13 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     if (!is_all)
         only_partition_id = getPartitionIDFromQuery(partition, query_context);
     const auto get_command = [&](const String & id) { return fmt::format("{} PARTITION {} FROM", replace ? "REPLACE" : "ATTACH", id); };
-    /// The TTL counts for all partitions.
-    checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, get_command(only_partition_id.value_or("ALL")));
+    /// These count for all partitions.
+    const auto command = get_command(only_partition_id.value_or("ALL"));
+    checkHasSameTypes(metadata_snapshot->getColumns().getAllPhysical(), source_metadata_snapshot->getColumns().getAllPhysical(),
+        source.getStorageID().getNameForLogs(), command);
+    checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, command);
     if (shared_source)
-        checkHasSameDerivedData(*metadata_snapshot, source, *source_metadata_snapshot, get_command(only_partition_id.value_or("ALL")));
+        checkHasSameDerivedData(*metadata_snapshot, source, *source_metadata_snapshot, command);
 
     /// All of them are taken and checked before the first commit. An insert into the source after that changes nothing.
     MapWithMemoryTracking<String, DataPartsVector> partitions;
@@ -1428,6 +1450,8 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
             source.zookeeper_info.zookeeper_name, zookeeper_info.zookeeper_name);
     const auto partition_id = getPartitionIDFromQuery(partition, query_context);
     const String command = fmt::format("MOVE PARTITION {} TO TABLE", partition_id);
+    checkHasSameTypes(metadata_snapshot->getColumns().getAllPhysical(), source_metadata_snapshot->getColumns().getAllPhysical(),
+        source.getStorageID().getNameForLogs(), command);
     checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, command);
     checkHasSameDerivedData(*metadata_snapshot, source, *source_metadata_snapshot, command);
 
