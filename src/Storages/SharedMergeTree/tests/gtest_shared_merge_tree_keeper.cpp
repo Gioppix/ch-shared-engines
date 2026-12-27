@@ -3437,8 +3437,9 @@ TEST_F(SharedMergeTreeKeeperTest, DropReleasesReferences)
     part.own_bytes = 0;
     zk->create(table.partsPath() + "/" + part.name, serializeRecord(part), zkutil::CreateMode::Persistent);
     /// The entry of the log names the same part.
-    auto change = entry("attach", 'f', 1);
+    auto change = entry("attach", 'c', 1);
     change.added.emplace_back().part = part;
+    ASSERT_NO_THROW(serializeRecord(change));
     zk->create(table.logPath(1), serializeRecord(change), zkutil::CreateMode::Persistent);
 
     const Reference own{marker.incarnation, "/t", source.own_blobs, source.own_bytes, {}};
