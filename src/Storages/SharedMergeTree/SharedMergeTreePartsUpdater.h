@@ -4,6 +4,7 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Common/InlinedVectorWithMemoryTracking.h>
 #include <Common/ListWithMemoryTracking.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
@@ -70,8 +71,20 @@ public:
     /// `commit` keeps the floor, so its evidence stays in the log until then.
     struct Unresolved
     {
-        std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, std::unique_ptr<SharedMergeTreeKeeper::Commit>> commit;
-        SharedMergeTreePartAttemptPtr attempt;
+        using Commit = std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, std::unique_ptr<SharedMergeTreeKeeper::Commit>>;
+        /// Most commits have one, which needs no allocation. All are of the same epoch.
+        using Attempts = InlinedVectorWithMemoryTracking<SharedMergeTreePartAttemptPtr, 1>;
+
+        Unresolved() = default;
+        Unresolved(Commit commit_, Attempts attempts_);
+        Unresolved(Commit commit_, SharedMergeTreePartAttemptPtr attempt);
+
+        const String & epoch() const { return attempts.front()->getJoined().epoch.epoch; }
+        /// For messages.
+        String describe() const;
+
+        Commit commit;
+        Attempts attempts;
     };
 
     SharedMergeTreePartsUpdater(StorageSharedMergeTree & storage_, const StorageID & table_id, ContextPtr context_);
@@ -99,6 +112,12 @@ public:
 
     Snapshot getSnapshot() const;
     Snapshot getSnapshot(const NameSet & partition_ids) const;
+
+    /// The records of the detached parts at the same position, by their uid. No query reads such a part, so none of them is open.
+    using DetachedParts = MapWithMemoryTracking<String, std::shared_ptr<const SharedMergeTree::PartRecord>>;
+    DetachedParts getDetachedParts() const;
+    /// Nothing if there is none with this uid.
+    std::shared_ptr<const SharedMergeTree::PartRecord> tryGetDetachedPart(const String & uid) const;
 
     /// Applies the log up to the head in the session of `joined_`, and returns the parts of these partitions. Throws if
     /// `joined_` is not the current one any more.
@@ -220,6 +239,13 @@ private:
         Int64 position = -1;
         String last_entry_id;
         TrackedParts parts;
+        DetachedParts detached;
+    };
+
+    struct DetachedChange
+    {
+        DetachedParts added;
+        VectorWithMemoryTracking<String> removed;
     };
 
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
@@ -243,6 +269,8 @@ private:
     std::optional<String> compareEntries(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 last_trimmable) const;
     /// False if its epoch is over. Then nobody can ask any more, and `activate` has read whether the part exists.
     bool keepUnresolved(Unresolved & commit);
+    /// The parts of a commit that this server has written. If they appear in the log after all, they are read from their objects.
+    void forgetLocalParts(const Unresolved & commit);
     /// The part of an own insert, if the log has not decided about it yet.
     MergeTreeData::MutableDataPartPtr takeLocalPart(const String & uid);
 
@@ -254,7 +282,8 @@ private:
     /// Sets the watch and looks in one step, so no entry is missed in between. Returns true if the entry is already there.
     bool watchNextEntry(const Joined & current);
     /// Everything that belongs to one position changes under one lock.
-    void change(TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, EntryID last_entry);
+    void change(
+        TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, DetachedChange detached, EntryID last_entry);
     void writePosition(const Joined & current);
     /// Without this, removed parts would stay in memory although nobody reads them, and all of them would count as used.
     void forgetRemovedParts() noexcept;
@@ -276,6 +305,7 @@ private:
 
     /// The current state. Guarded by the lock of the parts of the storage, like the parts that are opened.
     TrackedParts parts;
+    DetachedParts detached_parts;
     std::atomic<Int64> position = -1;
     std::atomic<UInt64> unopened_generation = 0;
     std::atomic<size_t> unopened_count = 0;

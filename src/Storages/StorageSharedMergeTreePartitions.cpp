@@ -1,18 +1,30 @@
 #include <Storages/StorageSharedMergeTree.h>
 
 #include <Core/Settings.h>
+#include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
+#include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Parsers/ASTPartition.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskBase.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Storages/SharedMergeTree/copyPartWithoutCalculatedFiles.h>
+#include <Storages/StorageProxy.h>
 #include <Common/FailPoint.h>
+#include <Common/LockMemoryExceptionInThread.h>
+#include <Common/OptimizedRegularExpression.h>
+#include <Common/likePatternToRegexp.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
+#include <Common/scope_guard_safe.h>
 #include <Common/setThreadName.h>
+#include <base/scope_guard.h>
 
 
 namespace DB
@@ -21,7 +33,11 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int ABORTED;
+    extern const int BAD_ARGUMENTS;
+    extern const int BAD_DATA_PART_NAME;
+    extern const int LIMIT_EXCEEDED;
     extern const int NO_SUCH_DATA_PART;
+    extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
@@ -30,16 +46,26 @@ namespace FailPoints
 {
     extern const char smt_drop_partition_pause_before_commit[];
     extern const char smt_drop_partition_in_small_chunks[];
+    extern const char smt_replace_partition_pause_before_commit[];
 }
 
 namespace Setting
 {
+    extern const SettingsBool allow_replace_partition_from_empty_source;
     extern const SettingsUInt64 keeper_max_retries;
     extern const SettingsUInt64 keeper_retry_initial_backoff_ms;
     extern const SettingsUInt64 keeper_retry_max_backoff_ms;
+    extern const SettingsSeconds lock_acquire_timeout;
+}
+
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsUInt64 max_bytes_to_buffer_for_packed_part;
 }
 
 using SharedMergeTree::LogEntry;
+using SharedMergeTree::Manifest;
+using SharedMergeTree::PartRecord;
 using JoinedPtr = SharedMergeTreeSession::JoinedPtr;
 using Refused = SharedMergeTreeKeeper::Refused;
 
@@ -48,14 +74,26 @@ namespace
 
 /// A large transaction holds up all other clients of Keeper: 10,000 removes took about 0.1 seconds.
 constexpr size_t max_parts_of_drop = 10000;
+/// Each of them also creates a node with its whole record and at least one reference, and the entry contains all records.
+constexpr size_t max_parts_of_detach = 1000;
+constexpr size_t max_parts_of_replace = 1000;
 
 }
 
-/// One statement that takes parts out of the table. Repeating any step of it does no harm.
-class StorageSharedMergeTree::PartsRemoval
+/// One statement that takes parts out of the table, or puts detached ones back. Repeating any step of it does no harm.
+class StorageSharedMergeTree::PartitionStatement
 {
 public:
-    PartsRemoval(StorageSharedMergeTree & storage_, const ContextPtr & context)
+    struct NewPart
+    {
+        /// Declared first, because it has to outlive the part.
+        SharedMergeTreePartAttemptPtr attempt;
+        /// Not for a detached part, which nobody reads.
+        MutableDataPartPtr part;
+    };
+    using NewParts = VectorWithMemoryTracking<NewPart>;
+
+    PartitionStatement(StorageSharedMergeTree & storage_, const ContextPtr & context)
         : storage(storage_), settings(context->getSettingsRef()), query_status(context->getProcessListElementSafe())
     {
     }
@@ -71,7 +109,7 @@ public:
     /// Calls `step` until it returns true, also in a new session.
     void run(const String & what, const std::function<bool(const JoinedPtr &)> & step)
     {
-        ZooKeeperRetriesControl retries("StorageSharedMergeTree::PartsRemoval", storage.log.load(), {
+        ZooKeeperRetriesControl retries("StorageSharedMergeTree::PartitionStatement", storage.log.load(), {
             settings[Setting::keeper_max_retries],
             settings[Setting::keeper_retry_initial_backoff_ms],
             settings[Setting::keeper_retry_max_backoff_ms],
@@ -90,14 +128,17 @@ public:
                 if (sent)
                 {
                     /// Its session is over, or it did not answer.
-                    const auto sequence = sent->resolve(*joined->keeper);
+                    const auto sequence = sent->commit->resolve(*joined->keeper);
+                    auto resolved = std::move(*sent);
                     sent.reset();
                     if (sequence)
                     {
-                        storage.updater->acknowledge(*sequence, sent_id);
-                        if (is_last)
+                        setCommitted(*sequence, resolved.id, resolved.new_parts);
+                        if (resolved.is_last)
                             return;
                     }
+                    else
+                        discard(resolved.new_parts);
                 }
                 try
                 {
@@ -118,42 +159,85 @@ public:
         {
             if (!sent)
                 throw;
+            /// Resolved in the background, like an insert. Until then nobody knows whether the objects of the new parts are used.
+            if (!sent->new_parts.empty())
+            {
+                LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
+                SharedMergeTreePartsUpdater::Unresolved::Attempts attempts;
+                attempts.reserve(sent->new_parts.size());
+                for (auto & new_part : sent->new_parts)
+                    attempts.push_back(std::move(new_part.attempt));
+                storage.updater->addUnresolved({std::move(sent->commit), std::move(attempts)});
+            }
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
                 "Unknown whether {} was finished, because the reply of Keeper was lost: {}. The statement can be repeated", what, e.message());
         }
     }
 
-    LogEntry makeEntry(const SharedMergeTreeSession::Joined & joined) const
+    /// Without `id` it gets the one of a new fence.
+    LogEntry makeEntry(const SharedMergeTreeSession::Joined & joined, const String & type, const String & id = {}) const
     {
         LogEntry entry;
-        entry.type = "drop";
+        entry.type = type;
         entry.epoch = joined.epoch.epoch;
-        entry.id = storage.session->makeFence(joined).toString();
+        entry.id = id.empty() ? storage.session->makeFence(joined).toString() : id;
         entry.replica = storage.session->getIdentity().replica;
         entry.created = time(nullptr);
         entry.resolved = joined.attempts->getResolved();
         return entry;
     }
 
+    /// The uid of a part that is made of the objects of another one.
+    SharedMergeTreePartAttemptPtr startClone(const JoinedPtr & joined) const
+    {
+        /// Nothing is written there. Two statements can use the same part, so its name would not be unique.
+        return storage.startPart(joined, 'c', "clone_" + getRandomASCIIString(32));
+    }
+
     /// Returns nothing if it was committed. Keeps the commit if nobody knows, and then throws.
     std::optional<Refused> send(
         const SharedMergeTreeSession::Joined & joined, std::unique_ptr<SharedMergeTreeKeeper::Commit> & commit, const LogEntry & entry,
-        const SharedMergeTreeKeeper::PartitionViews & views, bool is_last_)
+        const SharedMergeTreeKeeper::PartitionViews & views, NewParts && new_parts, bool is_last, bool keep_refused_parts = false)
     {
-        const auto result = commit->send(entry, storage.updater->pinFloor(), /*extra=*/ {}, /*tokens=*/ nullptr, &views);
+        const auto result = [&]
+        {
+            try
+            {
+                /// The entry can be applied before the reply arrives.
+                for (const auto & [attempt, part] : new_parts)
+                {
+                    if (part)
+                        storage.updater->addLocalPart(attempt->uid(), part);
+                    attempt->setSent();
+                }
+                return commit->send(entry, storage.updater->pinFloor(), /*extra=*/ {}, /*tokens=*/ nullptr, &views);
+            }
+            catch (...)
+            {
+                /// Nothing was sent.
+                discard(new_parts);
+                throw;
+            }
+        }();
         if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
         {
-            storage.updater->acknowledge(committed->sequence, entry.id);
-            LOG_INFO(storage.log, "Removed {} parts with the log entry {}", entry.removed.size(), committed->sequence);
+            setCommitted(committed->sequence, entry.id, new_parts);
+            /// So that no caller can discard them.
+            new_parts.clear();
+            LOG_INFO(storage.log, "The log entry {} of the type '{}' removes {} parts, detaches {} and adds {}",
+                committed->sequence, entry.type, entry.removed.size(), entry.detached.size(), entry.added.size());
             return {};
         }
         if (const auto * unknown = std::get_if<SharedMergeTreeKeeper::Unknown>(&result))
         {
-            sent = std::move(commit);
-            sent_id = entry.id;
-            is_last = is_last_;
+            sent.emplace(std::move(commit), std::exchange(new_parts, {}), entry.id, is_last);
             std::rethrow_exception(unknown->error);
         }
+        if (keep_refused_parts)
+            for (const auto & new_part : new_parts)
+                storage.updater->removeLocalPart(new_part.attempt->uid());
+        else
+            discard(new_parts);
 
         const auto & refused = std::get<Refused>(result);
         switch (refused.reason)
@@ -174,19 +258,47 @@ public:
         throw Coordination::Exception(refused.code, "Keeper has refused it at the path {}", refused.path);
     }
 
+    void discard(NewParts & new_parts)
+    {
+        for (auto & [attempt, part] : new_parts)
+        {
+            if (part)
+            {
+                storage.updater->removeLocalPart(attempt->uid());
+                storage.forgetPart(std::move(part));
+            }
+            attempt->discard();
+        }
+        new_parts.clear();
+    }
+
 private:
+    struct Sent
+    {
+        std::unique_ptr<SharedMergeTreeKeeper::Commit> commit;
+        NewParts new_parts;
+        String id;
+        bool is_last = false;
+    };
+
+    void setCommitted(Int64 sequence, const String & id, const NewParts & new_parts)
+    {
+        storage.updater->acknowledge(sequence, id);
+        for (const auto & new_part : new_parts)
+            new_part.attempt->setCommitted();
+    }
+
     StorageSharedMergeTree & storage;
     const Settings & settings;
     const QueryStatusPtr query_status;
 
     /// The last request, if its outcome is not known.
-    std::unique_ptr<SharedMergeTreeKeeper::Commit> sent;
-    String sent_id;
-    bool is_last = false;
+    std::optional<Sent> sent;
 };
 
 /// The proof is in `ARCHITECTURE.md`, section 7, "`DROP PARTITION`". The model is `Partition.tla`.
-bool StorageSharedMergeTree::tryDropPartition(const JoinedPtr & joined, const String & partition_id, PartsRemoval & removal)
+bool StorageSharedMergeTree::tryDropPartition(
+    const JoinedPtr & joined, const String & partition_id, bool detach, PartitionStatement & statement)
 {
     const auto client = std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper);
     const auto & table = *joined->table;
@@ -198,26 +310,36 @@ bool StorageSharedMergeTree::tryDropPartition(const JoinedPtr & joined, const St
     auto drop = table.allocateDrop(client, joined->epoch, partition_id, views.at(partition_id));
     if (!drop)
         return true;
-    table.removeEarlierFences(*drop, views.at(partition_id), [&] { removal.checkCancelled(); });
+    table.removeEarlierFences(*drop, views.at(partition_id), [&] { statement.checkCancelled(); });
 
-    size_t max_parts = max_parts_of_drop;
+    size_t max_parts = detach ? max_parts_of_detach : max_parts_of_drop;
     fiu_do_on(FailPoints::smt_drop_partition_in_small_chunks, { max_parts = 2; });
 
     while (true)
     {
-        removal.checkCancelled();
+        statement.checkCancelled();
         /// From now on only merges change the parts below the block number, so this list is complete.
-        auto parts = updater->applyToHead(joined, {partition_id}, [&] { removal.checkCancelled(); }).parts;
+        auto parts = updater->applyToHead(joined, {partition_id}, [&] { statement.checkCancelled(); }).parts;
         std::erase_if(parts, [&](const auto & part) { return part.info.max_block >= drop->blockNumber(); });
+        if (detach && parts.empty())
+            return true;
         std::ranges::sort(parts, {}, [](const auto & part) { return part.info.min_block; });
 
         const bool is_last = parts.size() <= max_parts;
         if (!is_last)
             parts.resize(max_parts);
 
-        auto entry = removal.makeEntry(*joined);
+        auto entry = statement.makeEntry(*joined, detach ? "detach" : "drop");
+        PartitionStatement::NewParts clones;
         for (const auto & part : parts)
+        {
             entry.removed.push_back(*part.record);
+            if (detach)
+            {
+                clones.push_back({statement.startClone(joined), nullptr});
+                entry.detached.push_back(clones.back().attempt->makeClone(*part.record));
+            }
+        }
         entry.void_ranges.push_back({{0, is_last ? drop->blockNumber() - 1 : parts.back().info.max_block}, partition_id});
 
         FailPointInjection::pauseFailPoint(FailPoints::smt_drop_partition_pause_before_commit);
@@ -225,14 +347,14 @@ bool StorageSharedMergeTree::tryDropPartition(const JoinedPtr & joined, const St
         std::optional<Refused> refused;
         if (is_last)
         {
-            refused = removal.send(*joined, drop, entry, views, is_last);
+            refused = statement.send(*joined, drop, entry, views, std::move(clones), is_last);
             if (!refused)
                 return true;
         }
         else
         {
             auto attempt = table.createAttempt(client, joined->epoch, SharedMergeTree::AttemptID::parse(entry.id), entry.type);
-            refused = removal.send(*joined, attempt, entry, views, is_last);
+            refused = statement.send(*joined, attempt, entry, views, std::move(clones), is_last);
             if (!refused)
             {
                 /// The block number is still there, so no part can have appeared below it since.
@@ -247,14 +369,14 @@ bool StorageSharedMergeTree::tryDropPartition(const JoinedPtr & joined, const St
     }
 }
 
-void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partition_id, const ContextPtr & query_context)
+void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partition_id, bool detach, const ContextPtr & query_context)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::dropPartitions");
     Strings partition_ids;
     if (partition_id)
         partition_ids.push_back(*partition_id);
     else
-        PartsRemoval(*this, query_context).run("the drop of all partitions", [&](const JoinedPtr & joined)
+        PartitionStatement(*this, query_context).run("the search for all partitions", [&](const JoinedPtr & joined)
         {
             partition_ids.clear();
             for (const auto & [id, view] : joined->table->readAllPartitions(*joined->keeper, joined->epoch))
@@ -264,55 +386,410 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
 
     for (const auto & id : partition_ids)
     {
-        PartsRemoval removal(*this, query_context);
-        removal.run(fmt::format("the drop of the partition {}", id), [&](const JoinedPtr & joined) { return tryDropPartition(joined, id, removal); });
+        PartitionStatement statement(*this, query_context);
+        statement.run(fmt::format("the {} of the partition {}", detach ? "detach" : "drop", id),
+            [&](const JoinedPtr & joined) { return tryDropPartition(joined, id, detach, statement); });
     }
 }
 
 void StorageSharedMergeTree::dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context)
 {
-    if (detach)
-        throwNotImplemented("DETACH PARTITION");
     const auto * partition_ast = partition->as<ASTPartition>();
     if (partition_ast && partition_ast->all)
-        dropPartitions({}, query_context);
+        dropPartitions({}, detach, query_context);
     else
-        dropPartitions(getPartitionIDFromQuery(partition, query_context), query_context);
+        dropPartitions(getPartitionIDFromQuery(partition, query_context), detach, query_context);
 }
 
 void StorageSharedMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &, ContextPtr query_context, TableExclusiveLockHolder & table_lock)
 {
     /// The other replicas do not have it anyway.
     table_lock.release();
-    dropPartitions({}, query_context);
+    dropPartitions({}, /*detach=*/ false, query_context);
 }
 
 void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, ContextPtr query_context)
 {
-    if (detach)
-        throwNotImplemented("DETACH PART");
-
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::dropPart");
     const auto info = MergeTreePartInfo::fromPartName(part_name, format_version);
+    /// It refers to rows by the block numbers of their parts, so nobody could attach it again.
+    if (detach && info.isPatch())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot detach the patch part {}", part_name);
     const auto partition_id = info.getPartitionId();
-    PartsRemoval removal(*this, query_context);
-    removal.run(fmt::format("the drop of the part {}", part_name), [&](const JoinedPtr & joined)
+    PartitionStatement statement(*this, query_context);
+    statement.run(fmt::format("the {} of the part {}", detach ? "detach" : "drop", part_name), [&](const JoinedPtr & joined)
     {
         /// Before the parts, so that another statement which is committed in between is noticed.
         const auto views = joined->table->readPartitions(*joined->keeper, joined->epoch, {partition_id});
-        const auto parts = updater->applyToHead(joined, {partition_id}, [&] { removal.checkCancelled(); }).parts;
+        const auto parts = updater->applyToHead(joined, {partition_id}, [&] { statement.checkCancelled(); }).parts;
         const auto part = std::ranges::find(parts, part_name, [](const auto & state) -> const String & { return state.record->name; });
         if (part == parts.end())
             throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "There is no part {} in {}. It can have been merged", part_name, getStorageID().getNameForLogs());
 
-        auto entry = removal.makeEntry(*joined);
+        auto entry = statement.makeEntry(*joined, detach ? "detach" : "drop");
         entry.removed.push_back(*part->record);
+        PartitionStatement::NewParts clones;
+        if (detach)
+        {
+            clones.push_back({statement.startClone(joined), nullptr});
+            entry.detached.push_back(clones.back().attempt->makeClone(*part->record));
+        }
         /// Also for a merged part: the rows of all these blocks are in it, or were removed before.
         entry.void_ranges.push_back({{info.min_block, info.max_block}, partition_id});
         auto attempt = joined->table->createAttempt(
             std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper), joined->epoch, SharedMergeTree::AttemptID::parse(entry.id), entry.type);
-        return !removal.send(*joined, attempt, entry, views, /*is_last_=*/ true);
+        return !statement.send(*joined, attempt, entry, views, std::move(clones), /*is_last=*/ true);
     });
+}
+
+DetachedPartsInfo StorageSharedMergeTree::getDetachedParts() const
+{
+    DetachedPartsInfo res;
+    for (const auto & [_, record] : updater->getDetachedParts())
+    {
+        auto & part = res.emplace_back(DetachedPartInfo::parseDetachedPartName(overlay_disk, record->name, format_version));
+        part.record.emplace(record->bytes, record->created);
+    }
+    return res;
+}
+
+StorageSharedMergeTree::DetachedRecords StorageSharedMergeTree::selectDetachedParts(
+    const ASTPtr & partition, bool part, bool part_like, const ContextPtr & query_context) const
+{
+    std::function<bool(const PartRecord &)> is_selected;
+    if (part_like)
+    {
+        auto regexp = std::make_shared<OptimizedRegularExpression>(
+            likePatternToRegexp(getPartNameFromAST(partition)), OptimizedRegularExpression::RE_NO_CAPTURE | OptimizedRegularExpression::RE_DOT_NL);
+        is_selected = [regexp](const auto & record) { return regexp->match(record.name); };
+    }
+    else if (part)
+        is_selected = [name = getPartNameFromAST(partition)](const auto & record) { return record.name == name; };
+    else if (partition->as<ASTPartition &>().all)
+        is_selected = [](const auto &) { return true; };
+    else
+        is_selected = [this, id = getPartitionIDFromQuery(partition, query_context)](const auto & record)
+        {
+            return MergeTreePartInfo::fromPartName(record.name, format_version).getPartitionId() == id;
+        };
+
+    DetachedRecords res;
+    for (const auto & [_, record] : updater->getDetachedParts())
+        if (is_selected(*record))
+            res.push_back(record);
+    if (part && !part_like && res.empty())
+        throw Exception(ErrorCodes::BAD_DATA_PART_NAME, "Detached part \"{}\" not found", getPartNameFromAST(partition));
+
+    std::ranges::sort(res, {}, [this](const auto & record) { return MergeTreePartInfo::fromPartName(record->name, format_version); });
+    return res;
+}
+
+void StorageSharedMergeTree::dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr query_context)
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::dropDetached");
+    PartitionStatement statement(*this, query_context);
+    statement.run("the drop of detached parts", [&](const JoinedPtr & joined)
+    {
+        updater->waitForHead(joined, [&] { statement.checkCancelled(); });
+        auto records = selectDetachedParts(partition, part, part_like, query_context);
+        if (records.empty())
+            return true;
+        const bool is_last = records.size() <= max_parts_of_drop;
+        if (!is_last)
+            records.resize(max_parts_of_drop);
+
+        /// Without a void range, because the rows were taken out of the table by the `DETACH`.
+        auto entry = statement.makeEntry(*joined, "drop");
+        for (const auto & record : records)
+            entry.removed.push_back(*record);
+        auto attempt = joined->table->createAttempt(
+            std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper), joined->epoch, SharedMergeTree::AttemptID::parse(entry.id), entry.type);
+        /// If one of them was attached or dropped in the meantime, the others are looked up again.
+        return !statement.send(*joined, attempt, entry, /*views=*/ {}, /*new_parts=*/ {}, is_last) && is_last;
+    });
+}
+
+bool StorageSharedMergeTree::tryAttachPart(
+    const JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement)
+{
+    new_name.clear();
+    updater->waitForHead(joined, [&] { statement.checkCancelled(); });
+    const auto detached_record = updater->tryGetDetachedPart(detached_uid);
+    if (!detached_record)
+        return true;
+    const auto & detached = *detached_record;
+
+    PartitionStatement::NewParts new_parts;
+    auto & [attempt, part] = new_parts.emplace_back(statement.startClone(joined), nullptr);
+    /// Before the block number, because merges have to wait for that one.
+    auto manifest = detached.manifest ? readManifest(detached) : Manifest{};
+
+    auto info = MergeTreePartInfo::fromPartName(detached.name, format_version);
+    auto attach = joined->table->allocateAttach(
+        std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper), joined->epoch, info.getPartitionId());
+    /// The level stays, because the part was merged by the rules of this table.
+    info.min_block = info.max_block = attach->blockNumber();
+    info.mutation = 0;
+    new_name = info.getPartNameAndCheckFormat(format_version);
+
+    auto entry = statement.makeEntry(*joined, "attach", attempt->uid());
+    entry.removed.push_back(detached);
+    entry.added.push_back({attempt->makeAttached(detached, new_name, std::move(manifest)), {}});
+    /// A damaged part is refused here. In the table it would make queries fail.
+    part = openPart(entry.added.front().part, /*small_files=*/ {});
+    /// Refused if another statement has taken the detached part, or if a drop of the partition has taken the block number away.
+    return !statement.send(*joined, attach, entry, /*views=*/ {}, std::move(new_parts), /*is_last=*/ true);
+}
+
+PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
+    const PartitionCommand & command, const StorageMetadataPtr &, ContextPtr query_context)
+{
+    if (!command.from_path.empty())
+        throwNotImplemented("ATTACH PART ... FROM a directory");
+
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::attachPartition");
+    DetachedRecords records;
+    PartitionStatement search(*this, query_context);
+    search.run("the search for detached parts", [&](const JoinedPtr & joined)
+    {
+        updater->waitForHead(joined, [&] { search.checkCancelled(); });
+        records = selectDetachedParts(command.partition, command.part, /*part_like=*/ false, query_context);
+        return true;
+    });
+
+    /// One commit for each part, as in the other engines of the family.
+    PartitionCommandsResultInfo results;
+    for (const auto & record : records)
+    {
+        String new_name;
+        PartitionStatement statement(*this, query_context);
+        statement.run(fmt::format("the attach of the part {}", record->name),
+            [&](const JoinedPtr & joined) { return tryAttachPart(joined, record->uid, new_name, statement); });
+        if (!new_name.empty())
+            results.push_back({
+                .command_type = "ATTACH_PART",
+                .partition_id = MergeTreePartInfo::fromPartName(new_name, format_version).getPartitionId(),
+                .part_name = new_name,
+                .old_part_name = record->name});
+        else if (command.part)
+            throw Exception(ErrorCodes::BAD_DATA_PART_NAME, "Another statement has attached or dropped the detached part {}", record->name);
+    }
+    return results;
+}
+
+struct StorageSharedMergeTree::CopiedPart
+{
+    PartitionStatement::NewPart new_part;
+    PartRecord record;
+};
+
+StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::copyPart(
+    const JoinedPtr & joined, const DataPartPtr & source, const MergeTreePartInfo & info, Int32 metadata_version,
+    bool keep_calculated_files, const PartitionStatement & statement, const ContextPtr & query_context)
+{
+    const auto directory = "tmp_replace_from_" + getRandomASCIIString(32);
+    CopiedPart result;
+    auto & [attempt, part] = result.new_part;
+    attempt = startPart(joined, 'c', directory);
+
+    auto invalidated_columns = IMergeTreeDataPart::getSystemColumnsToInvalidate(source->info);
+    invalidated_columns.insert(source->invalidated_system_columns.begin(), source->invalidated_system_columns.end());
+    MutableDataPartStoragePtr storage;
+    if (keep_calculated_files)
+    {
+        IDataPartStorage::ClonePartParams params;
+        /// Otherwise the archive of a packed part would be written again, and all of its data would go through this server. The version in
+        /// the record is the one that counts. For the same reason `copy_instead_of_hardlink` is not set. Nothing is ever linked here.
+        params.keep_metadata_version = true;
+        params.invalidated_columns_to_write = std::move(invalidated_columns);
+        storage = source->getDataPartStorage().freezeRemote(
+            relative_data_path, directory, overlay_disk, query_context->getReadSettings(), query_context->getWriteSettings(),
+            /*save_metadata_callback=*/ {}, params);
+    }
+    else
+    {
+        const SharedMergeTree::CopyPartSettings copy_settings
+        {
+            .read_settings = query_context->getReadSettings(),
+            .write_settings = query_context->getWriteSettings(),
+            .temporary_data = query_context->getTempDataOnDisk(),
+            .max_bytes_to_buffer_for_packed_part = (*getSettings())[MergeTreeSetting::max_bytes_to_buffer_for_packed_part],
+            .check_cancelled = [&] { statement.checkCancelled(); },
+        };
+        storage = SharedMergeTree::copyPartWithoutCalculatedFiles(
+            dynamic_cast<const DataPartStorageOnDiskBase &>(source->getDataPartStorage()), source->checksums, overlay_disk, relative_data_path,
+            directory, invalidated_columns, copy_settings);
+    }
+
+    part = MergeTreeDataPartBuilder(*this, info.getPartNameAndCheckFormat(format_version), storage, getReadSettings(), PartDirIntent::OpenExisting)
+        .withPartInfo(info)
+        .withPartFormatFromDisk()
+        .build();
+    part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
+    part->setMetadataVersion(metadata_version);
+    part->modification_time = time(nullptr);
+    part->version->loadAndUpdateMetadata();
+    result.record = attempt->makeRecord(*part, /*is_copy=*/ true);
+    return result;
+}
+
+bool StorageSharedMergeTree::tryReplacePartition(
+    const JoinedPtr & joined, const String & partition_id, bool replace, CopiedParts & copies, PartitionStatement & statement)
+{
+    const auto client = std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper);
+    const auto & table = *joined->table;
+
+    /// As for `DROP PARTITION`: before the block numbers, so that another statement which is committed in between is noticed.
+    SharedMergeTreeKeeper::PartitionViews views;
+    if (replace)
+        views = table.readPartitions(*joined->keeper, joined->epoch, {partition_id});
+    const auto view = views.find(partition_id);
+    auto entry = statement.makeEntry(*joined, "replace");
+    auto commit = table.allocateReplace(
+        client, joined->epoch, SharedMergeTree::AttemptID::parse(entry.id), partition_id, view == views.end() ? nullptr : &view->second, copies.size());
+    if (commit->blockNumber())
+    {
+        table.removeEarlierFences(*commit, view->second, [&] { statement.checkCancelled(); });
+        entry.void_ranges.push_back({{0, commit->blockNumber() - 1}, partition_id});
+    }
+
+    for (size_t i = 0; i < copies.size(); ++i)
+    {
+        auto & [new_part, record] = copies[i];
+        auto & part = *new_part.part;
+        setBlockNumber(part, commit->blockNumbers()[i]);
+        moveToFinalDirectory(part, new_part.attempt->uid());
+        record.name = part.name;
+        /// Without its small files. The entry can have a thousand parts, and every replica reads all of it.
+        entry.added.push_back({record, {}});
+    }
+
+    while (true)
+    {
+        statement.checkCancelled();
+        entry.removed.clear();
+        if (commit->blockNumber())
+        {
+            /// From now on only merges change the parts below the block number, so this list is complete.
+            for (const auto & part : updater->applyToHead(joined, {partition_id}, [&] { statement.checkCancelled(); }).parts)
+                if (part.info.max_block < commit->blockNumber())
+                    entry.removed.push_back(*part.record);
+            if (entry.removed.size() > max_parts_of_drop)
+                throw Exception(ErrorCodes::LIMIT_EXCEEDED,
+                    "Cannot replace the {} parts of the partition {} in one transaction, the limit is {}. Wait until they are merged",
+                    entry.removed.size(), partition_id, max_parts_of_drop);
+        }
+        FailPointInjection::pauseFailPoint(FailPoints::smt_replace_partition_pause_before_commit);
+
+        PartitionStatement::NewParts new_parts;
+        /// If this throws, each copy still has its attempt.
+        new_parts.reserve(copies.size());
+        for (auto & copy : copies)
+            new_parts.push_back(std::move(copy.new_part));
+        SCOPE_EXIT({
+            /// Empty if they were sent, and nobody knows yet what has become of them.
+            for (size_t i = 0; i < new_parts.size(); ++i)
+                copies[i].new_part = std::move(new_parts[i]);
+            if (new_parts.empty())
+                copies.clear();
+        });
+        const auto refused = statement.send(*joined, commit, entry, views, std::move(new_parts), /*is_last=*/ true, /*keep_refused_parts=*/ true);
+        if (!refused)
+            return true;
+        /// After a merge, the list has to be read again. Everything else needs new block numbers.
+        if (refused->reason != Refused::Reason::MissingInput)
+            return false;
+    }
+}
+
+void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr query_context)
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::replacePartitionFrom");
+    const auto & query_settings = query_context->getSettingsRef();
+    const auto lock = lockForShare(query_context->getCurrentQueryId(), query_settings[Setting::lock_acquire_timeout]);
+    const auto source_lock = source_table->lockForShare(query_context->getCurrentQueryId(), query_settings[Setting::lock_acquire_timeout]);
+    if (partition->as<ASTPartition &>().all)
+        throwNotImplemented("ATTACH PARTITION ALL FROM");
+
+    const auto metadata_snapshot = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    const auto source_metadata_snapshot = source_table->getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    auto & source = checkStructureAndGetMergeTreeData(
+        source_table, source_metadata_snapshot, metadata_snapshot, /*allow_different_partition_key=*/ false);
+    const auto partition_id = getPartitionIDFromQuery(partition, query_context);
+    const String command = fmt::format("{} PARTITION {} FROM", replace ? "REPLACE" : "ATTACH", partition_id);
+
+    PartitionStatement statement(*this, query_context);
+    DataPartsVector source_parts;
+    DataPartsVector source_patches;
+    const auto shared_source = castStorage<StorageSharedMergeTree>(source_table, DeferredTable::Load);
+    const bool is_same_engine = shared_source != nullptr;
+    if (shared_source)
+    {
+        /// All parts that were acknowledged on any replica. As long as they are held here, nobody deletes their objects.
+        const auto check_cancelled = [&] { statement.checkCancelled(); };
+        const auto source_joined = shared_source->session->tryGetJoined();
+        if (!source_joined)
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table {} is in readonly mode at the moment", source.getStorageID().getNameForLogs());
+        shared_source->updater->waitForHead(source_joined, check_cancelled);
+        source_parts = shared_source->updater->getOpenedParts(check_cancelled, partition_id);
+        shared_source->updater->checkReadable();
+    }
+    else
+    {
+        const auto parts_lock = source.lockParts();
+        source_parts = source.getVisibleDataPartsVectorInPartition(query_context, partition_id, parts_lock);
+        source_patches = source.getPatchPartsVectorForPartition(partition_id, parts_lock);
+    }
+    source.assertNoPatchesForParts(source_parts, source_patches, command);
+    source.assertNoUnappliedMetadataMutationsForParts(source_parts, source_metadata_snapshot, command);
+    for (const auto & part : source_parts)
+        if (!canReplacePartition(part))
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Cannot execute {}, because the part {} has another granularity than the table", command, part->name);
+    if (source_parts.empty())
+    {
+        if (!replace)
+            return;
+        if (!query_settings[Setting::allow_replace_partition_from_empty_source])
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "The table {} has no parts in the partition {}, so {} would only drop the partition. Use `DROP PARTITION` for that, "
+                "or the setting `allow_replace_partition_from_empty_source`", source.getStorageID().getNameForLogs(), partition_id, command);
+    }
+    if (source_parts.size() > max_parts_of_replace)
+        throw Exception(ErrorCodes::LIMIT_EXCEEDED,
+            "Cannot add {} parts in one transaction, the limit is {}. Merge the parts of {} first",
+            source_parts.size(), max_parts_of_replace, source.getStorageID().getNameForLogs());
+
+    CopiedParts copies;
+    auto discard_copies = [&]
+    {
+        PartitionStatement::NewParts new_parts;
+        new_parts.reserve(copies.size());
+        for (auto & copy : copies)
+            new_parts.push_back(std::move(copy.new_part));
+        copies.clear();
+        statement.discard(new_parts);
+    };
+    SCOPE_EXIT_MEMORY_SAFE({ discard_copies(); });
+    statement.run(command, [&](const JoinedPtr & joined)
+    {
+        /// A part can only be committed under the epoch that has written it.
+        if (!copies.empty() && copies.front().new_part.attempt->getJoined().epoch.epoch != joined->epoch.epoch)
+            discard_copies();
+        while (copies.size() < source_parts.size())
+        {
+            statement.checkCancelled();
+            const auto & part = source_parts[copies.size()];
+            /// The block number is only a placeholder. If both tables merge in different ways, the part counts as not merged yet.
+            const MergeTreePartInfo info(partition_id, 0, 0, getLevelForAdoptedPart(source, part->info.level));
+            copies.push_back(copyPart(joined, part, info, metadata_snapshot->getMetadataVersion(), is_same_engine, statement, query_context));
+        }
+        return tryReplacePartition(joined, partition_id, replace, copies, statement);
+    });
+
+    if (!is_same_engine && !source_parts.empty() && metadata_snapshot->hasProjections())
+        LOG_WARNING(log, "The parts of the partition {} were copied from another engine without their projections, so they are not merged "
+            "with new parts until the projections are built. For that, set `materialize_projections_on_merge` = 1 and run "
+            "OPTIMIZE TABLE {} PARTITION ID '{}' FINAL before the next insert", partition_id, getStorageID().getFullTableName(), partition_id);
 }
 
 }

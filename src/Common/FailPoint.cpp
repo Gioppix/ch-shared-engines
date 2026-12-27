@@ -75,6 +75,8 @@ namespace DB
     REGULAR(rocksdb_rename_fail_reopen) \
     ONCE(smt_commit_merge_mutate_zk_fail_after_op) \
     ONCE(smt_commit_merge_mutate_zk_fail_before_op) \
+    ONCE(smt_commit_partition_zk_fail_after_op) \
+    ONCE(smt_commit_partition_zk_fail_before_op) \
     ONCE(smt_commit_write_zk_fail_after_op) \
     ONCE(smt_commit_write_zk_fail_before_op) \
     ONCE(smt_restore_attach_retry) \
@@ -108,9 +110,11 @@ namespace DB
     PAUSEABLE_ONCE(smt_drop_replica_pause_before_removal) \
     REGULAR(smt_drop_table_throw_before_cleanup) \
     PAUSEABLE_ONCE(smt_drop_partition_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_replace_partition_pause_before_commit) \
     REGULAR(smt_drop_partition_in_small_chunks) \
     PAUSEABLE_ONCE(smt_backup_pause_before_open) \
     REGULAR(smt_slow_deletion_of_objects) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \
     ONCE(smt_insert_retry_timeout) \

@@ -224,6 +224,8 @@ private:
     /// replicas can merge the same parts, for example if the first one has lost its job. Then this server can have both results for
     /// a moment.
     static String getPartDirectory(const String & part_name, const String & uid);
+    /// Gives a part of a single block, whose commit is about to be sent, its number and its name.
+    static void setBlockNumber(IMergeTreeDataPart & part, Int64 block_number);
     /// Gives a part that this server has written its final directory.
     static void moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid);
     /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
@@ -315,10 +317,29 @@ private:
     void dropPart(const String & part_name, bool detach, ContextPtr query_context) override;
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context) override;
     /// These are in `StorageSharedMergeTreePartitions.cpp`. Without an id all partitions, one after the other.
-    void dropPartitions(const std::optional<String> & partition_id, const ContextPtr & query_context);
-    class PartsRemoval;
-    /// Returns false if it has to begin again with a new block number.
-    bool tryDropPartition(const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, PartsRemoval & removal);
+    void dropPartitions(const std::optional<String> & partition_id, bool detach, const ContextPtr & query_context);
+    class PartitionStatement;
+    /// Both return false if they have to begin again with a new block number.
+    bool tryDropPartition(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool detach, PartitionStatement & statement);
+    /// `new_name` stays empty if another statement has taken the detached part.
+    bool tryAttachPart(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
+    /// Copies of parts of another table, or of this one, that only wait for their block numbers.
+    struct CopiedPart;
+    using CopiedParts = VectorWithMemoryTracking<CopiedPart>;
+    CopiedPart copyPart(
+        const SharedMergeTreeSession::JoinedPtr & joined, const DataPartPtr & source, const MergeTreePartInfo & info, Int32 metadata_version,
+        bool keep_calculated_files, const PartitionStatement & statement, const ContextPtr & query_context);
+    /// One commit adds all of these parts and, with `replace`, removes all others of the partition. Keeps `copies` if it returns false.
+    bool tryReplacePartition(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool replace, CopiedParts & copies,
+        PartitionStatement & statement);
+    /// The detached parts that a statement names, in the order of their blocks. Throws if one is named that does not exist.
+    using DetachedRecords = VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>>;
+    DetachedRecords selectDetachedParts(const ASTPtr & partition, bool part, bool part_like, const ContextPtr & query_context) const;
+    DetachedPartsInfo getDetachedParts() const override;
+    void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr query_context) override;
     PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;
     void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr query_context) override;
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr query_context) override;

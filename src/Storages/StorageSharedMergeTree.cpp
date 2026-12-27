@@ -837,8 +837,10 @@ PackedFilesHeadPtr StorageSharedMergeTree::readMetadata(const PartRecord & recor
 
 Manifest StorageSharedMergeTree::readManifest(const PartRecord & record) const
 {
-    /// As a file of the disk, so that the manifest is read through the same caches as the files of a part.
-    const auto directory = std::filesystem::path(relative_data_path) / ("manifest_" + getPartDirectory(record.name, record.uid));
+    /// As a file of the disk, so that the manifest is read through the same caches as the files of a part. Two statements can
+    /// attach the same part at the same time, so each reader has a directory of its own.
+    const auto directory = std::filesystem::path(relative_data_path)
+        / fmt::format("manifest_{}_{}", getPartDirectory(record.name, record.uid), getRandomASCIIString(8));
     const auto path = directory / "manifest";
     VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> files;
     files.push_back({"manifest", {StoredObject(getObjectPath(record.manifest->key), path, record.manifest->size)}, {}});
@@ -846,6 +848,27 @@ Manifest StorageSharedMergeTree::readManifest(const PartRecord & record) const
     SCOPE_EXIT_MEMORY_SAFE({ overlay_disk->removeRecursive(directory); });
 
     return parseRecord<Manifest>(readMetadata(record, path, record.manifest->size, record.metadata_hash)->getData());
+}
+
+void StorageSharedMergeTree::setBlockNumber(IMergeTreeDataPart & part, Int64 block_number)
+{
+    part.info.min_block = block_number;
+    part.info.max_block = block_number;
+    part.setName(part.getNewName(part.info));
+
+    /// With `part_minmax_index_columns = 'with_block_number_offset'`, parts are skipped by the range of `_block_number`. So the index
+    /// may never be older than the block number, or queries would leave out the rows of the part.
+    const auto metadata_snapshot = part.getMetadataSnapshot();
+    const auto columns = getMinMaxColumns(*metadata_snapshot, part.storage.getSettings());
+    if (std::ranges::none_of(columns, [&](const auto & column) { return metadata_snapshot->isVirtualColumn(column.name); }))
+        return;
+    auto index = std::make_shared<IMergeTreeDataPart::MinMaxIndex>(*part.getMinMaxIndex());
+    if (!index->initialized)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The part {} has no min-max index before its commit", part.name);
+    while (index->hyperrectangle.size() < columns.size())
+        index->hyperrectangle.push_back(Range::createWholeUniverse());
+    index->setComputedBlockColumns(part, part.rows_count, metadata_snapshot);
+    part.setMinMaxIndex(std::move(index));
 }
 
 void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid)
@@ -878,6 +901,8 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         files.push_back({blob.path, {StoredObject(getObjectPath(blob.key), directory / blob.path, blob.size)}, {}});
     for (auto & small_file : manifest.files)
         files.push_back({small_file.path, {}, std::move(small_file.data)});
+    if (record.invalidated_columns)
+        files.push_back({IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, {}, *record.invalidated_columns});
     mountDirectory(*overlay_disk, directory, std::move(files));
 
     MutableDataPartPtr part;
@@ -916,6 +941,8 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
             .build();
         part->setUniqueName(directory_name);
         part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
+        /// A part that was copied from another table still contains the version of that one, which means nothing here.
+        part->setMetadataVersion(record.metadata_version);
         part->modification_time = record.created;
         part->version->loadAndUpdateMetadata();
 
@@ -988,10 +1015,9 @@ void StorageSharedMergeTree::checkAlterPartitionIsPossible(
 {
     for (const auto & command : commands)
     {
-        if (command.type != PartitionCommand::DROP_PARTITION)
+        if (command.type != PartitionCommand::DROP_PARTITION && command.type != PartitionCommand::ATTACH_PARTITION
+            && command.type != PartitionCommand::DROP_DETACHED_PARTITION && command.type != PartitionCommand::REPLACE_PARTITION)
             throwNotImplemented(command.typeToString());
-        if (command.detach)
-            throwNotImplemented("DETACH PARTITION");
     }
     MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, query_context);
 }
@@ -1216,16 +1242,6 @@ CursorPromotersMap StorageSharedMergeTree::buildPromoters()
 void StorageSharedMergeTree::dropPartsNoWaitNoThrow(const Strings &)
 {
     LOG_ERROR(log, "{} does not support the removal of parts yet, so nothing is removed", getName());
-}
-
-PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(const PartitionCommand &, const StorageMetadataPtr &, ContextPtr)
-{
-    throwNotImplemented("ATTACH PARTITION");
-}
-
-void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr &, const ASTPtr &, bool, ContextPtr)
-{
-    throwNotImplemented("REPLACE PARTITION");
 }
 
 void StorageSharedMergeTree::movePartitionToTable(const StoragePtr &, const ASTPtr &, ContextPtr)

@@ -311,6 +311,7 @@ public:
     String retiredPath(const String & uid) const;
     /// Its children are the parts that use objects of this one.
     String referencesPath(const String & uid) const;
+    String referencePath(const String & owner, const String & referrer) const;
     String logPath() const;
     String logPath(Int64 sequence) const;
     static Int64 parseLogName(std::string_view name);
@@ -456,9 +457,10 @@ public:
         /// another entry has to follow before they can go.
         bool is_newest_garbage = false;
         Int64 newest_entry = -1;
-        /// Nothing is left, not even something that has to wait for a replica or a reference: there is no `retired` record, each
-        /// open epoch has passed all entries of the log, and these are only the newest one, if it has removed no part, and the
-        /// ones that are too young. While `Holding::holds_all` is set, there must not be any of the latter.
+        /// Nothing is left, not even something that has to wait for a replica: each open epoch has passed all entries of the log, and
+        /// these are only the newest one, if it has removed no part, and the ones that are too young. A `retired` record can still
+        /// wait for its last reference. It goes when a part is deleted, so there is a round then. While `Holding::holds_all` is set,
+        /// there must not be any entry that is too young, and no `retired` record.
         bool is_finished = false;
         /// Garbage that has to wait because of `Holding`.
         size_t held = 0;
@@ -486,6 +488,10 @@ public:
         /// The uids that were being deleted then. A new one can belong to an entry that is held here, if it is old enough for another
         /// replica. If that one has died, somebody has to finish the deletion.
         UnorderedSetWithMemoryTracking<String> being_deleted;
+        /// The `retired` records that had a reference when they were read. They can be many, and stay for months, so they are not
+        /// read in each round. The caller removes what it has released the last reference of, and forgets all of them sometimes,
+        /// because other replicas release references too.
+        UnorderedSetWithMemoryTracking<String> referenced;
 
         /// How many milliseconds are missing until the entry is old enough. Not positive if it is.
         Int64 getMissingAge(const Entry & entry) const
@@ -511,6 +517,8 @@ public:
         Int32 list_version = 0;
         /// False if all of the parts were announced before.
         bool has_changed_list = false;
+        /// Nodes for references to the unreferenced parts. They are empty now, and nobody can add a reference any more.
+        Strings empty_references;
     };
 
     /// Announces the deletion of the unreferenced parts, so that an audit does not miss their objects.
@@ -659,7 +667,8 @@ public:
         /// back everything that could add a part below it. Use the exact input and output records in the
         /// entry. Extra operations follow the epoch check and precede the
         /// removals and creates. On refusal their index is relative to extra.
-        /// Raise the acknowledged minimum to the committed sequence before
+        /// A part can use the objects of another one only if the entry removes that one, or a part that uses them too. Then this
+        /// creates the reference. Raise the acknowledged minimum to the committed sequence before
         /// returning success. An unknown outcome keeps the floor pinned.
         /// Creates each token of the entry. One that is `Void` in `tokens` is replaced.
         /// Adds the void ranges of the entry to `partitions`, which needs each partition that has one.
@@ -682,10 +691,16 @@ public:
             return fence;
         }
 
-        /// Only of an insert or of `allocateDrop`.
+        /// Only of an insert, `allocateDrop`, `allocateAttach` or an `allocateReplace` that removes the parts below it.
         Int64 blockNumber() const
         {
             return block;
+        }
+
+        /// Only of `allocateReplace`: one for each new part, in ascending order.
+        const VectorWithMemoryTracking<Int64> & blockNumbers() const
+        {
+            return new_blocks;
         }
 
     private:
@@ -695,6 +710,8 @@ public:
         {
             Block,
             Drop,
+            /// New parts in place of all others of the partition, or in addition to them.
+            Replace,
             Job,
             Attempt,
         };
@@ -715,12 +732,16 @@ public:
         JoinedEpoch joined;
         String marker;
         String incarnation;
+        String root;
         UInt64 shards;
         String epoch_path;
         Kind kind;
         String partition;
         String fence;
         Int64 block = 0;
+        /// Besides `fence`, which alone decides about the outcome. They are removed by the commit, too.
+        Strings block_paths;
+        VectorWithMemoryTracking<Int64> new_blocks;
         State state = State::Allocated;
         String id;
         Floor floor{-1, {}};
@@ -767,6 +788,17 @@ public:
     std::unique_ptr<Commit> allocateDrop(
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition,
         const PartitionView & view) const;
+
+    /// The block number of one attached part.
+    std::unique_ptr<Commit> allocateAttach(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const;
+
+    /// For `REPLACE PARTITION` and `ATTACH PARTITION FROM`: one block number for each of `count` new parts. With `view`, there is one
+    /// more below them, and the commit removes all parts below that one, as the commit of a drop does. `view` has to be older than
+    /// this call. Ask for them only when the new parts are complete, because no merge goes across these numbers.
+    std::unique_ptr<Commit> allocateReplace(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,
+        const String & partition, const PartitionView * view, size_t count) const;
 
     /// Removes each fence below the one of the drop whose operation can add a part. After that, only merges can change the parts
     /// below it. The operations notice it and take a new block number.

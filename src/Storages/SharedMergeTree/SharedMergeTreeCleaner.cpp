@@ -33,6 +33,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_cleaner_pause_after_entry[];
     extern const char smt_slow_deletion_of_objects[];
 }
 
@@ -59,6 +60,8 @@ constexpr size_t entries_in_one_step = 1000;
 /// So that the time in milliseconds cannot overflow.
 constexpr Int64 max_lifetime_seconds = 100LL * 365 * 24 * 3600;
 constexpr UInt64 minutes_in_window = 60;
+/// Another replica can have released the last reference of a part and then died before it has deleted the part.
+constexpr UInt64 max_referenced_age_ms = 3600 * 1000;
 
 struct Pace
 {
@@ -174,6 +177,7 @@ void SharedMergeTreeCleaner::onEntry(const SharedMergeTree::LogEntry & entry, In
         std::lock_guard lock(mutex);
         setDue();
         must_check_ranges |= !entry.void_ranges.empty();
+        must_check_references |= entry.closed.has_value();
         /// If memory is short, the next round reads them from Keeper.
         const bool was_complete = std::exchange(is_complete, false);
         for (const auto & hash : entry.tokens)
@@ -422,6 +426,17 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
     holding.max_ctime = lease->ctime - 1000 * lifetime;
     holding.max_ctime_of_dropped = lease->ctime - 1000 * std::max(lifetime, dropped_lifetime);
 
+    bool must_check = false;
+    {
+        std::lock_guard lock(mutex);
+        must_check = std::exchange(must_check_references, false);
+    }
+    if (must_check || referenced_watch.elapsedMilliseconds() >= max_referenced_age_ms)
+    {
+        holding.referenced.clear();
+        referenced_watch.restart();
+    }
+
     const Stopwatch watch;
     size_t removed_entries = 0;
     size_t removed_parts = 0;
@@ -479,6 +494,7 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
             }
             ++removed_entries;
             removed_parts += garbage.parts.size();
+            FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_after_entry);
         }
         checkStopped();
         if (has_failed || watch.elapsedMilliseconds() >= max_round_ms)
@@ -566,7 +582,12 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeGarbage(const Join
             }))
             return Outcome::Stop;
         if (is_finished)
+        {
+            for (const auto & part : plan->unreferenced)
+                for (const auto & dep : part.deps)
+                    holding.referenced.erase(dep.uid);
             return Outcome::Done;
+        }
         /// Another cleaner has changed the list. The parts are divided again, and to delete an object twice does no harm.
     }
 }

@@ -330,6 +330,14 @@ void PartRecord::checkManifest(const Manifest & contents) const
     checkOwners(*this, &contents.blobs);
 }
 
+void PartRecord::removeUnusedOwners(const Manifest & contents)
+{
+    UnorderedSetWithMemoryTracking<String> used;
+    for (const auto & blob : contents.blobs)
+        used.emplace(parseKey(blob.key).uid);
+    std::erase_if(deps, [&](const auto & dep) { return !used.contains(dep.uid); });
+}
+
 void PartRecord::checkOwnKeys(std::string_view incarnation, UInt64 shards, const Manifest * contents) const
 {
     auto id = AttemptID::parse(uid);
