@@ -33,6 +33,7 @@ from records import (
     lines,
     match,
     number,
+    packed_file,
     part_name,
     read_insert_tokens,
     read_log,
@@ -1147,19 +1148,11 @@ class Audit:
 
     def check_insert(self, part, manifest):
         """With recovery, an insert says in the object storage which tokens it has and which object is which file."""
-        content = None
-        if part.metadata["storage"] == "full":
-            content = small_file(manifest, "insert_tokens.txt")
-        else:
+        if part.metadata["storage"] == "packed":
             (packed,) = (key for key, _, path in part.blobs if path == "data.packed")
             if self.prefix + packed not in self.objects:
                 return
-            # The files are in the archive as they are. Two other ones begin in nearly the same way.
             archive = self.bucket.read(self.prefix + packed)
-            pattern = rb"(?<!columns )(?<!ttl )format version: 1\n(?:token: [^\n]*\n)*"
-            found = re.findall(pattern, archive) if b"insert_tokens.txt" in archive else []
-            if len(found) == 1:
-                content = found[0]
             last = self.prefix + packed.rsplit("/", 1)[0] + f"/{part.count - 1}"
             if part.count > 1 and last in self.objects:
                 try:
@@ -1169,9 +1162,18 @@ class Audit:
                 else:
                     if sorted(map(tuple, blobs)) != sorted(map(tuple, part.blobs)):
                         self.errors.append(f"manifest {last} disagrees with the record of {part.uid}")
-        if content is None:
+        try:
+            if part.metadata["storage"] == "full":
+                content = small_file(manifest, "insert_tokens.txt")
+            else:
+                content = packed_file(archive, "insert_tokens.txt")
+            tokens = None if content is None else read_insert_tokens(content)
+        except ValueError as error:
+            self.errors.append(f"insert_tokens.txt of {part.uid} cannot be read: {error}")
+            return
+        if tokens is None:
             self.errors.append(f"insert {part.uid} without insert_tokens.txt")
-        elif read_insert_tokens(content) != self.insert_tokens.get(part.uid, read_insert_tokens(content)):
+        elif tokens != self.insert_tokens.get(part.uid, tokens):
             self.errors.append(f"insert_tokens.txt of {part.uid} disagrees with its log entry")
 
     def check_part(self, inc, part):

@@ -122,6 +122,9 @@ public:
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
                 "Unknown whether {} was finished, because the reply of Keeper was lost: {}. The statement can be repeated", what, e.message());
         }
+        /// A statement that is repeated can find nothing to do, because the first one was committed. But that one was not confirmed, so the
+        /// object storage may not have its entry yet.
+        storage.waitForRecovery(storage.updater->getPosition());
     }
 
     LogEntry makeEntry(const SharedMergeTreeSession::Joined & joined) const

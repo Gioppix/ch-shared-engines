@@ -147,6 +147,15 @@ check_waited t
 # A new session compares the whole log with the deltas.
 sql "DETACH TABLE t_1; ATTACH TABLE t_1; INSERT INTO t_1 VALUES (11); SELECT k FROM t_1 ORDER BY k"
 
+echo "-- a statement that finds nothing to do waits, too, because it can be the second attempt of one that was committed"
+create n 1 10000
+sql "INSERT INTO n_1 VALUES (6)"
+last=$(get_last_entry n)
+sql "SYSTEM SYNC REPLICA n_1"
+[[ $(get_position n) -lt $last ]] || echo "the insert has waited"
+sql "ALTER TABLE n_1 DROP PARTITION 77"
+[[ $(get_position n) -ge $last ]] || echo "the statement has not waited"
+
 echo "-- in the background, and then the cleaning goes on"
 create b 1 1
 sql "INSERT INTO b_1 VALUES (1); INSERT INTO b_1 SELECT 1 SETTINGS deduplicate_insert = 'disable'"
