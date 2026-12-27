@@ -43,7 +43,7 @@ function get_prefix()
     local location
     location=$(sql "SELECT concat(extract(value, 'endpoint: ([^\n]*)'), '/', extract(value, 'bucket: ([^\n]*)'), '/', extract(value, 'prefix: ([^\n]*)'))
         FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND name = '$1' FORMAT TSV")
-    sed -E 's|([^:])/+|\1/|g' <<< "$location"
+    sed -E 's|([^:])/+|\1/|g; s|/+$||' <<< "$location"
 }
 
 function get_incarnation()
