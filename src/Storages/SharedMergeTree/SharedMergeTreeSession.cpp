@@ -95,7 +95,7 @@ constexpr size_t max_close_ms = 3'000;
 constexpr UInt64 min_pause_before_join_ms = 10'000;
 constexpr UInt64 max_pause_before_join_ms = 600'000;
 /// After an exception that is not known to go away by itself. If the attempt has failed after its epoch was created, it leaves a closed
-/// epoch and an entry in the log.
+/// epoch and an entry in the log. So the pause has the same end after any exception then, but begins with `min_retry_ms`.
 constexpr UInt64 min_pause_after_error_ms = 5'000;
 constexpr UInt64 max_pause_after_error_ms = 900'000;
 
@@ -1251,8 +1251,15 @@ void SharedMergeTreeSession::closeUnloadedEpoch(const zkutil::ZooKeeperPtr & kee
     forgetHeld();
 }
 
-std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::findPauseBeforeJoin() const
+std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::findPauseBeforeJoin(bool is_restored) const
 {
+    if (const auto elapsed_ms = failed_joins.since_last.elapsedMilliseconds();
+        elapsed_ms < failed_joins.pause_ms && (failed_joins.ends_by_itself || !is_restored))
+        return Obstacle{
+            .reason = failed_joins.reason, .retry_ms = failed_joins.pause_ms - elapsed_ms, .ends_by_itself = failed_joins.ends_by_itself};
+
+    /// The operator has decided that it joins now.
+    if (!is_restored)
     {
         std::lock_guard lock(mutex);
         const auto pause_ms = joins_in_vain
@@ -1266,22 +1273,23 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::findPaus
                     joins_in_vain),
                 .retry_ms = pause_ms - elapsed_ms};
     }
-
-    const auto elapsed_ms = failed_joins.since_last.elapsedMilliseconds();
-    if (elapsed_ms < failed_joins.pause_ms)
-        return Obstacle{.reason = failed_joins.reason, .retry_ms = failed_joins.pause_ms - elapsed_ms};
     return {};
 }
 
-UInt64 SharedMergeTreeSession::pauseAfterFailedJoin(const String & error)
+UInt64 SharedMergeTreeSession::pauseAfterFailedJoin(const String & error, bool ends_by_itself)
 {
     auto & failed = failed_joins;
-    failed.pause_ms = std::min(max_pause_after_error_ms, min_pause_after_error_ms << std::min<size_t>(failed.count, 10));
+    const UInt64 min_pause_ms = ends_by_itself ? min_retry_ms : min_pause_after_error_ms;
+    failed.pause_ms = std::min(max_pause_after_error_ms, min_pause_ms << std::min<size_t>(failed.count, 20));
     ++failed.count;
+    /// No statement waits for a long pause.
+    failed.ends_by_itself = ends_by_itself && failed.pause_ms <= max_retry_ms;
     failed.since_last.restart();
     const LocalDateTime next(time(nullptr) + static_cast<time_t>(failed.pause_ms / 1000), DateLUT::serverTimezoneInstance());
     failed.reason = fmt::format("{}. Attempts to join that have failed in a row: {}, the next one is at {}", error, failed.count, toString(next));
-    if (failed.last_error != error)
+    if (failed.last_error != error && ends_by_itself)
+        LOG_WARNING(log, "Cannot join: {}", failed.reason);
+    else if (failed.last_error != error)
         LOG_ERROR(log, "Cannot join: {}", failed.reason);
     else
         LOG_DEBUG(log, "Cannot join for the same reason as before, will try again in {} ms", failed.pause_ms);
@@ -1328,6 +1336,7 @@ void SharedMergeTreeSession::run()
     }
 
     std::optional<size_t> next_run_ms;
+    const auto held_before = held;
     try
     {
         auto current = tryGetJoined();
@@ -1379,11 +1388,15 @@ void SharedMergeTreeSession::run()
             closeUnloadedEpoch(keeper);
         const bool has_to_join = !obstacle && !tryGetJoined();
         const bool is_restored = has_to_join && canJoinAgain(*keeper, request);
-        /// The operator has decided that it joins now.
-        if (has_to_join && !is_restored)
-            obstacle = findPauseBeforeJoin();
+        if (has_to_join)
+            obstacle = findPauseBeforeJoin(is_restored);
         if (has_to_join && !obstacle)
+        {
             obstacle = attach(keeper, is_restored ? request : nullptr);
+            /// Also if it has joined only to read.
+            if (held && is_held_loaded)
+                failed_joins = FailedJoins{};
+        }
 
         /// A statement waits longer only for what ends by itself.
         if (!obstacle)
@@ -1401,7 +1414,6 @@ void SharedMergeTreeSession::run()
         else
         {
             failures = 0;
-            failed_joins = FailedJoins{};
             next_run_ms = check_period_ms;
         }
     }
@@ -1429,30 +1441,31 @@ void SharedMergeTreeSession::run()
         {
         }
 
-        if (retry)
+        /// The next attempt closes this epoch, and the watch on it would begin yet another one at once.
+        const bool has_left_epoch = held && !is_held_loaded && held != held_before;
+        if (retry && !has_left_epoch)
         {
             setReadonly(reason, /*can_read=*/ is_held_loaded, /*ends_by_itself=*/ true);
             next_run_ms = std::min<size_t>(max_retry_ms, min_retry_ms << std::min<size_t>(failures, 10));
             ++failures;
             LOG_WARNING(log, "Cannot join, will try again in {} ms: {}", *next_run_ms, reason);
         }
+        else if (held && is_held_loaded)
+        {
+            /// Not a join. To take the epoch over in the next session leaves nothing behind, so each sign of life tries it again.
+            answerRestore(request, exception);
+            if (getReadonlyReason() != reason)
+                LOG_ERROR(log, "The table stays in readonly mode: {}", reason);
+            setReadonly(reason, /*can_read=*/ false, /*ends_by_itself=*/ false);
+        }
         else
         {
             /// Final is only what `attach` has found out from the state in Keeper. Any other error can go away too, for example that the
             /// object storage refuses everything while its credentials are renewed. But no statement waits for that.
-            answerRestore(request, exception);
-            if (held && is_held_loaded)
-            {
-                /// Not a join. To take the epoch over in the next session leaves nothing behind, so each sign of life tries it again.
-                if (getReadonlyReason() != reason)
-                    LOG_ERROR(log, "The table stays in readonly mode: {}", reason);
-            }
-            else
-            {
-                next_run_ms = pauseAfterFailedJoin(reason);
-                reason = failed_joins.reason;
-            }
-            setReadonly(reason, /*can_read=*/ false, /*ends_by_itself=*/ false);
+            next_run_ms = pauseAfterFailedJoin(reason, /*ends_by_itself=*/ retry);
+            if (!failed_joins.ends_by_itself)
+                answerRestore(request, exception);
+            setReadonly(failed_joins.reason, /*can_read=*/ false, failed_joins.ends_by_itself);
         }
     }
 

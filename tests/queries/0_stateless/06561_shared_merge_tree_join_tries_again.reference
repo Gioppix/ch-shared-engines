@@ -13,3 +13,9 @@ TABLE_IS_READ_ONLY
 1
 2
 3
+-- the same with an error that goes away by itself: the first pause has 0.1 s, each one twice as much, and a statement waits
+1
+1
+2
+3
+4

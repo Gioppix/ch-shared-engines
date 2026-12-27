@@ -57,6 +57,8 @@ SYSTEM RESTORE REPLICA events;
 
 No data is copied. If the table is readonly for another reason, the statement fails and says why.
 
+If a table could not be opened because of an error, for example because the object storage refused the access, it tries again by itself. The pause between two attempts grows up to 15 minutes, and `zookeeper_exception` in `system.replicas` has the error and the time of the next attempt. To try at once after the cause is corrected, use `DETACH TABLE` and `ATTACH TABLE`.
+
 ## Detach and attach partitions {#detach-and-attach-partitions}
 
 ```sql

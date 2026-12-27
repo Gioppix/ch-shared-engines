@@ -16,6 +16,7 @@ function disable_failpoints()
     $CLICKHOUSE_CLIENT -q "
         SYSTEM DISABLE FAILPOINT smt_join_throw_before_request;
         SYSTEM DISABLE FAILPOINT smt_load_parts_fail;
+        SYSTEM DISABLE FAILPOINT smt_load_parts_out_of_memory;
     "
 }
 trap disable_failpoints EXIT
@@ -95,7 +96,7 @@ wait_for_join
 echo $(($(count_closed_epochs) - closed))
 sql "SELECT k FROM t ORDER BY k"
 
-# Each new epoch closes the one before, and its watch wakes up the task too. Without the pause, that would never end.
+# Each attempt closes the epoch of the one before, and its watch wakes up the task too. Without the pause, that would never end.
 echo "-- after the epoch was created, a sign of life does not begin the next attempt"
 sql "DETACH TABLE t"
 closed=$(count_closed_epochs)
@@ -112,4 +113,16 @@ sql "SYSTEM DISABLE FAILPOINT smt_load_parts_fail"
 wait_for_join
 echo $(($(count_closed_epochs) - closed))
 sql "INSERT INTO t VALUES (3)"
+sql "SELECT k FROM t ORDER BY k"
+
+echo "-- the same with an error that goes away by itself: the first pause has 0.1 s, each one twice as much, and a statement waits"
+sql "DETACH TABLE t"
+closed=$(count_closed_epochs)
+sql "SYSTEM ENABLE FAILPOINT smt_load_parts_out_of_memory"
+sql "ATTACH TABLE t"
+wait_for "SELECT count() >= $closed + 6 FROM system.zookeeper WHERE path = '$path/closed_epochs'"
+sql "SYSTEM DISABLE FAILPOINT smt_load_parts_out_of_memory"
+sql "INSERT INTO t VALUES (4)"
+# 0.2 + 0.4 + 0.8 + 1.6 + 3.2 seconds. A slow server only makes it longer.
+sql "SELECT max(ctime) - min(ctime) >= 5 FROM (SELECT ctime FROM system.zookeeper WHERE path = '$path/closed_epochs' ORDER BY czxid LIMIT 6 OFFSET $closed)"
 sql "SELECT k FROM t ORDER BY k"

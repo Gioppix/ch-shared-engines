@@ -37,6 +37,7 @@ namespace ErrorCodes
 {
     extern const int CORRUPTED_DATA;
     extern const int FAULT_INJECTED;
+    extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TIMEOUT_EXCEEDED;
@@ -49,6 +50,7 @@ namespace FailPoints
     extern const char smt_apply_log_pause_before_entry[];
     extern const char smt_keep_unknown_outcome[];
     extern const char smt_load_parts_fail[];
+    extern const char smt_load_parts_out_of_memory[];
     extern const char smt_log_limit_for_small_files_is_three[];
     extern const char smt_position_write_lose_reply[];
     extern const char smt_remove_parts_pause[];
@@ -295,6 +297,10 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
     fiu_do_on(FailPoints::smt_load_parts_fail,
     {
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while the parts of the table are read");
+    });
+    fiu_do_on(FailPoints::smt_load_parts_out_of_memory,
+    {
+        throw Exception(ErrorCodes::MEMORY_LIMIT_EXCEEDED, "Injected lack of memory while the parts of the table are read");
     });
 
     /// All of these are read under one lock of Keeper, so they show one state.
