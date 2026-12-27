@@ -42,6 +42,20 @@ Reads with empty caches matter most when the storage is separate, so they are le
 - Which of the ways to empty the caches Cloud allows, and whether it has a cache that outlives a stop.
 - Whether merges can be stopped there. The documentation says no. Then neither side stops them, and the number of parts has to be stable for 10 minutes before the reads.
 
+## The scripts
+
+| File | What it does |
+|---|---|
+| `run.py` | runs the classes on both sides and writes every single result, can be interrupted and goes on where it was |
+| `report.py` | the decision by the rules of `workloads.json` |
+| `servers.py` | the configuration of our servers and Keepers, that is all that differs from the defaults |
+| `service.py` | opens the Cloud service for one client and a limited time, and closes it. After a restart of the machine that runs it, call `service.py close` |
+| `connection.py` | HTTP(S) to both sides, only the standard library |
+
+`run.py --rehearsal` uses a hundredth of the data and few runs. It works with any two servers, for example two databases on one test cluster, and `report.py` never makes a decision from it. Other than in a real session, TLS and a copy of the ClickBench files in the region are not needed.
+
+`run.py` compares the rows after each load, the values of each lookup and the number of rows after inserts. The class `answers` compares the results of the 43 queries on both sides.
+
 ## Data
 
 `hits` and the 43 queries come from [ClickBench](https://github.com/ClickHouse/ClickBench). Its license is CC BY-NC-SA 4.0, so `workloads.json` has only the addresses at a fixed commit and the checksums. The table `lookup` is generated from the row number, so both sides build the same rows without a download.
