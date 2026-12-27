@@ -118,7 +118,17 @@ std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const Strin
     const String path = directory + name;
     if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
         return {};
-    return storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), settings, max_object_size).data;
+    try
+    {
+        return storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), settings, max_object_size).data;
+    }
+    catch (...)
+    {
+        /// States and deltas are deleted when a newer state has replaced them, also between these two requests.
+        if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
+            return {};
+        throw;
+    }
 }
 
 String SharedMergeTreeRecoveryObjects::writeContentOnce(const String & name, const String & content) const
