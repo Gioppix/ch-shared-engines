@@ -72,6 +72,6 @@ sql "SELECT count(), sum(k) FROM a WHERE k BETWEEN 30 AND 39 SETTINGS enable_fil
 sql "DETACH TABLE a; ATTACH TABLE a"
 sql "SELECT count(), sum(k) FROM a WHERE k BETWEEN 30 AND 39 SETTINGS enable_filesystem_cache = 0"
 sql "ALTER TABLE a DROP PARTITION 4"
-check_waited a remove
+check_waited a drop
 
 # The tables stay, so that the audit finds the record of each object.
