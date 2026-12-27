@@ -594,6 +594,7 @@ namespace DB
     REGULAR(smt_merge_lose_rows) \
     ONCE(smt_write_manifest_fail) \
     ONCE(smt_assign_job_conflict) \
+    ONCE(smt_partition_fail_after_acknowledge) \
     PAUSEABLE_ONCE(smt_metadata_update_pause_before_apply) \
     PAUSEABLE(mt_pause_before_register_mutation) \
     PAUSEABLE(optimize_query_pause_before_storage_call) \
