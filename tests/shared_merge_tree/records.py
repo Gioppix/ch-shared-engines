@@ -388,6 +388,24 @@ def read_state(data):
     return fields
 
 
+def read_segment(data):
+    """An object `segment-...` with the records of parts. A state names the parts and the numbers of its segments."""
+    end = b"end\n"
+    require(data.endswith(b"\n" + end), "a recovery segment that was cut")
+    source = lines(data[: -len(end)])
+    parts = {}
+    for line in source:
+        require(line is not None and line[0] == "part" and len(line[1]) == 1, "expected a part in a segment")
+        # The files of a part can be there, too, as in an entry of the log.
+        part = read_part(source, nested="add")
+        require(
+            part.uid == line[1][0] and part.uid not in parts, f"wrong or repeated part {part.uid} in a segment"
+        )
+        parts[part.uid] = part
+    require(parts, "empty segment")
+    return parts
+
+
 def read_insert_tokens(data):
     """The file `insert_tokens.txt` of an inserted part."""
     tokens = [token for (token,) in record(lines(data), {}, repeated={"token": 1})["token"]]
@@ -457,6 +475,8 @@ class LogEntry(NamedTuple):
     # For each kind of part, the author has finished every attempt with a lower number.
     resolved: dict[str, int]
     id: str
+    # The metadata and the columns, in an entry that changes them.
+    schema: tuple[str, str] | None
 
 
 def check_ranges(kind, additions, removals, voids):
@@ -595,4 +615,5 @@ def read_log(data, sequence):
         unused_uid,
         resolved,
         fields["id"],
+        (fields["metadata"], fields["columns"]) if "metadata" in fields else None,
     )
