@@ -85,9 +85,9 @@ def test_server_dies_before_the_commit_of_its_merge():
 def test_backup_of_replicas_at_different_positions():
     """Both replicas take part in the BACKUP, but one of them has applied less of the log. The backup has the parts of one position:
     the sources of a merge together with its result would be the same rows twice."""
-    # With the default path. The restored table has another UUID, and so another path.
+    # The restored table has another UUID, and so another path.
     node1.query(
-        "CREATE TABLE b ON CLUSTER both (k UInt64) ENGINE = SharedMergeTree "
+        "CREATE TABLE b ON CLUSTER both (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') "
         "ORDER BY k SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
     )
     for k in (1, 2):
