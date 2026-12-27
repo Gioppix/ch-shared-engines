@@ -89,6 +89,14 @@ sql "CREATE TABLE $db.other (k UInt64) ENGINE = MergeTree ORDER BY k"
 sql "CREATE TABLE $db.alias ENGINE = Alias('$db', 't')"
 sql "CREATE MATERIALIZED VIEW $db.view ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{shard}/view', '{replica}') ORDER BY k
     SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000 AS SELECT k FROM $db.other"
+# Keep a replica of both tables outside the database. After DROP we can still check their rows and the objects of the old parts.
+for table in t view; do
+    sql "CREATE TABLE ${table}_replica (k UInt64) ENGINE = SharedMergeTree('${table_path%/*}/$table', 'observer') ORDER BY k
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
+            shared_merge_tree_recovery_period_seconds = 10000"
+done
+sql "CREATE TABLE $db.reuse (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{shard}/reuse', '{replica}') ORDER BY k
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000"
 sql "INSERT INTO $db.other VALUES (1)"
 
 echo "-- the report waits"
@@ -153,17 +161,22 @@ get_error
 grep -o -m1 "The query was committed nevertheless" "$result"
 sql "ALTER TABLE $db.other ADD COLUMN v UInt64"
 sql "DROP TABLE $db.t"
+sql "DROP TABLE $db.reuse"
 sql "SELECT name FROM system.columns WHERE database = '$db' AND table = 'other' ORDER BY name"
 sql "SELECT name FROM system.tables WHERE database = '$db'"
 show_reports
 disable_failpoints
 # Dropping the last replica writes to the object storage, too.
-wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '${table_path%/*}' AND name = 't'"
+wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '${table_path%/*}' AND name = 'reuse'"
 show_reports
 sql "DROP DATABASE $db SYNC"
+for table in t view; do
+    sql "SYSTEM SYNC REPLICA ${table}_replica"
+    sql "SELECT count() FROM ${table}_replica"
+done
 
 # The timed out entry did not prevent the drop from finishing. A new table at this path starts empty and can write again.
-sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$table_path', 'new') ORDER BY k
+sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('${table_path%/*}/reuse', 'new') ORDER BY k
     SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000"
 sql "SELECT count() FROM t"
 sql "INSERT INTO t VALUES (5)"
