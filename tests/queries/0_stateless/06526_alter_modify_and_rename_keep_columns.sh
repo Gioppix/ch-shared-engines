@@ -60,6 +60,7 @@ function check()
     check "MergeTree" "$wide" "MODIFY COLUMN b UInt64" "RENAME COLUMN n.x TO n.z"
     check "MergeTree" "$wide" "MODIFY COLUMN b UInt64" "DROP COLUMN n.y" "RENAME COLUMN n.x TO n.z"
     check "MergeTree" "$wide" "RENAME COLUMN n.x TO n.z" "DROP COLUMN n.y" "MODIFY COLUMN b UInt64"
+    check "MergeTree" "$wide" "MODIFY COLUMN b UInt64" "CLEAR COLUMN n.y" "RENAME COLUMN n.x TO n.z"
     check "MergeTree" "$wide" "MODIFY COLUMN b UInt64" "MODIFY COLUMN lc String" "RENAME COLUMN n.x TO n.z" "RENAME COLUMN n.y TO n.w"
     check "MergeTree" "$wide" "MODIFY COLUMN n.y Array(LowCardinality(String))" "RENAME COLUMN n.x TO n.z"
     check "MergeTree" "$wide" "MODIFY COLUMN n.y String" "MODIFY COLUMN b UInt64" "RENAME COLUMN n.x TO n.z"
