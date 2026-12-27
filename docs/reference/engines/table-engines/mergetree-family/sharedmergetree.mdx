@@ -79,7 +79,7 @@ The data is copied, so it takes time and is stored twice for a while. If both ta
 ALTER TABLE events MOVE PARTITION 202612 TO TABLE events_archive;
 ```
 
-Both tables have to use a `Shared*` engine and the same ClickHouse Keeper. The rows leave the one table and appear in the other one in a single transaction, so none is lost or doubled if a server stops in between. A query that reads both tables at this moment can still see the rows twice or not at all, because it reads the tables one after the other. The data is copied as well, and the old copy is deleted after `old_parts_lifetime`.
+Both tables have to use a `Shared*` engine and the same ClickHouse Keeper, and need the same structure, keys and TTL. The rows leave the one table and appear in the other one in a single transaction, so none is lost or doubled if a server stops in between. A query that reads both tables at this moment can still see the rows twice or not at all, because it reads the tables one after the other. The data is copied as well, and the old copy is deleted after `old_parts_lifetime`.
 
 ### Convert a table of another engine {#convert-a-table-of-another-engine}
 

@@ -26,6 +26,8 @@ ALTER TABLE t REPLACE PARTITION tuple() FROM source; -- { serverError BAD_ARGUME
 ALTER TABLE t ATTACH PARTITION tuple() FROM source_of_column; -- { serverError BAD_ARGUMENTS }
 ALTER TABLE t ATTACH PARTITION tuple() FROM source_without; -- { serverError BAD_ARGUMENTS }
 ALTER TABLE t ATTACH PARTITION tuple() FROM same; -- { serverError BAD_ARGUMENTS }
+ALTER TABLE same MOVE PARTITION tuple() TO TABLE t; -- { serverError BAD_ARGUMENTS }
+SELECT 'not moved', count() FROM same;
 
 -- This is what they are told to do. The rows are still there after a merge.
 INSERT INTO t SELECT * FROM source;

@@ -147,9 +147,9 @@ public:
                     sent.reset();
                     if (sequence)
                     {
+                        setCommitted(*sequence, resolved.id, resolved.new_parts);
                         if (const auto source_sequence = resolved.commit->getSourceSequence())
                             resolved.source->updater->acknowledge(*source_sequence, resolved.source_id);
-                        setCommitted(*sequence, resolved.id, resolved.new_parts);
                         if (resolved.is_last)
                             return;
                     }
@@ -241,9 +241,9 @@ public:
         }();
         if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
         {
+            setCommitted(committed->sequence, entry.id, new_parts);
             if (source)
                 source->storage.updater->acknowledge(committed->source_sequence.value(), source_id);
-            setCommitted(committed->sequence, entry.id, new_parts);
             /// So that no caller can discard them.
             new_parts.clear();
             LOG_INFO(storage.log, "The log entry {} of the type '{}' removes {} parts, detaches {} and adds {}",
@@ -1028,6 +1028,7 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
             source.zookeeper_info.zookeeper_name, zookeeper_info.zookeeper_name);
     const auto partition_id = getPartitionIDFromQuery(partition, query_context);
     const String command = fmt::format("MOVE PARTITION {} TO TABLE", partition_id);
+    checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, command);
 
     PartitionStatement statement(*this, query_context);
     CopiedParts copies;
