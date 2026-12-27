@@ -810,25 +810,29 @@ void StorageSharedMergeTree::checkHasSameDefaults(
         return toString(column->default_desc.kind) + " " + column->default_desc.expression->formatIgnoringRedundantParentheses();
     };
     SetWithMemoryTracking<String> different;
-    /// The default of any other column can contain them.
-    bool has_different_alias = false;
+    /// The default of any other column can contain it.
+    std::optional<String> different_alias;
     for (const auto & column : metadata.getColumns())
         if (get_default(metadata, column.name) != get_default(source_metadata, column.name))
         {
             different.insert(column.name);
-            has_different_alias |= column.default_desc.kind == ColumnDefaultKind::Alias;
+            if (column.default_desc.kind == ColumnDefaultKind::Alias)
+                different_alias = column.name;
         }
     if (different.empty())
         return;
 
     for (const auto & part : parts)
         for (const auto & column : metadata.getColumns().getAllPhysical())
-            if (!part->tryGetColumn(column.name) && (has_different_alias || different.contains(column.name)))
+            if (!part->tryGetColumn(column.name) && (different_alias || different.contains(column.name)))
+            {
+                const auto & name = different.contains(column.name) ? column.name : *different_alias;
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
                     "Cannot execute {}, because the part {} is older than the column {}, so the default of the table is calculated for it while "
-                    "reading. The defaults are different: '{}' here and '{}' in {}. Run ALTER TABLE ... MATERIALIZE COLUMN there first",
-                    command, part->name, backQuote(column.name), get_default(metadata, column.name), get_default(source_metadata, column.name),
-                    source.getStorageID().getNameForLogs());
+                    "reading. The definitions of {} are different: '{}' here and '{}' in {}. Run ALTER TABLE ... MATERIALIZE COLUMN {} there first",
+                    command, part->name, backQuote(column.name), backQuote(name), get_default(metadata, name), get_default(source_metadata, name),
+                    source.getStorageID().getNameForLogs(), backQuote(column.name));
+            }
 }
 
 StorageMetadataPtr StorageSharedMergeTree::getNewestMetadata(const CheckCancelled & check_cancelled) const
