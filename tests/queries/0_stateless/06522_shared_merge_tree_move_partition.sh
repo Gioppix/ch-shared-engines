@@ -107,7 +107,7 @@ for storage in packed full; do
     show
 
     echo "-- a merge and an insert in the source while the parts are copied"
-    at smt_move_partition_pause_after_copy "$move" "OPTIMIZE TABLE ${storage}_s2 PARTITION 1 FINAL" "INSERT INTO ${storage}_s2 VALUES (1, 5000, 'late')"
+    at smt_move_partition_pause_after_copy "$move" "OPTIMIZE TABLE ${storage}_s2 PARTITION 1 SETTINGS optimize_throw_if_noop = 1" "INSERT INTO ${storage}_s2 VALUES (1, 5000, 'late')"
 
     echo "-- a drop in the destination just before the commit"
     sql "INSERT INTO ${storage}_s1 VALUES (1, 1, 'a'), (1, 2, 'b')"
@@ -116,7 +116,9 @@ for storage in packed full; do
     echo "-- a merge in the source just before the commit"
     sql "INSERT INTO ${storage}_s1 VALUES (1, 3, 'c')"
     sql "INSERT INTO ${storage}_s1 VALUES (1, 4, 'd')"
-    at smt_move_partition_pause_before_commit "$move" "OPTIMIZE TABLE ${storage}_s2 PARTITION 1 FINAL"
+    at smt_move_partition_pause_before_commit "$move" "OPTIMIZE TABLE ${storage}_s2 PARTITION 1 SETTINGS optimize_throw_if_noop = 1"
+
+    sql "SELECT 'merges', count() FROM system.zookeeper WHERE path = '$path/s/log' AND value LIKE '%type: merge%'"
 
     echo "-- a drop in the source just before the commit"
     sql "INSERT INTO ${storage}_s1 VALUES (1, 5, 'e')"
