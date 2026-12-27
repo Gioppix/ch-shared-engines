@@ -2209,7 +2209,9 @@ tables if the object storage is under load.
     DECLARE(Seconds, shared_merge_tree_orphaned_objects_lifetime, 3 * 24 * 60 * 60, R"(
 For `SharedMergeTree` only. A sweep leaves objects that belong to no part alone
 until they are that old, in seconds. What may be deleted does not depend on it.
-It only gives time to notice a mistake.
+It only gives time to notice a mistake. Keep it below seven times
+`shared_merge_tree_sweep_period`. Otherwise the sweeps of a table without writes
+can end while such objects are still too young, and they stay until the next write.
 )", 0, \
         {"27.1", 3 * 24 * 60 * 60, 3 * 24 * 60 * 60, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_orphaned_parts_in_sweep, 1000, R"(
