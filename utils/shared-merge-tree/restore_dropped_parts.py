@@ -105,15 +105,35 @@ class Part:
             raise Failure(f"Invalid removed part: {fields}")
         self.name, self.uid = fields[0].decode(), fields[1].decode()
         self.own_blobs, self.own_bytes = int(fields[2]), int(fields[3])
-        match = UID.fullmatch(self.uid)
-        if not match or not re.fullmatch(r"[A-Za-z0-9-]+(_[0-9]+){3,4}", self.name):
+        if not re.fullmatch(r"[A-Za-z0-9-]+(_[0-9]+){3,4}", self.name):
             raise Failure(f"Invalid removed part: {fields}")
-        self.epoch, self.number = match[1], match[2] + match[3]
         self.is_patch = self.name.startswith("patch-")
+        # The parts whose objects this one uses, too: uid, incarnation, number of objects, bytes.
+        self.owners = []
+        for i in range(4, len(fields), 4):
+            self.owners.append((fields[i].decode(), fields[i + 1].decode(), int(fields[i + 2]), int(fields[i + 3])))
+        for uid in self.get_uids():
+            if not UID.fullmatch(uid):
+                raise Failure(f"Invalid removed part: {fields}")
 
-    def get_keys(self, incarnation, shards):
-        shard = zlib.crc32(self.uid.encode()) % shards
-        return [f"{shard:02x}/{incarnation}/{self.epoch}/{self.number}/{i}" for i in range(self.own_blobs)]
+    def get_uids(self):
+        return [self.uid] + [owner[0] for owner in self.owners]
+
+    def get_sources(self, incarnation, shards):
+        """Where the files of the part are: the keys and their size in total. A part that was attached with `ATTACH` has no objects of
+        its own if it is packed. Its archive is one of the objects of the part that was detached."""
+        if self.own_blobs or len(self.owners) != 1:
+            return get_keys(self.uid, incarnation, shards, self.own_blobs), self.own_bytes
+        uid, owner_incarnation, blobs, size = self.owners[0]
+        if owner_incarnation != incarnation:
+            raise Failure(f"The part {self.name} uses objects of another table")
+        return get_keys(uid, incarnation, shards, blobs), size
+
+
+def get_keys(uid, incarnation, shards, count):
+    epoch, kind, number = UID.fullmatch(uid).groups()
+    shard = zlib.crc32(uid.encode()) % shards
+    return [f"{shard:02x}/{incarnation}/{epoch}/{kind}{number}/{i}" for i in range(count)]
 
 
 class Archive:
@@ -228,7 +248,7 @@ class Restorer:
             raise Failure(f"{entry_name} has removed no part")
 
         cleaning = parse_record(table["cleaning"], {"uid"}, "cleaning")
-        deleted = {part.uid for part in parts} & {fields[0].decode() for _, fields in cleaning}
+        deleted = {uid for part in parts for uid in part.get_uids()} & {fields[0].decode() for _, fields in cleaning}
         if deleted:
             raise Failure(f"The deletion of the objects has already begun, for example of {sorted(deleted)[0]}")
         return get_one(marker, "incarnation", "the marker"), int(get_one(marker, "shards", "the marker")), parts
@@ -248,22 +268,22 @@ class Restorer:
         unfinished.mkdir(parents=True)
         with concurrent.futures.ThreadPoolExecutor(threads) as pool:
             for part in parts:
-                self.restore_part(part, part.get_keys(incarnation, shards), unfinished / part.name, pool)
+                self.restore_part(part, *part.get_sources(incarnation, shards), unfinished / part.name, pool)
         # Nothing was deleted while the objects were copied.
         self.read_removed_parts(entry_name)
         unfinished.rename(output)
         return [part.name for part in parts], patches
 
-    def restore_part(self, part, keys, target, pool):
+    def restore_part(self, part, keys, expected_size, target, pool):
         if not keys:
-            raise Failure(f"The part {part.name} has no own objects. Its files belong to other parts")
+            raise Failure(f"The part {part.name} has no own objects. Its files belong to several other parts")
         source = target.with_name(target.name + ".objects")
         source.mkdir()
         objects = [source / str(i) for i in range(len(keys))]
         list(pool.map(self.copy, keys, objects))
         size = sum(file.stat().st_size for file in objects)
-        if size != part.own_bytes:
-            raise Failure(f"The objects of the part {part.name} have {size} bytes instead of {part.own_bytes}")
+        if size != expected_size:
+            raise Failure(f"The objects of the part {part.name} have {size} bytes instead of {expected_size}")
 
         target.mkdir()
         with open(objects[-1], "rb") as file:

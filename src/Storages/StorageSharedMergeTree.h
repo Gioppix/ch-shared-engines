@@ -108,6 +108,13 @@ public:
         const Names & deduplicate_by_columns,
         bool cleanup,
         ContextPtr query_context) override;
+    void optimizeDryRun(
+        const Names & part_names,
+        const StorageMetadataPtr & metadata_snapshot,
+        bool deduplicate,
+        const Names & deduplicate_by_columns,
+        bool cleanup,
+        ContextPtr query_context) override;
 
     /// For `SYSTEM STOP MERGES`.
     ActionLock getActionLock(StorageActionBlockType action_type) override;
@@ -215,6 +222,8 @@ private:
     /// server still writes another part to the directory.
     SharedMergeTreePartAttemptPtr tryStartPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
     SharedMergeTreePartAttemptPtr startPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
+    /// Gives the directory an attempt of its own, which is never committed.
+    scope_guard claimTemporaryDataDirectory(const DiskPtr & disk, const String & directory) const override;
     /// For the log entry of a new part, see `SharedMergeTreePartAttempt::keepSmallFiles`. Counts the parts that get none, because the
     /// log is too long.
     UInt64 getMaxBytesOfSmallFiles() const;
@@ -223,6 +232,8 @@ private:
     /// replicas can merge the same parts, for example if the first one has lost its job. Then this server can have both results for
     /// a moment.
     static String getPartDirectory(const String & part_name, const String & uid);
+    /// Gives a part of a single block, whose commit is about to be sent, its number and its name.
+    static void setBlockNumber(IMergeTreeDataPart & part, Int64 block_number);
     /// Gives a part that this server has written its final directory.
     static void moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid);
     /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
@@ -243,7 +254,8 @@ private:
     using CheckCancelled = SharedMergeTreePartsUpdater::CheckCancelled;
 
     /// What a merge in one partition can be selected from. All of it was read in the session of `joined`, see section 9 of
-    /// `ARCHITECTURE.md` for the order.
+    /// `ARCHITECTURE.md` for the order. `in_schedule_pool` says that this is a task of the background schedule pool, which must not wait
+    /// for another task.
     struct MergeCandidates
     {
         SharedMergeTreeSession::JoinedPtr joined;
@@ -252,7 +264,8 @@ private:
         StorageMetadataPtr metadata_snapshot;
     };
     MergeCandidates readMergeCandidates(
-        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled) const;
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
+        bool in_schedule_pool) const;
     /// Returns nothing if the partition has changed after the candidates were read.
     std::unique_ptr<SharedMergeTreeJobs::Assignment> tryAssign(
         const MergeCandidates & candidates, const String & partition_id, const SharedMergeTree::Job & job) const;
@@ -262,7 +275,7 @@ private:
     /// partition at the same moment. Then the parts have to be selected again.
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectMerge(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
-        const CheckCancelled & check_cancelled);
+        const CheckCancelled & check_cancelled, bool in_schedule_pool);
     /// What `OPTIMIZE` asks for.
     struct OptimizeOptions
     {
@@ -310,10 +323,19 @@ private:
     void dropPart(const String & part_name, bool detach, ContextPtr query_context) override;
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context) override;
     /// These are in `StorageSharedMergeTreePartitions.cpp`. Without an id all partitions, one after the other.
-    void dropPartitions(const std::optional<String> & partition_id, const ContextPtr & query_context);
-    class PartsRemoval;
-    /// Returns false if it has to begin again with a new block number.
-    bool tryDropPartition(const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, PartsRemoval & removal);
+    void dropPartitions(const std::optional<String> & partition_id, bool detach, const ContextPtr & query_context);
+    class PartitionStatement;
+    /// Both return false if they have to begin again with a new block number.
+    bool tryDropPartition(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool detach, PartitionStatement & statement);
+    /// `new_name` stays empty if another statement has taken the detached part.
+    bool tryAttachPart(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
+    /// The detached parts that a statement names, in the order of their blocks. Throws if one is named that does not exist.
+    using DetachedRecords = VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>>;
+    DetachedRecords selectDetachedParts(const ASTPtr & partition, bool part, bool part_like, const ContextPtr & query_context) const;
+    DetachedPartsInfo getDetachedParts() const override;
+    void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr query_context) override;
     PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;
     void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr query_context) override;
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr query_context) override;

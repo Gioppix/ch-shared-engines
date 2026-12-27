@@ -103,10 +103,19 @@ count_objects
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/dropped_tables' AND name = '$incarnation'"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/refs' AND name = '$uid'"
 
-echo "-- the drop stops in the middle"
+function count_own_references()
+{
+    sql "SELECT count() FROM system.zookeeper WHERE position(value, 'incarnation: $incarnation') > 0
+        AND path IN (SELECT concat('$root/refs/', name) FROM system.zookeeper WHERE path = '$root/refs')"
+}
+
+echo "-- the drop stops in the middle, and a detached part uses the object of the part that it has replaced"
 create r3 u
 find_table u
 sql "INSERT INTO r3 VALUES (1)"
+sql "INSERT INTO r3 VALUES (2)"
+sql "ALTER TABLE r3 DETACH PART 'all_0_0_0'"
+count_own_references
 sql "SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_cleanup"
 sql "DROP TABLE r3 SYNC" &
 wait_for "SELECT count() FROM system.shared_merge_tree_dropped WHERE incarnation = '$incarnation' AND last_error LIKE '%FAULT_INJECTED%'"
@@ -116,4 +125,5 @@ sql "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_cleanup"
 wait
 wait_for "SELECT count() = 0 FROM system.shared_merge_tree_dropped WHERE incarnation = '$incarnation'"
 count_objects
+count_own_references
 sql "SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = '$CLICKHOUSE_DATABASE' AND numChildren > 0"

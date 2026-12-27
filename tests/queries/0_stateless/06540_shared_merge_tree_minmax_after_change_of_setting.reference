@@ -1,0 +1,7 @@
+t1	1	10
+t2	1	10
+-- after a merge on the same replica
+t1	1	10
+t1	1	100
+t2	1	10
+t2	1	100
