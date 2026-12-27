@@ -582,14 +582,32 @@ TEST_F(SharedMergeTreeCleaningTest, HeldEntriesDoNotHoldBackOthers)
     holding.max_ctime = ctime(merges.back());
     EXPECT_EQ(sequencesOf(read().garbage), (Numbers{merges[0], merges[1]}));
 
-    /// Whoever has begun a deletion finishes it, unless the deletion is switched off.
-    const auto plan = begin(find().garbage.front());
-    ASSERT_TRUE(plan);
+    /// Another replica begins to delete an entry that is still too young here. This one has to finish it, unless the deletion is
+    /// switched off.
+    const auto garbage = find().garbage.back();
     holding = {};
     holding.max_ctime = 0;
-    EXPECT_EQ(sequencesOf(read().garbage), (Numbers{merges[0]}));
+    while (read().newly_held)
+        ;
+    ASSERT_TRUE(begin(garbage));
+    auto read_all = [&]
+    {
+        Numbers result;
+        SharedMergeTreeKeeper::GarbageList found;
+        do
+        {
+            found = read();
+            for (const auto sequence : sequencesOf(found.garbage))
+                if (!std::ranges::contains(result, sequence))
+                    result.push_back(sequence);
+        } while (found.newly_held);
+        return result;
+    };
+    EXPECT_EQ(read_all(), (Numbers{merges.back()}));
     holding.holds_all = true;
-    EXPECT_TRUE(read().garbage.empty());
+    EXPECT_TRUE(read_all().empty());
+    holding.holds_all = false;
+    EXPECT_EQ(read_all(), (Numbers{merges.back()}));
 }
 
 TEST_F(SharedMergeTreeCleaningTest, OnlyOpenEpochsHoldBack)

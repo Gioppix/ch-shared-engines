@@ -145,6 +145,10 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
     GarbageList result;
     const Int64 newest = sequences.back();
     result.newest_entry = newest;
+    if (!holding.holds_all && std::ranges::any_of(being_deleted, [&](const auto & uid) { return !holding.being_deleted.contains(uid); }))
+        holding.entries.clear();
+    /// While everything is held, nobody looks at who has begun what.
+    holding.being_deleted = holding.holds_all ? UnorderedSetWithMemoryTracking<String>{} : being_deleted;
     std::erase_if(holding.entries, [&](const auto & entry) { return !std::ranges::binary_search(sequences, entry.first); });
     /// An entry in use is only read to see that nobody deletes what is still in use. These have a limit of their own, because
     /// a long query can hold the oldest ones, and that must not hold back all the others.

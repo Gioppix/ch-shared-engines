@@ -5,6 +5,7 @@
 
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/UUID.h>
 
@@ -262,10 +263,14 @@ public:
     /// `SYSTEM DROP REPLICA` never drops the table. Without a joined author,
     /// the entry uses a fresh epoch which is proven closed by the same multi.
     /// An open epoch without `active` needs the observation from the start of the wait.
+    /// While the node `must_not_exist` exists, the replica counts as active.
     RemoveResult removeMember(
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
         const SharedMergeTree::LogEntry & close, const JoinedEpoch * author = nullptr,
-        std::optional<Observation> observation = {}) const;
+        std::optional<Observation> observation = {}, const std::optional<String> & must_not_exist = {}) const;
+
+    /// The table exists, but nobody uses it. This is only possible after `removeMember`.
+    bool hasNoMembers(zkutil::ZooKeeper & keeper) const;
 
     const String & tablePath() const
     {
@@ -474,6 +479,9 @@ public:
         Int64 max_ctime_of_dropped = std::numeric_limits<Int64>::max();
         /// The entries that were held before, so that they are not read in each round and do not take the place of others.
         MapWithMemoryTracking<Int64, Entry> entries;
+        /// The uids that were being deleted then. A new one can belong to an entry that is held here, if it is old enough for another
+        /// replica. If that one has died, somebody has to finish the deletion.
+        UnorderedSetWithMemoryTracking<String> being_deleted;
 
         /// How many milliseconds are missing until the entry is old enough. Not positive if it is.
         Int64 getMissingAge(const Entry & entry) const
@@ -719,7 +727,7 @@ private:
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
         const SharedMergeTree::LogEntry & close, const SharedMergeTree::Replica * owner, const JoinedEpoch * author,
         DropAuthor drop_author = DropAuthor::FreshEpoch, std::optional<Observation> observation = {},
-        const std::optional<String> & local_data_directory = {}) const;
+        const std::optional<String> & local_data_directory = {}, const std::optional<String> & must_not_exist = {}) const;
 
     Int64 partitionBase(
         ZooKeeperWithFaultInjection & client, zkutil::ZooKeeper & session, const JoinedEpoch & joined, const String & partition) const;
