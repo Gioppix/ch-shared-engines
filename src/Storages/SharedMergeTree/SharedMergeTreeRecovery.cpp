@@ -386,7 +386,8 @@ void SharedMergeTreeRecovery::run()
             }
             else if (since_seen.elapsedMilliseconds() + next_run_ms / 2 >= period_ms)
             {
-                std::unique_lock lock(write_mutex, std::chrono::milliseconds(100));
+                /// Otherwise a statement is writing. A thread of the pool does not wait for it, the next run looks again.
+                std::unique_lock lock(write_mutex, std::try_to_lock);
                 if (lock)
                 {
                     /// After the object storage was away for some time, one delta is not enough.
