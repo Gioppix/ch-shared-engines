@@ -2378,6 +2378,40 @@ class AuditTest(unittest.TestCase):
         with patch.dict(self.nodes, {"/t/replaced": "generation: 1\n"}), self.assertRaises(ValueError):
             self.audit()
 
+    def test_recovery_holds_the_log(self):
+        """An entry that is not in the object storage yet has to stay, although every replica has applied it."""
+        self.turn_recovery_on()
+        one, two = "/t/log/log-0000000001", "/t/log/log-0000000002"
+        size = len(self.objects[BLOB])
+        self.nodes.pop("/t/parts/p_1_1_1")
+        self.nodes.pop("/t/deduplication_hashes/p_7")
+        self.nodes[two] = (
+            f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
+            f"remove: p_1_1_1\t{UID}\t1\t{size}\nvoid: p\t0\t1\n"
+        )
+        self.nodes["/t/block_numbers/p"] += "void: 0\t1\n"
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 2\nresolved: 1\t0\t0\t0\n"
+        self.assertEqual(self.audit(), (0, ""))
+        # Nobody needs entry 0 any more, because the first state contains it.
+        with patch.dict(self.nodes):
+            self.nodes.pop(one)
+            self.assertEqual(self.audit(), (1, "log gap above 0 in /t"))
+        with patch.dict(self.nodes, {"/t/cleaning": f"uid: {UID}\n"}):
+            self.assertEqual(self.audit(), (1, "cleaning undrained entry 2 of /t"))
+        # Such objects are no garbage, no matter how old they are.
+        self.assertEqual(self.audit(gc_seconds=10, age=20, object_age=20), (0, ""))
+        # Without recovery all of this is allowed.
+        off = {"/t/format": "layout version: 1\n", "/t/recovery": self.recovery_off}
+        others = {key for key in self.objects if key.startswith("recovery/") and key != TABLE}
+        with patch.dict(self.nodes, off), patch.dict(self.objects):
+            for key in others:
+                self.objects.pop(key)
+            self.assertIn("reclaimable", self.audit(gc_seconds=10, age=20, object_age=20)[1])
+            with patch.dict(self.nodes, {"/t/cleaning": f"uid: {UID}\n"}):
+                self.assertEqual(self.audit(), (0, ""))
+            self.nodes.pop(one)
+            self.assertEqual(self.audit(), (0, ""))
+
     def test_recovery_of_inserts(self):
         self.turn_recovery_on()
         archive = self.objects[BLOB]

@@ -588,6 +588,7 @@ class Audit:
             self.errors.append(f"epochs or commits before recovery is on in {table}")
         self.recovery[inc] = {
             "state": fields["state"],
+            "position": number(fields["position"], 63),
             "id": fields["id"],
             "creator": creator,
             "metadata": self.k.get(f"{table}/metadata").decode(errors="surrogateescape"),
@@ -870,17 +871,19 @@ class Audit:
         require(max(positions.values(), default=0) <= head, f"position above head in {table}")
         # A joining replica with applied = -1 starts from its snapshot.
         # It prevents new cleanup but cannot bring back a trimmed prefix.
-        low = min(positions.values(), default=head)
-        replay = min((pos for pos in positions.values() if pos >= 0), default=head)
+        # An entry that recovery has not written yet has to stay, whatever the replicas have applied.
+        written = self.recovery[inc]["position"] if inc in self.recovery else head
+        low = min([*positions.values(), written])
+        replay = min([pos for pos in positions.values() if pos >= 0] + [written])
         # A join creates the epoch and position together. If this happened
         # after the cleaning write, an entry could already have drained.
         cleaning_low = min(
-            (
+            [
                 pos
                 for path, pos in positions.items()
                 if pos >= 0 or not self.k.created_after_update(path, f"{table}/cleaning")
-            ),
-            default=head,
+            ]
+            + [written]
         )
         if sum(seq > replay for seq in entries) != head - replay:
             self.errors.append(f"log gap above {replay} in {table}")
