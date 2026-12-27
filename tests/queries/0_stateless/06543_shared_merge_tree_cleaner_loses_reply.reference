@@ -1,0 +1,6 @@
+-- the attached part uses the object of the old one
+1	10	45
+3	2	3
+-- the reply is lost
+0
+3	2	3
