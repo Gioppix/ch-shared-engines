@@ -2186,8 +2186,9 @@ soon.
 )", 0, \
         {"27.1", 24 * 60 * 60, 24 * 60 * 60, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_deleted_objects_per_hour, 1000000, R"(
-The number of objects of merged and dropped parts that a replica of a
-`SharedMergeTree` table deletes from the object storage in one hour. When it is
+The number of objects of merged and dropped parts, and of objects that belong to
+no part, that a replica of a `SharedMergeTree` table deletes from the object
+storage in one hour. When it is
 reached, the rest has to wait. It slows down the damage that a defect can do.
 `0` means no limit.
 

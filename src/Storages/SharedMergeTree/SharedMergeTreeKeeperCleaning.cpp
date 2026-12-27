@@ -81,7 +81,7 @@ bool isDropped(const LogEntry & entry)
     return entry.type == "replace" || (entry.type == "drop" && !entry.void_ranges.empty());
 }
 
-UnorderedSetWithMemoryTracking<String> toSet(const VectorWithMemoryTracking<String> & uids)
+UnorderedSetWithMemoryTracking<String> toSet(const auto & uids)
 {
     return {uids.begin(), uids.end()};
 }

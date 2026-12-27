@@ -79,7 +79,7 @@ public:
 
     /// How long ago this replica saw that a round is due, or nothing if none is. For metrics.
     std::optional<UInt64> getSecondsSinceDue() const;
-    /// Only the objects of merged and dropped parts, and only the ones that this replica has deleted.
+    /// Only the ones that this replica has deleted, for merged and dropped parts and in sweeps.
     UInt64 getObjectsDeletedInLastHour() const;
 
 private:

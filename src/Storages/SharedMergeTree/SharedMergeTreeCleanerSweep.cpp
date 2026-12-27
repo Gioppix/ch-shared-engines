@@ -90,6 +90,9 @@ std::optional<UInt64> SharedMergeTreeCleaner::getSweepDelayMs() const
 {
     if (!getSweepPeriod())
         return {};
+    /// Also if a sweep was running already when somebody has asked for one.
+    if (is_sweep_requested_now)
+        return 0;
     const UInt64 elapsed_ms = sweep_watch.elapsedMilliseconds();
     return sweep_wait_ms - std::min(sweep_wait_ms, elapsed_ms);
 }
@@ -107,14 +110,17 @@ bool SharedMergeTreeCleaner::sweep(const JoinedPtr & joined)
         current_sweep.reset();
         return true;
     }
-    if (!is_sweep_requested_now && *getSweepDelayMs())
+    if (*getSweepDelayMs())
         return true;
 
     /// If something throws, the next try begins from the start, and not in the next round already.
     delaySweep(retry_seconds);
     auto sweep = std::exchange(current_sweep, {});
     if (!findObstacle().empty())
+    {
+        is_sweep_requested_now = false;
         return true;
+    }
     if (!sweep)
     {
         sweep = beginSweep(joined);
