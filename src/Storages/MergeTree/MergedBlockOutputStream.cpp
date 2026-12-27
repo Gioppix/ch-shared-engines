@@ -571,6 +571,14 @@ MergedBlockOutputStream::WrittenFiles MergedBlockOutputStream::finalizePartOnDis
         }
     }
 
+    for (const auto & [name, contents] : gathered_data.extra_files)
+    {
+        write_hashed_file(name, [&](auto & buffer)
+        {
+            writeString(contents, buffer);
+        });
+    }
+
     write_plain_file("columns.txt", [&](auto & buffer)
     {
         new_part->getColumns().writeText(buffer);
