@@ -23,6 +23,11 @@ another one was created at the same path
 1
 -- a Replicated database
 (TABLE_IS_READ_ONLY)
+is marked as dropped
+(TABLE_IS_READ_ONLY)
+is marked as dropped
+0
+(TABLE_IS_READ_ONLY)
 SYSTEM RESTORE DATABASE REPLICA
 0
 1

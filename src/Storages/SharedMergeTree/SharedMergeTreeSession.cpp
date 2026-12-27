@@ -842,7 +842,14 @@ bool SharedMergeTreeSession::canJoinAgain(zkutil::ZooKeeper & keeper, const Rest
         return false;
     try
     {
-        switch (chooseRestoreMethod(keeper, open(keeper)))
+        const auto opened = open(keeper);
+        /// The name was missing when this statement tried to join, and is there again with an epoch of this process. So the join has
+        /// succeeded, only its reply was lost. The statement goes on with it.
+        if (request->table && opened.state == SharedMergeTreeKeeper::OpenState::Table && opened.member
+            && opened.table->getMarker().incarnation == request->table->incarnation && belongsTo(*opened.member, identity)
+            && own_epochs.contains(opened.member->epoch))
+            return true;
+        switch (chooseRestoreMethod(keeper, opened))
         {
             case RestoreMethod::JoinAgain:
                 callbacks.check_database_replica();

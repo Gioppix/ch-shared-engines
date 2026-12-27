@@ -234,15 +234,16 @@ StorageSharedMergeTree::StorageSharedMergeTree(
                 const auto database = getReplicatedDatabase(getStorageID());
                 if (!database)
                     return;
+                if (isReplicatedDatabaseReplicaRegistered(database))
+                    return;
                 const auto name = DatabaseReplicated::getFullReplicaName(
                     getReplicatedDatabaseShardName(database), getReplicatedDatabaseReplicaName(database));
                 const auto path = zkutil::joinZooKeeperPath(getReplicatedDatabaseZooKeeperPath(database), "replicas", name);
-                if (getContext()->getDefaultOrAuxiliaryZooKeeper(getReplicatedDatabaseZooKeeperName(database))->exists(path))
-                    return;
                 throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-                    "This server is not registered in the Replicated database {} any more: there is no node {} in Keeper. "
-                    "Otherwise a DROP TABLE on another server would not reach this table, and its data would stay for ever. "
-                    "Use SYSTEM RESTORE DATABASE REPLICA {} first",
+                    "This server is not registered in the Replicated database {} any more: the node {} in Keeper is missing, is marked as "
+                    "dropped, or belongs to another database. Otherwise a DROP TABLE on another server would not reach this table, and its "
+                    "data would stay for ever. If the node is marked, let SYSTEM DROP DATABASE REPLICA finish on another server. "
+                    "Then use SYSTEM RESTORE DATABASE REPLICA {} first",
                     backQuoteIfNeed(database->getDatabaseName()), path, backQuoteIfNeed(database->getDatabaseName()));
             },
             .get_database_replica = [this]() -> std::optional<DatabaseReplica>
