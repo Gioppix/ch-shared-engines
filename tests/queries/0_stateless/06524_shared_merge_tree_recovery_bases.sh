@@ -70,7 +70,7 @@ directory=$(sed -E 's|([^:])/+|\1/|g' <<< "$directory")
 echo "-- deltas only, because the table is small"
 sql "INSERT INTO t_1 SELECT number FROM numbers(50)"
 sql "INSERT INTO t_2 SELECT number + 100 FROM numbers(50)"
-sql "ALTER TABLE t_1 DETACH PARTITION 3"
+sql "ALTER TABLE t_1 DROP PARTITION 3"
 [[ $(count_objects "delta-*") -gt 0 && $(count_objects "first-*") == 1 && $(count_objects "base-*") == 0 ]] || echo "unexpected objects"
 
 echo "-- the first base"
@@ -79,7 +79,7 @@ sql "INSERT INTO t_1 SELECT number + 200 FROM numbers(50)"
 wait_for_base
 check_data
 
-echo "-- the next one takes over parts and detached parts from it, but not the ones that are gone"
+echo "-- the next one takes over parts from it, but not the ones that are gone"
 sql "OPTIMIZE TABLE t_2 PARTITION 1 SETTINGS optimize_throw_if_noop = 1"
 sql "ALTER TABLE t_2 DROP PARTITION 2"
 wait_for_base
