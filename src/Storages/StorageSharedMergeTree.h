@@ -108,6 +108,13 @@ public:
         const Names & deduplicate_by_columns,
         bool cleanup,
         ContextPtr query_context) override;
+    void optimizeDryRun(
+        const Names & part_names,
+        const StorageMetadataPtr & metadata_snapshot,
+        bool deduplicate,
+        const Names & deduplicate_by_columns,
+        bool cleanup,
+        ContextPtr query_context) override;
 
     /// For `SYSTEM STOP MERGES`.
     ActionLock getActionLock(StorageActionBlockType action_type) override;
