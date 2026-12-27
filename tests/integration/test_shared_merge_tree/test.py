@@ -16,7 +16,7 @@ RETAINED = {
     "test_deletion_is_switched_off": (7, 14),
     "test_sweep_deletes_only_what_nobody_can_own": (8, 16),
     "test_objects_of_dropped_tables_are_deleted": (10, 11),
-    "test_statement_is_reported_when_it_can_be_recovered": (10, 11),
+    "test_statement_is_reported_when_it_can_be_recovered": (11, 14),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -547,3 +547,15 @@ def test_statement_is_reported_when_it_can_be_recovered():
     wait_for(reports, "s1|1\ns1|2\n")
     node1.query_with_retry("SYSTEM SYNC REPLICA recovery.t", retry_count=60, sleep_time=1)
     assert node1.query("SELECT k FROM recovery.t") == "2\n"
+
+    uuid = node1.query("SELECT uuid FROM system.tables WHERE database = 'recovery' AND name = 't'").strip()
+    incarnation = node1.query(
+        f"SELECT substring(name, 7) FROM system.zookeeper WHERE path = '/clickhouse/tables/{uuid}/s1' AND name LIKE 'table-%'"
+    ).strip()
+    for node in (node1, node2):
+        node.query("DROP DATABASE recovery SYNC")
+    # The number of objects with entries of the log depends on the timing, so only the others are left for the audit.
+    prefix = f"data/recovery/{incarnation}/"
+    for item in cluster.minio_client.list_objects(cluster.minio_bucket, prefix, recursive=True):
+        if item.object_name != f"{prefix}table":
+            cluster.minio_client.remove_object(cluster.minio_bucket, item.object_name)
