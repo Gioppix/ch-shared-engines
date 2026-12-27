@@ -100,6 +100,19 @@ constexpr size_t max_parts_of_replace = 1000;
 /// All threads that copy files for one statement.
 constexpr size_t max_copy_threads = 16;
 
+/// A statement with several commits calls it before the first of them, because only the last one contains the operations of the database.
+void checkKeeperOfDatabase(const ZooKeeperMetadataTransactionPtr & database_transaction, const SharedMergeTreeSession::Joined & joined)
+{
+    if (!database_transaction || database_transaction->isExecuted())
+        return;
+    const auto & database_cluster = database_transaction->getZooKeeper()->getArgs().zookeeper_name;
+    const auto & table_cluster = joined.keeper->getArgs().zookeeper_name;
+    if (database_cluster != table_cluster)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "The table is in the Keeper cluster '{}', but its Replicated database is in '{}', so the statement cannot be one transaction",
+            table_cluster, database_cluster);
+}
+
 }
 
 /// One statement that takes parts out of the table, or puts detached ones back. Repeating any step of it does no harm.
@@ -358,12 +371,7 @@ private:
     {
         if (!database_transaction || database_transaction->isExecuted())
             return;
-        const auto & database_cluster = database_transaction->getZooKeeper()->getArgs().zookeeper_name;
-        const auto & table_cluster = joined.keeper->getArgs().zookeeper_name;
-        if (database_cluster != table_cluster)
-            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-                "The table is in the Keeper cluster '{}', but its Replicated database is in '{}', so the statement cannot be one transaction",
-                table_cluster, database_cluster);
+        checkKeeperOfDatabase(database_transaction, joined);
         database_transaction->moveOpsTo(database_ops);
     }
 
@@ -463,16 +471,17 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::dropPartitions");
     Strings partition_ids;
-    if (partition_id)
-        partition_ids.push_back(*partition_id);
-    else
-        PartitionStatement(*this, query_context).run("the search for all partitions", [&](const JoinedPtr & joined)
-        {
-            partition_ids.clear();
+    PartitionStatement(*this, query_context).run("the search for partitions", [&](const JoinedPtr & joined)
+    {
+        checkKeeperOfDatabase(query_context->getZooKeeperMetadataTransaction(), *joined);
+        partition_ids.clear();
+        if (partition_id)
+            partition_ids.push_back(*partition_id);
+        else
             for (const auto & [id, view] : joined->table->readAllPartitions(*joined->keeper, joined->epoch))
                 partition_ids.push_back(id);
-            return true;
-        });
+        return true;
+    });
 
     for (const auto & id : partition_ids)
     {
@@ -1175,6 +1184,8 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
     SCOPE_EXIT_MEMORY_SAFE({ statement.discardCopies(copies); });
     statement.run(command, [&](const JoinedPtr & joined)
     {
+        /// Before the parts are copied.
+        checkKeeperOfDatabase(query_context->getZooKeeperMetadataTransaction(), *joined);
         /// After the end of a session, one of the tables is faster than the other. This error is tried again.
         const auto source_joined = source.session->tryGetJoinedForInsert();
         if (!source_joined || source_joined->keeper != joined->keeper)
