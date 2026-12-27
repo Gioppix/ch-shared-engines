@@ -485,7 +485,8 @@ private:
     static void checkHasSameTTL(
         const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
         const String & command);
-    /// Indexes and projections are copied with the parts. With one text they still differ if they are over an `ALIAS` that differs.
+    /// Indexes and projections are copied with the parts of another `SharedMergeTree` table. With one text they still differ if they are over
+    /// an `ALIAS` that differs. From other engines they are not copied (`copyPartWithoutCalculatedFiles`).
     static void checkHasSameDerivedData(
         const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
         const String & command);

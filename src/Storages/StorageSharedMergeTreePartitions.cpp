@@ -1175,7 +1175,8 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     const auto get_command = [&](const String & id) { return fmt::format("{} PARTITION {} FROM", replace ? "REPLACE" : "ATTACH", id); };
     /// The TTL counts for all partitions.
     checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, get_command(only_partition_id.value_or("ALL")));
-    checkHasSameDerivedData(*metadata_snapshot, source, *source_metadata_snapshot, get_command(only_partition_id.value_or("ALL")));
+    if (shared_source)
+        checkHasSameDerivedData(*metadata_snapshot, source, *source_metadata_snapshot, get_command(only_partition_id.value_or("ALL")));
 
     /// All of them are taken and checked before the first commit. An insert into the source after that changes nothing.
     MapWithMemoryTracking<String, DataPartsVector> partitions;

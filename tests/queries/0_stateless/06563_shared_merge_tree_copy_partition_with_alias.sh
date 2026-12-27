@@ -62,11 +62,14 @@ for definition in "INDEX i al TYPE minmax GRANULARITY 1" "INDEX i al * 2 TYPE se
         create "${source}_other" "al UInt64 ALIAS a + 1000${definition:+, $definition}" "$settings"
         create "${source}_same" "al UInt64 ALIAS a + 1${definition:+, $definition}" "$settings"
         for target in other same; do copy "$source" "${source}_$target"; done
-        for use in 0 1; do
-            sql "SELECT count() FROM ${source}_same WHERE al = 7 SETTINGS use_skip_indexes = $use;
-                SELECT k % 2 AS g, sum(al) FROM ${source}_same GROUP BY g ORDER BY g SETTINGS optimize_use_projections = $use"
-        done | tr '\n\t' '  '
-        echo
+        # From another engine, parts come without their indexes and projections, so there both copies are right.
+        for target in other same; do
+            for use in 0 1; do
+                sql "SELECT count() FROM ${source}_$target WHERE al IN (7, 1006) SETTINGS use_skip_indexes = $use;
+                    SELECT k % 2 AS g, sum(al) FROM ${source}_$target GROUP BY g ORDER BY g SETTINGS optimize_use_projections = $use"
+            done | tr '\n\t' '  '
+            echo
+        done
     done
 done
 
