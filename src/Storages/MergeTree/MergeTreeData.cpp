@@ -582,7 +582,7 @@ namespace ErrorCodes
     extern const int MEMORY_LIMIT_EXCEEDED;
 }
 
-static String getPartNameFromAST(const ASTPtr & partition)
+String MergeTreeData::getPartNameFromAST(const ASTPtr & partition)
 {
     const auto * literal = partition->as<ASTLiteral>();
     if (!literal)

@@ -1032,6 +1032,8 @@ public:
     virtual DetachedPartsInfo getDetachedParts() const;
 
     static void validateDetachedPartName(const String & name);
+    /// The name in `PART 'name'` of a statement.
+    static String getPartNameFromAST(const ASTPtr & partition);
 
     virtual void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr context);
 

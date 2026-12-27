@@ -1,6 +1,7 @@
 #include <Storages/StorageSharedMergeTree.h>
 
 #include <Core/Settings.h>
+#include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/ASTPartition.h>
