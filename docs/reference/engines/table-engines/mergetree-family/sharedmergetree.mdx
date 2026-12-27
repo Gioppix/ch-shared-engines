@@ -173,7 +173,7 @@ OPTIMIZE TABLE events PARTITION 202612 FINAL;
 BACKUP TABLE events TO S3('https://my-bucket.s3.amazonaws.com/backups/events', '...', '...');
 ```
 
-[`BACKUP`](/operations/backup/overview) works as for other engines, and the backup has the same format. So it can also be restored into a `MergeTree` table. With `ON CLUSTER`, one replica writes the data.
+[`BACKUP`](/concepts/features/backup-restore/overview) works as for other engines, and the backup has the same format. So it can also be restored into a `MergeTree` table. With `ON CLUSTER`, one replica writes the data.
 
 - **A `BACKUP` waits for mutations.** A backup does not contain them, so after a `RESTORE` the rows of a `DELETE` that is still running would be back. If the mutation is not done after `shared_merge_tree_backup_mutations_timeout` (a setting of the table, 10 minutes by default), the `BACKUP` fails with its name. So a table has no new backup while such a mutation runs, and with `BACKUP DATABASE` one table makes the whole statement fail.
 - If the table is altered at the same moment, the `BACKUP` can fail with `INCONSISTENT_METADATA_FOR_BACKUP`. Repeat it.
