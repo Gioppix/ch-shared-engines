@@ -4,6 +4,7 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Common/InlinedVectorWithMemoryTracking.h>
 #include <Common/ListWithMemoryTracking.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
@@ -61,8 +62,20 @@ public:
     /// `commit` keeps the floor, so its evidence stays in the log until then.
     struct Unresolved
     {
-        std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, std::unique_ptr<SharedMergeTreeKeeper::Commit>> commit;
-        SharedMergeTreePartAttemptPtr attempt;
+        using Commit = std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, std::unique_ptr<SharedMergeTreeKeeper::Commit>>;
+        /// Most commits have one, which needs no allocation. All are of the same epoch.
+        using Attempts = InlinedVectorWithMemoryTracking<SharedMergeTreePartAttemptPtr, 1>;
+
+        Unresolved() = default;
+        Unresolved(Commit commit_, Attempts attempts_);
+        Unresolved(Commit commit_, SharedMergeTreePartAttemptPtr attempt);
+
+        const String & epoch() const { return attempts.front()->getJoined().epoch.epoch; }
+        /// For messages.
+        String describe() const;
+
+        Commit commit;
+        Attempts attempts;
     };
 
     SharedMergeTreePartsUpdater(StorageSharedMergeTree & storage_, const StorageID & table_id, ContextPtr context_);
@@ -236,6 +249,8 @@ private:
     std::optional<String> compareEntries(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 last_trimmable) const;
     /// False if its epoch is over. Then nobody can ask any more, and `activate` has read whether the part exists.
     bool keepUnresolved(Unresolved & commit);
+    /// The parts of a commit that this server has written. If they appear in the log after all, they are read from their objects.
+    void forgetLocalParts(const Unresolved & commit);
     /// The part of an own insert, if the log has not decided about it yet.
     MergeTreeData::MutableDataPartPtr takeLocalPart(const String & uid);
 

@@ -19,10 +19,11 @@ function expect()
     sql "$2" | grep -o -m1 "$1" || echo "no $1: $2"
 }
 
+# Reads the objects themselves, not the filesystem cache.
 function show()
 {
     for i in 1 2; do
-        sql "SELECT 'replica $i', p, count(), sum(k), sum(length(v)), uniqExact(_part) FROM ${1}_$i GROUP BY p ORDER BY p"
+        sql "SELECT 'replica $i', p, count(), sum(k), sum(length(v)), uniqExact(_part) FROM ${1}_$i GROUP BY p ORDER BY p SETTINGS enable_filesystem_cache = 0"
     done
 }
 
@@ -42,9 +43,9 @@ for storage in packed full; do
     for i in 1 2; do
         sql "CREATE TABLE ${storage}_$i ($columns) ENGINE = SharedMergeTree('$path', '$i') $shared"
     done
-    sql "CREATE TABLE ${storage}_shared ($columns) ENGINE = SharedMergeTree('$path/other', '1') $shared"
+    sql "CREATE TABLE ${storage}_shared ($columns) ENGINE = SharedMergeTree('${path}_other', '1') $shared"
     sql "CREATE TABLE ${storage}_local ($columns) ENGINE = MergeTree ${common/s3_cache/default}"
-    sql "CREATE TABLE ${storage}_replacing ($columns) ENGINE = ReplacingMergeTree $common"
+    sql "CREATE TABLE ${storage}_replacing ($columns) ENGINE = ReplacingMergeTree $common, deduplicate_merge_projection_mode = 'rebuild'"
     # The source has a higher version of its metadata than the target. The number means nothing there.
     sql "ALTER TABLE ${storage}_local ADD COLUMN x UInt8"
     sql "ALTER TABLE ${storage}_local DROP COLUMN x"
@@ -70,8 +71,7 @@ for storage in packed full; do
     echo "-- the source can go"
     sql "DROP TABLE ${storage}_shared SYNC"
     sql "TRUNCATE TABLE ${storage}_local"
-    sql "SYSTEM DROP FILESYSTEM CACHE"
-    sql "SYSTEM DROP MARK CACHE"
+    show $storage
     sql "CHECK TABLE ${storage}_2 SETTINGS check_query_single_value_result = 1"
 
     echo "-- replace: the old parts go and the new ones come with one entry"

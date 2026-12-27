@@ -11,12 +11,14 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Common/FailPoint.h>
+#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/OptimizedRegularExpression.h>
 #include <Common/likePatternToRegexp.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
+#include <Common/scope_guard_safe.h>
 #include <Common/setThreadName.h>
 #include <base/scope_guard.h>
 
@@ -148,10 +150,16 @@ public:
         {
             if (!sent)
                 throw;
-            /// One new part is resolved in the background, like the one of an insert. If a `DETACH` adds several records, it only stays
-            /// open which of their numbers were used, because they have no objects.
-            if (sent->new_parts.size() == 1)
-                storage.updater->addUnresolved({std::move(sent->commit), std::move(sent->new_parts.front().attempt)});
+            /// Resolved in the background, like an insert. Until then nobody knows whether the objects of the new parts are used.
+            if (!sent->new_parts.empty())
+            {
+                LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
+                SharedMergeTreePartsUpdater::Unresolved::Attempts attempts;
+                attempts.reserve(sent->new_parts.size());
+                for (auto & new_part : sent->new_parts)
+                    attempts.push_back(std::move(new_part.attempt));
+                storage.updater->addUnresolved({std::move(sent->commit), std::move(attempts)});
+            }
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
                 "Unknown whether {} was finished, because the reply of Keeper was lost: {}. The statement can be repeated", what, e.message());
         }
@@ -649,6 +657,8 @@ bool StorageSharedMergeTree::tryReplacePartition(
         FailPointInjection::pauseFailPoint(FailPoints::smt_replace_partition_pause_before_commit);
 
         PartitionStatement::NewParts new_parts;
+        /// If this throws, each copy still has its attempt.
+        new_parts.reserve(copies.size());
         for (auto & copy : copies)
             new_parts.push_back(std::move(copy.new_part));
         SCOPE_EXIT({
@@ -726,12 +736,13 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     auto discard_copies = [&]
     {
         PartitionStatement::NewParts new_parts;
+        new_parts.reserve(copies.size());
         for (auto & copy : copies)
             new_parts.push_back(std::move(copy.new_part));
         copies.clear();
         statement.discard(new_parts);
     };
-    SCOPE_EXIT({ discard_copies(); });
+    SCOPE_EXIT_MEMORY_SAFE({ discard_copies(); });
     statement.run(command, [&](const JoinedPtr & joined)
     {
         /// A part can only be committed under the epoch that has written it.

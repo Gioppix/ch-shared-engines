@@ -386,6 +386,12 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part, boo
             record.invalidated_columns = std::move(invalidated->data);
             manifest.files.erase(invalidated);
         }
+        /// A copy also has it in the directory of each projection, where nobody reads it.
+        for (const auto & [name, _] : part.getProjectionParts())
+            std::erase_if(manifest.files, [&](const auto & file)
+            {
+                return file.path == fmt::format("{}.proj/{}", name, IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME);
+            });
         if (!manifest.files.empty())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The file {} of the new packed part {} has no object", manifest.files.front().path, part.name);
         record.blobs = std::move(manifest.blobs);
