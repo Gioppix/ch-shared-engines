@@ -61,6 +61,7 @@
 #include <Storages/System/StorageSystemDatabaseReplicas.h>
 #include <Storages/System/StorageSystemReplicationQueue.h>
 #include <Storages/System/StorageSystemSharedMergeTreeEpochs.h>
+#include <Storages/System/StorageSystemSharedMergeTreeGarbage.h>
 #include <Storages/System/StorageSystemVirtualParts.h>
 #include <Storages/System/StorageSystemDistributionQueue.h>
 #include <Storages/System/StorageSystemServerSettings.h>
@@ -3169,12 +3170,20 @@ The objects of merged and dropped parts are kept in the object storage until eac
 Each table needs a few requests to ClickHouse Keeper, so use conditions on `database` and `table`. If ClickHouse Keeper does not answer, the query does not fail, and the reason is in `exception`.
 
 .examples
-Find servers that do not come back. Remove such a replica with [`SYSTEM DROP REPLICA`](/reference/statements/system#drop-replica).
+Find servers that are gone. Their epochs are closed by themselves after the time in the setting `shared_merge_tree_inactive_replica_cutoff_seconds` of the table, so they do not hold back the cleaning for long. But the name of the replica stays, and as long as it is there, a `DROP TABLE` on the other servers frees no storage. If the server does not come back, remove the name with [`SYSTEM DROP REPLICA`](/reference/statements/system#drop-replica).
 
 ```sql
-SELECT database, table, replica_name, last_sign_time, entries_behind, holds_cleaning
+SELECT database, table, replica_name, state, last_sign_time
 FROM system.shared_merge_tree_epochs
-WHERE state = 'silent' AND last_sign_time < now() - INTERVAL 10 MINUTE;
+WHERE state != 'active';
+```
+
+Find tables whose cleaning has failed.
+
+```sql
+SELECT DISTINCT database, table, last_cleaning_time, last_cleaning_replica, last_cleaning_error
+FROM system.shared_merge_tree_epochs
+WHERE last_cleaning_error != '';
 ```
 
 Find commits whose outcome is not known. Only the server that has sent them knows about them.
@@ -3187,6 +3196,37 @@ WHERE unresolved_attempts > 0;
 
 .see_also
 - [system.replicas](/reference/system-tables/replicas)
+)DOCS_MD");
+    attachNoDescription<StorageSystemSharedMergeTreeGarbage>(context, system_database, "shared_merge_tree_garbage", R"DOCS_MD(
+.description
+Contains the parts that were merged, mutated or dropped in the `SharedMergeTree` tables on this server, and whose objects are not deleted from the object storage yet. The column `state` says what they wait for.
+
+The rows are read from ClickHouse Keeper in batches, the oldest entries of the log first. A query with a `LIMIT` needs only a few requests, but a query that reads everything can read up to 200 MB for a table with a long log. So use conditions on `database` and `table`, and do not use this table for monitoring: the asynchronous metrics `SharedMergeTreeMaxTimeSinceCleaning` and `SharedMergeTreeMaxLogEntries` cost nothing.
+
+If ClickHouse Keeper does not answer, the query does not fail, and the reason is in `exception`.
+
+The table is only for people. Not all of it is read at the same moment, so never delete objects because of what it shows.
+
+.examples
+Find out why the storage is not freed.
+
+```sql
+SELECT name, state, waits_for, references, remove_time, ready_time
+FROM system.shared_merge_tree_garbage
+WHERE database = 'default' AND table = 'events'
+LIMIT 10;
+```
+
+Find out how long the data of a partition is still there that was dropped by mistake. To keep it, set the server setting `shared_merge_tree_delete_objects` to 0 on all servers before that.
+
+```sql
+SELECT min(ready_time)
+FROM clusterAllReplicas('default', system.shared_merge_tree_garbage)
+WHERE database = 'default' AND table = 'events' AND partition_id = '202612';
+```
+
+.see_also
+- [system.shared_merge_tree_epochs](/reference/system-tables/shared_merge_tree_epochs)
 )DOCS_MD");
     attach<StorageSystemVirtualParts>(context, system_database, "virtual_parts", R"DOCS_MD(
 .description

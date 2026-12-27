@@ -1,0 +1,13 @@
+0
+-- merged and dropped parts have different times
+0	0_2_2_0	log	1	1	1	1	waits for age	[]	0	86400	
+1	1_0_0_0	log	1	1	1	1	waits for age	[]	0	3600	
+1	1_1_1_0	log	1	1	1	1	waits for age	[]	0	3600	
+1
+2	2
+-- another part uses the objects of the dropped one
+-- a replica is gone like after a crash
+-- it is back, but its name was removed
+	unknown	unknown	1
+-- nothing holds the parts any more
+1	1	

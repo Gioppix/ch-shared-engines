@@ -72,13 +72,6 @@ void checkDependencies(const RemovedPart & part)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot clean the part {}, because it uses objects of other parts", part.uid);
 }
 
-/// A person can have made a mistake then. The second step of a deletion (`DROP DETACHED PARTITION`) and patch parts that nobody needs
-/// any more have no void range.
-bool isDropped(const LogEntry & entry)
-{
-    return entry.type == "replace" || (entry.type == "drop" && !entry.void_ranges.empty());
-}
-
 UnorderedSetWithMemoryTracking<String> toSet(const VectorWithMemoryTracking<String> & uids)
 {
     return {uids.begin(), uids.end()};
@@ -192,7 +185,7 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
                 continue;
             checkRead(responses[i], entries[i]);
             auto entry = parseRecord<LogEntry>(responses[i].data);
-            const Holding::Entry age{responses[i].stat.ctime, isDropped(entry)};
+            const Holding::Entry age{responses[i].stat.ctime, hasDroppedParts(entry)};
             Garbage garbage{selected[start + i], std::move(entry.removed), keeper.getClientID()};
             if (in_use.contains(*garbage.sequence))
             {
