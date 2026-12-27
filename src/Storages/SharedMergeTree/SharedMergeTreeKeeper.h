@@ -269,6 +269,10 @@ public:
         const SharedMergeTree::LogEntry & close, const JoinedEpoch * author = nullptr,
         std::optional<Observation> observation = {}, const std::optional<String> & must_not_exist = {}) const;
 
+    /// The names whose last owner was this replica of a `Replicated` database. There can be more than one, if its server got another
+    /// name by its config and has created the table again. Throws if a record is damaged, because it can be one of them.
+    Strings findMembers(zkutil::ZooKeeper & keeper, const SharedMergeTree::DatabaseReplica & database_replica) const;
+
     /// The table exists, but nobody uses it. This is only possible after `removeMember`.
     bool hasNoMembers(zkutil::ZooKeeper & keeper) const;
 
@@ -563,6 +567,42 @@ public:
     /// Moves the proofs that epochs were closed from their own nodes into one list, if there are many. No proof is ever lost.
     /// A write that grows.
     CompactResult compactClosedEpochs(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
+    /// What Keeper shows about one replica.
+    struct ReplicaStatus
+    {
+        enum class State : uint8_t
+        {
+            /// The record of the replica is damaged.
+            Unknown = 0,
+            Active = 1,
+            /// The epoch is open without `active`.
+            Silent = 2,
+            Closed = 3,
+        };
+
+        String replica;
+        String epoch;
+        String server;
+        State state = State::Unknown;
+        /// The last write that shows that the replica was alive, in milliseconds. An active one does not have to write.
+        Int64 last_sign_time = 0;
+        std::optional<SharedMergeTree::Position> position;
+        std::optional<UInt64> supported_layout;
+        /// Whether no open epoch has applied less than this one, and the log goes on after that. Nothing if that is not known.
+        std::optional<bool> holds_cleaning;
+        /// What is wrong with the records. Damage of one replica does not hide the others.
+        String exception;
+    };
+    using ReplicaStatuses = VectorWithMemoryTracking<ReplicaStatus>;
+
+    /// Each name in the table, and each open epoch without a name, which is damage. Only for those who watch the table: not all
+    /// of it is read at the same moment, so it proves nothing.
+    ReplicaStatuses readReplicas(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
+    /// The number of the last entry of the log. The names of all entries can be a long list, so this looks for it above the
+    /// position of the own epoch: no later entry is ever removed as long as that is open. Returns nothing if it was closed.
+    std::optional<Int64> findLogHead(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, Int64 position) const;
 
     struct Floor
     {

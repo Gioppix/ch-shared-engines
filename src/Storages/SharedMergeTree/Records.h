@@ -10,6 +10,11 @@
 #include <string_view>
 
 
+namespace DB
+{
+class Exception;
+}
+
 namespace DB::SharedMergeTree
 {
 
@@ -110,11 +115,24 @@ struct Epoch
     Extensions extensions;
 };
 
+/// A replica of a `Replicated` database. Its server has the tables of the database.
+struct DatabaseReplica
+{
+    /// Of the database in Keeper. Its name can change.
+    String path;
+    String shard;
+    String replica;
+
+    bool operator==(const DatabaseReplica &) const = default;
+};
+
 struct Replica
 {
     String epoch;
     String server;
     String table_uuid;
+    /// Nothing if the table is in another database.
+    std::optional<DatabaseReplica> database_replica;
     Extensions extensions;
 };
 
@@ -210,5 +228,8 @@ struct LastCleaning
 /// enforce the same constraints, including on records supplied by a local writer.
 template <typename T> T parseRecord(std::string_view text);
 template <typename T> String serializeRecord(const T & record);
+
+/// Whether `parseRecord` throws such an exception for content that it does not accept.
+bool isDamagedRecord(const Exception & e);
 
 }

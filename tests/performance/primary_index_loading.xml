@@ -1,0 +1,62 @@
+<test requires_s3="1">
+    <!--
+        The index analysis of a lookup by the primary key in a table of 1000 parts. The ranges of keys of the parts overlap:
+        parts with disjoint ranges are excluded before their indexes are loaded. `EXPLAIN ESTIMATE` does the analysis
+        without the read of the data. The shell queries unload the indexes before, so all of them are loaded from
+        the disk. On object storage each of them is a request. The other queries have the indexes in memory and show the
+        cost of the analysis alone. The start of the client is inside the timed unit of the shell queries.
+    -->
+    <settings>
+        <use_query_condition_cache>0</use_query_condition_cache>
+    </settings>
+
+    <substitutions>
+        <substitution>
+            <name>disk</name>
+            <values>
+                <value>s3</value>
+                <value>local</value>
+            </values>
+        </substitution>
+    </substitutions>
+
+    <create_query>
+        CREATE TABLE index_loading_s3 (k UInt64, n UInt64, s String) ENGINE = MergeTree ORDER BY k
+        SETTINGS disk = disk(name = 'primary_index_loading', type = s3, endpoint = 'http://localhost:11111/test/perf/primary_index_loading/',
+                access_key_id = 'clickhouse', secret_access_key = 'clickhouse'),
+            min_bytes_for_full_part_storage = 1000000000,
+            primary_key_lazy_load = 1, use_primary_key_cache = 0, prewarm_primary_key_cache = 0,
+            max_bytes_to_merge_at_max_space_in_pool = 1, max_bytes_to_merge_at_min_space_in_pool = 1,
+            parts_to_delay_insert = 100000, parts_to_throw_insert = 100000
+    </create_query>
+    <create_query>
+        CREATE TABLE index_loading_local (k UInt64, n UInt64, s String) ENGINE = MergeTree ORDER BY k
+        SETTINGS min_bytes_for_full_part_storage = 1000000000,
+            primary_key_lazy_load = 1, use_primary_key_cache = 0, prewarm_primary_key_cache = 0,
+            max_bytes_to_merge_at_max_space_in_pool = 1, max_bytes_to_merge_at_min_space_in_pool = 1,
+            parts_to_delay_insert = 100000, parts_to_throw_insert = 100000
+    </create_query>
+
+    <!-- 1000 parts, one for each block. -->
+    <fill_query>
+        INSERT INTO index_loading_{disk} SELECT intHash64(number), number, toString(number) FROM numbers(1000000)
+        SETTINGS max_block_size = 1000, min_insert_block_size_rows = 1, min_insert_block_size_bytes = 1, max_insert_threads = 4
+    </fill_query>
+    <fill_query>SELECT throwIf(count() != 1000) FROM system.parts WHERE database = currentDatabase() AND table = 'index_loading_{disk}' AND active</fill_query>
+
+    <!-- The substitutions are not applied to shell queries. -->
+    <query type="shell"><![CDATA[
+        ${CLICKHOUSE_CLIENT} --query "
+            SYSTEM UNLOAD PRIMARY KEY index_loading_s3;
+            EXPLAIN ESTIMATE SELECT n FROM index_loading_s3 WHERE k = intHash64(500500)"
+    ]]></query>
+    <query type="shell"><![CDATA[
+        ${CLICKHOUSE_CLIENT} --query "
+            SYSTEM UNLOAD PRIMARY KEY index_loading_local;
+            EXPLAIN ESTIMATE SELECT n FROM index_loading_local WHERE k = intHash64(500500)"
+    ]]></query>
+
+    <query>EXPLAIN ESTIMATE SELECT n FROM index_loading_{disk} WHERE k = intHash64(500500)</query>
+
+    <drop_query>DROP TABLE IF EXISTS index_loading_{disk} SYNC</drop_query>
+</test>
