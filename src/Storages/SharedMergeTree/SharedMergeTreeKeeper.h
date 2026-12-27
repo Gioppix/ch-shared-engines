@@ -425,6 +425,12 @@ public:
     VoidRangeCleaning removeVoidRanges(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const std::function<void()> & check_cancelled = {}) const;
 
+    /// Why the log is long, for the operator: which replica, or what else, needs the entries up to `newest_entry`. The replica that asks
+    /// tells what it has applied itself, because its position in Keeper can be older.
+    String explainLongLog(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & own_replica, Int64 applied, Int64 newest_entry,
+        UInt64 max_log_entries) const;
+
     struct Sweep
     {
         /// When it began, by the clock of Keeper in seconds. What was written later is the matter of the next one.
