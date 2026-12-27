@@ -55,9 +55,13 @@ sql "SELECT count() FROM updated"
 
 echo "-- one part of the partition is too old, so none is attached"
 create partly
-sql "ALTER TABLE partly DETACH PARTITION 1"
+sql "SYSTEM STOP MERGES partly"
+sql "INSERT INTO partly (p, a, b) VALUES (1, 100, 100)"
+part=$(sql "SELECT argMax(name, min_block_number) FROM system.parts WHERE database = currentDatabase() AND table = 'partly' AND active AND partition = '1'")
+sql "ALTER TABLE partly DETACH PART '$part'"
+sql "SYSTEM START MERGES partly"
 sql "ALTER TABLE partly RENAME COLUMN b TO c"
-sql "INSERT INTO partly (p, a, c) VALUES (1, 100, 100)"
+# This part comes first.
 sql "ALTER TABLE partly DETACH PARTITION 1"
 attach partly 1
 sql "SELECT count() FROM system.detached_parts WHERE database = currentDatabase() AND table = 'partly'"

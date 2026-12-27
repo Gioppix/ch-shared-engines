@@ -114,7 +114,7 @@ If a mutation changes a column that the TTL uses, the TTL deletes nothing from a
 
 ### Detached parts {#detached-parts-after-an-alter}
 
-A detached part can be attached after `ADD COLUMN` and other changes that rewrite nothing. After an `ALTER` that has rewritten the parts of the table, `ATTACH` refuses it with `METADATA_MISMATCH`, because it has missed that change. So attach the parts first, or detach them after the `ALTER` is done.
+A detached part can be attached after `ADD COLUMN` and other changes that rewrite nothing. After an `ALTER` that has rewritten the parts of the table, `ATTACH` refuses it with `METADATA_MISMATCH`, because it has missed that change. So attach the parts first, or detach them after the `ALTER` is done. If you have stopped its mutation with `KILL MUTATION`, run `OPTIMIZE TABLE ... PARTITION ... FINAL` before you detach a part. Afterwards there is no way to attach it to this table again.
 
 ## How long removed data stays {#how-long-removed-data-stays}
 
