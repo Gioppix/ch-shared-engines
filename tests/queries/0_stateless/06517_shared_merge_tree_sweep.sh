@@ -35,7 +35,7 @@ function show_last_sweep()
 function count_late_objects()
 {
     # The merged part has another letter.
-    sql "SELECT count() FROM s3(s3_conn, filename = '${prefix}*/$incarnation/*/i*/0', format = 'One', structure = 'x UInt8')"
+    sql "SELECT count() FROM s3('$url${prefix}*/$incarnation/*/i*/0', 'clickhouse', 'clickhouse', 'One', 'x UInt8')"
 }
 
 settings="storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
@@ -45,6 +45,9 @@ settings="storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', m
 sql "CREATE TABLE r1 (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k
     SETTINGS $settings, shared_merge_tree_max_orphaned_parts_in_sweep = 1"
 incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path' AND name LIKE 'table-%'")
+url=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/')
+    FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND name = '$incarnation'")
+url=$(sed -E 's|([^:])/+|\1/|g' <<< "$url")
 for i in 0 1; do sql "INSERT INTO r1 SELECT number + 100 * $i FROM numbers(100)"; done
 sql "SYSTEM FLUSH LOGS blob_storage_log"
 mapfile -t keys < <(sql "SELECT DISTINCT remote_path FROM system.blob_storage_log WHERE event_date >= yesterday() AND event_type = 'Upload'
@@ -60,7 +63,7 @@ count_late_objects
 echo "-- the objects of two parts come back, and only one is allowed"
 sql "SYSTEM STOP CLEANUP r1"
 for key in "${keys[@]}"; do
-    sql "INSERT INTO FUNCTION s3(s3_conn, filename = '$key', format = 'RawBLOB', structure = 'x String') SELECT 'late'"
+    sql "INSERT INTO FUNCTION s3('$url$key', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT 'late'"
 done
 sql "SYSTEM START CLEANUP r1"
 wait_for "SELECT value LIKE '%sweep error%' FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"
