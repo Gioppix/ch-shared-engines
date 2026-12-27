@@ -37,11 +37,11 @@ for source in ephemeral ordinary_ephemeral; do
     create "$source" "eph UInt64 EPHEMERAL 5"
     sql "INSERT INTO $source (p, k, a) $rows"
     sql "ALTER TABLE $source ADD COLUMN x UInt64 DEFAULT eph + 1"
-    create "${source}_other" "eph UInt64 EPHEMERAL 50, x UInt64 DEFAULT eph + 1"
-    create "${source}_type" "eph UInt8 EPHEMERAL 5, x UInt64 DEFAULT eph + 1"
-    create "${source}_same" "eph UInt64 EPHEMERAL 5, x UInt64 DEFAULT eph + 1"
-    for target in other type same; do copy "$source" "${source}_$target"; done
-    sql "SELECT p, count(), sum(x) FROM ${source}_same GROUP BY p ORDER BY p"
+    create "other_$source" "eph UInt64 EPHEMERAL 50, x UInt64 DEFAULT eph + 1"
+    create "type_$source" "eph UInt8 EPHEMERAL 5, x UInt64 DEFAULT eph + 1"
+    create "same_$source" "eph UInt64 EPHEMERAL 5, x UInt64 DEFAULT eph + 1"
+    for target in other type same; do copy "$source" "${target}_$source"; done
+    sql "SELECT p, count(), sum(x) FROM same_$source GROUP BY p ORDER BY p"
 done
 create alias "al UInt64 ALIAS a + 300"
 sql "INSERT INTO alias (p, k, a) $rows"
@@ -59,14 +59,14 @@ for definition in "INDEX i al TYPE minmax GRANULARITY 1" "INDEX i al * 2 TYPE se
     for source in "index_$number" "ordinary_index_$number"; do
         create "$source" "al UInt64 ALIAS a + 1${definition:+, $definition}" "$settings"
         sql "INSERT INTO $source (p, k, a) $rows"
-        create "${source}_other" "al UInt64 ALIAS a + 1000${definition:+, $definition}" "$settings"
-        create "${source}_same" "al UInt64 ALIAS a + 1${definition:+, $definition}" "$settings"
-        for target in other same; do copy "$source" "${source}_$target"; done
+        create "other_$source" "al UInt64 ALIAS a + 1000${definition:+, $definition}" "$settings"
+        create "same_$source" "al UInt64 ALIAS a + 1${definition:+, $definition}" "$settings"
+        for target in other same; do copy "$source" "${target}_$source"; done
         # From another engine, parts come without their indexes and projections, so there both copies are right.
         for target in other same; do
             for use in 0 1; do
-                sql "SELECT count() FROM ${source}_$target WHERE al IN (7, 1006) SETTINGS use_skip_indexes = $use;
-                    SELECT k % 2 AS g, sum(al) FROM ${source}_$target GROUP BY g ORDER BY g SETTINGS optimize_use_projections = $use"
+                sql "SELECT count() FROM ${target}_$source WHERE al IN (7, 1006) SETTINGS use_skip_indexes = $use;
+                    SELECT k % 2 AS g, sum(al) FROM ${target}_$source GROUP BY g ORDER BY g SETTINGS optimize_use_projections = $use"
             done | tr '\n\t' '  '
             echo
         done
