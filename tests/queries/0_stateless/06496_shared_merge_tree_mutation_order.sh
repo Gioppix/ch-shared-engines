@@ -119,6 +119,23 @@ for i in 1 2; do
     sql "SELECT count(), min(is_done) $(mutations_of killed$i)"
 done
 
+echo "-- OPTIMIZE FINAL does not wait for a mutation"
+create final
+sql "INSERT INTO final1 SELECT 1, 1, 1"
+sql "SYSTEM ENABLE FAILPOINT mt_mutate_task_pause_in_prepare"
+sql "ALTER TABLE final1 UPDATE v = v + 1 WHERE 1 SETTINGS mutations_sync = 0"
+sql "SYSTEM WAIT FAILPOINT mt_mutate_task_pause_in_prepare PAUSE"
+id=$(sql "SELECT mutation_id $(mutations_of final1)")
+sql "OPTIMIZE TABLE final1 PARTITION 1 FINAL SETTINGS optimize_throw_if_noop = 1, max_execution_time = 60" | grep -o -m1 "mutation $id is not finished for the part 1_0_0_0" | sed "s/$id/ID/"
+# The new part does not need the mutation, but the old one does.
+sql "INSERT INTO final1 SELECT 1, 2, 2"
+sql "OPTIMIZE TABLE final2 PARTITION 1 FINAL SETTINGS optimize_throw_if_noop = 1, max_execution_time = 60" | grep -o -m1 "mutation $id is not finished for the part 1_0_0_0" | sed "s/$id/ID/"
+sql "SYSTEM DISABLE FAILPOINT mt_mutate_task_pause_in_prepare"
+wait_for "SELECT is_done $(mutations_of final1)"
+sql "OPTIMIZE TABLE final1 PARTITION 1 FINAL SETTINGS optimize_throw_if_noop = 1"
+sql "SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = 'final1' AND active"
+sql "SELECT k, v FROM final2 ORDER BY k"
+
 echo "-- the reply to the commit of a part is lost, or the request"
 create lost
 sql "INSERT INTO lost1 SELECT 1, 1, 1"

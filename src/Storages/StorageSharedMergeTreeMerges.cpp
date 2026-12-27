@@ -18,6 +18,7 @@
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/MemoryTracker.h>
 #include <Common/ProfileEvents.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -109,6 +110,35 @@ bool hasExpiredData(const IMergeTreeDataPart & part, const StorageMetadataPtr & 
     const auto times = {
         bounds.getMinimalNonFinishedRowDeleteTTL(), bounds.getMinimalNonFinishedColumnTTL(), bounds.getMinimalNonFinishedGroupByTTL()};
     return std::ranges::any_of(times, [&](time_t expires) { return expires && expires <= time; });
+}
+
+/// Why the parts of a partition cannot be merged together before a mutation goes on: one of them is being mutated, or only some of
+/// them have the mutation behind them. Empty if there is no such mutation.
+std::optional<PreformattedMessage> getBlockingMutation(
+    const String & partition_id, const SharedMergeTreePartsUpdater::Snapshot & snapshot, const SharedMergeTreeMutations & mutations,
+    const SharedMergeTreeJobs::PartitionState * state)
+{
+    const auto by_partition = mutations.getByPartition().find(partition_id);
+    if (by_partition == mutations.getByPartition().end() || snapshot.parts.empty())
+        return {};
+
+    UnorderedSetWithMemoryTracking<String> mutated;
+    if (state)
+        for (const auto & listed : state->jobs)
+            if (listed.job.type == "mutate")
+                mutated.insert(listed.job.inputs.begin(), listed.job.inputs.end());
+
+    const auto get_version = [&](const auto & part) { return mutations.getCurrentMutationVersion(partition_id, part.info.getDataVersion()); };
+    const auto newest = std::ranges::max(snapshot.parts | std::views::transform(get_version));
+    for (const auto & part : snapshot.parts)
+    {
+        if (get_version(part) == newest && !mutated.contains(part.record->name))
+            continue;
+        if (const auto next = by_partition->second.upper_bound(part.info.getDataVersion()); next != by_partition->second.end())
+            return PreformattedMessage::create(
+                "The mutation {} is not finished for the part {}", next->second->znode_name, part.record->name);
+    }
+    return {};
 }
 
 /// For a look at the parts in memory, before Keeper is asked.
@@ -474,6 +504,9 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
             position = snapshot->position;
             /// A partition without any insert so far has nothing to wait for.
             const auto * partition = candidates.predicate->tryGetPartition(partition_id);
+            /// A mutation can take hours, so nobody waits for it, as in `ReplicatedMergeTree`.
+            if (auto reason = getBlockingMutation(partition_id, *snapshot, *candidates.snapshot->mutations, partition))
+                return cannot_select(std::move(*reason));
             is_busy = partition
                 && (std::ranges::any_of(snapshot->parts, [](const auto & part) { return !part.part; })
                     || std::ranges::any_of(partition->committing_blocks, [&](const auto & block) { return block.number <= first->max_block; })
