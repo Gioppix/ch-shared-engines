@@ -432,6 +432,8 @@ public:
     {
         /// Of the last sweep, if there was one.
         std::optional<Int64> swept;
+        /// It has found too much and deleted nothing.
+        bool has_error = false;
         /// When somebody has written to the table or discarded something for the last time. Both by the clock of Keeper, in seconds.
         Int64 last_change = 0;
         /// Then `findOrphans` refuses the table.

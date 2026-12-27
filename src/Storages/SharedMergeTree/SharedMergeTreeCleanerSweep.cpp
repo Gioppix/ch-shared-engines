@@ -99,7 +99,7 @@ std::optional<UInt64> SharedMergeTreeCleaner::getSweepDelayMs() const
 
 void SharedMergeTreeCleaner::delaySweep(Int64 seconds)
 {
-    sweep_wait_ms = 1000 * std::clamp<Int64>(seconds, 1, std::max<Int64>(1, getSweepPeriod()));
+    sweep_wait_ms = 1000 * std::max<Int64>(1, seconds);
     sweep_watch.restart();
 }
 
@@ -114,7 +114,7 @@ bool SharedMergeTreeCleaner::sweep(const JoinedPtr & joined)
         return true;
 
     /// If something throws, the next try begins from the start, and not in the next round already.
-    delaySweep(retry_seconds);
+    delaySweep(std::min(retry_seconds, getSweepPeriod()));
     auto sweep = std::exchange(current_sweep, {});
     if (!findObstacle().empty())
     {
@@ -217,6 +217,8 @@ std::shared_ptr<SharedMergeTreeCleaner::Sweep> SharedMergeTreeCleaner::beginSwee
         delaySweep(period);
         return {};
     }
+    /// Another replica can have made the last sweep, and only its result counts.
+    has_sweep_failed = times.has_error;
     if (times.swept && !is_sweep_requested_now)
     {
         std::optional<Int64> wait;

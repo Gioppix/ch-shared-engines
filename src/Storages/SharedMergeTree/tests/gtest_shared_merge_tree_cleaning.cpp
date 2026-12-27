@@ -1043,7 +1043,7 @@ TEST_F(SharedMergeTreeCleaningTest, OrphanIsOnlyWhatNobodyCanOwn)
     /// A reference without a record of its owner is damage.
     addReference(part, other);
     EXPECT_EQ(errorOf([&] { find_orphans({part.uid}); }), ErrorCodes::CORRUPTED_DATA);
-    zk->remove(table.referencePath(part.uid, other));
+    zk->remove(table.referencesPath(part.uid) + "/" + other);
     EXPECT_EQ(find_orphans({part.uid}).first, Set{part.uid});
 
     /// A drop at the same time removes records.
@@ -1088,11 +1088,13 @@ TEST_F(SharedMergeTreeCleaningTest, TimesOfSweep)
         write(error, {});
         EXPECT_EQ(table.readSweepTimes(*zk, first.joined).swept, 5);
         EXPECT_EQ(read().sweep_error, "too many");
+        EXPECT_TRUE(table.readSweepTimes(*zk, first.joined).has_error);
     }
     write("error", SharedMergeTreeKeeper::Sweep{6, ""});
     EXPECT_EQ(read().swept, 6);
     EXPECT_FALSE(read().sweep_error);
     EXPECT_EQ(read().error, "error");
+    EXPECT_FALSE(table.readSweepTimes(*zk, first.joined).has_error);
 
     Coordination::Stat stat;
     zk->get(table.positionPath(second.owner.epoch), &stat);

@@ -887,7 +887,9 @@ SharedMergeTreeKeeper::SweepTimes SharedMergeTreeKeeper::readSweepTimes(zkutil::
     if (reads[1].error != Error::ZNONODE)
     {
         checkRead(reads[1], paths[1]);
-        result.swept = parseRecord<LastCleaning>(reads[1].data).swept;
+        const auto last = parseRecord<LastCleaning>(reads[1].data);
+        result.swept = last.swept;
+        result.has_error = last.sweep_error.has_value();
     }
     checkRead(reads[2], paths[2]);
     result.has_features = !parseRecord<Format>(reads[2].data).features.empty();
