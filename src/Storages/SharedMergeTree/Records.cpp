@@ -329,6 +329,18 @@ template <> struct Codec<Cleaning>
     }
 };
 
+template <> struct Codec<LastCleaning>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.optional("finished", r.finished);
+        io.field("replica", r.replica);
+        io.optional("error", r.error);
+        require(!r.replica.empty(), "replica");
+        require(!r.error || (!r.error->empty() && r.error->size() <= LastCleaning::max_error_size), "error");
+    }
+};
+
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(RootID);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(TableMarker);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(RegistryEntry);
@@ -347,5 +359,6 @@ INSTANTIATE_SHARED_MERGE_TREE_RECORD(BlockNumbers);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Mutations);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Reference);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Cleaning);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(LastCleaning);
 
 }

@@ -3022,6 +3022,7 @@ TEST_F(SharedMergeTreeKeeperTest, ResumeDropInBatches)
     }
     auto leftover = allocate();
     ASSERT_TRUE(table.takeLease(*zk, joined));
+    table.writeLastCleaning(*zk, joined, "r1", 1, "");
     ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
 
     /// Cancel between two batches of records. A new process must need no

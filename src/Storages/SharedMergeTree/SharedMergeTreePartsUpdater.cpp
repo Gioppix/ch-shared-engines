@@ -566,7 +566,7 @@ void SharedMergeTreePartsUpdater::run()
                 oldest_unapplied_time = ctime;
                 FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
-                storage.cleaner->onEntry(entry.tokens, czxid, ctime);
+                storage.cleaner->onEntry(entry, czxid, ctime);
             }
             oldest_unapplied_time = 0;
 

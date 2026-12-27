@@ -1,0 +1,14 @@
+-- the process of the second replica is gone, and its session has ended
+2	1
+-- its epoch is closed, and then the inputs of the merge can go
+1	0
+1
+2
+-- it comes back with another epoch
+2	0
+1
+2
+3
+1
+2
+3

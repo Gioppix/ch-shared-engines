@@ -1,4 +1,5 @@
 import concurrent.futures
+import time
 
 import pytest
 
@@ -9,6 +10,7 @@ from helpers.cluster import ClickHouseCluster
 RETAINED = {
     "test_replicated_database": (1, 3),
     "test_drop_replica_of_a_database": (6, 12),
+    "test_deletion_is_switched_off": (7, 14),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -186,3 +188,69 @@ def test_drop_replica_of_a_database():
             node1.query(f"DROP DATABASE {database} SYNC")
         node1.query(f"DROP TABLE left_{number} SYNC")
         assert members(database) == []
+
+
+def test_deletion_is_switched_off():
+    """An operator stops a deletion that is already running, without a restart. All objects that are left stay until it is
+    switched on again."""
+    # The default form of a path, which the audit expects of a dropped table.
+    path = "/clickhouse/tables/5f3a7c1e-2b64-4d09-9e1a-7c0d2b8f6a11/s1"
+    config = "/etc/clickhouse-server/config.d/delete_objects.xml"
+    nodes = (node1, node2)
+
+    def switch(value):
+        for node in nodes:
+            node.exec_in_container(
+                ["bash", "-c", f"echo '<clickhouse><shared_merge_tree_delete_objects>{value}</shared_merge_tree_delete_objects></clickhouse>' > {config}"]
+            )
+            node.query("SYSTEM RELOAD CONFIG")
+            assert node.query("SELECT value FROM system.server_settings WHERE name = 'shared_merge_tree_delete_objects'") == f"{value}\n"
+
+    def count_objects():
+        prefix = "data/"
+        objects = cluster.minio_client.list_objects(cluster.minio_bucket, prefix, recursive=True)
+        return sum(f"/{incarnation}/" in item.object_name for item in objects)
+
+    for node in nodes:
+        node.query(
+            f"CREATE TABLE d (k UInt64) ENGINE = SharedMergeTree('{path}', '{{replica}}') ORDER BY k SETTINGS storage_policy = 's3', "
+            "cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0, "
+            "shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        )
+        node.query("SYSTEM ENABLE FAILPOINT smt_slow_deletion_of_objects")
+    incarnation = node1.query(f"SELECT substring(name, 7) FROM system.zookeeper WHERE path = '{path}' AND name LIKE 'table-%'").strip()
+    # Each part has one object, and to delete it takes 0.3 seconds.
+    node1.query(
+        "INSERT INTO d SELECT number FROM numbers(40) SETTINGS max_block_size = 1, min_insert_block_size_rows = 1, "
+        "min_insert_block_size_bytes = 1, max_insert_threads = 1"
+    )
+    node1.query("OPTIMIZE TABLE d SETTINGS optimize_throw_if_noop = 1")
+    assert count_objects() == 42
+
+    being_deleted = f"SELECT value LIKE '%uid%' FROM system.zookeeper WHERE path = '{path}' AND name = 'cleaning'"
+    node1.query_with_retry(being_deleted, retry_count=600, sleep_time=0.1, check_callback=lambda result: result == "1\n")
+    switch(0)
+    for node in nodes:
+        node.wait_for_log_line("has switched off the deletion of objects", timeout=120)
+    # The marker of the table and the new part are objects, too.
+    left = count_objects()
+    assert 2 < left < 42
+    # Both replicas look at the entry again in each round, and nothing goes.
+    node1.query("INSERT INTO d VALUES (40)")
+    node1.query("OPTIMIZE TABLE d SETTINGS optimize_throw_if_noop = 1")
+    for node in nodes:
+        node.query("SYSTEM START CLEANUP d")
+    assert count_objects() == left + 2
+    assert node2.query(being_deleted) == "1\n"
+
+    switch(1)
+    for node in nodes:
+        node.query("SYSTEM DISABLE FAILPOINT smt_slow_deletion_of_objects")
+    end = time.monotonic() + 120
+    while count_objects() != 2:
+        assert time.monotonic() < end
+        time.sleep(0.1)
+    node2.query("SYSTEM SYNC REPLICA d")
+    for node in nodes:
+        assert node.query("SELECT count(), sum(k) FROM d") == "41\t820\n"
+        node.query("DROP TABLE d SYNC")

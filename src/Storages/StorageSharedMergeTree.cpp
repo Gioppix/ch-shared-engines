@@ -604,6 +604,16 @@ time_t StorageSharedMergeTree::getAbsoluteDelay() const
     return since ? std::max<time_t>(0, time(nullptr) - since) : 0;
 }
 
+UInt64 StorageSharedMergeTree::getObjectsDeletedInLastHour() const
+{
+    return cleaner->getObjectsDeletedInLastHour();
+}
+
+UInt64 StorageSharedMergeTree::getSecondsSinceCleaningIsDue() const
+{
+    return cleaner->getSecondsSinceDue().value_or(0);
+}
+
 StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() const
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::getEpochsStatus");
