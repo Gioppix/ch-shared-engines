@@ -152,9 +152,11 @@ template <> struct Codec<Format>
         io.list("feature", r.features);
         if (r.layout_version != 1)
             throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown SharedMergeTree layout version {}", r.layout_version);
-        if (!r.features.empty())
-            throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown required SharedMergeTree feature {}",
-                quoteString(std::string_view(r.features.front()).substr(0, 64)));
+        for (const auto & feature : r.features)
+            if (feature != Format::recovery)
+                throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown required SharedMergeTree feature {}",
+                    quoteString(std::string_view(feature).substr(0, 64)));
+        checkUnique(r.features, "duplicate feature");
     }
 };
 
@@ -165,7 +167,15 @@ template <> struct Codec<Recovery>
         io.field("generation", r.generation);
         io.field("state", r.state);
         io.field("position", r.position);
-        if (r.state != "off" || r.generation != 0 || r.position != 0)
+        io.optional("id", r.id);
+        if (r.state == "starting" || r.state == "on")
+        {
+            require(r.generation != 0, "generation");
+            require(r.id.has_value(), "id");
+            AttemptID::parse(*r.id);
+        }
+        /// A table whose recovery was turned off.
+        else if (r.state != "off" || r.generation != 0 || r.position != 0 || r.id)
             throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION,
                 "Unsupported SharedMergeTree recovery state {} at generation {} and position {}",
                 quoteString(std::string_view(r.state).substr(0, 64)), r.generation, r.position);
@@ -327,6 +337,17 @@ template <> struct Codec<Cleaning>
     }
 };
 
+template <> struct Codec<InsertTokens>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.list("token", r.tokens);
+        checkUnique(r.tokens, "duplicate token");
+        for (const auto & token : r.tokens)
+            checkName(token);
+    }
+};
+
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(RootID);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(TableMarker);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(RegistryEntry);
@@ -345,5 +366,6 @@ INSTANTIATE_SHARED_MERGE_TREE_RECORD(BlockNumbers);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Mutations);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Reference);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Cleaning);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(InsertTokens);
 
 }

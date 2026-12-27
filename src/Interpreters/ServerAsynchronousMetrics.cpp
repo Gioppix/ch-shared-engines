@@ -596,9 +596,9 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
                 if (const auto table_shared_merge_tree = castStorage<StorageSharedMergeTree>(table, DeferredTable::Skip))
                     {
                         calculateMax(max_deleted_objects, table_shared_merge_tree->getObjectsDeletedInLastHour());
-                    calculateMax(max_unopened_parts, table_shared_merge_tree->getUnopenedPartsCount());
-                    calculateMax(max_unresolved_attempts, table_shared_merge_tree->getUnresolvedAttemptsCount());
-                }
+                        calculateMax(max_unopened_parts, table_shared_merge_tree->getUnopenedPartsCount());
+                        calculateMax(max_unresolved_attempts, table_shared_merge_tree->getUnresolvedAttemptsCount());
+                    }
 
                 if (IReplicatedMergeTree * table_replicated_merge_tree = castStorage<IReplicatedMergeTree>(table, DeferredTable::Skip).get())
                 {

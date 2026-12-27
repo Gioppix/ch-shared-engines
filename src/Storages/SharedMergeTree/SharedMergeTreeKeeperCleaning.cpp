@@ -94,9 +94,8 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
         sequences.push_back(parseLogName(name));
     std::ranges::sort(sequences);
 
-    const auto recovery_path = tablePath() + "/recovery";
     const auto & epochs = lists[2].names;
-    Strings paths{markerPath(), recovery_path, cleaningPath()};
+    Strings paths{markerPath(), recoveryPath(), cleaningPath()};
     const size_t first_epoch = paths.size();
     for (const auto & epoch : epochs)
     {
@@ -276,9 +275,17 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
         Strings paths;
         for (const auto & part : garbage.parts)
             paths.push_back(referencesPath(part.uid));
+        const size_t marker_index = paths.size();
         paths.push_back(markerPath());
+        /// If all parts are in the list already, no multi checks this.
+        paths.push_back(replacedPath());
         auto references = keeper.tryGetChildren(paths);
-        checkMarkerRead(references[garbage.parts.size()], paths.back(), joined.marker_czxid, tablePath());
+        checkMarkerRead(references[marker_index], paths[marker_index], joined.marker_czxid, tablePath());
+        if (const auto & replaced = references[marker_index + 1]; replaced.error != Error::ZNONODE)
+        {
+            checkRead(replaced, paths[marker_index + 1]);
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table {} was recovered in another Keeper, so nothing is deleted here", tablePath());
+        }
 
         const size_t listed = result.list.uids.size();
         for (size_t i = 0; i < garbage.parts.size(); ++i)
@@ -306,8 +313,9 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
         /// Without the check of the record, a slow cleaner could add a part that nobody ever removes from the list.
         Requests ops{
             checkMarker(joined),
-            zkutil::makeCheckRequest(record_path, -1),
-            zkutil::makeSetRequest(cleaningPath(), serializeRecord(result.list), result.list_version)};
+            zkutil::makeCheckRequest(record_path, -1)};
+        checkNotReplaced(ops);
+        ops.emplace_back(zkutil::makeSetRequest(cleaningPath(), serializeRecord(result.list), result.list_version));
         Responses responses;
         const auto code = tryWrite(keeper, ops, responses);
         if (code == Error::ZOK)
@@ -347,6 +355,7 @@ bool SharedMergeTreeKeeper::finishCleaning(zkutil::ZooKeeper & keeper, const Joi
         std::erase_if(list.uids, [&](const auto & uid) { return deleted.contains(uid); });
         ops.emplace_back(zkutil::makeSetRequest(cleaningPath(), serializeRecord(list), plan.list_version));
     }
+    checkNotReplaced(ops);
 
     Responses responses;
     const auto code = tryWrite(keeper, ops, responses);
@@ -377,6 +386,7 @@ void SharedMergeTreeKeeper::removeEntries(
             Requests ops{checkMarker(joined)};
             for (const auto sequence : batch)
                 ops.emplace_back(zkutil::makeRemoveRequest(logPath(sequence), -1));
+            checkNotReplaced(ops);
             Responses responses;
             const auto code = tryWrite(keeper, ops, responses);
             if (code == Error::ZOK)

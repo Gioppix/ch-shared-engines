@@ -32,6 +32,7 @@
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/PartitionCommands.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/CurrentThread.h>
@@ -86,6 +87,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool leader_election;
     extern const MergeTreeSettingsUInt64 packed_part_head_size;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_bytes_of_small_files_in_log;
+    extern const MergeTreeSettingsUInt64 shared_merge_tree_recovery_period_seconds;
     extern const MergeTreeSettingsBool table_disk;
     extern const MergeTreeSettingsBool table_readonly;
 }
@@ -119,6 +121,8 @@ constexpr UInt64 shards_of_new_table = 16;
 constexpr UInt64 max_resolve_on_shutdown_ms = 3000;
 
 constexpr size_t max_table_object_size = 1 << 20;
+
+const String recovery_setting_name = "shared_merge_tree_recovery_period_seconds";
 
 struct EmptyMutationsSnapshot final : public MergeTreeData::MutationsSnapshotBase
 {
@@ -212,6 +216,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         SharedMergeTreeSession::Callbacks
         {
             .check_table = [this](const auto & table) { checkTable(table); },
+            .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
             .resume = [this](const auto & joined) { return updater->resume(joined); },
@@ -318,6 +323,13 @@ String StorageSharedMergeTree::getObjectPath(const String & key) const
     return (std::filesystem::path(overlay_disk->getObjectStorage()->getCommonKeyPrefix()) / key).string();
 }
 
+SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryObjects(const String & incarnation) const
+{
+    return {
+        overlay_disk->getObjectStorage(), getObjectPath(fmt::format("recovery/{}/", incarnation)),
+        getContext()->getReadSettings(), getContext()->getWriteSettings()};
+}
+
 SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
 {
     const auto storage = overlay_disk->getObjectStorage();
@@ -332,8 +344,23 @@ SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
     definition.metadata = ReplicatedMergeTreeTableMetadata(*this, metadata_snapshot).toString();
     definition.columns = metadata_snapshot->getColumns().toString(/*include_comments=*/ true);
 
-    definition.write_table_object = [this, storage](const TableObject & object)
+    definition.has_recovery = (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds] != 0;
+    definition.write_table_object = [this, storage, has_recovery = definition.has_recovery](const TableObject & object)
     {
+        if (has_recovery)
+        {
+            try
+            {
+                getRecoveryObjects(object.incarnation).checkConditionalWrites();
+            }
+            catch (Exception & e)
+            {
+                e.addMessage("while checking whether the table can be recovered from the object storage. "
+                    "With `shared_merge_tree_recovery_period_seconds = 0` it is created without this");
+                throw;
+            }
+        }
+
         auto out = storage->writeObject(
             StoredObject(getObjectPath(fmt::format("recovery/{}/table", object.incarnation))),
             WriteMode::Rewrite, /*attributes=*/ {}, DBMS_DEFAULT_BUFFER_SIZE, getContext()->getWriteSettings());
@@ -387,8 +414,17 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
         || object.root_id != marker.root_id || object.shards != marker.shards)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} describes another table than the one at {}", path, zookeeper_info.path);
 
-    /// Strict, since the structure of a table cannot change yet.
     const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+
+    /// The table decides, because the default can change after it was created. But nobody shall believe in a recovery that is not there.
+    const UInt64 recovery_period = (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds];
+    if (std::ranges::contains(metadata_snapshot->settings_changes_names, recovery_setting_name)
+        && (recovery_period != 0) != table.table->hasRecovery())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The table at {} was created {} recovery from the object storage, and this cannot be changed, so the setting `{}` cannot be {} here",
+            zookeeper_info.path, table.table->hasRecovery() ? "with" : "without", recovery_setting_name, recovery_period);
+
+    /// Strict, since the structure of a table cannot change yet.
     const auto columns = ColumnsDescription::parse(table.columns);
     const auto metadata = ReplicatedMergeTreeTableMetadata::parseAndNormalize(
         table.metadata, columns,
@@ -948,8 +984,15 @@ void StorageSharedMergeTree::alter(const AlterCommands &, ContextPtr, AlterLockH
     throwNotImplemented("ALTER");
 }
 
-void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands &, ContextPtr) const
+void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands, ContextPtr) const
 {
+    /// The history from before could not be recovered, see "Recovery on or off" in `RECOVERY.md`.
+    for (const auto & command : commands)
+        if (command.settings_changes.tryGet(recovery_setting_name) || command.settings_resets.contains(recovery_setting_name))
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                "The setting `{}` decides only when a table is created whether it can be recovered from the object storage. "
+                "To change this, create a new table and copy the rows", recovery_setting_name);
+
     throwNotImplemented("ALTER");
 }
 

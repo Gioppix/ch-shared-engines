@@ -218,8 +218,9 @@ String SharedMergeTreePartDirectories::createKeyUnlocked(Writer & writer)
 
 size_t SharedMergeTreePartDirectories::getMaxInlineBytes(const std::string & path)
 {
+    const auto name = std::string_view(path).substr(path.rfind('/') + 1);
     /// An empty file has no object either. Without the 1 its key would be taken before anything is written.
-    return isMetadataFile(std::string_view(path).substr(path.rfind('/') + 1)) ? std::numeric_limits<size_t>::max() : 1;
+    return isMetadataFile(name) || name == InsertTokens::file_name ? std::numeric_limits<size_t>::max() : 1;
 }
 
 bool SharedMergeTreePartDirectories::tryAdd(const String & directory, const WriterPtr & writer)
@@ -343,6 +344,10 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(const IMergeTreeDataPart & par
     {
         if (!manifest.files.empty())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The file {} of the new packed part {} has no object", manifest.files.front().path, part.name);
+        /// If Keeper is lost before the state of the table contains the insert, the keys alone do not tell which object is which
+        /// file, or whether one is missing. The record does not name the manifest, because it has all of this itself.
+        if (writer->id.kind == 'i' && joined->table->hasRecovery() && record.own_blobs > 1)
+            writeManifest(manifest, record);
         record.blobs = std::move(manifest.blobs);
         record.checkOwnKeys(writer->incarnation, writer->shards);
     }
@@ -357,10 +362,13 @@ void SharedMergeTreePartAttempt::writeManifest(const Manifest & manifest, PartRe
 
     /// The last object of the part.
     const auto key = directories->createKey(*writer);
-    record.manifest = {key.substr(directories->key_prefix.size()), contents.size()};
     ++record.own_blobs;
     record.own_bytes += contents.size();
-    record.checkManifest(manifest);
+    if (record.storage != "packed")
+    {
+        record.manifest = {key.substr(directories->key_prefix.size()), contents.size()};
+        record.checkManifest(manifest);
+    }
     record.checkOwnKeys(writer->incarnation, writer->shards, &manifest);
 
     auto out = disk->getObjectStorage()->writeObject(
@@ -372,7 +380,7 @@ void SharedMergeTreePartAttempt::writeManifest(const Manifest & manifest, PartRe
     });
     out->finalize();
 
-    if (contents.size() <= max_bytes_of_small_files)
+    if (record.manifest && contents.size() <= max_bytes_of_small_files)
         kept_manifest = std::move(contents);
 }
 

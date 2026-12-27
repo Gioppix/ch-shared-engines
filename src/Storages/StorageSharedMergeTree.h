@@ -208,6 +208,7 @@ private:
     void checkTable(const SharedMergeTreeKeeper::OpenResult & table) const;
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
+    SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
 
     /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`. `tryStartPart` returns nothing if this
     /// server still writes another part to the directory.

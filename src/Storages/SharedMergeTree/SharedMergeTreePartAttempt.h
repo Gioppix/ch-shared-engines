@@ -77,7 +77,8 @@ public:
     /// The part belongs to this epoch and cannot be committed under another one.
     const SharedMergeTreeSession::Joined & getJoined() const { return *joined; }
 
-    /// The record of the finished part under its final name. For a part with full storage, this writes the manifest.
+    /// The record of the finished part under its final name. For a part with full storage, this writes the manifest. An inserted part
+    /// with packed storage gets one too if it has more than one object and the table can be recovered without Keeper.
     SharedMergeTree::PartRecord makeRecord(const IMergeTreeDataPart & part);
 
     /// For the log entry: the beginning of the archive up to `metadata_end`, or the manifest of a part with full storage. With it,

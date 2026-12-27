@@ -89,16 +89,26 @@ struct TableObject
 
 struct Format
 {
+    /// The table writes its state to the object storage, so that it can be recovered without Keeper, see `RECOVERY.md`.
+    static constexpr std::string_view recovery = "recovery";
+
     UInt64 layout_version = 1;
+    /// A server that does not know one of them must not use the table.
     VectorWithMemoryTracking<String> features;
     Extensions extensions;
+
+    bool has(std::string_view feature) const { return std::ranges::contains(features, feature); }
 };
 
 struct Recovery
 {
     UInt64 generation = 0;
+    /// `off`, `starting` or `on`. While it is `starting`, nobody joins the table.
     String state = "off";
+    /// The object storage has the state of the table after this entry of the log.
     Int64 position = 0;
+    /// Of the entry at `position`. Only if the table has the feature.
+    std::optional<String> id;
     Extensions extensions;
 };
 
@@ -209,6 +219,17 @@ struct Reference
 struct Cleaning
 {
     VectorWithMemoryTracking<String> uids;
+    Extensions extensions;
+};
+
+/// The file `insert_tokens.txt` in an inserted part of a table with the feature `recovery`. If Keeper is lost before the state of the table
+/// contains the insert, nothing else tells its deduplication tokens.
+struct InsertTokens
+{
+    static constexpr auto file_name = "insert_tokens.txt";
+
+    /// Empty if the insert was not deduplicated.
+    VectorWithMemoryTracking<String> tokens;
     Extensions extensions;
 };
 
