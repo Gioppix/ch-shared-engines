@@ -29,10 +29,10 @@ function sql()
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
 }
 
-# Without a cache, because that could still have the data.
 for i in 1 2; do
     sql "CREATE TABLE r$i (k UInt64) ENGINE = SharedMergeTree('$path', '$i') ORDER BY k
-        SETTINGS storage_policy = 's3_no_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, old_parts_lifetime = 0"
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, old_parts_lifetime = 0,
+            cleanup_delay_period = 1, cleanup_delay_period_random_add = 0"
 done
 sql "INSERT INTO r1 VALUES (1)"
 sql "INSERT INTO r1 VALUES (2)"
@@ -51,6 +51,8 @@ end=$((SECONDS + 120))
 while [[ $(sql "SELECT count() FROM system.zookeeper WHERE path = '$path/log' AND name = '$merge'") != 0 ]] && ((SECONDS < end)); do sleep 0.2; done
 echo "entry of the merge: $(sql "SELECT count() FROM system.zookeeper WHERE path = '$path/log' AND name = '$merge'")"
 
+# It could still have the data.
+sql "SYSTEM DROP FILESYSTEM CACHE 's3_cache'"
 sql "SYSTEM NOTIFY FAILPOINT backup_pause_before_writing_file"
 wait
 grep -c "BACKUP_CREATED" "$log"

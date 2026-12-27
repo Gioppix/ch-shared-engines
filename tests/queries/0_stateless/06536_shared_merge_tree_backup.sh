@@ -47,7 +47,7 @@ function rows()
 for i in 1 2; do
     sql "CREATE TABLE r$i (k UInt64, PROJECTION p (SELECT sum(k))) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY k % 2 ORDER BY k
         SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
-            old_parts_lifetime = 0, shared_merge_tree_dropped_parts_lifetime = 0"
+            old_parts_lifetime = 0, shared_merge_tree_dropped_parts_lifetime = 0, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0"
 done
 for i in 1 2 3 4 5; do
     sql "CREATE TABLE m$i (k UInt64, PROJECTION p (SELECT sum(k))) ENGINE = MergeTree PARTITION BY k % 2 ORDER BY k"
