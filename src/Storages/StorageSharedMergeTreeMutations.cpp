@@ -7,9 +7,11 @@
 #include <Interpreters/MutationsInterpreter.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/ASTAlterQuery.h>
+#include <Parsers/ASTAssignment.h>
 #include <Storages/MergeTree/MergeTreeMutationStatus.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/ReadColumns.h>
 #include <Common/Exception.h>
 #include <Common/ErrorCodes.h>
 #include <Common/FailPoint.h>
@@ -91,6 +93,60 @@ bool hasLower(const auto & versions, const ReplicatedMergeTreeMutationEntry & mu
         const auto it = versions.find(number.first);
         return it != versions.end() && it->second < number.second;
     });
+}
+
+/// `MutateTask` compares names to find out what depends on a column that it writes, so it misses an index or a TTL that reads only a subcolumn,
+/// such as `a.x` of a `Tuple` or `a.size0` of an `Array`. The index is left out of the new part, and a merge or `MATERIALIZE INDEX` builds it
+/// again. The times of all TTLs are calculated from the new values.
+void addCommandsForSubcolumns(const StorageInMemoryMetadata & metadata, MutationCommands & commands)
+{
+    const auto & columns = metadata.getColumns();
+    NameSet changed;
+    for (const auto & command : commands)
+    {
+        if (command.type == MutationCommand::READ_COLUMN || command.type == MutationCommand::DROP_COLUMN
+            || command.type == MutationCommand::MATERIALIZE_COLUMN)
+            changed.insert(command.column_name);
+        if (const auto alter = command.ast(); alter && alter->update_assignments)
+            for (const auto & assignment : alter->update_assignments->children)
+                changed.insert(assignment->as<const ASTAssignment &>().column_name);
+    }
+
+    /// Also if the column of the subcolumn is calculated from a changed one.
+    auto reads_changed_subcolumn = [&](const auto & names)
+    {
+        return std::ranges::any_of(names, [&](const String & name)
+        {
+            const auto column = columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, name);
+            if (!column || !column->isSubcolumn())
+                return false;
+            SharedMergeTree::ReadColumns read(columns);
+            read.add(column->getNameInStorage());
+            return std::ranges::any_of(read.get(), [&](const auto & entry) { return changed.contains(entry.first); });
+        });
+    };
+
+    bool executes_ttl = std::ranges::contains(commands, MutationCommand::MATERIALIZE_TTL, &MutationCommand::type);
+    IdentifierNameSet ttl_names;
+    if (const auto & ttl = metadata.getTableTTLs().definition_ast)
+        ttl->collectIdentifierNames(ttl_names);
+    for (const auto & column : columns)
+        if (column.ttl)
+            column.ttl->collectIdentifierNames(ttl_names);
+    if (!executes_ttl && reads_changed_subcolumn(ttl_names))
+    {
+        commands.push_back({.type = MutationCommand::MATERIALIZE_TTL});
+        executes_ttl = true;
+    }
+    /// The TTL of a column clears its values.
+    if (executes_ttl || std::ranges::any_of(ttl_names, [&](const auto & name) { return changed.contains(name); }))
+        for (const auto & column : columns)
+            if (column.ttl)
+                changed.insert(column.name);
+
+    for (const auto & index : metadata.getSecondaryIndices())
+        if (reads_changed_subcolumn(index.expression->getRequiredColumns()))
+            commands.push_back({.type = MutationCommand::DROP_INDEX, .index_name = index.name, .column_name = index.name});
 }
 
 }
@@ -432,6 +488,7 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
         if (entry->isAlterMutation())
             res.mutation->alter_version = entry->alter_version;
     }
+    addCommandsForSubcolumns(*res.metadata_snapshot, *commands);
     res.mutation->commands = std::move(commands);
     res.mutation->source = source->record;
 

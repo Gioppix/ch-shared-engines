@@ -1,0 +1,12 @@
+tuple wide: 1 1 1 
+tuple compact: 1 1 1 
+array wide: 1 1 1 
+array compact: 1 1 1 
+nullable wide: 1 1 1 
+nullable compact: 1 1 1 
+materialized wide: 1 1 1 
+materialized compact: 1 1 1 
+several wide: 1 1 1 
+several compact: 1 1 1 
+later	20	0
+earlier	10	10
