@@ -1395,7 +1395,7 @@ TEST_F(SharedMergeTreeCleaningTest, StatesOfGarbage)
     {
         auto joined = std::make_shared<SharedMergeTreeSession::Joined>();
         joined->keeper = zk;
-        joined->table = std::make_shared<const SharedMergeTreeKeeper>(marker, registry);
+        joined->table = std::make_shared<const SharedMergeTreeKeeper>(marker, registry, /*has_recovery_=*/ false);
         joined->epoch = first.joined;
         Reader reader(joined, lifetimes);
         Reader::Rows result;
