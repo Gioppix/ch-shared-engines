@@ -19,6 +19,7 @@
 #include <base/scope_guard.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
+#include <Common/thread_local_rng.h>
 
 #include <atomic>
 #include <chrono>
@@ -104,6 +105,7 @@ public:
 
     bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata) const override;
     bool isTTLHeldBack(const MergeTreePartInfo & info, const StorageInMemoryMetadata & metadata) const override;
+    UInt64 getQueryConditionCacheSalt(const StorageInMemoryMetadata & metadata) const override;
     bool keepsDerivedDataExact() const override { return true; }
 
     /// `ttl hash` of a part that has bounds of the TTLs in `metadata`. Empty if there are none that delete or change something.
@@ -583,6 +585,10 @@ private:
     /// Only of mutations that the updater knows or has known. The ones that are missing here are not done.
     MapWithMemoryTracking<String, MutationStatus> mutation_statuses;
     BackgroundSchedulePoolTaskHolder mutations_task;
+
+    /// If Keeper has lost an `ALTER`, the next one gets the same metadata version. The table has to be attached again before that, so a random
+    /// number of this object keeps the entries of the query condition cache apart.
+    const UInt64 query_condition_cache_nonce = thread_local_rng();
 
     /// The last result of `getTTLHash`.
     mutable std::mutex ttl_hash_mutex;

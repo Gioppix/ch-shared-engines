@@ -732,6 +732,14 @@ String StorageSharedMergeTree::getTTLHash(const StorageInMemoryMetadata & metada
     return ttl_hash;
 }
 
+UInt64 StorageSharedMergeTree::getQueryConditionCacheSalt(const StorageInMemoryMetadata & metadata) const
+{
+    SipHash hash;
+    hash.update(query_condition_cache_nonce);
+    hash.update(metadata.getMetadataVersion());
+    return hash.get64();
+}
+
 bool StorageSharedMergeTree::hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata) const
 {
     const auto hash = getTTLHash(metadata);
