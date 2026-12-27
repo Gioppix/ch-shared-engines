@@ -145,7 +145,7 @@ Both tables have to use a `Shared*` engine and the same ClickHouse Keeper, and n
 
 ### Convert a table of another engine {#convert-a-table-of-another-engine}
 
-This is also the way from `MergeTree` or `ReplicatedMergeTree` to `SharedMergeTree`: create the new table with the same TTL, stop the inserts into the old one, run `SYSTEM SYNC REPLICA` if it is a `ReplicatedMergeTree` table, because the statement copies only the parts that this replica has, wait until its mutations are done (`system.mutations`), also the one of the last `MODIFY TTL`, run `ALTER TABLE events ATTACH PARTITION ALL FROM events_old`, compare the numbers of rows, and rename the tables.
+This is also the way from `MergeTree` or `ReplicatedMergeTree` to `SharedMergeTree`: create the new table with the same TTL, stop the inserts into the old one, run `SYSTEM SYNC REPLICA` if it is a `ReplicatedMergeTree` table, because the statement copies only the parts that this replica has, wait until its mutations are done (`system.mutations`), also the one of the last `MODIFY TTL`, run `ALTER TABLE events ATTACH PARTITION ALL FROM events_old`, compare the numbers of rows, and rename the tables. If the table has a TTL, also run `ALTER TABLE events MATERIALIZE TTL`: nobody knows by which TTL the other engine has calculated the times in the copied parts, so they are not used, and old rows would stay until the next merge of their part.
 
 `ATTACH PARTITION ALL FROM` attaches one partition after the other. If it fails in between, the message names the partitions that are finished. Do not attach these again, or their rows are there twice.
 
