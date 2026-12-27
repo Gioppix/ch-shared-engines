@@ -72,13 +72,14 @@ sql "ALTER TABLE r1 DROP PARTITION 0"
 wait_for_states "['waits for age','waits for age','waits for age']"
 show
 sql "SELECT count() FROM (SELECT uid FROM $(garbage) LIMIT 1)"
+# Both replicas show the same parts.
 sql "SELECT count(), uniqExact(uid) FROM system.shared_merge_tree_garbage WHERE database = currentDatabase() AND partition_id = '1'"
 
 echo "-- another part uses the objects of the dropped one"
 uid=$(sql "SELECT uid FROM $(garbage) AND partition_id = '0'")
 [[ $uid =~ ^[0-9a-f]{32}-[a-z][0-9]+$ ]] || exit 1
 $CLICKHOUSE_KEEPER_CLIENT -q "create '$refs/$uid' ''; create '$refs/$uid/ffffffffffffffffffffffffffffffff-c0' 'x'"
-show | tail -1
+show | head -1
 $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$refs/$uid'"
 
 echo "-- a replica is gone like after a crash"
