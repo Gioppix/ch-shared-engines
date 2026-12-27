@@ -84,7 +84,10 @@ def test_replicated_database():
     create_database = "CREATE DATABASE r ENGINE = Replicated('/clickhouse/databases/r', 's1', '{replica}')"
     for node in (node1, node2):
         node.query(create_database)
-    node1.query("CREATE TABLE r.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3'")
+    node1.query(
+        "CREATE TABLE r.t (k UInt64) ENGINE = SharedMergeTree "
+        "ORDER BY k SETTINGS storage_policy = 's3', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    )
     node1.query("INSERT INTO r.t VALUES (1)")
     node2.query("INSERT INTO r.t VALUES (2)")
     for node in (node1, node2):
