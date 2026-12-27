@@ -574,7 +574,6 @@ struct StorageSharedMergeTree::CopiedPart
 {
     PartitionStatement::NewPart new_part;
     PartRecord record;
-    std::optional<String> small_files;
 };
 
 StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::copyPart(
@@ -604,7 +603,6 @@ StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::copyPart(
     part->modification_time = time(nullptr);
     part->version->loadAndUpdateMetadata();
     result.record = attempt->makeRecord(*part, /*is_copy=*/ true);
-    result.small_files = attempt->takeSmallFiles();
     return result;
 }
 
@@ -630,13 +628,14 @@ bool StorageSharedMergeTree::tryReplacePartition(
 
     for (size_t i = 0; i < copies.size(); ++i)
     {
-        auto & [new_part, record, small_files] = copies[i];
+        auto & [new_part, record] = copies[i];
         auto & part = *new_part.part;
         part.info.min_block = part.info.max_block = commit->blockNumbers()[i];
         part.setName(part.getNewName(part.info));
         moveToFinalDirectory(part, new_part.attempt->uid());
         record.name = part.name;
-        entry.added.push_back({record, small_files});
+        /// Without its small files. The entry can have a thousand parts, and every replica reads all of it.
+        entry.added.push_back({record, {}});
     }
 
     while (true)
