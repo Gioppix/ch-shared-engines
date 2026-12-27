@@ -136,9 +136,16 @@ public:
             throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     }
 
-    /// The last commit of this statement also finishes its entry in the log of a `Replicated` database. Otherwise a server that dies
-    /// between the two would leave an entry that another replica executes again.
-    void finishInDatabase(const ContextPtr & context) { database_transaction = context->getZooKeeperMetadataTransaction(); }
+    /// For a statement from the log of a `Replicated` database. Its last commit also finishes the entry of the database. Otherwise a server
+    /// that dies between the two would leave an entry that another replica executes again. Each commit before that checks that this
+    /// replica still executes the entry: after the end of a session, another one can have finished it, and new rows would be removed.
+    void setDatabaseTransaction(const ContextPtr & context, bool finishes_entry_)
+    {
+        database_transaction = context->getZooKeeperMetadataTransaction();
+        finishes_entry = finishes_entry_;
+        if (database_transaction && !database_transaction->isExecuted())
+            active_node_path = database_transaction->getActiveNodePath();
+    }
 
     /// Calls `step` until it returns true, also in a new session.
     /// `after_unknown_outcome` tells the user what to do if nobody knows whether it was committed.
@@ -169,14 +176,13 @@ public:
                     sent.reset();
                     if (sequence)
                     {
+                        if (resolved.is_last)
+                            database_ops.clear();
                         setCommitted(*sequence, resolved.id, std::move(resolved.new_parts));
                         if (const auto source_sequence = resolved.commit->getSourceSequence())
                             resolved.source->updater->acknowledge(*source_sequence, resolved.source_id);
                         if (resolved.is_last)
-                        {
-                            database_ops.clear();
                             return;
-                        }
                     }
                     else
                         discard(resolved.new_parts);
@@ -250,11 +256,13 @@ public:
             try
             {
                 auto extra = source ? source->checks : Coordination::Requests{};
-                if (is_last)
+                if (is_last && finishes_entry)
                 {
                     takeDatabaseOperations(joined);
                     extra.insert(extra.end(), database_ops.begin(), database_ops.end());
                 }
+                else if (!active_node_path.empty())
+                    extra.push_back(zkutil::makeCheckRequest(active_node_path, -1));
                 /// The entry can be applied before the reply arrives.
                 for (const auto & [attempt, part] : new_parts)
                 {
@@ -378,6 +386,8 @@ private:
     const QueryStatusPtr query_status;
 
     ZooKeeperMetadataTransactionPtr database_transaction;
+    bool finishes_entry = false;
+    String active_node_path;
     Coordination::Requests database_ops;
 
     /// The last request, if its outcome is not known.
@@ -478,8 +488,7 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
         PartitionStatement statement(*this, query_context);
         /// If the server dies before that, another replica begins again. This removes also what was inserted since, but until then
         /// nobody was told that the statement is finished.
-        if (id == partition_ids.back())
-            statement.finishInDatabase(query_context);
+        statement.setDatabaseTransaction(query_context, /*finishes_entry=*/ id == partition_ids.back());
         statement.run(fmt::format("the {} of the partition {}", detach ? "detach" : "drop", id),
             [&](const JoinedPtr & joined) { return tryDropPartition(joined, id, detach, statement); });
     }
@@ -1089,7 +1098,7 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
     checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, command);
 
     PartitionStatement statement(*this, query_context);
-    statement.finishInDatabase(query_context);
+    statement.setDatabaseTransaction(query_context, /*finishes_entry=*/ true);
     CopiedParts copies;
     SCOPE_EXIT_MEMORY_SAFE({ statement.discardCopies(copies); });
     statement.run(command, [&](const JoinedPtr & joined)
