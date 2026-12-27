@@ -1135,6 +1135,38 @@ SharedMergeTreeKeeper::RemoveResult SharedMergeTreeKeeper::removeMember(
     return leave(keeper, replica, expected_epoch, close, nullptr, author, DropAuthor::FreshEpoch, observation, {}, must_not_exist).status;
 }
 
+Strings SharedMergeTreeKeeper::findMembers(zkutil::ZooKeeper & keeper, const DatabaseReplica & database_replica) const
+{
+    const auto names = keeper.getChildren(tablePath() + "/members");
+    Strings paths;
+    for (const auto & name : names)
+        paths.push_back(replicaPath(name));
+    if (paths.empty())
+        return {};
+
+    Strings result;
+    auto members = keeper.tryGet(paths);
+    for (size_t i = 0; i < paths.size(); ++i)
+    {
+        /// Dropped since then.
+        if (members[i].error == Error::ZNONODE)
+            continue;
+        if (members[i].error != Error::ZOK)
+            throw Coordination::Exception::fromPath(members[i].error, paths[i]);
+        try
+        {
+            if (parseRecord<Replica>(members[i].data).database_replica == database_replica)
+                result.push_back(names[i]);
+        }
+        catch (Exception & e)
+        {
+            e.addMessage("while reading {}", paths[i]);
+            throw;
+        }
+    }
+    return result;
+}
+
 bool SharedMergeTreeKeeper::hasNoMembers(zkutil::ZooKeeper & keeper) const
 {
     Strings names;
