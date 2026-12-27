@@ -817,15 +817,13 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
 
 bool StorageSharedMergeTree::tryMovePartition(
     const JoinedPtr & joined, StorageSharedMergeTree & source, const JoinedPtr & source_joined, const String & partition_id,
-    const String & command, CopiedParts & copies, PartitionStatement & statement, const ContextPtr & query_context)
+    Int32 metadata_version, const String & command, CopiedParts & copies, PartitionStatement & statement, const ContextPtr & query_context)
 {
     const auto client = std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper);
     const auto & table = *joined->table;
     const auto & source_table = *source_joined->table;
     const auto check_cancelled = [&] { statement.checkCancelled(); };
     const PartitionStatement source_statement(source, query_context);
-    const auto metadata_snapshot = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
-    const auto metadata_version = metadata_snapshot->getMetadataVersion();
 
     /// The parts below this block number, opened, in the order of their blocks. As long as they are held, nobody deletes their objects.
     auto get_parts = [&](Int64 end)
@@ -987,7 +985,8 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
             statement.discardCopies(copies);
         try
         {
-            return tryMovePartition(joined, source, source_joined, partition_id, command, copies, statement, query_context);
+            return tryMovePartition(
+                joined, source, source_joined, partition_id, metadata_snapshot->getMetadataVersion(), command, copies, statement, query_context);
         }
         catch (const Exception & e)
         {

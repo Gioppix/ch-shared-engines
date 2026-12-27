@@ -312,7 +312,8 @@ private:
     /// The same for the parts that leave `source` in this commit.
     bool tryMovePartition(
         const SharedMergeTreeSession::JoinedPtr & joined, StorageSharedMergeTree & source, const SharedMergeTreeSession::JoinedPtr & source_joined,
-        const String & partition_id, const String & command, CopiedParts & copies, PartitionStatement & statement, const ContextPtr & query_context);
+        const String & partition_id, Int32 metadata_version, const String & command, CopiedParts & copies, PartitionStatement & statement,
+        const ContextPtr & query_context);
     void movePartitionFrom(StorageSharedMergeTree & source, const ASTPtr & partition, ContextPtr query_context);
     SharedMergeTreeKeeper::Floor pinFloorForMove();
     /// The detached parts that a statement names, in the order of their blocks. Throws if one is named that does not exist.
