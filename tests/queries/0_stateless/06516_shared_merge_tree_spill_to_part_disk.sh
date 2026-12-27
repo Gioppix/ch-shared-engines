@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-parallel, no-distributed-cache
+# no-fasttest: needs S3
+# no-parallel: a failpoint
+# no-distributed-cache: the temporary storage is the distributed cache, which the spiller does not use
+
+# The client also prints log messages of the server, and one of them can name another error than the statement.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT serialization_spill_fail_part_disk"' EXIT
+
+# An insert and a merge of JSON columns spill buffered data to the disk of the part, into a directory of the table that belongs to no part.
+# These objects have to be gone afterwards, also after a failure.
+
+function sql()
+{
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
+}
+
+root="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
+rows="SELECT number, concat('{\"a\":', toString(number), ',\"b\":\"', repeat('b', number % 11), '\",\"c\":', toString(range(number % 5)), '}')"
+
+sql "CREATE TABLE expected (x UInt64, json JSON(a UInt64, b String, c Array(UInt8))) ENGINE = Memory"
+sql "CREATE TABLE t (x UInt64, json JSON(SHARED a UInt64, SHARED b String, SHARED c Array(UInt8)))
+    ENGINE = SharedMergeTree('$root', '1') ORDER BY x
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
+        min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0,
+        min_level_for_full_part_storage = 0, index_granularity = 3, index_granularity_bytes = 10485760, merge_max_block_size = 5,
+        object_typed_shared_data_serialization_version = 'v2', serialization_spill_max_bytes_to_buffer = 1,
+        serialization_spill_to_part_disk_only = 1"
+
+location=$(sql "SELECT concat(extract(value, 'endpoint: ([^\n]*)'), '/', extract(value, 'bucket: ([^\n]*)'), '/', extract(value, 'prefix: ([^\n]*)'), '/*/', name, '/**')
+    FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables'
+        AND name = (SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$root' AND name LIKE 'table-%') FORMAT TSV")
+location=$(sed -E 's|([^:])/+|\1/|g' <<< "$location")
+
+# Every object belongs to a part in Keeper: a live one, or one that was merged and is not deleted yet.
+function check_objects()
+{
+    local found
+    found=$(sql "SELECT count() FROM s3('$location', 'clickhouse', 'clickhouse', 'One')")
+    local known
+    known=$(sql "SELECT sum(toUInt64(extract(value, 'own blobs: ([0-9]+)'))) FROM system.zookeeper WHERE path IN ('$root/parts', '$root/retired')")
+    [[ "$found" == "$known" && "$found" -gt 0 ]] || echo "$found objects, and $known of them belong to parts"
+}
+
+function check_data()
+{
+    sql "SELECT (SELECT arraySort(groupArray((x, toString(json)))) FROM t) = (SELECT arraySort(groupArray((x, toString(json)))) FROM expected),
+        (SELECT arraySort(groupArray((x, json.c))) FROM t) = (SELECT arraySort(groupArray((x, json.c))) FROM expected)"
+    sql "CHECK TABLE t SETTINGS check_query_single_value_result = 1"
+}
+
+echo "-- insert"
+for from in 0 50; do
+    sql "INSERT INTO expected $rows FROM numbers($from, 50)"
+    sql "INSERT INTO t $rows FROM numbers($from, 50)"
+done
+check_data
+check_objects
+
+echo "-- a failure while an insert and a merge spill"
+sql "SYSTEM ENABLE FAILPOINT serialization_spill_fail_part_disk"
+sql "INSERT INTO t $rows FROM numbers(100, 50)" | grep -oF "Injected failure of a write to the part's disk" | head -n 1
+sql "OPTIMIZE TABLE t FINAL SETTINGS optimize_throw_if_noop = 1" | grep -oF "Injected failure of a write to the part's disk" | head -n 1
+sql "SYSTEM DISABLE FAILPOINT serialization_spill_fail_part_disk"
+check_data
+check_objects
+
+echo "-- merge"
+sql "OPTIMIZE TABLE t FINAL SETTINGS optimize_throw_if_noop = 1"
+check_data
+check_objects
+
+sql "SYSTEM FLUSH LOGS part_log"
+sql "SELECT event_type, count(), min(ProfileEvents['SerializationSpilledToPartDisk']) > 0
+    FROM system.part_log WHERE database = currentDatabase() AND table = 't' AND error = 0 AND event_type IN ('NewPart', 'MergeParts')
+        AND event_time >= now() - INTERVAL 1 HOUR
+    GROUP BY event_type ORDER BY event_type"
+sql "SELECT count(), sum(rows) FROM system.parts WHERE database = currentDatabase() AND table = 't' AND active"
