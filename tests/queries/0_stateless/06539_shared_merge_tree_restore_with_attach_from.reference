@@ -1,0 +1,16 @@
+1_0_0_0	Packed
+1_1_1_0	Full
+2_0_0_0	Packed
+5010	12997545	6623695107295084668
+view	5020
+0	0	0
+view	5020
+-- the script
+2 parts are in parts. Projections were left out
+-- the parts in a table of the server
+Packed	10
+Full	5000
+-- and back
+5010	12997545	6623695107295084668
+view	5020
+1
