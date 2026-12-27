@@ -33,10 +33,12 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_recovery_throw_before_position[];
+    extern const char smt_recovery_write_base_always[];
 }
 
 namespace MergeTreeSetting
 {
+    extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_recovery_period_seconds;
 }
 
@@ -49,6 +51,10 @@ namespace
 constexpr size_t max_bytes_in_delta = 8 * 1024 * 1024;
 /// The operator waits as many periods before a recovery, see "Operator procedure" in `RECOVERY.md`.
 constexpr UInt64 periods_between_looks = 10;
+/// A recovery reads the newest state and all deltas after it. So there is a new state after this number of deltas, or after as many entries
+/// as a tenth of the parts, but not after a few entries of a small table.
+constexpr size_t max_deltas_after_base = 1000;
+constexpr size_t min_entries_before_base = 1000;
 /// If the setting is 0 on this server, but the table was created with recovery.
 constexpr UInt64 default_period_seconds = 30;
 constexpr UInt64 min_retry_ms = 50;
@@ -163,6 +169,8 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
                     "snapshot. {}. The table has to be recovered from the object storage", describeEntry(chain->entries, found.entries))};
 
             last_look_ns = now_ns;
+            base_position = chain->beginning;
+            deltas_after_base = chain->deltas;
             position = read.recovery.position;
             generation = read.recovery.generation;
             return {};
@@ -296,9 +304,64 @@ bool SharedMergeTreeRecovery::writeDelta(const Joined & current)
     if (table.advanceRecovery(keeper, marker_czxid, read, last, parseRecord<LogEntry>(delta.entries.back().text).id))
     {
         position = last;
+        last_written = last;
+        ++deltas_after_base;
         LOG_DEBUG(log, "The object storage has the log up to the entry {}", last);
     }
     return true;
+}
+
+bool SharedMergeTreeRecovery::isBaseDue() const
+{
+    if (since_base_failed && since_base_failed->elapsedMilliseconds() < periods_between_looks * getPeriodMs())
+        return false;
+    fiu_do_on(FailPoints::smt_recovery_write_base_always,
+    {
+        return position > base_position;
+    });
+    const auto entries = static_cast<UInt64>(std::max<Int64>(0, position - base_position));
+    return entries > 0
+        && (deltas_after_base >= max_deltas_after_base || entries >= std::max(min_entries_before_base, storage.updater->getPartsCount() / 10));
+}
+
+void SharedMergeTreeRecovery::writeBase(const Joined & current)
+{
+    const auto objects = storage.getRecoveryObjects(current.table->getMarker().incarnation);
+    auto chain = readRecoveryChain(objects, generation);
+    if (!chain)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object storage does not have the beginning of the generation {}", generation.load());
+    base_position = chain->state.position;
+    deltas_after_base = chain->deltas.size();
+    if (!isBaseDue())
+    {
+        LOG_DEBUG(log, "Another replica was faster, the object storage already has the state {}", chain->beginning);
+        return;
+    }
+
+    const auto read
+        = current.table->readRecoveryLog(*current.keeper, current.epoch.marker_czxid, /*max_bytes=*/ 0, /*last_entry=*/ 0);
+    if (read.is_replaced)
+        throwReplaced();
+    if (read.recovery.position < chain->position)
+    {
+        LOG_DEBUG(log, "No new state is written, because somebody has written a delta up to {}, and Keeper still has the position {}",
+            chain->position, read.recovery.position);
+        return;
+    }
+
+    const Stopwatch watch;
+    const auto beginning = chain->beginning;
+    const auto base = writeRecoveryBase(
+        objects, std::move(*chain), read.recovery, (*storage.getSettings())[MergeTreeSetting::replicated_deduplication_window]);
+    if (!base)
+    {
+        LOG_DEBUG(log, "No new state is written, because another replica has just replaced {}", beginning);
+        return;
+    }
+    base_position = base->position;
+    deltas_after_base = 0;
+    LOG_DEBUG(log, "The object storage has the state {} of the table, written in {} ms", base->toString(), watch.elapsedMilliseconds());
+    removeReplacedRecoveryObjects(objects, generation, [&] { look(current); });
 }
 
 void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void()> & check_cancelled)
@@ -397,6 +460,20 @@ void SharedMergeTreeRecovery::run()
                     seen_version = stat.version;
                     since_seen.restart();
                 }
+            }
+        }
+        /// Only the replica that wrote the last delta does this. Statements do not wait for it.
+        if (current && !stopped && last_written == position && isBaseDue())
+        {
+            try
+            {
+                writeBase(*current);
+                since_base_failed.reset();
+            }
+            catch (...)
+            {
+                since_base_failed.emplace();
+                throw;
             }
         }
     }

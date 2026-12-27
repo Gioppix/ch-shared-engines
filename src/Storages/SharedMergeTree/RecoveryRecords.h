@@ -75,6 +75,9 @@ struct StateName
     bool operator==(const StateName &) const = default;
 };
 
+/// The object has the records of the parts with this segment in the state. The name says which state it belongs to, so nobody has to know
+/// the state to see that the segment is not needed any more.
+String getSegmentName(const StateName & state, UInt64 number);
 /// The entries of the log after `from`.
 String getDeltaName(UInt64 generation, Int64 from);
 String getGenerationEndName(UInt64 generation);

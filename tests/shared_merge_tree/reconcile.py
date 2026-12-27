@@ -40,6 +40,7 @@ from records import (
     read_manifest,
     read_part,
     read_retired,
+    read_segment,
     read_start,
     read_state,
     read_delta,
@@ -1022,7 +1023,9 @@ class Audit:
             # It decides nothing. It stays if the process ends while it proves that conditions are respected.
             print(f"pending {path}")
         elif re.fullmatch(
-            rf"(?:start|generation)-0{{9}}1|first-0{{9}}1-0{{20}}-{HEX}|delta-0{{9}}1-[0-9]{{20}}", name
+            rf"(?:start|generation)-0{{9}}1|first-0{{9}}1-0{{20}}-{HEX}|delta-0{{9}}1-[0-9]{{20}}"
+            rf"|base-0{{9}}1-[0-9]{{20}}-{HEX}|segment-0{{9}}1-[0-9]{{20}}-{HEX}-{NUMBER}",
+            name,
         ):
             self.recovery_objects[inc][name] = path
         else:
@@ -1049,21 +1052,96 @@ class Audit:
                 self.errors.append(f"{inc} was replaced, but its generation is not closed")
             start = objects.pop("start-0000000001", None)
             first = read_start(self.bucket.read(start)) if start else None
-            if first and first not in objects:
-                self.errors.append(f"missing first state {first} of {inc}")
             if not first and (not table or table["state"] == "on"):
                 self.errors.append(f"missing start of the recovery of {inc}")
-            # Two servers can turn recovery on at the same time. The state of the slower one never counts, and it stays.
-            for path in objects.values():
-                self.check_first_state(inc, table, path)
-            if first in objects:
-                state = read_state(self.bucket.read(objects[first]))
-                self.check_chain(inc, table, state["id"], deltas)
+            # What a base replaces is ignored for good, also if a slow server writes or deletes it now.
+            replaced = max((self.position_of(name) for name in objects if name.startswith("base-")), default=0)
+            if first and first not in objects and not replaced:
+                self.errors.append(f"missing first state {first} of {inc}")
+            deltas = {start: path for start, path in deltas.items() if start >= replaced}
+            objects = {name: path for name, path in objects.items() if self.position_of(name) >= replaced}
+            segments = {name: objects.pop(name) for name in list(objects) if name.startswith("segment-")}
+            state = parts = None
+            if replaced:
+                bases = {name: self.read_base(inc, name, path, segments) for name, path in sorted(objects.items())}
+                # Everybody takes the one with the smallest id. Others at this position describe the same table.
+                chosen, *others = bases
+                state, parts = bases[chosen]
+                for name in others:
+                    self.compare_bases(inc, chosen, bases[chosen], name, bases[name])
+            else:
+                chosen = first
+                if first in objects:
+                    state = read_state(self.bucket.read(objects[first]))
+                # Two servers can turn recovery on at the same time. The state of the slower one never counts, and it stays.
+                for path in objects.values():
+                    self.check_first_state(inc, table, path, state)
+            if state:
+                ends = self.check_chain(inc, table, state, parts or {}, deltas)
+                for name in sorted(segments):
+                    # The base of a slow server can still come, or never.
+                    if self.position_of(name) not in ends:
+                        self.errors.append(f"{name} of {inc} is not at an end of the chain")
+                    print(f"pending {segments[name]}")
 
-    def check_chain(self, inc, table, last_id, deltas):
+    @staticmethod
+    def position_of(name):
+        """The position in the name of a state or a segment."""
+        return int(name.split("-")[2])
+
+    def read_base(self, inc, name, path, segments):
+        """The state and its parts, each with its kind. Takes the segments of this base."""
+        state = read_state(self.bucket.read(path))
+        place = {"incarnation": inc, "generation": "1", "position": str(self.position_of(name))}
+        if wrong := [key for key, value in place.items() if state[key] != value]:
+            self.errors.append(f"wrong {', '.join(wrong)} in {name} of {inc}")
+        prefix = name.replace("base-", "segment-", 1) + "-"
+        records = {}
+        for index in range(number(state.get("segments", "0"))):
+            segment = segments.pop(f"{prefix}{index}", None)
+            if not segment:
+                self.errors.append(f"missing {prefix}{index} of {inc}")
+                continue
+            for uid, part in read_segment(self.bucket.read(segment)).items():
+                if uid in records:
+                    self.errors.append(f"{uid} is twice in the segments of {name} of {inc}")
+                records[uid] = (str(index), part)
+        if extra := [other for other in segments if other.startswith(prefix)]:
+            self.errors.append(f"{name} of {inc} does not know {sorted(extra)}")
+        parts = {}
+        listed = [("parts", row) for row in state["part"]]
+        listed += [("detached", (expected, uid, index)) for uid, expected, index in state["detached"]]
+        for kind, (expected, uid, index) in listed:
+            if uid in parts:
+                self.errors.append(f"{uid} is twice in {name} of {inc}")
+            found, part = records.pop(uid, (None, None))
+            if found != index or part.name != expected:
+                self.errors.append(f"{uid} of {name} of {inc} is not in its segment")
+            else:
+                parts[uid] = (kind, part)
+        if records:
+            self.errors.append(f"{sorted(records)} are in the segments of {name} of {inc}, but not in the base")
+        highest = {partition: number(block) for partition, block in state["partition"]}
+        for kind, part in parts.values():
+            info = part.info
+            if kind == "parts" and not info.patch and highest.get(info.partition, -1) < info.last:
+                self.errors.append(f"{name} of {inc} has no block number for {part.name}")
+        return state, parts
+
+    def compare_bases(self, inc, name, base, other_name, other):
+        """Servers can have different windows for tokens, and can spread the parts over segments in another way."""
+        ignored = {"token", "token window", "segments", "part", "detached"}
+        for key in sorted((base[0].keys() | other[0].keys()) - ignored):
+            if sorted(base[0].get(key, [])) != sorted(other[0].get(key, [])):
+                self.errors.append(f"{name} and {other_name} of {inc} have a different {key}")
+        if base[1] != other[1]:
+            self.errors.append(f"{name} and {other_name} of {inc} have different parts")
+
+    def check_chain(self, inc, table, state, parts, deltas):
         """Each delta goes on where the one before has ended, and it has the same entries as the log, byte by byte."""
-        ids = {0: last_id}
-        ends = [0]
+        beginning = number(state["position"], 63)
+        ids = {beginning: state["id"]}
+        ends = [beginning]
         chain = {}
         while (path := deltas.pop(ends[-1], None)) is not None:
             from_id, texts = read_delta(self.bucket.read(path))
@@ -1079,7 +1157,7 @@ class Audit:
         for path in deltas.values():
             self.errors.append(f"{path} is not in the chain, which ends at {ends[-1]}")
         if not table:
-            return
+            return ends
         # A writer can stop after its delta. The next one goes on from there, so there is never a second one.
         position = table["position"]
         if position not in ends[-2:]:
@@ -1090,18 +1168,21 @@ class Audit:
             self.errors.append(f"entries {lost} of {inc} are in a delta, but not in the log")
         if late := sorted(table["late"] & chain.keys()):
             self.errors.append(f"entries {late} of {inc} are in a delta, but were committed after it was replaced")
-        self.check_fold(inc, table, chain)
+        self.check_fold(inc, table, state, parts, chain)
+        return ends
 
-    def check_fold(self, inc, table, chain):
+    def check_fold(self, inc, table, base, parts, chain):
         """What a recovery would restore, continued by the rest of the log, has to be what Keeper has."""
-        entries = {**table["entries"], **chain}
-        entries.pop(0, None)
-        if sorted(entries) != list(range(1, len(entries) + 1)):
+        beginning = number(base["position"], 63)
+        entries = {seq: entry for seq, entry in {**table["entries"], **chain}.items() if seq > beginning}
+        if sorted(entries) != list(range(beginning + 1, beginning + len(entries) + 1)):
             # Found as a gap in the log already.
             return
-        state = {}
-        closed = set()
+        state = dict(parts)
+        closed = {epoch for epoch, is_closed, _ in base["epoch"] if is_closed == "closed"}
+        schema = (base["metadata"], base["columns"])
         for seq, entry in sorted(entries.items()):
+            schema = entry.schema or schema
             for part in entry.removals:
                 kind, _ = state.pop(part.uid, (None, None))
                 if kind != ("detached" if part.uid in entry.from_detached else "parts"):
@@ -1126,16 +1207,20 @@ class Audit:
                     else "different"
                 )
                 self.errors.append(f"{uid} of {inc} is {where}, compared with the chain of its recovery")
+        for key, value in zip(("metadata", "columns"), schema):
+            if value != table[key]:
+                self.errors.append(f"other {key} of {inc} in Keeper than in the chain of its recovery")
         if missing := sorted(closed - table["closed"]):
             self.errors.append(f"epochs {missing} of {inc} are closed only in the chain of its recovery")
 
-    def check_first_state(self, inc, table, path):
+    def check_first_state(self, inc, table, path, chosen):
         fields = dict(read_state(self.bucket.read(path)))
         (creator,) = match(rf"({HEX})-f0", fields["id"])
         del fields["token window"]
         if table and creator not in table["closed"]:
             self.errors.append(f"{path} begins with {fields['id']}, which has not created the table")
-        schema = {key: table[key] if table else fields[key] for key in ("metadata", "columns")}
+        # Whether the chosen state has the right ones shows when the chain is compared with Keeper.
+        schema = {key: (chosen or fields)[key] for key in ("metadata", "columns")}
         expected = schema | {
             "incarnation": inc,
             "generation": "1",
@@ -1145,9 +1230,7 @@ class Audit:
             "next": "0",
             "epoch": [[creator, "closed", "0"]],
         }
-        expected |= {
-            key: [] for key in ("mutation", "partition", "segment", "part", "detached", "token", "committed")
-        }
+        expected |= {key: [] for key in ("mutation", "partition", "part", "detached", "token", "committed")}
         fields = {
             key: [list(row) for row in value] if isinstance(value, list) else value
             for key, value in fields.items()
@@ -1327,7 +1410,7 @@ class Audit:
                 if re.fullmatch(rf"recovery/{HEX}/table", key):
                     continue
                 recovery = re.fullmatch(
-                    rf"recovery/({HEX})/((?:start-|first-|scratch-|delta-|generation-).+)", key
+                    rf"recovery/({HEX})/((?:start-|first-|scratch-|delta-|generation-|base-|segment-).+)", key
                 )
                 if recovery and self.add_recovery_object(*recovery.groups(), path):
                     continue

@@ -3221,7 +3221,7 @@ must be created with it.
 Statements like `DROP PARTITION` return only after the object storage has got them, so a recovery does not undo them. Inserts do not
 wait. If Keeper has lost entries that the object storage has, the table is readonly, because it has to be recovered.
 
-This is not finished. There is no statement yet that recovers a table, and the objects for the recovery are never deleted.
+This is not finished. There is no statement yet that recovers a table, and if the table is dropped, its objects are not deleted.
 )", 0, \
         {"27.1", 0, 0, "New setting"}) \
     \

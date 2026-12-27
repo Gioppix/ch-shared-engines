@@ -75,6 +75,12 @@ String getGenerationStartName(UInt64 generation)
     return "start-" + checkGeneration(generation);
 }
 
+String getSegmentName(const StateName & state, UInt64 number)
+{
+    const auto name = state.toString();
+    return fmt::format("segment{}-{}", name.substr(name.find('-')), number);
+}
+
 String getRecoveryAttemptName(const String & incarnation)
 {
     checkUUID(incarnation);

@@ -1011,6 +1011,12 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::getSnapshot(c
     return res;
 }
 
+size_t SharedMergeTreePartsUpdater::getPartsCount() const
+{
+    auto lock = storage.readLockParts();
+    return parts.size();
+}
+
 SharedMergeTreePartsUpdater::DetachedParts SharedMergeTreePartsUpdater::getDetachedParts() const
 {
     auto lock = storage.readLockParts();
