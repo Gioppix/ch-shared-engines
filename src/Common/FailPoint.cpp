@@ -110,6 +110,7 @@ namespace DB
     PAUSEABLE(smt_session_pause) \
     PAUSEABLE(smt_updater_pause) \
     PAUSEABLE(smt_updater_task_pause) \
+    PAUSEABLE(smt_recovery_task_pause) \
     PAUSEABLE(smt_remove_parts_pause) \
     REGULAR(smt_load_parts_fail) \
     REGULAR(smt_drop_table_throw_before_end) \

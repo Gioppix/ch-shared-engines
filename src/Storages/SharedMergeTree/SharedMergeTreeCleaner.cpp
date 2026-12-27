@@ -124,6 +124,8 @@ SharedMergeTreeCleaner::SharedMergeTreeCleaner(StorageSharedMergeTree & storage_
 {
     task = context->getSchedulePool()->createTask(
         table_id, table_id.getFullTableName() + " (SharedMergeTreeCleaner)", [this] { run(); });
+    /// A refused `CREATE` destroys the session before this task.
+    task->deactivate();
 }
 
 SharedMergeTreeCleaner::~SharedMergeTreeCleaner()
@@ -135,9 +137,9 @@ void SharedMergeTreeCleaner::start()
 {
     stopped = false;
     task->activate();
-    /// An idle table keeps its tokens, so nothing has to be read for it.
+    /// An idle table keeps its tokens, so nothing has to be read for it. After a `CREATE` a round is due.
     std::lock_guard lock(mutex);
-    if (!tokens.empty())
+    if (!tokens.empty() || due)
         scheduleNextRun();
 }
 
