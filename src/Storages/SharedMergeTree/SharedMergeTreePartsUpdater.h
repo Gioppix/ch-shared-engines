@@ -134,6 +134,7 @@ public:
     };
     /// Of all parts, opened or not.
     Totals getTotals() const;
+    size_t getPartsCount() const;
 
     /// As long as the pin exists, no entry after the position is trimmed from the log. Taken before a commit is sent.
     Floor pinFloor();

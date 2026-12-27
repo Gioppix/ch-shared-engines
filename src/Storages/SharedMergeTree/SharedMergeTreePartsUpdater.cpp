@@ -891,6 +891,12 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::getSnapshot(c
     return res;
 }
 
+size_t SharedMergeTreePartsUpdater::getPartsCount() const
+{
+    auto lock = storage.readLockParts();
+    return parts.size();
+}
+
 SharedMergeTreePartsUpdater::Totals SharedMergeTreePartsUpdater::getTotals() const
 {
     /// From the records, so it does not matter which parts are open.

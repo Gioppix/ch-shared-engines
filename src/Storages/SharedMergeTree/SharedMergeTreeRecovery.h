@@ -17,6 +17,7 @@ class StorageSharedMergeTree;
 
 /** Everything that a table with the feature `recovery` does while it is in use, see `RECOVERY.md`:
   * - It writes the entries of the log into the object storage as deltas, in each period, and at once if a statement waits for them.
+  * - From time to time it folds them into a new state, a base, and deletes what is older. Otherwise a recovery would take longer and longer.
   * - It looks whether somebody has begun to recover the table in another Keeper. Then nothing may be committed or deleted here any more.
   * - In each new session it compares the log with the deltas. So a Keeper that has lost entries is noticed, even if no process
   *   remembers anything.
@@ -59,6 +60,10 @@ private:
     /// With `write_mutex`. Writes the next entries of the log, and moves the position. Returns false if there are none. If another
     /// replica was faster, its delta counts.
     bool writeDelta(const Joined & current);
+    /// Whether recovery would have to read many deltas.
+    bool isBaseDue() const;
+    /// Replaces all deltas by a new state, and deletes what is older.
+    void writeBase(const Joined & current);
     /// Throws if the generation was closed.
     void look(const Joined & current);
     [[noreturn]] void throwLostEntries(const String & evidence);
@@ -80,6 +85,15 @@ private:
     /// Only for `run`: which version of `T/recovery` was seen last, and since when.
     std::optional<Int32> seen_version;
     Stopwatch since_seen;
+    /// The time since a base could not be written. It is not tried again at once, because the attempt reads all deltas.
+    std::optional<Stopwatch> since_base_failed;
+
+    /// The position of the newest state in the object storage, and how many deltas follow it. Another replica can have written a newer
+    /// one since. Whoever wants to write a base finds that out.
+    std::atomic<Int64> base_position = 0;
+    std::atomic<size_t> deltas_after_base = 0;
+    /// Where the last delta ends that this replica has written.
+    std::atomic<Int64> last_written = -1;
 
     std::atomic<bool> stopped = false;
     BackgroundSchedulePoolTaskHolder task;

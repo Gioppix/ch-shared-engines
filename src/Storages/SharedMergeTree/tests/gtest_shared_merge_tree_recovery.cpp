@@ -3,8 +3,10 @@
 #include <Storages/SharedMergeTree/RecoveryChain.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
+#include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/Exception.h>
 #include <Common/filesystemHelpers.h>
+#include <Common/scope_guard_safe.h>
 
 #include <gtest/gtest.h>
 
@@ -19,6 +21,7 @@ namespace DB::ErrorCodes
     extern const int CORRUPTED_DATA;
     extern const int NETWORK_ERROR;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int TABLE_IS_READ_ONLY;
 }
 
 namespace DB::SharedMergeTree
@@ -392,11 +395,11 @@ private:
 TableState withSegment(FoldedState && folded)
 {
     if (!folded.records.empty())
-        folded.state.segments.emplace_back(String(31, '0') + std::to_string(folded.state.segments.size()));
+        ++folded.state.segments;
     for (auto * parts : {&folded.state.parts, &folded.state.detached})
         for (auto & part : *parts)
             if (part.segment == TableState::no_segment)
-                part.segment = folded.state.segments.size() - 1;
+                part.segment = folded.state.segments - 1;
     return std::move(folded.state);
 }
 
@@ -594,9 +597,8 @@ TEST(SharedMergeTreeRecoveryState, Formats)
     const auto text = serializeRecord(state);
     EXPECT_EQ(text,
         "format version: 1\nincarnation: " + root_a + "\ngeneration: 1\nposition: 2\nid: " + epoch_a + "-i1\n"
-        "metadata version: 0\nmetadata: metadata 0\ncolumns: columns 0\nnext: 0\ntoken window: 100\n"
-        "partition: all\t1\nsegment: " + String(32, '0') + "\n"
-        "part: all_0_0_0\t" + epoch_a + "-i0\t0\npart: all_1_1_0\t" + epoch_a + "-i1\t0\n"
+        "metadata version: 0\nmetadata: metadata 0\ncolumns: columns 0\nnext: 0\ntoken window: 100\nsegments: 1\n"
+        "partition: all\t1\npart: all_0_0_0\t" + epoch_a + "-i0\t0\npart: all_1_1_0\t" + epoch_a + "-i1\t0\n"
         "token: x\tall_0_0_0\t" + epoch_a + "-i0\t0\ntoken: y\tall_1_1_0\t" + epoch_a + "-i1\t1\n"
         "epoch: " + epoch_a + "\topen\t0\nepoch: " + creator + "\tclosed\t0\ncommitted: " + epoch_a + "-i0\ncommitted: " + epoch_a + "-i1\nend\n");
     EXPECT_EQ(serializeRecord(parseRecord<TableState>(text)), text);
@@ -645,7 +647,15 @@ protected:
     String writeState(bool is_first, size_t position, char id) const
     {
         const StateName name{is_first, 1, static_cast<Int64>(position), String(32, id)};
-        makeObjects().write(name.toString(), stateAt(position));
+        Log part = log;
+        part.entries.resize(position + 1);
+        auto folded = part.fold();
+        Segment segment;
+        for (const auto & record : folded.records)
+            segment.parts.emplace_back(record, std::nullopt);
+        if (!segment.parts.empty())
+            makeObjects().write(getSegmentName(name, 0), segment);
+        makeObjects().write(name.toString(), withSegment(std::move(folded)));
         return name.toString();
     }
 
@@ -680,13 +690,195 @@ protected:
         /// Only the segments depend on the way.
         for (auto * current : {&expected, &state})
         {
-            current->segments = {String(32, '0')};
+            current->segments = 1;
             for (auto & part : current->parts)
                 part.segment = 0;
         }
         EXPECT_EQ(serializeRecord(state), serializeRecord(expected));
     }
 };
+
+class SharedMergeTreeRecoveryBase : public SharedMergeTreeRecoveryChain
+{
+protected:
+    void SetUp() override
+    {
+        SharedMergeTreeRecoveryChain::SetUp();
+        start(writeState(true, 0, 'd'));
+        writeDelta(0, 2);
+        writeDelta(2, 5);
+    }
+
+    Recovery recoveryAt(Int64 position) const { return {.generation = 1, .state = "on", .position = position, .id = log.entries[position].id, .extensions = {}}; }
+
+    std::optional<StateName> writeBase(Int64 position) const { return writeRecoveryBase(makeObjects(), read(), recoveryAt(position), window); }
+
+    void removeReplaced() const { removeReplacedRecoveryObjects(makeObjects(), 1, [] {}); }
+
+    Names list(const String & prefix) const
+    {
+        Names result;
+        for (const auto & name : makeObjects().list())
+            if (name.starts_with(prefix))
+                result.push_back(name);
+        std::ranges::sort(result);
+        return result;
+    }
+
+    /// The state at `position` with the record of each part, as recovery needs them.
+    void expectEverything(size_t position) const
+    {
+        expectState(position);
+        auto chain = read();
+        const auto beginning = StateName::parse(chain.beginning);
+        auto folded = std::move(chain).fold(window);
+        std::map<String, String> records;
+        for (const auto & record : folded.records)
+            records.emplace(record.uid, serializeRecord(record));
+        for (UInt64 number = 0; number < folded.state.segments; ++number)
+        {
+            const auto segment = makeObjects().tryRead<Segment>(getSegmentName(beginning, number));
+            ASSERT_TRUE(segment);
+            for (const auto & added : segment->parts)
+                records.emplace(added.part.uid, serializeRecord(added.part));
+        }
+
+        Log part = log;
+        part.entries.resize(position + 1);
+        const auto expected = part.fold();
+        ASSERT_EQ(folded.state.parts.size() + folded.state.detached.size(), expected.records.size());
+        for (const auto & record : expected.records)
+            EXPECT_EQ(records[record.uid], serializeRecord(record));
+    }
+};
+
+TEST_F(SharedMergeTreeRecoveryBase, Write)
+{
+    /// Keeper does not have the end of the last delta yet, or nobody may write any more.
+    EXPECT_THROW(writeBase(2), Exception);
+    auto recovery = recoveryAt(5);
+    recovery.generation = 2;
+    EXPECT_THROW(writeRecoveryBase(makeObjects(), read(), recovery, window), Exception);
+    recovery = recoveryAt(5);
+    recovery.state = "starting";
+    EXPECT_THROW(writeRecoveryBase(makeObjects(), read(), recovery, window), Exception);
+    EXPECT_TRUE(list("base-").empty());
+    EXPECT_TRUE(list("segment-").empty());
+
+    auto base = writeBase(5);
+    ASSERT_TRUE(base);
+    EXPECT_EQ(read().beginning, base->toString());
+    expectEverything(5);
+    /// There is nothing new.
+    EXPECT_THROW(writeBase(5), Exception);
+
+    removeReplaced();
+    EXPECT_TRUE(list("first-").empty());
+    EXPECT_TRUE(list("delta-").empty());
+    expectEverything(5);
+
+    /// The next one takes over the records of the last one, except for the ones of parts that are gone.
+    auto & merge = log.append("merge", epoch_a + "-m0");
+    merge.removed = {Log::removed("all_0_0_0", epoch_a + "-i0"), Log::removed("all_1_1_0", epoch_a + "-i1")};
+    merge.added.emplace_back(Log::makePart("all_0_1_1", epoch_a + "-m0"), std::nullopt);
+    writeDelta(5, 10);
+    base = writeBase(10);
+    ASSERT_TRUE(base);
+    removeReplaced();
+    EXPECT_EQ(list("base-"), Names{base->toString()});
+    EXPECT_EQ(list("segment-"), Names{getSegmentName(*base, 0)});
+    EXPECT_EQ(makeObjects().tryRead<Segment>(getSegmentName(*base, 0))->parts.size(), 8);
+    expectEverything(10);
+}
+
+/// Requests of writers that were slower arrive after everything before the newest base was deleted.
+TEST_F(SharedMergeTreeRecoveryBase, LateObjects)
+{
+    auto base = writeBase(5);
+    ASSERT_TRUE(base);
+    writeDelta(5, 7);
+    base = writeBase(7);
+    removeReplaced();
+
+    writeState(false, 5, 'a');
+    writeDelta(2, 4);
+    expectEverything(7);
+    removeReplaced();
+    EXPECT_EQ(list("base-"), Names{base->toString()});
+    EXPECT_EQ(list("segment-"), Names{getSegmentName(*base, 0)});
+    EXPECT_TRUE(list("delta-").empty());
+
+    /// Two bases at one position: neither is deleted, because the one that comes later can be the one that counts.
+    writeState(false, 7, '0');
+    removeReplaced();
+    EXPECT_EQ(list("base-").size(), 2);
+    EXPECT_EQ(list("segment-").size(), 2);
+    EXPECT_EQ(StateName::parse(read().beginning).id, String(32, '0'));
+    expectEverything(7);
+
+    /// The segments of a base that is on its way.
+    writeDelta(7, 9);
+    const StateName next{false, 1, 9, String(32, 'e')};
+    makeObjects().write(getSegmentName(next, 0), *makeObjects().tryRead<Segment>(getSegmentName(*base, 0)));
+    removeReplaced();
+    EXPECT_EQ(list(getSegmentName(next, 0)).size(), 1);
+}
+
+TEST_F(SharedMergeTreeRecoveryBase, MissingSegment)
+{
+    auto base = writeBase(5);
+    ASSERT_TRUE(base);
+    writeDelta(5, 7);
+    const auto segment = getSegmentName(*base, 0);
+
+    /// Another replica writes a newer base and deletes this one, while its segments are read.
+    bool is_replaced = false;
+    auto chain = read();
+    storage->on_metadata = [&](const std::string & path)
+    {
+        if (!path.ends_with(segment) || std::exchange(is_replaced, true))
+            return;
+        writeState(false, 7, 'a');
+        remove(segment);
+        remove(base->toString());
+    };
+    EXPECT_FALSE(writeRecoveryBase(makeObjects(), std::move(chain), recoveryAt(7), window));
+    EXPECT_TRUE(is_replaced);
+    storage->on_metadata = {};
+    EXPECT_EQ(list("base-").size(), 1);
+    expectEverything(7);
+
+    /// Without another base, it is damage. Nothing new is written, and nothing is deleted.
+    writeDelta(7, 9);
+    remove(getSegmentName({false, 1, 7, String(32, 'a')}, 0));
+    EXPECT_THROW(writeBase(9), Exception);
+    EXPECT_EQ(list("base-").size(), 1);
+}
+
+/// Somebody has begun to recover the table, or the emergency brake is on.
+TEST_F(SharedMergeTreeRecoveryBase, NothingIsDeleted)
+{
+    ASSERT_TRUE(writeBase(5));
+    const auto all = list("");
+    EXPECT_THROW(
+        removeReplacedRecoveryObjects(makeObjects(), 1, [] { throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "closed"); }), Exception);
+    EXPECT_EQ(list(""), all);
+
+    setObjectDeletionEnabled(false);
+    SCOPE_EXIT(setObjectDeletionEnabled(true));
+    removeReplaced();
+    EXPECT_EQ(list(""), all);
+}
+
+TEST_F(SharedMergeTreeRecoveryChain, ManyDeltas)
+{
+    start(writeState(true, 0, 'd'));
+    for (Int64 i = 0; i < 9; ++i)
+        writeDelta(i, i + 1);
+    expectState(9);
+    remove(getDeltaName(1, 4));
+    EXPECT_THROW(read(), Exception);
+}
 
 TEST_F(SharedMergeTreeRecoveryChain, FromDeltaToDelta)
 {
