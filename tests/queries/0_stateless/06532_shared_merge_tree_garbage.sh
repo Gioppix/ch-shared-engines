@@ -78,7 +78,7 @@ sql "SELECT count(), uniqExact(uid) FROM system.shared_merge_tree_garbage WHERE 
 echo "-- another part uses the objects of the dropped one"
 uid=$(sql "SELECT uid FROM $(garbage) AND partition_id = '0'")
 [[ $uid =~ ^[0-9a-f]{32}-[a-z][0-9]+$ ]] || exit 1
-$CLICKHOUSE_KEEPER_CLIENT -q "create '$refs/$uid' ''; create '$refs/$uid/ffffffffffffffffffffffffffffffff-c0' 'x'"
+sql "INSERT INTO system.zookeeper (name, path, value) VALUES ('$(printf 'f%.0s' {1..32})-c0', '$refs/$uid', 'x')"
 show | head -1
 $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$refs/$uid'"
 
