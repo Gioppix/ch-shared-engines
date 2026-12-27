@@ -1,1 +1,38 @@
-to be filled
+-- the settings say that empty parts stay
+t1	2	10	45
+t1	3	8	44
+t1	1_0_0_0_1	0
+t1	2_0_0_0_2	10
+t1	2_1_1_0_2	0
+t1	3_0_0_0_2	8
+t2	2	10	45
+t2	3	8	44
+t2	1_0_0_0_1	0
+t2	2_0_0_0_2	10
+t2	2_1_1_0_2	0
+t2	3_0_0_0_2	8
+-- they are removed, and the part with rows in the same partition stays
+t1	2	10	45
+t1	3	8	44
+t1	2_0_0_0_2	10
+t1	3_0_0_0_2	8
+t2	2	10	45
+t2	3	8	44
+t2	2_0_0_0_2	10
+t2	3_0_0_0_2	8
+merge	1_0_0_0_1	1	0
+merge	2_1_1_0_2	1	0
+-- a repeated insert is still suppressed, and a new one is not
+0
+t1	1	1	4
+t1	2	10	45
+t1	3	8	44
+t1	1_2_2_0	1
+t1	2_0_0_0_2	10
+t1	3_0_0_0_2	8
+t2	1	1	4
+t2	2	10	45
+t2	3	8	44
+t2	1_2_2_0	1
+t2	2_0_0_0_2	10
+t2	3_0_0_0_2	8

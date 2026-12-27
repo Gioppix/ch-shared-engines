@@ -47,7 +47,7 @@ for i in 1 2; do
             max_bytes_to_merge_at_min_space_in_pool = 1, min_age_to_force_merge_seconds = 0,
             cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000"
 done
-sql "INSERT INTO t1 SELECT 1, number FROM numbers(10)"
+sql "INSERT INTO t1 VALUES (1, 1), (1, 2), (1, 3)"
 sql "INSERT INTO t1 SELECT 2, number FROM numbers(10)"
 sql "INSERT INTO t1 SELECT 2, number + 10 FROM numbers(10)"
 sql "INSERT INTO t1 SELECT 3, number FROM numbers(10)"
@@ -70,9 +70,9 @@ show
 show_merges | sort
 
 echo "-- a repeated insert is still suppressed, and a new one is not"
-sql "INSERT INTO t2 SELECT 1, number FROM numbers(10)"
+sql "INSERT INTO t2 VALUES (1, 1), (1, 2), (1, 3)"
 sql "SELECT count() FROM t1 WHERE p = 1"
-sql "INSERT INTO t2 SELECT 1, number + 100 FROM numbers(10)"
+sql "INSERT INTO t2 VALUES (1, 4)"
 show
 
 for i in 1 2; do sql "SYSTEM STOP MERGES t$i"; done
