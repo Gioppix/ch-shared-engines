@@ -496,6 +496,8 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
         size_t sum_merges_in_queue = 0;
 
         size_t max_absolute_delay = 0;
+        size_t max_unopened_parts = 0;
+        size_t max_unresolved_attempts = 0;
         size_t max_relative_delay = 0;
 
         size_t max_part_count_for_partition = 0;
@@ -592,7 +594,11 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
                 }
 
                 if (const auto table_shared_merge_tree = castStorage<StorageSharedMergeTree>(table, DeferredTable::Skip))
-                    calculateMax(max_deleted_objects, table_shared_merge_tree->getObjectsDeletedInLastHour());
+                    {
+                        calculateMax(max_deleted_objects, table_shared_merge_tree->getObjectsDeletedInLastHour());
+                    calculateMax(max_unopened_parts, table_shared_merge_tree->getUnopenedPartsCount());
+                    calculateMax(max_unresolved_attempts, table_shared_merge_tree->getUnresolvedAttemptsCount());
+                }
 
                 if (IReplicatedMergeTree * table_replicated_merge_tree = castStorage<IReplicatedMergeTree>(table, DeferredTable::Skip).get())
                 {
@@ -658,6 +664,8 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
         new_values["ReplicasMaxRelativeDelay"] = { max_relative_delay, "Maximum difference between the replica delay and the delay of the most up-to-date replica of the same table, across Replicated tables." };
 
         new_values["SharedMergeTreeMaxObjectsDeletedInHour"] = { max_deleted_objects, "Maximum number of objects of merged and dropped parts that this server has deleted from the object storage in the last hour, across `SharedMergeTree` tables. The setting `shared_merge_tree_max_deleted_objects_per_hour` of the table limits it." };
+        new_values["SharedMergeTreeMaxUnopenedParts"] = { max_unopened_parts, "Maximum number of parts of a `SharedMergeTree` table that this server knows but has not opened yet, across all such tables. If it stays above zero, see `open_exception` in `system.virtual_parts`." };
+        new_values["SharedMergeTreeMaxUnresolvedAttempts"] = { max_unresolved_attempts, "Maximum number of commits of this server to a `SharedMergeTree` table whose outcome is not known, because the reply of ClickHouse Keeper was lost, across all such tables. It should go back to zero as soon as ClickHouse Keeper answers." };
 
         new_values["MaxPartCountForPartition"] = { max_part_count_for_partition, "Maximum number of parts per partition across all partitions of all tables of MergeTree family. Values larger than 300 indicates misconfiguration, overload, or massive data loading." };
 

@@ -4,6 +4,7 @@
 #include <Core/ServerSettings.h>
 #include <Core/ServerUUID.h>
 #include <Core/Settings.h>
+#include <Databases/DatabaseReplicatedHelpers.h>
 #include <Databases/IDatabase.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
@@ -39,6 +40,7 @@
 #include <Common/ProfileEvents.h>
 #include <Common/ProfileEventsScope.h>
 #include <Common/Stopwatch.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
@@ -73,6 +75,7 @@ namespace ErrorCodes
     extern const int NOT_IMPLEMENTED;
     extern const int NO_SUCH_DATA_PART;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int TABLE_IS_READ_ONLY;
     extern const int TABLE_WAS_NOT_DROPPED;
     extern const int UNKNOWN_FORMAT_VERSION;
 }
@@ -218,6 +221,21 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             {
                 const auto database = DatabaseCatalog::instance().tryGetDatabase(getStorageID().database_name);
                 return !database || database->getEngineName() == "Replicated";
+            },
+            .get_database_replica = [this]() -> std::optional<DatabaseReplica>
+            {
+                /// `RENAME DATABASE` changes the catalog before the name in this table, so the name can lead to nothing for a moment.
+                /// The UUID leads to the database as soon as the table is attached, and no database is renamed before that.
+                const auto table_id = getStorageID();
+                auto database = table_id.hasUUID() ? DatabaseCatalog::instance().tryGetByUUID(table_id.uuid).first : nullptr;
+                if (!database)
+                    database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
+                if (database->getEngineName() != "Replicated")
+                    return {};
+                return DatabaseReplica{
+                    .path = getReplicatedDatabaseZooKeeperPath(database),
+                    .shard = getReplicatedDatabaseShardName(database),
+                    .replica = getReplicatedDatabaseReplicaName(database)};
             },
         });
 
@@ -563,13 +581,98 @@ bool StorageSharedMergeTree::isTableReadOnly() const
 time_t StorageSharedMergeTree::getAbsoluteDelay() const
 {
     /// A readonly replica does not learn about new parts.
-    const time_t since = session->getReadonlyStartTime();
+    time_t since = session->getReadonlyStartTime();
+    if (!since)
+        since = updater->getOldestUnappliedTime() / 1000;
     return since ? std::max<time_t>(0, time(nullptr) - since) : 0;
 }
 
 UInt64 StorageSharedMergeTree::getObjectsDeletedInLastHour() const
 {
     return cleaner->getObjectsDeletedInLastHour();
+}
+
+StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() const
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::getEpochsStatus");
+    EpochsStatus res;
+    try
+    {
+        /// Throws if the replica is readonly.
+        const auto joined = session->getJoined();
+        res.local_epoch = joined->epoch.epoch;
+        res.unresolved = updater->getUnresolvedCount();
+        /// The head comes last, so no position is above it.
+        const Int64 position = updater->getPosition();
+        res.replicas = joined->table->readReplicas(*joined->keeper, joined->epoch);
+        res.log_head = joined->table->findLogHead(*joined->keeper, joined->epoch, position);
+    }
+    catch (const Coordination::Exception & e)
+    {
+        res.exception = e.displayText();
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() != ErrorCodes::TABLE_IS_READ_ONLY)
+            throw;
+        res.exception = e.displayText();
+    }
+    if (!res.exception.empty())
+    {
+        const auto & identity = session->getIdentity();
+        res.replicas.clear();
+        auto & status = res.replicas.emplace_back();
+        status.replica = identity.replica;
+        status.server = identity.server;
+        status.epoch = res.local_epoch;
+    }
+    return res;
+}
+
+StorageSharedMergeTree::RunningJobs StorageSharedMergeTree::getRunningJobs(const Strings & partition_ids) const
+{
+    /// Each partition needs three reads.
+    constexpr size_t partitions_in_one_read = 100;
+
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::getRunningJobs");
+    RunningJobs res;
+    try
+    {
+        /// Throws if the replica is readonly.
+        const auto joined = session->getJoined();
+        const SharedMergeTreeJobs jobs(joined->table);
+        for (size_t start = 0; start < partition_ids.size(); start += partitions_in_one_read)
+        {
+            const size_t end = std::min(start + partitions_in_one_read, partition_ids.size());
+            for (auto & state : jobs.read(*joined->keeper, Strings(partition_ids.begin() + start, partition_ids.begin() + end)))
+                for (auto & listed : state.jobs)
+                    res.jobs.push_back({state.partition, std::move(listed.job), AttemptID::parse(listed.fence_id).epoch});
+        }
+        if (res.jobs.empty())
+            return res;
+
+        UnorderedMapWithMemoryTracking<String, String> names;
+        for (auto & status : joined->table->readReplicas(*joined->keeper, joined->epoch))
+            names.emplace(std::move(status.epoch), std::move(status.replica));
+        for (auto & running : res.jobs)
+        {
+            const auto it = names.find(running.replica);
+            running.replica = it == names.end() ? "" : it->second;
+        }
+        return res;
+    }
+    catch (const Coordination::Exception & e)
+    {
+        res.exception = e.displayText();
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() != ErrorCodes::TABLE_IS_READ_ONLY && !isDamagedRecord(e))
+            throw;
+        res.exception = e.displayText();
+    }
+    res.jobs.clear();
+    return res;
 }
 
 void StorageSharedMergeTree::getReplicaDelays(time_t & out_absolute_delay, time_t & out_relative_delay)
@@ -598,31 +701,26 @@ void StorageSharedMergeTree::getStatus(ReplicatedTableStatus & res, bool with_zk
     res.zookeeper_exception = session->getReadonlyReason();
     res.log_pointer = joined ? updater->getPosition() + 1 : 0;
     res.queue.queue_size = static_cast<UInt32>(updater->getUnopenedCount());
+    res.queue.last_queue_update = static_cast<UInt32>(updater->getLastUpdateTime());
+    res.last_queue_update_exception = updater->getLastFailure();
 
     if (!with_zk_fields || !joined)
         return;
 
     try
     {
-        const auto & keeper = joined->keeper;
         const auto & table = *joined->table;
+        res.log_max_index = table.findLogHead(*joined->keeper, joined->epoch, updater->getPosition()).value_or(0);
 
-        for (const auto & name : keeper->getChildren(table.logPath()))
-            res.log_max_index = std::max<UInt64>(res.log_max_index, SharedMergeTreeKeeper::parseLogName(name));
-
-        const auto names = keeper->getChildren(zookeeper_info.path + "/members");
-        Strings paths;
-        for (const auto & name : names)
-            paths.push_back(table.replicaPath(name));
-        auto members = keeper->tryGet(paths);
-
-        for (size_t i = 0; i < names.size(); ++i)
+        for (const auto & status : table.readReplicas(*joined->keeper, joined->epoch))
         {
-            /// Dropped in the meantime.
-            if (members[i].error == Coordination::Error::ZNONODE)
+            /// Not the one of this replica, but without it nobody would look for it.
+            if (!status.exception.empty())
+                res.zookeeper_exception = status.exception;
+            const bool is_active = status.state == SharedMergeTreeKeeper::ReplicaStatus::State::Active;
+            /// An epoch without a name can have the same replica again.
+            if (!res.replica_is_active.emplace(status.replica, is_active).second)
                 continue;
-            const bool is_active = keeper->exists(table.activePath(parseRecord<Replica>(members[i].data).epoch));
-            res.replica_is_active.emplace(names[i], is_active);
             ++res.total_replicas;
             res.active_replicas += is_active;
         }

@@ -5,6 +5,13 @@ import pytest
 
 from helpers.cluster import ClickHouseCluster
 
+# What the tests of this file leave behind, all of them up to this one: dropped tables, and their objects. That is one marker for
+# each dropped table, one object for each part that was written, nothing else. The audit after each test compares these numbers.
+RETAINED = {
+    "test_replicated_database": (1, 3),
+    "test_drop_replica_of_a_database": (6, 12),
+}
+
 cluster = ClickHouseCluster(__file__)
 
 for replica in (1, 2):
@@ -87,7 +94,10 @@ def test_replicated_database():
     create_database = "CREATE DATABASE r ENGINE = Replicated('/clickhouse/databases/r', 's1', '{replica}')"
     for node in (node1, node2):
         node.query(create_database)
-    node1.query("CREATE TABLE r.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3'")
+    node1.query(
+        "CREATE TABLE r.t (k UInt64) ENGINE = SharedMergeTree "
+        "ORDER BY k SETTINGS storage_policy = 's3', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    )
     node1.query("INSERT INTO r.t VALUES (1)")
     node2.query("INSERT INTO r.t VALUES (2)")
     for node in (node1, node2):
@@ -118,44 +128,61 @@ def test_replicated_database():
 def test_drop_replica_of_a_database():
     """The name of a server that is gone is removed from the tables of its databases. No table is created or dropped for that, so
     the data stays also if there was no other replica. The server does no harm when it comes back."""
-    # The database, the shard of node2 in it, and whether node1 has the database too.
-    databases = [("same_shard", "s1", True), ("other_shard", "s2", True), ("only_there", "s1", False)]
+    # The database, the shard and the replica of node2 in it, and whether node1 has the database too. In the tables, node2 always
+    # has the name 2, because that is the macro in its config.
+    databases = [
+        ("same_shard", "s1", "2", True),
+        ("other_shard", "s2", "2", True),
+        ("only_there", "s1", "2", False),
+        ("other_name", "s1", "new", False),
+    ]
     paths = {}
-    for database, shard, on_node1 in databases:
-        engine = f"Replicated('/clickhouse/databases/{database}', '%s', '{{replica}}')"
-        node2.query(f"CREATE DATABASE {database} ENGINE = {engine % shard}")
+    for database, shard, replica, on_node1 in databases:
+        engine = f"Replicated('/clickhouse/databases/{database}', '%s', '%s')"
+        node2.query(f"CREATE DATABASE {database} ENGINE = {engine % (shard, replica)}")
         if on_node1:
-            node1.query(f"CREATE DATABASE {database} ENGINE = {engine % 's1'}")
+            node1.query(f"CREATE DATABASE {database} ENGINE = {engine % ('s1', '1')}")
         node2.query(f"CREATE TABLE {database}.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3'")
         node2.query(f"INSERT INTO {database}.t VALUES (1)")
         uuid = node2.query(f"SELECT uuid FROM system.tables WHERE database = '{database}' AND name = 't'").strip()
         paths[database] = f"/clickhouse/tables/{uuid}/{shard}"
 
+    # A replica that is not active and has the name of the database replica of node2 in the table. It must keep its name.
+    node1.query(
+        f"CREATE TABLE new UUID '{uuid}' (k UInt64) ENGINE = SharedMergeTree('{paths['other_name']}', 'new') "
+        "ORDER BY k SETTINGS storage_policy = 's3'"
+    )
+    node1.query("DETACH TABLE new")
+
     def members(database):
         path = f"{paths[database]}/members"
         return node1.query(f"SELECT name FROM system.zookeeper WHERE path = '{path}' ORDER BY name").split()
 
-    def drop_replica(database, shard, on_node1):
+    def drop_replica(database, shard, replica, on_node1):
         source = f"DATABASE {database}" if on_node1 else f"ZKPATH '/clickhouse/databases/{database}'"
-        return f"SYSTEM DROP DATABASE REPLICA '2' FROM SHARD '{shard}' FROM {source} WITH TABLES"
+        return f"SYSTEM DROP DATABASE REPLICA '{replica}' FROM SHARD '{shard}' FROM {source} WITH TABLES"
 
     statements = [drop_replica(*database) for database in databases]
     for statement in statements:
         assert "is active" in node1.query_and_get_error(statement)
-    assert [members(database) for database, _, _ in databases] == [["1", "2"], ["2"], ["2"]]
+    assert [members(database) for database in paths] == [["1", "2"], ["2"], ["2"], ["2", "new"]]
     node2.stop_clickhouse(kill=True)
     # Each statement is refused until the session of node2 has ended, and then waits until the epoch of the table counts as dead.
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(databases)) as pool:
         list(pool.map(lambda statement: node1.query_with_retry(statement, retry_count=120, sleep_time=1), statements))
-    assert [members(database) for database, _, _ in databases] == [["1"], [], []]
+    assert [members(database) for database in paths] == [["1"], [], [], ["new"]]
 
-    for number, (database, _, _) in enumerate(databases):
+    node1.query("ATTACH TABLE new")
+    node1.query("DROP TABLE new SYNC")
+    databases.pop()
+    for number, (database, _, _, _) in enumerate(databases):
         node1.query(
             f"CREATE TABLE left_{number} (k UInt64) ENGINE = SharedMergeTree('{paths[database]}', 'new') "
             "ORDER BY k SETTINGS storage_policy = 's3'"
         )
     node2.start_clickhouse()
-    for number, (database, shard, on_node1) in enumerate(databases):
+    node2.query("DROP DATABASE other_name SYNC")
+    for number, (database, shard, _, on_node1) in enumerate(databases):
         node2.query(f"DROP DATABASE {database} SYNC")
         if database == "same_shard":
             # The way back for node2.
