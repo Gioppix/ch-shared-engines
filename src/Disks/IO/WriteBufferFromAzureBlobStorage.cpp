@@ -624,6 +624,12 @@ void WriteBufferFromAzureBlobStorage::setFakeBufferWhenPreFinalized()
 
 void WriteBufferFromAzureBlobStorage::writeMultipartUpload()
 {
+    if (write_settings.object_storage_write_in_one_request)
+        throw Exception(
+            ErrorCodes::AZURE_BLOB_STORAGE_ERROR,
+            "The blob {} has to be written by a single request, but it is larger than max_single_part_upload_size = {}",
+            blob_path, max_single_part_upload_size);
+
     while (!detached_part_data.empty())
     {
         writePart(std::move(detached_part_data.front()));

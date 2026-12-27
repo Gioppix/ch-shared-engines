@@ -488,6 +488,11 @@ String SharedMergeTreeKeeper::cleaningPath() const
     return joinZooKeeperPath(tablePath(), "cleaning");
 }
 
+String SharedMergeTreeKeeper::lastCleaningPath() const
+{
+    return joinZooKeeperPath(tablePath(), "last_cleaning");
+}
+
 String SharedMergeTreeKeeper::retiredPath(const String & uid) const
 {
     checkComponent(uid);
@@ -1466,7 +1471,7 @@ std::optional<SharedMergeTreeKeeper::Lease> SharedMergeTreeKeeper::takeLease(zku
     Coordination::Stat stat;
     if (!keeper.tryGet(path, holder, &stat))
         return {};
-    return Lease{stat.czxid, holder == data && stat.ephemeralOwner == keeper.getClientID()};
+    return Lease{stat.czxid, stat.ctime, holder == data && stat.ephemeralOwner == keeper.getClientID()};
 }
 
 void SharedMergeTreeKeeper::removeLease(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const
@@ -1477,6 +1482,32 @@ void SharedMergeTreeKeeper::removeLease(zkutil::ZooKeeper & keeper, const Joined
     auto code = tryWrite(keeper, ops, responses);
     if (code != Error::ZNONODE && code != Error::ZBADVERSION)
         zkutil::KeeperMultiException::check(code, ops, responses);
+}
+
+std::optional<SharedMergeTreeKeeper::Lease> SharedMergeTreeKeeper::renewLease(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease) const
+{
+    const auto path = cleanerPath();
+    const auto data = serializeRecord(Cleaner{joined.epoch, {}});
+    const Requests ops{
+        checkEpoch(joined),
+        checkIdentity(path, lease.czxid),
+        makeRemoveRequest(path, -1),
+        makeCreateRequest(path, data, zkutil::CreateMode::Ephemeral)};
+    Responses responses;
+    const auto code = tryWrite(keeper, ops, responses);
+    if (code != Error::ZOK)
+    {
+        if ((code != Error::ZNONODE && code != Error::ZBADVERSION) || zkutil::getFailedOpIndex(code, responses) != 1)
+            zkutil::KeeperMultiException::check(code, ops, responses);
+        return {};
+    }
+
+    String holder;
+    Coordination::Stat stat;
+    if (!keeper.tryGet(path, holder, &stat) || holder != data || stat.ephemeralOwner != keeper.getClientID())
+        return {};
+    return Lease{stat.czxid, stat.ctime, true};
 }
 
 bool SharedMergeTreeKeeper::isLeaseHeld(zkutil::ZooKeeper & keeper, const Lease & lease) const
@@ -1834,8 +1865,10 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
     }
     else if (kind == Kind::Job)
     {
-        if ((entry.type != "merge" && entry.type != "mutate") || entry.added.size() != 1
-            || !entry.added.front().part.name.starts_with(partition + "_"))
+        /// A merge that leaves no rows adds nothing. `serializeRecord` checks that all sources are in one partition.
+        const bool adds_nothing = entry.type == "merge" && entry.added.empty() && !entry.removed.empty();
+        if ((entry.type != "merge" && entry.type != "mutate") || (entry.added.size() != 1 && !adds_nothing)
+            || !(adds_nothing ? entry.removed.front().name : entry.added.front().part.name).starts_with(partition + "_"))
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong SharedMergeTree job for {}", fence);
     }
     else if (entry.type == "merge" || entry.type == "mutate" || entry.type == "insert"
