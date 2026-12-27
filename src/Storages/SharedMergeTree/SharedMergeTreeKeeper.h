@@ -524,6 +524,46 @@ public:
     void appendEmptyEntry(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const SharedMergeTree::LogEntry & entry, Int64 newest_entry) const;
 
+    /// An open epoch without `active`, so its replica has no session. All of this was read at the same moment.
+    struct InactiveEpoch
+    {
+        String epoch;
+        String replica;
+        UInt64 session_timeout_ms = 0;
+        Int64 czxid = 0;
+        /// Each reconnect changes it, also one whose session has ended again. The end of a session does not.
+        Int64 pzxid = 0;
+        Int32 alive_version = 0;
+        Int32 position_version = 0;
+        /// The replica holds back too much of the log. Then a sign of life does not protect its epoch.
+        bool is_behind = false;
+
+        /// Whether nobody has used the epoch between this read and the later one.
+        bool isUnusedUntil(const InactiveEpoch & later) const;
+    };
+
+    /// The own epoch is never one of them. A stale read does no harm: `closeInactiveEpoch` compares all of it again.
+    VectorWithMemoryTracking<InactiveEpoch> findInactiveEpochs(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, UInt64 max_log_entries) const;
+    /// Only after the whole cutoff, with what was read when it began. Afterwards nothing that was written under this epoch can be
+    /// committed, and cleaning does not wait for the replica. The replica stays a member and joins again when it comes back.
+    /// Returns false if somebody has used the epoch since, or if it is closed already. A write that grows.
+    bool closeInactiveEpoch(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const InactiveEpoch & epoch, const SharedMergeTree::LogEntry & close) const;
+
+    enum class CompactResult
+    {
+        /// There are only a few nodes, or somebody else has changed the list at the same time.
+        Nothing,
+        /// This has written the list. More nodes can be left.
+        Moved,
+        /// The list has no room, so the nodes stay.
+        Full,
+    };
+    /// Moves the proofs that epochs were closed from their own nodes into one list, if there are many. No proof is ever lost.
+    /// A write that grows.
+    CompactResult compactClosedEpochs(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
+
     struct Floor
     {
         Int64 position;

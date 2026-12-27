@@ -42,7 +42,9 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 cleanup_delay_period_random_add;
     extern const MergeTreeSettingsSeconds old_parts_lifetime;
     extern const MergeTreeSettingsSeconds shared_merge_tree_dropped_parts_lifetime;
+    extern const MergeTreeSettingsSeconds shared_merge_tree_inactive_replica_cutoff_seconds;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_deleted_objects_per_hour;
+    extern const MergeTreeSettingsUInt64 shared_merge_tree_max_log_entries;
     extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
     extern const MergeTreeSettingsUInt64 replicated_deduplication_window_seconds;
 }
@@ -267,15 +269,16 @@ void SharedMergeTreeCleaner::run()
             is_done = false;
             if (isStopped())
                 return;
-            tryLogCurrentException(log, fmt::format("Cannot remove {}, will try again", what));
+            tryLogCurrentException(log, fmt::format("Cannot {}, will try again", what));
             rememberError(getCurrentExceptionMessage(/*with_stacktrace=*/ false));
         }
     };
     /// Each on its own, so that a problem with one of them does not hold back the others.
-    run_step("old deduplication tokens", [&] { return removeOldTokens(*current); });
+    run_step("close the epochs of lost replicas", [&] { return closeLostEpochs(*current); });
+    run_step("remove old deduplication tokens", [&] { return removeOldTokens(*current); });
     /// Afterwards, because a range goes when its last token is gone.
-    run_step("void ranges", [&] { return removeVoidRanges(*current); });
-    run_step("unused parts", [&] { return removeGarbage(*current); });
+    run_step("remove void ranges", [&] { return removeVoidRanges(*current); });
+    run_step("remove unused parts", [&] { return removeGarbage(*current); });
     if (isStopped())
         return;
     if (had_lease)
@@ -316,6 +319,78 @@ void SharedMergeTreeCleaner::checkStopped() const
 {
     if (isStopped())
         throw Exception(ErrorCodes::ABORTED, "The cleaning was stopped");
+}
+
+bool SharedMergeTreeCleaner::closeLostEpochs(const Joined & current)
+{
+    auto & keeper = *current.keeper;
+    const auto & table = *current.table;
+    const auto settings = storage.getSettings();
+    const auto inactive = table.findInactiveEpochs(
+        keeper, current.epoch, (*settings)[MergeTreeSetting::shared_merge_tree_max_log_entries]);
+
+    /// What was seen in another session proves nothing: Keeper can have been away, and then the replicas need time to come back.
+    const auto session_id = keeper.getClientID();
+    std::erase_if(observed_epochs, [&](const auto & observed)
+    {
+        return observed.second.session_id != session_id
+            || std::ranges::none_of(inactive, [&](const auto & epoch) { return observed.second.epoch.isUnusedUntil(epoch); });
+    });
+
+    const UInt64 cutoff_ms = 1000 * std::min<Int64>(
+        (*settings)[MergeTreeSetting::shared_merge_tree_inactive_replica_cutoff_seconds].totalSeconds(), max_lifetime_seconds);
+    for (const auto & epoch : inactive)
+    {
+        /// Without `active`, its process can still give signs of life.
+        const UInt64 wait_ms = std::max(
+            cutoff_ms, SharedMergeTreeKeeper::observationTimeoutMs(keeper.getNegotiatedSessionTimeoutMS(), epoch.session_timeout_ms));
+        const auto [it, inserted] = observed_epochs.try_emplace(epoch.epoch, ObservedEpoch{epoch, session_id});
+        if (inserted)
+            LOG_INFO(log, "The replica {} has no session. Its epoch {} will be closed if it does not come back within {} ms",
+                epoch.replica, epoch.epoch, wait_ms);
+        const auto elapsed_ms = it->second.watch.elapsedMilliseconds();
+        if (elapsed_ms < wait_ms)
+            continue;
+
+        checkStopped();
+        SharedMergeTree::LogEntry close;
+        close.type = "close epoch";
+        close.epoch = current.epoch.epoch;
+        close.id = storage.session->makeFence(current).toString();
+        close.resolved = current.attempts->getResolved();
+        close.replica = storage.zookeeper_info.replica_name;
+        close.created = time(nullptr);
+        close.closed = epoch.epoch;
+        bool is_closed = false;
+        if (!tryWrite(current, [&]
+            {
+                is_closed = table.closeInactiveEpoch(keeper, current.epoch, it->second.epoch, close);
+                return is_closed;
+            }))
+            return false;
+        /// If somebody has used it, the time begins again with the next read.
+        observed_epochs.erase(it);
+        if (is_closed)
+            LOG_WARNING(log, "The replica {} had no session for {} ms, so its epoch {} was closed. It joins again when it comes back",
+                epoch.replica, elapsed_ms, epoch.epoch);
+    }
+
+    compactClosedEpochs(current);
+    return inactive.empty();
+}
+
+void SharedMergeTreeCleaner::compactClosedEpochs(const Joined & current)
+{
+    auto result = SharedMergeTreeKeeper::CompactResult::Nothing;
+    if (!tryWrite(current, [&]
+        {
+            result = current.table->compactClosedEpochs(*current.keeper, current.epoch);
+            return result == SharedMergeTreeKeeper::CompactResult::Moved;
+        }))
+        return;
+    if (result == SharedMergeTreeKeeper::CompactResult::Full && !std::exchange(has_reported_full_list, true))
+        LOG_WARNING(log, "The list of closed epochs is full, so each further start of a replica leaves a node in Keeper. "
+            "The replicas of this table restart very often");
 }
 
 bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)

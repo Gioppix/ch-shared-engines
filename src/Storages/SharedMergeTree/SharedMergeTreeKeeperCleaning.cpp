@@ -17,6 +17,7 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
@@ -37,6 +38,10 @@ constexpr size_t tokens_in_one_read = 1000;
 /// So many can be left over by failures before nothing new is begun. The parts of one entry are never
 /// separated, so this keeps the node far below the limit of a request.
 constexpr size_t max_uids_in_list = 1000;
+/// Each change of the list lets a join that runs at the same time begin again, so it is changed rarely.
+constexpr size_t min_proofs_to_compact = zkutil::MULTI_BATCH_SIZE;
+/// 400 KB, far below the limit of a request.
+constexpr size_t max_epochs_in_list = 10000;
 
 void checkRead(const auto & read, const String & path)
 {
@@ -366,6 +371,175 @@ bool SharedMergeTreeKeeper::finishCleaning(zkutil::ZooKeeper & keeper, const Joi
     if (failed != list_index || code != Error::ZBADVERSION)
         zkutil::KeeperMultiException::check(code, ops, responses);
     return false;
+}
+
+bool SharedMergeTreeKeeper::InactiveEpoch::isUnusedUntil(const InactiveEpoch & later) const
+{
+    return epoch == later.epoch && czxid == later.czxid && pzxid == later.pzxid && position_version == later.position_version
+        && (is_behind || alive_version == later.alive_version);
+}
+
+VectorWithMemoryTracking<SharedMergeTreeKeeper::InactiveEpoch> SharedMergeTreeKeeper::findInactiveEpochs(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, UInt64 max_log_entries) const
+{
+    Strings epochs;
+    if (keeper.tryGetChildren(tablePath() + "/epochs", epochs) == Error::ZNONODE)
+        throwDropped(tablePath());
+    std::erase(epochs, joined.epoch);
+    Strings active_paths;
+    for (const auto & epoch : epochs)
+        active_paths.push_back(activePath(epoch));
+    auto active = keeper.exists(active_paths);
+    Strings candidates;
+    for (size_t i = 0; i < epochs.size(); ++i)
+        if (active[i].error == Error::ZNONODE)
+            candidates.push_back(epochs[i]);
+    if (candidates.empty())
+        return {};
+
+    /// The newest entry and the position have to be of the same moment, and so do `active` and what changes when it is created.
+    static constexpr size_t first_epoch = 2;
+    static constexpr size_t reads_for_epoch = 4;
+    Requests requests{zkutil::makeGetRequest(markerPath()), zkutil::makeListRequest(logPath())};
+    for (const auto & epoch : candidates)
+    {
+        requests.push_back(zkutil::makeGetRequest(epochPath(epoch)));
+        requests.push_back(zkutil::makeGetRequest(activePath(epoch)));
+        requests.push_back(zkutil::makeGetRequest(alivePath(epoch)));
+        requests.push_back(zkutil::makeGetRequest(positionPath(epoch)));
+    }
+    /// The returned code only repeats the first error of a single read. These are checked below.
+    Responses responses;
+    keeper.tryMulti(requests, responses);
+    auto get = [&](size_t index) -> const Coordination::GetResponse &
+    {
+        return dynamic_cast<const Coordination::GetResponse &>(*responses.at(index));
+    };
+
+    for (size_t i = 0; i < first_epoch; ++i)
+    {
+        const auto error = responses.at(i)->error;
+        if (error == Error::ZNONODE)
+            throwDropped(tablePath());
+        if (error != Error::ZOK)
+            throw Coordination::Exception::fromPath(error, requests[i]->getPath());
+    }
+    if (get(0).stat.czxid != joined.marker_czxid)
+        throwDropped(tablePath());
+    Int64 newest = -1;
+    for (const auto & name : dynamic_cast<const Coordination::ListResponse &>(*responses[1]).names)
+        newest = std::max(newest, parseLogName(name));
+
+    VectorWithMemoryTracking<InactiveEpoch> result;
+    for (size_t i = 0; i < candidates.size(); ++i)
+    {
+        const size_t index = first_epoch + reads_for_epoch * i;
+        for (size_t j = 0; j < reads_for_epoch; ++j)
+            if (const auto error = responses.at(index + j)->error; error != Error::ZOK && error != Error::ZNONODE)
+                throw Coordination::Exception::fromPath(error, requests[index + j]->getPath());
+        /// It was closed since the list was read, or the replica is back.
+        if (responses[index]->error == Error::ZNONODE || responses[index + 1]->error == Error::ZOK)
+            continue;
+        for (size_t j = 2; j < reads_for_epoch; ++j)
+            if (responses[index + j]->error == Error::ZNONODE)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", requests[index + j]->getPath());
+
+        const auto & node = get(index);
+        const auto record = parseRecord<Epoch>(node.data);
+        const auto position = parseRecord<Position>(get(index + 3).data);
+        InactiveEpoch epoch;
+        epoch.epoch = candidates[i];
+        epoch.replica = record.replica;
+        epoch.session_timeout_ms = record.session_timeout_ms;
+        epoch.czxid = node.stat.czxid;
+        epoch.pzxid = node.stat.pzxid;
+        epoch.alive_version = get(index + 2).stat.version;
+        epoch.position_version = get(index + 3).stat.version;
+        /// A replica that is still joining has applied nothing and holds back the whole log.
+        epoch.is_behind = position.applied < 0 || static_cast<UInt64>(std::max<Int64>(0, newest - position.applied)) > max_log_entries;
+        result.push_back(std::move(epoch));
+    }
+    return result;
+}
+
+bool SharedMergeTreeKeeper::closeInactiveEpoch(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const InactiveEpoch & epoch, const LogEntry & close) const
+{
+    if (close.type != "close epoch" || close.closed != epoch.epoch || close.epoch != joined.epoch || epoch.epoch == joined.epoch)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected a log entry of epoch {} that closes epoch {}", joined.epoch, epoch.epoch);
+
+    const auto path = epochPath(epoch.epoch);
+    const auto proof = tablePath() + "/closed_epochs/" + epoch.epoch;
+    const Requests ops{
+        checkEpoch(joined),
+        /// Not the version of the children: each sign of life changes that one, too.
+        zkutil::makeCheckRequest(path, -1, false, Coordination::Stat{
+            .czxid = epoch.czxid, .mzxid = -1, .ctime = -1, .mtime = -1, .version = -1, .cversion = -1,
+            .aversion = -1, .ephemeralOwner = -1, .dataLength = -1, .numChildren = -1, .pzxid = epoch.pzxid}),
+        zkutil::makeRemoveRequest(alivePath(epoch.epoch), epoch.is_behind ? -1 : epoch.alive_version),
+        /// A replica that has written a position since then has caught up, or at least it tries to.
+        zkutil::makeRemoveRequest(positionPath(epoch.epoch), epoch.position_version),
+        /// Fails if `active` is there.
+        zkutil::makeRemoveRequest(path, -1),
+        zkutil::makeCreateRequest(proof, serializeRecord(ClosedEpoch{close.created, {}}), zkutil::CreateMode::Persistent),
+        zkutil::makeCreateRequest(tablePath() + "/log/log-", serializeRecord(close), zkutil::CreateMode::PersistentSequential)};
+    Responses responses;
+    const auto code = tryWrite(keeper, ops, responses);
+    if (code == Error::ZOK)
+        return true;
+    if (code != Error::ZNONODE && code != Error::ZBADVERSION && code != Error::ZNOTEMPTY)
+        zkutil::KeeperMultiException::check(code, ops, responses);
+    if (zkutil::getFailedOpIndex(code, responses) == 0)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The epoch {} of the table {} was closed", joined.epoch, tablePath());
+    return false;
+}
+
+SharedMergeTreeKeeper::CompactResult SharedMergeTreeKeeper::compactClosedEpochs(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
+{
+    const auto list_path = tablePath() + "/closed_epochs";
+    Coordination::Stat stat;
+    if (!keeper.exists(list_path, &stat))
+        throwDropped(tablePath());
+    if (static_cast<size_t>(stat.numChildren) < min_proofs_to_compact)
+        return CompactResult::Nothing;
+
+    const Requests requests{zkutil::makeGetRequest(markerPath()), zkutil::makeGetRequest(list_path), zkutil::makeListRequest(list_path)};
+    Responses responses;
+    keeper.tryMulti(requests, responses);
+    for (size_t i = 0; i < requests.size(); ++i)
+    {
+        const auto error = responses.at(i)->error;
+        if (error == Error::ZNONODE)
+            throwDropped(tablePath());
+        if (error != Error::ZOK)
+            throw Coordination::Exception::fromPath(error, requests[i]->getPath());
+    }
+    if (dynamic_cast<const Coordination::GetResponse &>(*responses[0]).stat.czxid != joined.marker_czxid)
+        throwDropped(tablePath());
+    const auto & list = dynamic_cast<const Coordination::GetResponse &>(*responses[1]);
+    const auto & nodes = dynamic_cast<const Coordination::ListResponse &>(*responses[2]).names;
+    auto closed = parseRecord<ClosedEpochs>(list.data);
+    if (closed.epochs.size() >= max_epochs_in_list)
+        return CompactResult::Full;
+
+    const size_t moved = std::min({nodes.size(), max_epochs_in_list - closed.epochs.size(), zkutil::MULTI_BATCH_SIZE});
+    Requests ops{checkMarker(joined)};
+    for (size_t i = 0; i < moved; ++i)
+    {
+        closed.epochs.push_back(nodes[i]);
+        ops.emplace_back(zkutil::makeRemoveRequest(list_path + "/" + nodes[i], -1));
+    }
+    ops.emplace_back(zkutil::makeSetRequest(list_path, serializeRecord(closed), list.stat.version));
+    Responses results;
+    const auto code = tryWrite(keeper, ops, results);
+    if (code == Error::ZOK)
+        return CompactResult::Moved;
+    if (code != Error::ZNONODE && code != Error::ZBADVERSION)
+        zkutil::KeeperMultiException::check(code, ops, results);
+    if (zkutil::getFailedOpIndex(code, results) == 0)
+        throwDropped(tablePath());
+    return CompactResult::Nothing;
 }
 
 void SharedMergeTreeKeeper::removeEntries(

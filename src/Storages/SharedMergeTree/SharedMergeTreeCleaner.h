@@ -94,6 +94,9 @@ private:
     /// Runs again when the first of the entries that are too young is old enough.
     void scheduleRunForHeldEntries();
 
+    /// So that a replica that never comes back does not hold back the cleaning for ever. Returns false while there is one.
+    bool closeLostEpochs(const Joined & current);
+    void compactClosedEpochs(const Joined & current);
     /// Returns false if something is left, also if it only has to wait.
     bool removeGarbage(const Joined & current);
     enum class Outcome
@@ -181,6 +184,16 @@ private:
         Stopwatch watch{};
     };
     std::optional<ObservedLease> observed_lease;
+
+    /// The epochs whose replicas have no session, since the first of the reads that showed them like that. Used only by the task.
+    struct ObservedEpoch
+    {
+        SharedMergeTreeKeeper::InactiveEpoch epoch;
+        Int64 session_id;
+        Stopwatch watch{};
+    };
+    MapWithMemoryTracking<String, ObservedEpoch> observed_epochs;
+    bool has_reported_full_list = false;
 
     std::atomic<bool> stopped = true;
     ActionBlocker cleanup_blocker;
