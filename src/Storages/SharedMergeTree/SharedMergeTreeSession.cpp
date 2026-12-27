@@ -809,24 +809,33 @@ std::optional<String> SharedMergeTreeSession::findLostWrites(zkutil::ZooKeeper &
     return {};
 }
 
-std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::reconnect(const zkutil::ZooKeeperPtr & keeper)
+bool SharedMergeTreeSession::isActiveInSession(zkutil::ZooKeeper & keeper) const
+{
+    Coordination::Stat stat;
+    return keeper.exists(held->table->activePath(held->epoch.epoch), &stat) && stat.ephemeralOwner == keeper.getClientID();
+}
+
+std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::reconnect(const zkutil::ZooKeeperPtr & keeper, bool is_active)
 {
     using ReconnectResult = SharedMergeTreeKeeper::ReconnectResult;
 
-    auto request = SharedMergeTreeKeeperBackoff::get(*keeper)->tryStart();
-    if (const auto pause_ms = request.remainingPauseMs())
-        return describePause(pause_ms);
-
-    auto result = ReconnectResult::Retry;
-    request.run([&]
+    auto result = ReconnectResult::Active;
+    if (!is_active)
     {
-        fiu_do_on(FailPoints::smt_join_out_of_memory,
+        auto request = SharedMergeTreeKeeperBackoff::get(*keeper)->tryStart();
+        if (const auto pause_ms = request.remainingPauseMs())
+            return describePause(pause_ms);
+
+        request.run([&]
         {
-            throw Coordination::Exception(Error::ZOUTOFMEMORY);
+            fiu_do_on(FailPoints::smt_join_out_of_memory,
+            {
+                throw Coordination::Exception(Error::ZOUTOFMEMORY);
+            });
+            result = held->table->reconnect(*keeper, held->epoch);
+            return result == ReconnectResult::Active;
         });
-        result = held->table->reconnect(*keeper, held->epoch);
-        return result == ReconnectResult::Active;
-    });
+    }
 
     switch (result)
     {
@@ -1117,8 +1126,11 @@ void SharedMergeTreeSession::run()
         }
 
         const auto keeper = getKeeper();
+        /// An obstacle can stay for as long as the table exists, for example if it was recovered in another Keeper. So the retries must
+        /// not write anything.
+        const bool is_active = held && isActiveInSession(*keeper);
         /// Before anything that Keeper can refuse for lack of memory, because that ends the session.
-        if (held && !signLife(*keeper))
+        if (held && !is_active && !signLife(*keeper))
         {
             setReadonly("The epoch of the replica was closed", /*can_read=*/ false, /*ends_by_itself=*/ true);
             forgetHeld();
@@ -1126,7 +1138,7 @@ void SharedMergeTreeSession::run()
 
         std::optional<Obstacle> obstacle;
         if (held && is_held_loaded)
-            obstacle = reconnect(keeper);
+            obstacle = reconnect(keeper, is_active);
         else if (held)
             closeUnloadedEpoch(keeper);
         if (!obstacle && !tryGetJoined())
