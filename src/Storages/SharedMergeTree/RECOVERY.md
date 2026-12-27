@@ -77,7 +77,7 @@ All readers use one function for this: recovery, folding, joining from segments,
 
 Whoever only needs the end, as each new session of a replica, does not read all deltas: the names in the list show which one is the last before the position in Keeper.
 
-**The end of the chain is compared with Keeper**, by every process in every new session before it commits anything, and by every join before it takes an epoch. `T/recovery` therefore also contains the `id` of the entry at its position. Other writers may make progress during the comparison, and the Keeper node may lag behind. So Keeper is judged only by what it shows **after** the end of the chain was seen:
+**The end of the chain is compared with Keeper**, by every process in every new session before it commits anything and before it asks Keeper about commits whose outcome is unknown, and by every join before it takes an epoch. Keeper would deny a commit that it has lost, and the replica would delete objects that the state in the object storage needs. `T/recovery` therefore also contains the `id` of the entry at its position. Other writers may make progress during the comparison, and the Keeper node may lag behind. So Keeper is judged only by what it shows **after** the end of the chain was seen:
 
 1. Read the marker and `T/recovery` with its version.
 2. Read the chain to its end, position `P`. If the second list shows another beginning, start again at 1.

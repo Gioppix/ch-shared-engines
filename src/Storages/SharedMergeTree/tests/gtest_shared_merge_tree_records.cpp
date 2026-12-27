@@ -706,6 +706,22 @@ TEST(SharedMergeTreeRecords, FullPartHasManifestAndNoProjections)
     expectInvalidRecord(part);
 }
 
+TEST(SharedMergeTreeRecords, TTLHash)
+{
+    auto part = checkFixture<PartRecord>(packed_record);
+    EXPECT_FALSE(part.ttl_hash);
+    part.ttl_hash = "0123456789abcdef0123456789abcdef";
+    const auto text = serializeRecord(part);
+    EXPECT_TRUE(text.contains("\nttl hash: 0123456789abcdef0123456789abcdef\n"));
+    EXPECT_EQ(parseRecord<PartRecord>(text).ttl_hash, part.ttl_hash);
+    EXPECT_EQ(serializeRecord(parseRecord<PartRecord>(text)), text);
+    for (const auto * wrong : {"", "0123456789abcdef0123456789abcde", "0123456789ABCDEF0123456789ABCDEF"})
+    {
+        part.ttl_hash = wrong;
+        expectInvalidRecord(part);
+    }
+}
+
 TEST(SharedMergeTreeRecords, InvalidatedColumns)
 {
     auto part = checkFixture<PartRecord>(packed_record);
