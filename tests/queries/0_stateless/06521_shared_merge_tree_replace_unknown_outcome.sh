@@ -89,3 +89,5 @@ lose after "ALTER TABLE r1 ATTACH PARTITION ID 'all' FROM source" "look at the p
 
 # The audit after the tests expects only objects of `SharedMergeTree` in the bucket.
 sql "DROP TABLE source SYNC"
+# `SYNC` does not wait until the objects are deleted, and the audit would find them.
+sql "SYSTEM WAIT BLOBS CLEANUP 's3_cache'"
