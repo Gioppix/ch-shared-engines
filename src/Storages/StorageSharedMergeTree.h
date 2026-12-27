@@ -350,6 +350,22 @@ private:
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
+    /// The bounds of the TTL come with a copied part, and merges delete rows by them. The columns that a TTL reads have the same types
+    /// already, because the structure is compared. This check can go as soon as merges ignore the bounds of parts without a `ttl hash`
+    /// in their record: a copied part gets none.
+    static void checkHasSameTTL(
+        const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
+        const String & command);
+    /// Copies of parts of another table, or of this one, that only wait for their block numbers.
+    struct CopiedPart;
+    using CopiedParts = VectorWithMemoryTracking<CopiedPart>;
+    CopiedPart copyPart(
+        const SharedMergeTreeSession::JoinedPtr & joined, const DataPartPtr & source, const MergeTreePartInfo & info, Int32 metadata_version,
+        bool keep_calculated_files, const PartitionStatement & statement, const ContextPtr & query_context);
+    /// One commit adds all of these parts and, with `replace`, removes all others of the partition. Keeps `copies` if it returns false.
+    bool tryReplacePartition(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool replace, CopiedParts & copies,
+        PartitionStatement & statement);
     /// The detached parts that a statement names, in the order of their blocks. Throws if one is named that does not exist.
     using DetachedRecords = VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>>;
     DetachedRecords selectDetachedParts(const ASTPtr & partition, bool part, bool part_like, const ContextPtr & query_context) const;
