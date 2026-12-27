@@ -109,6 +109,15 @@ if [[ ${3-} == --recovery-only ]]; then
     check SkipCompare 12 'Invariant I33 is violated'
     check JoinOnly 12 'Invariant I33 is violated'
 
+    model=BaseFloor
+    check None 0 'Model checking completed. No error has been found.'
+    check SamePosition 12 'Invariant Recoverable is violated'
+    check SameBases 12 'Invariant Stable is violated'
+    check DeltaAtBase 12 'Invariant Recoverable is violated'
+    check NoBase 12 'Invariant Recoverable is violated'
+    check BaseFirst 12 'Invariant Recoverable is violated'
+    check TwoProbe 12 'Invariant NoTwoWitness is violated'
+
     model=DeltaWrite
     check None 0 'Model checking completed. No error has been found.'
     check SeparateKeys 12 'Invariant I33 is violated'
