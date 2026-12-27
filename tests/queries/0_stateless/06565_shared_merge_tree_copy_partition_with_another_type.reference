@@ -1,0 +1,21 @@
+-- a sorting key
+hours -> tokyo_hours: (BAD_ARGUMENTS) (BAD_ARGUMENTS) (BAD_ARGUMENTS)
+hours -> server_hours: (BAD_ARGUMENTS) (BAD_ARGUMENTS) (BAD_ARGUMENTS)
+hours -> utc_hours: ok ok ok
+tokyo	0	0	0
+utc	72	3	3
+ordinary_hours -> tokyo_ordinary_hours: (BAD_ARGUMENTS) (BAD_ARGUMENTS) 
+ordinary_hours -> server_ordinary_hours: (BAD_ARGUMENTS) (BAD_ARGUMENTS) 
+ordinary_hours -> utc_ordinary_hours: ok ok 
+tokyo	0	0	0
+utc	48	2	2
+-- a partition key
+days -> days_tokyo: (BAD_ARGUMENTS) (BAD_ARGUMENTS) (BAD_ARGUMENTS)
+days -> days_utc: ok ok ok
+-- a default that the parts do not have yet
+flags -> flags_number: (BAD_ARGUMENTS) (BAD_ARGUMENTS) (BAD_ARGUMENTS)
+flags -> flags_tokyo: (BAD_ARGUMENTS) (BAD_ARGUMENTS) (BAD_ARGUMENTS)
+-- the way out
+flags -> flags_tokyo: ok ok ok
+false	15
+true	15

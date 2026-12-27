@@ -491,8 +491,13 @@ private:
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
+    /// `IDataType::equals` is true for types that store the same values, also if functions give other results for them: `DateTime` with another
+    /// time zone, or `Bool` and `UInt8`. So the names are compared, and of all stored columns: a key, an index, a projection, a TTL or the
+    /// default of another column can read each of them.
+    static void checkHasSameTypes(
+        const NamesAndTypesList & columns, const NamesAndTypesList & source_columns, const String & source_name, const String & command);
     /// The bounds of the TTL come with a copied part, and merges delete rows by them. The columns that a TTL reads have the same types
-    /// already, because the structure is compared. A copied part has the `ttl hash` of its source, and merges do not trust the bounds of a
+    /// already, see `checkHasSameTypes`. A copied part has the `ttl hash` of its source, and merges do not trust the bounds of a
     /// part with another one, so no row would be lost without this check. It stays until that is tested with copied parts.
     static void checkHasSameTTL(
         const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
