@@ -7,9 +7,9 @@
 SET insert_keeper_fault_injection_probability = 0, async_insert = 0, select_sequential_consistency = 1;
 
 CREATE TABLE r1 (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '1') ORDER BY k
-SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = '1G', min_rows_for_wide_part = 0;
+SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = 1000000000, min_rows_for_wide_part = 0, old_parts_lifetime = 50;
 CREATE TABLE r2 (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '2') ORDER BY k
-SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = '1G', min_rows_for_wide_part = 0;
+SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = 1000000000, min_rows_for_wide_part = 0, old_parts_lifetime = 50;
 
 CREATE VIEW definitions AS
 SELECT name, extract(engine_full, 'min_bytes_for_wide_part = ([^,]*)') AS wide, extract(engine_full, 'old_parts_lifetime = ([^,]*)') AS lifetime, comment,
