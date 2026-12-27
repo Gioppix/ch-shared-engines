@@ -33,3 +33,7 @@ SELECT count(), sum(k) FROM shared;
 SELECT * FROM same_disk;
 SELECT * FROM other_disk;
 SELECT * FROM replicated;
+
+-- The other table stays. The merge gate compares it with the object storage after the test, and there nothing else may be left.
+DROP TABLE same_disk SYNC;
+DROP TABLE replicated SYNC;
