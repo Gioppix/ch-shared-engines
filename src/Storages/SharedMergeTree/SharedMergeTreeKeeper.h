@@ -737,7 +737,7 @@ public:
             /// A token exists, a void one was replaced or removed meanwhile, or the void ranges of the partition have changed.
             /// This proves no duplicate. Call `readTokens` again.
             Token,
-            /// There is another mutation by now. Read `mutations` again, and take new block numbers after that.
+            /// There is another mutation by now. Read `mutations` again. A mutation also needs new block numbers after that.
             Mutations,
             /// Another statement has taken rows out of the partition. Call `readPartitions` again.
             Partition,
@@ -942,6 +942,8 @@ public:
     };
 
     MutationsView readMutations(zkutil::ZooKeeper & keeper) const;
+    /// Every new mutation raises it. It can be too old, but then a request that checks it is refused.
+    Int32 readMutationsVersion(zkutil::ZooKeeper & keeper) const;
 
     /// A mutation before its commit, or an `ALTER` that needs one.
     class Mutation : private Commit

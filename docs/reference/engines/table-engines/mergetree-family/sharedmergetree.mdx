@@ -71,6 +71,7 @@ The statements work as for [other engines](/reference/statements/alter/partition
 - Nothing is copied. A detached part keeps its objects in the object storage until `DROP DETACHED`, or until the whole table is dropped. There is no `detached` directory, so files cannot be put there by hand.
 - More than 1,000 parts are detached in several steps. If the statement fails in between, some parts are detached and others are not. Run it again to detach the rest.
 - `ATTACH` adds the parts one by one, each with a new block number. A damaged part is refused and stays detached.
+- `DETACH` is refused while an `UPDATE`, `DELETE` or another mutation has not reached all of the parts, because it would never change the detached ones. Wait until it is done, see `system.mutations`, or give it up with `KILL MUTATION`. The same holds for the statements below that copy or move a partition. If a table gets new mutations all the time, pause them for these statements.
 
 ## Change the structure of a table {#change-the-structure-of-a-table}
 
@@ -153,7 +154,7 @@ Both tables have to use a `Shared*` engine and the same ClickHouse Keeper, and n
 
 ### Convert a table of another engine {#convert-a-table-of-another-engine}
 
-This is also the way from `MergeTree` or `ReplicatedMergeTree` to `SharedMergeTree`: create the new table with the same TTL, stop the inserts into the old one, run `SYSTEM SYNC REPLICA` if it is a `ReplicatedMergeTree` table, because the statement copies only the parts that this replica has, wait until its mutations are done (`system.mutations`), also the one of the last `MODIFY TTL`, run `ALTER TABLE events ATTACH PARTITION ALL FROM events_old`, compare the numbers of rows, and rename the tables. If the table has a TTL, also run `ALTER TABLE events MATERIALIZE TTL`: nobody knows by which TTL the other engine has calculated the times in the copied parts, so they are not used, and old rows would stay until the next merge of their part.
+This is also the way from `MergeTree` or `ReplicatedMergeTree` to `SharedMergeTree`: create the new table with the same TTL, stop the inserts into the old one, run `SYSTEM SYNC REPLICA` if it is a `ReplicatedMergeTree` table, because the statement knows only the parts and mutations that this replica has, wait until its mutations are done (`system.mutations`), also the one of the last `MODIFY TTL`, run `ALTER TABLE events ATTACH PARTITION ALL FROM events_old`, compare the numbers of rows, and rename the tables. If the table has a TTL, also run `ALTER TABLE events MATERIALIZE TTL`: nobody knows by which TTL the other engine has calculated the times in the copied parts, so they are not used, and old rows would stay until the next merge of their part.
 
 `ATTACH PARTITION ALL FROM` attaches one partition after the other. If it fails in between, the message names the partitions that are finished. Do not attach these again, or their rows are there twice.
 

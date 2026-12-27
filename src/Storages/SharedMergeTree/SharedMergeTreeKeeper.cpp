@@ -2027,6 +2027,13 @@ SharedMergeTreeKeeper::MutationsView SharedMergeTreeKeeper::readMutations(zkutil
     return view;
 }
 
+Int32 SharedMergeTreeKeeper::readMutationsVersion(zkutil::ZooKeeper & keeper) const
+{
+    Coordination::Stat stat;
+    keeper.get(mutationsPath(), &stat);
+    return stat.version;
+}
+
 std::unique_ptr<SharedMergeTreeKeeper::Mutation> SharedMergeTreeKeeper::allocateMutation(
     std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const MutationsView & view,
     const Strings & partitions, const AttemptID & fence) const

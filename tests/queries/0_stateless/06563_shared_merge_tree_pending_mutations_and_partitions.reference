@@ -1,0 +1,67 @@
+-- waiting, then done
+UPDATE: 5 (SUPPORT_IS_DISABLED)
+done: none refused
+1,10,20,10
+2,10,20,10
+3,10,20,10
+4,10,20,10
+5,10,20,10
+DELETE: 5 (SUPPORT_IS_DISABLED)
+done: none refused
+1,5,5,5
+2,5,5,5
+3,5,5,5
+4,5,5,5
+5,5,5,5
+DELETE FROM: 5 (SUPPORT_IS_DISABLED)
+done: none refused
+1,5,5,5
+2,5,5,5
+3,5,5,5
+4,5,5,5
+5,5,5,5
+MATERIALIZE COLUMN: 5 (SUPPORT_IS_DISABLED)
+done: none refused
+1,10,10,10
+2,10,10,10
+3,10,10,10
+4,10,10,10
+5,10,10,10
+CLEAR COLUMN: 5 (SUPPORT_IS_DISABLED)
+done: none refused
+1,10,10,70
+2,10,10,70
+3,10,10,70
+4,10,10,70
+5,10,10,70
+-- commands that only build something
+none refused
+-- given up
+2, the oldest one is 0000000000 (UPDATE v = 2 WHERE 1)
+none refused
+-- of another partition
+1 (SUPPORT_IS_DISABLED)
+-- of an ALTER: a whole partition could not be attached again, but a part whose mutation cannot be done has to go
+1 (METADATA_MISMATCH)
+none refused
+-- from tables of other engines
+plain: none refused
+plain: 2 (SUPPORT_IS_DISABLED)
+plain: none refused
+4,10,20
+5,20,30
+replicated: none refused
+replicated: 2 (SUPPORT_IS_DISABLED)
+replicated: none refused
+4,10,20
+5,20,30
+-- accepted between the look and the commit
+1 (SUPPORT_IS_DISABLED)
+1 (SUPPORT_IS_DISABLED)
+none refused
+none refused
+1,20
+3,20
+4,20
+5,10
+4,10
