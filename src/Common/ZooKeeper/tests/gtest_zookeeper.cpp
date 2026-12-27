@@ -1,6 +1,7 @@
 #include <IO/ReadBufferFromString.h>
 #include <IO/WriteBufferFromString.h>
 
+#include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/Types.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperArgs.h>
@@ -104,6 +105,22 @@ void expectKeeperError(std::future<Response> future, Error code, const std::stri
     }
 }
 
+}
+
+TEST(ZooKeeperTest, NegotiatedSessionTimeout)
+{
+    zkutil::ZooKeeperArgs args;
+    args.session_timeout_ms = 10000;
+    auto zk = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(std::unique_ptr<IKeeper>(std::make_unique<TestKeeper>(args)));
+    EXPECT_NE(zk->getSessionTimeoutMS(), 10000);
+    EXPECT_EQ(zk->getNegotiatedSessionTimeoutMS(), 10000);
+    zk->finalize("Test expiry");
+    EXPECT_THROW(zk->getNegotiatedSessionTimeoutMS(), zkutil::KeeperException);
+
+    auto invalid = makeTestKeeperClient(0);
+    EXPECT_THROW(invalid->getNegotiatedSessionTimeoutMS(), zkutil::KeeperException);
+    auto unknown = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(std::unique_ptr<IKeeper>(std::make_unique<GetCallbackKeeper>()));
+    EXPECT_THROW(unknown->getNegotiatedSessionTimeoutMS(), zkutil::KeeperException);
 }
 
 TEST(ZooKeeperTest, DeleteEphemeralNodeIfContentMatchesForeignHolder)

@@ -20,6 +20,8 @@
 #include <Interpreters/TableNameHints.h>
 #include <Parsers/ASTSetQuery.h>
 #include <Common/FieldVisitorConvertToNumber.h>
+#include <Storages/DropBlockedException.h>
+#include <Storages/DropPostponedException.h>
 #include <Storages/IStorage.h>
 #include <Storages/MemorySettings.h>
 #include <Storages/MergeTree/MergeTreeData.h>
@@ -2063,6 +2065,19 @@ void DatabaseCatalog::dropTablesParallel(TablesMarkedAsDropped tables_to_drop)
     {
         auto job = [this, table_iterator = it] ()
         {
+            auto retry_after = [&](time_t seconds, std::exception_ptr blocked = nullptr)
+            {
+                std::lock_guard lock(tables_marked_dropped_mutex);
+
+                table_iterator->blocked = std::move(blocked);
+
+                table_iterator->drop_time = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()) + seconds;
+                tables_marked_dropped.emplace_back(std::move(*table_iterator));
+
+                if (first_async_drop_in_queue == tables_marked_dropped.end())
+                    --first_async_drop_in_queue;
+            };
+
             try
             {
                 dropTableFinally(*table_iterator);
@@ -2094,17 +2109,22 @@ void DatabaseCatalog::dropTablesParallel(TablesMarkedAsDropped tables_to_drop)
 
                 FailPointInjection::pauseFailPoint(FailPoints::database_catalog_drop_finally_after_notify);
             }
+            catch (const DropPostponedException & e)
+            {
+                LOG_INFO(log, "Table {} cannot be dropped yet. Will retry after {} ms: {}",
+                    table_iterator->table_id.getNameForLogs(), e.getRetryAfterMs(), e.message());
+                /// Rounded up, because the queue counts in seconds.
+                retry_after((e.getRetryAfterMs() + 999) / 1000);
+            }
             catch (...)
             {
                 tryLogCurrentException(log, "Cannot drop table " + table_iterator->table_id.getNameForLogs() +
                                             ". Will retry later.");
-                std::lock_guard lock(tables_marked_dropped_mutex);
-
-                table_iterator->drop_time = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()) + getContext()->getServerSettings()[ServerSetting::database_catalog_drop_error_cooldown_sec];
-                tables_marked_dropped.emplace_back(std::move(*table_iterator));
-
-                if (first_async_drop_in_queue == tables_marked_dropped.end())
-                    --first_async_drop_in_queue;
+                const bool is_blocked = current_exception_cast<const DropBlockedException *>() != nullptr;
+                retry_after(getContext()->getServerSettings()[ServerSetting::database_catalog_drop_error_cooldown_sec],
+                    is_blocked ? std::current_exception() : nullptr);
+                if (is_blocked)
+                    wait_table_finally_dropped.notify_all();
             }
         };
 
@@ -2228,6 +2248,9 @@ void DatabaseCatalog::waitTableFinallyDropped(const UUID & uuid, std::function<v
     {
         if (throw_if_cancelled)
             throw_if_cancelled(); /// throws QUERY_WAS_CANCELLED or TIMEOUT_EXCEEDED if the query has been killed
+        for (const auto & table : tables_marked_dropped)
+            if (table.blocked && table.table_id.uuid == uuid)
+                std::rethrow_exception(copyMutableException(table.blocked));
         wait_table_finally_dropped.wait_for(lock.getUnderlyingLock(), std::chrono::seconds(1));
     }
 

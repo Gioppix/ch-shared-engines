@@ -43,6 +43,7 @@
 #if USE_VORTEX
 #    include <Processors/Formats/Impl/Vortex/VortexMetadataCache.h>
 #endif
+#include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/System/ServerSettingColumnsParams.h>
 #if ENABLE_DISTRIBUTED_CACHE
 #    include <Core/DistributedCacheDefines.h>
@@ -242,6 +243,12 @@ The maximum number of jobs that can be scheduled on the prefixes deserialization
 <Note>
 A value of `0` means unlimited.
 </Note>
+)", 0) \
+    DECLARE(NonZeroUInt64, max_primary_index_loading_thread_pool_size, 128, R"(
+The maximum number of threads that load primary indexes of MergeTree parts from remote disks ahead of the index analysis, shared by all queries (see the setting `load_primary_index_asynchronously`). These threads mostly wait for the remote disk, so their number does not depend on the number of CPU cores.
+)", 0) \
+    DECLARE(UInt64, max_primary_index_loading_thread_pool_free_size, 0, R"(
+If the number of **idle** threads that load primary indexes exceeds `max_primary_index_loading_thread_pool_free_size`, ClickHouse will release resources occupied by idling threads and decrease the pool size. Threads can be created again if necessary.
 )", 0) \
     DECLARE(UInt64, max_index_analysis_thread_pool_size, 0, R"(
 ClickHouse uses threads from the index analysis Thread pool to analyze the indexes of MergeTree parts in parallel on stateless workers. `max_index_analysis_thread_pool_size` limits the maximum number of threads in the pool, shared by all queries.
@@ -1460,6 +1467,17 @@ The path in ClickHouse Keeper where all `SharedMergeTree` tables are registered.
 
 ```xml
 <shared_merge_tree_root_path>/clickhouse/shared_merge_tree</shared_merge_tree_root_path>
+```
+)", 0) \
+    DECLARE(Bool, shared_merge_tree_delete_objects, true, R"(
+An emergency brake. If it is `0`, this server deletes no object of any `SharedMergeTree` table from the object storage. A cleaning that is already running stops before its next request. Inserts and merges go on.
+
+The other servers with replicas of the same tables still delete objects, so the setting has to be changed on all of them. While it is `0`, the log of each table in ClickHouse Keeper grows with each merge, so do not leave it at `0` for more than a few days.
+
+**Example**
+
+```xml
+<shared_merge_tree_delete_objects>0</shared_merge_tree_delete_objects>
 ```
 )", 0) \
     DECLARE(UInt64, disk_connections_soft_limit, 5000, R"(Connections above this limit have significantly shorter time to live. While the number of connections in the group, in use and idle together, is at or above this limit, reads from S3 disks stop keeping a connection open between buffer fills: each fill is a separate request whose connection returns to the pool as soon as the fill completes. This bounds the connections held by readers that keep many streams open at once, such as merges of parts with a `JSON` column, at the cost of one request per fill. The limit applies to the disks connections.)", 0) \
@@ -4322,6 +4340,10 @@ ChangeableSettingsMap collectChangeableServerSettings(ContextPtr context)
              {getMergeTreePrefixesDeserializationThreadPool().isInitialized() ? std::to_string(getMergeTreePrefixesDeserializationThreadPool().get().getMaxFreeThreads()) : "0", ChangeableWithoutRestart::Yes}},
             {"prefixes_deserialization_thread_pool_thread_pool_queue_size",
              {getMergeTreePrefixesDeserializationThreadPool().isInitialized() ? std::to_string(getMergeTreePrefixesDeserializationThreadPool().get().getQueueSize()) : "0", ChangeableWithoutRestart::Yes}},
+            {"max_primary_index_loading_thread_pool_size",
+             {getMergeTreePrimaryIndexLoadingThreadPool().isInitialized() ? std::to_string(getMergeTreePrimaryIndexLoadingThreadPool().get().getMaxThreads()) : "0", ChangeableWithoutRestart::Yes}},
+            {"max_primary_index_loading_thread_pool_free_size",
+             {getMergeTreePrimaryIndexLoadingThreadPool().isInitialized() ? std::to_string(getMergeTreePrimaryIndexLoadingThreadPool().get().getMaxFreeThreads()) : "0", ChangeableWithoutRestart::Yes}},
             {"max_index_analysis_thread_pool_size",
              {getMergeTreeIndexAnalysisThreadPool().isInitialized() ? std::to_string(getMergeTreeIndexAnalysisThreadPool().get().getMaxThreads()) : "0", ChangeableWithoutRestart::Yes}},
             {"max_index_analysis_thread_pool_free_size",
@@ -4342,6 +4364,8 @@ ChangeableSettingsMap collectChangeableServerSettings(ContextPtr context)
              {getAIRequestThreadPool().isInitialized() ? std::to_string(getAIRequestThreadPool().get().getQueueSize()) : "0", ChangeableWithoutRestart::Yes}},
 
             {"abort_on_logical_error", {std::to_string(DB::abort_on_logical_error), ChangeableWithoutRestart::Yes}},
+            {"shared_merge_tree_delete_objects",
+             {std::to_string(SharedMergeTree::isObjectDeletionEnabled()), ChangeableWithoutRestart::Yes}},
 
             {"dns_allow_resolve_names_to_ipv4", {std::to_string(DNSResolver::instance().getFilterIPv4()), ChangeableWithoutRestart::Yes}},
             {"dns_allow_resolve_names_to_ipv6", {std::to_string(DNSResolver::instance().getFilterIPv6()), ChangeableWithoutRestart::Yes}},

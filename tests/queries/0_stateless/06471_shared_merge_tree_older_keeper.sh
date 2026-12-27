@@ -3,6 +3,8 @@
 # no-fasttest: needs S3
 # no-parallel: failpoints
 
+# The client also prints log messages of the server, and one of them can name another error than the statement.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
@@ -35,12 +37,13 @@ function expect()
 {
     local error=$1 output
     output=$(sql "$2")
-    grep -o "($error)" <<< "$output" | head -n 1 | grep . || echo "expected $error, got: $output"
+    grep -oE "\([A-Z_]{4,}\)" <<< "$output" | tail -n 1 | grep -xF "($error)" || echo "expected $error, got: $output"
 }
 
 function wait_for()
 {
-    for _ in {1..600}; do
+    local end=$((SECONDS + 120))
+    while ((SECONDS < end)); do
         [[ $(sql "$1") == 1 ]] && return
         sleep 0.1
     done
@@ -59,7 +62,8 @@ function wait_until_writable()
 
 function create()
 {
-    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$2', '$3') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    # The cleaner must not remove entries of the log that the test looks at.
+    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$2', '$3') ORDER BY k SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 }
 
 function get_epoch()
@@ -170,8 +174,9 @@ prove_that_epoch_was_closed trimmed
 keeper "rmr '$path/trimmed/epochs/$epoch'; create '$path/trimmed/log/$next' '$record'"
 for name in $(sql "SELECT name FROM system.zookeeper WHERE path = '$path/trimmed/log' AND name <= '$entry'"); do keeper "rm '$path/trimmed/log/$name'"; done
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+# The replica looks writable until it has noticed that its epoch is closed.
+wait_for "SELECT extract(value, 'epoch: ([0-9a-f]*)') != '$epoch' FROM system.zookeeper WHERE path = '$path/trimmed/members' AND name = '1'"
 wait_until_writable trimmed
-[[ $(get_epoch trimmed 1) != "$epoch" ]] || echo "the epoch is the same"
 sql "DROP TABLE trimmed SYNC"
 
 echo "-- Keeper was restored from a snapshot from before the replica was created. Nobody has removed its name"

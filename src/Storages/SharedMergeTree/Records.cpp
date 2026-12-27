@@ -9,6 +9,7 @@
 namespace DB::ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+    extern const int CORRUPTED_DATA;
     extern const int UNKNOWN_FORMAT_VERSION;
 }
 
@@ -46,6 +47,11 @@ void checkPath(std::string_view path, int error_code)
     }
 }
 
+}
+
+bool isDamagedRecord(const Exception & e)
+{
+    return e.code() == ErrorCodes::CORRUPTED_DATA || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION;
 }
 
 void checkKeeperPath(std::string_view path)
@@ -202,6 +208,12 @@ template <> struct Codec<Replica>
         checkUUID(r.server);
         checkUUID(r.table_uuid);
         require(r.table_uuid != "00000000000000000000000000000000", "table uuid");
+        io.optionalRow("database replica", r.database_replica, [](auto & row, auto & value) { row(value.path, value.shard, value.replica); });
+        if (r.database_replica)
+        {
+            checkPath(r.database_replica->path, io.userInputError());
+            require(!r.database_replica->shard.empty() && !r.database_replica->replica.empty(), "database replica");
+        }
     }
 };
 
@@ -211,6 +223,15 @@ template <> struct Codec<Active>
     {
         io.field("server", r.server);
         checkUUID(r.server);
+    }
+};
+
+template <> struct Codec<Cleaner>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.field("epoch", r.epoch);
+        checkUUID(r.epoch);
     }
 };
 
@@ -278,6 +299,8 @@ template <> struct Codec<Mutations>
     {
         io.field("next", r.next);
         require(r.next < 10'000'000'000ULL, "next");
+        io.optional("altered", r.altered);
+        require(!r.altered || *r.altered > 0, "altered");
     }
 };
 
@@ -306,6 +329,18 @@ template <> struct Codec<Cleaning>
     }
 };
 
+template <> struct Codec<LastCleaning>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.optional("finished", r.finished);
+        io.field("replica", r.replica);
+        io.optional("error", r.error);
+        require(!r.replica.empty(), "replica");
+        require(!r.error || (!r.error->empty() && r.error->size() <= LastCleaning::max_error_size), "error");
+    }
+};
+
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(RootID);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(TableMarker);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(RegistryEntry);
@@ -315,6 +350,7 @@ INSTANTIATE_SHARED_MERGE_TREE_RECORD(Recovery);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Epoch);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Replica);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Active);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(Cleaner);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(ClosedEpochs);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(ClosedEpoch);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Position);
@@ -323,5 +359,6 @@ INSTANTIATE_SHARED_MERGE_TREE_RECORD(BlockNumbers);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Mutations);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Reference);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Cleaning);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(LastCleaning);
 
 }

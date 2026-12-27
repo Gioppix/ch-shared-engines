@@ -5,6 +5,8 @@ import io
 import os
 import subprocess
 import sys
+import threading
+import time
 import zlib
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -12,6 +14,7 @@ from pathlib import Path
 from kazoo.client import KazooClient
 
 from reconcile import Audit, Bucket, KeeperSnapshot
+from records import siphash128
 
 
 def run(k, bucket, endpoint, proxy):
@@ -73,11 +76,19 @@ def run(k, bucket, endpoint, proxy):
             f"type: create\nepoch: {creator}\nid: {creator}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\nmetadata: x\ncolumns: y\nmetadata version: 0\n",
         )
         create(table + "/recovery", "generation: 0\nstate: off\nposition: 0\n")
+        create(table + "/mutations", "next: 0\n")
+        k.create(table + "/metadata", b"metadata format version: 1\nmode: 0\n")
 
     def part(name, ident, count, extras):
         return (
-            f"uid: {ident}\nname: {name}\nrows: 1\nbytes: 10\nuncompressed bytes: 11\nmetadata version: 1\npartition: 00\nchecksum: 0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A\ncreated: 1\nstorage: full\nhead: 0\t0\nown blobs: {count}\nown bytes: {3 + len(manifest) if count else 0}\n"
+            f"uid: {ident}\nname: {name}\nrows: 1\nbytes: 10\nuncompressed bytes: 11\nmetadata version: 1\npartition: 00\nchecksum: 0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A\ncreated: 1\nstorage: full\nhead: 0\t0\nmetadata hash: {siphash128(manifest)}\nown blobs: {count}\nown bytes: {3 + len(manifest) if count else 0}\n"
             + extras
+        )
+
+    def pack(record):
+        # The object is `abc`, and one byte of it is read to open the part.
+        return record.replace("storage: full\nhead: 0\t0", "storage: packed\nhead: 1\t2").replace(
+            siphash128(manifest), siphash128(b"a")
         )
 
     def check(label, code=0, contains="", gc=0, allow_waiting=False):
@@ -92,10 +103,13 @@ def run(k, bucket, endpoint, proxy):
         assert status == code and contains in text, (label, code, status, text)
         print(label, status, flush=True)
 
-    def cli(code, *args):
-        result = subprocess.run(
+    def reconcile(*args):
+        return subprocess.run(
             [sys.executable, Path(__file__).with_name("reconcile.py"), *args], capture_output=True, text=True
         )
+
+    def cli(code, *args):
+        result = reconcile(*args)
         assert result.returncode == code, (code, result.stdout, result.stderr)
         print("cli", code)
         return result.stdout
@@ -146,8 +160,11 @@ def run(k, bucket, endpoint, proxy):
     def log(i):
         kind = "insert" if i == 1 else "drop"
         identity = uid if i == 1 else epoch + "-f" + str(i)
+        # The first insert is not finished before its entry is there.
+        finished = int(i != 1)
         return (
-            f"type: {kind}\nepoch: {identity[:32]}\nid: {identity}\nresolved: 1\t2\t3\t4\nreplica: r\ncreated: 1\n"
+            f"type: {kind}\nepoch: {identity[:32]}\nid: {identity}\nresolved: {finished}\t2\t3\t4\n"
+            "replica: r\ncreated: 1\n"
         )
 
     log1 = t + "/log/log-0000000001"
@@ -176,10 +193,8 @@ def run(k, bucket, endpoint, proxy):
     # A second table has a complete log. Its packed head must match the prefix of the object.
     packed_uid = epoch + "-i4"
     packed_key = key(b, packed_uid)
-    packed = (
-        part("p_3_3_0", packed_uid, 1, f"blob: {packed_key}\t3\tdata.packed\n")
-        .replace("storage: full\nhead: 0\t0", "storage: packed\nhead: 1\t2")
-        .replace(f"own bytes: {3 + len(manifest)}", "own bytes: 3")
+    packed = pack(part("p_3_3_0", packed_uid, 1, f"blob: {packed_key}\t3\tdata.packed\n")).replace(
+        f"own bytes: {3 + len(manifest)}", "own bytes: 3"
     )
     packed_log = u + "/log/log-0000000001"
     check("missing creator", 1, "unknown log author")
@@ -206,6 +221,13 @@ def run(k, bucket, endpoint, proxy):
     )
     create(packed_log, insert)
     check("packed prefix")
+    k.delete(packed_log)
+    write(u + "/parts/p_3_3_0", packed.replace(siphash128(b"a"), siphash128(b"b")))
+    create(packed_log, insert.replace(siphash128(b"a"), siphash128(b"b")))
+    check("metadata hash", 1, "wrong metadata hash of data.packed")
+    k.delete(packed_log)
+    write(u + "/parts/p_3_3_0", packed)
+    create(packed_log, insert)
     flip(packed_log, insert.replace("small files: a", "small files: z"), 1, "packed small files mismatch")
     invalid_update = (
         insert.replace("type: insert", "type: update")
@@ -329,6 +351,28 @@ def run(k, bucket, endpoint, proxy):
     flip(active, f"server: {rid}\n", 1, "wrong active server")
     k.delete(active)
     cli(0)
+
+    # A server writes its position all the time, and then not any more. Only after that a reading can be complete.
+    quiet = time.monotonic() + 5
+    position = t + "/epochs/" + epoch + "/position"
+    unchanged = k.get(position)[0]
+
+    def change():
+        while time.monotonic() < quiet:
+            k.set(position, unchanged)
+
+    changes = threading.Thread(target=change)
+    changes.start()
+    result = reconcile()
+    finished = time.monotonic()
+    changes.join()
+    assert result.returncode == 0 and finished > quiet, (result.stdout, result.stderr)
+    # Keeper also changes the parent when a node is written. The reading itself can notice the change, too.
+    lines = result.stderr.splitlines()
+    starts = {f"audit starts again: changed node {path}" for path in (f"{t}/epochs/{epoch}", position)}
+    noticed = {line.replace("audit starts again", "not counted") for line in starts}
+    assert lines and lines[-1] in starts and starts | noticed >= set(lines), result.stderr
+    print("changing table", result.returncode)
     delete(data)
     check("missing", 1, "missing blob")
     cli(1)
@@ -365,7 +409,7 @@ def run(k, bucket, endpoint, proxy):
         log1,
         log(1).replace("1" * 32, "6" * 32).replace("-i0", "-i77")
         + "add: p_7_7_0\n"
-        + part("p_7_7_0", "6" * 32 + "-i77", 1, f"blob: {data}\t3\ta\n")
+        + pack(part("p_7_7_0", "6" * 32 + "-i77", 1, f"blob: {data}\t3\tdata.packed\n"))
         + "\n",
         1,
         "unexplained",

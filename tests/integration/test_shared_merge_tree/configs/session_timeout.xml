@@ -1,0 +1,6 @@
+<clickhouse>
+    <zookeeper>
+        <!-- Less than the minimum of Keeper, which is 10 seconds. -->
+        <session_timeout_ms>3000</session_timeout_ms>
+    </zookeeper>
+</clickhouse>

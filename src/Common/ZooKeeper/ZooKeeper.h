@@ -686,6 +686,9 @@ public:
 
     uint64_t getSessionTimeoutMS() const { return args.session_timeout_ms; }
 
+    /// The server may have adjusted the configured timeout during the handshake.
+    uint64_t getNegotiatedSessionTimeoutMS() const;
+
     int64_t getLastZXIDSeen() const { return impl->getLastZXIDSeen(); }
 
     void setServerCompletelyStarted();

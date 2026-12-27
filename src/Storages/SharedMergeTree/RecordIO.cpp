@@ -46,6 +46,8 @@ String unescape(std::string_view value)
 
     /// The general TSV reader also accepts e.g. a null marker as an empty string.
     /// Require exactly the encoding that `writeEscapedString` produced.
+    for (auto pos = value.find('\\'); pos != std::string_view::npos; pos = value.find('\\', pos + 2))
+        require(pos + 1 < value.size() && std::string_view("bfrtn0\\'").contains(value[pos + 1]), "escaped string");
     String result;
     ReadBufferFromString in(value);
     readEscapedString(result, in);
@@ -73,10 +75,14 @@ Reader::Reader(std::string_view text, Kind kind)
 {
     if (kind != Kind::Nested)
     {
-        constexpr std::string_view header = "format version: 1\n";
-        if (!text.starts_with(header))
-            throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Expected SharedMergeTree format version 1");
-        text.remove_prefix(header.size());
+        /// Only a valid number is a version that a newer server can have written. Anything else is damage.
+        constexpr std::string_view key = "format version: ";
+        const auto end = text.find('\n');
+        require(text.starts_with(key) && end != std::string_view::npos, "format version");
+        const auto version = number<UInt64>(text.substr(key.size(), end - key.size()));
+        if (version != 1)
+            throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown format version {} of a SharedMergeTree record", version);
+        text.remove_prefix(end + 1);
     }
 
     while (!text.empty())
@@ -85,7 +91,7 @@ Reader::Reader(std::string_view text, Kind kind)
         require(end != std::string_view::npos, "line terminator");
         auto line = text.substr(0, end);
         text.remove_prefix(end + 1);
-        if (kind == Kind::Manifest && line.empty())
+        if (kind == Kind::Payload && line.empty())
         {
             payload = text;
             return;
@@ -96,7 +102,7 @@ Reader::Reader(std::string_view text, Kind kind)
         auto key = line.substr(0, separator);
         require(key.find_first_of("\t\r\0", 0, 3) == std::string_view::npos, "key");
         auto & item = lines.emplace_back(key, line.substr(separator + 2), std::string_view{});
-        if (kind == Kind::Log && (key == "add" || key == "detach"))
+        if ((kind == Kind::Log && (key == "add" || key == "detach")) || (kind == Kind::Segment && key == "part"))
         {
             auto stop = text.find("\n\n");
             require(stop != std::string_view::npos, "nested record terminator");
@@ -104,7 +110,7 @@ Reader::Reader(std::string_view text, Kind kind)
             text.remove_prefix(stop + 2);
         }
     }
-    require(kind != Kind::Manifest, "manifest terminator");
+    require(kind != Kind::Payload, "payload");
 }
 
 void Reader::addContext(Exception & e, const Line & line)

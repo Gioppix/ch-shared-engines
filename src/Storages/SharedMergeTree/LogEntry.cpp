@@ -77,6 +77,20 @@ void checkInventory(const LogEntry & entry)
         visit(added.part, ownIncarnation(added.part));
 }
 
+/// A merge that leaves no rows only removes its inputs. The blocks between them are resolved, like after `DROP PART`.
+void checkMergeWithoutResult(const auto & inputs)
+{
+    require(!inputs.empty(), "missing inputs");
+    std::optional<MergeTreePartInfo> previous;
+    for (const auto & source : inputs)
+    {
+        const auto input = parsePartName(source.name);
+        require(!previous || input.getPartitionId() == previous->getPartitionId(), "input partition");
+        require(!previous || input.min_block > previous->max_block, "input order");
+        previous = input;
+    }
+}
+
 /// Both the assignment and the log describe exactly the inputs removed by
 /// the commit. Gaps are allowed, for example after dropping an earlier part.
 void checkMerge(std::string_view type, const String & target_name, const auto & inputs, auto get_name)
@@ -185,23 +199,33 @@ void checkEntry(const LogEntry & entry)
         require(range.first <= range.last, "void");
     }
 
-    if (type == "insert" || type == "update" || type == "attach" || type == "merge" || type == "mutate")
+    if (type == "insert" || type == "attach" || type == "merge" || type == "mutate")
     {
-        require(entry.added.size() == 1 && entry.added.front().part.uid == entry.id, "add");
+        const bool adds_nothing = type == "merge" && entry.added.empty();
+        require(adds_nothing || (entry.added.size() == 1 && entry.added.front().part.uid == entry.id), "add");
         if (type == "insert")
             require(id.kind == 'i', "insert uid");
-        if (type == "update")
-            require(id.kind == 'u', "update uid");
         if (type == "merge" || type == "mutate")
             require(id.kind == 'm', "merge or mutation uid");
     }
     else
     {
         require(id.isFence(), "fence id");
-        require(entry.added.empty() || type == "replace" || type == "move in", "add");
+        require(entry.added.empty() || type == "update" || type == "replace" || type == "move in", "add");
+    }
+    if (type == "update")
+    {
+        require(!entry.added.empty() && entry.added.size() <= max_parts_of_update, "add");
+        for (const auto & added : entry.added)
+        {
+            const auto uid = AttemptID::parse(added.part.uid);
+            require(uid.kind == 'u' && uid.epoch == entry.epoch, "update uid");
+        }
     }
 
-    if (type == "merge" || type == "mutate")
+    if (type == "merge" && entry.added.empty())
+        checkMergeWithoutResult(entry.removed);
+    else if (type == "merge" || type == "mutate")
         checkMerge(type, entry.added.front().part.name, entry.removed, [](const auto & part) -> const String & { return part.name; });
     else if (type == "attach")
     {

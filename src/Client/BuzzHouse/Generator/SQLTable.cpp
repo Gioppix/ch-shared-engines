@@ -1,5 +1,6 @@
 #include <Common/checkStackSize.h>
 
+#include <algorithm>
 #include <fstream>
 
 #include <Client/BuzzHouse/Generator/SQLCatalog.h>
@@ -822,7 +823,7 @@ void StatementGenerator::generateTableKey(
 {
     if (!entries.empty() && rg.nextSmallNumber() < 8)
     {
-        if (rg.nextSmallNumber() < 3)
+        if (!this->plain_table && rg.nextSmallNumber() < 3)
         {
             /// Generate a random key
             const uint32_t nkeys = rg.randomInt<uint32_t>(1, 3);
@@ -868,7 +869,10 @@ void StatementGenerator::generateTableKey(
                 {
                     TableKeyExpr * tke = tkey->add_exprs();
 
-                    colRefOrExpression(rg, rel, b, this->entries[i], tke->mutable_expr());
+                    if (this->plain_table)
+                        columnPathRef(this->entries[i], tke->mutable_expr());
+                    else
+                        colRefOrExpression(rg, rel, b, this->entries[i], tke->mutable_expr());
                     if (allow_asc_desc && rg.nextSmallNumber() < 3)
                     {
                         tke->set_asc_desc(rg.nextBool() ? AscDesc::ASC : AscDesc::DESC);
@@ -1061,7 +1065,7 @@ void StatementGenerator::generateMergeTreeEngineDetails(
             }
         }
     }
-    if (!this->filtered_entries.empty() && rg.nextSmallNumber() < 3)
+    if (!this->filtered_entries.empty() && !this->plain_table && rg.nextSmallNumber() < 3)
     {
         TableKey * ukey = te->mutable_unique_key();
         const uint32_t ncols
@@ -1107,7 +1111,7 @@ void StatementGenerator::generateMergeTreeEngineDetails(
     }
     else
     {
-        if (te->has_engine() && b.isReplicatedOrSharedMergeTree() && rg.nextSmallNumber() < 8)
+        if (te->has_engine() && b.isReplicatedOrSharedMergeTree() && (this->plain_table || rg.nextSmallNumber() < 8))
         {
             /// Replicated table params must come first when set
             std::vector<TableEngineParam> temp_params;
@@ -1512,11 +1516,13 @@ bool StatementGenerator::generateEngineDetails(
         {
             options.emplace_back(TReplicated);
         }
-        if (allow_shared_tbl)
+        /// The local probe covers only `SharedMergeTree`. Other shared engines still require cloud features.
+        if (allow_shared_tbl || (b.engine.value == MergeTree && !fc.shared_merge_tree_storage_policy.empty()))
         {
             options.emplace_back(TShared);
         }
-        return (!options.empty() && rg.nextSmallNumber() < 4) ? std::make_optional(rg.pickRandomly(options)) : std::nullopt;
+        return (!options.empty() && rg.nextSmallNumber() < (this->plain_table ? 9 : 4)) ? std::make_optional(rg.pickRandomly(options))
+                                                                                        : std::nullopt;
     };
 
     /// Set what the filename is going to be first
@@ -1953,10 +1959,21 @@ bool StatementGenerator::generateEngineDetails(
         const bool smt_disk = (b.isShared() && fc.set_smt_disk);
         SettingValues * svs = te->has_setting_values() ? te->mutable_setting_values() : nullptr;
 
+        if (b.isSharedMergeTree() && !fc.shared_merge_tree_storage_policy.empty())
+        {
+            /// Replace random storage choices, including ones from hot table settings.
+            const auto is_storage = [](const SetValue & s) { return s.property() == "disk" || s.property() == "storage_policy"; };
+            svs = te->mutable_setting_values();
+            auto * others = svs->mutable_other_values();
+            others->erase(std::remove_if(others->begin(), others->end(), is_storage), others->end());
+            auto * policy = svs->has_set_value() && !is_storage(svs->set_value()) ? svs->add_other_values() : svs->mutable_set_value();
+            policy->set_property("storage_policy");
+            policy->set_value("'" + escapeSQLString(fc.shared_merge_tree_storage_policy) + "'");
+        }
         /// Use Keeper disk when needed
-        if ((b.isMergeTreeFamily() || b.isLogFamily() || smt_disk) && (smt_disk || rg.nextSmallNumber() < 3)
-            && (!fc.storage_policies.empty() || !fc.keeper_disks.empty())
-            && (!svs || (!hasSetting(*svs, "storage_policy") && !hasSetting(*svs, "disk"))))
+        else if ((b.isMergeTreeFamily() || b.isLogFamily() || smt_disk) && (smt_disk || rg.nextSmallNumber() < 3)
+                 && (!fc.storage_policies.empty() || !fc.keeper_disks.empty())
+                 && (!svs || (!hasSetting(*svs, "storage_policy") && !hasSetting(*svs, "disk"))))
         {
             const String pick = (fc.keeper_disks.empty() || rg.nextSmallNumber() < 3) ? "storage_policy" : "disk";
 
@@ -2133,7 +2150,7 @@ void StatementGenerator::addTableColumnInternal(
         {
             generateNextStatistics(rg, cd->mutable_stats());
         }
-        if (rg.nextMediumNumber() < 16)
+        if (!this->plain_table && rg.nextMediumNumber() < 16)
         {
             DefaultModifier * def_value = cd->mutable_defaultv();
             std::uniform_int_distribution<uint32_t> dmod_range(1, static_cast<uint32_t>(DModifier_MAX));
@@ -2988,10 +3005,18 @@ void StatementGenerator::generateNextCreateTable(RandomGenerator & rg, const boo
     const bool prev_enforce_final = this->enforce_final;
     const bool prev_allow_not_deterministic = this->allow_not_deterministic;
 
+    /// The server rejects nearly all tables with random expressions. When `SharedMergeTree` is the target,
+    /// make most tables without them, so that a slow build with a sanitizer gets to inserts, merges and reads.
+    this->plain_table = !fc.shared_merge_tree_storage_policy.empty() && rg.nextSmallNumber() < 8;
     SQLBase::setDeterministic(fc, rg, next);
+    if (this->plain_table)
+    {
+        next.engine.is_deterministic = true;
+        next.random_engine = false;
+    }
     this->allow_not_deterministic = !next.isDeterministic();
     this->enforce_final = next.isDeterministic();
-    next.is_temp = fc.allow_memory_tables && rg.nextMediumNumber() < 11;
+    next.is_temp = !this->plain_table && fc.allow_memory_tables && rg.nextMediumNumber() < 11;
     ct->set_is_temp(next.is_temp);
 
     const auto tableLikeLambda = [&next, &alltables](const SQLTable & t)
@@ -3019,7 +3044,7 @@ void StatementGenerator::generateNextCreateTable(RandomGenerator & rg, const boo
     ct->set_create_opt(
         replace ? (rg.nextBool() ? CreateReplaceOption::CreateOrReplace : CreateReplaceOption::Replace) : CreateReplaceOption::Create);
     next.setName(ct->mutable_est(), false);
-    if (!collectionHas<SQLTable>(tableLikeLambda) || rg.nextSmallNumber() < 9)
+    if (this->plain_table || !collectionHas<SQLTable>(tableLikeLambda) || rg.nextSmallNumber() < 9)
     {
         /// Create table with definition
         TableDef * colsdef = ct->mutable_table_def();
@@ -3054,12 +3079,13 @@ void StatementGenerator::generateNextCreateTable(RandomGenerator & rg, const boo
         uint32_t added_is_deleted = 0;
         const uint32_t to_addcols = rg.randomInt<uint32_t>(1, fc.max_columns) * static_cast<uint32_t>(!is_time_series);
         const uint32_t to_addidxs
-            = rg.randomInt<uint32_t>(1, 3) * static_cast<uint32_t>(next.isMergeTreeFamily() && rg.nextSmallNumber() < 8);
+            = rg.randomInt<uint32_t>(1, 3) * static_cast<uint32_t>(!plain_table && next.isMergeTreeFamily() && rg.nextSmallNumber() < 8);
         const uint32_t to_addprojs
-            = rg.randomInt<uint32_t>(1, 2) * static_cast<uint32_t>(next.isMergeTreeFamily() && rg.nextSmallNumber() < 8);
-        const uint32_t to_addconsts = rg.randomInt<uint32_t>(1, 2) * static_cast<uint32_t>(!is_time_series && rg.nextSmallNumber() < 3);
+            = rg.randomInt<uint32_t>(1, 2) * static_cast<uint32_t>(!plain_table && next.isMergeTreeFamily() && rg.nextSmallNumber() < 8);
+        const uint32_t to_addconsts
+            = rg.randomInt<uint32_t>(1, 2) * static_cast<uint32_t>(!plain_table && !is_time_series && rg.nextSmallNumber() < 3);
         const uint32_t to_addcodecs
-            = rg.randomInt<uint32_t>(1, 3) * static_cast<uint32_t>(next.isMergeTreeFamily() && rg.nextSmallNumber() < 4);
+            = rg.randomInt<uint32_t>(1, 3) * static_cast<uint32_t>(!plain_table && next.isMergeTreeFamily() && rg.nextSmallNumber() < 4);
         const uint32_t to_add_ttl_expr = static_cast<uint32_t>(has_ttl && rg.nextBool());
         const uint32_t to_add_id_cols
             = rg.randomInt<uint32_t>(1, 2) * static_cast<uint32_t>(!is_time_series && !next.isDeterministic() && rg.nextSmallNumber() < 2);
@@ -3143,7 +3169,7 @@ void StatementGenerator::generateNextCreateTable(RandomGenerator & rg, const boo
                  {add_version, [&] { add_column(ndef, ColumnSpecial::VERSION, added_version, true); }},
                  {add_is_deleted, [&] { add_column(ndef, ColumnSpecial::IS_DELETED, added_is_deleted, true); }}});
         }
-        if (rg.nextSmallNumber() < 4)
+        if (!this->plain_table && rg.nextSmallNumber() < 4)
         {
             CreateTableSelect * cts = ct->mutable_as_select_stmt();
 
@@ -3243,6 +3269,7 @@ void StatementGenerator::generateNextCreateTable(RandomGenerator & rg, const boo
         entries.clear();
     }
 
+    this->plain_table = false;
     this->enforce_final = prev_enforce_final;
     this->allow_not_deterministic = prev_allow_not_deterministic;
     if (rg.nextSmallNumber() < 3)

@@ -10,6 +10,11 @@
 #include <string_view>
 
 
+namespace DB
+{
+class Exception;
+}
+
 namespace DB::SharedMergeTree
 {
 
@@ -110,17 +115,37 @@ struct Epoch
     Extensions extensions;
 };
 
+/// A replica of a `Replicated` database. Its server has the tables of the database.
+struct DatabaseReplica
+{
+    /// Of the database in Keeper. Its name can change.
+    String path;
+    String shard;
+    String replica;
+
+    bool operator==(const DatabaseReplica &) const = default;
+};
+
 struct Replica
 {
     String epoch;
     String server;
     String table_uuid;
+    /// Nothing if the table is in another database.
+    std::optional<DatabaseReplica> database_replica;
     Extensions extensions;
 };
 
 struct Active
 {
     String server;
+    Extensions extensions;
+};
+
+/// The lease on cleaning.
+struct Cleaner
+{
+    String epoch;
     Extensions extensions;
 };
 
@@ -169,6 +194,8 @@ struct BlockNumbers
 struct Mutations
 {
     UInt64 next = 0;
+    /// The metadata version of the last `ALTER` that had a mutation. Missing before the first one, never removed or lowered after it.
+    std::optional<Int32> altered{};
     Extensions extensions;
 };
 
@@ -187,9 +214,24 @@ struct Cleaning
     Extensions extensions;
 };
 
+/// The last round of cleaning. Only for people and metrics: no decision depends on it.
+struct LastCleaning
+{
+    static constexpr size_t max_error_size = 1000;
+
+    /// The end of the last round without an error. Nothing if there was none yet.
+    std::optional<Int64> finished;
+    String replica;
+    std::optional<String> error;
+    Extensions extensions;
+};
+
 /// The record type is determined by the Keeper path or object key. Both directions
 /// enforce the same constraints, including on records supplied by a local writer.
 template <typename T> T parseRecord(std::string_view text);
 template <typename T> String serializeRecord(const T & record);
+
+/// Whether `parseRecord` throws such an exception for content that it does not accept.
+bool isDamagedRecord(const Exception & e);
 
 }

@@ -106,8 +106,11 @@ String Macros::expand(const String & s,
         String macro_name = s.substr(begin, end - begin);
         auto it = macros.find(macro_name);
 
+        const bool prefer_given = info.prefer_given_shard_and_replica
+            && ((info.shard && macro_name == "shard") || (info.replica && macro_name == "replica"));
+
         /// Prefer explicit macros over implicit.
-        if (it != macros.end() && !info.expand_special_macros_only)
+        if (it != macros.end() && !info.expand_special_macros_only && !prefer_given)
         {
             res += it->second;
             info.expanded_other = true;

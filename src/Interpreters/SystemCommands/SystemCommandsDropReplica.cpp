@@ -2,6 +2,7 @@
 #include <Interpreters/SystemCommands/SystemCommandsDropReplica.h>
 
 #include <Access/ContextAccess.h>
+#include <Core/ServerSettings.h>
 #include <Core/Settings.h>
 #include <Core/UUID.h>
 #include <Databases/DDLDependencyVisitor.h>
@@ -26,7 +27,10 @@
 #include <Storages/StorageSharedMergeTree.h>
 #include <base/pathToString.h>
 #include <base/scope_guard.h>
+#include <Common/Hex.h>
 #include <Common/Macros.h>
+#include <Common/MapWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperPathUtils.h>
@@ -51,6 +55,11 @@ namespace Setting
     extern const SettingsSetOperationMode except_default_mode;
     extern const SettingsSetOperationMode intersect_default_mode;
     extern const SettingsSetOperationMode union_default_mode;
+}
+
+namespace ServerSetting
+{
+    extern const ServerSettingsString shared_merge_tree_root_path;
 }
 
 namespace ErrorCodes
@@ -108,8 +117,43 @@ public:
     void dropDatabaseReplica(ASTSystemQuery & query);
 
 private:
-    bool dropStorageReplica(const String & query_replica, const StoragePtr & storage);
-    void dropStorageReplicasFromDatabase(const String & query_replica, DatabasePtr database);
+    /// Before a replica of a `SharedMergeTree` table is dropped, it can be necessary to observe it for longer than the timeout of its
+    /// session. For many tables this happens at the same time: all of them are looked at first, and dropped after that.
+    struct ObservedReplica
+    {
+        std::shared_ptr<StorageSharedMergeTree> table;
+        SharedMergeTreeSession::MemberObservation observed;
+    };
+    using ObservedReplicas = VectorWithMemoryTracking<ObservedReplica>;
+
+    /// Replicas of `SharedMergeTree` tables are only added to `observed_replicas`, or skipped if it is null.
+    bool dropStorageReplica(const String & query_replica, const StoragePtr & storage, ObservedReplicas * observed_replicas);
+    void dropStorageReplicasFromDatabase(const String & query_replica, DatabasePtr database, ObservedReplicas * observed_replicas);
+    void dropObservedReplicas(const String & query_replica, ObservedReplicas observed_replicas);
+
+    /// A replica of a `SharedMergeTree` table that is known only by its path. The table is never created for this: that would join it,
+    /// and to drop it again could delete the data, which is not on the server that is gone.
+    struct ReplicaByPath
+    {
+        String table_name;
+        String replica;
+        SharedMergeTreeSession::Location location;
+        SharedMergeTreeSession::MemberObservation observed;
+        bool exists = false;
+        /// Throws if the server of the replica has come back. Ends the wait early, and is the only check if the database is in another
+        /// Keeper cluster than the table. Otherwise the request that removes the name checks the same.
+        std::function<void()> check_inactive = {};
+    };
+    using ReplicasByPath = VectorWithMemoryTracking<ReplicaByPath>;
+
+    ReplicaByPath makeReplicaByPath(const String & table_name, const String & zookeeper_name, const String & table_path, const String & replica);
+    /// Takes the tables of a `Replicated` database from its metadata in Keeper, so it also finds the ones of another shard.
+    void observeReplicasOfDatabase(
+        const String & zookeeper_name, const String & zookeeper_path, const String & full_replica_name, ReplicasByPath & replicas);
+    void dropReplicasByPath(ReplicasByPath replicas);
+
+    /// Definitions by the names of the tables. Empty if there is no such database.
+    static MapWithMemoryTracking<String, String> readTableDefinitions(zkutil::ZooKeeper & zookeeper, const String & zookeeper_path);
     DatabasePtr
     restoreDatabaseFromKeeperPath(const String & zookeeper_name, const String & zookeeper_path, const String & full_replica_name, const String & restoring_database_name);
     std::optional<String> getDetachedDatabaseFromKeeperPath(const ASTSystemQuery & query_);
@@ -128,14 +172,18 @@ void DropReplicaCommands::dropReplica(ASTSystemQuery & query)
         getContext()->checkAccess(AccessType::SYSTEM_DROP_REPLICA, table_id);
         StoragePtr table = DatabaseCatalog::instance().getTable(table_id, getContext());
 
-        if (!dropStorageReplica(query.replica, table))
+        ObservedReplicas observed_replicas;
+        if (!dropStorageReplica(query.replica, table, &observed_replicas))
             throw Exception(ErrorCodes::BAD_ARGUMENTS, table_is_not_replicated.data(), table_id.getNameForLogs());
+        dropObservedReplicas(query.replica, std::move(observed_replicas));
     }
     else if (query.database)
     {
         getContext()->checkAccess(AccessType::SYSTEM_DROP_REPLICA, query.getDatabase());
         DatabasePtr database = DatabaseCatalog::instance().getDatabase(query.getDatabase());
-        dropStorageReplicasFromDatabase(query.replica, database);
+        ObservedReplicas observed_replicas;
+        dropStorageReplicasFromDatabase(query.replica, database, &observed_replicas);
+        dropObservedReplicas(query.replica, std::move(observed_replicas));
         LOG_TRACE(log, "Dropped replica {} from database {}", query.replica, backQuoteIfNeed(database->getDatabaseName()));
     }
     else if (query.is_drop_whole_replica)
@@ -147,12 +195,11 @@ void DropReplicaCommands::dropReplica(ASTSystemQuery & query)
         checkAccessForDropWholeReplica(getContext(), target_databases, "SYSTEM DROP REPLICA");
 
         /// If we are here, then the user has the necessary access to drop the replica, continue with the operation.
+        ObservedReplicas observed_replicas;
         for (auto & elem : databases)
-        {
-            DatabasePtr & database = elem.second;
-            dropStorageReplicasFromDatabase(query.replica, database);
-            LOG_TRACE(log, "Dropped replica {} from database {}", query.replica, backQuoteIfNeed(database->getDatabaseName()));
-        }
+            dropStorageReplicasFromDatabase(query.replica, elem.second, &observed_replicas);
+        dropObservedReplicas(query.replica, std::move(observed_replicas));
+        LOG_TRACE(log, "Dropped replica {} from {} databases", query.replica, databases.size());
     }
     else if (query.replica_zk_path.empty())
     {
@@ -210,6 +257,12 @@ void DropReplicaCommands::dropReplica(ASTSystemQuery & query)
                     local_replica_name = storage_replicated->getReplicaName();
                     local_zookeeper_name = storage_replicated->getZooKeeperName();
                 }
+                else if (auto shared = castStorage<StorageSharedMergeTree>(table, DeferredTable::Skip))
+                {
+                    local_zookeeper_path = shared->getZooKeeperInfo().path;
+                    local_replica_name = shared->getZooKeeperInfo().replica_name;
+                    local_zookeeper_name = shared->getZooKeeperInfo().zookeeper_name;
+                }
                 else
                 {
                     continue;
@@ -237,6 +290,16 @@ void DropReplicaCommands::dropReplica(ASTSystemQuery & query)
 
         auto zookeeper = getContext()->getDefaultOrAuxiliaryZooKeeper(query.zk_name);
 
+        /// Only `SharedMergeTree` has this node.
+        if (zookeeper->exists(query.replica_zk_path + "/format"))
+        {
+            ReplicasByPath replicas;
+            auto & replica = replicas.emplace_back(makeReplicaByPath(query.replica_zk_path, query.zk_name, query.replica_zk_path, query.replica));
+            replica.exists = SharedMergeTreeSession::observeMember(replica.location, replica.replica, replica.observed, log).has_value();
+            dropReplicasByPath(std::move(replicas));
+            return;
+        }
+
         bool looks_like_table_path = zookeeper->exists(query.replica_zk_path + "/replicas") ||
                                      zookeeper->exists(query.replica_zk_path + "/dropped");
         if (!looks_like_table_path)
@@ -254,13 +317,17 @@ void DropReplicaCommands::dropReplica(ASTSystemQuery & query)
     }
 }
 
-bool DropReplicaCommands::dropStorageReplica(const String & query_replica, const StoragePtr & storage)
+bool DropReplicaCommands::dropStorageReplica(const String & query_replica, const StoragePtr & storage, ObservedReplicas * observed_replicas)
 {
     /// Dropping a replica from Keeper is what the command asks for, so loading the table is warranted.
     if (auto shared = castStorage<StorageSharedMergeTree>(storage, DeferredTable::Load))
     {
-        const bool dropped = shared->dropReplica(query_replica, getContext()->getProcessListElementSafe());
-        LOG_TRACE(log, "Replica {} of {} {}", query_replica, storage->getStorageID().getNameForLogs(), dropped ? "was dropped" : "does not exist");
+        if (!observed_replicas)
+            return true;
+        if (auto observed = shared->observeReplica(query_replica, getContext()->getProcessListElementSafe()))
+            observed_replicas->push_back({shared, std::move(*observed)});
+        else
+            LOG_TRACE(log, "Replica {} of {} does not exist", query_replica, storage->getStorageID().getNameForLogs());
         return true;
     }
 
@@ -282,12 +349,174 @@ bool DropReplicaCommands::dropStorageReplica(const String & query_replica, const
     return true;
 }
 
-void DropReplicaCommands::dropStorageReplicasFromDatabase(const String & query_replica, DatabasePtr database)
+void DropReplicaCommands::dropStorageReplicasFromDatabase(
+    const String & query_replica, DatabasePtr database, ObservedReplicas * observed_replicas)
 {
     for (auto iterator = database->getTablesIterator(getContext()); iterator->isValid(); iterator->next())
-        dropStorageReplica(query_replica, iterator->table());
+        dropStorageReplica(query_replica, iterator->table(), observed_replicas);
+}
 
-    LOG_TRACE(log, "Dropped storage replica from {} of database {}", query_replica, backQuoteIfNeed(database->getDatabaseName()));
+void DropReplicaCommands::dropObservedReplicas(const String & query_replica, ObservedReplicas observed_replicas)
+{
+    for (auto & [table, observed] : observed_replicas)
+    {
+        const bool dropped = table->dropReplica(query_replica, observed, getContext()->getProcessListElementSafe());
+        LOG_TRACE(log, "Replica {} of {} {}", query_replica, table->getStorageID().getNameForLogs(), dropped ? "was dropped" : "does not exist any more");
+    }
+}
+
+DropReplicaCommands::ReplicaByPath DropReplicaCommands::makeReplicaByPath(
+    const String & table_name, const String & zookeeper_name, const String & table_path, const String & replica)
+{
+    ReplicaByPath result;
+    result.table_name = table_name;
+    result.replica = replica;
+    result.location = {.table_path = table_path, .root = getContext()->getServerSettings()[ServerSetting::shared_merge_tree_root_path]};
+    result.observed.keeper = getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_name);
+    return result;
+}
+
+void DropReplicaCommands::observeReplicasOfDatabase(
+    const String & zookeeper_name, const String & zookeeper_path, const String & full_replica_name, ReplicasByPath & replicas)
+{
+    auto zookeeper = getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_name);
+
+    VectorWithMemoryTracking<std::pair<String, ASTPtr>> tables;
+    for (const auto & [table_name, definition] : readTableDefinitions(*zookeeper, zookeeper_path))
+    {
+        auto ast = DatabaseReplicated::parseQueryFromMetadataInZooKeeper(
+            getContext(), /*database_name_=*/ "", zookeeper_path, /*node_name=*/ table_name, definition);
+        const auto & create = ast->as<const ASTCreateQuery &>();
+
+        /// The table inside a materialized view has a definition of its own.
+        if (create.isView() || !create.storage || !create.storage->engine)
+            continue;
+        const auto & engine_name = create.storage->engine->name;
+        if (engine_name.starts_with("Shared") && engine_name.ends_with("MergeTree"))
+            tables.emplace_back(table_name, std::move(ast));
+    }
+    if (tables.empty())
+        return;
+
+    const auto separator = full_replica_name.find('|');
+    if (separator == String::npos)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "Cannot find the replica {} of the table {}, because its path can contain the shard. Add FROM SHARD to the query",
+            full_replica_name, tables.front().first);
+    const SharedMergeTree::DatabaseReplica database_replica{
+        .path = zookeeper_path, .shard = full_replica_name.substr(0, separator), .replica = full_replica_name.substr(separator + 1)};
+    const TableZnodeInfo::ReplicaMacros macros{.shard = database_replica.shard, .replica = database_replica.replica};
+
+    /// The server can be alive although a table is detached there and does not use its name now.
+    const String active_path = zkutil::joinZooKeeperPath(zookeeper_path, "replicas", full_replica_name) + "/active";
+    auto check_inactive = [=]
+    {
+        if (zookeeper->exists(active_path))
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Replica {} is active, cannot drop it (database path: {})", full_replica_name, zookeeper_path);
+    };
+    check_inactive();
+
+    for (const auto & [table_name, ast] : tables)
+    {
+        auto & create = ast->as<ASTCreateQuery &>();
+        create.attach = true;
+        const auto znode_info = extractZnodeInfoFromReplicatedTableDef(
+            create, StorageID{"", table_name, create.uuid}, LoadingStrictnessLevel::ATTACH, getContext(), macros);
+
+        /// The path can contain the shard. But the name can come from a macro in the config of the server that is gone, so it is not
+        /// the one in `znode_info`.
+        auto table = makeReplicaByPath(table_name, znode_info->zookeeper_name, znode_info->path, /*replica=*/ {});
+        table.check_inactive = check_inactive;
+        table.observed.database_replica = database_replica;
+        if (znode_info->zookeeper_name == zookeeper_name)
+            table.observed.must_not_exist = active_path;
+
+        bool found = false;
+        for (const auto & name : SharedMergeTreeSession::findMembers(table.location, table.observed))
+        {
+            if (auto query_status = getContext()->getProcessListElementSafe())
+                query_status->checkTimeLimit();
+            auto replica = table;
+            replica.replica = name;
+            replica.exists = SharedMergeTreeSession::observeMember(replica.location, name, replica.observed, log).has_value();
+            if (!replica.exists)
+                continue;
+            /// A macro that has another value on that server can lead to the path of another table.
+            if (replica.observed.table_uuid != getHexUIntLowercase(create.uuid.toUnderType()))
+            {
+                LOG_WARNING(log, "The replica {} at {} does not belong to the table {}, but to one with the UUID {}, so it stays. "
+                    "If this is an old table that was at the same path, check the path and remove the replica with SYSTEM DROP REPLICA ... FROM ZKPATH",
+                    name, znode_info->path, table_name, replica.observed.table_uuid);
+                continue;
+            }
+            found = true;
+            replicas.push_back(std::move(replica));
+        }
+        if (!found)
+        {
+            LOG_WARNING(log, "The replica {} of the database at {} has no name in the table {} at {}. If its server had another value for a "
+                "macro in the path, remove the name with SYSTEM DROP REPLICA ... FROM ZKPATH",
+                full_replica_name, zookeeper_path, table_name, znode_info->path);
+            replicas.push_back(std::move(table));
+        }
+    }
+}
+
+void DropReplicaCommands::dropReplicasByPath(ReplicasByPath replicas)
+{
+    Strings not_found;
+    Strings without_replicas;
+    for (auto & [table_name, replica, location, observed, exists, check_inactive] : replicas)
+    {
+        /// Called before each look at the replica, so also before the last one.
+        auto check = [&]
+        {
+            if (auto query_status = getContext()->getProcessListElementSafe())
+                query_status->checkTimeLimit();
+            if (check_inactive)
+                check_inactive();
+        };
+        const bool dropped = exists && SharedMergeTreeSession::removeMember(location, replica, observed, check, log);
+
+        const auto description = fmt::format("{} (replica {} at {})", table_name, replica, location.table_path);
+        if (dropped)
+            LOG_INFO(log, "Dropped the replica of the table {}", description);
+        else if (!replica.empty())
+            not_found.push_back(description);
+        if (observed.table && observed.table->hasNoMembers(*observed.keeper))
+            without_replicas.push_back(fmt::format("{} (at {})", table_name, location.table_path));
+    }
+
+    if (!not_found.empty())
+        LOG_WARNING(log, "The replica does not exist in these tables: {}", fmt::join(not_found, ", "));
+    if (!without_replicas.empty())
+        LOG_WARNING(log, "These tables have no replica any more, but keep their data. To delete it, create the table again at the same path and drop it: {}",
+            fmt::join(without_replicas, ", "));
+}
+
+MapWithMemoryTracking<String, String> DropReplicaCommands::readTableDefinitions(zkutil::ZooKeeper & zookeeper, const String & zookeeper_path)
+{
+    const String metadata_path = zookeeper_path + "/metadata";
+    Strings escaped_table_names;
+    if (zookeeper.tryGetChildren(metadata_path, escaped_table_names) == Coordination::Error::ZNONODE)
+        return {};
+
+    std::vector<String> paths_to_fetch;
+    paths_to_fetch.reserve(escaped_table_names.size());
+    for (const auto & table : escaped_table_names)
+        paths_to_fetch.push_back(metadata_path + "/" + table);
+
+    auto table_metadata = zookeeper.tryGet(paths_to_fetch);
+    MapWithMemoryTracking<String, String> definitions;
+    for (size_t i = 0; i < escaped_table_names.size(); ++i)
+    {
+        auto & res = table_metadata[i];
+        if (res.error != Coordination::Error::ZOK)
+            throw zkutil::KeeperException::fromPath(res.error, metadata_path);
+
+        definitions.emplace(unescapeForFileName(escaped_table_names[i]), std::move(res.data));
+    }
+    return definitions;
 }
 
 DatabasePtr DropReplicaCommands::restoreDatabaseFromKeeperPath(
@@ -307,25 +536,7 @@ DatabasePtr DropReplicaCommands::restoreDatabaseFromKeeperPath(
     if (!zookeeper->exists(replica_path))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Database replica keeper path does not exists: '{}", replica_path);
 
-    Strings escaped_table_names;
-    escaped_table_names = zookeeper->getChildren(zookeeper_path + "/metadata");
-
-    std::vector<String> paths_to_fetch;
-    paths_to_fetch.reserve(escaped_table_names.size());
-
-    for (const auto & table : escaped_table_names)
-        paths_to_fetch.push_back(zookeeper_path + "/metadata/" + table);
-
-    auto table_metadata = zookeeper->tryGet(paths_to_fetch);
-    std::map<String, String> table_name_to_metadata;
-    for (size_t i = 0; i < escaped_table_names.size(); ++i)
-    {
-        auto & res = table_metadata[i];
-        if (res.error != Coordination::Error::ZOK)
-            throw zkutil::KeeperException::fromPath(res.error, zkutil::joinZooKeeperPath(zookeeper_path, "metadata"));
-
-        table_name_to_metadata.emplace(unescapeForFileName(escaped_table_names[i]), std::move(res.data));
-    }
+    const auto table_name_to_metadata = readTableDefinitions(*zookeeper, zookeeper_path);
     String create_query = fmt::format("CREATE DATABASE `{}` ENGINE=Atomic", restoring_database_name);
 
     auto create_ctx = Context::createCopy(Context::getGlobalContextInstance());
@@ -593,7 +804,12 @@ void DropReplicaCommands::dropDatabaseReplica(ASTSystemQuery & query)
         {
             check_not_local_replica(replicated, full_replica_name, query_replica_zk_path, query.zk_name);
             if (query.with_tables)
-                dropStorageReplicasFromDatabase(query.replica, database);
+            {
+                ReplicasByPath replicas;
+                observeReplicasOfDatabase(replicated->getZooKeeperName(), replicated->getZooKeeperPath(), full_replica_name, replicas);
+                dropStorageReplicasFromDatabase(query.replica, database, /*observed_replicas=*/ nullptr);
+                dropReplicasByPath(std::move(replicas));
+            }
             DatabaseReplicated::dropReplica(
                 replicated, replicated->getZooKeeperName(), replicated->getZooKeeperPath(), query.shard, query.replica, /*throw_if_noop*/ true);
         }
@@ -614,6 +830,23 @@ void DropReplicaCommands::dropDatabaseReplica(ASTSystemQuery & query)
         checkAccessForDropWholeReplica(getContext(), target_databases, "SYSTEM DROP DATABASE REPLICA");
 
         /// If we are here, then the user has the necessary access to drop the replica, continue with the operation.
+        ReplicasByPath replicas;
+        for (auto & elem : databases)
+        {
+            auto * replicated = dynamic_cast<DatabaseReplicated *>(elem.second.get());
+            if (!replicated)
+                continue;
+
+            check_not_local_replica(replicated, full_replica_name, query_replica_zk_path, query.zk_name);
+            if (query.with_tables)
+                observeReplicasOfDatabase(replicated->getZooKeeperName(), replicated->getZooKeeperPath(), full_replica_name, replicas);
+        }
+        if (query.with_tables)
+            for (auto & elem : databases)
+                if (dynamic_cast<DatabaseReplicated *>(elem.second.get()))
+                    dropStorageReplicasFromDatabase(query.replica, elem.second, /*observed_replicas=*/ nullptr);
+        dropReplicasByPath(std::move(replicas));
+
         for (auto & elem : databases)
         {
             DatabasePtr & database = elem.second;
@@ -621,9 +854,6 @@ void DropReplicaCommands::dropDatabaseReplica(ASTSystemQuery & query)
             if (!replicated)
                 continue;
 
-            check_not_local_replica(replicated, full_replica_name, query_replica_zk_path, query.zk_name);
-            if (query.with_tables)
-                dropStorageReplicasFromDatabase(query.replica, database);
             DatabaseReplicated::dropReplica(
                 replicated, replicated->getZooKeeperName(), replicated->getZooKeeperPath(), query.shard, query.replica, /*throw_if_noop*/ false);
             LOG_TRACE(log, "Dropped replica {} of Replicated database {}", query.replica, backQuoteIfNeed(database->getDatabaseName()));
@@ -653,6 +883,9 @@ void DropReplicaCommands::dropDatabaseReplica(ASTSystemQuery & query)
                     "If you want to drop replica of this database, reattach it with `ATTACH DATABASE`, then drop it with `DROP DATABASE`",
                     *detached_database_name);
 
+            ReplicasByPath replicas;
+            observeReplicasOfDatabase(query.zk_name, query.replica_zk_path, full_replica_name, replicas);
+
             String restoring_database_name = RESTORING_DATABASE_NAME_FOR_TABLE_DROPPING_PREFIX + getRandomASCIIString(32);
             SCOPE_EXIT({
                 auto drop_ctx = Context::createCopy(Context::getGlobalContextInstance());
@@ -668,9 +901,10 @@ void DropReplicaCommands::dropDatabaseReplica(ASTSystemQuery & query)
                 /*restoring_database_name=*/restoring_database_name);
             if (database)
             {
-                dropStorageReplicasFromDatabase(query.replica, database);
+                dropStorageReplicasFromDatabase(query.replica, database, /*observed_replicas=*/ nullptr);
                 database.reset();
             }
+            dropReplicasByPath(std::move(replicas));
         }
 
         DatabaseReplicated::dropReplica(nullptr, query.zk_name, query.replica_zk_path, query.shard, query.replica, /*throw_if_noop*/ true);

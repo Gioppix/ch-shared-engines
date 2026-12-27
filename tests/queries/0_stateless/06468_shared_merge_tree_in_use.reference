@@ -1,0 +1,12 @@
+-- a query on r1 reads the sources of the merge
+r1	0	2
+r1	1	1
+r2	1	1
+-- the next merge has nothing to do with the query
+r1	0	2
+r1	1	1
+r2	1	1
+-- the query has ended
+r1	1	1
+r2	1	1
+300	44850

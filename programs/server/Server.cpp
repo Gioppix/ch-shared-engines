@@ -120,6 +120,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ColumnsCache.h>
 #include <Common/IMemoryReleasableCache.h>
+#include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/System/attachSystemTables.h>
 #include <Storages/System/attachInformationSchemaTables.h>
 #include <Storages/Cache/registerRemoteFileMetadatas.h>
@@ -491,6 +492,8 @@ namespace ServerSetting
     extern const ServerSettingsNonZeroUInt64 max_prefixes_deserialization_thread_pool_size;
     extern const ServerSettingsUInt64 max_prefixes_deserialization_thread_pool_free_size;
     extern const ServerSettingsUInt64 prefixes_deserialization_thread_pool_thread_pool_queue_size;
+    extern const ServerSettingsNonZeroUInt64 max_primary_index_loading_thread_pool_size;
+    extern const ServerSettingsUInt64 max_primary_index_loading_thread_pool_free_size;
     extern const ServerSettingsUInt64 max_format_parsing_thread_pool_size;
     extern const ServerSettingsUInt64 max_format_parsing_thread_pool_free_size;
     extern const ServerSettingsUInt64 format_parsing_thread_pool_queue_size;
@@ -511,6 +514,7 @@ namespace ServerSetting
     extern const ServerSettingsFloat max_os_cpu_wait_time_ratio_to_drop_connection;
     extern const ServerSettingsBool skip_binary_checksum_checks;
     extern const ServerSettingsBool abort_on_logical_error;
+    extern const ServerSettingsBool shared_merge_tree_delete_objects;
     extern const ServerSettingsBool collect_connection_metrics;
     extern const ServerSettingsUInt64 jemalloc_flush_profile_interval_bytes;
     extern const ServerSettingsUInt64 jemalloc_merge_tree_arenas;
@@ -1912,6 +1916,11 @@ try
         server_settings[ServerSetting::max_prefixes_deserialization_thread_pool_free_size],
         server_settings[ServerSetting::prefixes_deserialization_thread_pool_thread_pool_queue_size]);
 
+    getMergeTreePrimaryIndexLoadingThreadPool().initialize(
+        server_settings[ServerSetting::max_primary_index_loading_thread_pool_size],
+        server_settings[ServerSetting::max_primary_index_loading_thread_pool_free_size],
+        /*queue_size=*/ 0); /// Unlimited, see `PartsReadAhead`. Each query schedules only a window of parts.
+
     getFormatParsingThreadPool().initialize(
         server_settings[ServerSetting::max_format_parsing_thread_pool_size],
         server_settings[ServerSetting::max_format_parsing_thread_pool_free_size],
@@ -2906,6 +2915,7 @@ try
                 new_server_settings[ServerSetting::reader_executor_memory_pressure_critical_level_pct]);
 
             DB::abort_on_logical_error.store(new_server_settings[ServerSetting::abort_on_logical_error], std::memory_order_relaxed);
+            SharedMergeTree::setObjectDeletionEnabled(new_server_settings[ServerSetting::shared_merge_tree_delete_objects]);
 
             ConnectionRegistry::instance().setEnabled(new_server_settings[ServerSetting::collect_connection_metrics]);
 
@@ -3196,6 +3206,11 @@ try
                 new_server_settings[ServerSetting::max_prefixes_deserialization_thread_pool_size],
                 new_server_settings[ServerSetting::max_prefixes_deserialization_thread_pool_free_size],
                 new_server_settings[ServerSetting::prefixes_deserialization_thread_pool_thread_pool_queue_size]);
+
+            getMergeTreePrimaryIndexLoadingThreadPool().reloadConfiguration(
+                new_server_settings[ServerSetting::max_primary_index_loading_thread_pool_size],
+                new_server_settings[ServerSetting::max_primary_index_loading_thread_pool_free_size],
+                /*queue_size=*/ 0);
 
             getFormatParsingThreadPool().reloadConfiguration(
                 new_server_settings[ServerSetting::max_format_parsing_thread_pool_size],

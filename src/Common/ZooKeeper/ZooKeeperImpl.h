@@ -143,6 +143,7 @@ public:
 
     /// Useful to check owner of ephemeral node.
     int64_t getSessionID() const override { return session_id; }
+    std::optional<Int64> getNegotiatedSessionTimeoutMS() const override { return args.session_timeout_ms; }
 
     WatchesSnapshot getWatchesSnapshot() const;
 

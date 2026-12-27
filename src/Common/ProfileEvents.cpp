@@ -1372,6 +1372,7 @@ The server successfully detected this situation and will download merged part fr
     M(BlobCopierThreadReplicateBlobsErrors, "Number of blobs replication errors occurred during BlobCopier execution", ValueType::Number) \
     M(BlobCopierThreadRecordBlobsErrors, "Number of blobs recording errors occurred during BlobCopier execution", ValueType::Number) \
     \
+    M(SharedMergeTreeSessionsEndedByFence, "Number of Keeper sessions that the server has ended, because it could not remove the node of a commit or of a merge job. Such a node would hold up merges for as long as the session lives. All tables of the server on this Keeper have to connect again.", ValueType::Number) \
     M(SharedMergeTreeMetadataCacheHintLoadedFromCache, "Number of times metadata cache hint was found without going to Keeper", ValueType::Number) \
     \
     M(KafkaRebalanceRevocations, "Number of partition revocations (the first stage of consumer group rebalance)", ValueType::Number) \
@@ -1784,6 +1785,7 @@ The server successfully detected this situation and will download merged part fr
     M(StreamingExchangeConnectionWaitMicroseconds, "Time a streaming exchange sink waited for the receiving task to connect.", ValueType::Microseconds) \
     M(StreamingExchangeEarlyCloses, "How many times a streaming exchange source told its sender to stop before the stream was read to the end, for example because a LIMIT was satisfied. A sender that was already gone is not counted.", ValueType::Number) \
     \
+    M(SharedMergeTreeSmallFilesLeftOutOfLongLog, "Number of new parts whose small files were not written to the log in ClickHouse Keeper, because it had more than 10,000 entries. This happens if a replica is far behind or was lost. The other replicas then need a request to object storage to open each new part.", ValueType::Number) \
     M(SharedMergeTreeVirtualPartsUpdates, "Virtual parts update count", ValueType::Number) \
     M(SharedMergeTreeVirtualPartsUpdatesByLeader, "Virtual parts updates by leader", ValueType::Number) \
     M(SharedMergeTreeVirtualPartsUpdateMicroseconds, "Virtual parts update microseconds", ValueType::Microseconds) \

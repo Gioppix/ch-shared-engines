@@ -130,7 +130,7 @@ bool SharedMergeTreeKeeperBackoff::Request::run(const std::function<bool()> & se
     }
     catch (const Coordination::Exception & e)
     {
-        owner->reportIfRefused(write, e.code, Clock::now());
+        owner->reportIfRefused(write, e.code);
         throw;
     }
 }

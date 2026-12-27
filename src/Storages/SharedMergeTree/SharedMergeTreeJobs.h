@@ -3,8 +3,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 
 #include <memory>
-#include <optional>
-
 
 namespace DB
 {
@@ -66,10 +64,9 @@ public:
     /// counts as absent, because its inputs would look free.
     VectorWithMemoryTracking<PartitionState> read(zkutil::ZooKeeper & keeper, const Strings & partitions) const;
 
-    /// Why this job must not be written to the partition, or nothing. The inputs are exactly the parts that the commit
-    /// removes, in the order of their blocks, and the target is the part that it adds.
-    static std::optional<String> findMistake(const SharedMergeTree::Job & job, const String & partition);
-
+    /// The inputs of the job are exactly the parts that the commit removes, in the order of their blocks, and the target is the part
+    /// that it adds.
+    ///
     /// Returns nullptr if another job was assigned in the partition after `state` was read. After an exception
     /// nothing stays assigned: the node is removed by its name, or its session ends.
     ///

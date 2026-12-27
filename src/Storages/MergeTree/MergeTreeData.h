@@ -1616,9 +1616,6 @@ public:
     /// Has additional constraint in replicated version
     virtual bool canUseAdaptiveGranularity() const;
 
-    /// If false, all new parts are written into one archive, regardless of their size and the settings.
-    virtual bool canUseFullPartStorage() const { return true; }
-
     /// Get constant pointer to storage settings.
     /// Copy this pointer into your scope and you will get consistent settings.
     /// When `settings_changes` is provided, apply the overrides on top of the table settings.
@@ -1629,6 +1626,9 @@ public:
     /// Whether the per-part metadata version is stored in the engine's metadata storage instead of
     /// the on-disk `metadata_version.txt` file. When true, the file is not written for new parts.
     virtual bool storesMetadataVersionInPartAttributes() const { return false; }
+
+    /// Whether the parts store the times of the last TTL merges, see the setting `persist_ttl_merge_times`.
+    virtual bool persistsTTLMergeTimes(const MergeTreeSettings & settings) const;
 
     String getRelativeDataPath() const { return relative_data_path; }
 

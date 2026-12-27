@@ -3,6 +3,8 @@
 # no-fasttest: needs S3
 # no-parallel: failpoints
 
+# The client also prints log messages of the server, and one of them can name another error than the statement.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
@@ -20,20 +22,23 @@ trap disable_failpoints EXIT
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
 
+# Without deduplication. The entry of the log that is put back by hand is newer than the next one, and the audit compares the tokens
+# with the order of the entries.
 function sql()
 {
-    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --deduplicate_insert disable -q "$1" 2>&1
 }
 
 function expect()
 {
     local error=$1 output
     output=$(sql "$2")
-    grep -o "($error)" <<< "$output" | head -n 1 | grep . || echo "expected $error, got: $output"
+    grep -oE "\([A-Z_]{4,}\)" <<< "$output" | tail -n 1 | grep -xF "($error)" || echo "expected $error, got: $output"
 }
 
 for replica in 1 2; do
-    sql "CREATE TABLE r$replica (k UInt64) ENGINE = SharedMergeTree('$path', '$replica') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    # The cleaner must not remove entries of the log that the test looks at.
+    sql "CREATE TABLE r$replica (k UInt64) ENGINE = SharedMergeTree('$path', '$replica') ORDER BY k SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
 sql "INSERT INTO r1 VALUES (1)"
 sql "SYSTEM SYNC REPLICA r2"

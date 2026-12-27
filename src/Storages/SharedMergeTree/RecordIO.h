@@ -16,7 +16,6 @@
 namespace DB::ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
-    extern const int CANNOT_PARSE_ESCAPE_SEQUENCE;
     extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
     extern const int UNKNOWN_FORMAT_VERSION;
@@ -106,7 +105,8 @@ class Reader
 public:
     static int userInputError() { return ErrorCodes::CORRUPTED_DATA; }
 
-    enum class Kind { Record, Log, Nested, Manifest };
+    /// With `Payload`, an empty line ends the lines, and raw bytes follow.
+    enum class Kind { Record, Log, Segment, Nested, Payload };
     explicit Reader(std::string_view text, Kind kind = Kind::Record);
 
     void field(std::string_view key, auto &... values)
@@ -241,11 +241,28 @@ public:
     WriteBuffer & out;
 };
 
+/// For objects whose last lines are repeated ones: without a last line of its own, a cut object would be a valid shorter one.
+/// It has no colon, so no other line looks like it. The codec asks for it with `has_end_mark`.
+constexpr std::string_view end_mark = "end\n";
+
+template <typename Visitor>
+concept HasEndMark = requires { std::remove_cvref_t<Visitor>::has_end_mark; };
+
 template <typename T>
 T read(std::string_view text, auto visit, Reader::Kind kind = Reader::Kind::Record)
 {
+    bool is_complete = true;
+    if constexpr (HasEndMark<decltype(visit)>)
+    {
+        is_complete = text.ends_with("\nend\n");
+        if (is_complete)
+            text.remove_suffix(end_mark.size());
+    }
+
     T result;
+    /// It checks the version first, because another version can end in another way.
     Reader reader(text, kind);
+    require(is_complete, "end");
     visit(reader, result);
     reader.finish(result.extensions);
     return result;
@@ -264,8 +281,7 @@ String serialize(auto write)
     }
     catch (const Exception & e)
     {
-        if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION
-            && e.code() != ErrorCodes::CANNOT_PARSE_ESCAPE_SEQUENCE)
+        if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION)
             throw;
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot serialize {}: {}", demangle(typeid(T).name()), e.message());
     }
@@ -277,6 +293,8 @@ inline void write(WriteBuffer & out, const auto & record, auto visit)
     Writer writer(out);
     visit(writer, record);
     writer.finish(record.extensions);
+    if constexpr (HasEndMark<decltype(visit)>)
+        out << end_mark;
 }
 
 }
