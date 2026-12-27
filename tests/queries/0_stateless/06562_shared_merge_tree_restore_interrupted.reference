@@ -1,0 +1,16 @@
+BACKUP_CREATED
+-- the table is altered before the commit
+(METADATA_MISMATCH)
+altered	0	0	0
+RESTORED
+altered	10	45	2
+-- the query is killed before the commit
+(QUERY_WAS_CANCELLED)
+killed	0	0	0
+RESTORED
+killed	10	45	2
+-- more parts than one commit can add
+BACKUP_CREATED
+RESTORED
+many_restored	1001	500500	1001
+2
