@@ -377,6 +377,12 @@ void StorageSharedMergeTree::onActionLockRemove(StorageActionBlockType action_ty
         cleaner->wakeup();
 }
 
+void StorageSharedMergeTree::optimizeDryRun(const Names &, const StorageMetadataPtr &, bool, const Names &, bool, ContextPtr)
+{
+    /// The merge would write its files outside of the directories of new parts, so nobody would give them a name.
+    throwNotImplemented("OPTIMIZE DRY RUN");
+}
+
 std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartition(
     const String & partition_id, const OptimizeOptions & options, const MergeSelectorApplier * selector)
 {
