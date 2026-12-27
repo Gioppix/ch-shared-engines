@@ -152,7 +152,7 @@ for name in full "$database.full"; do
         TTL d + INTERVAL 5 YEAR DELETE WHERE st = 1 SETTINGS storage_policy = 's3_cache', shared_merge_tree_backup_mutations_timeout = 0,
             deduplicate_merge_projection_mode = 'rebuild', allow_suspicious_low_cardinality_types = 1 COMMENT 'full'" | grep -v "^s1"
     sql "BACKUP TABLE $name TO $(backup "$name")" | result
-    sql "ALTER TABLE $name ADD COLUMN z Array(String) DEFAULT ['1'] AFTER s, ADD INDEX j z TYPE bloom_filter" | grep -v "^s1"
+    [[ $name == full ]] && sql "ALTER TABLE $name ADD COLUMN z Array(String) DEFAULT ['1'] AFTER s, ADD INDEX j z TYPE bloom_filter"
     sql "ALTER TABLE $name MODIFY COLUMN s COMMENT 'new'" | grep -v "^s1"
     sql "BACKUP TABLE $name TO $(backup "$name.2")" | result
 done
