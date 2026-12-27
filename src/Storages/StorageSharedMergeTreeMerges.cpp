@@ -96,6 +96,20 @@ namespace
 /// Each one costs requests to Keeper, although memory says that there is something to merge.
 constexpr size_t max_partitions_in_round = 3;
 
+/// Whether a merge that begins at this moment would remove rows or values by a TTL. A merge writes the bounds of the rows that it
+/// keeps, so they say what it has left, no matter when and on which server it began.
+bool hasExpiredData(const IMergeTreeDataPart & part, const StorageMetadataPtr & metadata_snapshot, time_t time)
+{
+    /// Without all bounds nobody knows.
+    if (!part.checkAllTTLCalculated(metadata_snapshot))
+        return true;
+
+    const auto & bounds = part.ttl_infos;
+    const auto times = {
+        bounds.getMinimalNonFinishedRowDeleteTTL(), bounds.getMinimalNonFinishedColumnTTL(), bounds.getMinimalNonFinishedGroupByTTL()};
+    return std::ranges::any_of(times, [&](time_t expires) { return expires && expires <= time; });
+}
+
 /// For a look at the parts in memory, before Keeper is asked.
 class LocalMergePredicate final : public IMergePredicate
 {
@@ -387,6 +401,7 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
         Int64 max_block = 0;
         UInt32 max_level = 0;
         Int32 metadata_version = 0;
+        time_t time = 0;
     };
     std::optional<FirstLook> first;
 
@@ -402,8 +417,11 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
             return std::unexpected(SelectMergeFailure{SelectMergeFailure::Reason::CANNOT_SELECT, std::move(reason)});
         };
 
-        /// From the last look.
+        /// They are still those of the last look.
         is_busy = false;
+        is_done = false;
+        needs_slot = false;
+
         if (options.deduplicate
             && (candidates.metadata_snapshot->getColumns() != options.deduplicate_metadata_snapshot->getColumns()
                 || candidates.metadata_snapshot->getProjections() != options.deduplicate_metadata_snapshot->getProjections()))
@@ -416,6 +434,7 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
             {
                 first.emplace();
                 first->metadata_version = candidates.metadata_snapshot->getMetadataVersion();
+                first->time = time(nullptr);
                 for (const auto & part : snapshot->parts)
                 {
                     first->max_block = std::max(first->max_block, part.info.max_block);
@@ -431,10 +450,14 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
             snapshot = old_parts;
 
             /// Only a merge raises the level. So somebody else has merged all of these parts in the meantime, for example the same
-            /// query on another replica. The log does not say whether that was with `DEDUPLICATE` or `CLEANUP`.
+            /// query on another replica. The log does not say whether that was with `DEDUPLICATE` or `CLEANUP`. With a TTL, that merge can
+            /// have begun before rows expired that have expired by now. That is visible as soon as the part is open.
             is_done = !options.deduplicate && !options.cleanup && snapshot->parts.size() == 1
                 && snapshot->parts.front().info.level > first->max_level
-                && snapshot->parts.front().record->metadata_version >= first->metadata_version;
+                && snapshot->parts.front().record->metadata_version >= first->metadata_version
+                && (!candidates.metadata_snapshot->hasAnyTTL()
+                    || (snapshot->parts.front().part
+                        && !hasExpiredData(*snapshot->parts.front().part, candidates.metadata_snapshot, first->time)));
             if (is_done)
                 return cannot_select(PreformattedMessage::create("Another merge has merged the partition"));
 
