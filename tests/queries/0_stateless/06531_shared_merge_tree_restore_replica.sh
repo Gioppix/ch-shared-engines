@@ -27,7 +27,7 @@ function restore()
 
 function create()
 {
-    sql "CREATE TABLE $1 ($3 UInt64) ENGINE = SharedMergeTree('$path', '$2') ORDER BY $3 SETTINGS storage_policy = 's3_cache',
+    sql "CREATE TABLE $1 (k UInt64 $3) ENGINE = SharedMergeTree('$path', '$2') ORDER BY k SETTINGS storage_policy = 's3_cache',
         shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 }
 
@@ -57,8 +57,8 @@ function check()
     sql "SYSTEM SYNC REPLICA $1; SELECT count(), sum(k) FROM $1"
 }
 
-create r1 1 k
-create r2 2 k
+create r1 1
+create r2 2
 sql "INSERT INTO r1 VALUES (1)"
 restore r2 "is not readonly"
 
@@ -84,20 +84,20 @@ check r1
 
 echo "-- another table has the name"
 remove_name_of_running_replica
-create r3 2 k
+create r3 2
 restore r2 "belongs to another table"
 sql "DROP TABLE r3 SYNC"
 
 echo "-- the table was dropped, and then another one was created with the same definition"
 sql "DROP TABLE r1 SYNC"
 restore r2 "is not supported yet"
-create r1 1 k
+create r1 1
 restore r2 "another one was created at the same path"
 sql "SELECT name FROM system.zookeeper WHERE path = '$path/members'"
 sql "DROP TABLE r1 SYNC"
 
 echo "-- after a restart nobody knows which table it was, but the definition has to fit"
-create r1 1 other
+create r1 1 ", other UInt8"
 sql "DETACH TABLE r2"
 sql "ATTACH TABLE r2"
 restore r2
