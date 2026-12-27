@@ -191,7 +191,7 @@ SharedMergeTreePartsUpdater::TrackedPartPtr SharedMergeTreePartsUpdater::track(c
 
 void SharedMergeTreePartsUpdater::checkSupported(Int64 number, const LogEntry & entry)
 {
-    if (entry.metadata || entry.columns || entry.mutation || !entry.forget_mutations.empty() || entry.cross)
+    if (entry.metadata || entry.columns || entry.mutation || !entry.forget_mutations.empty())
         throw Exception(ErrorCodes::NOT_IMPLEMENTED,
             "The log entry {} of the type '{}' was written by a newer version, and this version cannot apply it", number, entry.type);
 }
@@ -471,10 +471,13 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         old_unresolved.swap(unresolved);
         for (const auto & commit : old_unresolved)
         {
-            if (auto it = local_parts.find(commit.attempt->uid()); it != local_parts.end())
+            for (const auto & attempt : commit.attempts)
             {
-                unused_parts.push_back(std::move(it->second));
-                local_parts.erase(it);
+                if (auto it = local_parts.find(attempt->uid()); it != local_parts.end())
+                {
+                    unused_parts.push_back(std::move(it->second));
+                    local_parts.erase(it);
+                }
             }
         }
     }
@@ -1117,6 +1120,11 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::applyToHeadIn
     return getSnapshot(partition_ids);
 }
 
+void SharedMergeTreePartsUpdater::schedule()
+{
+    task->schedule();
+}
+
 void SharedMergeTreePartsUpdater::acknowledge(Int64 entry, const String & id, Durability durability)
 {
     {
@@ -1409,6 +1417,24 @@ size_t SharedMergeTreePartsUpdater::getUnresolvedCount() const
     return unresolved.size() + resolving_commits;
 }
 
+SharedMergeTreePartsUpdater::Unresolved::Unresolved(Commit commit_, Attempts attempts_)
+    : commit(std::move(commit_)), attempts(std::move(attempts_))
+{
+    chassert(!attempts.empty());
+}
+
+SharedMergeTreePartsUpdater::Unresolved::Unresolved(Commit commit_, SharedMergeTreePartAttemptPtr attempt)
+    : commit(std::move(commit_))
+{
+    attempts.push_back(std::move(attempt));
+}
+
+String SharedMergeTreePartsUpdater::Unresolved::describe() const
+{
+    const auto uid = attempts.front()->uid();
+    return attempts.size() == 1 ? fmt::format("the part {}", uid) : fmt::format("{} parts, the first one is {},", attempts.size(), uid);
+}
+
 void SharedMergeTreePartsUpdater::addUnresolved(Unresolved commit)
 {
     if (keepUnresolved(commit))
@@ -1423,24 +1449,16 @@ void SharedMergeTreePartsUpdater::addUnresolved(Unresolved commit)
 
 bool SharedMergeTreePartsUpdater::keepUnresolved(Unresolved & commit)
 {
-    MergeTreeData::MutableDataPartPtr unused_part;
     {
         std::lock_guard lock(state_mutex);
         /// Without a session the epoch usually goes on in the next one. If it does not, `activate` cleans up.
-        if (!joined || joined->epoch.epoch == commit.attempt->getJoined().epoch.epoch)
+        if (!joined || joined->epoch.epoch == commit.epoch())
         {
             unresolved.push_back(std::move(commit));
             return true;
         }
-
-        if (auto it = local_parts.find(commit.attempt->uid()); it != local_parts.end())
-        {
-            unused_part = std::move(it->second);
-            local_parts.erase(it);
-        }
     }
-    if (unused_part)
-        storage.forgetPart(std::move(unused_part));
+    forgetLocalParts(commit);
     return false;
 }
 
@@ -1453,6 +1471,13 @@ MergeTreeData::MutableDataPartPtr SharedMergeTreePartsUpdater::takeLocalPart(con
     auto part = std::move(it->second);
     local_parts.erase(it);
     return part;
+}
+
+void SharedMergeTreePartsUpdater::forgetLocalParts(const Unresolved & commit)
+{
+    for (const auto & attempt : commit.attempts)
+        if (auto part = takeLocalPart(attempt->uid()))
+            storage.forgetPart(std::move(part));
 }
 
 void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
@@ -1486,9 +1511,9 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
             --resolving_commits;
         });
         if (!current->keeper->expired() && may_go_on()
-            && current->epoch.epoch == commit.attempt->getJoined().epoch.epoch)
+            && current->epoch.epoch == commit.epoch())
         {
-            const auto uid = commit.attempt->uid();
+            const auto what = commit.describe();
             try
             {
                 fiu_do_on(FailPoints::smt_keep_unknown_outcome,
@@ -1497,16 +1522,20 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
                 });
                 if (const auto sequence = std::visit([&](auto & sent) { return sent->resolve(*current->keeper); }, commit.commit))
                 {
-                    LOG_INFO(log, "The commit of the part {} had succeeded with the log entry {}, although its reply was lost", uid, *sequence);
-                    commit.attempt->setCommitted();
+                    LOG_INFO(log, "The commit of {} had succeeded with the log entry {}, although its reply was lost", what, *sequence);
+                    for (const auto & attempt : commit.attempts)
+                        attempt->setCommitted();
                 }
                 else
                 {
-                    LOG_INFO(log, "The part {} was not committed, and this is final. Deleting its objects", uid);
-                    auto part = takeLocalPart(uid);
-                    commit.attempt->discard();
-                    if (part)
-                        storage.forgetPart(std::move(part));
+                    LOG_INFO(log, "The commit of {} has failed, and this is final. Deleting the objects", what);
+                    for (const auto & attempt : commit.attempts)
+                    {
+                        auto part = takeLocalPart(attempt->uid());
+                        attempt->discard();
+                        if (part)
+                            storage.forgetPart(std::move(part));
+                    }
                 }
                 continue;
             }
@@ -1517,12 +1546,11 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
                 {
                     /// The evidence is gone, for example an entry of the log. So the position does not wait for it any more. If the log
                     /// has the entry after all, the part is read from its objects.
-                    tryLogCurrentException(log, fmt::format("Nobody can tell any more whether the part {} was committed, so its objects stay", uid));
-                    if (auto part = takeLocalPart(uid))
-                        storage.forgetPart(std::move(part));
+                    tryLogCurrentException(log, fmt::format("Nobody can tell any more whether {} was committed, so the objects stay", what));
+                    forgetLocalParts(commit);
                     continue;
                 }
-                tryLogCurrentException(log, fmt::format("Cannot find out yet whether the part {} was committed", uid));
+                tryLogCurrentException(log, fmt::format("Cannot find out yet whether {} was committed", what));
                 has_failed = true;
             }
         }
