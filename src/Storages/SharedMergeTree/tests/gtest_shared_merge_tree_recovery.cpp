@@ -763,6 +763,10 @@ TEST_F(SharedMergeTreeRecoveryBase, Write)
     recovery = recoveryAt(5);
     recovery.state = "starting";
     EXPECT_THROW(writeRecoveryBase(makeObjects(), read(), recovery, window), Exception);
+    /// Not where a delta ends.
+    auto chain = read();
+    chain.deltas.back().entries.pop_back();
+    EXPECT_THROW(writeRecoveryBase(makeObjects(), std::move(chain), recoveryAt(5), window), Exception);
     EXPECT_TRUE(list("base-").empty());
     EXPECT_TRUE(list("segment-").empty());
 
@@ -851,7 +855,13 @@ TEST_F(SharedMergeTreeRecoveryBase, MissingSegment)
 
     /// Without another base, it is damage. Nothing new is written, and nothing is deleted.
     writeDelta(7, 9);
-    remove(getSegmentName({false, 1, 7, String(32, 'a')}, 0));
+    const auto damaged = getSegmentName({false, 1, 7, String(32, 'a')}, 0);
+    auto records = makeObjects().tryRead<Segment>(damaged);
+    ASSERT_TRUE(records);
+    records->parts.pop_back();
+    makeObjects().write(damaged, *records);
+    EXPECT_THROW(writeBase(9), Exception);
+    remove(damaged);
     EXPECT_THROW(writeBase(9), Exception);
     EXPECT_EQ(list("base-").size(), 1);
 }
