@@ -102,8 +102,8 @@ ENGINE = MergeTree ORDER BY k
 SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0;
 INSERT INTO t (k, a, b, y) SELECT number, tuple(number), tuple(number), 7 FROM numbers(10);
 SELECT 'index over a part', count() FROM t WHERE a.x = 1 AND al = 1;
-ALTER TABLE t RENAME COLUMN a TO c, ADD COLUMN a Tuple(x UInt64) DEFAULT tuple(y); -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN, UNKNOWN_IDENTIFIER }
-ALTER TABLE t RENAME COLUMN b TO c, ADD COLUMN b Tuple(x UInt64) DEFAULT tuple(y); -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN, ILLEGAL_COLUMN }
+ALTER TABLE t RENAME COLUMN a TO c, ADD COLUMN a Tuple(x UInt64) DEFAULT tuple(y); -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+ALTER TABLE t RENAME COLUMN b TO c, ADD COLUMN b Tuple(x UInt64) DEFAULT tuple(y); -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 DROP TABLE t;
 
 -- An index that the setting creates.
