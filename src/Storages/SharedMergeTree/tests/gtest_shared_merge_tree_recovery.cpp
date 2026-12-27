@@ -2,6 +2,7 @@
 #include <IO/SharedThreadPools.h>
 #include <IO/WriteBufferFromFileBase.h>
 #include <Storages/SharedMergeTree/RecoveryChain.h>
+#include <Storages/SharedMergeTree/RecoveryIndex.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
@@ -143,6 +144,136 @@ protected:
 
 const IncarnationEnd dropped{"dropped", root_a, {}, {}};
 const IncarnationEnd replaced{"successor", root_b, successor, {}};
+
+class SharedMergeTreeRecoveryIndex : public SharedMergeTreeRecoveryObjectsTest
+{
+protected:
+    const String path = "/plumless";
+    const String initial = String(32, '1');
+    const String attempt = String(32, '2');
+    const String last = String(32, '3');
+
+    SharedMergeTreeRecoveryObjects objects(const String & incarnation) const
+    {
+        return {storage, directory->path() + "/recovery/" + incarnation + "/", ReadSettings{}, WriteSettings{}};
+    }
+
+    SharedMergeTreeRecoveryObjects index() const
+    {
+        return {storage, directory->path() + "/recovery_index/" + getRecoveryIndexName(path) + "/", ReadSettings{}, WriteSettings{}};
+    }
+
+    void add(const String & incarnation, const String & root, const Predecessors & predecessors = {}) const
+    {
+        if (!predecessors.predecessors.empty())
+            objects(incarnation).write("predecessors", predecessors);
+        objects(incarnation).write("table", TableObject{incarnation, path, "/root", root, 16, 1, {}});
+    }
+
+    RecoveryIndex read() const
+    {
+        return readRecoveryIndex(path, index(), [this](const String & name) { return objects(name); }, [] {});
+    }
+};
+
+TEST_F(SharedMergeTreeRecoveryIndex, FollowsSuccessorsOutsideTheListing)
+{
+    ASSERT_EQ(getRecoveryIndexName(path), getRecoveryIndexName("/buckeroo"));
+    index().write(attempt, RecoveryIndexEntry{"/buckeroo", {}});
+    EXPECT_TRUE(read().current.empty());
+
+    add(initial, root_a);
+    index().write(initial, RecoveryIndexEntry{path, {}});
+    ASSERT_TRUE(read().current.contains(initial));
+
+    /// The listing is over when the decision becomes visible. The same thing can happen again on the next handover.
+    const Predecessors first{{{initial, root_a, 16}}, {}};
+    add(successor, root_b, first);
+    objects(initial).writeOnce("end", replaced);
+    ASSERT_TRUE(read().current.contains(successor));
+    add(last, root_a, Predecessors{{{initial, root_a, 16}, {successor, root_b, 16}}, {}});
+    objects(successor).writeOnce("end", IncarnationEnd{"successor", root_a, last, {}});
+    index().write(successor, RecoveryIndexEntry{path, {}});
+    auto tables = read();
+    ASSERT_EQ(tables.current.size(), 1);
+    EXPECT_TRUE(tables.current.contains(last));
+    EXPECT_TRUE(tables.attempts.empty());
+    objects(last).writeOnce("end", dropped);
+    EXPECT_TRUE(read().current.empty());
+}
+
+TEST_F(SharedMergeTreeRecoveryIndex, LostAttempt)
+{
+    add(initial, root_a);
+    const Predecessors first{{{initial, root_a, 16}}, {}};
+    add(attempt, root_b, first);
+    index().write(attempt, RecoveryIndexEntry{path, {}});
+    auto tables = read();
+    ASSERT_EQ(tables.current.size(), 1);
+    EXPECT_TRUE(tables.current.contains(initial));
+    EXPECT_TRUE(tables.attempts.contains(attempt));
+
+    add(successor, root_b, first);
+    objects(initial).writeOnce("end", replaced);
+    tables = read();
+    ASSERT_EQ(tables.current.size(), 1);
+    EXPECT_TRUE(tables.current.contains(successor));
+    EXPECT_TRUE(tables.attempts.contains(attempt));
+    objects(successor).writeOnce("end", IncarnationEnd{"dropped", root_b, {}, {}});
+    EXPECT_TRUE(read().current.empty());
+}
+
+TEST_F(SharedMergeTreeRecoveryIndex, IndependentIncarnations)
+{
+    EXPECT_TRUE(read().current.empty());
+    add(initial, root_a);
+    add(last, root_b);
+    index().write(last, RecoveryIndexEntry{path, {}});
+    index().write(initial, RecoveryIndexEntry{path, {}});
+    EXPECT_EQ(read().current.size(), 2);
+    objects(initial).writeOnce("end", dropped);
+    const auto tables = read();
+    ASSERT_EQ(tables.current.size(), 1);
+    EXPECT_TRUE(tables.current.contains(last));
+
+    storage->fail_reads = true;
+    EXPECT_THROW(read(), Exception);
+}
+
+TEST_F(SharedMergeTreeRecoveryIndex, OnlyPermanentObjectsOfTheFirstIncarnationRemain)
+{
+    objects(initial).writeOnce("end", replaced);
+    add(successor, root_b, Predecessors{{{initial, root_a, 16}}, {}});
+    index().write(successor, RecoveryIndexEntry{path, {}});
+    EXPECT_TRUE(read().current.contains(successor));
+    objects(successor).writeOnce("end", IncarnationEnd{"dropped", root_b, {}, {}});
+    EXPECT_TRUE(read().current.empty());
+}
+
+TEST_F(SharedMergeTreeRecoveryIndex, MisplacedEntry)
+{
+    index().write(initial, RecoveryIndexEntry{"/other", {}});
+    EXPECT_THROW(read(), Exception);
+}
+
+TEST_F(SharedMergeTreeRecoveryIndex, RefusesIncompleteOrInconsistentHistory)
+{
+    index().write(initial, RecoveryIndexEntry{path, {}});
+    EXPECT_THROW(read(), Exception);
+    add(initial, root_a);
+    objects(initial).writeOnce("end", replaced);
+    EXPECT_THROW(read(), Exception);
+    add(successor, root_b);
+    EXPECT_THROW(read(), Exception);
+    add(successor, root_b, Predecessors{{{initial, root_b, 16}}, {}});
+    EXPECT_THROW(read(), Exception);
+    add(successor, root_a, Predecessors{{{initial, root_a, 16}}, {}});
+    EXPECT_THROW(read(), Exception);
+    add(successor, root_b, Predecessors{{{initial, root_a, 16}}, {}});
+    ASSERT_TRUE(read().current.contains(successor));
+    objects(successor).writeOnce("end", IncarnationEnd{"successor", root_a, initial, {}});
+    EXPECT_THROW(read(), Exception);
+}
 
 TEST_F(SharedMergeTreeRecoveryObjectsTest, TheFirstOneDecides)
 {
