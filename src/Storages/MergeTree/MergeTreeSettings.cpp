@@ -2200,7 +2200,8 @@ without end, so raise the setting for such a table.
 For `SharedMergeTree` only. The time in seconds between two sweeps of a table.
 A sweep lists all objects of the table in the object storage and deletes the ones
 that belong to no part, for example those of a server that was killed during an
-insert. A table without writes for seven such periods is not swept. `0` means no
+insert. After the last write to a table, the sweeps go on for seven such periods
+and `shared_merge_tree_orphaned_objects_lifetime`, and then end. `0` means no
 sweeps. `SYSTEM START CLEANUP` begins a sweep at once. Without the name of a
 table it does so for all tables of the server at the same time, so name the
 tables if the object storage is under load.
@@ -2209,9 +2210,7 @@ tables if the object storage is under load.
     DECLARE(Seconds, shared_merge_tree_orphaned_objects_lifetime, 3 * 24 * 60 * 60, R"(
 For `SharedMergeTree` only. A sweep leaves objects that belong to no part alone
 until they are that old, in seconds. What may be deleted does not depend on it.
-It only gives time to notice a mistake. Keep it below seven times
-`shared_merge_tree_sweep_period`. Otherwise the sweeps of a table without writes
-can end while such objects are still too young, and they stay until the next write.
+It only gives time to notice a mistake.
 )", 0, \
         {"27.1", 3 * 24 * 60 * 60, 3 * 24 * 60 * 60, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_orphaned_parts_in_sweep, 1000, R"(
