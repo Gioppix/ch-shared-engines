@@ -43,7 +43,8 @@ function uids()
     sql "SELECT groupArray(extract(value, 'uid: ([0-9a-z-]+)')) FROM system.zookeeper WHERE path = '$path/parts' AND name LIKE '$1\\_%'"
 }
 
-settings="storage_policy = 's3_cache', cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0,
+settings="storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
+    cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0,
     shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 sql "CREATE TABLE r1 (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '1') PARTITION BY p ORDER BY k SETTINGS $settings"
 incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path' AND name LIKE 'table-%'")

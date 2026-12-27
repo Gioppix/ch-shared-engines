@@ -858,7 +858,7 @@ A deleted object is the one thing here that nobody can repair. So these nets are
 1. Stop all servers as above, before `shared_merge_tree_dropped_parts_lifetime` has passed (1 day by default).
 2. Read the `drop` entry. Its `remove` lines name each part, its uid, the number of its objects, and the uids it depends on. **The records of the parts are gone**, so what each object is follows from the objects: a full part has its manifest in the last one, with the path of every other object. A packed part has `data.packed`, and one more object for each projection.
 3. Download the objects into one directory for each part, under the names that they have in a part. The script `utils/shared-merge-tree/restore_dropped_parts.py` does steps 2 and 3, it changes nothing in Keeper or in the bucket.
-4. Attach these parts to a new `MergeTree` table with the same structure, keys and partitioning, and compare the rows with `system.part_log` or with what is expected.
+4. Attach these parts to a new `MergeTree` table with the same columns, keys and partitioning, but without projections, for example in `clickhouse-local --path`, and compare the rows with `system.part_log` or with what is expected.
 5. Bring them back with `ATTACH PARTITION FROM` (M10). Until that exists, only `INSERT ... SELECT` is left, and it writes into the materialized views of the table a second time. The tokens of the dropped rows are void, so nothing is taken for a duplicate.
 6. Switch the deletion on again only after that.
 

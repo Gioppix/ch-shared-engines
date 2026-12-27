@@ -5,7 +5,9 @@ It works as long as the entry of the statement is in the log of the table and it
 deletion on all servers, see "Stopping and undoing a deletion" in `src/Storages/SharedMergeTree/ARCHITECTURE.md`.
 
 It changes nothing in Keeper or in the object storage. It writes one directory for each part. Move these to `detached` of a new
-`MergeTree` table with the same columns, sorting key and partition key, but without projections, and attach them.
+`MergeTree` table with the same columns, sorting key and partition key, but without projections, and attach them. The table can be one
+of `clickhouse-local --path DIR`, so that no server is needed. The test `06503_shared_merge_tree_restore_dropped_partition` goes
+through all steps.
 
     restore_dropped_parts.py --path /clickhouse/tables/t --list
     restore_dropped_parts.py --path /clickhouse/tables/t --entry log-0000000042 --output parts \\
@@ -15,6 +17,7 @@ It changes nothing in Keeper or in the object storage. It writes one directory f
 import argparse
 import base64
 import concurrent.futures
+import io
 import re
 import shlex
 import shutil
@@ -147,8 +150,8 @@ class Archive:
             file.seek(offset)
             return file.read(size)
 
-    def has_projections(self):
-        return any(name.endswith(b".proj") for name in read_names_of_checksums(self.read("checksums.txt")))
+    def has_projections(self, decompress):
+        return any(name.endswith(b".proj") for name in read_names_of_checksums(self.read("checksums.txt"), decompress))
 
 
 def read_varint(file):
@@ -163,96 +166,33 @@ def read_varint(file):
             return result
 
 
-def decompress_lz4(data, size):
-    result = bytearray()
-    i = 0
-
-    def read_length(length):
-        nonlocal i
-        if length == 15:
-            while True:
-                i += 1
-                length += data[i - 1]
-                if data[i - 1] != 255:
-                    break
-        return length
-
-    while i < len(data):
-        token = data[i]
-        i += 1
-        length = read_length(token >> 4)
-        result += data[i : i + length]
-        i += length
-        if i >= len(data):
-            break
-        offset = int.from_bytes(data[i : i + 2], "little")
-        i += 2
-        start = len(result) - offset
-        if not offset or start < 0:
-            raise Failure("Invalid compressed data")
-        for j in range(read_length(token & 15) + 4):
-            result.append(result[start + j])
-    if len(result) != size:
-        raise Failure("Invalid compressed data")
-    return bytes(result)
-
-
-def read_names_of_checksums(data):
+def read_names_of_checksums(data, decompress):
     header = b"checksums format version: 4\n"
     if not data.startswith(header):
         raise Failure("Unknown format of checksums.txt")
-    data = data[len(header) :]
-    content = b""
-    while data:
-        # A checksum, the method, and both sizes.
-        method = data[16]
-        compressed_size = int.from_bytes(data[17:21], "little")
-        size = int.from_bytes(data[21:25], "little")
-        block = data[25 : 16 + compressed_size]
-        if method == 0x82:
-            content += decompress_lz4(block, size)
-        elif method == 0x02:
-            content += block
-        else:
-            raise Failure(f"checksums.txt is compressed with the unknown method {method:#x}")
-        data = data[16 + compressed_size :]
-
-    i = 0
-
-    def read_number():
-        nonlocal i
-        result = shift = 0
-        while True:
-            byte = content[i]
-            i += 1
-            result |= (byte & 127) << shift
-            shift += 7
-            if byte < 128:
-                return result
-
+    file = io.BytesIO(decompress(data[len(header) :]))
     names = []
-    for _ in range(read_number()):
-        length = read_number()
-        names.append(content[i : i + length])
-        i += length
-        read_number()
-        i += 16
-        is_compressed = content[i]
-        i += 1
-        if is_compressed:
-            read_number()
-            i += 16
-    if i != len(content):
+    for _ in range(read_varint(file)):
+        names.append(file.read(read_varint(file)))
+        # The size and the hash of the file, and the same for its content if it is compressed.
+        read_varint(file)
+        file.read(16)
+        if file.read(1) == b"\1":
+            read_varint(file)
+            file.read(16)
+    if file.read(1) or not all(names):
         raise Failure("Unknown format of checksums.txt")
     return names
 
 
 class Restorer:
-    def __init__(self, table_path, query, copy):
-        """`query` executes SQL with parameters and returns lines. `copy` downloads the object with a key into a file."""
+    def __init__(self, table_path, query, copy, decompress):
+        """`query` executes SQL with parameters and returns lines. `copy` downloads the object with a key into a file. `decompress`
+        reads the format of compressed blocks of ClickHouse."""
         self.table_path = table_path.rstrip("/")
         self.query = query
         self.copy = copy
+        self.decompress = decompress
 
     def read_children(self, path):
         lines = self.query(
@@ -301,12 +241,17 @@ class Restorer:
         parts = [part for part in parts if not part.is_patch]
 
         output = Path(output)
-        output.mkdir(parents=True)
+        if output.exists():
+            raise Failure(f"{output} exists already")
+        # Nobody should attach parts that are not complete.
+        unfinished = output.with_name(output.name + ".unfinished")
+        unfinished.mkdir(parents=True)
         with concurrent.futures.ThreadPoolExecutor(threads) as pool:
             for part in parts:
-                self.restore_part(part, part.get_keys(incarnation, shards), output / part.name, pool)
+                self.restore_part(part, part.get_keys(incarnation, shards), unfinished / part.name, pool)
         # Nothing was deleted while the objects were copied.
         self.read_removed_parts(entry_name)
+        unfinished.rename(output)
         return [part.name for part in parts], patches
 
     def restore_part(self, part, keys, target, pool):
@@ -328,7 +273,7 @@ class Restorer:
         else:
             archives = [Archive(file) for file in objects]
             # The archive of a projection looks like the one of a part, but it cannot have projections.
-            candidates = [archive for archive in archives if len(archives) == 1 or archive.has_projections()]
+            candidates = [archive for archive in archives if len(archives) == 1 or archive.has_projections(self.decompress)]
             if len(candidates) != 1:
                 raise Failure(f"Cannot tell which object of the part {part.name} has its files")
             candidates[0].path.rename(target / "data.packed")
@@ -373,6 +318,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--path", required=True, help="path of the table in Keeper")
     parser.add_argument("--client", default="clickhouse-client", help="command of the client, with its options")
+    parser.add_argument("--compressor", default="clickhouse-compressor", help="command of `clickhouse-compressor`")
     parser.add_argument("--list", action="store_true", help="show the entries that have dropped or replaced parts")
     parser.add_argument("--entry", help="name of the entry of the log")
     parser.add_argument("--output", help="new directory for the parts")
@@ -389,7 +335,11 @@ def main():
         command = [word.replace("{key}", key).replace("{file}", str(file)) for word in shlex.split(args.copy)]
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
 
-    restorer = Restorer(args.path, query, copy)
+    def decompress(data):
+        command = shlex.split(args.compressor) + ["--decompress"]
+        return subprocess.run(command, check=True, input=data, stdout=subprocess.PIPE).stdout
+
+    restorer = Restorer(args.path, query, copy, decompress)
     if args.list:
         for name, created, kind, parts in restorer.list_entries():
             print(name, created, kind, " ".join(part.name for part in parts), sep="\t")
