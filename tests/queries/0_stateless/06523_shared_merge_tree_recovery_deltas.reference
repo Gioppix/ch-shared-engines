@@ -24,7 +24,7 @@
 1
 0
 -- somebody recovers the table in another Keeper: nothing is deleted any more
-4
+3
 -- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop
 (TABLE_IS_READ_ONLY)
 format version: 1\ngeneration: 1\n
