@@ -51,6 +51,8 @@ public:
     std::atomic<size_t> writes = 0;
     bool fail_reads = false;
     bool fail_removes = false;
+    /// The connection ends before the last line of each object, and nobody notices.
+    bool cut_last_line = false;
     /// Called before each listing, with its number.
     std::function<void(size_t)> on_list;
     mutable size_t lists = 0;
@@ -92,6 +94,15 @@ public:
         if (fail_removes)
             throw Exception(ErrorCodes::NETWORK_ERROR, "Cannot delete");
         LocalObjectStorage::removeObjectsIfExist(objects, successful_objects);
+    }
+
+    SmallObjectDataWithMetadata readSmallObjectAndGetObjectMetadata( /// NOLINT
+        const StoredObject & object, const ReadSettings & read_settings, size_t max_size_bytes, std::optional<size_t> read_hint) const override
+    {
+        auto result = LocalObjectStorage::readSmallObjectAndGetObjectMetadata(object, read_settings, max_size_bytes, read_hint);
+        if (cut_last_line)
+            result.data.resize(result.data.rfind('\n', result.data.size() - 2) + 1);
+        return result;
     }
 
     std::optional<ObjectMetadata> tryGetObjectMetadata(const std::string & path, bool with_tags) const override
@@ -767,6 +778,29 @@ TEST_F(SharedMergeTreeRecoveryChain, DeletedBetweenTwoRequests)
     };
     expectState(8);
     EXPECT_TRUE(victim.empty());
+}
+
+TEST_F(SharedMergeTreeRecoveryChain, SizeOfWhatWasRead)
+{
+    const auto first = writeState(true, 3, 'd');
+    storage->cut_last_line = true;
+    EXPECT_THROW(makeObjects().tryRead<TableState>(first), Exception);
+    storage->cut_last_line = false;
+    EXPECT_TRUE(makeObjects().tryRead<TableState>(first));
+
+    /// A delayed writer creates a deleted delta again, with an earlier end.
+    writeDelta(3, 7);
+    bool is_replaced = false;
+    storage->on_metadata = [&](const std::string &)
+    {
+        if (std::exchange(is_replaced, true))
+            return;
+        remove(getDeltaName(1, 3));
+        writeDelta(3, 5);
+    };
+    const auto delta = makeObjects().tryRead<Delta>(getDeltaName(1, 3));
+    ASSERT_TRUE(delta);
+    EXPECT_EQ(delta->entries.back().number, 5);
 }
 
 TEST_F(SharedMergeTreeRecoveryChain, Damaged)

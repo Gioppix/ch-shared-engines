@@ -22,6 +22,7 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int CANNOT_READ_ALL_DATA;
     extern const int FILE_ALREADY_EXISTS;
     extern const int LOGICAL_ERROR;
     extern const int S3_ERROR;
@@ -116,11 +117,14 @@ std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const Strin
     settings.enable_filesystem_cache = false;
 
     const String path = directory + name;
-    if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
+    auto metadata = storage->tryGetObjectMetadata(path, /*with_tags=*/ false);
+    if (!metadata)
         return {};
+
+    String content;
     try
     {
-        return storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), settings, max_object_size).data;
+        content = storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), settings, max_object_size).data;
     }
     catch (...)
     {
@@ -129,6 +133,18 @@ std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const Strin
             return {};
         throw;
     }
+
+    /// A state without its last lines looks like the state of a smaller table, so a connection that ends early must not go unnoticed.
+    /// The size can also differ because the object was deleted and written again between the requests.
+    if (content.size() != metadata->size_bytes)
+    {
+        metadata = storage->tryGetObjectMetadata(path, /*with_tags=*/ false);
+        if (!metadata)
+            return {};
+        if (content.size() != metadata->size_bytes)
+            throw Exception(ErrorCodes::CANNOT_READ_ALL_DATA, "Read {} bytes of {}, which has {}", content.size(), path, metadata->size_bytes);
+    }
+    return content;
 }
 
 String SharedMergeTreeRecoveryObjects::writeContentOnce(const String & name, const String & content) const
