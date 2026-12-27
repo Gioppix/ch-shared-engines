@@ -10,7 +10,7 @@ The replicas of a `SharedMergeTree` table share one copy of the data. The data i
 There is one engine for each engine of the `MergeTree` family: `SharedMergeTree`, `SharedReplacingMergeTree`, `SharedSummingMergeTree`, `SharedAggregatingMergeTree`, `SharedCollapsingMergeTree`, `SharedVersionedCollapsingMergeTree`, `SharedCoalescingMergeTree` and `SharedGraphiteMergeTree`.
 
 <Note>
-The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: the lightweight `UPDATE`, mutations and every `ALTER` of the structure in a `Replicated` database, `FREEZE` and `FETCH` of partitions, `MOVE` of a partition to a disk or a volume, `CREATE TABLE ... CLONE AS`, `OPTIMIZE ... DRY RUN`, `BACKUP` and `RESTORE`.
+The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: the lightweight `UPDATE`, mutations and every `ALTER` of the structure in a `Replicated` database, `FREEZE` and `FETCH` of partitions, `MOVE` of a partition to a disk or a volume, `CREATE TABLE ... CLONE AS`, `OPTIMIZE ... DRY RUN`, and `RESTORE` into a table of this family.
 </Note>
 
 ## Create a table {#create-a-table}
@@ -166,6 +166,19 @@ ALTER TABLE events MODIFY SETTING materialize_projections_on_merge = 1;
 ALTER TABLE events ATTACH PARTITION 202612 FROM events_old;
 OPTIMIZE TABLE events PARTITION 202612 FINAL;
 ```
+
+## Back up a table {#back-up-a-table}
+
+```sql
+BACKUP TABLE events TO S3('https://my-bucket.s3.amazonaws.com/backups/events', '...', '...');
+```
+
+[`BACKUP`](/operations/backup/overview) works as for other engines, and the backup has the same format. So it can also be restored into a `MergeTree` table. With `ON CLUSTER`, one replica writes the data.
+
+- **A `BACKUP` waits for mutations.** A backup does not contain them, so after a `RESTORE` the rows of a `DELETE` that is still running would be back. If the mutation is not done after `shared_merge_tree_backup_mutations_timeout` (a setting of the table, 10 minutes by default), the `BACKUP` fails with its name. So a table has no new backup while such a mutation runs, and with `BACKUP DATABASE` one table makes the whole statement fail.
+- If the table is altered at the same moment, the `BACKUP` can fail with `INCONSISTENT_METADATA_FOR_BACKUP`. Repeat it.
+- During the `BACKUP`, inserts and merges go on. The objects of merged parts stay until they are copied.
+- The backup does not contain detached parts.
 
 ## How long removed data stays {#how-long-removed-data-stays}
 
