@@ -1028,8 +1028,9 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
             return Obstacle{fmt::format(
                 "The name {} was removed from the table at {}. To join again with this name, use SYSTEM RESTORE REPLICA. No data is copied",
                 identity.replica, identity.table_path)};
-        /// The same as `CREATE` does when it finds the table without this name. But the local definition can have missed an `ALTER`.
-        callbacks.check_table(opened, /*is_create=*/ false);
+        /// The same as `CREATE` does when it finds the table without this name: after a restart nobody knows which table it was, but the
+        /// definition has to fit. If the table was altered since it was created, the replica can have missed that.
+        callbacks.check_table(opened, /*is_create=*/ opened.metadata_version == 0);
         Coordination::Stat marker;
         keeper->get(opened.table->markerPath(), &marker);
         restore_for->table = RestoredTable{opened.table->getMarker().incarnation, marker.ctime};
