@@ -97,8 +97,9 @@ public:
         std::function<std::optional<String>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &)> find_lost_entries;
         /// `can_read` is false if other replicas do not have to keep the data of this one any more.
         std::function<void(bool can_read)> deactivate;
-        /// `DROP TABLE` would drop the table on all servers. For the advice in an error message, so true if it is not known.
-        std::function<bool()> is_in_replicated_database;
+        /// For `SYSTEM RESTORE REPLICA`. Throws if the database is `Replicated` and this server is not registered in it any more: then no
+        /// statement on another server would ever drop the table here.
+        std::function<void()> check_database_replica;
         /// Called for each join, because it can change. Nothing if the database is not `Replicated`. Throws if it is not known.
         std::function<std::optional<SharedMergeTree::DatabaseReplica>()> get_database_replica;
     };
@@ -114,6 +115,10 @@ public:
 
     /// Looks at the epoch as soon as possible, without waiting for its watch.
     void schedule();
+
+    /// For `SYSTEM RESTORE REPLICA`, if the name of this replica was removed: joins again as `CREATE` does. Returns after the join, and
+    /// throws with the reason if this is not what the table needs.
+    void restore(const std::function<void()> & check_cancelled);
 
     /// Stops the background task. The replica is readonly and does not join again. Can be called repeatedly, also before `start`.
     void stop();
@@ -264,8 +269,32 @@ private:
     /// Goes on with the epoch `held` in a new session. Returns nothing if the replica is connected again, or if the epoch was
     /// closed. Then `held` is empty.
     std::optional<Obstacle> reconnect(const zkutil::ZooKeeperPtr & keeper);
-    /// Joins with a new epoch. Returns nothing if the replica has joined.
-    std::optional<Obstacle> attach(const zkutil::ZooKeeperPtr & keeper);
+    /// Joins with a new epoch. Returns nothing if the replica has joined. With `join_again`, also if its name was removed.
+    std::optional<Obstacle> attach(const zkutil::ZooKeeperPtr & keeper, bool join_again);
+
+    /// The two cases of `SYSTEM RESTORE REPLICA`.
+    enum class RestoreMethod
+    {
+        /// The table is there, only the name of this replica is missing.
+        JoinAgain,
+        /// Keeper does not have the table any more.
+        Recover,
+    };
+    /// Looks only at what is in Keeper. Throws if the statement cannot help.
+    RestoreMethod chooseRestoreMethod(zkutil::ZooKeeper & keeper, const OpenResult & opened) const;
+    /// A statement that waits for `task` to join again.
+    struct RestoreRequest
+    {
+        bool is_answered = false;
+        std::exception_ptr error = {};
+    };
+    using RestoreRequestPtr = std::shared_ptr<RestoreRequest>;
+    /// Whether the replica may join although its name is missing. If the statement needs something else, it gets the reason.
+    bool canJoinAgain(zkutil::ZooKeeper & keeper, const RestoreRequestPtr & request);
+    /// Only the first answer counts. Nothing happens if no statement waits.
+    void answerRestore(const RestoreRequestPtr & request, std::exception_ptr error);
+    /// Another table was created at the path after this process had joined the one that was there. Not known after a restart.
+    bool isOtherTable(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table) const;
     /// Returns nothing if the replica has joined, and otherwise the milliseconds to wait, because Keeper is out of memory.
     [[nodiscard]] std::optional<UInt64> join(
         const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode,
@@ -313,6 +342,10 @@ private:
 
     /// The number for the next entry that an own epoch writes without a block number. Joining uses 0.
     std::atomic<UInt64> next_fence = 1;
+
+    /// Both under `mutex`.
+    RestoreRequestPtr restore_request;
+    std::condition_variable restore_answered;
 
     /// Set once the first attempt to join has ended.
     std::condition_variable first_attempt;

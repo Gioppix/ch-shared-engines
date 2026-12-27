@@ -2362,6 +2362,12 @@ The cleared caches include:
 
 The [query cache](#drop-query-cache), the [filesystem cache](#drop-filesystem-cache) and the [encryption headers cache](#drop-encryption-headers-cache) are kept.
 
+**`SharedMergeTree`**
+
+For a `SharedMergeTree` table, the statement joins the table again after the name of the replica was removed, for example by `SYSTEM DROP REPLICA`. No data is copied, and the caches are kept. It does nothing else: it fails if the table is not readonly, or if it is readonly for another reason, and says why. In particular, it cannot bring back a table that ClickHouse Keeper has lost.
+
+If the database is `Replicated` and this server is not registered there any more, use [`SYSTEM RESTORE DATABASE REPLICA`](#restore-database-replica) first.
+
 ### SYSTEM RESTORE DATABASE REPLICA {#restore-database-replica}
 
 Restores a replica if data is [possibly] present but Zookeeper metadata is lost.

@@ -175,14 +175,15 @@ def test_drop_replica_of_a_database():
         )
     node2.start_clickhouse()
     node2.query("DROP DATABASE other_name SYNC")
-    for number, (database, shard, _, on_node1) in enumerate(databases):
-        node2.query(f"DROP DATABASE {database} SYNC")
+    for number, (database, _, _, on_node1) in enumerate(databases):
         if database == "same_shard":
-            # The way back for node2.
-            node2.query(f"CREATE DATABASE {database} ENGINE = Replicated('/clickhouse/databases/{database}', '{shard}', '{{replica}}')")
-            node2.query(f"SYSTEM SYNC DATABASE REPLICA {database}")
+            # The way back for node2, first for the database and then for the table.
+            assert "SYSTEM RESTORE DATABASE REPLICA" in node2.query_and_get_error(f"SYSTEM RESTORE REPLICA {database}.t")
+            node2.query(f"SYSTEM RESTORE DATABASE REPLICA {database}")
+            node2.query(f"SYSTEM RESTORE REPLICA {database}.t")
             assert node2.query(f"SELECT k FROM {database}.t") == "1\n"
-            node2.query(f"DROP DATABASE {database} SYNC")
+            assert members(database) == ["1", "2", "new"]
+        node2.query(f"DROP DATABASE {database} SYNC")
         assert node1.query(f"SELECT k FROM left_{number}") == "1\n"
         if on_node1:
             node1.query(f"DROP DATABASE {database} SYNC")

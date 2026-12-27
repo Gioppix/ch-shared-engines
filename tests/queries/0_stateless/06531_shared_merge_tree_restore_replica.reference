@@ -1,0 +1,27 @@
+(BAD_ARGUMENTS)
+is not readonly
+-- the name was removed while the table was detached
+SYSTEM RESTORE REPLICA
+2	3
+3	6
+-- the name was removed while the table was in use
+4	10
+5	15
+-- another table has the name
+(REPLICA_ALREADY_EXISTS)
+belongs to another table
+-- the table was dropped, and then another one was created with the same definition
+(NOT_IMPLEMENTED)
+is not supported yet
+(TABLE_IS_READ_ONLY)
+another one was created at the same path
+1
+-- after a restart nobody knows which table it was, but the definition has to fit
+(INCOMPATIBLE_COLUMNS)
+1
+-- a Replicated database
+(TABLE_IS_READ_ONLY)
+SYSTEM RESTORE DATABASE REPLICA
+1
+1
+0
