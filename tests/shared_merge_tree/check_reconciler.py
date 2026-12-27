@@ -625,6 +625,7 @@ class AuditTest(unittest.TestCase):
     recovery_off = "generation: 0\nstate: off\nposition: 0\n"
 
     def setUp(self):
+        self.metadata_version = 2
         self.nodes = {
             "/root/id": f"root id: {EPOCH}\n",
             f"/root/tables/{INC}": IDENTITY + "T: /t\nobject storage: s3\nendpoint: test\nbucket: b\nprefix: \n",
@@ -712,6 +713,8 @@ class AuditTest(unittest.TestCase):
                 return SimpleNamespace(**(vars(stat) | {"czxid": 0, "mzxid": 0}))
             if path in (f"/t/epochs/{EPOCH}", f"/t/epochs/{EPOCH}/alive", f"/t/epochs/{EPOCH}/position"):
                 return SimpleNamespace(**(vars(stat) | {"czxid": 0, "mzxid": 0}))
+            if path == "/t/metadata":
+                return SimpleNamespace(**(vars(stat) | {"version": self.metadata_version}))
             return later if path == late_join else stat
 
         def get(path):
@@ -2549,7 +2552,11 @@ class AuditTest(unittest.TestCase):
             changed = state.replace(before, after)
             self.assertNotEqual(state, changed)
             with self.subTest(after=after), patch.dict(self.objects, {directory + first: changed.encode()}):
+                self.metadata_version = 0
                 self.assertIn(f"wrong {key} in the first state", self.audit()[1])
+                if key in ("columns", "metadata"):
+                    self.metadata_version = 1
+                    self.assertEqual(self.audit(), (0, ""))
         for key, data in ((start, encode("first: base\n")), (directory + first, state.replace("columns", "x").encode())):
             with self.subTest(data=data), patch.dict(self.objects, {key: data}), self.assertRaises(ValueError):
                 self.audit()

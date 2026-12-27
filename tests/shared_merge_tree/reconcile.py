@@ -626,6 +626,7 @@ class Audit:
             "creator": creator,
             "metadata": self.k.get(f"{table}/metadata").decode(errors="surrogateescape"),
             "columns": self.k.get(f"{table}/columns").decode(errors="surrogateescape"),
+            "metadata version": self.k.data_versions[f"{table}/metadata"],
         }
         for entry in entries.values():
             for part in entry.additions:
@@ -1049,7 +1050,9 @@ class Audit:
         fields = dict(read_state(self.bucket.read(path)))
         (creator,) = match(rf"({HEX})-f0", fields["id"])
         del fields["token window"]
-        schema = {key: table[key] if table else fields[key] for key in ("metadata", "columns")}
+        # An `ALTER` has changed the table since, but not this state.
+        source = table if table and not table["metadata version"] else fields
+        schema = {key: source[key] for key in ("metadata", "columns")}
         expected = schema | {
             "incarnation": inc,
             "generation": "1",
