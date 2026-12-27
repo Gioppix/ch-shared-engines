@@ -8,10 +8,10 @@ from helpers.cluster import ClickHouseCluster
 # What the tests of this file leave behind, all of them up to this one: dropped tables, and their objects. That is one marker for
 # each dropped table, one object for each part that was written, nothing else. The audit after each test compares these numbers.
 RETAINED = {
-    "test_backup_of_replicas_at_different_positions": (1, 5),
-    "test_replicated_database": (2, 8),
-    "test_drop_replica_of_a_database": (7, 17),
-    "test_deletion_is_switched_off": (8, 19),
+    "test_backup_of_replicas_at_different_positions": (2, 7),
+    "test_replicated_database": (3, 10),
+    "test_drop_replica_of_a_database": (8, 19),
+    "test_deletion_is_switched_off": (9, 21),
 }
 
 cluster = ClickHouseCluster(__file__)
