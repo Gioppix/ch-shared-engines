@@ -1,0 +1,4 @@
+-- an insert
+1_0_2_1	30
+-- a merge of the other replica
+2_0_1_2	20

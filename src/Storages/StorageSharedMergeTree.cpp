@@ -756,6 +756,23 @@ SharedMergeTreePartAttemptPtr StorageSharedMergeTree::startPart(
     return attempt;
 }
 
+scope_guard StorageSharedMergeTree::claimTemporaryDataDirectory(const DiskPtr & disk, const String & directory) const
+{
+    const auto joined = session->tryGetJoined();
+    if (!joined)
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Cannot write temporary data of a new part, because the table has no session with Keeper");
+
+    auto claim = std::make_shared<scope_guard>(MergeTreeData::claimTemporaryDataDirectory(disk, directory));
+    /// Its objects are deleted with the guard. If the server dies before that, they belong to a part that was never committed. The kind
+    /// is the one of a merge also for an insert, because after a loss of Keeper, objects of an unknown insert are kept and offered.
+    auto attempt = std::shared_ptr<SharedMergeTreePartAttempt>(startPart(joined, 'm', directory));
+    return [owned_claim = std::move(claim), owned_attempt = std::move(attempt)]() mutable
+    {
+        owned_attempt.reset();
+        owned_claim.reset();
+    };
+}
+
 UInt64 StorageSharedMergeTree::getMaxBytesOfSmallFiles() const
 {
     const UInt64 max_bytes = (*getSettings())[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log];
@@ -831,8 +848,10 @@ PackedFilesHeadPtr StorageSharedMergeTree::readMetadata(const PartRecord & recor
 
 Manifest StorageSharedMergeTree::readManifest(const PartRecord & record) const
 {
-    /// As a file of the disk, so that the manifest is read through the same caches as the files of a part.
-    const auto directory = std::filesystem::path(relative_data_path) / ("manifest_" + getPartDirectory(record.name, record.uid));
+    /// As a file of the disk, so that the manifest is read through the same caches as the files of a part. Two statements can
+    /// attach the same part at the same time, so each reader has a directory of its own.
+    const auto directory = std::filesystem::path(relative_data_path)
+        / fmt::format("manifest_{}_{}", getPartDirectory(record.name, record.uid), getRandomASCIIString(8));
     const auto path = directory / "manifest";
     VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> files;
     files.push_back({"manifest", {StoredObject(getObjectPath(record.manifest->key), path, record.manifest->size)}, {}});
@@ -840,6 +859,31 @@ Manifest StorageSharedMergeTree::readManifest(const PartRecord & record) const
     SCOPE_EXIT_MEMORY_SAFE({ overlay_disk->removeRecursive(directory); });
 
     return parseRecord<Manifest>(readMetadata(record, path, record.manifest->size, record.metadata_hash)->getData());
+}
+
+void StorageSharedMergeTree::setBlockNumber(IMergeTreeDataPart & part, Int64 block_number)
+{
+    part.info.min_block = block_number;
+    part.info.max_block = block_number;
+    part.setName(part.getNewName(part.info));
+
+    /// With `part_minmax_index_columns = 'with_block_number_offset'`, parts are skipped by the range of `_block_number`. So the index
+    /// may never be older than the block number, or queries would leave out the rows of the part.
+    const auto metadata_snapshot = part.getMetadataSnapshot();
+    const auto settings = part.storage.getSettings();
+    const auto columns = getMinMaxColumns(*metadata_snapshot, settings);
+    const auto num_key_columns = getMinMaxColumns(*metadata_snapshot, settings, MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY).size();
+    const auto old_index = part.getMinMaxIndex();
+    if (columns.size() == num_key_columns && old_index->hyperrectangle.size() <= num_key_columns)
+        return;
+    auto index = std::make_shared<IMergeTreeDataPart::MinMaxIndex>(*old_index);
+    if (!index->initialized)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The part {} has no min-max index before its commit", part.name);
+    /// The ranges of an earlier request go in any case: the setting can change between two requests. An unknown range skips nothing.
+    index->hyperrectangle.erase(index->hyperrectangle.begin() + num_key_columns, index->hyperrectangle.end());
+    index->hyperrectangle.resize(columns.size(), Range::createWholeUniverse());
+    index->setComputedBlockColumns(part, part.rows_count, metadata_snapshot);
+    part.setMinMaxIndex(std::move(index));
 }
 
 void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid)
@@ -872,6 +916,8 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         files.push_back({blob.path, {StoredObject(getObjectPath(blob.key), directory / blob.path, blob.size)}, {}});
     for (auto & small_file : manifest.files)
         files.push_back({small_file.path, {}, std::move(small_file.data)});
+    if (record.invalidated_columns)
+        files.push_back({IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, {}, *record.invalidated_columns});
     mountDirectory(*overlay_disk, directory, std::move(files));
 
     MutableDataPartPtr part;
@@ -982,10 +1028,9 @@ void StorageSharedMergeTree::checkAlterPartitionIsPossible(
 {
     for (const auto & command : commands)
     {
-        if (command.type != PartitionCommand::DROP_PARTITION)
+        if (command.type != PartitionCommand::DROP_PARTITION && command.type != PartitionCommand::ATTACH_PARTITION
+            && command.type != PartitionCommand::DROP_DETACHED_PARTITION)
             throwNotImplemented(command.typeToString());
-        if (command.detach)
-            throwNotImplemented("DETACH PARTITION");
     }
     MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, query_context);
 }
@@ -1114,11 +1159,6 @@ CursorPromotersMap StorageSharedMergeTree::buildPromoters()
 void StorageSharedMergeTree::dropPartsNoWaitNoThrow(const Strings &)
 {
     LOG_ERROR(log, "{} does not support the removal of parts yet, so nothing is removed", getName());
-}
-
-PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(const PartitionCommand &, const StorageMetadataPtr &, ContextPtr)
-{
-    throwNotImplemented("ATTACH PARTITION");
 }
 
 void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr &, const ASTPtr &, bool, ContextPtr)

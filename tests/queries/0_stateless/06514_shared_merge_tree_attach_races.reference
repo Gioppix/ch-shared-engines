@@ -1,0 +1,33 @@
+-- in several transactions
+detached	all_0_0_0
+detached	all_1_1_0
+detached	all_2_2_0
+detached	all_3_3_0
+detached	all_4_4_0
+2
+2
+1
+-- the request is lost
+ATTACH PART	all	all_7_7_0	all_0_0_0
+0	all_7_7_0
+detached	all_1_1_0
+detached	all_2_2_0
+detached	all_3_3_0
+detached	all_4_4_0
+-- the reply is lost
+ATTACH PART	all	all_8_8_0	all_1_1_0
+0	all_7_7_0
+1	all_8_8_0
+detached	all_2_2_0
+detached	all_3_3_0
+detached	all_4_4_0
+-- the manifest cannot be written, and the part stays detached
+FAULT_INJECTED
+0	all_7_7_0
+1	all_8_8_0
+detached	all_2_2_0
+detached	all_3_3_0
+detached	all_4_4_0
+-- each part is attached only once, whoever is faster
+[0,1,2,3,4]
+0

@@ -177,6 +177,38 @@ TEST(SharedMergeTreeRecords, AttemptIDs)
     EXPECT_THROW(AttemptID::parse("0123456789abcdef0123456789abcdeF-i0"), Exception);
 }
 
+TEST(SharedMergeTreeRecords, OwnerOfBlobKey)
+{
+    for (char kind : std::string_view("iumc"))
+    {
+        for (UInt64 counter : {UInt64(0), UInt64(17), std::numeric_limits<UInt64>::max()})
+        {
+            const AttemptID id{epoch, kind, counter};
+            const auto parsed = AttemptID::tryParseBlobKey(id.blobKey(incarnation, 16, 12), incarnation, 16);
+            ASSERT_TRUE(parsed);
+            EXPECT_EQ(parsed->toString(), id.toString());
+        }
+    }
+
+    const String directory = fmt::format("03/{}/{}/", incarnation, epoch);
+    EXPECT_TRUE(AttemptID::tryParseBlobKey(directory + "i0/1", incarnation, 16));
+    /// Whoever cannot say whose object it is must not delete it, so nothing is guessed and nothing is thrown.
+    for (const auto * suffix : {"", "i0", "i0/", "i0/01", "i00/1", "i0/1/", "i0/1/2", "i0/+1", "i0/-1", "i0/1 ", "i0/x", "i/1", "/1", "f0/1", "x0/1", "I0/1",
+        "i18446744073709551616/1", "i0/18446744073709551616", "i0//1"})
+        EXPECT_FALSE(AttemptID::tryParseBlobKey(directory + suffix, incarnation, 16)) << suffix;
+    for (const auto & key : {
+        String(),
+        String("recovery/") + incarnation + "/table",
+        "/" + directory + "i0/1",
+        /// Another shard, table, number of shards or epoch.
+        fmt::format("04/{}/{}/i0/1", incarnation, epoch),
+        fmt::format("3/{}/{}/i0/1", incarnation, epoch),
+        fmt::format("03/{}/{}/i0/1", epoch, epoch),
+        fmt::format("03/{}/{}/i0/1", incarnation, String(epoch).substr(1)),
+        fmt::format("03/{}/0123456789abcdef0123456789abcdeF/i0/1", incarnation)})
+        EXPECT_FALSE(AttemptID::tryParseBlobKey(key, incarnation, 16)) << key;
+}
+
 TEST(SharedMergeTreeRecords, LastOwnerOfReplicaName)
 {
     Replica owner{epoch, incarnation, String(32, 'a'), {}, {}};
@@ -669,6 +701,22 @@ TEST(SharedMergeTreeRecords, FullPartHasManifestAndNoProjections)
     part.own_blobs = 1;
     part.own_bytes = 100;
     expectInvalidRecord(part);
+}
+
+TEST(SharedMergeTreeRecords, TTLHash)
+{
+    auto part = checkFixture<PartRecord>(packed_record);
+    EXPECT_FALSE(part.ttl_hash);
+    part.ttl_hash = "0123456789abcdef0123456789abcdef";
+    const auto text = serializeRecord(part);
+    EXPECT_TRUE(text.contains("\nttl hash: 0123456789abcdef0123456789abcdef\n"));
+    EXPECT_EQ(parseRecord<PartRecord>(text).ttl_hash, part.ttl_hash);
+    EXPECT_EQ(serializeRecord(parseRecord<PartRecord>(text)), text);
+    for (const auto * wrong : {"", "0123456789abcdef0123456789abcde", "0123456789ABCDEF0123456789ABCDEF"})
+    {
+        part.ttl_hash = wrong;
+        expectInvalidRecord(part);
+    }
 }
 
 TEST(SharedMergeTreeRecords, InvalidatedColumns)
