@@ -297,9 +297,12 @@ private:
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, bool * is_replaced = nullptr) const;
     /// Whether nobody has begun to recover the table in another Keeper. Sets a watch for that.
     bool isRecoveryGood(const Joined & current);
-    /// Goes on with the epoch `held` in a new session. Returns nothing if the replica is connected again, or if the epoch was
-    /// closed. Then `held` is empty.
-    std::optional<Obstacle> reconnect(const zkutil::ZooKeeperPtr & keeper);
+    /// Whether `active` of the epoch `held` belongs to this session. Then others see that the process is there, and nothing has to be
+    /// written for that.
+    bool isActiveInSession(zkutil::ZooKeeper & keeper) const;
+    /// Goes on with the epoch `held`, in a new session or after an obstacle. Returns nothing if the replica is connected again, or if
+    /// the epoch was closed. Then `held` is empty.
+    std::optional<Obstacle> reconnect(const zkutil::ZooKeeperPtr & keeper, bool is_active);
     /// Joins with a new epoch. Returns nothing if the replica has joined.
     std::optional<Obstacle> attach(const zkutil::ZooKeeperPtr & keeper);
     /// Returns nothing if the replica has joined, and otherwise the milliseconds to wait, because Keeper is out of memory. Without
