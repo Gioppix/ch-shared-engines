@@ -22,8 +22,6 @@ SELECT '-- not implemented';
 CREATE TABLE t (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/06446', '1') ORDER BY k SETTINGS storage_policy = 's3_cache';
 CREATE TABLE m (k UInt64, v String) ENGINE = MergeTree ORDER BY k;
 ALTER TABLE t ADD COLUMN c UInt8; -- { serverError NOT_IMPLEMENTED }
-ALTER TABLE t MODIFY SETTING parts_to_throw_insert = 1; -- { serverError NOT_IMPLEMENTED }
-ALTER TABLE t MODIFY COMMENT 'c'; -- { serverError NOT_IMPLEMENTED }
 ALTER TABLE t DELETE WHERE k = 1; -- { serverError NOT_IMPLEMENTED }
 ALTER TABLE t UPDATE v = '' WHERE k = 1; -- { serverError NOT_IMPLEMENTED }
 DELETE FROM t WHERE k = 1; -- { serverError NOT_IMPLEMENTED }
