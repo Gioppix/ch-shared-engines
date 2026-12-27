@@ -5,7 +5,7 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 
 #include <algorithm>
-#include <ctime>
+#include <chrono>
 
 
 namespace DB
@@ -256,7 +256,8 @@ void SharedMergeTreeGarbageReader::findState(Row & row, bool is_dropped) const
     if (row.entry)
     {
         const Int64 ready_time = row.remove_time + (is_dropped ? std::max(lifetimes.parts, lifetimes.dropped_parts) : lifetimes.parts);
-        if (ready_time > 1000 * static_cast<Int64>(time(nullptr)))
+        const Int64 now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        if (ready_time > now)
         {
             row.state = State::WaitsForAge;
             row.ready_time = ready_time;
