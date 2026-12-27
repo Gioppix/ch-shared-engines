@@ -72,7 +72,7 @@ function check()
     done
 
     echo "SELECT '-- replicated';"
-    replicated="ReplicatedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/TABLE', '1')"
+    replicated="ReplicatedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/TABLE', '1')"
     check "$replicated" "$wide" "MODIFY COLUMN b UInt64" "RENAME COLUMN a TO g"
     check "$replicated" "$wide" "MODIFY COLUMN b UInt64" "DROP COLUMN n.y" "RENAME COLUMN n.x TO n.z"
 } | $CLICKHOUSE_CLIENT --mutations_sync 2 --alter_sync 2
