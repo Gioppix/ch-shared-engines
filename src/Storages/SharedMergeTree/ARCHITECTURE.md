@@ -767,6 +767,31 @@ After a finding the replica does not join, so it writes nothing and closes nothi
 
 This works while at least one process remembers. If all servers were restarted too, only epochs that Keeper does not know give a hint (section 10). So the runbook says: after restoring a snapshot of Keeper, start with cleaning switched off, run the reconciler, and only then switch it on. It also says that nobody repairs the log by hand: Keeper raises the counter of the parent with every create, so an entry that is removed and created again leaves a hole behind it, and the table reports a damaged log.
 
+### Who waits for whom
+
+**No task on a shared pool waits without a time limit for another task of the same pool.** Otherwise the pool stands still for ever as soon as as many tasks wait as it has threads (512 for the common schedule pool, much less on small servers), for example after a restart with many tables, and with it the background work of all engines (found by verify and impl-b, 2026-12-27).
+
+So there are three levels, and waiting goes only downwards:
+
+1. **The pool of our own**, with a server setting for its size: the session of a table (join, reconnect, signs of life), the updater (it applies the log), and the task that starts the opening of parts. Others wait for these. A task here waits for no task of any pool. It may wait for Keeper, for a mutex whose holder does the same, and for threads that belong to its table (the opening of parts).
+2. **The common schedule pool and the pool for merges:** the selection of merges and mutations, the task that finds finished mutations, the cleaner with its sweep, the cleaner of dropped tables, the task that resolves commits, the one that writes the definition, and merges and mutations themselves. A refreshable view, a `Buffer` or a consumer that inserts or reads in the background is here too.
+3. **Threads of queries.** They may wait for all of them.
+
+| Who waits | For what | Level | Limit |
+|---|---|---|---|
+| selection of merges and mutations, finished mutations | the head of the log | 2 for 1 | it applies the log in its own thread, and gives up after some seconds if somebody else holds the lock |
+| sweep of orphans | the head of the log | 2 for 1 | one minute, then the sweep begins again later |
+| a merge or mutation that has lost its session | the session | 2 for 1 | as long as it ran itself, at most the cutoff, and at most half of the threads (section 9) |
+| an insert or a query of a view, a `Buffer` or a consumer | session, head or an entry, opened parts | 2 for 1 | the limits of the query. A query without `max_execution_time` has none, which is allowed only because level 1 never waits upwards |
+| the start of a table | the first attempt of the session | 3 for 1 | none, the attempt itself has an end |
+| `ALTER` | the written definition, finished mutations | 3 for 2 | `max_execution_time`, and `lock_acquire_timeout` for earlier mutations |
+| `SYSTEM SYNC REPLICA`, `OPTIMIZE`, statements on partitions | the head | 3 for 1 | `max_execution_time` |
+| `DROP`, `DETACH`, shutdown | merges and the opening of parts of this table | 3 for 2 | none, both are cancelled first |
+
+**A background task applies the log itself, a query never does.** An exception by the memory limit or `KILL QUERY` in the middle of an entry would leave the state of the table half changed.
+
+Whoever adds a wait adds a line here. The condition for production is a server with 1,000 tables that all have work, with a restart, on a pool that has fewer threads than tables.
+
 ## 9. Merge and mutation assignment
 
 Every replica selects work **for itself** when it has a free slot. No coordinator exists, so there is no single point of failure, and load follows free capacity.
