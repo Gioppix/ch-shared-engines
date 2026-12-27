@@ -31,6 +31,7 @@
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/PartitionCommands.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/CurrentThread.h>
@@ -84,7 +85,10 @@ namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsBool allow_remote_fs_zero_copy_replication;
     extern const MergeTreeSettingsBool leader_election;
+    extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_bytes_of_small_files_in_log;
+    extern const MergeTreeSettingsUInt64 shared_merge_tree_max_log_entries;
+    extern const MergeTreeSettingsUInt64 shared_merge_tree_recovery_period_seconds;
     extern const MergeTreeSettingsBool table_disk;
     extern const MergeTreeSettingsBool table_readonly;
 }
@@ -212,9 +216,11 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         SharedMergeTreeSession::Callbacks
         {
             .check_table = [this](const auto & table) { checkTable(table); },
+            .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
             .resume = [this](const auto & joined) { return updater->resume(joined); },
+            .get_max_log_entries = [this] { return getMaxLogEntries(); },
             .find_lost_entries = [this](auto & keeper, const auto & table) { return updater->findLostEntries(keeper, table); },
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
             .is_in_replicated_database = [this]
@@ -316,6 +322,13 @@ String StorageSharedMergeTree::getObjectPath(const String & key) const
     return (std::filesystem::path(overlay_disk->getObjectStorage()->getCommonKeyPrefix()) / key).string();
 }
 
+SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryObjects(const String & incarnation) const
+{
+    return {
+        overlay_disk->getObjectStorage(), getObjectPath(fmt::format("recovery/{}/", incarnation)),
+        getContext()->getReadSettings(), getContext()->getWriteSettings()};
+}
+
 SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
 {
     const auto storage = overlay_disk->getObjectStorage();
@@ -330,8 +343,24 @@ SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
     definition.metadata = ReplicatedMergeTreeTableMetadata(*this, metadata_snapshot).toString();
     definition.columns = metadata_snapshot->getColumns().toString(/*include_comments=*/ true);
 
-    definition.write_table_object = [this, storage](const TableObject & object)
+    definition.token_window = (*getSettings())[MergeTreeSetting::replicated_deduplication_window];
+    definition.has_recovery = (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds] != 0;
+    definition.write_table_object = [this, storage, has_recovery = definition.has_recovery](const TableObject & object)
     {
+        if (has_recovery)
+        {
+            try
+            {
+                getRecoveryObjects(object.incarnation).checkConditionalWrites();
+            }
+            catch (Exception & e)
+            {
+                e.addMessage("while checking whether the table can be recovered from the object storage. "
+                    "With `shared_merge_tree_recovery_period_seconds = 0` it is created without this");
+                throw;
+            }
+        }
+
         auto out = storage->writeObject(
             StoredObject(getObjectPath(fmt::format("recovery/{}/table", object.incarnation))),
             WriteMode::Rewrite, /*attributes=*/ {}, DBMS_DEFAULT_BUFFER_SIZE, getContext()->getWriteSettings());
@@ -385,8 +414,17 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
         || object.root_id != marker.root_id || object.shards != marker.shards)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} describes another table than the one at {}", path, zookeeper_info.path);
 
-    /// Strict, since the structure of a table cannot change yet.
     const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+
+    /// The table decides, because the default can change after it was created. But nobody shall believe in a recovery that is not there.
+    const UInt64 recovery_period = (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds];
+    if (std::ranges::contains(metadata_snapshot->settings_changes_names, recovery_setting_name)
+        && (recovery_period != 0) != table.table->hasRecovery())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The table at {} was created {} recovery from the object storage, and this cannot be changed, so the setting `{}` cannot be {} here",
+            zookeeper_info.path, table.table->hasRecovery() ? "with" : "without", recovery_setting_name, recovery_period);
+
+    /// Strict, since the structure of a table cannot change yet.
     const auto columns = ColumnsDescription::parse(table.columns);
     const auto metadata = ReplicatedMergeTreeTableMetadata::parseAndNormalize(
         table.metadata, columns,
@@ -803,6 +841,11 @@ UInt64 StorageSharedMergeTree::getMaxBytesOfSmallFiles() const
     return 0;
 }
 
+UInt64 StorageSharedMergeTree::getMaxLogEntries() const
+{
+    return std::max<UInt64>(1, (*getSettings())[MergeTreeSetting::shared_merge_tree_max_log_entries]);
+}
+
 SharedMergeTreePartAttemptPtr StorageSharedMergeTree::tryStartPart(
     const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const
 {
@@ -869,8 +912,10 @@ PackedFilesHeadPtr StorageSharedMergeTree::readMetadata(const PartRecord & recor
 
 Manifest StorageSharedMergeTree::readManifest(const PartRecord & record) const
 {
-    /// As a file of the disk, so that the manifest is read through the same caches as the files of a part.
-    const auto directory = std::filesystem::path(relative_data_path) / ("manifest_" + getPartDirectory(record.name, record.uid));
+    /// As a file of the disk, so that the manifest is read through the same caches as the files of a part. Two statements can
+    /// attach the same part at the same time, so each reader has a directory of its own.
+    const auto directory = std::filesystem::path(relative_data_path)
+        / fmt::format("manifest_{}_{}", getPartDirectory(record.name, record.uid), getRandomASCIIString(8));
     const auto path = directory / "manifest";
     VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> files;
     files.push_back({"manifest", {StoredObject(getObjectPath(record.manifest->key), path, record.manifest->size)}, {}});
@@ -878,6 +923,31 @@ Manifest StorageSharedMergeTree::readManifest(const PartRecord & record) const
     SCOPE_EXIT_MEMORY_SAFE({ overlay_disk->removeRecursive(directory); });
 
     return parseRecord<Manifest>(readMetadata(record, path, record.manifest->size, record.metadata_hash)->getData());
+}
+
+void StorageSharedMergeTree::setBlockNumber(IMergeTreeDataPart & part, Int64 block_number)
+{
+    part.info.min_block = block_number;
+    part.info.max_block = block_number;
+    part.setName(part.getNewName(part.info));
+
+    /// With `part_minmax_index_columns = 'with_block_number_offset'`, parts are skipped by the range of `_block_number`. So the index
+    /// may never be older than the block number, or queries would leave out the rows of the part.
+    const auto metadata_snapshot = part.getMetadataSnapshot();
+    const auto settings = part.storage.getSettings();
+    const auto columns = getMinMaxColumns(*metadata_snapshot, settings);
+    const auto num_key_columns = getMinMaxColumns(*metadata_snapshot, settings, MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY).size();
+    const auto old_index = part.getMinMaxIndex();
+    if (columns.size() == num_key_columns && old_index->hyperrectangle.size() <= num_key_columns)
+        return;
+    auto index = std::make_shared<IMergeTreeDataPart::MinMaxIndex>(*old_index);
+    if (!index->initialized)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The part {} has no min-max index before its commit", part.name);
+    /// The ranges of an earlier request go in any case: the setting can change between two requests. An unknown range skips nothing.
+    index->hyperrectangle.erase(index->hyperrectangle.begin() + num_key_columns, index->hyperrectangle.end());
+    index->hyperrectangle.resize(columns.size(), Range::createWholeUniverse());
+    index->setComputedBlockColumns(part, part.rows_count, metadata_snapshot);
+    part.setMinMaxIndex(std::move(index));
 }
 
 void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid)
@@ -910,6 +980,8 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         files.push_back({blob.path, {StoredObject(getObjectPath(blob.key), directory / blob.path, blob.size)}, {}});
     for (auto & small_file : manifest.files)
         files.push_back({small_file.path, {}, std::move(small_file.data)});
+    if (record.invalidated_columns)
+        files.push_back({IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, {}, *record.invalidated_columns});
     mountDirectory(*overlay_disk, directory, std::move(files));
 
     MutableDataPartPtr part;
@@ -1020,10 +1092,9 @@ void StorageSharedMergeTree::checkAlterPartitionIsPossible(
 {
     for (const auto & command : commands)
     {
-        if (command.type != PartitionCommand::DROP_PARTITION)
+        if (command.type != PartitionCommand::DROP_PARTITION && command.type != PartitionCommand::ATTACH_PARTITION
+            && command.type != PartitionCommand::DROP_DETACHED_PARTITION)
             throwNotImplemented(command.typeToString());
-        if (command.detach)
-            throwNotImplemented("DETACH PARTITION");
     }
     MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, query_context);
 }
@@ -1177,11 +1248,6 @@ CursorPromotersMap StorageSharedMergeTree::buildPromoters()
 void StorageSharedMergeTree::dropPartsNoWaitNoThrow(const Strings &)
 {
     LOG_ERROR(log, "{} does not support the removal of parts yet, so nothing is removed", getName());
-}
-
-PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(const PartitionCommand &, const StorageMetadataPtr &, ContextPtr)
-{
-    throwNotImplemented("ATTACH PARTITION");
 }
 
 void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr &, const ASTPtr &, bool, ContextPtr)

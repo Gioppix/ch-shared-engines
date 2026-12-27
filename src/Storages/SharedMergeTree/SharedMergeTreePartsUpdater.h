@@ -91,6 +91,12 @@ public:
     Snapshot getSnapshot() const;
     Snapshot getSnapshot(const NameSet & partition_ids) const;
 
+    /// The records of the detached parts at the same position, by their uid. No query reads such a part, so none of them is open.
+    using DetachedParts = MapWithMemoryTracking<String, std::shared_ptr<const SharedMergeTree::PartRecord>>;
+    DetachedParts getDetachedParts() const;
+    /// Nothing if there is none with this uid.
+    std::shared_ptr<const SharedMergeTree::PartRecord> tryGetDetachedPart(const String & uid) const;
+
     /// Applies the log up to the head in the session of `joined_`, and returns the parts of these partitions. Throws if
     /// `joined_` is not the current one any more.
     Snapshot applyToHead(const JoinedPtr & joined_, const NameSet & partition_ids, const CheckCancelled & check_cancelled);
@@ -142,6 +148,13 @@ public:
     Int64 getPosition() const { return position; }
     /// Whether a new entry has to do without small files.
     bool isLogTooLongForSmallFiles() const;
+    /// The newest entry that this server has applied or committed.
+    Int64 getNewestEntry() const { return std::max<Int64>(position, acknowledged); }
+    /// The number of entries in the log, if this server knows it without a request. Others can have made it shorter since.
+    /// Nothing if there is an entry that the updater has not read yet, no matter who has written it and whether its writer knows that.
+    /// The updater can be stuck, so nobody may take the last known length for the present one then.
+    std::optional<UInt64> tryGetLogLength() const;
+    UInt64 readLogLength(const Joined & current);
 
     /// The time of the oldest entry that was read and not applied, in milliseconds by the clock of Keeper. 0 if there is none.
     Int64 getOldestUnappliedTime() const { return oldest_unapplied_time; }
@@ -211,6 +224,13 @@ private:
         Int64 position = -1;
         String last_entry_id;
         TrackedParts parts;
+        DetachedParts detached;
+    };
+
+    struct DetachedChange
+    {
+        DetachedParts added;
+        VectorWithMemoryTracking<String> removed;
     };
 
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
@@ -223,10 +243,18 @@ private:
         Int64 czxid;
         Int64 ctime;
     };
-    using LogEntries = VectorWithMemoryTracking<ReadEntry>;
+    struct LogRead
+    {
+        VectorWithMemoryTracking<ReadEntry> entries;
+        /// The size of the entries in Keeper.
+        size_t bytes = 0;
+        /// More than `max_lag` entries have not been applied. Then `entries` is empty.
+        bool is_too_far_behind = false;
+    };
     /// Reads the entries after `last` together with the own epoch. An incomplete batch means that this is the head.
     /// Returns nothing if the epoch was closed.
-    std::optional<LogEntries> readLog(const Joined & current, Int64 last, size_t max_entries);
+    std::optional<LogRead> readLog(const Joined & current, Int64 last, size_t max_entries, std::optional<UInt64> max_lag);
+    static size_t getNextReadSize(size_t max_entries, const LogRead & last);
 
     std::optional<String> findLostWrites(const Joined & current) const;
     /// Compares the log with the last entries that this process has applied and acknowledged. `last_trimmable` is the last one
@@ -246,8 +274,11 @@ private:
     bool isWatchingNextEntry() const;
     /// Sets the watch and looks in one step, so no entry is missed in between. Returns true if the entry is already there.
     bool watchNextEntry(const Joined & current);
+    struct EntryWatch;
+    void setNextEntryWatch(EntryWatch watch);
     /// Everything that belongs to one position changes under one lock.
-    void change(TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, EntryID last_entry);
+    void change(
+        TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, DetachedChange detached, EntryID last_entry);
     void writePosition(const Joined & current);
     /// Without this, removed parts would stay in memory although nobody reads them, and all of them would count as used.
     /// A task of its own, because it waits until their directories are deleted, and a slow disk must not hold back the log.
@@ -272,6 +303,7 @@ private:
 
     /// The current state. Guarded by the lock of the parts of the storage, like the parts that are opened.
     TrackedParts parts;
+    DetachedParts detached_parts;
     std::atomic<Int64> position = -1;
     std::atomic<UInt64> unopened_generation = 0;
     std::atomic<size_t> unopened_count = 0;
@@ -301,7 +333,7 @@ private:
     };
     std::atomic<Forgetting> forgetting = Forgetting::No;
     time_t forgetting_since = 0;
-    /// The last watch that was set in this session.
+    /// The last watch that was set in this session. Changed only by `setNextEntryWatch`.
     EntryWatch next_entry_watch;
     /// The last content of the position node, and when it can be written again.
     SharedMergeTree::Position published;
@@ -331,8 +363,12 @@ private:
     /// How many more `resolveCommits` has taken out for a moment.
     size_t resolving_commits = 0;
 
-    /// The number of entries in the log when it was read for the last time.
+    /// Of the last request that has read it.
     std::atomic<UInt64> log_length = 0;
+    /// `has_fired` of `next_entry_watch`, for those who must not wait for `apply_mutex`. Guarded by `state_mutex`.
+    std::shared_ptr<std::atomic<bool>> has_unread_entry;
+    /// Since the last join, there was a moment without an entry left to apply.
+    bool has_reached_head = false;
     std::atomic<Int64> acknowledged = -1;
     /// The same with the `id`. Guarded by `state_mutex`.
     EntryID last_acknowledged;

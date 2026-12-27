@@ -177,6 +177,38 @@ TEST(SharedMergeTreeRecords, AttemptIDs)
     EXPECT_THROW(AttemptID::parse("0123456789abcdef0123456789abcdeF-i0"), Exception);
 }
 
+TEST(SharedMergeTreeRecords, OwnerOfBlobKey)
+{
+    for (char kind : std::string_view("iumc"))
+    {
+        for (UInt64 counter : {UInt64(0), UInt64(17), std::numeric_limits<UInt64>::max()})
+        {
+            const AttemptID id{epoch, kind, counter};
+            const auto parsed = AttemptID::tryParseBlobKey(id.blobKey(incarnation, 16, 12), incarnation, 16);
+            ASSERT_TRUE(parsed);
+            EXPECT_EQ(parsed->toString(), id.toString());
+        }
+    }
+
+    const String directory = fmt::format("03/{}/{}/", incarnation, epoch);
+    EXPECT_TRUE(AttemptID::tryParseBlobKey(directory + "i0/1", incarnation, 16));
+    /// Whoever cannot say whose object it is must not delete it, so nothing is guessed and nothing is thrown.
+    for (const auto * suffix : {"", "i0", "i0/", "i0/01", "i00/1", "i0/1/", "i0/1/2", "i0/+1", "i0/-1", "i0/1 ", "i0/x", "i/1", "/1", "f0/1", "x0/1", "I0/1",
+        "i18446744073709551616/1", "i0/18446744073709551616", "i0//1"})
+        EXPECT_FALSE(AttemptID::tryParseBlobKey(directory + suffix, incarnation, 16)) << suffix;
+    for (const auto & key : {
+        String(),
+        String("recovery/") + incarnation + "/table",
+        "/" + directory + "i0/1",
+        /// Another shard, table, number of shards or epoch.
+        fmt::format("04/{}/{}/i0/1", incarnation, epoch),
+        fmt::format("3/{}/{}/i0/1", incarnation, epoch),
+        fmt::format("03/{}/{}/i0/1", epoch, epoch),
+        fmt::format("03/{}/{}/i0/1", incarnation, String(epoch).substr(1)),
+        fmt::format("03/{}/0123456789abcdef0123456789abcdeF/i0/1", incarnation)})
+        EXPECT_FALSE(AttemptID::tryParseBlobKey(key, incarnation, 16)) << key;
+}
+
 TEST(SharedMergeTreeRecords, LastOwnerOfReplicaName)
 {
     Replica owner{epoch, incarnation, String(32, 'a'), {}, {}};
@@ -342,6 +374,41 @@ TEST(SharedMergeTreeRecords, BoundedDiagnostics)
     };
     check(Format{}, "format version: 1\nlayout version: 1\nfeature: ", "\n");
     check(Recovery{}, "format version: 1\ngeneration: 0\nstate: ", "\nposition: 0\n");
+}
+
+TEST(SharedMergeTreeRecords, RecoverableTable)
+{
+    Format format;
+    EXPECT_FALSE(format.has(Format::recovery));
+    format.features.emplace_back(Format::recovery);
+    const String format_text = "format version: 1\nlayout version: 1\nfeature: recovery\n";
+    EXPECT_EQ(serializeRecord(format), format_text);
+    EXPECT_TRUE(parseRecord<Format>(format_text).has(Format::recovery));
+    EXPECT_THROW(parseRecord<Format>(format_text + "feature: recovery\n"), Exception);
+
+    const auto id = AttemptID{epoch, 'f', 0}.toString();
+    auto text = [&](const String & generation, const String & state, const String & last, const String & id_line)
+    {
+        return "format version: 1\ngeneration: " + generation + "\nstate: " + state + "\nposition: " + last + "\n" + id_line;
+    };
+    const String id_line = "id: " + id + "\n";
+    for (const auto * state : {"starting", "on"})
+    {
+        const auto recovery = parseRecord<Recovery>(text("2", state, "7", id_line));
+        EXPECT_EQ(recovery.state, state);
+        EXPECT_EQ(recovery.id, id);
+        EXPECT_EQ(serializeRecord(recovery), text("2", state, "7", id_line));
+        EXPECT_THROW(parseRecord<Recovery>(text("0", state, "7", id_line)), Exception);
+        EXPECT_THROW(parseRecord<Recovery>(text("2", state, "7", "")), Exception);
+        EXPECT_THROW(parseRecord<Recovery>(text("2", state, "7", "id: x\n")), Exception);
+    }
+    EXPECT_THROW(parseRecord<Recovery>(text("0", "off", "0", id_line)), Exception);
+    EXPECT_THROW(parseRecord<Recovery>(text("0", "off", "1", "")), Exception);
+
+    const String tokens = "format version: 1\ntoken: all_1_2\ntoken: all_3_4\n";
+    EXPECT_EQ(parseRecord<InsertTokens>(tokens).tokens.size(), 2);
+    EXPECT_EQ(serializeRecord(parseRecord<InsertTokens>(tokens)), tokens);
+    EXPECT_THROW(parseRecord<InsertTokens>(tokens + "token: all_1_2\n"), Exception);
 }
 
 TEST(SharedMergeTreeRecords, CanonicalExtensions)

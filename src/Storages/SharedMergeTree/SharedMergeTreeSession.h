@@ -25,6 +25,7 @@ using ZooKeeperPtr = std::shared_ptr<ZooKeeper>;
 namespace DB
 {
 
+class SharedMergeTreeRecoveryObjects;
 struct StorageID;
 struct ZooKeeperRetriesInfo;
 
@@ -65,6 +66,10 @@ public:
         UInt64 shards = 0;
         String metadata;
         String columns;
+        /// The table can be recovered without Keeper, see `RECOVERY.md`.
+        bool has_recovery = false;
+        /// How many deduplication tokens a partition keeps. The recovery state contains it.
+        UInt64 token_window = 0;
         /// Object storage has no transaction with Keeper, so this is called before the table is created there.
         std::function<void(const SharedMergeTree::TableObject &)> write_table_object;
         /// Called only if Keeper has never created a table with this object, so nothing can refer to it.
@@ -94,6 +99,8 @@ public:
     {
         /// Throws if the definition or the disk of this server does not fit the table.
         std::function<void(const SharedMergeTreeKeeper::OpenResult &)> check_table;
+        /// For a table with the feature `recovery`.
+        std::function<SharedMergeTreeRecoveryObjects(const String & incarnation)> get_recovery_objects;
         /// Reads the parts in the new epoch. Returns the number of the last entry of the log that they contain.
         std::function<Int64(const Joined &)> load;
         /// The parts that were loaded become the parts of the table. Called before anybody else gets the new epoch.
@@ -101,6 +108,8 @@ public:
         /// The epoch goes on in a new session, so the parts are still the right ones. Returns why this is not possible, if Keeper
         /// does not have everything that it has confirmed before.
         std::function<std::optional<String>(const JoinedPtr &)> resume;
+        /// See the setting `shared_merge_tree_max_log_entries`.
+        std::function<UInt64()> get_max_log_entries;
         /// Before a join with a new epoch. Returns which entries of the log are missing although this process knows them.
         std::function<std::optional<String>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &)> find_lost_entries;
         /// `can_read` is false if other replicas do not have to keep the data of this one any more.
@@ -122,6 +131,13 @@ public:
 
     /// Looks at the epoch as soon as possible, without waiting for its watch.
     void schedule();
+
+    /// For a replica that is too far behind the log. Without an open epoch, it holds back nobody. It joins again from the set of parts.
+    /// `was_in_vain` is true if it has not caught up since the last join. Then it waits longer each time. Returns false if the epoch
+    /// can still be open.
+    bool closeLateEpoch(const Joined & current, bool was_in_vain);
+    /// The last join has helped, so the next one does not have to wait.
+    void onLogApplied();
 
     /// Stops the background task. The replica is readonly and does not join again. Can be called repeatedly, also before `start`.
     void stop();
@@ -184,9 +200,9 @@ public:
     /// The id of a new fence of this epoch. All fences take their numbers from here, so no two of them are the same.
     SharedMergeTree::AttemptID makeFence(const Joined & current);
 
-    /// Called while the exception of a read is handled that has not found an object of the part. Returns the exception for the client:
-    /// the object was deleted because the epoch was closed that has to protect it, or it is lost, or nobody knows. Without
-    /// `protector` it is known that the epoch was closed.
+    /// Called while the exception of a failed read is handled, usually because an object of the part was not found. Returns the
+    /// exception for the client: the object was deleted because the epoch was closed that has to protect it, or it is lost, or nobody
+    /// knows. Without `protector` it is known that the epoch was closed.
     std::exception_ptr explainMissingObject(const String & part_name, const std::optional<Protector> & protector);
 
     JoinedPtr tryGetJoined() const;
@@ -209,6 +225,9 @@ private:
 
     using OpenResult = SharedMergeTreeKeeper::OpenResult;
     using JoinMode = SharedMergeTreeKeeper::JoinMode;
+
+    /// Writes the first state of a new table to the object storage, and turns recovery on.
+    void startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened) const;
 
     zkutil::ZooKeeperPtr getKeeper() const;
     OpenResult open(zkutil::ZooKeeper & keeper) const;
@@ -291,6 +310,10 @@ private:
     /// returns the milliseconds until the next one. Returns nothing if the epoch was closed.
     std::optional<UInt64> signLife(zkutil::ZooKeeper & keeper);
     void forgetHeld();
+    /// The parts could not be loaded in the epoch `held`, so it holds back the whole log. This must not go on for ever.
+    void closeUnloadedEpoch(const zkutil::ZooKeeperPtr & keeper);
+    /// The pause after a join that has not helped a replica that is too far behind.
+    std::optional<Obstacle> findPauseBeforeJoin() const;
     /// Returns false if the epoch can still be open.
     bool closeEpoch(const Joined & current);
 
@@ -323,6 +346,11 @@ private:
     bool readonly_ends_by_itself;
     time_t readonly_start_time = 0;
     std::optional<CurrentMetrics::Increment> readonly_metric;
+
+    /// The joins since the replica has caught up with the log for the last time, and the time since the epoch of the last one was
+    /// closed because of the length of the log.
+    size_t joins_in_vain = 0;
+    Stopwatch since_join_in_vain;
 
     /// The number for the next entry that an own epoch writes without a block number. Joining uses 0.
     std::atomic<UInt64> next_fence = 1;

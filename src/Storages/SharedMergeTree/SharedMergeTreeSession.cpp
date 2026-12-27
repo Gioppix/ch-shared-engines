@@ -9,7 +9,10 @@
 #include <Parsers/StorageID.h>
 #include <Storages/DropPostponedException.h>
 #include <Storages/MergeTree/checkDataPart.h>
+#include <Storages/SharedMergeTree/RecoveryChain.h>
+#include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/ErrnoException.h>
 #include <Common/Exception.h>
@@ -57,6 +60,8 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_create_table_throw_after_join[];
+    extern const char smt_create_table_throw_before_recovery_is_on[];
+    extern const char smt_create_table_throw_before_recovery_starts[];
     extern const char smt_drop_replica_pause_before_removal[];
     extern const char smt_disconnect_like_crash[];
     extern const char smt_epoch_status_fail[];
@@ -80,6 +85,9 @@ constexpr size_t min_retry_ms = 100;
 constexpr size_t max_retry_ms = 10'000;
 /// Closing the epoch only saves time for the next process, so it must not hold up the shutdown of a server.
 constexpr size_t max_close_ms = 3'000;
+/// After a join that was in vain. Each one costs a read of all parts and holds back the log again.
+constexpr UInt64 min_pause_before_join_ms = 10'000;
+constexpr UInt64 max_pause_before_join_ms = 600'000;
 
 constexpr auto no_uuid_message
     = "A SharedMergeTree table needs a UUID, which a table has only in a database with the engine Atomic or Replicated";
@@ -435,6 +443,12 @@ void SharedMergeTreeSession::createOrJoin(
         }
 
         callbacks.check_table(opened);
+        if (opened.recovery.state == "starting")
+        {
+            /// Also if somebody else has created the table, whose server can be gone. What counts is what the next look finds.
+            startRecovery(*keeper, definition, opened);
+            continue;
+        }
         rememberFirstLook(opened);
 
         auto mode = JoinMode::Create;
@@ -510,7 +524,7 @@ void SharedMergeTreeSession::createTable(
     registry.shards = marker.shards;
 
     /// Throws if the path is not allowed.
-    unfinished->table = std::make_unique<SharedMergeTreeKeeper>(marker, registry);
+    unfinished->table = std::make_unique<SharedMergeTreeKeeper>(marker, registry, definition.has_recovery);
     const auto & table = *unfinished->table;
 
     /// The author of this entry never joins. The multi records its epoch as closed.
@@ -547,6 +561,55 @@ void SharedMergeTreeSession::createTable(
         return;
     }
     unfinished.reset();
+}
+
+void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened) const
+{
+    const auto & table = *opened.table;
+    const auto & recovery = opened.recovery;
+    const auto objects = callbacks.get_recovery_objects(table.getMarker().incarnation);
+
+    auto chain = readRecoveryChain(objects, recovery.generation);
+    if (!chain)
+    {
+        const auto path = table.logPath(recovery.position);
+        String data;
+        /// Entries are removed only after recovery was turned on, so somebody else was faster.
+        if (!keeper.tryGet(path, data))
+            return;
+        const auto entry = parseRecord<LogEntry>(data);
+        if (entry.id != recovery.id)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} has the id {}, but the recovery of the table starts with {}",
+                path, entry.id, *recovery.id);
+
+        TableState nothing;
+        nothing.incarnation = table.getMarker().incarnation;
+        nothing.generation = recovery.generation;
+        StateFold fold(std::move(nothing), definition.token_window);
+        fold.apply(recovery.position, entry);
+        const auto name = StateName{
+            .is_first = true, .generation = recovery.generation, .position = recovery.position, .id = randomID()}.toString();
+        objects.write(name, std::move(fold).finish().state);
+
+        fiu_do_on(FailPoints::smt_create_table_throw_before_recovery_starts,
+        {
+            throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the first state of the table counts");
+        });
+        objects.writeOnce(getGenerationStartName(recovery.generation), GenerationStart{name, {}});
+
+        /// It can be the state of somebody else.
+        chain = readRecoveryChain(objects, recovery.generation);
+        if (!chain)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} of the table at {} was written, but it is not there",
+                getGenerationStartName(recovery.generation), identity.table_path);
+    }
+
+    fiu_do_on(FailPoints::smt_create_table_throw_before_recovery_is_on,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before recovery is turned on");
+    });
+    table.setRecoveryOn(keeper, opened, chain->position, chain->id);
+    LOG_DEBUG(log, "The recovery of the table {} at {} starts with {}", table.getMarker().incarnation, identity.table_path, chain->beginning);
 }
 
 void SharedMergeTreeSession::rememberFirstLook(const OpenResult & opened)
@@ -621,6 +684,13 @@ std::optional<UInt64> SharedMergeTreeSession::join(
     const zkutil::ZooKeeperPtr & keeper, OpenResult opened, JoinMode mode,
     const std::optional<SharedMergeTreeKeeper::Observation> & observation)
 {
+    /// Without an epoch nothing can be committed, so nothing is acknowledged that a recovery could not find. This is enough because
+    /// `on` never changes. If recovery can be turned on or off for a table that exists, replicas have joined already when the state is
+    /// `starting`, and then each commit has to check the state too.
+    if (opened.recovery.state == "starting")
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The table at {} has the replica {}, although its recovery was never turned on", identity.table_path, identity.replica);
+
     const auto backoff = SharedMergeTreeKeeperBackoff::get(*keeper);
     auto request = backoff->tryStart();
     if (const auto pause_ms = request.remainingPauseMs())
@@ -933,7 +1003,8 @@ void SharedMergeTreeSession::holdFoundEpoch(const zkutil::ZooKeeperPtr & keeper,
 
     auto found = std::make_shared<Joined>();
     found->keeper = keeper;
-    found->table = std::make_shared<const SharedMergeTreeKeeper>(opened.table->getMarker(), opened.table->getRegistry());
+    found->table = std::make_shared<const SharedMergeTreeKeeper>(
+        opened.table->getMarker(), opened.table->getRegistry(), opened.table->hasRecovery());
     found->epoch = {.epoch = epoch, .marker_czxid = 0, .epoch_czxid = opened.member_epoch_czxid};
     held = std::move(found);
     is_held_loaded = false;
@@ -948,6 +1019,54 @@ void SharedMergeTreeSession::forgetHeld()
 {
     held.reset();
     is_held_loaded = false;
+}
+
+bool SharedMergeTreeSession::closeLateEpoch(const Joined & current, bool was_in_vain)
+{
+    if (!closeEpoch(current))
+        return false;
+    std::lock_guard lock(mutex);
+    joins_in_vain = was_in_vain ? joins_in_vain + 1 : 0;
+    since_join_in_vain.restart();
+    return true;
+}
+
+void SharedMergeTreeSession::onLogApplied()
+{
+    std::lock_guard lock(mutex);
+    joins_in_vain = 0;
+}
+
+void SharedMergeTreeSession::closeUnloadedEpoch(const zkutil::ZooKeeperPtr & keeper)
+{
+    const UInt64 max_log_entries = callbacks.get_max_log_entries();
+    Coordination::Stat stat;
+    if (!keeper->exists(held->table->logPath(), &stat) || static_cast<UInt64>(stat.numChildren) <= max_log_entries)
+        return;
+
+    const Joined current{keeper, held->table, held->epoch, held->attempts};
+    if (!closeLateEpoch(current, /*was_in_vain=*/ true))
+        return;
+    LOG_WARNING(log, "The parts of the table could not be loaded in the epoch {}, and the log of the table has {} entries, more than {} "
+        "(`shared_merge_tree_max_log_entries`). The epoch would hold back all of them, so it was closed",
+        held->epoch.epoch, stat.numChildren, max_log_entries);
+    forgetHeld();
+}
+
+std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::findPauseBeforeJoin() const
+{
+    std::lock_guard lock(mutex);
+    if (!joins_in_vain)
+        return {};
+    const auto pause_ms = std::min(max_pause_before_join_ms, min_pause_before_join_ms << std::min<size_t>(joins_in_vain - 1, 10));
+    const auto elapsed_ms = since_join_in_vain.elapsedMilliseconds();
+    if (elapsed_ms >= pause_ms)
+        return {};
+    return Obstacle{
+        .reason = fmt::format(
+            "The replica was too far behind the log of the table (see the setting `shared_merge_tree_max_log_entries`), and to join again "
+            "has not helped {} times in a row, so it waits before the next time. The reason is in the log of this server", joins_in_vain),
+        .retry_ms = pause_ms - elapsed_ms};
 }
 
 std::optional<UInt64> SharedMergeTreeSession::signLife(zkutil::ZooKeeper & keeper)
@@ -1018,6 +1137,10 @@ void SharedMergeTreeSession::run()
         std::optional<Obstacle> obstacle;
         if (held && is_held_loaded)
             obstacle = reconnect(keeper);
+        else if (held)
+            closeUnloadedEpoch(keeper);
+        if (!obstacle && !tryGetJoined())
+            obstacle = findPauseBeforeJoin();
         if (!obstacle && !tryGetJoined())
             obstacle = attach(keeper);
 
@@ -1215,7 +1338,8 @@ std::optional<SharedMergeTreeKeeper::OpenResult> SharedMergeTreeSession::openFor
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
             "The path {} has no table of SharedMergeTree with the root {}, or the table is being recovered", location.table_path, location.root);
     if (!member.table)
-        member.table = std::make_shared<const SharedMergeTreeKeeper>(opened.table->getMarker(), opened.table->getRegistry());
+        member.table = std::make_shared<const SharedMergeTreeKeeper>(
+            opened.table->getMarker(), opened.table->getRegistry(), opened.table->hasRecovery());
     else if (opened.table->getMarker().incarnation != member.table->getMarker().incarnation)
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table at {} was dropped and created again in the meantime", location.table_path);
     return opened;

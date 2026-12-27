@@ -165,6 +165,11 @@ private:
         for (auto p_id = begin; p_id < detached_parts.size(); ++p_id)
         {
             auto & part = detached_parts[p_id];
+            if (part.record)
+            {
+                parts_sizes.at(p_id - begin) = part.record->bytes_on_disk;
+                continue;
+            }
             auto part_path = fs::path(MergeTreeData::DETACHED_DIR_NAME) / part.dir_name;
             auto relative_path = fs::path(current_info.data->getRelativeDataPath()) / part_path;
             worker_state.tasks.push_back({part.disk, pathToGenericString(relative_path), &parts_sizes.at(p_id - begin)});
@@ -237,7 +242,7 @@ private:
                 Poco::Timestamp modification_time{};
                 try
                 {
-                    modification_time = p.disk->getLastModified(pathToGenericString(fs::path(current_info.data->getRelativeDataPath()) / MergeTreeData::DETACHED_DIR_NAME / p.dir_name));
+                    modification_time = p.record ? Poco::Timestamp::fromEpochTime(p.record->modification_time) : p.disk->getLastModified(pathToGenericString(fs::path(current_info.data->getRelativeDataPath()) / MergeTreeData::DETACHED_DIR_NAME / p.dir_name));
                 }
                 catch (const fs::filesystem_error &)
                 {
@@ -248,7 +253,7 @@ private:
             if (columns_mask[src_index++])
                 new_columns[res_index++]->insert(p.disk->getName());
             if (columns_mask[src_index++])
-                new_columns[res_index++]->insert((fs::path(current_info.data->getFullPathOnDisk(p.disk)) / MergeTreeData::DETACHED_DIR_NAME / p.dir_name).string());
+                new_columns[res_index++]->insert(p.record ? "" : (fs::path(current_info.data->getFullPathOnDisk(p.disk)) / MergeTreeData::DETACHED_DIR_NAME / p.dir_name).string());
             if (columns_mask[src_index++])
                 new_columns[res_index++]->insert(p.valid_name ? p.prefix : Field());
             if (columns_mask[src_index++])
@@ -277,7 +282,7 @@ StorageSystemDetachedParts::StorageSystemDetachedParts(const StorageID & table_i
         {"bytes_on_disk",    make_intrusive<DataTypeUInt64>(), "Total size of all the data part files in bytes."},
         {"modification_time",make_intrusive<DataTypeDateTime>(), "The time the directory with the data part was modified. This usually corresponds to the time when detach happened."},
         {"disk",             make_intrusive<DataTypeString>(), "The name of the disk that stores this data part."},
-        {"path",             make_intrusive<DataTypeString>(), "The path of the disk to the file of this data part."},
+        {"path",             make_intrusive<DataTypeString>(), "The path of the disk to the file of this data part. Empty for `SharedMergeTree`, where a detached part has no directory."},
         {"reason",           make_intrusive<DataTypeNullable>(make_intrusive<DataTypeString>()), "The explanation why this part was detached."},
         {"min_block_number", make_intrusive<DataTypeNullable>(make_intrusive<DataTypeInt64>()), "The minimum number of data parts that make up the current part after merging."},
         {"max_block_number", make_intrusive<DataTypeNullable>(make_intrusive<DataTypeInt64>()), "The maximum number of data parts that make up the current part after merging."},

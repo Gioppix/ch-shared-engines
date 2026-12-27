@@ -583,7 +583,7 @@ namespace ErrorCodes
     extern const int MEMORY_LIMIT_EXCEEDED;
 }
 
-static String getPartNameFromAST(const ASTPtr & partition)
+String MergeTreeData::getPartNameFromAST(const ASTPtr & partition)
 {
     const auto * literal = partition->as<ASTLiteral>();
     if (!literal)
@@ -6974,7 +6974,8 @@ void MergeTreeData::dropAllData()
     resetColumnSizes();
     unregisterFromMergeSelection(settings_ptr);
 
-    auto detached_parts = getDetachedParts();
+    /// Only the directories of this server. An engine that keeps its detached parts elsewhere decides itself about them.
+    auto detached_parts = MergeTreeData::getDetachedParts();
     for (const auto & part : detached_parts)
     {
         bool is_zero_copy = supportsReplication() && part.disk->supportZeroCopyReplication()
