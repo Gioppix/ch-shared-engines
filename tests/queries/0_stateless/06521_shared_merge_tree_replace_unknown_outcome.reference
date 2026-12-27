@@ -2,28 +2,28 @@ replica 1	1	1000	1
 replica 2	1	1000	1
 detached	0
 -- the request to replace the partition is lost
-UNKNOWN_STATUS_OF_TRANSACTION
+The statement can be repeated
 1 unknown
 0 unknown
 replica 1	1	1000	1
 replica 2	1	1000	1
 detached	0
 -- the reply is lost
-UNKNOWN_STATUS_OF_TRANSACTION
+The statement can be repeated
 1 unknown
 0 unknown
 replica 1	30	735	3
 replica 2	30	735	3
 detached	0
 -- the request to detach three parts is lost
-UNKNOWN_STATUS_OF_TRANSACTION
+The statement can be repeated
 1 unknown
 0 unknown
 replica 1	30	735	3
 replica 2	30	735	3
 detached	0
 -- the reply is lost
-UNKNOWN_STATUS_OF_TRANSACTION
+The statement can be repeated
 1 unknown
 0 unknown
 replica 1	0	0	0
@@ -32,4 +32,17 @@ detached	3
 -- nothing is left over from them
 replica 1	30	735	3
 replica 2	30	735	3
+detached	0
+-- to repeat `ATTACH PARTITION FROM` would add the rows again if only its reply was lost
+look at the partition first
+1 unknown
+0 unknown
+replica 1	30	735	3
+replica 2	30	735	3
+detached	0
+look at the partition first
+1 unknown
+0 unknown
+replica 1	60	1470	6
+replica 2	60	1470	6
 detached	0
