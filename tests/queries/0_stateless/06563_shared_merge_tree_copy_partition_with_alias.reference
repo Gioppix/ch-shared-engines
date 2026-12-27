@@ -1,0 +1,64 @@
+-- a default that contains an EPHEMERAL or ALIAS column
+ephemeral -> other_ephemeral: (BAD_ARGUMENTS) (BAD_ARGUMENTS) (BAD_ARGUMENTS)
+ephemeral -> type_ephemeral: (BAD_ARGUMENTS) (BAD_ARGUMENTS) (BAD_ARGUMENTS)
+ephemeral -> same_ephemeral: ok ok ok
+1	10	60
+2	10	60
+3	10	60
+ordinary_ephemeral -> other_ordinary_ephemeral: (BAD_ARGUMENTS) (BAD_ARGUMENTS) 
+ordinary_ephemeral -> type_ordinary_ephemeral: (BAD_ARGUMENTS) (BAD_ARGUMENTS) 
+ordinary_ephemeral -> same_ordinary_ephemeral: ok ok 
+1	10	60
+2	10	60
+alias -> alias_type: (BAD_ARGUMENTS) (BAD_ARGUMENTS) (BAD_ARGUMENTS)
+-- the statement that the message names
+UPDATE `x` = `x` WHERE 1
+without_default -> to_without_default: ok ok ok
+30	0
+UPDATE `x` = `x` WHERE 1
+ordinary_without_default -> to_ordinary_without_default: ok ok 
+20	0
+-- an index or a projection over an ALIAS column
+INDEX i al TYPE minmax GRANULARITY 1
+index_1 -> other_index_1: (BAD_ARGUMENTS) (BAD_ARGUMENTS) (BAD_ARGUMENTS)
+index_1 -> same_index_1: ok ok ok
+0 0 0 0 
+1 0 0 225 1 240 1 0 0 225 1 240 
+ordinary_index_1 -> other_ordinary_index_1: ok ok 
+ordinary_index_1 -> same_ordinary_index_1: ok ok 
+0 1 0 10140 1 10140 0 1 0 10140 1 10140 
+1 0 0 150 1 150 1 0 0 150 1 150 
+INDEX i al * 2 TYPE set(0) GRANULARITY 1
+index_2 -> other_index_2: (BAD_ARGUMENTS) (BAD_ARGUMENTS) (BAD_ARGUMENTS)
+index_2 -> same_index_2: ok ok ok
+0 0 0 0 
+1 0 0 225 1 240 1 0 0 225 1 240 
+ordinary_index_2 -> other_ordinary_index_2: ok ok 
+ordinary_index_2 -> same_ordinary_index_2: ok ok 
+0 1 0 10140 1 10140 0 1 0 10140 1 10140 
+1 0 0 150 1 150 1 0 0 150 1 150 
+automatic
+index_3 -> other_index_3: (BAD_ARGUMENTS) (BAD_ARGUMENTS) (BAD_ARGUMENTS)
+index_3 -> same_index_3: ok ok ok
+0 0 0 0 
+1 0 0 225 1 240 1 0 0 225 1 240 
+ordinary_index_3 -> other_ordinary_index_3: ok ok 
+ordinary_index_3 -> same_ordinary_index_3: ok ok 
+0 1 0 10140 1 10140 0 1 0 10140 1 10140 
+1 0 0 150 1 150 1 0 0 150 1 150 
+PROJECTION i (SELECT k % 2, sum(al) GROUP BY k % 2)
+index_4 -> other_index_4: (BAD_ARGUMENTS) (BAD_ARGUMENTS) (BAD_ARGUMENTS)
+index_4 -> same_index_4: ok ok ok
+0 0 0 0 
+1 0 0 225 1 240 1 0 0 225 1 240 
+ordinary_index_4 -> other_ordinary_index_4: ok ok 
+ordinary_index_4 -> same_ordinary_index_4: ok ok 
+0 1 0 10140 1 10140 0 1 0 10140 1 10140 
+1 0 0 150 1 150 1 0 0 150 1 150 
+-- nothing in the parts depends on the ALIAS column, or only the order of the columns is another one
+unused -> unused_other: ok ok ok
+1	10	10135
+2	10	10145
+3	10	10155
+ordered -> ordered_other: ok ok ok
+7	8	9
