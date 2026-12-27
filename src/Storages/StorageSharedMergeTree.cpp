@@ -1,3 +1,4 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/StorageSharedMergeTree.h>
 
 #include <Backups/RestorerFromBackup.h>
@@ -229,6 +230,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     loadDataParts(/*skip_sanity_checks=*/ false, /*expected_parts=*/ {});
 
     cleaner = std::make_unique<SharedMergeTreeCleaner>(*this, table_id_, getContext());
+    recovery = std::make_unique<SharedMergeTreeRecovery>(*this, table_id_, getContext());
     updater = std::make_unique<SharedMergeTreePartsUpdater>(*this, table_id_, getContext());
     session = std::make_unique<SharedMergeTreeSession>(
         getContext(), table_id_, getIdentity(zookeeper_info, table_id_, getContext()),
@@ -236,6 +238,11 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         {
             .check_table = [this](const auto & table) { checkTable(table); },
             .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
+            .check_recovery = [this](auto & keeper, const auto & table, Int64 marker_czxid)
+            {
+                return recovery->check(keeper, table, marker_czxid);
+            },
+            .has_recovery_problem = [this] { return recovery->hasProblem(); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
             .resume = [this](const auto & joined) { return updater->resume(joined); },
@@ -479,6 +486,7 @@ void StorageSharedMergeTree::startup()
     }
 
     cleaner->start();
+    recovery->start();
     updater->start();
     session->start();
     background_operations_assignee.start();
@@ -500,6 +508,8 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
 
     if (cleaner)
         cleaner->stop();
+    if (recovery)
+        recovery->stop();
     merger_mutator.merges_blocker.cancelForever();
     stopMerges([](const auto &) { return true; });
     /// Waits for the merges in the background. A commit whose reply was lost is handed over to the updater.
@@ -897,6 +907,11 @@ UInt64 StorageSharedMergeTree::getMaxBytesOfSmallFiles() const
         return max_bytes;
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeSmallFilesLeftOutOfLongLog);
     return 0;
+}
+
+void StorageSharedMergeTree::waitForRecovery(Int64 entry) const
+{
+    recovery->waitForEntry(entry, getCheckCancelled());
 }
 
 UInt64 StorageSharedMergeTree::getMaxLogEntries() const

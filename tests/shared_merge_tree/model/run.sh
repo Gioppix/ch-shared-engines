@@ -95,6 +95,12 @@ if [[ ${3-} == --recovery-only ]]; then
     check None 0 'Model checking completed. No error has been found.'
     check OnlyObserver 12 'Invariant I34 is violated'
     check BeforeSend 12 'Invariant I34 is violated'
+    check JoinedInsert 12 'Invariant I34 is violated'
+    check DeltaAfter 12 'Invariant ChainEnds is violated'
+    check SkipClosed 12 'Invariant I27 is violated'
+    check DropCommitted 12 'Invariant I25 is violated'
+    check NoPosition 12 'Invariant I21 is violated'
+    check JoinProbe 12 'Invariant NoJoinWitness is violated'
 
     model=DeltaFloor
     check None 0 'Model checking completed. No error has been found.'

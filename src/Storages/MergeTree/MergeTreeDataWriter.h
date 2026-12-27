@@ -6,6 +6,7 @@
 #include <Compression/CompressedWriteBuffer.h>
 
 
+#include <Common/VectorWithMemoryTracking.h>
 #include <Interpreters/sortBlock.h>
 
 #include <Processors/Chunk.h>
@@ -121,7 +122,7 @@ public:
         bool defer_fsync = false,
         const MergeTreeTransactionPtr & txn = nullptr,
         const std::function<void(const String &)> & on_directory = {},
-        std::vector<std::pair<String, String>> extra_files = {});
+        VectorWithMemoryTracking<std::pair<String, String>> extra_files = {});
 
     MergeTreeTemporaryPartPtr writeTempPatchPart(
         BlockWithPartition & block,
@@ -180,7 +181,7 @@ private:
         bool defer_fsync,
         const MergeTreeTransactionPtr & txn = nullptr,
         const std::function<void(const String &)> & on_directory = {},
-        std::vector<std::pair<String, String>> extra_files = {});
+        VectorWithMemoryTracking<std::pair<String, String>> extra_files = {});
 
     /// `is_insert` tells whether the parent part is created by an insert.
     static MergeTreeTemporaryPartPtr writeProjectionPartImpl(

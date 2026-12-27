@@ -207,7 +207,7 @@ protected:
         auto next_registry = registry;
         next_marker.incarnation = next_registry.incarnation = reservation.incarnation();
         next_registry.table_path = path;
-        return SharedMergeTreeKeeper(next_marker, next_registry);
+        return SharedMergeTreeKeeper(next_marker, next_registry, /*has_recovery_=*/ false);
     }
 
     Coordination::Requests prepareAnother(const String & path) const
@@ -427,7 +427,7 @@ TEST_F(SharedMergeTreeKeeperTest, PartitionAndJobsStartTogether)
     EXPECT_EQ(first->blockNumber(), 0);
 
     zk->set(table.jobsPath("all"), "", jobs.version);
-    SharedMergeTreeKeeper reopened(marker, registry);
+    SharedMergeTreeKeeper reopened(marker, registry, /*has_recovery_=*/ false);
     auto second = std::get<std::unique_ptr<Insert>>(reopened.allocateInsert(client, joined, "all", {}));
     EXPECT_EQ(second->blockNumber(), 1);
     Coordination::Stat after;
@@ -2843,7 +2843,7 @@ TEST_F(SharedMergeTreeKeeperTest, ValidateTableBeforeChangingMembership)
     auto close = closeEntry(next.epoch);
     auto wrong = registry;
     wrong.bucket = "different";
-    SharedMergeTreeKeeper misplaced(marker, wrong);
+    SharedMergeTreeKeeper misplaced(marker, wrong, /*has_recovery_=*/ false);
     EXPECT_THROW(misplaced.join(*zk, next, record, JoinMode::Attach, &close), Exception);
     EXPECT_THROW(misplaced.dropReplica(*zk, record.replica, owner, close), Exception);
     zk->set("/t/format", serializeRecord(Format{}) + "feature: unknown\n");
@@ -2858,7 +2858,7 @@ TEST_F(SharedMergeTreeKeeperTest, DistinctEpochsAcrossIncarnationsAndSessions)
     auto other_marker = marker;
     auto other_registry = registry;
     other_marker.incarnation = other_registry.incarnation = String(32, '1');
-    SharedMergeTreeKeeper other(other_marker, other_registry);
+    SharedMergeTreeKeeper other(other_marker, other_registry, /*has_recovery_=*/ false);
     const auto random = UUIDHelpers::generateV4();
     auto epoch = table.newEpoch(*zk, random);
     EXPECT_EQ(epoch, table.newEpoch(*zk, random));

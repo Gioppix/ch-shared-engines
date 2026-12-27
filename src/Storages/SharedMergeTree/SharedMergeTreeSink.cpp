@@ -8,6 +8,7 @@
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMemoryTracker.h>
 #include <Common/CurrentMetrics.h>
@@ -21,6 +22,7 @@
 #include <Common/ProfileEventsScope.h>
 #include <Common/Stopwatch.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -263,7 +265,7 @@ bool SharedMergeTreeSink::upload(NewPart & new_part)
     new_part.attempt.reset();
     /// The epoch is the one from the beginning of the upload. If it is closed before the commit, the commit is refused.
     const auto joined = waitUntilJoined();
-    std::vector<std::pair<String, String>> extra_files;
+    VectorWithMemoryTracking<std::pair<String, String>> extra_files;
     if (joined->table->hasRecovery())
         extra_files.emplace_back(InsertTokens::file_name, serializeRecord(InsertTokens{getTokens(new_part), {}}));
     new_part.temp_part = storage.writer.writeTempPart(
@@ -710,7 +712,7 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
     }
 
     may_be_committed = true;
-    storage.updater->acknowledge(*sequence, uid);
+    storage.updater->acknowledge(*sequence, uid, SharedMergeTreePartsUpdater::Durability::Keeper);
     attempt.setCommitted();
     LOG_DEBUG(storage.log, "Inserted the part {} ({}) with the log entry {}", part->name, uid, *sequence);
     return *sequence;
@@ -802,6 +804,8 @@ std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
     const auto & refused = std::get<SharedMergeTreeKeeper::Refused>(result);
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Epoch)
         throwEpochClosed(joined, part->name);
+    if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Replaced)
+        storage.recovery->throwReplaced();
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Token)
     {
         /// Merges do not have to wait for this block number while the tokens are read.

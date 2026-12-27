@@ -27,6 +27,8 @@
 namespace DB
 {
 
+class SharedMergeTreeRecovery;
+
 class DiskObjectStorage;
 class SharedMergeTreeGarbageReader;
 using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
@@ -223,6 +225,7 @@ private:
     friend class SharedMergeTreeCleaner;
     friend class SharedMergeTreeMergeTask;
     friend class SharedMergeTreePartsUpdater;
+    friend class SharedMergeTreeRecovery;
     friend class SharedMergeTreeSink;
 
     void initializeOverlay(const String & relative_data_path_);
@@ -236,6 +239,8 @@ private:
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
     /// With 0, a replica could never have an entry that it has not applied yet.
     UInt64 getMaxLogEntries() const;
+    /// After the commit of a statement: returns when the object storage has the entry, if the table can be recovered from it.
+    void waitForRecovery(Int64 entry) const;
 
     /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`. `tryStartPart` returns nothing if this
     /// server still writes another part to the directory.
@@ -413,6 +418,7 @@ private:
 
     /// Declared first: the updater tells it about new deduplication tokens.
     std::unique_ptr<SharedMergeTreeCleaner> cleaner;
+    std::unique_ptr<SharedMergeTreeRecovery> recovery;
     std::unique_ptr<SharedMergeTreePartsUpdater> updater;
     /// Declared last: its task calls the updater and `checkTable`.
     std::unique_ptr<SharedMergeTreeSession> session;

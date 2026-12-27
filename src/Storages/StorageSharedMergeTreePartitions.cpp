@@ -13,6 +13,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/SharedMergeTree/copyPartWithoutCalculatedFiles.h>
 #include <Storages/StorageProxy.h>
@@ -171,9 +172,21 @@ public:
             active_node_path = database_transaction->getActiveNodePath();
     }
 
-    /// Calls `step` until it returns true, also in a new session.
+    /// `repeat` for a statement, which returns when the object storage has its entry, if the table can be recovered from it.
     /// `after_unknown_outcome` tells the user what to do if nobody knows whether it was committed.
     void run(const String & what, const std::function<bool(const JoinedPtr &)> & step,
+        const String & after_unknown_outcome = "The statement can be repeated")
+    {
+        has_last_commit = false;
+        repeat(what, step, after_unknown_outcome);
+        /// A statement that is repeated can find nothing to do, because the first one was committed. But that one was not confirmed, so the
+        /// object storage may not have its entry yet. After the last commit, the statement has waited for that already.
+        if (!has_last_commit)
+            storage.waitForRecovery(storage.updater->getPosition());
+    }
+
+    /// Calls `step` until it returns true, also in a new session.
+    void repeat(const String & what, const std::function<bool(const JoinedPtr &)> & step,
         const String & after_unknown_outcome = "The statement can be repeated")
     {
         ZooKeeperRetriesControl retries("StorageSharedMergeTree::PartitionStatement", storage.log.load(), {
@@ -200,6 +213,7 @@ public:
                     sent.reset();
                     if (sequence)
                     {
+                        has_last_commit = resolved.is_last;
                         if (resolved.is_last)
                             database_ops.clear();
                         setCommitted(*sequence, resolved.id, std::move(resolved.new_parts));
@@ -307,6 +321,7 @@ public:
         }();
         if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
         {
+            has_last_commit = is_last;
             if (is_last)
                 database_ops.clear();
             setCommitted(committed->sequence, entry.id, std::exchange(new_parts, {}));
@@ -343,6 +358,8 @@ public:
                 else
                     storage.updater->handleClosedEpoch(joined);
                 break;
+            case Refused::Reason::Replaced:
+                (refused.is_in_source ? source->storage : storage).recovery->throwReplaced();
             default:
                 break;
         }
@@ -419,6 +436,9 @@ private:
 
     /// The last request, if its outcome is not known.
     std::optional<Sent> sent;
+    /// The last commit of the statement, which has an entry above everything that the statement has read. After an earlier one, another
+    /// statement can have done the rest.
+    bool has_last_commit = false;
 };
 
 /// The proof is in `ARCHITECTURE.md`, section 7, "`DROP PARTITION`". The model is `Partition.tla`.
@@ -498,7 +518,7 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::dropPartitions");
     Strings partition_ids;
-    PartitionStatement(*this, query_context).run("the search for partitions", [&](const JoinedPtr & joined)
+    PartitionStatement(*this, query_context).repeat("the search for partitions", [&](const JoinedPtr & joined)
     {
         checkKeeperOfDatabase(query_context->getZooKeeperMetadataTransaction(), *joined);
         partition_ids.clear();
@@ -679,12 +699,15 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::attachPartition");
     DetachedRecords records;
     PartitionStatement search(*this, query_context);
-    search.run("the search for detached parts", [&](const JoinedPtr & joined)
+    search.repeat("the search for detached parts", [&](const JoinedPtr & joined)
     {
         updater->waitForHead(joined, [&] { search.checkCancelled(); });
         records = selectDetachedParts(command.partition, command.part, /*part_like=*/ false, query_context);
         return true;
     });
+    /// An earlier statement can have attached them without being confirmed, as in `run`.
+    if (records.empty())
+        waitForRecovery(updater->getPosition());
 
     /// One commit for each part, as in the other engines of the family.
     PartitionCommandsResultInfo results;

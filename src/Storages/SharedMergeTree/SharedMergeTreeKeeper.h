@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/RecoveryState.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 
 #include <Common/MapWithMemoryTracking.h>
@@ -44,7 +45,8 @@ private:
 class SharedMergeTreeKeeper
 {
 public:
-    SharedMergeTreeKeeper(SharedMergeTree::TableMarker marker_, SharedMergeTree::RegistryEntry registry_, bool has_recovery_ = false);
+    /// `has_recovery_` is what `T/format` says. Without it, no commit would look for `T/replaced`, so there is no default.
+    SharedMergeTreeKeeper(SharedMergeTree::TableMarker marker_, SharedMergeTree::RegistryEntry registry_, bool has_recovery_);
 
     enum class OpenState
     {
@@ -125,6 +127,27 @@ public:
     /// For a table that was opened with the state `starting`, after its generation has got a first state in the object storage. Nobody
     /// joins before. If somebody else was faster, nothing changes. Open the table again in both cases.
     void setRecoveryOn(zkutil::ZooKeeper & keeper, const OpenResult & opened, Int64 position, const String & id) const;
+
+    /// `T/recovery` and the entries of the log after its position.
+    struct RecoveryLog
+    {
+        SharedMergeTree::Recovery recovery;
+        Int32 version = 0;
+        /// `T/replaced` exists. Then nothing from this Keeper may get into the object storage any more: another Keeper goes on with the
+        /// table, and entries that were committed here afterwards would change what a recovery finds.
+        bool is_replaced = false;
+        /// Without gaps. The first ones that have not more than `max_bytes` together, but at least one if there is any.
+        VectorWithMemoryTracking<SharedMergeTree::Delta::Entry> entries;
+    };
+    /// Reads one entry after the other until the limit, or until `last_entry` if it is given. `T/replaced` is read together with the last
+    /// ones, so if it did not exist, all of them are from before. `marker_czxid` is the one of the table that was opened.
+    RecoveryLog readRecoveryLog(
+        zkutil::ZooKeeper & keeper, Int64 marker_czxid, size_t max_bytes, std::optional<Int64> last_entry = {}) const;
+    /// After the object storage has got the entries up to `position`. Returns false if somebody else was faster.
+    bool advanceRecovery(
+        zkutil::ZooKeeper & keeper, Int64 marker_czxid, const RecoveryLog & read, Int64 position, const String & id) const;
+    /// After `generation-<generation>` was found `closed`: stops the table for all replicas.
+    void setReplaced(zkutil::ZooKeeper & keeper, Int64 marker_czxid, UInt64 generation) const;
 
     enum class JoinMode
     {

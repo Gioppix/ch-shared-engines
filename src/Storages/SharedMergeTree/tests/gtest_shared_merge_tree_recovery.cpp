@@ -704,6 +704,76 @@ TEST_F(SharedMergeTreeRecoveryChain, FromDeltaToDelta)
     EXPECT_EQ(read().beginning, first);
 }
 
+/// What Keeper has to show, if it knows that the object storage has everything up to `position`.
+TEST_F(SharedMergeTreeRecoveryChain, End)
+{
+    EXPECT_FALSE(readRecoveryChainEnd(makeObjects(), 1, 0));
+    const auto first = writeState(true, 0, 'd');
+    start(first);
+
+    auto expect_end = [&](Int64 position, Int64 last)
+    {
+        const auto end = readRecoveryChainEnd(makeObjects(), 1, position);
+        ASSERT_TRUE(end);
+        EXPECT_EQ(end->id, log.entries[position].id);
+        ASSERT_EQ(end->entries.size(), last - position);
+        for (Int64 i = position; i < last; ++i)
+        {
+            EXPECT_EQ(end->entries[i - position].number, i + 1);
+            EXPECT_EQ(end->entries[i - position].text, serializeRecord(log.entries[i + 1]));
+        }
+    };
+    auto expect_nothing = [&](Int64 position)
+    {
+        const auto end = readRecoveryChainEnd(makeObjects(), 1, position);
+        ASSERT_TRUE(end);
+        EXPECT_TRUE(end->id.empty());
+        EXPECT_TRUE(end->entries.empty());
+    };
+
+    expect_end(0, 0);
+    writeDelta(0, 2);
+    writeDelta(2, 5);
+    writeDelta(5, 6);
+    expect_end(0, 6);
+    expect_end(2, 6);
+    expect_end(5, 6);
+    expect_end(6, 6);
+    /// Not the end of a delta, and an entry that no delta has.
+    expect_nothing(4);
+    expect_nothing(7);
+
+    /// A Keeper with an older position than the newest base has lost something, also if the deltas are still there.
+    writeState(false, 5, 'b');
+    expect_nothing(2);
+    remove(first);
+    remove(getDeltaName(1, 0));
+    remove(getDeltaName(1, 2));
+    expect_end(5, 6);
+    expect_end(6, 6);
+    /// A delayed request writes a deleted delta again.
+    writeDelta(2, 9);
+    expect_end(5, 6);
+
+    /// A base replaces the deltas while they are read.
+    size_t lists = 0;
+    storage->on_list = [&](size_t)
+    {
+        if (++lists != 2)
+            return;
+        writeState(false, 6, 'a');
+        remove(getDeltaName(1, 5));
+        writeDelta(6, 8);
+    };
+    expect_end(6, 8);
+    storage->on_list = {};
+
+    writeDelta(8, 9, String(32, '7') + "-f0");
+    EXPECT_THROW(readRecoveryChainEnd(makeObjects(), 1, 6), Exception);
+    remove(getDeltaName(1, 6));
+    EXPECT_THROW(readRecoveryChainEnd(makeObjects(), 1, 6), Exception);
+}
+
 TEST_F(SharedMergeTreeRecoveryChain, NewestBase)
 {
     const auto first = writeState(true, 0, 'd');
