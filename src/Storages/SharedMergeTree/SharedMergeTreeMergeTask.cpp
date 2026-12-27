@@ -222,6 +222,7 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
     {
         auto & added = entry.added.emplace_back();
         added.part = selected.attempt->makeRecord(*new_part);
+        selected.attempt->checkPart(*new_part);
         added.small_files = selected.attempt->takeSmallFiles();
     }
     entry.resolved = joined.attempts->getResolved();

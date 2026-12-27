@@ -88,6 +88,9 @@ public:
     /// with packed storage gets one too if it has more than one object and the table can be recovered without Keeper.
     SharedMergeTree::PartRecord makeRecord(IMergeTreeDataPart & part);
 
+    /// After `makeRecord`. Throws if a server could not open the part, as far as that is known without a request to object storage. For a
+    /// part that replaces others: when their data is deleted, it is the only copy.
+    void checkPart(IMergeTreeDataPart & part) const;
     /// The record of a part, live or detached, that has the rows of `source` and uses its objects. It has none of its own.
     SharedMergeTree::PartRecord makeClone(const SharedMergeTree::PartRecord & source) const;
     /// The same for a part that is attached under a new name. The block numbers that are stored in it do not count any more. For

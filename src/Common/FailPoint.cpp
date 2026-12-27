@@ -595,6 +595,10 @@ namespace DB
     REGULAR(smt_merge_resolve_fail) \
     REGULAR(smt_merge_memory_limit) \
     REGULAR(smt_merge_lose_rows) \
+    REGULAR(smt_new_part_differs_from_files) \
+    REGULAR(smt_new_part_has_other_size_in_files) \
+    REGULAR(smt_new_part_loses_columns_substreams) \
+    REGULAR(smt_new_part_loses_stream) \
     ONCE(smt_write_manifest_fail) \
     ONCE(smt_assign_job_conflict) \
     PAUSEABLE_ONCE(smt_metadata_update_pause_before_apply) \

@@ -38,6 +38,10 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_new_part_differs_from_files[];
+    extern const char smt_new_part_has_other_size_in_files[];
+    extern const char smt_new_part_loses_columns_substreams[];
+    extern const char smt_new_part_loses_stream[];
     extern const char smt_write_manifest_fail[];
 }
 
@@ -390,6 +394,60 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
     else
         small_files = writeManifest(manifest, record);
     return record;
+}
+
+void SharedMergeTreePartAttempt::checkPart(IMergeTreeDataPart & part) const
+{
+    [[maybe_unused]] auto lose_stream = [&]
+    {
+        auto it = std::ranges::find_if(part.checksums.files, [](const auto & file) { return file.first.ends_with(".bin"); });
+        part.checksums.files.erase(it);
+    };
+    fiu_do_on(FailPoints::smt_new_part_loses_stream, { lose_stream(); });
+
+    /// Every column has its streams in the checksums, and every file of the checksums exists and has its size.
+    part.checkConsistency(/*require_part_metadata=*/ true);
+
+    fiu_do_on(FailPoints::smt_new_part_differs_from_files, { lose_stream(); });
+
+    /// This was about the part in memory. Others see only the files.
+    UnorderedMapWithMemoryTracking<String, String> files;
+    if (part.getDataPartStorage().getType() == MergeTreeDataPartStorageType::Packed)
+    {
+        for (const auto & [name, location] : getArchiveIndex(part))
+            if (location.offset + location.size <= small_files.size())
+                files.emplace(name, small_files.substr(location.offset, location.size));
+    }
+    else
+    {
+        for (auto & file : parseRecord<Manifest>(small_files).files)
+            files.emplace(std::move(file.path), std::move(file.data));
+    }
+
+    fiu_do_on(FailPoints::smt_new_part_has_other_size_in_files,
+    {
+        auto checksums = part.checksums;
+        ++checksums.files.begin()->second.file_size;
+        files["checksums.txt"] = checksums.getSerializedString();
+    });
+    fiu_do_on(FailPoints::smt_new_part_loses_columns_substreams, { files.erase(IMergeTreeDataPart::COLUMNS_SUBSTREAMS_FILE_NAME); });
+
+    auto check = [&](const String & name, bool is_same)
+    {
+        if (!is_same)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The file {} of the new part {} ({}) does not describe the part that was written",
+                name, part.name, id_string);
+    };
+    check("columns.txt", files["columns.txt"] == part.getColumns().toString());
+    /// With the sizes: a reader compares them with the files. The total checksum does not contain them.
+    check("checksums.txt", files["checksums.txt"] == part.checksums.getSerializedString());
+
+    const auto & substreams = part.getColumnsSubstreams();
+    const auto it = files.find(IMergeTreeDataPart::COLUMNS_SUBSTREAMS_FILE_NAME);
+    /// Then no server can open the part without the file.
+    const bool needs_substreams = !substreams.empty()
+        || (part.getType() == MergeTreeDataPartType::Compact && part.index_granularity_info.mark_type.with_substreams);
+    check(IMergeTreeDataPart::COLUMNS_SUBSTREAMS_FILE_NAME, it == files.end() ? !needs_substreams : it->second == substreams.toString());
 }
 
 PartRecord SharedMergeTreePartAttempt::makeClone(const PartRecord & source) const
