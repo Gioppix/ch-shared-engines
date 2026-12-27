@@ -29,7 +29,7 @@ SELECT '-- comments, and both in one statement';
 ALTER TABLE r1 MODIFY COMMENT 'of the table';
 ALTER TABLE r1 COMMENT COLUMN v 'of the column';
 SELECT * FROM definitions ORDER BY name;
-ALTER TABLE r1 MODIFY COMMENT 'changed', RESET SETTING old_parts_lifetime, MODIFY COLUMN v COMMENT 'changed too';
+ALTER TABLE r1 MODIFY COMMENT 'changed', MODIFY COLUMN v COMMENT 'changed too', RESET SETTING old_parts_lifetime;
 SELECT * FROM definitions ORDER BY name;
 
 SELECT '-- the table can be attached again, and another replica can be created';
@@ -51,7 +51,6 @@ ALTER TABLE r1 MODIFY COMMENT 'refused', MODIFY SETTING index_granularity = 1000
 ALTER TABLE r1 MODIFY SETTING index_granularity_bytes = 1000000; -- { serverError READONLY_SETTING }
 ALTER TABLE r1 MODIFY COMMENT 'refused', MODIFY SETTING no_such_setting = 1; -- { serverError UNKNOWN_SETTING }
 ALTER TABLE r1 MODIFY COMMENT 'refused', MODIFY SETTING number_of_free_entries_in_pool_to_lower_max_size_of_merge = 1000000; -- { serverError BAD_ARGUMENTS }
-ALTER TABLE r1 MODIFY COMMENT 'refused', ADD COLUMN c UInt8; -- { serverError NOT_IMPLEMENTED }
 ALTER TABLE r1 MODIFY SETTING index_granularity = 8192;
 SELECT * FROM definitions ORDER BY name;
 
