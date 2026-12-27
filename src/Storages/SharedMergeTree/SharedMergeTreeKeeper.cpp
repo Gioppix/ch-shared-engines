@@ -32,7 +32,6 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
-    extern const int CANNOT_PARSE_ESCAPE_SEQUENCE;
     extern const int CORRUPTED_DATA;
     extern const int FAULT_INJECTED;
     extern const int LIMIT_EXCEEDED;
@@ -858,7 +857,7 @@ SharedMergeTreeKeeper::OpenResult SharedMergeTreeKeeper::tryOpenOnce(
     catch (const Exception & e)
     {
         if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::METADATA_MISMATCH
-            && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION && e.code() != ErrorCodes::CANNOT_PARSE_ESCAPE_SEQUENCE)
+            && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION)
             throw;
         OpenResult damaged;
         damaged.state = OpenState::Damaged;
@@ -1117,17 +1116,23 @@ SharedMergeTreeKeeper::DropResult SharedMergeTreeKeeper::dropReplica(
 
 SharedMergeTreeKeeper::RemoveResult SharedMergeTreeKeeper::removeMember(
     zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch, const LogEntry & close, const JoinedEpoch * author,
-    std::optional<Observation> observation) const
+    std::optional<Observation> observation, const std::optional<String> & must_not_exist) const
 {
     if (expected_epoch.empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Missing expected epoch of replica {}", replica);
-    return leave(keeper, replica, expected_epoch, close, nullptr, author, DropAuthor::FreshEpoch, observation).status;
+    return leave(keeper, replica, expected_epoch, close, nullptr, author, DropAuthor::FreshEpoch, observation, {}, must_not_exist).status;
+}
+
+bool SharedMergeTreeKeeper::hasNoMembers(zkutil::ZooKeeper & keeper) const
+{
+    Strings names;
+    return keeper.tryGetChildren(tablePath() + "/members", names) == Error::ZOK && names.empty();
 }
 
 SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch, const LogEntry & close,
     const Replica * owner, const JoinedEpoch * author, DropAuthor drop_author, std::optional<Observation> observation,
-    const std::optional<String> & local_data_directory) const
+    const std::optional<String> & local_data_directory, const std::optional<String> & must_not_exist) const
 {
     const bool is_own_epoch = owner && drop_author == DropAuthor::OwnEpoch;
     const auto name = replicaPath(replica);
@@ -1181,6 +1186,8 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     ops.emplace_back(table.checkMarker(markerPath()));
     ops.emplace_back(makeCheckRequest(tablePath() + "/format", table.format_version));
     ops.emplace_back(checkIdentity(name, stat.czxid, stat.version));
+    if (must_not_exist)
+        ops.emplace_back(makeCheckRequest(*must_not_exist, -1, true));
     const bool last = owner && names.size() == 1;
     if (!last)
     {
@@ -1250,6 +1257,8 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     if ((code == Error::ZNOTEMPTY || code == Error::ZBADVERSION || code == Error::ZNONODE)
         && (!author || zkutil::getFailedOpIndex(code, responses) != 0))
         return {RemoveResult::Retry};
+    if (must_not_exist && code == Error::ZNODEEXISTS && ops.at(zkutil::getFailedOpIndex(code, responses))->getPath() == *must_not_exist)
+        return {RemoveResult::Active};
     zkutil::KeeperMultiException::check(code, ops, responses);
     return {RemoveResult::Removed, last};
 }

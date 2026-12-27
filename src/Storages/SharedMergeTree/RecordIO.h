@@ -16,7 +16,6 @@
 namespace DB::ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
-    extern const int CANNOT_PARSE_ESCAPE_SEQUENCE;
     extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
     extern const int UNKNOWN_FORMAT_VERSION;
@@ -264,8 +263,7 @@ String serialize(auto write)
     }
     catch (const Exception & e)
     {
-        if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION
-            && e.code() != ErrorCodes::CANNOT_PARSE_ESCAPE_SEQUENCE)
+        if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION)
             throw;
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot serialize {}: {}", demangle(typeid(T).name()), e.message());
     }
