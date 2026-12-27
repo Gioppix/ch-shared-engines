@@ -231,7 +231,8 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
         return;
     for (const auto & name : top)
         if (name != dropping_name && name != "format" && name != "metadata" && name != "columns"
-            && name != "cleaning" && name != "cleaner" && name != "recovery" && !isDirectory(name))
+            && name != "cleaning" && name != "cleaner" && name != "recovery" && name != "replaced"
+            && !isDirectory(name))
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected node {}/{} under dropping table", tablePath(), name);
 
     /// A table has only two levels below its directories, with the extra
