@@ -677,8 +677,19 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
         /// If the server dies before that, another replica begins again. This removes also what was inserted since, but until then
         /// nobody was told that the statement is finished.
         statement.setDatabaseTransaction(query_context, /*finishes_entry=*/ id == partition_ids.back());
-        statement.run(fmt::format("the {} of the partition {}", detach ? "detach" : "drop", id),
-            [&](const JoinedPtr & joined) { return tryDropPartition(joined, id, detach, statement); });
+        try
+        {
+            statement.run(fmt::format("the {} of the partition {}", detach ? "detach" : "drop", id),
+                [&](const JoinedPtr & joined) { return tryDropPartition(joined, id, detach, statement); });
+        }
+        catch (Exception & e)
+        {
+            /// A partition with many parts needs several commits, and for example a new mutation can stop the next one.
+            if (statement.hasCommitted())
+                e.addMessage("Parts of the partition {} were {} already before the error. Run the statement again for the rest",
+                    id, detach ? "detached" : "removed");
+            throw;
+        }
     }
 }
 
