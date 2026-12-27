@@ -478,7 +478,7 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
     }
     catch (Exception & e)
     {
-        e.addMessage("The change was committed with the log entry {}, but the object storage does not have this entry yet. "
+        e.addMessage("The table has the log entry {}, but the object storage does not have it yet. "
             "If Keeper is lost before that, a recovery can undo the change", entry);
         throw;
     }
