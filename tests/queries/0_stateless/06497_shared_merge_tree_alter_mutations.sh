@@ -98,7 +98,8 @@ function insert_and_alter()
     sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_commit"
     sql "INSERT INTO ins1 SELECT * REPLACE ($key AS k) FROM (SELECT * FROM ins1 WHERE k = 1)" > "$out" &
     sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_commit PAUSE"
-    for statement in "$@"; do sql "$statement"; done
+    # They do not wait for their mutations, which cannot be done before the insert ends.
+    for statement in "$@"; do sync=0 sql "$statement"; done
     sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit"
     wait
     error_of "$out"
@@ -119,7 +120,8 @@ for statement in "ALTER TABLE race2 UPDATE a = a + 1 WHERE 1" "ALTER TABLE race2
     sql "SYSTEM ENABLE FAILPOINT smt_mutation_pause_before_commit"
     sql "ALTER TABLE race1 MODIFY COLUMN a String" > "$out" &
     sql "SYSTEM WAIT FAILPOINT smt_mutation_pause_before_commit PAUSE"
-    sql "$statement"
+    # As for the inserts above.
+    sync=0 sql "$statement"
     sql "SYSTEM DISABLE FAILPOINT smt_mutation_pause_before_commit"
     wait
     error_of "$out"

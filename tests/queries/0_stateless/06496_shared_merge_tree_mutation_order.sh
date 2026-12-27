@@ -59,12 +59,14 @@ sql "INSERT INTO order1 SELECT 1, 1, 1"
 sql "SYSTEM ENABLE FAILPOINT smt_mutation_pause_before_commit"
 sql "ALTER TABLE order1 UPDATE v = v * 10 WHERE 1 SETTINGS mutations_sync = 2" > "$out" &
 sql "SYSTEM WAIT FAILPOINT smt_mutation_pause_before_commit PAUSE"
-sql "ALTER TABLE order2 UPDATE v = v + 1 WHERE 1 SETTINGS mutations_sync = 1"
+# Does not wait: a mutation is done only when no older block number is open, and the paused one has such a number.
+sql "ALTER TABLE order2 UPDATE v = v + 1 WHERE 1 SETTINGS mutations_sync = 0"
 sql "INSERT INTO order2 SELECT 2, 2, 7"
 sql "SYSTEM DISABLE FAILPOINT smt_mutation_pause_before_commit"
 wait
 cat "$out"
 for i in 1 2; do
+    wait_for "SELECT count() = 2 AND min(is_done) $(mutations_of order$i)"
     sql "SELECT p, k, v FROM order$i ORDER BY p"
     sql "SELECT command, is_done $(mutations_of order$i) ORDER BY mutation_id"
 done
