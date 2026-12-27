@@ -197,9 +197,6 @@ public:
             throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     }
 
-    /// For a statement from the log of a `Replicated` database. Its last commit also finishes the entry of the database. Otherwise a server
-    /// that dies between the two would leave an entry that another replica executes again. Each commit before that checks that this
-    /// replica still executes the entry: after the end of a session, another one can have finished it, and new rows would be removed.
     /// With `needs_empty_table_`, Keeper refuses the commit if the table has any part, whichever server has added it.
     void setRestore(bool needs_empty_table_)
     {
@@ -216,6 +213,9 @@ public:
         absent_parts.clear();
     }
 
+    /// For a statement from the log of a `Replicated` database. Its last commit also finishes the entry of the database. Otherwise a server
+    /// that dies between the two would leave an entry that another replica executes again. Each commit before that checks that this
+    /// replica still executes the entry: after the end of a session, another one can have finished it, and new rows would be removed.
     void setDatabaseTransaction(const ContextPtr & context, bool finishes_entry_)
     {
         database_transaction = context->getZooKeeperMetadataTransaction();
@@ -2006,8 +2006,9 @@ void StorageSharedMergeTree::restoreDataFromBackup(
         if (!restorer.isNonEmptyTableAllowed())
             throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
                 "Cannot restore the table {} because it already contains some data. If an earlier RESTORE has ended with an error, it can have "
-                "succeeded nevertheless, completely or in part. Only if the table has no other rows, run TRUNCATE TABLE to repeat it. With the settings `structure_only` = 1 or "
-                "`restore_table_data` = 0 no data is restored, and with `allow_non_empty_tables` = 1 the rows are added", getStorageID().getNameForLogs());
+                "succeeded nevertheless, completely or in part. Only if the table has no other rows, run TRUNCATE TABLE to repeat it. With the "
+                "settings `structure_only` = 1 or `restore_table_data` = 0 no data is restored, and with `allow_non_empty_tables` = 1 the rows are "
+                "added", getStorageID().getNameForLogs());
     }
 
     FailPointInjection::pauseFailPoint(FailPoints::smt_restore_pause_before_definition);

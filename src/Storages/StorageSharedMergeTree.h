@@ -526,10 +526,6 @@ private:
     void checkCanCopy(const DataPartsVector & parts, const String & command) const;
     /// The parts that one RESTORE uploads.
     class PartsOfRestore;
-    CopiedPart uploadPartFromBackup(
-        const SharedMergeTreeSession::JoinedPtr & joined, const IBackup & backup, const String & path_in_backup, const MergeTreePartInfo & info,
-        const StorageMetadataPtr & metadata_snapshot, const DefinitionInBackup & definition, const PartitionStatement & statement,
-        const ContextPtr & query_context);
     /// What the parts of a backup can keep in this table.
     struct DefinitionInBackup
     {
@@ -543,6 +539,10 @@ private:
         /// Columns that the table calculates in another way than the one in the backup, with the reason. Each part needs values for them.
         MapWithMemoryTracking<String, String> calculated_differently;
     };
+    CopiedPart uploadPartFromBackup(
+        const SharedMergeTreeSession::JoinedPtr & joined, const IBackup & backup, const String & path_in_backup, const MergeTreePartInfo & info,
+        const StorageMetadataPtr & metadata_snapshot, const DefinitionInBackup & definition, const PartitionStatement & statement,
+        const ContextPtr & query_context);
     /// Throws if the parts would not fit the table.
     DefinitionInBackup checkDefinitionFromBackup(
         const RestorerFromBackup & restorer, const String & data_path_in_backup, const StorageMetadataPtr & metadata_snapshot) const;
