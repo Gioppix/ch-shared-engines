@@ -463,6 +463,7 @@ public:
     String explainLongLog(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & own_replica, Int64 applied, Int64 newest_entry,
         UInt64 max_log_entries) const;
+
     /// Writes how a round of cleaning has ended, with an empty `error` if it had none.
     void writeLastCleaning(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & replica, Int64 now, std::string_view error) const;

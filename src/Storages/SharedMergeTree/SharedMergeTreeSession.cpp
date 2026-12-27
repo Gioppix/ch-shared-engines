@@ -855,11 +855,13 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::reconnec
     if (!keeper->existsWatch(epoch_path, nullptr, task->getWatchCallback()))
         throw Coordination::Exception::fromPath(Error::ZNONODE, epoch_path);
 
+    /// Before the updater goes on: it asks Keeper about the commits whose outcome is unknown, and deletes the objects of those that
+    /// Keeper does not have. If Keeper has lost entries, the state in the object storage can contain such a commit.
+    if (auto obstacle = findRecoveryProblem(*keeper, *current->table, current->epoch.marker_czxid))
+        return obstacle;
     if (const auto problem = callbacks.resume(current))
         return Obstacle{.reason = describeLostWrites(*problem), .can_read = true};
     is_held_checked = true;
-    if (auto obstacle = findRecoveryProblem(*keeper, *current->table, current->epoch.marker_czxid))
-        return obstacle;
     setJoined(current);
     LOG_INFO(log, "Replica {} goes on with the epoch {} in a new session", identity.replica, current->epoch.epoch);
     return {};

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tags: zookeeper, no-fasttest, no-parallel
 # no-fasttest: needs S3
-# no-parallel: a failpoint
+# no-parallel: failpoints, and SYSTEM RECONNECT ZOOKEEPER
 
 # The client also prints log messages of the server, and one of them can name another error than the statement.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
@@ -9,7 +9,14 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"' EXIT
+trap '
+    $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position;
+        SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_before_op;
+        SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome;
+        SYSTEM DISABLE FAILPOINT smt_session_pause;
+    "
+    ' EXIT
 
 # A table with recovery writes its log to the object storage. Statements wait for that, inserts do not. If somebody recovers the table in
 # another Keeper, or if Keeper has lost entries, nothing is committed any more.
@@ -97,6 +104,12 @@ function write_other_delta()
 function remove_object()
 {
     curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$1"
+}
+
+# Without the state of the table.
+function count_data_objects()
+{
+    sql "SELECT count() FROM s3('$(get_directory "$1" | sed 's|/recovery/|/*/|')/**', 'clickhouse', 'clickhouse', 'One') WHERE _path NOT LIKE '%/recovery/%'"
 }
 
 function close_generation()
@@ -200,6 +213,38 @@ sql "ALTER TABLE old_1 DROP PARTITION 5"
 check_waited old
 sql "SELECT count() FROM old_1"
 
+echo "-- the outcome of a commit is unknown: Keeper is asked only after it was compared with the object storage"
+create u 1 10000
+sql "INSERT INTO u_1 VALUES (1), (2)"
+sql "ALTER TABLE u_1 DROP PARTITION 1"
+# Without the request, Keeper looks as if it had lost the entry, and with another delta, the object storage has it.
+sql "SYSTEM ENABLE FAILPOINT smt_keep_unknown_outcome"
+sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_before_op"
+expect UNKNOWN_STATUS_OF_INSERT "" "INSERT INTO u_1 SETTINGS insert_keeper_max_retries = 0 VALUES (3)"
+position=$(get_position u)
+write_other_delta u "$position"
+before=$(count_data_objects u)
+sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+sql "SYSTEM RECONNECT ZOOKEEPER"
+sql "SYSTEM WAIT FAILPOINT smt_session_pause PAUSE"
+sql "SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome"
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%The object storage has the log entry $((position + 1)), but Keeper does not have it. The table has to be recovered%'
+    FROM system.replicas WHERE database = currentDatabase() AND table = 'u_1'"
+for _ in {1..20}; do
+    [[ $(count_data_objects u) == "$before" ]] || { echo "objects were deleted"; break; }
+    sleep 0.1
+done
+# Now Keeper is right, and the objects are not needed.
+remove_object "$delta"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'u_1'"
+for _ in {1..300}; do
+    [[ $(count_data_objects u) -lt $before ]] && break
+    sleep 0.1
+done
+[[ $(count_data_objects u) -lt $before ]] || echo "the objects are still there"
+sql "SELECT k FROM u_1"
+
 echo "-- somebody recovers the table in another Keeper: nothing is deleted any more"
 create c 1 10000
 sql "SYSTEM STOP CLEANUP c_1"
@@ -208,13 +253,11 @@ sql "OPTIMIZE TABLE c_1 PARTITION 1 SETTINGS optimize_throw_if_noop = 1"
 # The object storage has the merge now, so its inputs could go.
 sql "ALTER TABLE c_1 DROP PARTITION 2"
 close_generation c
-data=$(get_directory c | sed 's|/recovery/|/*/|')
-count_data="SELECT count() FROM s3('$data/**', 'clickhouse', 'clickhouse', 'One') WHERE _path NOT LIKE '%/recovery/%'"
-before=$(sql "$count_data")
+before=$(count_data_objects c)
 sql "SYSTEM START CLEANUP c_1"
 wait_for "SELECT count() FROM system.zookeeper WHERE path = '$root/c' AND name = 'replaced'"
 wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'c_1'"
-[[ $(sql "$count_data") == "$before" && "$before" -ge 4 ]] || echo "unexpected number of objects, before that it was $before"
+[[ $(count_data_objects c) == "$before" && "$before" -ge 4 ]] || echo "unexpected number of objects, before that it was $before"
 
 echo "-- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop"
 close_generation t
