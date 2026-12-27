@@ -285,6 +285,10 @@ void StateFold::applyEpochs(const LogEntry & entry)
     }
     author.mark = std::max(author.mark, entry.resolved[0]);
     author.committed.erase(author.committed.begin(), author.committed.lower_bound(author.mark));
+    /// The commit has closed the epoch of its author, which never joins. The author of a `close epoch` entry can be of this kind too, but the
+    /// entry does not show it. Such an epoch stays open here, which does no harm: it has never inserted anything.
+    if (entry.type == "create")
+        author.closed = true;
 
     if (entry.closed)
     {

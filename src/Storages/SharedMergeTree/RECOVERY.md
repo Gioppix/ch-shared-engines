@@ -375,7 +375,7 @@ The general rules of section 20 apply.
 | `part` | repeated: name, uid, segment. A segment is given by its number in the list above, beginning with 0 |
 | `detached` | repeated: uid, name, segment |
 | `token` | repeated: hash, name, uid and block of the inserted part, the oldest one first |
-| `epoch` | repeated: epoch, `open` or `closed`, the mark of the kind `i` |
+| `epoch` | repeated: epoch, `open` or `closed`, the mark of the kind `i`. All epochs that have written or closed something. The author of entry 0 is `closed`. An author of a `close epoch` entry that never joined (section 7) is `open`, because the entry does not show that its commit has closed it. It has no inserts, so this decides nothing |
 | `committed` | repeated: the uid of a committed insert at or above the mark of its epoch |
 
 If two bases have the same position, either may be read. Everybody takes the one with the smaller `<id>`.

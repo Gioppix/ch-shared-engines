@@ -258,6 +258,8 @@ TEST(SharedMergeTreeRecoveryRecords, Names)
 
 const String epoch_a(32, 'a');
 const String epoch_b(32, 'b');
+/// Of the server that has created the table. It never joins.
+const String creator(32, 'c');
 constexpr UInt64 window = 100;
 
 /// Builds the entries of a log in the way of the commits.
@@ -282,7 +284,7 @@ public:
 
     LogEntry & schema(const String & type, Int32 version)
     {
-        auto & entry = fence(type);
+        auto & entry = type == "create" ? append(type, creator + "-f0") : fence(type);
         entry.metadata = "metadata " + std::to_string(version);
         entry.columns = "columns " + std::to_string(version);
         entry.metadata_version = version;
@@ -392,7 +394,7 @@ TEST(SharedMergeTreeRecoveryState, Parts)
     ASSERT_EQ(folded.state.partitions.size(), 1);
     EXPECT_EQ(folded.state.partitions[0].last_block, 5);
     EXPECT_EQ(folded.state.position, 5);
-    EXPECT_EQ(folded.state.id, epoch_a + "-f1");
+    EXPECT_EQ(folded.state.id, epoch_a + "-f0");
 
     auto & attach = log.append("attach", epoch_a + "-c1");
     attach.removed = {Log::removed("all_2_2_0", epoch_a + "-c0")};
@@ -447,18 +449,18 @@ TEST(SharedMergeTreeRecoveryState, Epochs)
     log.insert(epoch_b, 1, "all_1_1_0");
     log.insert(epoch_b, 2, "all_2_2_0");
     auto state = log.fold().state;
-    EXPECT_EQ(epochs(state), (Names{"a open 0", "b open 0"}));
+    EXPECT_EQ(epochs(state), (Names{"b open 0", "c closed 0"}));
     EXPECT_EQ(committed(state), (Names{epoch_b + "-i1", epoch_b + "-i2"}));
 
     log.insert(epoch_b, 4, "all_4_4_0", {}, 2);
     /// Marks can arrive in another order.
     log.insert(epoch_b, 3, "all_3_3_0", {}, 1);
     state = log.fold().state;
-    EXPECT_EQ(epochs(state), (Names{"a open 0", "b open 2"}));
+    EXPECT_EQ(epochs(state), (Names{"b open 2", "c closed 0"}));
     EXPECT_EQ(committed(state), (Names{epoch_b + "-i2", epoch_b + "-i3", epoch_b + "-i4"}));
 
     log.fence("close epoch").closed = epoch_b;
-    EXPECT_EQ(epochs(log.fold().state), (Names{"a open 0", "b closed 2"}));
+    EXPECT_EQ(epochs(log.fold().state), (Names{"a open 0", "b closed 2", "c closed 0"}));
 
     /// Nothing can be committed under a closed epoch, or below a mark.
     log.insert(epoch_b, 5, "all_5_5_0");
@@ -549,7 +551,7 @@ TEST(SharedMergeTreeRecoveryState, Formats)
         "partition: all\t1\nsegment: " + String(32, '0') + "\n"
         "part: all_0_0_0\t" + epoch_a + "-i0\t0\npart: all_1_1_0\t" + epoch_a + "-i1\t0\n"
         "token: x\tall_0_0_0\t" + epoch_a + "-i0\t0\ntoken: y\tall_1_1_0\t" + epoch_a + "-i1\t1\n"
-        "epoch: " + epoch_a + "\topen\t0\ncommitted: " + epoch_a + "-i0\ncommitted: " + epoch_a + "-i1\n");
+        "epoch: " + epoch_a + "\topen\t0\nepoch: " + creator + "\tclosed\t0\ncommitted: " + epoch_a + "-i0\ncommitted: " + epoch_a + "-i1\n");
     EXPECT_EQ(serializeRecord(parseRecord<TableState>(text)), text);
     auto change = [](String value, const String & from, const String & to) { return value.replace(value.find(from), from.size(), to); };
     /// A part without a segment, above the last block, and an insert below the mark.
@@ -558,7 +560,7 @@ TEST(SharedMergeTreeRecoveryState, Formats)
     EXPECT_THROW(parseRecord<TableState>(change(text, "\topen\t0", "\topen\t1")), Exception);
 
     Delta delta;
-    delta.from_id = epoch_a + "-f0";
+    delta.from_id = log.entries[0].id;
     for (size_t i = 1; i < 3; ++i)
         delta.entries.emplace_back(i, serializeRecord(log.entries[i]));
     const auto delta_text = serializeRecord(delta);
