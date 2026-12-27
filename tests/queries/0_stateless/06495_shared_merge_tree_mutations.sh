@@ -78,3 +78,6 @@ function run()
 
 run packed "min_bytes_for_full_part_storage = 1000000000"
 run full "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0"
+
+# The tables stay. A merge or a mutation in the background would stop at the failpoint of a later test.
+for table in $(sql "SELECT name FROM system.tables WHERE database = currentDatabase()"); do sql "SYSTEM STOP MERGES $table"; done
