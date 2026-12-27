@@ -243,8 +243,9 @@ String SharedMergeTreePartDirectories::createKeyUnlocked(Writer & writer)
 
 size_t SharedMergeTreePartDirectories::getMaxInlineBytes(const std::string & path)
 {
+    const auto name = std::string_view(path).substr(path.rfind('/') + 1);
     /// An empty file has no object either. Without the 1 its key would be taken before anything is written.
-    return isMetadataFile(std::string_view(path).substr(path.rfind('/') + 1)) ? std::numeric_limits<size_t>::max() : 1;
+    return isMetadataFile(name) || name == InsertTokens::file_name ? std::numeric_limits<size_t>::max() : 1;
 }
 
 bool SharedMergeTreePartDirectories::tryAdd(const String & directory, const WriterPtr & writer)
@@ -383,11 +384,15 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(IMergeTreeDataPart & part)
         }
         if (!manifest.files.empty())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The file {} of the new packed part {} has no object", manifest.files.front().path, part.name);
+        /// If Keeper is lost before the state of the table contains the insert, the keys alone do not tell which object is which
+        /// file, or whether one is missing. The record does not name the manifest, because it has all of this itself.
+        if (writer->id.kind == 'i' && joined->table->hasRecovery() && record.own_blobs > 1)
+            writeManifest(manifest, record);
         record.blobs = std::move(manifest.blobs);
         record.checkOwnKeys(writer->incarnation, writer->shards);
     }
     else
-        writeManifest(manifest, record);
+        small_files = writeManifest(manifest, record);
     return record;
 }
 
@@ -480,27 +485,31 @@ PartRecord SharedMergeTreePartAttempt::makeAttached(const PartRecord & source, c
     return record;
 }
 
-void SharedMergeTreePartAttempt::writeManifest(const Manifest & manifest, PartRecord & record)
+String SharedMergeTreePartAttempt::writeManifest(const Manifest & manifest, PartRecord & record)
 {
-    small_files = serializeRecord(manifest);
-    record.metadata_hash = sipHash128String(small_files);
+    auto contents = serializeRecord(manifest);
 
     /// The last object of the part.
     const auto key = directories->createKey(*writer);
-    record.manifest = {key.substr(directories->key_prefix.size()), small_files.size()};
     ++record.own_blobs;
-    record.own_bytes += small_files.size();
-    record.checkManifest(manifest);
+    record.own_bytes += contents.size();
+    if (record.storage != "packed")
+    {
+        record.manifest = {key.substr(directories->key_prefix.size()), contents.size()};
+        record.metadata_hash = sipHash128String(contents);
+        record.checkManifest(manifest);
+    }
     record.checkOwnKeys(writer->incarnation, writer->shards, &manifest);
 
     auto out = disk->getObjectStorage()->writeObject(
-        StoredObject(key, "", small_files.size()), WriteMode::Rewrite, /*attributes=*/ {}, small_files.size(), getWriteSettings());
-    out->write(small_files.data(), small_files.size());
+        StoredObject(key, "", contents.size()), WriteMode::Rewrite, /*attributes=*/ {}, contents.size(), getWriteSettings());
+    out->write(contents.data(), contents.size());
     fiu_do_on(FailPoints::smt_write_manifest_fail,
     {
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while the manifest {} is written", key);
     });
     out->finalize();
+    return contents;
 }
 
 void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, UInt64 max_bytes)

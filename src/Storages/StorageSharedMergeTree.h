@@ -214,6 +214,8 @@ public:
     bool dropReplica(const String & replica, SharedMergeTreeSession::MemberObservation & observed, const QueryStatusPtr & query_status);
 
 private:
+    static inline const String recovery_setting_name = "shared_merge_tree_recovery_period_seconds";
+
     friend class SharedMergeTreeCleaner;
     friend class SharedMergeTreeMergeTask;
     friend class SharedMergeTreePartsUpdater;
@@ -256,6 +258,7 @@ private:
         const SharedMergeTreeSession::JoinedPtr & joined, const StorageInMemoryMetadata & written_with, const CheckCancelled & check_cancelled);
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
+    SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
 
     /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`. `tryStartPart` returns nothing if this
     /// server still writes another part to the directory.

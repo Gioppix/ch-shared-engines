@@ -88,6 +88,8 @@ namespace DB
     ONCE(smt_add_part_sleep_after_add_before_commit) \
     ONCE(smt_sleep_in_constructor) \
     ONCE(smt_create_table_throw_after_join) \
+    ONCE(smt_create_table_throw_before_recovery_is_on) \
+    ONCE(smt_create_table_throw_before_recovery_starts) \
     REGULAR(smt_join_throw_before_request) \
     REGULAR(smt_join_out_of_memory) \
     REGULAR(smt_disconnect_like_crash) \

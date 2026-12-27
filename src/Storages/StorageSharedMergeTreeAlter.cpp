@@ -39,6 +39,7 @@ namespace ErrorCodes
     extern const int KEEPER_EXCEPTION;
     extern const int METADATA_MISMATCH;
     extern const int READONLY_SETTING;
+    extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
@@ -96,6 +97,13 @@ bool isLocal(const AlterCommand & command)
 
 void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const
 {
+    /// The history from before could not be recovered, see "Recovery on or off" in `RECOVERY.md`.
+    for (const auto & command : commands)
+        if (command.settings_changes.tryGet(recovery_setting_name) || command.settings_resets.contains(recovery_setting_name))
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                "The setting `{}` decides only when a table is created whether it can be recovered from the object storage. "
+                "To change this, create a new table and copy the rows", recovery_setting_name);
+
     MergeTreeData::checkAlterIsPossible(commands, query_context);
 
     const auto old_settings = getSettings();
