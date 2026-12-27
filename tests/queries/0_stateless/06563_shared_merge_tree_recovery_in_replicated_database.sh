@@ -51,7 +51,7 @@ function start_truncate()
 {
     local before
     before=$(get_last_entry)
-    sql "TRUNCATE TABLE $db.t" --query_id "$1" > "$result" &
+    sql "TRUNCATE TABLE $db.${2:-t}" --query_id "$1" > "$result" &
     wait_for "SELECT max(name) != '$before' FROM system.zookeeper WHERE path = '$db_path/log'"
     entry=$(get_last_entry)
     wait_for "SELECT count() FROM system.zookeeper WHERE path = '$db_path/log/$entry' AND name = 'committed'"
@@ -85,6 +85,10 @@ sql "CREATE TABLE $db.t (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/
     SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
         shared_merge_tree_recovery_period_seconds = 10000"
 sql "CREATE TABLE $db.other (k UInt64) ENGINE = MergeTree ORDER BY k"
+sql "CREATE TABLE $db.alias ENGINE = Alias('$db', 't')"
+sql "CREATE MATERIALIZED VIEW $db.view ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{shard}/view', '{replica}') ORDER BY k
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000 AS SELECT k FROM $db.other"
+sql "INSERT INTO $db.other VALUES (1)"
 
 echo "-- the report waits"
 sql "INSERT INTO $db.t VALUES (1)"
@@ -97,6 +101,19 @@ wait
 cat "$result"
 show_reports
 sql "SELECT k FROM $db.t"
+
+for table in alias view; do
+    echo "-- the statement names another table: $table"
+    sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
+    start_truncate "${CLICKHOUSE_DATABASE}_$table" $table
+    show_reports
+    sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+    wait
+    cat "$result"
+    show_reports
+    sql "SELECT count() FROM $db.$table"
+    sql "DROP TABLE $db.$table"
+done
 
 echo "-- the statement is killed before that. The worker of the database reports it"
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"

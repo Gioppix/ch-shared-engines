@@ -2,6 +2,14 @@
 reported by	0
 reported by	1
 2
+-- the statement names another table: alias
+reported by	0
+reported by	1
+0
+-- the statement names another table: view
+reported by	0
+reported by	1
+0
 -- the statement is killed before that. The worker of the database reports it
 (QUERY_WAS_CANCELLED)
 reported by	0
