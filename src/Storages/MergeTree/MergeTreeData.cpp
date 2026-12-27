@@ -7352,9 +7352,15 @@ void checkUsedColumnsAreNotReplaced(
 
     for (const auto & projection : old_metadata.projections)
         if (new_metadata.projections.has(projection.name) && !dropped_projections.contains(projection.name))
-            check(NameSet(projection.required_columns.begin(), projection.required_columns.end()),
-                fmt::format("the projection {}", backQuoteIfNeed(projection.name)),
+        {
+            /// Like for an index below. An identifier can also be an alias in the query, and then it is no column.
+            NameSet used_names(projection.required_columns.begin(), projection.required_columns.end());
+            IdentifierNameSet identifiers;
+            projection.definition_ast->collectIdentifierNames(identifiers);
+            used_names.insert(identifiers.begin(), identifiers.end());
+            check(used_names, fmt::format("the projection {}", backQuoteIfNeed(projection.name)),
                 "Drop the projection first, then the column, and create both again", /*is_index=*/ false);
+        }
 
     for (const auto & index : old_metadata.secondary_indices)
     {

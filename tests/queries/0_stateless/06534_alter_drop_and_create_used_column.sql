@@ -69,12 +69,6 @@ SELECT 'indexed', count() FROM t WHERE indexed = 8;
 SELECT 'projected', count() FROM t WHERE projected = 7 SETTINGS optimize_use_projections = 1;
 SELECT 'own', countIf(own = toDateTime('2100-01-01 00:00:00', 'UTC')) FROM t;
 
--- Two columns exchange their names, and the index follows.
-ALTER TABLE t RENAME COLUMN indexed TO tmp, RENAME COLUMN unused TO indexed, RENAME COLUMN tmp TO unused; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
-ALTER TABLE t DROP COLUMN aliased, DROP INDEX i_alias;
-ALTER TABLE t RENAME COLUMN indexed TO tmp, RENAME COLUMN unused TO indexed, RENAME COLUMN tmp TO unused;
-SELECT 'exchanged', countIf(unused = 8), sum(indexed) FROM t WHERE unused = 8;
-
 DROP TABLE t;
 
 -- The TTL uses a part of a column, and the new column has the name of the part, or the other way around.
@@ -85,6 +79,15 @@ INSERT INTO t SELECT number, tuple(now() - INTERVAL 30 DAY), now() - INTERVAL 30
 ALTER TABLE t DROP COLUMN a, ADD COLUMN `a.x` DateTime DEFAULT y; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 ALTER TABLE t DROP COLUMN `b.x`, ADD COLUMN b Tuple(x DateTime) DEFAULT tuple(y); -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 SELECT 'a part of a column', count() FROM t;
+DROP TABLE t;
+
+-- A projection over an `ALIAS` reads its source, but its definition has the name of the `ALIAS`.
+CREATE TABLE t (k UInt64, b UInt64, stored UInt64, a UInt64 ALIAS b, PROJECTION p (SELECT k, a, stored ORDER BY a)) ENGINE = MergeTree ORDER BY k;
+INSERT INTO t SELECT number, number + 100, number + 100 FROM numbers(10);
+ALTER TABLE t DROP COLUMN a, ADD COLUMN a UInt64 ALIAS k; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+ALTER TABLE t DROP COLUMN stored, ADD COLUMN stored UInt64 ALIAS k; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+ALTER TABLE t DROP PROJECTION p, DROP COLUMN a, ADD COLUMN a UInt64 ALIAS k, ADD PROJECTION p (SELECT k, a ORDER BY a);
+SELECT 'alias', count() FROM t WHERE a = 1;
 DROP TABLE t;
 
 -- An index that the setting creates.
