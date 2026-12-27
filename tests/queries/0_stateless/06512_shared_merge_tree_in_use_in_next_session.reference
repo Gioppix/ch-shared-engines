@@ -1,0 +1,7 @@
+-- in the session in which the query has begun
+['the merge']
+-- in the next one
+['the merge']
+1
+-- the query has ended
+300	44850

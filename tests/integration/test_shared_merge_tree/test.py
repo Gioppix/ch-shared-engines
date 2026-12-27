@@ -1,4 +1,7 @@
 import concurrent.futures
+import io
+import time
+import zlib
 
 import pytest
 
@@ -9,6 +12,8 @@ from helpers.cluster import ClickHouseCluster
 RETAINED = {
     "test_replicated_database": (1, 3),
     "test_drop_replica_of_a_database": (6, 12),
+    "test_deletion_is_switched_off": (7, 14),
+    "test_sweep_deletes_only_what_nobody_can_own": (8, 16),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -186,3 +191,201 @@ def test_drop_replica_of_a_database():
             node1.query(f"DROP DATABASE {database} SYNC")
         node1.query(f"DROP TABLE left_{number} SYNC")
         assert members(database) == []
+
+
+def test_deletion_is_switched_off():
+    """An operator stops a deletion that is already running, without a restart. All objects that are left stay until it is
+    switched on again."""
+    # The default form of a path, which the audit expects of a dropped table.
+    path = "/clickhouse/tables/5f3a7c1e-2b64-4d09-9e1a-7c0d2b8f6a11/s1"
+    config = "/etc/clickhouse-server/config.d/delete_objects.xml"
+    nodes = (node1, node2)
+
+    def switch(value):
+        for node in nodes:
+            node.exec_in_container(
+                ["bash", "-c", f"echo '<clickhouse><shared_merge_tree_delete_objects>{value}</shared_merge_tree_delete_objects></clickhouse>' > {config}"]
+            )
+            node.query("SYSTEM RELOAD CONFIG")
+            assert node.query("SELECT value FROM system.server_settings WHERE name = 'shared_merge_tree_delete_objects'") == f"{value}\n"
+
+    def count_objects():
+        prefix = "data/"
+        objects = cluster.minio_client.list_objects(cluster.minio_bucket, prefix, recursive=True)
+        return sum(f"/{incarnation}/" in item.object_name for item in objects)
+
+    for node in nodes:
+        node.query(
+            f"CREATE TABLE d (k UInt64) ENGINE = SharedMergeTree('{path}', '{{replica}}') ORDER BY k SETTINGS storage_policy = 's3', "
+            "cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0, "
+            "shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        )
+        node.query("SYSTEM ENABLE FAILPOINT smt_slow_deletion_of_objects")
+    incarnation = node1.query(f"SELECT substring(name, 7) FROM system.zookeeper WHERE path = '{path}' AND name LIKE 'table-%'").strip()
+    # Each part has one object, and to delete it takes 0.3 seconds.
+    node1.query(
+        "INSERT INTO d SELECT number FROM numbers(40) SETTINGS max_block_size = 1, min_insert_block_size_rows = 1, "
+        "min_insert_block_size_bytes = 1, max_insert_threads = 1"
+    )
+    node1.query("OPTIMIZE TABLE d SETTINGS optimize_throw_if_noop = 1")
+    assert count_objects() == 42
+
+    being_deleted = f"SELECT value LIKE '%uid%' FROM system.zookeeper WHERE path = '{path}' AND name = 'cleaning'"
+    node1.query_with_retry(being_deleted, retry_count=600, sleep_time=0.1, check_callback=lambda result: result == "1\n")
+    switch(0)
+    for node in nodes:
+        node.wait_for_log_line("has switched off the deletion of objects", timeout=120)
+    # The marker of the table and the new part are objects, too.
+    left = count_objects()
+    assert 2 < left < 42
+    # Both replicas look at the entry again in each round, and nothing goes.
+    node1.query("INSERT INTO d VALUES (40)")
+    node1.query("OPTIMIZE TABLE d SETTINGS optimize_throw_if_noop = 1")
+    for node in nodes:
+        node.query("SYSTEM START CLEANUP d")
+    assert count_objects() == left + 2
+    assert node2.query(being_deleted) == "1\n"
+
+    switch(1)
+    for node in nodes:
+        node.query("SYSTEM DISABLE FAILPOINT smt_slow_deletion_of_objects")
+    end = time.monotonic() + 120
+    while count_objects() != 2:
+        assert time.monotonic() < end
+        time.sleep(0.1)
+    node2.query("SYSTEM SYNC REPLICA d")
+    for node in nodes:
+        assert node.query("SELECT count(), sum(k) FROM d") == "41\t820\n"
+        node.query("DROP TABLE d SYNC")
+
+
+def test_sweep_deletes_only_what_nobody_can_own():
+    """Sweeps run every second and do not wait for the objects to get old. One server hangs between the upload of a part and its
+    commit until its epoch is closed, and another one is killed at the same point. In between, the bucket gets objects that look
+    like the ones of the table."""
+    path = "/clickhouse/tables/0c8e5b52-6f0d-4f1c-8f7e-3f0f8a5b9d21/s1"
+    last_cleaning = f"SELECT value FROM system.zookeeper WHERE path = '{path}' AND name = 'last_cleaning'"
+    # Longer than the timeout of a session.
+    timeout = 180
+
+    def wait_for(node, query, expected):
+        node.query_with_retry(query, retry_count=timeout * 2, sleep_time=0.5, check_callback=lambda result: result.strip() == str(expected))
+        assert node.query(query).strip() == str(expected)
+
+    def list_objects():
+        objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
+        return {item.object_name for item in objects if f"/{incarnation}/" in item.object_name and "/recovery/" not in item.object_name}
+
+    def wait_for_sweep(node):
+        now = node.query("SELECT toUnixTimestamp(now())").strip()
+        node.query("SYSTEM START CLEANUP s")
+        wait_for(node, f"SELECT toUInt64OrZero(extract(value, 'swept: ([0-9]+)')) > {now} FROM ({last_cleaning})", 1)
+
+    def put(name):
+        cluster.minio_client.put_object(cluster.minio_bucket, name, io.BytesIO(b"x"), 1)
+
+    def epoch_of(replica):
+        return node2.query(f"SELECT extract(value, 'epoch: ([0-9a-f]+)') FROM system.zookeeper WHERE path = '{path}/members' AND name = '{replica}'").strip()
+
+    def count_closed(epoch):
+        return f"SELECT count() FROM system.zookeeper WHERE path = '{path}/closed_epochs' AND name = '{epoch}'"
+
+    for node in (node1, node2):
+        node.query(
+            f"CREATE TABLE s (k UInt64) ENGINE = SharedMergeTree('{path}', '{{replica}}') ORDER BY k SETTINGS storage_policy = 's3', "
+            "cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0, "
+            "shared_merge_tree_disable_merges_and_mutations_assignment = 1, shared_merge_tree_inactive_replica_cutoff_seconds = 1, "
+            "shared_merge_tree_sweep_period = 1, shared_merge_tree_orphaned_objects_lifetime = 0"
+        )
+    incarnation = node1.query(f"SELECT substring(name, 7) FROM system.zookeeper WHERE path = '{path}' AND name LIKE 'table-%'").strip()
+    node2.query("INSERT INTO s VALUES (0)")
+    live = list_objects()
+    assert len(live) == 1
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        # The server hangs until its epoch is closed and its object is gone. Then the insert must not succeed with it.
+        epoch = epoch_of(1)
+        node1.query("SYSTEM ENABLE FAILPOINT smt_insert_pause_before_commit")
+        insert = pool.submit(node1.query_and_get_answer_with_error, "INSERT INTO s VALUES (1)")
+        node1.query("SYSTEM WAIT FAILPOINT smt_insert_pause_before_commit PAUSE")
+        assert len(list_objects()) == 2
+        wait_for_sweep(node2)
+        assert len(list_objects()) == 2
+        with cluster.pause_container("node1"):
+            wait_for(node2, count_closed(epoch), 1)
+            wait_for_sweep(node2)
+            assert list_objects() == live
+        node1.query("SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit")
+        _, error = insert.result()
+        expected = "1\t0" if error else "2\t1"
+        node1.query_with_retry("SYSTEM SYNC REPLICA s", retry_count=timeout, sleep_time=1)
+        for node in (node1, node2):
+            node.query("SYSTEM SYNC REPLICA s")
+            assert node.query("SELECT count(), sum(k) FROM s").strip() == expected
+        if error:
+            node1.query("INSERT INTO s VALUES (1)")
+        wait_for_sweep(node2)
+        live = list_objects()
+        assert len(live) == 2
+
+        # Killed at the same point.
+        epoch = epoch_of(1)
+        node1.query("SYSTEM ENABLE FAILPOINT smt_insert_pause_before_commit")
+        insert = pool.submit(node1.query_and_get_answer_with_error, "INSERT INTO s VALUES (2)")
+        node1.query("SYSTEM WAIT FAILPOINT smt_insert_pause_before_commit PAUSE")
+        node1.stop_clickhouse(kill=True)
+        insert.result()
+        assert len(list_objects()) == 3
+        wait_for(node2, count_closed(epoch), 1)
+        wait_for_sweep(node2)
+        assert list_objects() == live
+
+    # Nobody knows for sure that these belong to nobody: a number that the open epoch has not given out yet, one more object of a live
+    # part, names that the engine never writes, and objects of other tables.
+    epoch = epoch_of(2)
+    key = next(key for key in live if f"/{epoch}/" in key)
+    directory = key.rsplit("/", 1)[0]
+    shard_directory = key.split(f"{incarnation}/")[0]
+    uid = f"{epoch}-i1000000"
+    shard = zlib.crc32(uid.encode()) % 16
+    foreign = {
+        f"{shard_directory[:-3]}{shard:02x}/{incarnation}/{epoch}/i1000000/0",
+        f"{directory}/7",
+        f"{directory}/07",
+        f"{shard_directory}{incarnation}/x",
+    }
+    other_table = f"{shard_directory}{'e' * 32}/{epoch}/i0/0"
+    for name in foreign | {other_table}:
+        put(name)
+    wait_for_sweep(node2)
+    assert list_objects() == live | foreign
+    cluster.minio_client.stat_object(cluster.minio_bucket, other_table)
+
+    # An epoch that Keeper does not know: it has lost writes, so nothing is deleted any more, not even a late object of the dead server.
+    uid = f"{'e' * 32}-i0"
+    unknown = f"{shard_directory[:-3]}{zlib.crc32(uid.encode()) % 16:02x}/{incarnation}/{'e' * 32}/i0/0"
+    put(unknown)
+    node2.query("SYSTEM START CLEANUP s")
+    wait_for(node2, f"SELECT value LIKE '%Keeper%lost writes%' FROM ({last_cleaning})", 1)
+    node2.query("INSERT INTO s VALUES (3)")
+    node2.query("OPTIMIZE TABLE s SETTINGS optimize_throw_if_noop = 1")
+    node2.wait_for_log_line("so nothing of it is deleted, so [0-9]* entries of the log have to stay", timeout=timeout)
+    # The two parts, the new one, and the one of the merge.
+    assert len(list_objects() - foreign - {unknown}) == 4
+    assert live <= list_objects()
+
+    # The next epoch looks again.
+    for name in foreign | {other_table, unknown}:
+        cluster.minio_client.remove_object(cluster.minio_bucket, name)
+    node2.restart_clickhouse()
+    node1.start_clickhouse()
+    for node in (node1, node2):
+        node.query_with_retry("SYSTEM SYNC REPLICA s", retry_count=timeout, sleep_time=1)
+        assert node.query("SELECT count(), sum(k) FROM s") == "3\t4\n"
+    end = time.monotonic() + timeout
+    while len(list_objects()) != 1:
+        assert time.monotonic() < end
+        time.sleep(0.1)
+    for node in (node1, node2):
+        assert node.query("SELECT count(), sum(k) FROM s") == "3\t4\n"
+        node.query("DROP TABLE s SYNC")

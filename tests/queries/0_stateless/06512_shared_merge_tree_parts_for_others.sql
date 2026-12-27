@@ -37,3 +37,5 @@ SELECT * FROM replicated;
 -- The other table stays. The merge gate compares it with the object storage after the test, and there nothing else may be left.
 DROP TABLE same_disk SYNC;
 DROP TABLE replicated SYNC;
+-- Their objects are deleted in the background, and `SYNC` does not wait for that.
+SYSTEM WAIT BLOBS CLEANUP 's3_cache';

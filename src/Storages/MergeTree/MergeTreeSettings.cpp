@@ -847,6 +847,11 @@ parts as inactive and deletes them only after `old_parts_lifetime` seconds.
 Inactive parts are removed if they are not used by current queries, i.e. if
 the `refcount` of the part is 1.
 
+For `SharedMergeTree`, this is the time between the commit that removes a part
+(a merge or `DROP PARTITION`, for example) and the deletion of its objects from
+the object storage. Each replica uses its own value of the setting, and any of
+them can delete the objects, so the smallest value counts.
+
 `fsync` is not called for new parts, so for some time new parts exist only
 in the server's RAM (OS cache). If the server is rebooted spontaneously, new
 parts can be lost or damaged. To protect data inactive parts are not deleted
@@ -2168,6 +2173,54 @@ For testing. Do not change it.
 Stop merges assignment for shared merge tree. A replica without this setting
 can still assign merges of the same table.
 )", 0) \
+    DECLARE(Seconds, shared_merge_tree_dropped_parts_lifetime, 24 * 60 * 60, R"(
+For `SharedMergeTree` only. The time in seconds between `DROP PARTITION`,
+`DROP PART`, `TRUNCATE` or `REPLACE PARTITION` and the deletion of the objects
+of the removed parts from the object storage. Until then, a partition that was
+dropped by mistake can be restored. If `old_parts_lifetime` is longer, it is
+used instead.
+
+Each replica uses its own value of the setting, and any of them can delete the
+objects, so the smallest value counts. Set it to `0` if the space has to be free
+soon.
+)", 0, \
+        {"27.1", 24 * 60 * 60, 24 * 60 * 60, "New setting"}) \
+    DECLARE(UInt64, shared_merge_tree_max_deleted_objects_per_hour, 1000000, R"(
+The number of objects of merged and dropped parts, and of objects that belong to
+no part, that a replica of a `SharedMergeTree` table deletes from the object
+storage in one hour. When it is
+reached, the rest has to wait. It slows down the damage that a defect can do.
+`0` means no limit.
+
+If a table needs more than that all the time, its log in ClickHouse Keeper grows
+without end, so raise the setting for such a table.
+)", 0, \
+        {"27.1", 1000000, 1000000, "New setting"}) \
+    DECLARE(Seconds, shared_merge_tree_sweep_period, 24 * 60 * 60, R"(
+For `SharedMergeTree` only. The time in seconds between two sweeps of a table.
+A sweep lists all objects of the table in the object storage and deletes the ones
+that belong to no part, for example those of a server that was killed during an
+insert. After the last write to a table, the sweeps go on for seven such periods
+and `shared_merge_tree_orphaned_objects_lifetime`, and then end. `0` means no
+sweeps. `SYSTEM START CLEANUP` begins a sweep at once. Without the name of a
+table it does so for all tables of the server at the same time, so name the
+tables if the object storage is under load.
+)", 0, \
+        {"27.1", 24 * 60 * 60, 24 * 60 * 60, "New setting"}) \
+    DECLARE(Seconds, shared_merge_tree_orphaned_objects_lifetime, 3 * 24 * 60 * 60, R"(
+For `SharedMergeTree` only. A sweep leaves objects that belong to no part alone
+until they are that old, in seconds. What may be deleted does not depend on it.
+It only gives time to notice a mistake.
+)", 0, \
+        {"27.1", 3 * 24 * 60 * 60, 3 * 24 * 60 * 60, "New setting"}) \
+    DECLARE(UInt64, shared_merge_tree_max_orphaned_parts_in_sweep, 1000, R"(
+For `SharedMergeTree` only. A sweep that finds the objects of more parts than
+that which belong to nobody deletes none of them and reports an error, because
+there should be only a few. There can be more after the deletion of objects was
+switched off for a long time. Raise the setting after you have looked at them.
+`0` means no limit.
+)", 0, \
+        {"27.1", 1000, 1000, "New setting"}) \
     DECLARE(Bool, shared_merge_tree_use_zookeeper_connection_pool, false, R"(
 If enabled, SharedMergeTree uses one of server-level pooled ZooKeeper sessions.
 )", 0, \
@@ -2350,14 +2403,21 @@ the implementation applies a minimum of 200 ms, so the next run is jittered in [
 )", 0, \
         {"26.4", 300, 1800, "Increase default replica set background update interval to 30 minutes"}, \
         {"26.2", 300, 300, "New setting"}) \
-    DECLARE(Seconds, shared_merge_tree_inactive_replica_cutoff_seconds, 0, R"(
-For how long an inactive replica is still taken into account by the background cleanup
-(`OutdatedPartsQuorumThread`): while a replica has been inactive for less than this many seconds,
-it still holds back removal of outdated parts and truncation of finished mutations. A value of 0
-means use the default of two ZooKeeper session timeouts.
-Only in ClickHouse Cloud
+    DECLARE(Seconds, shared_merge_tree_inactive_replica_cutoff_seconds, 600, R"(
+For how long a replica of a `SharedMergeTree` table without a session in Keeper still holds back the cleaning of merged and dropped
+parts and of the log. After that, another replica closes its epoch. When the replica comes back, it cannot commit anything that it has
+begun before, and it reads the whole set of parts again. No data is lost. A query that such a replica still runs can fail with an
+exception. The time begins when another replica that is cleaning sees that the session has ended. A value that is smaller than the
+time in which a connected replica gives a sign of life counts as that time.
 )", 0, \
+        {"27.1", 0, 600, "Closing an epoch too early costs a replica a complete join, and a lost replica delays only the cleaning"}, \
         {"26.6", 0, 0, "New setting which controls for how long an inactive replica is taken into account by the background cleanup (0 means two ZooKeeper session timeouts)"}) \
+    DECLARE(UInt64, shared_merge_tree_max_log_entries, 100000, R"(
+How far a replica of a `SharedMergeTree` table that has no session in Keeper can be behind the log of the table and still keep its
+epoch by signs of life. If it is further behind, its epoch is closed after `shared_merge_tree_inactive_replica_cutoff_seconds` also
+when it gives them, because it would hold back the log of the whole table.
+)", 0, \
+        {"27.1", 100000, 100000, "New setting"}) \
     DECLARE(Bool, allow_reduce_blocking_parts_task, true, R"(
 Background task which reduces blocking parts for shared merge tree tables.
 Only in ClickHouse Cloud

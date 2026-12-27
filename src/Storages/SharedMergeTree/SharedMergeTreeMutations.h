@@ -32,7 +32,8 @@ public:
     using ByVersion = std::map<Int64, EntryPtr>;
     using ByPartition = std::unordered_map<String, ByVersion>;
 
-    static EntryPtr parse(const SharedMergeTree::Mutation & mutation);
+    /// The partitions of commands with `IN PARTITION` are not resolved yet, see `SharedMergeTreePartsUpdater::parseMutation`.
+    static std::shared_ptr<ReplicatedMergeTreeMutationEntry> parse(const SharedMergeTree::Mutation & mutation);
 
     /// Throws if the order above would be violated.
     void add(EntryPtr entry);
@@ -71,6 +72,16 @@ public:
 
     /// The version that a part gets next, or nothing if there is no mutation for it, or if it has to wait.
     std::optional<Int64> chooseVersion(const MergeTreePartInfo & part, const Limits & limits) const;
+
+    /// The first `ALTER` above `version` that is part of the structure `metadata_version`, but not of the one that the part was written
+    /// with. A job that ends at `version` would not know what has happened to the columns. Null if there is none, as it should be: an
+    /// `ALTER` with a mutation is only committed when all earlier mutations are done.
+    EntryPtr findPassedOverAlter(const MergeTreePartInfo & part, Int32 part_metadata_version, Int64 version, Int32 metadata_version) const;
+
+    /// The mutation of an `ALTER` that is behind the part by its block number, although the part has the structure from before the `ALTER`: its
+    /// insert got a later block, and was committed first. No mutation reaches such a part, and one that knows nothing about the `ALTER` would
+    /// lose the values of a renamed column. So a merge of this part alone has to come first. Null if there is none.
+    EntryPtr findMissedAlter(const MergeTreePartInfo & part, Int32 part_metadata_version) const;
 
     /// The entries between the version of the part and `version`.
     VectorWithMemoryTracking<EntryPtr> getEntriesFor(const MergeTreePartInfo & part, Int64 version) const;

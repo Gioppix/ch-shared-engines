@@ -80,6 +80,9 @@ public:
 
     /// The mutations that belong to `getLiveParts`.
     const SharedMergeTreeMutations & getMutations() const { return *now_mutations; }
+
+    /// Whether the part was there when the predicate began to read. A newer one cannot be merged, but the next predicate allows it.
+    bool isKnownFromBefore(const MergeTreePartInfo & info) const { return !before.getContainingPart(info).empty(); }
     /// The parts that candidates have to be taken from.
     const ActiveDataPartSet & getLiveParts() const { return now.getLiveParts(); }
 

@@ -46,6 +46,8 @@ struct AttemptID
 
     /// The key is relative to the disk prefix.
     String blobKey(std::string_view incarnation, UInt64 shards, UInt64 number) const;
+    /// The owner of an object. Nothing if `blobKey` never returns such a key, for example for an object of another table.
+    static std::optional<AttemptID> tryParseBlobKey(std::string_view key, std::string_view incarnation, UInt64 shards);
 };
 
 struct RootID
@@ -211,6 +213,22 @@ struct Reference
 struct Cleaning
 {
     VectorWithMemoryTracking<String> uids;
+    Extensions extensions;
+};
+
+/// The last round of cleaning. Only for people and metrics: no decision depends on it.
+struct LastCleaning
+{
+    static constexpr size_t max_error_size = 1000;
+
+    /// The end of the last round without an error. Nothing if there was none yet.
+    std::optional<Int64> finished;
+    String replica;
+    std::optional<String> error;
+    /// When the last sweep that has ended began, by the clock of Keeper in seconds, and why it has deleted nothing. Both are kept
+    /// until the next one ends. No deletion depends on them, only when the next sweep begins.
+    std::optional<Int64> swept;
+    std::optional<String> sweep_error;
     Extensions extensions;
 };
 

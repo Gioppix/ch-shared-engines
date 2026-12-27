@@ -1,8 +1,5 @@
 #include <Storages/System/StorageSystemSharedMergeTreeEpochs.h>
 
-#include <Access/ContextAccess.h>
-#include <Columns/ColumnString.h>
-#include <Columns/ColumnsNumber.h>
 #include <Core/UUID.h>
 #include <DataTypes/DataTypeDateTime.h>
 #include <DataTypes/DataTypeEnum.h>
@@ -10,17 +7,12 @@
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeUUID.h>
 #include <DataTypes/DataTypesNumber.h>
-#include <Databases/IDatabase.h>
 #include <Interpreters/Context.h>
-#include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/ProcessList.h>
-#include <Storages/StorageProxy.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Storages/System/SystemTableSourceRegistry.h>
-#include <Storages/System/extractTablesFilter.h>
-#include <Storages/VirtualColumnUtils.h>
+#include <Storages/System/getSharedMergeTreeTables.h>
 #include <Common/Hex.h>
-#include <Common/VectorWithMemoryTracking.h>
 
 #include <algorithm>
 
@@ -73,6 +65,11 @@ ColumnsDescription StorageSystemSharedMergeTreeEpochs::getColumnsDescription()
             "A replica is only a problem if it still has 1 after a minute, with the same `applied`. "
             "Entries in use do not count here, because each of them holds back only itself."},
         {"format_version", nullable(make_intrusive<DataTypeUInt64>()), "The latest version of the format of the table that the server of the replica supports."},
+        {"last_cleaning_time", nullable(make_intrusive<DataTypeDateTime>()),
+            "When the last round of cleaning without an error has ended, by the clock of its replica. The same for all replicas of the table, like the next two columns. "
+            "NULL if there was none. A round begins only if there is something to clean, so on an idle table this time can be long ago."},
+        {"last_cleaning_replica", make_intrusive<DataTypeString>(), "The replica that has done the last round of cleaning, with or without an error."},
+        {"last_cleaning_error", make_intrusive<DataTypeString>(), "The error of that round. Empty if it had none."},
         {"exception", make_intrusive<DataTypeString>(),
             "What is wrong with the records of the replica, or why ClickHouse Keeper could not be asked. "
             "In that case, the only row of the table is the replica of this server."},
@@ -81,62 +78,20 @@ ColumnsDescription StorageSystemSharedMergeTreeEpochs::getColumnsDescription()
 
 Block StorageSystemSharedMergeTreeEpochs::getFilterSampleBlock() const
 {
-    return {
-        { {}, make_intrusive<DataTypeString>(), "database" },
-        { {}, make_intrusive<DataTypeString>(), "table" },
-        { {}, make_intrusive<DataTypeUUID>(), "uuid" },
-    };
+    return getSharedMergeTreeTablesSampleBlock();
 }
 
 void StorageSystemSharedMergeTreeEpochs::fillData(
     MutableColumns & res_columns, ContextPtr context, const ActionsDAG::Node * predicate, std::vector<UInt8>) const
 {
-    const auto access = context->getAccess();
-    const bool check_access_for_databases = !access->isGranted(AccessType::SHOW_TABLES);
-    const auto database_name_filter = extractNameFilter(predicate, "database", context);
-    const auto table_name_filter = extractNameFilter(predicate, "table", context);
-
-    VectorWithMemoryTracking<StoragePtr> tables;
-    auto database_column = ColumnString::create();
-    auto table_column = ColumnString::create();
-    auto uuid_column = ColumnUUID::create();
-    auto index_column = ColumnUInt64::create();
-    for (const auto & [database_name, database] : DatabaseCatalog::instance().getDatabases(GetDatabasesOptions{.with_datalake_catalogs = false}))
-    {
-        if ((database_name_filter && !database_name_filter(database_name)) || database->isExternal())
-            continue;
-        const bool check_access_for_tables = check_access_for_databases && !access->isGranted(AccessType::SHOW_TABLES, database_name);
-        for (auto it = database->getTablesIterator(context, table_name_filter, /*skip_not_loaded=*/ false); it->isValid(); it->next())
-        {
-            auto table = castStorage<StorageSharedMergeTree>(it->table(), DeferredTable::Skip);
-            if (!table || (check_access_for_tables && !access->isGranted(AccessType::SHOW_TABLES, database_name, it->name())))
-                continue;
-            database_column->insert(database_name);
-            table_column->insert(it->name());
-            uuid_column->insert(table->getStorageID().uuid);
-            index_column->insert(tables.size());
-            tables.push_back(std::move(table));
-        }
-    }
-
-    Block block
-    {
-        {std::move(database_column), make_intrusive<DataTypeString>(), "database"},
-        {std::move(table_column), make_intrusive<DataTypeString>(), "table"},
-        {std::move(uuid_column), make_intrusive<DataTypeUUID>(), "uuid"},
-        {std::move(index_column), make_intrusive<DataTypeUInt64>(), "index"},
-    };
-    /// Each table that is left needs some requests to Keeper.
-    VirtualColumnUtils::filterBlockWithPredicate(predicate, block, context);
-
     const auto query_status = context->getProcessListElement();
-    for (size_t row = 0; row < block.rows(); ++row)
+    for (const auto & selected : getSharedMergeTreeTables(context, predicate))
     {
         if (query_status)
             query_status->checkTimeLimit();
 
-        /// NOLINT(storage-cast): `tables` is filled with already resolved storages.
-        const auto & table = dynamic_cast<const StorageSharedMergeTree &>(*tables[block.getByName("index").column->getUInt(row)]);
+        /// NOLINT(storage-cast): these are already resolved storages.
+        const auto & table = dynamic_cast<const StorageSharedMergeTree &>(*selected.storage);
         const auto status = table.getEpochsStatus();
         for (const auto & replica : status.replicas)
         {
@@ -144,8 +99,9 @@ void StorageSystemSharedMergeTreeEpochs::fillData(
             const auto & position = replica.position;
 
             size_t i = 0;
-            for (const char * name : {"database", "table", "uuid"})
-                res_columns[i++]->insertFrom(*block.getByName(name).column, row);
+            res_columns[i++]->insert(selected.database);
+            res_columns[i++]->insert(selected.table);
+            res_columns[i++]->insert(selected.uuid);
             res_columns[i++]->insert(replica.replica);
             res_columns[i++]->insert(replica.epoch);
             /// The records have the bytes in another order than the text of a `UUID`.
@@ -161,6 +117,10 @@ void StorageSystemSharedMergeTreeEpochs::fillData(
             res_columns[i++]->insert(is_local && status.exception.empty() ? Field(static_cast<UInt64>(status.unresolved)) : Field());
             res_columns[i++]->insert(replica.holds_cleaning ? Field(static_cast<UInt64>(*replica.holds_cleaning)) : Field());
             res_columns[i++]->insert(replica.supported_layout ? Field(*replica.supported_layout) : Field());
+            const auto & cleaning = status.last_cleaning;
+            res_columns[i++]->insert(cleaning && cleaning->finished ? Field(static_cast<UInt64>(*cleaning->finished)) : Field());
+            res_columns[i++]->insert(cleaning ? cleaning->replica : "");
+            res_columns[i++]->insert(cleaning && cleaning->error ? *cleaning->error : "");
             res_columns[i++]->insert(status.exception.empty() ? replica.exception : status.exception);
         }
     }

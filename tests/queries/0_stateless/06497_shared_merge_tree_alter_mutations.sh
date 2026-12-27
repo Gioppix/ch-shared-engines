@@ -141,9 +141,10 @@ function alter_and_update()
     sync=0 sql "ALTER TABLE upd2 UPDATE b = $3 WHERE 1"
     sql "SYSTEM DISABLE FAILPOINT $1"
     wait
-    grep -oE -m1 "Cannot [a-z]+ column [a-z] because it's affected by mutation with ID '[0-9]+'" "$out" || cat "$out"
+    grep -oE -m1 "Cannot [a-z]+ column [a-z] because it's affected by mutation with ID '[0-9]+'|CANNOT_ASSIGN_ALTER" "$out" || cat "$out"
 }
-alter_and_update smt_mutation_pause_before_commit "RENAME COLUMN a TO x" "a + 1"
+# It waits for the UPDATE, which cannot go on here.
+alter_and_update smt_mutation_pause_before_commit "RENAME COLUMN a TO x SETTINGS lock_acquire_timeout = 1" "a + 1"
 # An `ALIAS` is in no part, so this ALTER has no mutation.
 alter_and_update smt_alter_pause_before_commit "DROP COLUMN c" "b + c"
 sql "SYSTEM START MERGES upd1; SYSTEM START MERGES upd2"

@@ -680,10 +680,14 @@ class AuditTest(unittest.TestCase):
                 return None
             if path == "/t" and path not in self.nodes and not any(k.startswith("/t/") for k in self.nodes):
                 return None
-            if (path.endswith("/format") or "/dropping-" in path or "/table-" in path) and path not in self.nodes:
+            optional = path.endswith("/format") or any(
+                s in path for s in ("/dropping-", "/table-", "/lightweight_updates")
+            )
+            if optional and path not in self.nodes:
                 return None
             job = path.startswith("/t/jobs/") and path.count("/") == 4
-            ephemeral_path = path.endswith(("/active", "/cleaner")) or path.startswith("/root/creating/")
+            ephemeral_path = path.endswith(("/active", "/cleaner", "/lock")) or path.startswith("/root/creating/")
+            ephemeral_path |= "/in_progress/update-" in path
             if (ephemeral_path or job) != (path == inverted):
                 return ephemeral
             if path in rewritten_nodes:
@@ -1148,10 +1152,54 @@ class AuditTest(unittest.TestCase):
             self.nodes[token] = f"name: p_{block}_{block}_0\nuid: {UID}\nblock: {block}\n"
             self.assertEqual(self.audit(creation_ids=ids), expected)
 
+    def test_lightweight_updates(self):
+        node = "/t/lightweight_updates"
+        running = f"{node}/in_progress"
+        lock = f"{node}/lock"
+        update = f"{running}/update-0000000003"
+        parents = {node: "", running: ""}
+        for nodes in (
+            parents,
+            {**parents, lock: ""},
+            {**parents, update: "x\n"},
+            {**parents, lock: "", update: "x\n"},
+        ):
+            with self.subTest(nodes=nodes), patch.dict(self.nodes, nodes):
+                self.assertEqual(self.audit(), (0, ""))
+                # The locks go while the audit looks at them.
+                self.assertEqual(self.audit(gone=nodes.keys() - parents.keys()), (0, ""))
+            with self.subTest(arrives=nodes), patch.dict(self.nodes):
+                self.assertEqual(self.audit(meanwhile=lambda nodes=nodes: self.nodes.update(nodes)), (0, ""))
+        for path in (node, running, lock, update):
+            with self.subTest(lifetime=path), patch.dict(self.nodes, {**parents, lock: "", update: ""}):
+                self.assertEqual(
+                    self.audit(inverted=path), (1, f"invalid {node}: wrong Keeper lifetime for {path}")
+                )
+        for nodes, error in (
+            ({node: ""}, f"missing {running}"),
+            ({**parents, f"{node}/locks": ""}, "unexpected nodes ['locks']"),
+            ({**parents, f"{running}/update-3": ""}, "invalid"),
+            ({**parents, f"{running}/lock": ""}, "invalid"),
+        ):
+            with self.subTest(error=error), patch.dict(self.nodes, nodes):
+                status, found = self.audit()
+                self.assertEqual(status, 1)
+                self.assertTrue(found.startswith(f"invalid {node}: {error}"), found)
+                with patch.dict(self.objects):
+                    del self.objects[TABLE]
+                    self.assertIn("missing table marker", self.audit()[1])
+
     def test_last_cleaning(self):
         node = "/t/last_cleaning"
         longest = "\\n" + "e" * 999
-        valid = ("", "finished: 1\n", f"error: {longest}\n", "finished: 1\nerror: Keeper\\tis away\n")
+        valid = (
+            "",
+            "finished: 1\n",
+            f"error: {longest}\n",
+            "finished: 1\nerror: Keeper\\tis away\n",
+            "swept: 1\n",
+            f"finished: 2\nerror: e\nswept: 1\nsweep error: {longest}\n",
+        )
         for fields in valid:
             text = "replica: r\n" + fields
             with self.subTest(fields=fields[:40]), patch.dict(self.nodes, {node: text}):
@@ -1171,6 +1219,11 @@ class AuditTest(unittest.TestCase):
             ("replica: r\nerror: \n", "error of 0 bytes"),
             (f"replica: r\nerror: {longest}e\n", "error of 1001 bytes"),
             (f"replica: r\nerror: {'ä' * 501}\n", "error of 1002 bytes"),
+            ("replica: r\nswept: -1\n", "invalid '-1'"),
+            ("replica: r\nswept: 1\nswept: 1\n", "duplicate"),
+            ("replica: r\nfinished: 1\nsweep error: e\n", "sweep error without a sweep"),
+            ("replica: r\nswept: 1\nsweep error: \n", "sweep error of 0 bytes"),
+            (f"replica: r\nswept: 1\nsweep error: {longest}e\n", "sweep error of 1001 bytes"),
             ("replica: r\nrounds: 1\n", "unknown key"),
             (b"replica: r\n", "invalid header"),
         ):
@@ -1231,6 +1284,29 @@ class AuditTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "changed children"),
             ):
                 self.audit(meanwhile=change)
+
+    def test_lease_of_a_dropped_table(self):
+        node = f"/root/dropped_tables/{INC}"
+        lease = f"{node}/cleaner"
+        self.nodes[node] = self.nodes.pop(f"/root/tables/{INC}")
+        self.remove_table()
+        self.objects.pop(BLOB)
+        self.assertEqual(self.audit(), (0, ""))
+        # It comes and goes at any time, and its content says nothing about this table.
+        with patch.dict(self.nodes):
+            self.assertEqual(self.audit(meanwhile=lambda: self.nodes.update({lease: "epoch: 1\n"})), (0, ""))
+        with patch.dict(self.nodes, {lease: "epoch: 1\n"}):
+            self.assertEqual(self.audit(), (0, ""))
+            with self.assertRaisesRegex(ValueError, "wrong Keeper lifetime"):
+                self.audit(inverted=lease)
+            self.assertEqual(self.audit(meanwhile=lambda: self.nodes.pop(lease)), (0, ""))
+        with (
+            patch.dict(self.nodes, {f"{node}/other": ""}),
+            self.assertRaisesRegex(ValueError, "unexpected nodes"),
+        ):
+            self.audit()
+        with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, "changed children"):
+            self.audit(meanwhile=lambda: self.nodes.update({f"{node}/other": ""}))
 
     def test_removed_tokens(self):
         folder = "/t/deduplication_hashes"
@@ -1759,6 +1835,34 @@ class AuditTest(unittest.TestCase):
             with self.subTest(field=field):
                 self.nodes["/t/parts/p_1_1_1"] = PART.replace(field, change)
                 self.assertIn("unexplained", self.audit()[1])
+
+    def test_ttl_hash(self):
+        path = "/t/parts/p_1_1_1"
+        log = "/t/log/log-0000000001"
+
+        def check(line, expected):
+            part = PART + line
+            nodes = {path: part, log: self.nodes[log].replace(PART, part)}
+            with self.subTest(line=line), patch.dict(self.nodes, nodes):
+                if expected is None:
+                    self.assertEqual(self.audit(), (0, ""))
+                else:
+                    with self.assertRaisesRegex(ValueError, expected):
+                        self.audit()
+
+        good = "ttl hash: 0123456789abcdef0123456789abcdef\n"
+        check(good, None)
+        for bad in (
+            good.upper().replace("TTL HASH", "ttl hash"),
+            good.replace("0", ""),
+            good.replace("\n", "0\n"),
+            "ttl hash: \n",
+        ):
+            check(bad, "")
+        check(good + good, "")
+        # The log says that the part has no such key.
+        with patch.dict(self.nodes, {path: PART + good}):
+            self.assertIn("unexplained parts addition", self.audit()[1])
 
     def test_metadata_hash(self):
         path = "/t/parts/p_1_1_1"

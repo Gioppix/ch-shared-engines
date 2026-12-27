@@ -625,7 +625,11 @@ bool MergeTask::dropsAllRowsByTTL(const FutureMergedMutatedPart & future_part, c
         && !metadata.hasAnyGroupByTTL()
         && !metadata.hasAnyColumnTTL()
         && (metadata.hasOnlyRowsTTL() || !metadata.hasProjections())
-        && std::ranges::all_of(future_part.parts, [&](const auto & part) { return isRowsTTLExpired(*part, time); });
+        && std::ranges::all_of(future_part.parts, [&](const auto & part)
+            {
+                return isRowsTTLExpired(*part, time) && part->storage.hasBoundsOfCurrentTTL(*part, metadata)
+                    && !part->storage.isTTLHeldBack(part->info, metadata);
+            });
 }
 
 bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
@@ -818,6 +822,16 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
             { return !part->isEmpty() && part->ttl_infos.table_ttl.min == 0; }))
         global_ctx->new_data_part->ttl_infos.table_ttl = {};
 
+    if (global_ctx->metadata_snapshot->hasAnyTTL()
+        && std::ranges::any_of(global_ctx->future_part->parts, [&](const auto & part)
+            { return !global_ctx->data->hasBoundsOfCurrentTTL(*part, *global_ctx->metadata_snapshot); }))
+    {
+        LOG_INFO(ctx->log, "Some TTL values of the source parts belong to another TTL. Will calculate them forcefully during merge.");
+        global_ctx->new_data_part->ttl_infos.forgetBoundsOfDataTTLs();
+        ctx->need_remove_expired_values = true;
+        ctx->force_ttl = true;
+    }
+
     const auto & local_part_min_ttl = global_ctx->new_data_part->ttl_infos.part_min_ttl;
     if (global_ctx->metadata_snapshot->hasAnyTTL() && local_part_min_ttl && local_part_min_ttl <= global_ctx->time_of_merge)
         ctx->need_remove_expired_values = true;
@@ -827,6 +841,14 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
     if (ctx->need_remove_expired_values && global_ctx->ttl_merges_blocker->isCancelled())
     {
         LOG_INFO(ctx->log, "Part {} has values with expired TTL, but merges with TTL are cancelled.", global_ctx->new_data_part->name);
+        ctx->need_remove_expired_values = false;
+    }
+    else if (ctx->need_remove_expired_values
+        && std::ranges::any_of(global_ctx->future_part->parts, [&](const auto & part)
+            { return global_ctx->data->isTTLHeldBack(part->info, *global_ctx->metadata_snapshot); }))
+    {
+        LOG_INFO(ctx->log, "Part {} can have values with expired TTL, but the TTL has to wait for a mutation of the source parts.",
+            global_ctx->new_data_part->name);
         ctx->need_remove_expired_values = false;
     }
 

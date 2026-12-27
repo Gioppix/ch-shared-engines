@@ -82,6 +82,7 @@ namespace ActionLocks
 namespace FailPoints
 {
     extern const char smt_assign_job_conflict[];
+    extern const char smt_merge_predicate_pause_before_log[];
 }
 
 namespace Setting
@@ -102,8 +103,10 @@ constexpr size_t max_partitions_in_round = 3;
 /// keeps, so they say what it has left, no matter when and on which server it began.
 bool hasExpiredData(const IMergeTreeDataPart & part, const StorageMetadataPtr & metadata_snapshot, time_t time)
 {
+    if (part.storage.isTTLHeldBack(part.info, *metadata_snapshot))
+        return false;
     /// Without all bounds nobody knows.
-    if (!part.checkAllTTLCalculated(metadata_snapshot))
+    if (!part.checkAllTTLCalculated(metadata_snapshot) || !part.storage.hasBoundsOfCurrentTTL(part, *metadata_snapshot))
         return true;
 
     const auto & bounds = part.ttl_infos;
@@ -182,7 +185,22 @@ std::expected<void, PreformattedMessage> checkNotPostponed(const SharedMergeTree
 
 StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::readMergeCandidates(
     const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
-    bool for_mutations) const
+    bool in_schedule_pool, bool for_mutations) const
+{
+    while (true)
+    {
+        auto res = tryReadMergeCandidates(joined, partition_id, check_cancelled, in_schedule_pool, for_mutations);
+        /// An `ALTER` can have come after the predicate has got its mutations. The updater publishes the mutation before the structure, so
+        /// nothing of it is missing here. Without the mutation, the predicate would not know that the parts have to wait for it.
+        if (updater->getMutations()->getAltered() == res.predicate->getMutations().getAltered())
+            return res;
+        check_cancelled();
+    }
+}
+
+StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::tryReadMergeCandidates(
+    const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
+    bool in_schedule_pool, bool for_mutations) const
 {
     auto to_state = [](const SharedMergeTreePartsUpdater::Snapshot & snapshot)
     {
@@ -193,6 +211,7 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::readMergeCandida
     };
 
     MergeCandidates res;
+    res.read_time = time(nullptr);
     res.joined = joined;
 
     /// This session has seen all entries that these parts come from, so what is read in it from now on is newer. A join reads the
@@ -202,7 +221,10 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::readMergeCandida
     auto before = to_state(updater->getSnapshot(partition_ids));
     auto apply_log = [&](zkutil::ZooKeeper &, const Strings &)
     {
-        auto now = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>(updater->applyToHead(joined, partition_ids, check_cancelled));
+        FailPointInjection::pauseFailPoint(FailPoints::smt_merge_predicate_pause_before_log);
+        auto now = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>(in_schedule_pool
+            ? updater->applyToHeadInBackground(joined, partition_ids)
+            : updater->applyToHead(joined, partition_ids, check_cancelled));
         res.snapshot = now;
         return to_state(*now);
     };
@@ -225,7 +247,7 @@ std::unique_ptr<SharedMergeTreeJobs::Assignment> StorageSharedMergeTree::tryAssi
 
 std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSharedMergeTree::selectMerge(
     const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
-    const CheckCancelled & check_cancelled)
+    const CheckCancelled & check_cancelled, bool in_schedule_pool)
 {
     if (merger_mutator.merges_blocker.isCancelled())
         throw Exception(ErrorCodes::ABORTED, "Cancelled merging parts");
@@ -233,8 +255,9 @@ std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSha
     SharedMergeTreeMergeTask::Selected res;
     res.table_lock = lockForShare(RWLockImpl::NO_QUERY, (*getSettings())[MergeTreeSetting::lock_acquire_timeout_for_background_operations]);
 
-    const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled);
+    const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled, in_schedule_pool);
     res.metadata_snapshot = candidates.metadata_snapshot;
+    res.read_time = candidates.read_time;
 
     auto choices = choose_parts(candidates);
     if (!choices)
@@ -301,7 +324,7 @@ bool StorageSharedMergeTree::tryAssignAgain(
     const auto partition_id = selected.future_part->part_info.getPartitionId();
     while (true)
     {
-        const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled);
+        const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled, /*in_schedule_pool=*/ false);
 
         MergeTreeDataPartsVector parts;
         for (const auto & state : candidates.snapshot->parts)
@@ -455,6 +478,7 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
     bool is_busy = false;
     bool is_done = false;
     bool needs_slot = false;
+    bool has_newer_parts = false;
 
     auto choose_parts = [&](const MergeCandidates & candidates) -> std::expected<MergeSelectorChoices, SelectMergeFailure>
     {
@@ -467,6 +491,7 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
         is_busy = false;
         is_done = false;
         needs_slot = false;
+        has_newer_parts = false;
 
         if (options.deduplicate
             && (candidates.metadata_snapshot->getColumns() != options.deduplicate_metadata_snapshot->getColumns()
@@ -506,6 +531,11 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
                         && !hasExpiredData(*snapshot->parts.front().part, candidates.metadata_snapshot, first->time)));
             if (is_done)
                 return cannot_select(PreformattedMessage::create("Another merge has merged the partition"));
+
+            /// They were committed while the predicate was read: an insert at the first look, and later only merges of others, because
+            /// inserts have higher blocks.
+            has_newer_parts = std::ranges::any_of(
+                snapshot->parts, [&](const auto & part) { return !candidates.predicate->isKnownFromBefore(part.info); });
 
             position = snapshot->position;
             /// A partition without any insert so far has nothing to wait for.
@@ -558,7 +588,7 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
 
         /// What was selected before still has the directory of the new part, so it goes first.
         selected = SharedMergeTreeMergeTask::Selected{};
-        selected = selectMerge(session->getJoined(), partition_id, choose_parts, check_cancelled);
+        selected = selectMerge(session->getJoined(), partition_id, choose_parts, check_cancelled, /*in_schedule_pool=*/ false);
         if (selected && selected->assignment)
             break;
         /// Another job was assigned in the partition at the same moment. If it has taken these parts, the next look says so.
@@ -575,6 +605,8 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
             needs_slot = false;
             continue;
         }
+        if (has_newer_parts)
+            continue;
         if (!is_busy || selected.error().reason == SelectMergeFailure::Reason::NOTHING_TO_MERGE)
             return std::unexpected(std::move(selected.error()));
 
@@ -867,7 +899,7 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
                     candidates.predicate,
                     *selector,
                     PartitionIdsHint{partition_id});
-            }, check_cancelled);
+            }, check_cancelled, /*in_schedule_pool=*/ true);
 
             if (selected && selected->assignment)
                 return true;
@@ -886,6 +918,8 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
         {
             ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentAttempt);
             auto mutation = selectMutation(joined, partition_id, max_bytes_to_mutate, check_cancelled);
+            if (!mutation)
+                mutation = selectMergeAfterMissedAlter(joined, partition_id, max_bytes_to_mutate, check_cancelled);
             if (mutation && mutation->assignment)
             {
                 selected = std::move(*mutation);

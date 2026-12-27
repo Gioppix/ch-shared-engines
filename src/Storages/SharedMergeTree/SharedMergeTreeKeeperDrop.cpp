@@ -2,6 +2,7 @@
 #include <Storages/SharedMergeTree/RecordValidation.h>
 
 #include <Common/Exception.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/logger_useful.h>
 #include <Common/quoteString.h>
@@ -23,13 +24,12 @@ namespace
 using namespace SharedMergeTree;
 using Coordination::Error;
 
-void checkDependencies(const RemovedPart & part)
+struct UsedOwner
 {
-    /// A later layout can share blobs. Releasing a reference must be atomic
-    /// with removal of this record. Leave both intact until that is supported.
-    if (!part.deps.empty())
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot drop a SharedMergeTree record with references for {}", part.uid);
-}
+    String owner;
+    String referrer;
+    auto operator<=>(const UsedOwner &) const = default;
+};
 
 bool isDirectory(std::string_view name)
 {
@@ -70,8 +70,16 @@ bool canHaveReferences(std::string_view directory)
     return directory == "parts" || directory == "detached" || directory == "retired" || directory == "log";
 }
 
-void checkRecord(std::string_view path, std::string_view data)
+/// Also returns whose objects the parts in this record use.
+VectorWithMemoryTracking<UsedOwner> checkRecord(std::string_view path, std::string_view data)
 {
+    VectorWithMemoryTracking<UsedOwner> result;
+    auto add_owners = [&](const RemovedPart & part)
+    {
+        for (const auto & dep : part.deps)
+            result.push_back({dep.uid, part.uid});
+    };
+
     const auto slash = path.find('/');
     const auto parent = path.substr(0, slash);
     const auto name = path.substr(slash + 1);
@@ -80,24 +88,58 @@ void checkRecord(std::string_view path, std::string_view data)
         auto part = parseRecord<PartRecord>(data);
         if (name != (parent == "parts" ? part.name : part.uid))
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Wrong SharedMergeTree part at {}", path);
-        checkDependencies(part);
+        add_owners(part);
     }
     else if (parent == "retired")
     {
         auto part = parseRecord<Retired>(data);
         if (part.uid != name)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Wrong SharedMergeTree retired owner at {}", path);
-        checkDependencies(part);
+        add_owners(part);
     }
     else
     {
         auto entry = parseRecord<LogEntry>(data);
         for (const auto & part : entry.removed)
-            checkDependencies(part);
+            add_owners(part);
         for (const auto & part : entry.detached)
-            checkDependencies(part);
+            add_owners(part);
         for (const auto & addition : entry.added)
-            checkDependencies(addition.part);
+            add_owners(addition.part);
+    }
+    return result;
+}
+
+void releaseReferences(
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const SetWithMemoryTracking<UsedOwner> & used, Coordination::Requests & ops)
+{
+    /// Several records can name the same part, and the first of them has released its references.
+    Strings paths;
+    for (const auto & item : used)
+        paths.push_back(table.referencePath(item.owner, item.referrer));
+    auto reads = keeper.tryGet(paths);
+    for (size_t i = 0; i < paths.size(); ++i)
+    {
+        if (reads[i].error == Error::ZNONODE)
+            continue;
+        if (reads[i].error != Error::ZOK)
+            throw Coordination::Exception::fromPath(reads[i].error, paths[i]);
+        try
+        {
+            const auto reference = parseRecord<Reference>(reads[i].data);
+            if (reference.incarnation != table.getMarker().incarnation)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "The reference belongs to the table {}", reference.incarnation);
+        }
+        catch (const Exception & e)
+        {
+            if (e.code() != ErrorCodes::CORRUPTED_DATA)
+                throw;
+            /// It stays, and that can only keep objects.
+            LOG_ERROR(getLogger("SharedMergeTreeKeeper"), "Leaving the reference {} of the dropped table {}: {}",
+                paths[i], table.getMarker().incarnation, e.message());
+            continue;
+        }
+        ops.emplace_back(zkutil::makeRemoveRequest(paths[i], reads[i].stat.version));
     }
 }
 
@@ -137,17 +179,20 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
     /// marker check means even the list of names no longer belongs to us.
     auto remove = [&](const Strings & paths)
     {
+        /// Records can have many references. As in a commit, all of one record go together with it.
+        constexpr size_t max_requests = 10 * zkutil::MULTI_BATCH_SIZE;
         for (size_t start = 0; start < paths.size();)
         {
             if (check_cancelled)
                 check_cancelled();
-            const auto end = std::min(start + zkutil::MULTI_BATCH_SIZE, paths.size());
+            auto end = std::min(start + zkutil::MULTI_BATCH_SIZE, paths.size());
             VectorWithMemoryTracking<String> batch(paths.begin() + start, paths.begin() + end);
             batch.push_back(dropping);
             auto records = keeper.tryGet(batch.begin(), batch.end());
             if (!still_dropping(records[batch.size() - 1]))
                 return false;
             Coordination::Requests ops{table.checkMarker(dropping), zkutil::makeCheckRequest(format, table.format_version)};
+            SetWithMemoryTracking<UsedOwner> used;
             for (size_t i = start; i < end; ++i)
             {
                 const auto & record = records[i - start];
@@ -160,7 +205,8 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
                 {
                     try
                     {
-                        checkRecord(path, record.data);
+                        const auto owners = checkRecord(path, record.data);
+                        used.insert(owners.begin(), owners.end());
                     }
                     catch (Exception & e)
                     {
@@ -177,7 +223,10 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
                     }
                 }
                 ops.emplace_back(zkutil::makeRemoveRequest(paths[i], record.stat.version));
+                if (ops.size() + used.size() >= max_requests)
+                    end = i + 1;
             }
+            releaseReferences(keeper, *this, used, ops);
 
             Coordination::Responses responses;
             auto code = keeper.tryMulti(ops, responses);
@@ -187,7 +236,7 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
                 if (failed == 0)
                     return false;
                 /// A fence expired or another process made progress. Read the
-                /// same range again and omit just the records that are gone.
+                /// same range again and omit just the records and references that are gone.
                 if (code == Error::ZNONODE && failed >= 2)
                     continue;
             }
@@ -231,7 +280,7 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
         return;
     for (const auto & name : top)
         if (name != dropping_name && name != "format" && name != "metadata" && name != "columns"
-            && name != "cleaning" && name != "cleaner" && name != "recovery" && !isDirectory(name))
+            && name != "cleaning" && name != "cleaner" && name != "last_cleaning" && name != "recovery" && !isDirectory(name))
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected node {}/{} under dropping table", tablePath(), name);
 
     /// A table has only two levels below its directories, with the extra

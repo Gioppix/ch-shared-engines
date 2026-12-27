@@ -72,6 +72,9 @@ struct MergeTreeDataPartTTLInfos
     /// Return the smallest max recompression TTL value
     [[nodiscard]] time_t getMinimalMaxRecompressionTTL() const;
 
+    /// Of the TTLs that delete or change data, which are all but those of moves and recompression.
+    void forgetBoundsOfDataTTLs();
+
     void read(ReadBuffer & in);
     void write(WriteBuffer & out) const;
     void update(const MergeTreeDataPartTTLInfos & other_infos);

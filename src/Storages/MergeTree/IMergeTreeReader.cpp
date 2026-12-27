@@ -169,6 +169,8 @@ IMergeTreeReader::IMergeTreeReader(
         auto & serialization = column_and_serialization_in_part.serialization;
         if (column_and_serialization_in_part.in_place_of_dropped)
             columns_read_in_place_of_dropped.insert(column_to_read.name);
+        if (column_and_serialization_in_part.missing_from_type_in_part)
+            subcolumns_missing_from_type_in_part.insert(column_to_read.name);
 
         /// DROP/CLEAR invalidates both the physical and the current name; such a column is not filled from the marker.
         const bool dropped = alter_conversions
@@ -900,6 +902,21 @@ IMergeTreeReader::ColumnAndSerializationInPart IMergeTreeReader::getColumnAndSer
         const bool in_place_of_dropped = stored_columns_without_dropped
             && isColumnDroppedByPendingMutation(nested_leaf_in_part ? *nested_leaf_in_part : name_pair.first);
 
+        /// The whole column is read, too, see `injectRequiredColumnsRecursively`.
+        bool missing_from_type_in_part = false;
+        if (!name_pair.second.empty() && !in_place_of_dropped)
+        {
+            if (requested_as_nested)
+            {
+                /// The type of a `Nested` column in the part also differs if it has other leaves, so only the leaf itself counts.
+                missing_from_type_in_part = nested_leaf_in_part && getStoredColumns().hasPhysical(*nested_leaf_in_part);
+            }
+            else if (auto whole_column_in_part = part_columns.tryGetPhysical(name_pair.first))
+            {
+                missing_from_type_in_part = !whole_column_in_part->type->equals(*required_column.getTypeInStorage());
+            }
+        }
+
         /// A column `a.x` requested as the subcolumn `x` of a `Nested` column `a` is missing from a part that has another
         /// kind of column `a`, such as a `JSON` column. The streams of the `Nested` column, like its shared sizes `a.size0`,
         /// must not be looked up in that column, so the column is read as the missing column `a.x` in its own right.
@@ -941,7 +958,7 @@ IMergeTreeReader::ColumnAndSerializationInPart IMergeTreeReader::getColumnAndSer
         }
 
         NameAndTypePair missed_column{name_pair.first, name_pair.second, type_in_part, requested_type_in_part};
-        return {missed_column, IDataType::getSerialization(missed_column), frozen, in_place_of_dropped};
+        return {missed_column, IDataType::getSerialization(missed_column), frozen, in_place_of_dropped, missing_from_type_in_part};
     }
 
     /// The `Quantize` codec attaches a custom serialization that exposes companion subcolumns (`quantized`,
