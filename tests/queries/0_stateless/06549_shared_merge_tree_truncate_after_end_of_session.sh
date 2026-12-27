@@ -29,12 +29,13 @@ function show()
 trap 'sql "SYSTEM DISABLE FAILPOINT smt_drop_partition_pause_before_commit" > /dev/null' EXIT
 
 sql "CREATE DATABASE $db ENGINE = Replicated('/test/$CLICKHOUSE_DATABASE/db', 's1', 'r1')"
-sql "CREATE TABLE $db.t (p UInt8, k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/t', '1') PARTITION BY p ORDER BY k
+sql "CREATE TABLE $db.t (p UInt8, k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{shard}/t', '{replica}')
+    PARTITION BY p ORDER BY k
     SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 sql "INSERT INTO $db.t VALUES (1, 1), (2, 2), (3, 3)"
 
 sql "SYSTEM ENABLE FAILPOINT smt_drop_partition_pause_before_commit"
-sql "TRUNCATE TABLE $db.t" | grep -o -m1 "Exception" &
+(sql "TRUNCATE TABLE $db.t" | grep -q "Exception" && echo "refused") &
 timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_drop_partition_pause_before_commit PAUSE" || echo "timeout"
 sql "SYSTEM RECONNECT ZOOKEEPER"
 for _ in {1..300}; do
