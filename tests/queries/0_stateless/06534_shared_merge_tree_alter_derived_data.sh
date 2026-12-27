@@ -81,11 +81,11 @@ function check()
     fi
 }
 
-for layout in "packed, min_bytes_for_full_part_storage = 1000000000" \
-    "wide, min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0"; do
-    table=${layout%%,*}
+function check_layout()
+{
+    local table=$1
     echo "-- $table"
-    create "$table" "${layout#*, }" "INDEX ib b TYPE minmax GRANULARITY 1"
+    create "$table" "$2" "INDEX ib b TYPE minmax GRANULARITY 1"
     sql "INSERT INTO $table SELECT number, number, 1000 + number, 2000 + number FROM numbers(100)"
     sql "INSERT INTO $table SELECT 100 + number, number, 1000 + number, 2000 + number FROM numbers(100)"
 
@@ -107,6 +107,16 @@ for layout in "packed, min_bytes_for_full_part_storage = 1000000000" \
     sql "ALTER TABLE $table ADD INDEX ia a TYPE minmax GRANULARITY 1, ADD PROJECTION pa (SELECT k, a ORDER BY a)"
     sql "ALTER TABLE $table MATERIALIZE INDEX ia, MATERIALIZE PROJECTION pa"
     check "$table" "MATERIALIZE COLUMN a" a b c
+}
+
+# At the same time, because this is most of the test.
+check_layout packed "min_bytes_for_full_part_storage = 1000000000" > "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-packed" &
+check_layout wide "min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0" \
+    > "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-wide" &
+wait
+for table in packed wide; do
+    cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-$table"
+    rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-$table"
 done
 
 echo "-- an index over an alias"
