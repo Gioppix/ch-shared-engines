@@ -55,15 +55,15 @@ function check_ttl()
                 min_bytes_for_wide_part = $min_bytes, shared_merge_tree_disable_merges_and_mutations_assignment = 1;
             INSERT INTO $table SELECT number, (1, tuple($3)), 1 FROM numbers(20);
             ALTER TABLE $table UPDATE a = (1, tuple($4)) WHERE k < 10 SETTINGS mutations_sync = 0;
-            ALTER TABLE $table UPDATE a = (1, tuple(now() + INTERVAL 10 DAY)) WHERE k >= 10 SETTINGS mutations_sync = 0;
+            ALTER TABLE $table UPDATE a = (1, tuple(toDateTime('2100-01-01 00:00:00'))) WHERE k >= 10 SETTINGS mutations_sync = 0;
             ALTER TABLE $table MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0;
             ALTER TABLE $table DELETE WHERE 0;
             OPTIMIZE TABLE $table FINAL;
             SELECT '$1 $part', count(), min(k), sum(v) FROM $table;"
     done
 }
-past="now() - INTERVAL 10 DAY"
-future="now() + INTERVAL 10 DAY"
+past="toDateTime('2020-01-01 00:00:00')"
+future="toDateTime('2100-01-01 00:00:00')"
 check_ttl rows_later "" "$past" "$future" "TTL a.y.z + INTERVAL 1 DAY"
 check_ttl rows_earlier "" "$future" "$past" "TTL a.y.z + INTERVAL 1 DAY"
 check_ttl values_later "TTL a.y.z + INTERVAL 1 DAY" "$past" "$future" ""
