@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <set>
 
 
 namespace DB::ErrorCodes
@@ -982,6 +983,78 @@ TEST_F(SharedMergeTreeCleaningTest, PartWithDependenciesIsRefused)
     insert(3);
     setPositions(4);
     EXPECT_EQ(errorOf([&] { find(); }), ErrorCodes::SUPPORT_IS_DISABLED);
+}
+
+TEST_F(SharedMergeTreeCleaningTest, OrphanIsOnlyWhatNobodyCanOwn)
+{
+    auto uid_of = [](const Member & member, char kind, UInt64 counter) { return AttemptID{member.owner.epoch, kind, counter}.toString(); };
+    auto set_marks = [&](const Member & member, Resolved resolved)
+    {
+        Position position;
+        position.resolved = resolved;
+        zk->set(table.positionPath(member.owner.epoch), serializeRecord(position));
+    };
+    SharedMergeTreeKeeper::UIDs live;
+    auto find_orphans = [&](const Strings & candidates)
+    {
+        const auto found = table.findOrphans(*zk, first.joined, {candidates.begin(), candidates.end()}, [&] { return live; });
+        EXPECT_EQ(found.session_id, zk->getClientID());
+        return std::pair{std::set<String>(found.uids.begin(), found.uids.end()), std::set<String>(found.unknown.begin(), found.unknown.end())};
+    };
+    using Set = std::set<String>;
+
+    /// The marks count for each kind alone, in the order `i`, `u`, `m`, `c`.
+    set_marks(first, {100, 0, 3, 0});
+    const Strings unowned{uid_of(first, 'i', 99), uid_of(first, 'i', 100), uid_of(first, 'm', 2), uid_of(first, 'm', 3), uid_of(first, 'u', 0), uid_of(first, 'c', 0)};
+    EXPECT_EQ(find_orphans(unowned), std::pair(Set{uid_of(first, 'i', 99), uid_of(first, 'm', 2)}, Set{}));
+
+    /// An open epoch protects what is above its marks, and a closed one nothing.
+    const auto other = uid_of(second, 'i', 7);
+    EXPECT_EQ(find_orphans({other}).first, Set{});
+    closeEpoch(second);
+    EXPECT_EQ(find_orphans({other}).first, Set{other});
+    /// The same if the proof has moved into the list.
+    zk->remove("/t/closed_epochs/" + second.owner.epoch);
+    EXPECT_EQ(find_orphans({other}), std::pair(Set{}, Set{other}));
+    auto closed = parseRecord<ClosedEpochs>(zk->get("/t/closed_epochs"));
+    closed.epochs.push_back(second.owner.epoch);
+    zk->set("/t/closed_epochs", serializeRecord(closed));
+    EXPECT_EQ(find_orphans({other}).first, Set{other});
+
+    /// Each place that can name an owner.
+    const auto part = insert(1);
+    zk->create(table.partsPath() + "/" + part.name, serializeRecord(makePart(part.name, part.uid)), zkutil::CreateMode::Persistent);
+    EXPECT_EQ(errorOf([&] { find_orphans({part.uid}); }), ErrorCodes::CORRUPTED_DATA);
+    live.insert(part.uid);
+    EXPECT_EQ(find_orphans({part.uid}).first, Set{});
+    live.clear();
+    zk->remove(table.partsPath() + "/" + part.name);
+    EXPECT_EQ(find_orphans({part.uid}).first, Set{part.uid});
+    zk->create(table.detachedPath() + "/" + part.uid, "", zkutil::CreateMode::Persistent);
+    EXPECT_EQ(find_orphans({part.uid}).first, Set{});
+    zk->remove(table.detachedPath() + "/" + part.uid);
+    const auto entry = table.logPath(merge({part}, "all_1_1_1"));
+    EXPECT_EQ(find_orphans({part.uid}).first, Set{});
+    zk->remove(entry);
+    zk->create(table.retiredPath(part.uid), "", zkutil::CreateMode::Persistent);
+    EXPECT_EQ(find_orphans({part.uid}).first, Set{});
+    zk->remove(table.retiredPath(part.uid));
+
+    /// A reference without a record of its owner is damage.
+    addReference(part, other);
+    EXPECT_EQ(errorOf([&] { find_orphans({part.uid}); }), ErrorCodes::CORRUPTED_DATA);
+    zk->remove(table.referencePath(part.uid, other));
+    EXPECT_EQ(find_orphans({part.uid}).first, Set{part.uid});
+
+    /// A drop at the same time removes records.
+    EXPECT_EQ(errorOf([&]
+    {
+        table.findOrphans(*zk, first.joined, {part.uid}, [&]
+        {
+            zk->remove(table.markerPath());
+            return live;
+        });
+    }), ErrorCodes::TABLE_IS_READ_ONLY);
 }
 
 TEST_F(SharedMergeTreeCleaningTest, RemoveEmptyEntries)

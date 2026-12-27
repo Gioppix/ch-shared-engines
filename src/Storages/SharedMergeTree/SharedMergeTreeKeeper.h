@@ -568,6 +568,23 @@ public:
     /// A write that grows.
     CompactResult compactClosedEpochs(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
+    using UIDs = UnorderedSetWithMemoryTracking<String>;
+
+    struct Orphans
+    {
+        /// No record names them, and none ever will. Only the session that has found them may delete their objects.
+        UIDs uids;
+        /// Keeper has neither the epoch of these uids nor the proof that it was closed, so it has lost writes. Nobody may delete them.
+        UIDs unknown;
+        Int64 session_id = 0;
+    };
+
+    /// Which of the uids belong to nobody. Their objects must have been listed before the call. `get_live` applies the log to its
+    /// head in the same session and returns the uids of all live parts. Throws if anything contradicts the result, for example
+    /// a reference to a part without a record.
+    Orphans findOrphans(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const UIDs & candidates, const std::function<UIDs()> & get_live) const;
+
     /// What Keeper shows about one replica.
     struct ReplicaStatus
     {
