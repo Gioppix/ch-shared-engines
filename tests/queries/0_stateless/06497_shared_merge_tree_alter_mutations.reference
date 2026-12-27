@@ -27,12 +27,13 @@ full2	200	19900	1400	400	0
 -- before the mutation has reached a part
 read1	55	45
 read2	55	45
-read1	55	0
-read2	55	0
-read1	55	0
-read2	55	0
-read1	65	0
-read2	65	0
+CANNOT_ASSIGN_ALTER
+read1	55	45
+read2	55	45
+read1	55	45	0
+read2	55	45	0
+read1	65	45	0
+read2	65	45	0
 -- an insert that has begun before
 METADATA_MISMATCH
 ins1	[(1,0)]

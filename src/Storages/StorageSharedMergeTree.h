@@ -224,6 +224,8 @@ private:
         ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, const ContextPtr & query_context, const CheckCancelled & check_cancelled);
     /// For `mutations_sync`. Throws if the mutation was killed, or if a part of it has failed on this server.
     void waitForDoneMutation(const String & id, UInt64 mutations_sync, const CheckCancelled & check_cancelled);
+    /// Until the parts have the current structure. Throws if that takes longer than `timeout`.
+    void waitForMutationsOfAlters(std::chrono::milliseconds timeout, const CheckCancelled & check_cancelled);
     /// A mutation is done if no part and no open block below its numbers is left. Returns true if it has to look again although
     /// nothing changes in the log, because an open block can disappear without an entry.
     bool findDoneMutations(const SharedMergeTreeSession::JoinedPtr & joined);

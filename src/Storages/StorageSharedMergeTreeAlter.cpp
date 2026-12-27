@@ -63,6 +63,7 @@ namespace Setting
     extern const SettingsBool allow_nondeterministic_mutations;
     extern const SettingsBool allow_suspicious_primary_key;
     extern const SettingsUInt64 alter_sync;
+    extern const SettingsSeconds lock_acquire_timeout;
     extern const SettingsBool materialize_ttl_after_modify;
 }
 
@@ -269,6 +270,10 @@ void StorageSharedMergeTree::alterSchema(
         const auto change = getMetadataWithSchema(schema, old_metadata);
         checkDefinition(change.metadata, *settings);
         checkMetadataDoesNotExceedMaxQuerySize(getStorageID(), change.metadata, query_context);
+        /// As in the other engines. A mutation is executed with the current structure, and in that a later `ALTER` can have renamed the
+        /// column back, or added a new one with the name of the one that was dropped. A mutation that is done stays done, and the commit
+        /// checks that no other `ALTER` has come first.
+        waitForMutationsOfAlters(std::chrono::milliseconds(query_settings[Setting::lock_acquire_timeout].totalMilliseconds()), check_cancelled);
         if (mutation.commands.empty())
         {
             entry = commitAlter(joined, schema, check_cancelled);

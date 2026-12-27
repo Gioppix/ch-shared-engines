@@ -14,6 +14,7 @@
 #include <Common/ErrorCodes.h>
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
+#include <Common/Stopwatch.h>
 #include <Common/thread_local_rng.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -273,6 +274,32 @@ void StorageSharedMergeTree::waitForDoneMutation(const String & id, UInt64 mutat
     }
     if (mutations_sync >= 2)
         waitForActiveReplicas(done_position, check_cancelled);
+}
+
+void StorageSharedMergeTree::waitForMutationsOfAlters(std::chrono::milliseconds timeout, const CheckCancelled & check_cancelled)
+{
+    const Stopwatch watch;
+    const auto mutations = updater->getMutations();
+    for (const auto & [id, entry] : mutations->getEntries())
+    {
+        if (!entry->isAlterMutation())
+            continue;
+
+        std::unique_lock lock(mutation_statuses_mutex);
+        while (true)
+        {
+            check_cancelled();
+            const auto it = mutation_statuses.find(id);
+            /// Or it was killed.
+            if ((it != mutation_statuses.end() && it->second.is_done) || !updater->getMutations()->getEntries().contains(id))
+                break;
+            if (watch.elapsedMilliseconds() >= static_cast<UInt64>(timeout.count()))
+                throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
+                    "The mutation {} of an earlier ALTER is not done yet. Repeat the query when it is done, see system.mutations{}",
+                    id, it == mutation_statuses.end() || it->second.latest_fail_reason.empty() ? "" : ". Its last error: " + it->second.latest_fail_reason);
+            mutation_statuses_changed.wait_for(lock, std::chrono::milliseconds(max_wait_ms));
+        }
+    }
 }
 
 void StorageSharedMergeTree::runMutationsTask()
