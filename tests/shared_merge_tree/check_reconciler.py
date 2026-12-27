@@ -375,6 +375,28 @@ class RecordTest(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 read_log(data, 1)
 
+    def test_merge_without_rows(self):
+        def log(*inputs, kind="merge", identity=EPOCH + "-m7"):
+            removals = "".join(f"remove: {name}\t{EPOCH}-m{i}\t1\t4\n" for i, name in enumerate(inputs))
+            return encode(
+                f"type: {kind}\nepoch: {EPOCH}\nid: {identity}\nresolved: 2\t0\t8\t0\nreplica: r\ncreated: 1\n{removals}"
+            )
+
+        self.assertEqual(read_log(log("p_1_1_1", "p_3_4_1"), 1).unused_uid, EPOCH + "-m7")
+        for data, reason in (
+            (log(), "wrong merge partition"),
+            (log("p_1_1_1", "q_2_2_1"), "wrong merge partition"),
+            (log("p_3_3_1", "p_1_1_1"), "unordered"),
+            (log("p_1_2_1", "p_2_2_1"), "unordered"),
+            (log("p_1_1_1", identity=EPOCH + "-f7"), "invalid"),
+            (log("p_1_1_1", identity=EPOCH + "-i7"), "invalid"),
+            (log("p_1_1_1", identity=CREATOR + "-m7"), "wrong epoch"),
+            (log("p_1_1_1", kind="mutate"), "expected one addition"),
+            (log("p_1_1_1") + b"void: p\t1\t1\n", "invalid log entry"),
+        ):
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, reason):
+                read_log(data, 1)
+
     def test_void_ranges(self):
         def log(kind, ranges="", name="p_1_2_1", uid=EPOCH + "-m0"):
             extra = f"cross: {EPOCH}-f9\t{INC}\n" if kind == "move out" else ""
@@ -610,7 +632,7 @@ class AuditTest(unittest.TestCase):
             f"/t/epochs/{EPOCH}/alive": b"",
             f"/t/epochs/{EPOCH}/position": "writes: 0\napplied: 0\nresolved: 1\t0\t0\t0\n",
             "/t/log/log-0000000001": (
-                f"type: insert\nepoch: {EPOCH}\nid: {UID}\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
+                f"type: insert\nepoch: {EPOCH}\nid: {UID}\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\n"
                 f"add: p_1_1_1\n{PART}\n"
             ),
         }
@@ -836,6 +858,38 @@ class AuditTest(unittest.TestCase):
                     self.assertEqual(f"not counted: {finding}" in self.notes.getvalue(), finding in false)
                     self.assertEqual(finding in found, finding not in false)
 
+    def test_dropped_table_goes(self):
+        """The rest of a dropped table can go between two reads of it. This is a change of this table, not damage."""
+        self.add_second_table()
+        for inc, table in ((INC, "/t"), ("e" * 32, "/u")):
+            self.nodes[f"/root/dropped_tables/{inc}"] = self.nodes.pop(f"/root/tables/{inc}")
+            for path in [path for path in self.nodes if path.startswith(table + "/")]:
+                del self.nodes[path]
+        for key in [key for key in self.objects if not key.startswith("recovery/")]:
+            del self.objects[key]
+        self.assertEqual(self.audit(), (0, ""))
+
+        read_markers = Audit.read_markers
+        children = KeeperSnapshot.children
+        second = TABLE.replace(INC, "e" * 32)
+
+        def lose_object(audit):
+            self.objects.pop(second, None)
+            read_markers(audit)
+
+        def lose_path(snapshot, path, **options):
+            if path == "/t":
+                self.nodes.pop(path, None)
+            return children(snapshot, path, **options)
+
+        with patch.dict(self.objects), patch.object(Audit, "read_markers", lose_object):
+            self.assertEqual(self.audit(repeat=60), (0, ""))
+            self.sleep.assert_called_once()
+        ids = {"/t": 4, f"/root/dropped_tables/{INC}": 3}
+        with patch.dict(self.nodes, {"/t": b""}), patch.object(KeeperSnapshot, "children", lose_path):
+            self.assertEqual(self.audit(repeat=60, creation_ids=ids), (0, ""))
+            self.sleep.assert_called_once()
+
     def test_change_that_is_gone(self):
         """A node can come and go between two comparisons. That is a change, not damage."""
         client = Mock()
@@ -923,6 +977,28 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(), (0, ""))
         with self.assertRaisesRegex(ValueError, "inventory changed"):
             self.audit(changed=True)
+
+    def test_finished_attempts(self):
+        """The marks of an entry say which attempts are over. An attempt that is committed by it or later is not."""
+        first, second = "/t/log/log-0000000001", "/t/log/log-0000000002"
+        insert = self.nodes.pop(first)
+        empty = f"type: empty\nepoch: {EPOCH}\nid: {EPOCH}-f1\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 2\nresolved: 1\t0\t0\t0\n"
+        with patch.dict(self.nodes, {first: insert, second: empty}):
+            self.assertEqual(self.audit(), (0, ""))
+        finding = f"addition of {UID} in {{}}, although all below 1 were finished"
+        with patch.dict(self.nodes, {first: empty, second: insert}):
+            self.assertEqual(self.audit(), (1, finding.format(second)))
+        with patch.dict(self.nodes, {first: insert.replace("resolved: 0", "resolved: 1"), second: empty}):
+            self.assertEqual(self.audit(), (1, finding.format(first)))
+        # The number is the one of an insert.
+        with patch.dict(self.nodes, {first: empty.replace("1\t0\t0\t0", "0\t1\t1\t1"), second: insert}):
+            self.assertEqual(self.audit(), (0, ""))
+        # Each epoch counts for itself.
+        other = "d" * 32
+        closed = {f"/t/closed_epochs/{other}": "created: 1\n"}
+        with patch.dict(self.nodes, {first: empty.replace(EPOCH, other), second: insert} | closed):
+            self.assertEqual(self.audit(), (0, ""))
 
     def test_altered(self):
         """The last `ALTER` with a mutation cannot be newer than the schema, whose version is 2 here."""
@@ -1472,6 +1548,58 @@ class AuditTest(unittest.TestCase):
         self.nodes[removal] += "void: p\t1\t1\n"
         self.assertEqual(self.audit(), (0, ""))
 
+    def test_merge_without_rows(self):
+        uid = EPOCH + "-m0"
+        one, two = "/t/log/log-0000000001", "/t/log/log-0000000002"
+        self.nodes.pop("/t/parts/p_1_1_1")
+        self.nodes[two] = (
+            f"type: merge\nepoch: {EPOCH}\nid: {uid}\nresolved: 1\t0\t1\t0\nreplica: r\ncreated: 1\n"
+            f"remove: p_1_1_1\t{UID}\t1\t4\n"
+        )
+        self.nodes[f"/t/epochs/{EPOCH}/position"] = "writes: 1\napplied: 2\nresolved: 1\t0\t1\t0\n"
+        self.assertEqual(self.audit(), (0, ""))
+        self.assertIn("unknown origin in /t at 2", self.output.getvalue())
+        zero = "/t/log/log-0000000000"
+        self.nodes[zero] = CREATE
+        self.nodes[f"/t/closed_epochs/{CREATOR}"] = "created: 1\n"
+        lost = 1, "merge lost all rows without a reason in /t at 2"
+        self.assertEqual(self.audit(), lost)
+        # Rows of a clone can have been deleted in the table that it came from.
+        three = "/t/log/log-0000000003"
+        clone = EPOCH + "-c5"
+        clone_blob = BLOB.replace("/i0/", "/c5/")
+        with (
+            patch.dict(
+                self.nodes,
+                {
+                    three: self.nodes[one]
+                    .replace("type: insert", "type: attach")
+                    .replace("p_1_1_1", "p_3_3_1")
+                    .replace(UID, clone)
+                    .replace(BLOB, clone_blob),
+                    "/t/parts/p_3_3_1": PART.replace("p_1_1_1", "p_3_3_1")
+                    .replace(UID, clone)
+                    .replace(BLOB, clone_blob),
+                },
+            ),
+            patch.dict(self.objects, {clone_blob: b"data"}),
+        ):
+            self.assertEqual(self.audit(), (0, ""))
+            self.assertIn("unknown origin in /t at 2", self.output.getvalue())
+        empty = self.nodes[one].replace("rows: 1\n", "rows: 0\n")
+        self.assertNotEqual(empty, self.nodes[one])
+        with patch.dict(self.nodes, {one: empty}):
+            self.assertEqual(self.audit(), (0, ""))
+        self.nodes["/t/metadata"] = SCHEMA + b"ttl: d + toIntervalDay(1)\n"
+        self.assertEqual(self.audit(), (0, ""))
+        # The uid of the job must not come back, and nothing may keep its objects.
+        self.nodes["/t/log/log-0000000003"] = self.nodes[two].replace(f"p_1_1_1\t{UID}", f"p_2_2_0\t{EPOCH}-i1")
+        with self.assertRaisesRegex(ValueError, "uid reused"):
+            self.audit()
+        self.nodes.pop("/t/log/log-0000000003")
+        self.objects[BLOB.replace("/i0/", "/m0/")] = b"data"
+        self.assertRegex(self.audit()[1], "orphan")
+
     def test_job_ranges(self):
         path = f"/t/jobs/p/{EPOCH}-f1"
 
@@ -1513,7 +1641,7 @@ class AuditTest(unittest.TestCase):
         part = PART.replace("p_1_1_1", name).replace(UID, uid).replace(BLOB, key)
         self.nodes[f"/t/parts/{name}"] = part
         self.nodes["/t/log/log-0000000002"] = (
-            f"type: update\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t1\t0\t0\nreplica: r\ncreated: 1\n"
+            f"type: update\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
             f"add: {name}\n{part}\n"
         )
         self.objects[key] = b"data"

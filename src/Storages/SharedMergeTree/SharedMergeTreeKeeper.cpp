@@ -1989,8 +1989,10 @@ void SharedMergeTreeKeeper::Commit::check(const LogEntry & entry, const Floor & 
     }
     if (kind == Kind::Job)
     {
-        if ((entry.type != "merge" && entry.type != "mutate") || entry.added.size() != 1
-            || !entry.added.front().part.name.starts_with(partition + "_"))
+        /// A merge that leaves no rows adds nothing. `serializeRecord` checks that all sources are in one partition.
+        const bool adds_nothing = entry.type == "merge" && entry.added.empty() && !entry.removed.empty();
+        if ((entry.type != "merge" && entry.type != "mutate") || (entry.added.size() != 1 && !adds_nothing)
+            || !(adds_nothing ? entry.removed.front().name : entry.added.front().part.name).starts_with(partition + "_"))
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong SharedMergeTree job for {}", fence);
     }
     else if (kind == Kind::Attempt && (entry.type == "merge" || entry.type == "mutate" || entry.type == "insert" || entry.type == "attach"

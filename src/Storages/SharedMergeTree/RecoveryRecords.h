@@ -1,0 +1,85 @@
+#pragma once
+
+#include <Storages/SharedMergeTree/Records.h>
+
+
+namespace DB::SharedMergeTree
+{
+
+/// The small records of `RECOVERY.md` that decide something. Each object is written once, and whoever comes later reads what was decided.
+/// So they are compared as a whole, including lines that this version does not know.
+
+/// `generation-<generation>`: how a generation ended.
+struct GenerationEnd
+{
+    /// `closed` by a recovery, or `disabled` by the table.
+    String decision;
+    Extensions extensions;
+
+    bool operator==(const GenerationEnd &) const = default;
+};
+
+/// `start-<generation>`: the state that a generation starts with.
+struct GenerationStart
+{
+    /// The name of one candidate.
+    String first;
+    Extensions extensions;
+
+    bool operator==(const GenerationStart &) const = default;
+};
+
+/// `end`: how an incarnation ended.
+struct IncarnationEnd
+{
+    /// `dropped` or `successor`.
+    String decision;
+    /// Of the side that has decided.
+    String root_id;
+    /// The incarnation of the successor.
+    std::optional<String> successor;
+    Extensions extensions;
+
+    bool operator==(const IncarnationEnd &) const = default;
+};
+
+/// `predecessors`: all incarnations before this one. The last one is the direct predecessor.
+struct Predecessors
+{
+    struct Predecessor
+    {
+        String incarnation;
+        String root_id;
+        UInt64 shards = 0;
+
+        bool operator==(const Predecessor &) const = default;
+    };
+
+    VectorWithMemoryTracking<Predecessor> predecessors;
+    Extensions extensions;
+
+    bool operator==(const Predecessors &) const = default;
+};
+
+/// `first-<generation>-<position>-<id>` or `base-<generation>-<position>-<id>`: the name of an object with a state of the table.
+struct StateName
+{
+    bool is_first = false;
+    UInt64 generation = 0;
+    Int64 position = 0;
+    String id;
+
+    static StateName parse(std::string_view text);
+    String toString() const;
+
+    bool operator==(const StateName &) const = default;
+};
+
+/// The entries of the log after `from`.
+String getDeltaName(UInt64 generation, Int64 from);
+String getGenerationEndName(UInt64 generation);
+String getGenerationStartName(UInt64 generation);
+/// The object contains the `RootID` of the attempt.
+String getRecoveryAttemptName(const String & incarnation);
+
+}

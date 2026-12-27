@@ -391,7 +391,7 @@ void checkManifestFields(const Manifest & contents)
 template <> Manifest parseRecord<Manifest>(std::string_view text)
 {
     Manifest result;
-    Reader reader(text, Reader::Kind::Manifest);
+    Reader reader(text, Reader::Kind::Payload);
     reader.field("uid", result.uid);
     blobFields(reader, result.blobs);
     reader.each("file", result.files, [&](Columns & row, File & file)
