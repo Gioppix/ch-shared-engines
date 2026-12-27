@@ -87,11 +87,11 @@ public:
         LocalObjectStorage::listObjects(path, children, max_keys);
     }
 
-    void removeObjectsIfExist(const StoredObjects & objects) override
+    void removeObjectsIfExist(const StoredObjects & objects, StoredObjects * successful_objects) override /// NOLINT
     {
         if (fail_removes)
             throw Exception(ErrorCodes::NETWORK_ERROR, "Cannot delete");
-        LocalObjectStorage::removeObjectsIfExist(objects);
+        LocalObjectStorage::removeObjectsIfExist(objects, successful_objects);
     }
 
     std::optional<ObjectMetadata> tryGetObjectMetadata(const std::string & path, bool with_tags) const override
