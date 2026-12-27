@@ -7,7 +7,9 @@ view	5020
 view	5020
 -- the script
 2 parts are in parts. Projections were left out
--- the parts in a table of the server
+-- the parts in a table of clickhouse-local
+1
+-- the same table on the server
 Packed	10
 Full	5000
 -- and back

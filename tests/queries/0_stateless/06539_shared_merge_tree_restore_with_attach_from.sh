@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tags: zookeeper, no-fasttest
+# Tags: zookeeper, no-fasttest, no-replicated-database, no-object-storage
 # no-fasttest: needs S3
+# no-replicated-database, no-object-storage: `ATTACH TABLE ... FROM` is not supported there
 
 # Otherwise the output of a statement has the warnings of the server.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
@@ -54,10 +55,21 @@ $CLICKHOUSE_CLIENT -q "SELECT * FROM s3('$url\$1', 'clickhouse', 'clickhouse', '
 EOF
 restore --entry "$(restore --list | cut -f 1)" --output "$dir/parts" --copy "bash $dir/copy.sh {key} {file}" | sed "s|$dir/||"
 
-echo "-- the parts in a table of the server"
-sql "CREATE TABLE m (p UInt8, k UInt64, s String) ENGINE = MergeTree PARTITION BY p ORDER BY k"
-mv "$dir"/parts/* "$(sql "SELECT data_paths[1] FROM system.tables WHERE database = currentDatabase() AND name = 'm'")/detached/"
-sql "ALTER TABLE m ATTACH PARTITION 1"
+echo "-- the parts in a table of clickhouse-local"
+function local_sql()
+{
+    $CLICKHOUSE_LOCAL --path "$dir/local" -q "$1" 2>&1
+}
+local_sql "CREATE TABLE m (p UInt8, k UInt64, s String) ENGINE = MergeTree PARTITION BY p ORDER BY k"
+detached=$(find "$dir/local/" -type d -name detached)
+mv "$dir"/parts/* "$detached"
+local_sql "ALTER TABLE m ATTACH PARTITION 1"
+local_sql "CHECK TABLE m SETTINGS check_query_single_value_result = 1"
+
+echo "-- the same table on the server"
+mkdir -p "$CLICKHOUSE_USER_FILES_UNIQUE"
+mv "$(dirname "$detached")" "$CLICKHOUSE_USER_FILES_UNIQUE/m"
+sql "ATTACH TABLE m FROM '$CLICKHOUSE_USER_FILES_UNIQUE/m' (p UInt8, k UInt64, s String) ENGINE = MergeTree PARTITION BY p ORDER BY k"
 sql "SELECT part_storage_type, rows FROM system.parts WHERE database = currentDatabase() AND table = 'm' AND active ORDER BY rows"
 
 echo "-- and back"
@@ -66,4 +78,4 @@ show
 sql "CHECK TABLE t SETTINGS check_query_single_value_result = 1"
 sql "DROP TABLE m SYNC"
 
-rm -r "$dir"
+rm -r "$dir" "$CLICKHOUSE_USER_FILES_UNIQUE"
