@@ -22,18 +22,18 @@ function show()
     done
 }
 
-# The first statement has its block numbers and waits before its commit. Meanwhile the other one is executed on another replica.
+# The first statement has looked at the partition and has no block numbers yet. Meanwhile the other one is executed on another replica.
 function replace_beside()
 {
-    sql "SYSTEM ENABLE FAILPOINT smt_replace_partition_pause_before_commit"
+    sql "SYSTEM ENABLE FAILPOINT smt_replace_partition_pause_before_block_numbers"
     sql "ALTER TABLE r1 REPLACE PARTITION $1 FROM source" &
-    timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_replace_partition_pause_before_commit PAUSE" || echo "timeout"
+    timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_replace_partition_pause_before_block_numbers PAUSE" || echo "timeout"
     sql "$2"
-    sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_commit"
+    sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_block_numbers"
     wait
     show "$1"
 }
-trap 'sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_commit" > /dev/null' EXIT
+trap 'sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_block_numbers" > /dev/null' EXIT
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
 for i in 1 2; do
