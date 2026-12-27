@@ -979,6 +979,12 @@ bool SharedMergeTreeSession::closeLateEpoch(const Joined & current, bool was_in_
     return true;
 }
 
+void SharedMergeTreeSession::onLogApplied()
+{
+    std::lock_guard lock(mutex);
+    joins_in_vain = 0;
+}
+
 void SharedMergeTreeSession::closeUnloadedEpoch(const zkutil::ZooKeeperPtr & keeper)
 {
     const UInt64 max_log_entries = callbacks.get_max_log_entries();

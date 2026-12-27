@@ -128,6 +128,8 @@ public:
     /// `was_in_vain` is true if it has not caught up since the last join. Then it waits longer each time. Returns false if the epoch
     /// can still be open.
     bool closeLateEpoch(const Joined & current, bool was_in_vain);
+    /// The last join has helped, so the next one does not have to wait.
+    void onLogApplied();
 
     /// Stops the background task. The replica is readonly and does not join again. Can be called repeatedly, also before `start`.
     void stop();

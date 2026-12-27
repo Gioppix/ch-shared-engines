@@ -607,7 +607,8 @@ void SharedMergeTreePartsUpdater::run()
 
             if (read->entries.size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))
             {
-                has_reached_head = true;
+                if (!std::exchange(has_reached_head, true))
+                    storage.session->onLogApplied();
                 break;
             }
             max_entries = getNextReadSize(max_entries, *read);
