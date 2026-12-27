@@ -3,6 +3,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
+#include <Common/SipHash.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -142,7 +143,7 @@ protected:
     TableMarker marker{creation.incarnation(), "/smt", root.root_id, 16, {}};
     RegistryEntry registry{"/t", marker.incarnation, marker.root_id, "s3", "https://example.com", "test", "data/", 16, {}};
     SharedMergeTreeKeeper table{marker, registry};
-    Replica owner{String(32, 'c'), String(32, 'd'), String(32, 'e'), {}};
+    Replica owner{String(32, 'c'), String(32, 'd'), String(32, 'e'), {}, {}};
     Epoch record{"r1", owner.server, "localhost", 1, {}, 1, zk->getNegotiatedSessionTimeoutMS(), String(32, 'b'), {}};
     SharedMergeTreeKeeper::JoinedEpoch joined{};
     ZooKeeperWithFaultInjectionPtr client;
@@ -230,6 +231,7 @@ protected:
         part.storage = "packed";
         part.metadata_end = 10;
         part.index_end = 20;
+        part.metadata_hash = String(32, '0');
         part.own_blobs = 1;
         part.own_bytes = 100;
         part.blobs.push_back({AttemptID::parse(result.id).blobKey(marker.incarnation, marker.shards, 0), 100, "data.packed"});
@@ -1788,6 +1790,7 @@ TEST_F(SharedMergeTreeKeeperTest, CheckKeysInsideInlineManifest)
     added.small_files = serializeRecord(manifest);
     part.manifest = ManifestLocation{
         AttemptID::parse(part.uid).blobKey(marker.incarnation, marker.shards, 1), added.small_files->size()};
+    part.metadata_hash = sipHash128String(*added.small_files);
     part.own_bytes += added.small_files->size();
     EXPECT_NO_THROW(serializeRecord(change));
     EXPECT_THROW(insert->send(change, pin(0)), Exception);
@@ -2616,6 +2619,34 @@ TEST_F(SharedMergeTreeKeeperTest, RemoveOnlyInactiveNameAndKeepTheTable)
     table.join(*zk, next, record, JoinMode::Create);
     EXPECT_EQ(table.removeMember(*zk, "r1", owner.epoch, close), RemoveResult::NotFound);
     EXPECT_TRUE(zk->exists(table.activePath(next.epoch)));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, NamesOfADatabaseReplica)
+{
+    const DatabaseReplica wanted{"/databases/d", "s1", "1"};
+    auto join = [&](const String & name, const std::optional<DatabaseReplica> & database_replica)
+    {
+        auto member = owner;
+        member.epoch = table.newEpoch(*zk);
+        member.database_replica = database_replica;
+        auto member_record = record;
+        member_record.replica = name;
+        table.join(*zk, member, member_record, JoinMode::Create);
+    };
+    EXPECT_EQ(table.findMembers(*zk, wanted), Strings{});
+    join("1", {});
+    join("a", wanted);
+    join("b", DatabaseReplica{"/databases/d", "s1", "2"});
+    join("c", DatabaseReplica{"/databases/d", "s2", "1"});
+    join("d", DatabaseReplica{"/databases/e", "s1", "1"});
+    join("e", wanted);
+    auto names = table.findMembers(*zk, wanted);
+    std::ranges::sort(names);
+    EXPECT_EQ(names, (Strings{"a", "e"}));
+
+    /// It can be the one.
+    zk->set(table.replicaPath("b"), "damaged");
+    EXPECT_THROW(table.findMembers(*zk, wanted), Exception);
 }
 
 TEST_F(SharedMergeTreeKeeperTest, RemoveWithJoinedAuthor)

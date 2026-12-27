@@ -8,10 +8,11 @@ from io import BytesIO, StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import reconcile
 from kazoo.exceptions import NoNodeError
 
 from reconcile import Audit, Bucket, KeeperSnapshot, main
-from records import lines, part_name, read_log, read_manifest, read_part, read_retired, record
+from records import lines, part_name, read_log, read_manifest, read_part, read_retired, record, siphash128
 
 ROOT = "/root"
 INC = "a" * 32
@@ -25,9 +26,10 @@ UID = f"{EPOCH}-i0"
 BLOB = f"00/{INC}/{EPOCH}/i0/0"
 TABLE = f"recovery/{INC}/table"
 IDENTITY = f"incarnation: {INC}\nroot id: {EPOCH}\nshards: 1\n"
+HASH = siphash128(b"d")
 PART = (
     f"name: p_1_1_1\nuid: {UID}\nrows: 1\nbytes: 4\nuncompressed bytes: 4\nmetadata version: 0\n"
-    f"partition: 00\nchecksum: FAFAFAFAFAFAFAFAFAFAFAFAFAFAFAFA\ncreated: 1\nstorage: packed\nhead: 1\t2\nown blobs: 1\nown bytes: 4\nblob: {BLOB}\t4\tdata.packed\n"
+    f"partition: 00\nchecksum: FAFAFAFAFAFAFAFAFAFAFAFAFAFAFAFA\ncreated: 1\nstorage: packed\nhead: 1\t2\nmetadata hash: {HASH}\nown blobs: 1\nown bytes: 4\nblob: {BLOB}\t4\tdata.packed\n"
 )
 SCHEMA = b"metadata format version: 1\nmode: 0\nsign column: \nprimary key: a\n"
 
@@ -37,6 +39,17 @@ def encode(text):
 
 
 class RecordTest(unittest.TestCase):
+    def test_siphash(self):
+        # The values are from `lower(hex(reverse(sipHash128(...))))` of a server.
+        for size, expected in (
+            (0, "f711edcba8b6b5e5e983a656dbc1b532"),
+            (1, "3d3c7f02d94fd3a6b66674a890b4162b"),
+            (7, "d641d8be4d20e945c138b61f0eb99c90"),
+            (8, "f930f1dd122d01d361b497043ded19cc"),
+            (200, "60d072af03d521496d73a2e67a817003"),
+        ):
+            self.assertEqual(siphash128(bytes(i * 37 % 256 for i in range(size))), expected)
+
     def test_part_limits(self):
         last = (1 << 31) - 1
         self.assertEqual(part_name(f"p-A3_0_{last}_999999998_{last}"), ("p-A3", 0, last, 999999998, last))
@@ -198,6 +211,32 @@ class RecordTest(unittest.TestCase):
         ):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 read_manifest(data, UID)
+        columns = encode(f"uid: {UID}\nfile: invalidated_system_columns.txt\t1\n\n") + b"x"
+        self.assertEqual(read_manifest(columns, UID), [])
+        with self.assertRaisesRegex(ValueError, "patch part"):
+            read_manifest(columns, UID, True)
+        with self.assertRaisesRegex(ValueError, "object for"):
+            read_manifest(encode(f"uid: {UID}\nblob: {BLOB}\t1\tinvalidated_system_columns.txt\n\n"), UID)
+
+    def test_invalidated_columns(self):
+        def check(part):
+            read_part(lines(encode(part)))
+
+        columns = "invalidated columns: _block_number\\n_block_offset\\n\n"
+        check(PART + columns)
+        full = PART.replace("storage: packed\nhead: 1\t2", "storage: full\nhead: 0\t0").split("blob: ")[0]
+        full += f"manifest: {BLOB}\t4\n"
+        check(full)
+        patch_part = PART.replace("p_1_1_1", "patch-a-p_1_1_0_2").replace(UID, EPOCH + "-u0")
+        check(patch_part)
+        for part, message in (
+            (full + columns, "full or a patch"),
+            (patch_part + columns, "full or a patch"),
+            (PART + "invalidated columns: \n", "empty"),
+            (PART + f"blob: {BLOB[:-1]}1\t4\tinvalidated_system_columns.txt\n", "object for"),
+        ):
+            with self.subTest(part=part), self.assertRaisesRegex(ValueError, message):
+                check(part)
 
     def test_log_shape(self):
         def entry(kind, extra="", identity=None):
@@ -234,6 +273,7 @@ class RecordTest(unittest.TestCase):
             entry("alter"),
             encode(CREATE),
             entry("insert", "", UID),
+            entry("update"),
             entry("insert", add, EPOCH + "-i1"),
             entry("insert", add[:-1], UID),
             entry("insert", add[:-1] + "small files: ab\n\n", UID),
@@ -264,7 +304,7 @@ class RecordTest(unittest.TestCase):
         def log(kind, name, extra=""):
             suffix = {"merge": "m", "mutate": "m", "insert": "i", "update": "u"}.get(kind, "c") + "7"
             uid = f"{EPOCH}-{suffix}"
-            identity = f"{EPOCH}-f8" if kind in {"move in", "replace"} else uid
+            identity = f"{EPOCH}-f8" if kind in {"move in", "replace", "update"} else uid
             part = PART.replace("p_1_1_1", name).replace(UID, uid).replace("/i0/", f"/{suffix}/")
             if kind == "move in":
                 extra += f"cross: {EPOCH}-f9\t{INC}\n"
@@ -295,10 +335,30 @@ class RecordTest(unittest.TestCase):
         read_log(log("attach", "p_4_4_0", detached.replace("p_1_1_0", "p_1_2_2_3")), 1)
         read_log(log("update", "patch-a-p_1_1_0_2"), 1)
         read_log(log("update", "patch-a-p_0_0_0_1"), 1)
+
+        def update(count, uid=lambda i: i + 6):
+            data = log("update", "patch-a-p_1_1_0_2")
+            for i in range(2, count + 1):
+                part = log("update", f"patch-a-p_{i}_{i}_0_2").split(b"add: ")[1]
+                data += b"add: " + part.replace(b"u7", f"u{uid(i)}".encode())
+            return data
+
+        read_log(update(1000), 1)
+        with self.assertRaisesRegex(ValueError, "wrong number of patch parts"):
+            read_log(update(1001), 1)
+        with self.assertRaisesRegex(ValueError, "duplicate addition uid"):
+            read_log(update(2, lambda i: 7), 1)
         read_log(log("merge", "p_1_1_1", remove), 1)
         read_log(log("mutate", "p_1_1_0_2", remove), 1)
         with self.assertRaisesRegex(ValueError, "unexpected uid kind"):
             read_log(log("insert", "p_1_1_1").replace(b"-i7", b"-m7").replace(b"/i7/", b"/m7/"), 1)
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            read_log(
+                log("update", "patch-a-p_1_1_0_2").replace(
+                    b"id: " + EPOCH.encode() + b"-f8", b"id: " + EPOCH.encode() + b"-u7"
+                ),
+                1,
+            )
         for data in (
             log("insert", "p_1_1_2"),
             log("insert", "patch-a-p_1_1_0"),
@@ -573,10 +633,18 @@ class AuditTest(unittest.TestCase):
         creation_ids=None,
         gone=(),
         meanwhile=None,
+        repeat=None,
+        pause=lambda: None,
     ):
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
         stat = SimpleNamespace(
-            czxid=1, mzxid=1, pzxid=1, cversion=1, ctime=(now.timestamp() - age) * 1000, ephemeralOwner=0
+            czxid=1,
+            mzxid=1,
+            pzxid=1,
+            cversion=1,
+            version=2,
+            ctime=(now.timestamp() - age) * 1000,
+            ephemeralOwner=0,
         )
         ephemeral = SimpleNamespace(**(vars(stat) | {"ephemeralOwner": 1234}))
         later = SimpleNamespace(**(vars(stat) | {"czxid": 2, "mzxid": 2}))
@@ -635,19 +703,247 @@ class AuditTest(unittest.TestCase):
         modified = now - timedelta(seconds=object_age)
         uploads = {(upload, "pending"): modified} if upload else {}
         bucket.inventory.side_effect = [inventory(), ({}, {})] if changed else inventory
-        audit = Audit(
-            KeeperSnapshot(client, ROOT), bucket, {"test"}, "", gc_seconds, allow_waiting, expect_retained_drops
-        )
-        self.found = audit.errors
+
+        def make():
+            audit = Audit(
+                KeeperSnapshot(client, ROOT),
+                bucket,
+                {"test"},
+                "",
+                gc_seconds,
+                allow_waiting,
+                expect_retained_drops,
+            )
+            self.found = audit.errors
+            return audit
+
+        # `pause` changes the state between two readings.
         self.output = StringIO()
-        with redirect_stdout(self.output), patch("reconcile.time.time", return_value=now.timestamp()):
-            status = audit.run()
+        self.notes = StringIO()
+        with (
+            redirect_stdout(self.output),
+            redirect_stderr(self.notes),
+            patch("reconcile.time.time", return_value=now.timestamp()),
+            patch("reconcile.time.sleep", side_effect=lambda _: pause()) as self.sleep,
+        ):
+            if repeat is None:
+                audit = make()
+                status = audit.run()
+            else:
+                audit, status = reconcile.repeat_audit(make, repeat)
         return status, "\n".join(audit.errors)
+
+    def add_second_table(self):
+        def convert(text):
+            for old, new in ((INC, "e" * 32), (EPOCH, "f" * 32), ("/t/", "/u/"), ("T: /t\n", "T: /u\n")):
+                text = text.replace(old, new)
+            return text.replace(f"root id: {'f' * 32}", f"root id: {EPOCH}")
+
+        for path, data in list(self.nodes.items()):
+            if path.startswith(("/t/", "/root/tables/")):
+                self.nodes[convert(path)] = data if isinstance(data, bytes) else convert(data)
+        for key, data in list(self.objects.items()):
+            self.objects[convert(key)] = convert(data.decode()).encode()
+
+    def test_audit_starts_again(self):
+        """A cleaner trims the log while the audit reads. The next reading is complete."""
+        first = "/t/log/log-0000000001"
+        second = (UID.replace("-i0", "-i1"), BLOB.replace("/i0/", "/i1/"), PART.replace("p_1_1_1", "p_2_2_1"))
+        part = second[2].replace("-i0", "-i1").replace("/i0/", "/i1/")
+        self.nodes["/t/parts/p_2_2_1"] = part
+        self.nodes["/t/log/log-0000000002"] = (
+            self.nodes[first]
+            .replace(PART, part)
+            .replace("p_1_1_1", "p_2_2_1")
+            .replace(f"id: {UID}", f"id: {second[0]}")
+        )
+        self.objects[second[1]] = b"data"
+        position = f"/t/epochs/{EPOCH}/position"
+        self.nodes[position] = self.nodes[position].replace("applied: 0", "applied: 2")
+        self.assertEqual(self.audit(repeat=60), (0, ""))
+        self.sleep.assert_not_called()
+
+        def trim():
+            self.nodes.pop(first)
+
+        with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, f"node disappeared {first}"):
+            self.audit(meanwhile=trim)
+        with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, f"node disappeared {first}"):
+            self.audit(meanwhile=trim, repeat=0)
+        with patch.dict(self.nodes):
+            self.assertEqual(self.audit(meanwhile=trim, repeat=60), (0, ""))
+        self.assertEqual(self.notes.getvalue(), f"audit starts again: node disappeared {first}\n")
+        # Only the last reading is printed.
+        self.assertEqual(self.output.getvalue(), "tables=1 parts=2 refs=0 objects=3 uploads=0 errors=0\n")
+
+    def test_findings_before_the_audit_starts_again(self):
+        """A finding about a table that has changed can be false. About another one it is true and must not get lost."""
+        self.add_second_table()
+        self.assertEqual(self.audit(), (0, ""))
+        self.assertTrue(self.output.getvalue().startswith("tables=2 parts=2 "))
+        orphan = BLOB.replace("/i0/", "/i5/")
+        for change, reason, counts in (
+            (lambda: self.nodes.update({"/t/other": ""}), "changed children of /t", False),
+            (lambda: self.nodes.update({"/u/other": ""}), "changed children of /u", True),
+            (lambda: self.objects.update({"unknown": b"x"}), "object inventory changed", True),
+        ):
+            for repaired in (True, False):
+
+                def pause(repaired=repaired):
+                    self.objects.pop("unknown", None)
+                    if repaired:
+                        del self.objects[orphan]
+
+                with (
+                    self.subTest(reason=reason, repaired=repaired),
+                    patch.dict(self.nodes),
+                    patch.dict(self.objects, {orphan: b"data"}),
+                ):
+                    status, found = self.audit(meanwhile=change, pause=pause, repeat=60)
+                    self.sleep.assert_called_once()
+                    self.assertIn(f"audit starts again: {reason}", self.notes.getvalue())
+                    self.assertEqual(f"not counted: orphan {orphan}" in self.notes.getvalue(), not counts)
+                    self.assertEqual(status, int(counts or not repaired))
+                    self.assertEqual(found.count(f"orphan {orphan}"), status)
+        # The age of the same orphan is different in each reading.
+        self.assertEqual(reconcile.without_age(f"orphan {orphan} age=12.5s"), f"orphan {orphan}")
+
+    def test_doubtful_findings(self):
+        """The references belong to two tables, and the lists of the tables and of the references to all of them."""
+        self.add_second_table()
+        owner = f"/root/refs/{UID}"
+        other = f"/root/refs/{UID.replace('-i0', '-i7')}"
+        orphan = BLOB.replace("/i0/", "/i5/")
+        self.nodes[owner] = self.nodes[other] = ""
+        self.nodes[f"{owner}/{UID.replace('-i0', '-c1')}"] = (
+            f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"
+        )
+        self.objects[orphan] = b"data"
+
+        def repair():
+            self.objects.pop(orphan)
+            for path in [path for path in self.nodes if path.startswith("/root/refs/")]:
+                del self.nodes[path]
+
+        for change, false in (
+            (lambda: self.nodes.update({"/u/other": ""}), ["reference mismatch"]),
+            (lambda: self.nodes.pop(other), ["reference mismatch", "orphan"]),
+        ):
+            with self.subTest(false=false), patch.dict(self.nodes), patch.dict(self.objects):
+                _, found = self.audit(meanwhile=change, pause=repair, repeat=60)
+                self.sleep.assert_called_once()
+                for finding in ("reference mismatch", "orphan"):
+                    self.assertEqual(f"not counted: {finding}" in self.notes.getvalue(), finding in false)
+                    self.assertEqual(finding in found, finding not in false)
+
+    def test_change_that_is_gone(self):
+        """A node can come and go between two comparisons. That is a change, not damage."""
+        client = Mock()
+        audit = Audit(KeeperSnapshot(client, ROOT), Mock(), {"test"}, "", 0)
+        client.exists.return_value = None
+        self.assertTrue(audit.k.missing("/t"))
+        client.exists.return_value = SimpleNamespace(czxid=4, mzxid=4, pzxid=4, cversion=1)
+        self.assertEqual(audit.find_changes(), {None: "node appeared /t"})
+        client.exists.return_value = None
+        self.assertEqual(audit.find_changes(), {None: "node appeared /t"})
+
+    def test_audit_cannot_be_completed(self):
+        """Damage does not go away by reading it again. All that was found is printed."""
+        self.add_second_table()
+        first = f"/t/epochs/{EPOCH}/position"
+        second = f"/u/epochs/{'f' * 32}/position"
+        healthy = self.nodes[first]
+        damaged = self.nodes[second].replace("applied: 0", "applied: 9")
+        self.nodes[first] += "in use: 0\n"
+        found = "found by the incomplete audit: missing in-use log entries {0} in /t\n"
+        with patch.dict(self.nodes, {second: damaged}), self.assertRaisesRegex(ValueError, "position above head"):
+            self.audit(repeat=60)
+        self.sleep.assert_not_called()
+        self.assertEqual(self.notes.getvalue(), found)
+
+        # The same if only another table has changed. A server could repair this one before the next reading.
+        with patch.dict(self.nodes, {second: damaged}), self.assertRaisesRegex(ValueError, "position above head"):
+            self.audit(meanwhile=lambda: self.nodes.update({"/t/other": ""}), repeat=60)
+        self.sleep.assert_not_called()
+        self.assertEqual(self.notes.getvalue(), found)
+
+        # If this one has changed, the damage can be an illusion, but it is printed.
+        with patch.dict(self.nodes, {first: healthy, second: damaged}):
+            self.assertEqual(
+                self.audit(
+                    meanwhile=lambda: self.nodes.update({"/u/other": ""}),
+                    pause=lambda: self.nodes.update({second: healthy.replace("/t/", "/u/")}),
+                    repeat=60,
+                ),
+                (0, ""),
+            )
+        self.sleep.assert_called_once()
+        self.assertRegex(
+            self.notes.getvalue(),
+            "^not counted: .*position above head.*\naudit starts again: changed children of /u\n$",
+        )
+
+        # Here the finding is gone in the second reading, which ends because of other damage.
+        def pause():
+            self.nodes.update({first: healthy, second: damaged})
+
+        with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, "position above head"):
+            self.audit(meanwhile=lambda: self.nodes.update({"/u/other": ""}), pause=pause, repeat=60)
+        self.sleep.assert_called_once()
+        self.assertEqual(self.notes.getvalue(), "audit starts again: changed children of /u\n" + found)
+
+    def test_object_of_running_job(self):
+        """A merge has written its part and has not committed it yet. It is an orphan only if the job is gone."""
+        job = f"/t/jobs/p/{EPOCH}-f1"
+        blob = BLOB.replace("/i0/", "/m7/")
+        self.nodes[job] = f"type: merge\nuid: {EPOCH}-m7\ntarget: p_1_1_2\ncreated: 1\ninput: p_1_1_1\n"
+        self.assertEqual(self.audit(), (0, ""))
+        self.objects[blob] = b"data"
+        with self.assertRaisesRegex(ValueError, f"running job {job}"):
+            self.audit(repeat=0)
+        for discarded in (True, False):
+
+            def pause(discarded=discarded):
+                del self.nodes[job]
+                if discarded:
+                    del self.objects[blob]
+
+            with self.subTest(discarded=discarded), patch.dict(self.nodes), patch.dict(self.objects):
+                status, found = self.audit(repeat=60, pause=pause)
+                self.assertEqual(self.notes.getvalue(), f"audit starts again: running job {job}\n")
+                self.assertEqual((status, found.count(f"orphan {blob}")), (0, 0) if discarded else (1, 1))
+        # The same for an upload that is not finished.
+        del self.objects[blob]
+        with self.assertRaisesRegex(ValueError, f"running job {job}"):
+            self.audit(repeat=0, upload=blob)
+        del self.nodes[job]
+        self.assertIn(f"orphan multipart {blob}", self.audit(repeat=60, upload=blob)[1])
 
     def test_match(self):
         self.assertEqual(self.audit(), (0, ""))
         with self.assertRaisesRegex(ValueError, "inventory changed"):
             self.audit(changed=True)
+
+    def test_altered(self):
+        """The last `ALTER` with a mutation cannot be newer than the schema, whose version is 2 here."""
+        for text, expected in (
+            ("next: 0\naltered: 1\n", ""),
+            ("next: 0\naltered: 2\n", ""),
+            ("next: 0\naltered: 3\n", "altered 3 of /t above metadata version 2"),
+        ):
+            with self.subTest(text=text), patch.dict(self.nodes, {"/t/mutations": text}):
+                self.assertEqual(self.audit(), (int(bool(expected)), expected))
+        for text, message in (
+            ("next: 0\naltered: 0\n", "altered 0"),
+            ("next: 0\naltered: 1\naltered: 1\n", "duplicate altered"),
+            ("next: 0\naltered: -1\n", "invalid"),
+            ("altered: 1\n", "missing fields"),
+            ("next: x\n", "invalid"),
+            ("next: 0\nother: 1\n", "unknown key"),
+        ):
+            with self.subTest(text=text), patch.dict(self.nodes, {"/t/mutations": text}):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.audit()
 
     def test_set_fields(self):
         for path, line in (
@@ -1217,7 +1513,7 @@ class AuditTest(unittest.TestCase):
         part = PART.replace("p_1_1_1", name).replace(UID, uid).replace(BLOB, key)
         self.nodes[f"/t/parts/{name}"] = part
         self.nodes["/t/log/log-0000000002"] = (
-            f"type: update\nepoch: {EPOCH}\nid: {uid}\nresolved: 1\t1\t0\t0\nreplica: r\ncreated: 1\n"
+            f"type: update\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t1\t0\t0\nreplica: r\ncreated: 1\n"
             f"add: {name}\n{part}\n"
         )
         self.objects[key] = b"data"
@@ -1336,6 +1632,44 @@ class AuditTest(unittest.TestCase):
                 self.nodes["/t/parts/p_1_1_1"] = PART.replace(field, change)
                 self.assertIn("unexplained", self.audit()[1])
 
+    def test_metadata_hash(self):
+        path = "/t/parts/p_1_1_1"
+        log = "/t/log/log-0000000001"
+        second = BLOB[:-1] + "1"
+        self.objects[second] = b"123456"
+
+        def check(projections, expected, digest=HASH, blob=f"blob: {second}\t6\ta.proj/data.packed\n"):
+            part = (
+                PART.replace(HASH, digest)
+                .replace("own blobs: 1", "own blobs: 2")
+                .replace("own bytes: 4", "own bytes: 10")
+            )
+            part += blob + "".join(f"projection: {line}\n" for line in projections)
+            nodes = {path: part, log: self.nodes[log].replace(PART, part)}
+            with self.subTest(projections=projections, digest=digest), patch.dict(self.nodes, nodes):
+                if expected is None:
+                    self.assertEqual(self.audit(), (0, ""))
+                elif isinstance(expected, str):
+                    self.assertIn(expected, self.audit()[1])
+                else:
+                    with self.assertRaisesRegex(ValueError, expected[0]):
+                        self.audit()
+
+        good = f"a\t2\t{siphash128(b'12')}"
+        whole = f"a\t6\t{siphash128(b'123456')}"
+        check([good], None)
+        check([whole], None)
+        check([good], "wrong metadata hash of data.packed", digest=siphash128(b"da"))
+        check([f"a\t3\t{siphash128(b'12')}"], "wrong metadata hash of a.proj/data.packed")
+        check([whole.replace("\t6\t", "\t7\t")], "packed head outside a.proj/data.packed")
+        check([f"a\t0\t{siphash128(b'')}"], ["empty head"])
+        for lines_ in ([], [good, good], [good, good.replace("a", "b", 1)], [good.replace("a", "b", 1)]):
+            check(lines_, ["disagree with its record"])
+        check([good], ["disagree with its record"], blob=f"blob: {second}\t6\ta.proj/other\n")
+        # Without the object there is nothing to compare, and the audit names the reason.
+        self.objects.pop(second)
+        check([good], f"missing blob {second}")
+
     def test_head_out_of_bounds(self):
         for key in ("/t/parts/p_1_1_1", "/t/log/log-0000000001"):
             self.nodes[key] = self.nodes[key].replace("head: 1\t2", "head: 1\t4")
@@ -1350,7 +1684,7 @@ class AuditTest(unittest.TestCase):
         log = "/t/log/log-0000000001"
         self.nodes[log] = (
             self.nodes[log].replace("own blobs: 1", "own blobs: 2").replace("own bytes: 4", "own bytes: 10")[:-1]
-            + f"blob: {second}\t6\tp.proj/data.packed\n\n"
+            + f"projection: p\t2\t{siphash128(b'12')}\nblob: {second}\t6\tp.proj/data.packed\n\n"
         )
         self.nodes["/t/log/log-0000000002"] = (
             f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
@@ -1404,7 +1738,8 @@ class AuditTest(unittest.TestCase):
         log = "/t/log/log-0000000001"
         self.nodes[log] = (
             self.nodes[log].split("storage:")[0]
-            + f"storage: full\nhead: 0\t0\nown blobs: 2\nown bytes: {total}\nmanifest: {manifest_key}\t{len(manifest)}\n\n"
+            + f"storage: full\nhead: 0\t0\nmetadata hash: {siphash128(manifest)}\n"
+            + f"own blobs: 2\nown bytes: {total}\nmanifest: {manifest_key}\t{len(manifest)}\n\n"
         )
         self.nodes["/t/log/log-0000000002"] = (
             f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
@@ -1416,6 +1751,14 @@ class AuditTest(unittest.TestCase):
             self.assertIn("manifest small files mismatch", self.audit()[1])
         self.objects[manifest_key] = manifest.replace(b"\t4\t", b"\t3\t")
         self.assertIn("size mismatch", self.audit()[1])
+        self.assertIn("wrong metadata hash of the manifest", self.audit()[1])
+        for change, message in (
+            (("head:", f"projection: a\t2\t{HASH}\nhead:"), "full part"),
+            ((f"manifest: {manifest_key}\t{len(manifest)}", f"blob: {BLOB}\t4\tx.bin"), "full part"),
+        ):
+            with patch.dict(self.nodes, {log: self.nodes[log].replace(*change)}):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
+                    self.audit()
 
     def test_partial_retired_owner(self):
         owner = EPOCH + "-i1"
@@ -2097,7 +2440,7 @@ class AuditTest(unittest.TestCase):
                 self.nodes["/t/parts/p_1_1_1"] = PART + line + "\n"
                 self.audit()
         self.nodes["/t/parts/p_1_1_1"] = PART.replace("data.packed", "other")
-        with self.assertRaisesRegex(ValueError, "expected one data.packed"):
+        with self.assertRaisesRegex(ValueError, "disagree with its record"):
             self.audit()
         self.nodes["/t/parts/p_1_1_1"] = PART
         self.objects.pop(BLOB)
