@@ -736,8 +736,10 @@ PackedFilesHeadPtr StorageSharedMergeTree::readMetadata(const PartRecord & recor
 
 Manifest StorageSharedMergeTree::readManifest(const PartRecord & record) const
 {
-    /// As a file of the disk, so that the manifest is read through the same caches as the files of a part.
-    const auto directory = std::filesystem::path(relative_data_path) / ("manifest_" + getPartDirectory(record.name, record.uid));
+    /// As a file of the disk, so that the manifest is read through the same caches as the files of a part. Two statements can
+    /// attach the same part at the same time, so each reader has a directory of its own.
+    const auto directory = std::filesystem::path(relative_data_path)
+        / fmt::format("manifest_{}_{}", getPartDirectory(record.name, record.uid), getRandomASCIIString(8));
     const auto path = directory / "manifest";
     VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> files;
     files.push_back({"manifest", {StoredObject(getObjectPath(record.manifest->key), path, record.manifest->size)}, {}});
@@ -777,6 +779,8 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         files.push_back({blob.path, {StoredObject(getObjectPath(blob.key), directory / blob.path, blob.size)}, {}});
     for (auto & small_file : manifest.files)
         files.push_back({small_file.path, {}, std::move(small_file.data)});
+    if (record.invalidated_columns)
+        files.push_back({IMergeTreeDataPart::INVALIDATED_SYSTEM_COLUMNS_FILE_NAME, {}, *record.invalidated_columns});
     mountDirectory(*overlay_disk, directory, std::move(files));
 
     MutableDataPartPtr part;
@@ -897,10 +901,9 @@ void StorageSharedMergeTree::checkAlterPartitionIsPossible(
 {
     for (const auto & command : commands)
     {
-        if (command.type != PartitionCommand::DROP_PARTITION)
+        if (command.type != PartitionCommand::DROP_PARTITION && command.type != PartitionCommand::ATTACH_PARTITION
+            && command.type != PartitionCommand::DROP_DETACHED_PARTITION)
             throwNotImplemented(command.typeToString());
-        if (command.detach)
-            throwNotImplemented("DETACH PARTITION");
     }
     MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, query_context);
 }
@@ -1029,11 +1032,6 @@ CursorPromotersMap StorageSharedMergeTree::buildPromoters()
 void StorageSharedMergeTree::dropPartsNoWaitNoThrow(const Strings &)
 {
     LOG_ERROR(log, "{} does not support the removal of parts yet, so nothing is removed", getName());
-}
-
-PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(const PartitionCommand &, const StorageMetadataPtr &, ContextPtr)
-{
-    throwNotImplemented("ATTACH PARTITION");
 }
 
 void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr &, const ASTPtr &, bool, ContextPtr)

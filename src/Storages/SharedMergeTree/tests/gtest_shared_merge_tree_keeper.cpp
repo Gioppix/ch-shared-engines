@@ -1986,6 +1986,61 @@ TEST_F(SharedMergeTreeKeeperTest, CommitCreatesReferences)
     EXPECT_EQ(zk->getChildren(table.referencesPath(source.uid)).size(), 2);
 }
 
+TEST_F(SharedMergeTreeKeeperTest, DetachedPartIsAttachedOnce)
+{
+    const auto source = parseRecord<PartRecord>(zk->get(table.partsPath() + "/" + insertParts(1).front().name));
+    auto make_clone = [&](const PartRecord & original, UInt64 counter)
+    {
+        auto clone = original;
+        clone.uid = AttemptID{owner.epoch, 'c', counter}.toString();
+        if (original.own_blobs)
+            clone.deps.push_back({original.uid, marker.incarnation, original.own_blobs, original.own_bytes});
+        clone.own_blobs = 0;
+        clone.own_bytes = 0;
+        return clone;
+    };
+
+    auto view = readPartition();
+    auto fence = table.allocateDrop(client, joined, "all", view.at("all"));
+    auto detach = entry("detach", 'f', 1);
+    detach.removed.push_back(source);
+    detach.detached.push_back(make_clone(source, 0));
+    detach.void_ranges.push_back({{0, fence->blockNumber() - 1}, "all"});
+    ASSERT_TRUE(std::holds_alternative<Committed>(fence->send(detach, pin(0), {}, nullptr, &view)));
+    const auto & detached = detach.detached.front();
+    EXPECT_FALSE(zk->exists(table.partsPath() + "/" + source.name));
+    EXPECT_EQ(parseRecord<PartRecord>(zk->get(table.detachedPath() + "/" + detached.uid)).name, source.name);
+    EXPECT_TRUE(zk->exists(table.referencePath(source.uid, detached.uid)));
+
+    auto make_attach = [&](Int64 block, UInt64 counter)
+    {
+        auto attach = entry("attach", 'c', counter);
+        attach.removed.push_back(detached);
+        auto & part = attach.added.emplace_back().part;
+        part = make_clone(detached, counter);
+        part.name = fmt::format("all_{0}_{0}_3", block);
+        return attach;
+    };
+    auto first = table.allocateAttach(client, joined, "all");
+    auto second = table.allocateAttach(client, joined, "all");
+    EXPECT_GT(first->blockNumber(), fence->blockNumber());
+
+    /// It has to get the block number that holds back merges and drops.
+    EXPECT_THROW(second->send(make_attach(first->blockNumber(), 2), pin(0)), Exception);
+    EXPECT_FALSE(second->mayBeCommitted());
+
+    const auto attach = make_attach(first->blockNumber(), 1);
+    ASSERT_TRUE(std::holds_alternative<Committed>(first->send(attach, pin(0))));
+    EXPECT_FALSE(zk->exists(table.detachedPath() + "/" + detached.uid));
+    EXPECT_TRUE(zk->exists(table.partsPath() + "/" + attach.added.front().part.name));
+    EXPECT_TRUE(zk->exists(table.referencePath(source.uid, attach.added.front().part.uid)));
+
+    const auto refused = second->send(make_attach(second->blockNumber(), 2), pin(0));
+    ASSERT_TRUE(std::holds_alternative<Refused>(refused));
+    EXPECT_EQ(std::get<Refused>(refused).reason, Refused::Reason::MissingInput);
+    EXPECT_EQ(zk->getChildren(table.referencesPath(source.uid)).size(), 2);
+}
+
 TEST_F(SharedMergeTreeKeeperTest, ReferenceNeedsARemovedPart)
 {
     auto merge = prepareMerge();
@@ -2084,20 +2139,18 @@ TEST_F(SharedMergeTreeKeeperTest, DropDetachedUsesUID)
 
 TEST_F(SharedMergeTreeKeeperTest, AttachDoesNotRemoveLivePartOfSameName)
 {
-    auto change = insertEntry(1);
+    auto attempt = table.allocateAttach(client, joined, "all");
+    auto change = insertEntry(attempt->blockNumber());
     change.type = "attach";
     auto & added = change.added.front().part;
     added.uid = change.id = AttemptID{owner.epoch, 'c', 1}.toString();
     added.blobs.front().key = AttemptID::parse(change.id).blobKey(marker.incarnation, marker.shards, 0);
-    auto source = insertEntry(0).added.front().part;
+    auto source = insertEntry(attempt->blockNumber() + 1).added.front().part;
     auto live = table.partsPath() + "/" + source.name;
     zk->create(live, serializeRecord(source), zkutil::CreateMode::Persistent);
     source.uid = AttemptID{owner.epoch, 'c', 0}.toString();
     change.removed.push_back(source);
 
-    auto path = "/t/attempts/" + AttemptID{owner.epoch, 'f', 1}.toString();
-    zk->create(path, serializeRecord(Attempt{"attach", 1, {}}), zkutil::CreateMode::Ephemeral);
-    auto attempt = table.adoptFence(client, zk, joined, path);
     auto result = std::get<Refused>(attempt->send(change, pin(0)));
     EXPECT_EQ(result.reason, Refused::Reason::MissingInput);
     EXPECT_EQ(result.path, "/t/detached/" + source.uid);

@@ -651,7 +651,7 @@ public:
             return fence;
         }
 
-        /// Only of an insert or of `allocateDrop`.
+        /// Only of an insert, `allocateDrop` or `allocateAttach`.
         Int64 blockNumber() const
         {
             return block;
@@ -737,6 +737,10 @@ public:
     std::unique_ptr<Commit> allocateDrop(
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition,
         const PartitionView & view) const;
+
+    /// The block number of one attached part.
+    std::unique_ptr<Commit> allocateAttach(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const;
 
     /// Removes each fence below the one of the drop whose operation can add a part. After that, only merges can change the parts
     /// below it. The operations notice it and take a new block number.

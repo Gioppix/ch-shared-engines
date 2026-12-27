@@ -1649,6 +1649,24 @@ std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateDr
     return drop;
 }
 
+std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateAttach(
+    std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const
+{
+    auto session = client->getKeeper();
+    if (!session || session->expired())
+        throw Coordination::Exception(Error::ZSESSIONEXPIRED);
+    const SharedMergeTreeBlockNumbers numbers(partition, partitionBase(*client, *session, joined, partition));
+    std::unique_ptr<Commit> attach(new Commit(std::move(client), std::move(session), *this, joined, Commit::Kind::Block, partition));
+    /// For everybody else it is the block number of an insert: a drop takes it away, and a merge does not go across it.
+    attach->fence = createSequentialFence(*attach->session, /* finalize_on_loss */ true, {
+        checkEpoch(joined),
+        makeCreateRequest(
+            blockNumbersPath(partition) + "/block-",
+            serializeCommittingBlockOpToString(CommittingBlock::Op::NewPart), zkutil::CreateMode::EphemeralSequential)});
+    attach->block = numbers.fromNodeName(zkutil::zooKeeperNodeName(attach->fence));
+    return attach;
+}
+
 void SharedMergeTreeKeeper::removeEarlierFences(
     const Commit & drop, const PartitionView & view, const std::function<void()> & check_cancelled) const
 {
@@ -1815,20 +1833,22 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
 
     if (kind == Kind::Block)
     {
-        if (entry.type != "insert" || entry.added.size() != 1)
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an insert for {}", fence);
+        const bool is_attach = entry.type == "attach";
+        if ((entry.type != "insert" && !is_attach) || entry.added.size() != 1 || (is_attach && !entry.tokens.empty()))
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an insert or an attach for {}", fence);
         const auto & part = entry.added.front().part;
         /// With `optimize_on_insert`, `MergeTreeDataWriter` can merge the block
-        /// into a level-one part before it receives its block number.
+        /// into a level-one part before it receives its block number. An attached part keeps its level.
         auto info = MergeTreePartInfo::fromPartName(part.name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
-        if (info.getPartitionId() != partition || info.min_block != block || info.max_block != block || info.level > 1 || info.mutation)
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Part {} does not match the insert fence {}", part.name, fence);
+        if (info.getPartitionId() != partition || info.min_block != block || info.max_block != block
+            || (info.level > 1 && !is_attach) || info.mutation)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Part {} does not match the block number {}", part.name, fence);
         for (const auto & hash : entry.tokens)
             checkTokenHash(hash, partition);
     }
     else if (kind == Kind::Drop)
     {
-        if (entry.type != "drop" || entry.void_ranges.size() != 1 || entry.void_ranges.front().partition != partition
+        if ((entry.type != "drop" && entry.type != "detach") || entry.void_ranges.size() != 1 || entry.void_ranges.front().partition != partition
             || entry.void_ranges.front().first != 0 || entry.void_ranges.front().last != block - 1)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected a drop of all blocks below {} for {}", block, fence);
         for (const auto & part : entry.removed)
@@ -1844,7 +1864,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
             || !entry.added.front().part.name.starts_with(partition + "_"))
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong SharedMergeTree job for {}", fence);
     }
-    else if (entry.type == "merge" || entry.type == "mutate" || entry.type == "insert"
+    else if (entry.type == "merge" || entry.type == "mutate" || entry.type == "insert" || entry.type == "attach"
         || (AttemptID::parse(entry.id).isFence() && entry.id != zkutil::zooKeeperNodeName(fence)))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong SharedMergeTree attempt for {}", fence);
 
