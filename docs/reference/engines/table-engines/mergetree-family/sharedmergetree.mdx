@@ -10,7 +10,7 @@ The replicas of a `SharedMergeTree` table share one copy of the data. The data i
 There is one engine for each engine of the `MergeTree` family: `SharedMergeTree`, `SharedReplacingMergeTree`, `SharedSummingMergeTree`, `SharedAggregatingMergeTree`, `SharedCollapsingMergeTree`, `SharedVersionedCollapsingMergeTree`, `SharedCoalescingMergeTree` and `SharedGraphiteMergeTree`.
 
 <Note>
-The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: `UPDATE`, `DELETE` and other mutations, every `ALTER` of the structure, `ATTACH PARTITION ... FROM`, `REPLACE` and `MOVE` of partitions, `BACKUP` and `RESTORE`.
+The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: `UPDATE`, `DELETE` and other mutations, every `ALTER` of the structure, `MOVE` of partitions, `BACKUP` and `RESTORE`.
 </Note>
 
 ## Create a table {#create-a-table}
@@ -62,6 +62,30 @@ The statements work as for [other engines](/reference/statements/alter/partition
 - More than 1,000 parts are detached in several steps. If the statement fails in between, some parts are detached and others are not. Run it again to detach the rest.
 - `ATTACH` adds the parts one by one, each with a new block number. A damaged part is refused and stays detached.
 
+## Copy partitions from another table {#copy-partitions-from-another-table}
+
+```sql
+ALTER TABLE events ATTACH PARTITION 202612 FROM events_old;
+ALTER TABLE events REPLACE PARTITION 202612 FROM events_old;
+```
+
+`ATTACH PARTITION ... FROM` adds a copy of the partition, `REPLACE PARTITION` also removes what was in the partition before. All rows appear, and the old ones go, at the same moment. Both tables need the same structure, partition key and sorting key. A partition can have at most 1,000 parts. If it has more, merge them first with `OPTIMIZE TABLE ... PARTITION`.
+
+The data is copied, so it takes time and is stored twice for a while. If both tables are in the same object storage, it makes the copy itself, and the data does not go through the server.
+
+### Convert a table of another engine {#convert-a-table-of-another-engine}
+
+This is also the way from `MergeTree` or `ReplicatedMergeTree` to `SharedMergeTree`: create the new table, stop the inserts into the old one, run `ATTACH PARTITION ... FROM` for each partition, compare the numbers of rows, and rename the tables.
+
+Skip indexes, statistics and projections of the other engine are not copied, because they can be older than the columns they belong to. The queries give the right results without them, but can be slower at first:
+
+| | How it is built again |
+|---|---|
+| Skip indexes, statistics | by the next merge of the part |
+| Projections | only by merges with `materialize_projections_on_merge = 1`. Without this setting, a merge of such a part with others gives a part without the projection |
+
+To build all of them at once, run `OPTIMIZE TABLE events PARTITION 202612 FINAL` with this setting of the table.
+
 ## How long removed data stays {#how-long-removed-data-stays}
 
 The objects of a part are deleted some time after the part was removed from the table, and only when no query on any replica uses it any more.
@@ -94,5 +118,5 @@ As long as the objects are there, the script `utils/shared-merge-tree/restore_dr
 1. Stop the deletion, as described above.
 2. Run the script. Its header describes the arguments.
 3. Attach the parts to a `MergeTree` table, for example in `clickhouse-local`, and check the rows.
-4. Insert the rows into the original table. Materialized views of this table see them as new rows.
+4. Bring them back with [`ATTACH PARTITION ... FROM`](#copy-partitions-from-another-table) on a server that has both tables. Materialized views do not see the rows again.
 5. Allow the deletion again.
