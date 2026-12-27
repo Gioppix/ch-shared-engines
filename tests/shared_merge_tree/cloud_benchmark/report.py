@@ -42,8 +42,10 @@ def different_answers(records):
     for record in records:
         if record.get("class") == "answers":
             ours, cloud = (record["results"][side][0] for side in ("ours", "cloud"))
-            if ours.get("invalid") or cloud.get("invalid") or ours["hash"] != cloud["hash"]:
-                result.append(record["item"])
+            if ours.get("invalid") or cloud.get("invalid"):
+                result.append(record["item"] + " (failed)")
+            elif ours["hash"] != cloud["hash"] and (ours.get("whole") is None or ours["whole"] != cloud.get("whole")):
+                result.append(record["item"] + (" (the whole result could not be compared)" if ours.get("whole_failed") or cloud.get("whole_failed") else ""))
     return result
 
 
@@ -160,7 +162,7 @@ def main():
                 print(f"- {item['id']}, {name}: {ratio:.2f}" + (" **above the limit for a single item**" if ratio > rule["single_item_at_most"] else ""))
     for folder, (ratios, _, answers) in zip([*args.first, *args.second], first + second):
         print(f"\nAnswers of the 43 queries, {folder.name}: " + ("not compared" if answers is None else "all equal" if not answers else
-              f"**{', '.join(answers)} differ**. A query with LIMIT can choose between equal rows, every other difference is a wrong result."))
+              f"**{', '.join(answers)} differ**, also without the LIMIT."))
         for name in sorted(name for name in ratios if ", " in name):
             numbers = [math.log(ratio) for ratio in ratios[name].values() if not isinstance(ratio, str)]
             print(f"Does not count: {name}: " + (f"{math.exp(statistics.fmean(numbers)):.3f} over {len(numbers)} queries" if numbers else "failed"))

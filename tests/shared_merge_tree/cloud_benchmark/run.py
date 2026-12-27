@@ -14,6 +14,7 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 import statistics
 import subprocess
 import threading
@@ -109,7 +110,7 @@ class Session:
         self.settings = {**self.list["settings"]["all"], "max_threads": self.rig["cpus"], "log_queries_min_type": "QUERY_FINISH",
                          "max_memory_usage": int(self.rig["memory_gib"] * 0.8 * 2**30), "compatibility": f"{older[0]}.{older[1]}"}
         self.merges_run, self.one_address = args.merges_cannot_be_stopped, args.replicas_cannot_be_asked
-        self.hits_source = args.hits_source
+        self.hits_source, self.rehearsal_files = args.hits_source, args.rehearsal_files
         if not args.rehearsal:
             if not all(config.get("secure") for config in (side.config for side in self.sides.values())):
                 raise ValueError("both sides must be reached with TLS")
@@ -226,6 +227,7 @@ class Session:
     def timed(self, side, sql, settings):
         side.client.execute("SELECT 1")
         query_id = f"compare-{uuid.uuid4()}"
+        settings = {name: side.cluster if value == "{cluster}" else value for name, value in settings.items()}
         _, seconds = side.client.execute(sql + " FORMAT Null", {**self.settings, **settings, **side.settings}, query_id)
         return {"value": seconds * 1000, "query_id": query_id}
 
@@ -316,7 +318,7 @@ class Session:
     def load_hits(self, side, table, replicas):
         """The files divided between the first `replicas` replicas."""
         source = self.hits_source or self.list["data"]["hits"]["source"]
-        files = 1 if self.rehearsal else 100
+        files = self.rehearsal_files if self.rehearsal else 100
         groups = [range(files)[index::replicas] for index in range(replicas)]
 
         def insert(index):
@@ -377,7 +379,8 @@ class Session:
         self.reads(name, "hits", queries, item["state"], self.small(item["runs_per_session"], 5, 2), settings or {})
 
     def answers(self):
-        """The measured runs discard their results. Here each query runs once more on both sides, and the report names the answers that differ."""
+        """The measured runs discard their results. Here each query runs once more on both sides, and the report names the answers that differ. A LIMIT
+        can choose between rows with equal keys, so then the whole result without the LIMIT is compared."""
         self.prepare_hits()
         for number, sql in enumerate(self.clickbench_queries()):
             def measure(rng):
@@ -385,7 +388,15 @@ class Session:
                     body, seconds = side.client.execute(sql + " FORMAT TSV", {**self.settings, **side.settings})
                     # Rows with equal keys can come in any order.
                     return [{"value": seconds * 1000, "hash": hashlib.sha256(b"\n".join(sorted(body.splitlines()))).hexdigest(), "rows": body.count(b"\n")}]
-                return self.alternate(rng, one)
+
+                def without_limit(side):
+                    whole = re.sub(r"\s+LIMIT\s+\d+(\s+OFFSET\s+\d+)?\s*$", "", sql)
+                    return side.client.rows(f"SELECT count() AS rows, toString(groupBitXor(sipHash64(*))) AS hash FROM ({whole})", {**self.settings, **side.settings})
+                results = self.alternate(rng, one)
+                if "LIMIT" in sql and len({rows[0].get("hash") for rows in results.values()}) > 1 and not any(rows[0].get("invalid") for rows in results.values()):
+                    for name, rows in self.alternate(rng, without_limit).items():
+                        results[name][0] |= {"whole": rows[0].get("hash"), "whole_rows": rows[0].get("rows"), "whole_failed": rows[0].get("invalid")}
+                return results
             self.unit("answers", f"Q{number}", 0, measure)
 
     def defaults(self):
@@ -416,7 +427,7 @@ class Session:
         self.clickbench("clickbench_cold")
 
     def clickbench_all_replicas(self):
-        self.clickbench("clickbench_all_replicas", {"enable_parallel_replicas": 1, "max_parallel_replicas": self.rig["replicas"]})
+        self.clickbench("clickbench_all_replicas", {"enable_parallel_replicas": 1, "max_parallel_replicas": self.rig["replicas"], "cluster_for_parallel_replicas": "{cluster}"})
 
     def clickbench_clients(self):
         """Each client runs all queries once, in an order of its own that is the same on both sides."""
@@ -723,6 +734,7 @@ def main():
     parser.add_argument("--session", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--rehearsal", action="store_true")
+    parser.add_argument("--rehearsal-files", type=int, default=1, help="how many of the 100 files of ClickBench a rehearsal loads")
     parser.add_argument("--only", help="classes, separated by commas")
     parser.add_argument("--cold-step", choices=["drop", "restart", "fresh_replicas"], default="drop")
     parser.add_argument("--hits-source", help="address of the 100 files in the region, with {0..99}")
