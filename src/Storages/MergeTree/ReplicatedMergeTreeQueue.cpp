@@ -2508,7 +2508,8 @@ MutationCommands ReplicatedMergeTreeQueue::MutationsSnapshot::getOnFlyMutationCo
     MutationCommands result;
 
     /// Patch parts can have only RENAME commands to apply on-fly.
-    bool seen_all_data_mutations = (!hasDataMutations() && !hasAlterMutations()) || part->info.isPatch();
+    /// A command such as `CLEAR COLUMN` in one partition has no `alter_version` if the engine executes it like an `UPDATE`.
+    bool seen_all_data_mutations = (!hasDataMutations() && !hasAlterMutations() && !hasMetadataMutations()) || part->info.isPatch();
     bool seen_all_metadata_mutations = part_metadata_version >= params.metadata_version;
 
     if (seen_all_data_mutations && seen_all_metadata_mutations)

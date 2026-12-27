@@ -23,7 +23,6 @@ CREATE TABLE t (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables
 CREATE TABLE m (k UInt64, v String) ENGINE = MergeTree ORDER BY k;
 UPDATE t SET v = '' WHERE k = 1 SETTINGS enable_lightweight_update = 1; -- { serverError NOT_IMPLEMENTED }
 ALTER TABLE t FREEZE; -- { serverError NOT_IMPLEMENTED }
-ALTER TABLE t REPLACE PARTITION ID 'all' FROM m; -- { serverError NOT_IMPLEMENTED }
 ALTER TABLE t MOVE PARTITION ID 'all' TO TABLE m; -- { serverError NOT_IMPLEMENTED }
 
 SELECT '-- the table still works';
