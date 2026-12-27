@@ -30,7 +30,8 @@ ATTACH TABLE t_in_partition;
 SELECT 'after an attach', * FROM t_in_partition ORDER BY p, i SETTINGS apply_mutations_on_fly = 1;
 
 ALTER TABLE t_in_partition MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0;
-ALTER TABLE t_in_partition DELETE WHERE 0 SETTINGS mutations_sync = 2;
+-- `WHERE 0` would affect no partition, and then there is nothing to wait for.
+ALTER TABLE t_in_partition DELETE WHERE i = 100 SETTINGS mutations_sync = 2;
 SELECT 'done', * FROM t_in_partition ORDER BY p, i SETTINGS apply_mutations_on_fly = 0;
 
 SYSTEM STOP MERGES t_in_partition;
