@@ -3204,6 +3204,21 @@ contain none of them.
 `0` never writes these files to Keeper.
 )", 0, \
         {"27.1", 16384, 16384, "New setting"}) \
+    DECLARE(UInt64, shared_merge_tree_recovery_period_seconds, 0, R"(
+For `SharedMergeTree` only. If it is not `0` when a table is created, the table writes its state to the object storage at least this
+often, in seconds, so that it can be recovered if ClickHouse Keeper loses all of its data. The object storage has to support conditional
+writes (`If-None-Match`), otherwise the table is not created. Of two servers that write the same object at the same moment, only one may
+succeed. `CREATE` cannot find out whether a service guarantees this. AWS S3 was tested with many writers at the same time. Test any other
+service like this before you rely on it.
+
+A table keeps this property for its whole life: it cannot be turned on or off later. So a table that has to survive the loss of Keeper
+must be created with it.
+
+This is not finished. The state is written only once, when the table is created, and there is no statement yet that recovers a table.
+Parts and log entries that are not needed any more are never deleted, because the state in the object storage does not contain what
+came after them.
+)", 0, \
+        {"27.1", 0, 0, "New setting"}) \
     \
     /** Compress marks and primary key. */ \
     DECLARE(Bool, compress_marks, true, R"(

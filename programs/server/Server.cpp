@@ -120,6 +120,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ColumnsCache.h>
 #include <Common/IMemoryReleasableCache.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/System/attachSystemTables.h>
 #include <Storages/System/attachInformationSchemaTables.h>
@@ -515,6 +516,7 @@ namespace ServerSetting
     extern const ServerSettingsBool skip_binary_checksum_checks;
     extern const ServerSettingsBool abort_on_logical_error;
     extern const ServerSettingsBool shared_merge_tree_delete_objects;
+    extern const ServerSettingsUInt64 shared_merge_tree_dropped_tables_lifetime;
     extern const ServerSettingsBool collect_connection_metrics;
     extern const ServerSettingsUInt64 jemalloc_flush_profile_interval_bytes;
     extern const ServerSettingsUInt64 jemalloc_merge_tree_arenas;
@@ -2916,6 +2918,7 @@ try
 
             DB::abort_on_logical_error.store(new_server_settings[ServerSetting::abort_on_logical_error], std::memory_order_relaxed);
             SharedMergeTree::setObjectDeletionEnabled(new_server_settings[ServerSetting::shared_merge_tree_delete_objects]);
+            SharedMergeTreeDroppedTablesCleaner::setLifetime(new_server_settings[ServerSetting::shared_merge_tree_dropped_tables_lifetime]);
 
             ConnectionRegistry::instance().setEnabled(new_server_settings[ServerSetting::collect_connection_metrics]);
 

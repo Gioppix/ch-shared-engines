@@ -376,6 +376,41 @@ TEST(SharedMergeTreeRecords, BoundedDiagnostics)
     check(Recovery{}, "format version: 1\ngeneration: 0\nstate: ", "\nposition: 0\n");
 }
 
+TEST(SharedMergeTreeRecords, RecoverableTable)
+{
+    Format format;
+    EXPECT_FALSE(format.has(Format::recovery));
+    format.features.emplace_back(Format::recovery);
+    const String format_text = "format version: 1\nlayout version: 1\nfeature: recovery\n";
+    EXPECT_EQ(serializeRecord(format), format_text);
+    EXPECT_TRUE(parseRecord<Format>(format_text).has(Format::recovery));
+    EXPECT_THROW(parseRecord<Format>(format_text + "feature: recovery\n"), Exception);
+
+    const auto id = AttemptID{epoch, 'f', 0}.toString();
+    auto text = [&](const String & generation, const String & state, const String & last, const String & id_line)
+    {
+        return "format version: 1\ngeneration: " + generation + "\nstate: " + state + "\nposition: " + last + "\n" + id_line;
+    };
+    const String id_line = "id: " + id + "\n";
+    for (const auto * state : {"starting", "on"})
+    {
+        const auto recovery = parseRecord<Recovery>(text("2", state, "7", id_line));
+        EXPECT_EQ(recovery.state, state);
+        EXPECT_EQ(recovery.id, id);
+        EXPECT_EQ(serializeRecord(recovery), text("2", state, "7", id_line));
+        EXPECT_THROW(parseRecord<Recovery>(text("0", state, "7", id_line)), Exception);
+        EXPECT_THROW(parseRecord<Recovery>(text("2", state, "7", "")), Exception);
+        EXPECT_THROW(parseRecord<Recovery>(text("2", state, "7", "id: x\n")), Exception);
+    }
+    EXPECT_THROW(parseRecord<Recovery>(text("0", "off", "0", id_line)), Exception);
+    EXPECT_THROW(parseRecord<Recovery>(text("0", "off", "1", "")), Exception);
+
+    const String tokens = "format version: 1\ntoken: all_1_2\ntoken: all_3_4\n";
+    EXPECT_EQ(parseRecord<InsertTokens>(tokens).tokens.size(), 2);
+    EXPECT_EQ(serializeRecord(parseRecord<InsertTokens>(tokens)), tokens);
+    EXPECT_THROW(parseRecord<InsertTokens>(tokens + "token: all_1_2\n"), Exception);
+}
+
 TEST(SharedMergeTreeRecords, CanonicalExtensions)
 {
     const String header = "format version: 1\nlayout version: 1\n";

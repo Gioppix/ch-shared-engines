@@ -90,6 +90,8 @@ namespace DB
     ONCE(smt_add_part_sleep_after_add_before_commit) \
     ONCE(smt_sleep_in_constructor) \
     ONCE(smt_create_table_throw_after_join) \
+    ONCE(smt_create_table_throw_before_recovery_is_on) \
+    ONCE(smt_create_table_throw_before_recovery_starts) \
     REGULAR(smt_join_throw_before_request) \
     REGULAR(smt_join_out_of_memory) \
     REGULAR(smt_disconnect_like_crash) \
@@ -120,6 +122,8 @@ namespace DB
     REGULAR(smt_slow_deletion_of_objects) \
     PAUSEABLE_ONCE(smt_sweep_pause_after_list) \
     PAUSEABLE_ONCE(smt_sweep_pause_before_delete) \
+    PAUSEABLE_ONCE(smt_dropped_table_pause_before_delete) \
+    REGULAR(smt_dropped_tables_have_no_lifetime) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
     ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \

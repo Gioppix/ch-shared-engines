@@ -111,6 +111,7 @@ public:
       * `txn`, when set, stamps the part's `creation_tid` instead of the context's transaction: an
       * INSERT commits each partition under its own, and for `INSERT ... SELECT` the context's is the SELECT's.
       * `on_directory` is called with the name of the directory before anything is written there.
+      * `extra_files`: the names and contents of small files that are written into the part too.
       */
     MergeTreeTemporaryPartPtr writeTempPart(
         BlockWithPartition & block,
@@ -119,7 +120,8 @@ public:
         bool may_have_leftover = true,
         bool defer_fsync = false,
         const MergeTreeTransactionPtr & txn = nullptr,
-        const std::function<void(const String &)> & on_directory = {});
+        const std::function<void(const String &)> & on_directory = {},
+        std::vector<std::pair<String, String>> extra_files = {});
 
     MergeTreeTemporaryPartPtr writeTempPatchPart(
         BlockWithPartition & block,
@@ -177,7 +179,8 @@ private:
         bool may_have_leftover,
         bool defer_fsync,
         const MergeTreeTransactionPtr & txn = nullptr,
-        const std::function<void(const String &)> & on_directory = {});
+        const std::function<void(const String &)> & on_directory = {},
+        std::vector<std::pair<String, String>> extra_files = {});
 
     /// `is_insert` tells whether the parent part is created by an insert.
     static MergeTreeTemporaryPartPtr writeProjectionPartImpl(

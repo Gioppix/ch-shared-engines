@@ -43,6 +43,7 @@
 #if USE_VORTEX
 #    include <Processors/Formats/Impl/Vortex/VortexMetadataCache.h>
 #endif
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/System/ServerSettingColumnsParams.h>
 #if ENABLE_DISTRIBUTED_CACHE
@@ -1478,6 +1479,21 @@ The other servers with replicas of the same tables still delete objects, so the 
 
 ```xml
 <shared_merge_tree_delete_objects>0</shared_merge_tree_delete_objects>
+```
+)", 0) \
+    DECLARE(UInt64, shared_merge_tree_dropped_tables_lifetime, 86400, R"(
+How many seconds the data of a `SharedMergeTree` table stays in the object storage after its last replica was dropped. Then any server with a table of this engine on the same disk deletes it, also if the server that has dropped the table is gone. If the servers have different values, the smallest one counts.
+
+The time is meant for an operator who has to stop the deletion, see `shared_merge_tree_delete_objects`. There is no statement that brings a dropped table back.
+
+Data that another table still uses stays until that table does not need it any more. The registration of the table in ClickHouse Keeper stays for seven more of these periods, and for at least one day, so that an upload that arrives late is deleted, too. `system.shared_merge_tree_dropped` shows the tables whose data is not completely deleted.
+
+With `0`, the data is deleted at once.
+
+**Example**
+
+```xml
+<shared_merge_tree_dropped_tables_lifetime>259200</shared_merge_tree_dropped_tables_lifetime>
 ```
 )", 0) \
     DECLARE(UInt64, disk_connections_soft_limit, 5000, R"(Connections above this limit have significantly shorter time to live. While the number of connections in the group, in use and idle together, is at or above this limit, reads from S3 disks stop keeping a connection open between buffer fills: each fill is a separate request whose connection returns to the pool as soon as the fill completes. This bounds the connections held by readers that keep many streams open at once, such as merges of parts with a `JSON` column, at the cost of one request per fill. The limit applies to the disks connections.)", 0) \
@@ -4366,6 +4382,8 @@ ChangeableSettingsMap collectChangeableServerSettings(ContextPtr context)
             {"abort_on_logical_error", {std::to_string(DB::abort_on_logical_error), ChangeableWithoutRestart::Yes}},
             {"shared_merge_tree_delete_objects",
              {std::to_string(SharedMergeTree::isObjectDeletionEnabled()), ChangeableWithoutRestart::Yes}},
+            {"shared_merge_tree_dropped_tables_lifetime",
+             {std::to_string(SharedMergeTreeDroppedTablesCleaner::getLifetime()), ChangeableWithoutRestart::Yes}},
 
             {"dns_allow_resolve_names_to_ipv4", {std::to_string(DNSResolver::instance().getFilterIPv4()), ChangeableWithoutRestart::Yes}},
             {"dns_allow_resolve_names_to_ipv6", {std::to_string(DNSResolver::instance().getFilterIPv6()), ChangeableWithoutRestart::Yes}},

@@ -79,6 +79,7 @@
 #endif
 #include <Processors/Formats/Impl/ParquetMetadataCache.h>
 #include <Processors/Formats/Impl/Vortex/VortexMetadataCache.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
 #include <Storages/StreamingStorageRegistry.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/MergeTree/VectorSimilarityIndexCache.h>
@@ -1267,6 +1268,9 @@ struct ContextSharedPart : boost::noncopyable
 
         LOG_TRACE(log, "Shutting down object storage queue streaming");
         StreamingStorageRegistry::instance().shutdown();
+
+        LOG_TRACE(log, "Shutting down the deletion of dropped SharedMergeTree tables");
+        SharedMergeTreeDroppedTablesCleaner::instance().shutdown();
 
         /// Stop all MergeTree background executors and cancel the in-flight merges,
         /// mutations and fetches, in this order:
