@@ -20,4 +20,9 @@ String getReplicatedDatabaseZooKeeperName(const DatabasePtr & database)
     return assert_cast<const DatabaseReplicated *>(database.get())->getZooKeeperName();
 }
 
+String getReplicatedDatabaseZooKeeperPath(const DatabasePtr & database)
+{
+    return assert_cast<const DatabaseReplicated *>(database.get())->getZooKeeperPath();
+}
+
 }

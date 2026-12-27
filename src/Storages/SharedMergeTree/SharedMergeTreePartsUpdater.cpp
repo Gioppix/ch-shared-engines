@@ -13,6 +13,7 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
+#include <Common/scope_guard_safe.h>
 #include <Common/setThreadName.h>
 #include <Common/thread_local_rng.h>
 
@@ -196,6 +197,9 @@ std::optional<SharedMergeTreePartsUpdater::LogEntries> SharedMergeTreePartsUpdat
     if (responses[1].error != Error::ZOK)
         throw Coordination::Exception::fromPath(responses[1].error, paths[1]);
     log_length = responses[1].stat.numChildren;
+    /// Before the entry is parsed, because it can be one that this server cannot read.
+    if (responses[first_entry].error == Error::ZOK)
+        oldest_unapplied_time = responses[first_entry].stat.ctime;
 
     LogEntries entries;
     for (size_t i = first_entry; i < paths.size(); ++i)
@@ -358,6 +362,7 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         storage.cleaner->forgetTokens();
         /// It belongs to the last session.
         next_entry_watch = {};
+        oldest_unapplied_time = 0;
         /// The session has written this at the end of the join.
         published = {};
         published.writes = 1;
@@ -558,10 +563,12 @@ void SharedMergeTreePartsUpdater::run()
             }
             for (auto & [number, entry, czxid, ctime] : *entries)
             {
+                oldest_unapplied_time = ctime;
                 FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
                 storage.cleaner->addTokens(entry.tokens, czxid, ctime);
             }
+            oldest_unapplied_time = 0;
 
             if (entries->size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))
                 break;
@@ -714,6 +721,7 @@ void SharedMergeTreePartsUpdater::change(
         position = last_entry.number;
         last_applied_id = std::move(last_entry.id);
     }
+    last_update_time = time(nullptr);
 
     {
         std::lock_guard lock(state_mutex);
@@ -837,7 +845,7 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::getSnapshot()
     res.position = position;
     res.parts.reserve(parts.size());
     for (const auto & [info, part] : parts)
-        res.parts.push_back({info, part->record, part->part});
+        res.parts.push_back({info, part->record, part->part, part->part ? nullptr : part->error});
     return res;
 }
 
@@ -1149,6 +1157,18 @@ void SharedMergeTreePartsUpdater::removeLocalPart(const String & uid)
     local_parts.erase(uid);
 }
 
+String SharedMergeTreePartsUpdater::getLastFailure() const
+{
+    std::lock_guard lock(state_mutex);
+    return failures_in_a_row ? getExceptionMessage(failure, /*with_stacktrace=*/ false) : "";
+}
+
+size_t SharedMergeTreePartsUpdater::getUnresolvedCount() const
+{
+    std::lock_guard lock(state_mutex);
+    return unresolved.size() + resolving_commits;
+}
+
 void SharedMergeTreePartsUpdater::addUnresolved(Unresolved commit)
 {
     if (keepUnresolved(commit))
@@ -1213,6 +1233,7 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
             return;
         current = joined;
         commits.swap(unresolved);
+        resolving_commits = commits.size();
     }
 
     const Stopwatch watch;
@@ -1220,6 +1241,10 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
     bool has_failed = false;
     for (auto & commit : commits)
     {
+        SCOPE_EXIT({
+            std::lock_guard lock(state_mutex);
+            --resolving_commits;
+        });
         if (!current->keeper->expired() && may_go_on()
             && current->epoch.epoch == commit.attempt->getJoined().epoch.epoch)
         {

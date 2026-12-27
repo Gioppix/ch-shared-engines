@@ -148,6 +148,46 @@ public:
 
     const TableZnodeInfo & getZooKeeperInfo() const { return zookeeper_info; }
 
+    /// For `system.shared_merge_tree_epochs`.
+    struct EpochsStatus
+    {
+        SharedMergeTreeKeeper::ReplicaStatuses replicas;
+        /// The epoch of this server.
+        String local_epoch;
+        /// The commits of this server whose outcome is unknown.
+        size_t unresolved = 0;
+        /// Nothing if the epoch was closed in the meantime.
+        std::optional<Int64> log_head;
+        /// Why there is nothing from Keeper. Then the only replica is the one of this server, without its state.
+        String exception;
+    };
+    EpochsStatus getEpochsStatus() const;
+
+    /// For `system.virtual_parts`.
+    using PartsSnapshot = SharedMergeTreePartsUpdater::Snapshot;
+    /// The parts at the position of this server. Needs no request.
+    PartsSnapshot getPartsSnapshot() const { return updater->getSnapshot(); }
+
+    /// For `system.asynchronous_metrics`.
+    size_t getUnopenedPartsCount() const { return updater->getUnopenedCount(); }
+    size_t getUnresolvedAttemptsCount() const { return updater->getUnresolvedCount(); }
+
+    struct RunningJobs
+    {
+        struct RunningJob
+        {
+            String partition_id;
+            SharedMergeTree::Job job;
+            /// Empty if the replica has just left the table.
+            String replica;
+        };
+        VectorWithMemoryTracking<RunningJob> jobs;
+        /// Why the jobs are not known.
+        String exception;
+    };
+    /// The merges and mutations of all replicas in these partitions.
+    RunningJobs getRunningJobs(const Strings & partition_ids) const;
+
     /// For `SYSTEM DROP REPLICA`. The first one does not wait and changes nothing. It returns nothing if there is no such replica.
     std::optional<SharedMergeTreeSession::MemberObservation> observeReplica(const String & replica, const QueryStatusPtr & query_status) const;
     /// Returns false if the replica has disappeared since then.
