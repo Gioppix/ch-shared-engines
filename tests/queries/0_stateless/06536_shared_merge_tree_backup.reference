@@ -16,6 +16,12 @@ m4	4	[1,2,4,6]
 r1	4	[2,4,6,8]
 -- after the backup nothing holds them any more
 merge: 0, drop: 0
+-- the table is detached while its parts are copied
+epochs: 2
+epochs: 2
+BACKUP_CREATED
+RESTORED
+m5	4	[2,4,6,8]
 -- the definition does not lead back to the living table
 BACKUP_CREATED
 RESTORED

@@ -1005,8 +1005,18 @@ bool SharedMergeTreePartsUpdater::isAnyPartInUse() const
         auto lock = storage.lockParts();
     }
 
+    /// The parts of a backup need not be open, and the storage does not know those that were opened after their removal.
+    {
+        std::lock_guard apply_lock(apply_mutex);
+        for (const auto & entry : removed_parts_in_use)
+            if (std::ranges::any_of(entry.tracked_parts, [](const auto & part) { return !part.expired(); }))
+                return true;
+    }
+
     auto lock = storage.readLockParts();
     std::lock_guard opening_lock(opening_mutex);
+    if (std::ranges::any_of(parts, [](const auto & part) { return part.second->is_held && part.second.use_count() > 1; }))
+        return true;
     return std::ranges::any_of(storage.data_parts_by_info, [&](const auto & part)
     {
         const auto it = parts.find(part->info);

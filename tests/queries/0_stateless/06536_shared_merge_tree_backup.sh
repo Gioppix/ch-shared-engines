@@ -17,6 +17,7 @@ path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
 function clean_up()
 {
     $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_backup_pause_before_open"
+    $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT backup_pause_before_writing_file"
 }
 trap clean_up EXIT
 
@@ -48,7 +49,7 @@ for i in 1 2; do
         SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
             old_parts_lifetime = 0, shared_merge_tree_dropped_parts_lifetime = 0"
 done
-for i in 1 2 3 4; do
+for i in 1 2 3 4 5; do
     sql "CREATE TABLE m$i (k UInt64, PROJECTION p (SELECT sum(k))) ENGINE = MergeTree PARTITION BY k % 2 ORDER BY k"
 done
 
@@ -106,6 +107,26 @@ echo "-- after the backup nothing holds them any more"
 end=$((SECONDS + 120))
 while [[ $(has_entry "$merge")$(has_entry "$drop") != 00 ]] && ((SECONDS < end)); do sleep 0.2; done
 echo "merge: $(has_entry "$merge"), drop: $(has_entry "$drop")"
+
+echo "-- the table is detached while its parts are copied"
+function epochs()
+{
+    sql "SELECT count() FROM system.zookeeper WHERE path = '$path/epochs'"
+}
+sql "SYSTEM ENABLE FAILPOINT backup_pause_before_writing_file"
+sql "BACKUP TABLE r1 TO $(backup detached)" > "$CLICKHOUSE_TMP/$CLICKHOUSE_TEST_UNIQUE_NAME.log" &
+sql "SYSTEM WAIT FAILPOINT backup_pause_before_writing_file PAUSE"
+echo "epochs: $(epochs)"
+sql "DETACH TABLE r1"
+# Without it the other replica could delete the objects.
+echo "epochs: $(epochs)"
+sql "SYSTEM NOTIFY FAILPOINT backup_pause_before_writing_file"
+wait
+status < "$CLICKHOUSE_TMP/$CLICKHOUSE_TEST_UNIQUE_NAME.log"
+rm "$CLICKHOUSE_TMP/$CLICKHOUSE_TEST_UNIQUE_NAME.log"
+sql "ATTACH TABLE r1"
+sql "RESTORE TABLE r1 AS m5 FROM $(backup detached) SETTINGS allow_different_table_def = 1" | status
+rows m5
 
 echo "-- the definition does not lead back to the living table"
 sql "CREATE TABLE d UUID '$(sql "SELECT generateUUIDv4()")' (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3_cache'"
