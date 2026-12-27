@@ -181,7 +181,7 @@ echo "-- a statement finds a delta with another entry than its own"
 sql "ALTER TABLE old_1 DROP PARTITION 2"
 position=$(get_position old)
 write_other_delta old "$position"
-expect TABLE_IS_READ_ONLY "The change was committed with the log entry $((position + 1)), but the object storage does not have this entry yet" "ALTER TABLE old_1 DROP PARTITION 3"
+expect UNKNOWN_STATUS_OF_TRANSACTION "The change was committed with the log entry $((position + 1)), but the object storage does not have this entry yet" "ALTER TABLE old_1 DROP PARTITION 3"
 sql "SELECT zookeeper_exception LIKE '%The log entry $((position + 1)) in Keeper is not the one in the object storage%'
     FROM system.replicas WHERE database = currentDatabase() AND table = 'old_1'"
 [[ $(get_position old) == "$position" ]] || echo "the position has moved"
@@ -199,14 +199,17 @@ sql "OPTIMIZE TABLE c_1 PARTITION 1 SETTINGS optimize_throw_if_noop = 1"
 # The object storage has the merge now, so its inputs could go.
 sql "ALTER TABLE c_1 DROP PARTITION 2"
 close_generation c
+data=$(get_directory c | sed 's|/recovery/|/*/|')
+count_data="SELECT count() FROM s3('$data/**', 'clickhouse', 'clickhouse', 'One') WHERE _path NOT LIKE '%/recovery/%'"
+before=$(sql "$count_data")
 sql "SYSTEM START CLEANUP c_1"
 wait_for "SELECT count() FROM system.zookeeper WHERE path = '$root/c' AND name = 'replaced'"
-sql "SELECT count() FROM system.zookeeper WHERE path = '$root/c/retired'"
-# The audit finds the objects of the retired parts, too.
+wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'c_1'"
+[[ $(sql "$count_data") == "$before" && "$before" -ge 4 ]] || echo "unexpected number of objects, before that it was $before"
 
 echo "-- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop"
 close_generation t
-expect TABLE_IS_READ_ONLY "was recovered in another Keeper" "ALTER TABLE t_1 DROP PARTITION 5"
+expect UNKNOWN_STATUS_OF_TRANSACTION "was recovered in another Keeper" "ALTER TABLE t_1 DROP PARTITION 5"
 sql "SELECT value FROM system.zookeeper WHERE path = '$root/t' AND name = 'replaced'"
 wait_for "SELECT countIf(is_readonly AND zookeeper_exception LIKE '%recovered in another Keeper%') = 2
     FROM system.replicas WHERE database = currentDatabase() AND table LIKE 't\_%'"
