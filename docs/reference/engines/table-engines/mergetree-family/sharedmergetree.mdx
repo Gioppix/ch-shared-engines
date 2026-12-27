@@ -178,6 +178,8 @@ BACKUP TABLE events TO S3('https://my-bucket.s3.amazonaws.com/backups/events', '
 - **A `BACKUP` waits for mutations.** A backup does not contain them, so after a `RESTORE` the rows of a `DELETE` that is still running would be back. If the mutation is not done after `shared_merge_tree_backup_mutations_timeout` (a setting of the table, 10 minutes by default), the `BACKUP` fails with its name. So a table has no new backup while such a mutation runs, and with `BACKUP DATABASE` one table makes the whole statement fail.
 - If the table is altered at the same moment, the `BACKUP` can fail with `INCONSISTENT_METADATA_FOR_BACKUP`. Repeat it.
 - During the `BACKUP`, inserts and merges go on. The objects of merged parts stay until they are copied.
+- After a `MODIFY TTL` with `materialize_ttl_after_modify = 0`, run `ALTER TABLE ... MATERIALIZE TTL` before a `BACKUP` that you want to restore into a table of another engine. Otherwise that table can delete rows by the old TTL.
+- If a `BACKUP` names several replicas of one table, it has to name the same partitions for each of them.
 - The backup does not contain detached parts.
 
 ## How long removed data stays {#how-long-removed-data-stays}

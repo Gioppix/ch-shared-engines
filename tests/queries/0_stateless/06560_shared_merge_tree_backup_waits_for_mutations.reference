@@ -6,7 +6,7 @@ MATERIALIZE COLUMN m: has not reached the part (CANNOT_BACKUP_TABLE)
 MODIFY COLUMN v UInt64: has not reached the part (CANNOT_BACKUP_TABLE)
 RENAME COLUMN v TO w: has not reached the part (CANNOT_BACKUP_TABLE)
 MATERIALIZE INDEX i: BACKUP_CREATED
-MATERIALIZE TTL: BACKUP_CREATED
+MATERIALIZE TTL: has not reached the part (CANNOT_BACKUP_TABLE)
 MATERIALIZE INDEX i, DELETE WHERE k = 1: has not reached the part (CANNOT_BACKUP_TABLE)
 -- the mutation concerns only the other partition
 BACKUP_CREATED

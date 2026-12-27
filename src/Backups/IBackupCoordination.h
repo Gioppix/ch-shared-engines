@@ -87,6 +87,8 @@ public:
         /// The version of the schema at this position.
         Int32 metadata_version = 0;
         String data_path_in_backup;
+        /// The sorted ids of the partitions to back up, separated by commas. Empty if it is the whole table.
+        String partitions;
     };
 
     /// Every replica of a `SharedMergeTree` table can read all parts, so only one of them writes the data, from one position of its

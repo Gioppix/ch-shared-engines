@@ -13,8 +13,11 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
+
+#include <fmt/ranges.h>
 
 
 /// `BACKUP` of `SharedMergeTree`, see section 7 of the design.
@@ -78,13 +81,14 @@ private:
 };
 
 /// Whether the rows of a backup are right without this mutation. RESTORE ignores mutations, so every other one has to be behind all parts:
-/// the client was told that it is accepted. A command that nobody has thought of here counts as one that changes rows.
+/// the client was told that it is accepted. A command that nobody has thought of here counts as one that changes rows. `MATERIALIZE TTL` is
+/// one of them: a part in a backup has the bounds of its TTL, but not for which TTL they are, and `MergeTree` deletes rows by them.
 bool canBeMissing(const MutationCommands & commands)
 {
     return std::ranges::all_of(commands, [](const auto & command)
     {
         return command.type == MutationCommand::MATERIALIZE_INDEX || command.type == MutationCommand::MATERIALIZE_PROJECTION
-            || command.type == MutationCommand::MATERIALIZE_STATISTICS || command.type == MutationCommand::MATERIALIZE_TTL;
+            || command.type == MutationCommand::MATERIALIZE_STATISTICS;
     });
 }
 
@@ -235,7 +239,8 @@ void StorageSharedMergeTree::backupData(
         .replica_name = zookeeper_info.replica_name,
         .position = held_parts.position,
         .metadata_version = metadata_snapshot->metadata_version,
-        .data_path_in_backup = data_path_in_backup});
+        .data_path_in_backup = data_path_in_backup,
+        .partitions = partition_ids ? fmt::format("{}", fmt::join(SetWithMemoryTracking<String>(partition_ids->begin(), partition_ids->end()), ",")) : ""});
 
     /// By now all replicas have added themselves. The collector keeps the storage for longer than its tasks.
     backup_entries_collector.addPostTask([this, held = std::move(held_parts), coordination, check_cancelled, &backup_entries_collector]() mutable
@@ -295,6 +300,14 @@ bool StorageSharedMergeTree::isWriterOfBackup(const std::vector<IBackupCoordinat
         if (std::ranges::none_of(replicas, [&](const auto & replica) { return replica.data_path_in_backup == data_path; }))
             throw Exception(ErrorCodes::INCONSISTENT_METADATA_FOR_BACKUP,
                 "The table {} does not exist yet on a host that takes part in the BACKUP. Repeat the BACKUP", getStorageID().getNameForLogs());
+
+    /// The writer has only the parts of its own partitions, so the others would lack rows, and nobody would notice it before the RESTORE.
+    for (const auto & replica : replicas)
+        if (replica.partitions != replicas.front().partitions)
+            throw Exception(ErrorCodes::CANNOT_BACKUP_TABLE,
+                "The replicas {} and {} of the table {} are in one BACKUP with different partitions. Name the same partitions for both, or back up "
+                "only one of them, because each replica has all rows", replicas.front().replica_name, replica.replica_name,
+                getStorageID().getNameForLogs());
 
     const auto elected = std::ranges::max_element(replicas, {}, [](const auto & replica) { return std::tie(replica.position, replica.replica_name); });
     if (elected == replicas.end())
