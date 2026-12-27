@@ -67,9 +67,9 @@ function insert_until_refused()
     done
     grep -oE "\([A-Z_]{4,}\)" <<< "$output" | tail -n 1
     grep -oE "Keeper works, but .*" <<< "$output" | head -n 1 | sed -E 's/(\.|: While executing) .*//; s/[0-9]+ entries/N entries/; s/entry [0-9]+ of [0-9]+/entry N of N/'
-    # If it was the replica itself that did not advance.
+    # If it was the replica itself that did not advance: it is so far behind that it joins again.
     sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
-    sql "SYSTEM SYNC REPLICA $table"
+    wait_for "SELECT count() = $i - 1 FROM $table"
     sql "SELECT count() = $i - 1, count() BETWEEN 3 AND 7 FROM $table"
 }
 
