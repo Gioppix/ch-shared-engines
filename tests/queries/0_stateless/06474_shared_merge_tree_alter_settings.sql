@@ -7,9 +7,9 @@
 SET insert_keeper_fault_injection_probability = 0, async_insert = 0, select_sequential_consistency = 1;
 
 CREATE TABLE r1 (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '1') ORDER BY k
-SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = 1000000000, min_rows_for_wide_part = 0, old_parts_lifetime = 50;
+SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = 1000000000, min_rows_for_wide_part = 0, old_parts_lifetime = 50, index_granularity = 8192;
 CREATE TABLE r2 (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '2') ORDER BY k
-SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = 1000000000, min_rows_for_wide_part = 0, old_parts_lifetime = 50;
+SETTINGS storage_policy = 's3_cache', min_bytes_for_wide_part = 1000000000, min_rows_for_wide_part = 0, old_parts_lifetime = 50, index_granularity = 8192;
 
 CREATE VIEW definitions AS
 SELECT name, extract(engine_full, 'min_bytes_for_wide_part = ([^,]*)') AS wide, extract(engine_full, 'old_parts_lifetime = ([^,]*)') AS lifetime, comment,
@@ -37,7 +37,7 @@ DETACH TABLE r1;
 ATTACH TABLE r1;
 SELECT * FROM definitions ORDER BY name;
 SELECT count(), sum(k) FROM r1;
-CREATE TABLE r3 (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '3') ORDER BY k SETTINGS storage_policy = 's3_cache';
+CREATE TABLE r3 (k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '3') ORDER BY k SETTINGS storage_policy = 's3_cache', index_granularity = 8192;
 SELECT count(), sum(k) FROM r3;
 
 SELECT '-- what CREATE refuses is refused here too, and nothing changes';
