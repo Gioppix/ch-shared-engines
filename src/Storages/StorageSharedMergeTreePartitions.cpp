@@ -1,10 +1,19 @@
 #include <Storages/StorageSharedMergeTree.h>
 
+#include <Backups/BackupPathUtils.h>
+#include <Backups/IBackup.h>
+#include <Backups/IRestoreCoordination.h>
+#include <Backups/RestorerFromBackup.h>
 #include <Core/Settings.h>
+#include <DataTypes/IDataType.h>
+#include <Disks/SingleDiskVolume.h>
+#include <IO/copyData.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
+#include <Parsers/ASTCreateQuery.h>
+#include <Parsers/ASTFunction.h>
 #include <Parsers/ASTPartition.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskBase.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -22,6 +31,7 @@
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
+#include <Common/quoteString.h>
 #include <Common/scope_guard_safe.h>
 #include <Common/setThreadName.h>
 #include <base/scope_guard.h>
@@ -35,6 +45,7 @@ namespace ErrorCodes
     extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
     extern const int BAD_DATA_PART_NAME;
+    extern const int CANNOT_RESTORE_TABLE;
     extern const int LIMIT_EXCEEDED;
     extern const int NO_SUCH_DATA_PART;
     extern const int SUPPORT_IS_DISABLED;
@@ -790,6 +801,253 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
         LOG_WARNING(log, "The parts of the partition {} were copied from another engine without their projections, so they are not merged "
             "with new parts until the projections are built. For that, set `materialize_projections_on_merge` = 1 and run "
             "OPTIMIZE TABLE {} PARTITION ID '{}' FINAL before the next insert", partition_id, getStorageID().getFullTableName(), partition_id);
+}
+
+StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::uploadPartFromBackup(
+    const JoinedPtr & joined, const IBackup & backup, const String & path_in_backup, const MergeTreePartInfo & info,
+    const StorageMetadataPtr & metadata_snapshot, const PartitionStatement & statement, const ContextPtr & query_context)
+{
+    const auto directory = "tmp_restore_" + getRandomASCIIString(32);
+    const auto path = std::filesystem::path(relative_data_path) / directory;
+    CopiedPart result;
+    auto & [attempt, part] = result.new_part;
+    attempt = startPart(joined, 'c', directory);
+
+    overlay_disk->createDirectories(path);
+    NameSet projections;
+    for (const auto & name : backup.listFiles(path_in_backup, /*recursive=*/ true))
+    {
+        statement.checkCancelled();
+        /// The version in the record is the one that counts, and transactions are not supported.
+        if (name.ends_with(VersionMetadata::TXN_VERSION_METADATA_FILE_NAME) || name.ends_with(VersionMetadata::TMP_TXN_VERSION_METADATA_FILE_NAME)
+            || name.ends_with(IMergeTreeDataPart::METADATA_VERSION_FILE_NAME))
+            continue;
+        if (const auto end = name.rfind('/'); end != String::npos && projections.insert(name.substr(0, end)).second)
+            overlay_disk->createDirectories(path / name.substr(0, end));
+
+        const auto file_in_backup = joinBackupPath(path_in_backup, name);
+        if (SharedMergeTreePartDirectories::getMaxInlineBytes(name) > 1)
+        {
+            /// It belongs into the manifest. A copy inside the object storage would be one more object to read whenever the part is opened.
+            const auto in = backup.readFile(file_in_backup);
+            const auto out = overlay_disk->writeFile(path / name, DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Rewrite, query_context->getWriteSettings());
+            copyData(*in, *out);
+            out->finalize();
+        }
+        else
+            backup.copyFileToDisk(file_in_backup, overlay_disk, path / name, WriteMode::Rewrite, /*sync=*/ false);
+    }
+    /// The part gets a new block number, so the stored ones do not count any more.
+    IMergeTreeDataPart::writeInvalidatedSystemColumnsFile(
+        *overlay_disk, path, IMergeTreeDataPart::getSystemColumnsToInvalidate(info), query_context->getWriteSettings());
+
+    const auto volume = std::make_shared<SingleDiskVolume>("volume_" + directory, overlay_disk, 0);
+    part = getDataPartBuilder(info.getPartNameAndCheckFormat(format_version), volume, directory, getReadSettings(), PartDirIntent::OpenExisting)
+        .withPartInfo(info)
+        .withPartFormatFromDisk()
+        .build();
+    part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
+
+    /// The definition in a backup need not fit its parts: other engines read it first and collect the parts later. A column that the
+    /// table does not have was dropped or renamed, and the next merge would remove its values for good. With another type, each query
+    /// would convert the values, which can fail or change them.
+    for (const auto & column : part->getColumns())
+    {
+        if (metadata_snapshot->virtuals.tryGet(column.name, VirtualsKind::Persistent, VirtualsMaterializationPlace::Reader))
+            continue;
+        const auto expected = metadata_snapshot->getColumns().tryGetPhysical(column.name);
+        if (!expected)
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+                "The part {} of the backup has the column {}, which the table {} does not have",
+                path_in_backup, backQuoteIfNeed(column.name), getStorageID().getNameForLogs());
+        if (!expected->type->equals(*column.type))
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+                "The column {} has the type {} in the part {} of the backup, and the type {} in the table {}",
+                backQuoteIfNeed(column.name), column.type->getName(), path_in_backup, expected->type->getName(), getStorageID().getNameForLogs());
+    }
+
+    part->setMetadataVersion(metadata_snapshot->getMetadataVersion());
+    part->modification_time = time(nullptr);
+    part->version->loadAndUpdateMetadata();
+    result.record = attempt->makeRecord(*part, /*is_copy=*/ true);
+    return result;
+}
+
+/// Shared by the tasks that upload the parts. The last one commits all of them. If one fails, nothing is committed, and the objects of
+/// the others are deleted together with this object.
+class StorageSharedMergeTree::PartsOfRestore : private boost::noncopyable
+{
+public:
+    PartsOfRestore(
+        std::shared_ptr<StorageSharedMergeTree> storage_, BackupPtr backup_, ContextPtr context_, JoinedPtr joined_,
+        StorageMetadataPtr metadata_snapshot_, bool keep_level_, size_t parts_left_)
+        : storage(std::move(storage_)), backup(std::move(backup_)), context(std::move(context_)), joined(std::move(joined_))
+        , metadata_snapshot(std::move(metadata_snapshot_)), keep_level(keep_level_), statement(*storage, context), parts_left(parts_left_)
+    {
+    }
+
+    ~PartsOfRestore()
+    {
+        for (auto & [_, copy] : uploaded)
+            discard(copy);
+    }
+
+    void upload(const MergeTreePartInfo & info_in_backup, const String & path_in_backup)
+    {
+        const MergeTreePartInfo info(info_in_backup.getPartitionId(), 0, 0, keep_level ? info_in_backup.level : 0);
+        auto copy = storage->uploadPartFromBackup(joined, *backup, path_in_backup, info, metadata_snapshot, statement, context);
+        {
+            std::lock_guard lock(mutex);
+            /// So that the rows keep their order.
+            uploaded.emplace_back(info_in_backup, std::move(copy));
+            if (--parts_left)
+                return;
+        }
+        attach();
+    }
+
+private:
+    void discard(CopiedPart & copy)
+    {
+        PartitionStatement::NewParts new_parts;
+        new_parts.push_back(std::move(copy.new_part));
+        if (new_parts.front().attempt)
+            statement.discard(new_parts);
+    }
+
+    /// All tasks have ended their uploads, so nobody else uses this object.
+    void attach()
+    {
+        std::ranges::sort(uploaded, {}, [](const auto & part) { return std::tie(part.first.getPartitionId(), part.first.min_block); });
+        const size_t total = uploaded.size();
+        for (size_t i = 0; i < total; ++i)
+        {
+            CopiedParts copies;
+            copies.push_back(std::move(uploaded[i].second));
+            SCOPE_EXIT_MEMORY_SAFE({
+                for (auto & copy : copies)
+                    discard(copy);
+            });
+            try
+            {
+                /// Of its own, because it can end with a commit whose outcome is unknown.
+                PartitionStatement commit(*storage, context);
+                commit.run("the RESTORE of a part", [&](const JoinedPtr & current)
+                {
+                    if (!copies.empty() && copies.front().new_part.attempt->getJoined().epoch.epoch != current->epoch.epoch)
+                        throw Exception(ErrorCodes::ABORTED, "This replica had to join the table again, so the uploaded parts cannot be used any more");
+                    return storage->tryReplacePartition(current, uploaded[i].first.getPartitionId(), /*replace=*/ false, copies, commit);
+                });
+            }
+            catch (Exception & e)
+            {
+                e.addMessage("While attaching the parts of the backup to the table {}: {} of {} parts were attached. "
+                    "To repeat the RESTORE, run TRUNCATE TABLE before", storage->getStorageID().getNameForLogs(), i, total);
+                throw;
+            }
+        }
+        LOG_INFO(storage->log, "Restored {} parts from the backup", total);
+    }
+
+    const std::shared_ptr<StorageSharedMergeTree> storage;
+    const BackupPtr backup;
+    const ContextPtr context;
+    const JoinedPtr joined;
+    const StorageMetadataPtr metadata_snapshot;
+    const bool keep_level;
+    PartitionStatement statement;
+
+    std::mutex mutex;
+    VectorWithMemoryTracking<std::pair<MergeTreePartInfo, CopiedPart>> uploaded;
+    size_t parts_left;
+};
+
+bool StorageSharedMergeTree::checkDefinitionFromBackup(const RestorerFromBackup & restorer, const StorageMetadataPtr & metadata_snapshot) const
+{
+    const auto query = restorer.getCreateQueryFromBackup(*this);
+    const auto * definition = query->as<ASTCreateQuery>() ? query->as<ASTCreateQuery>()->storage : nullptr;
+    if (!definition || !definition->engine)
+        throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "The backup has no engine in the definition of {}", getStorageID().getNameForLogs());
+    if (!definition->engine->name.starts_with("Shared"))
+        throwNotImplemented(fmt::format("RESTORE from a backup of {}", definition->engine->name));
+    if (restorer.isTableDefinitionSameAsInBackup(*this))
+        /// The rules of `Graphite` are in the config of the server.
+        return merging_params.mode != MergingParams::Graphite;
+
+    /// The parts are named by the partition key and sorted by the sorting key.
+    const auto check_key = [&](const char * what, const ASTPtr & in_backup, const KeyDescription & expected)
+    {
+        const auto key = KeyDescription::getKeyFromAST(in_backup, metadata_snapshot->getColumns(), metadata_snapshot->virtuals, restorer.getContext());
+        const auto format = [](const KeyDescription & description)
+        {
+            return description.expression_list_ast ? description.expression_list_ast->formatWithSecretsOneLine() : String{};
+        };
+        if (format(key) != format(expected) || key.reverse_flags != expected.reverse_flags)
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "The {} key of the table {} is ({}), but in the backup it is ({})",
+                what, getStorageID().getNameForLogs(), format(expected), format(key));
+    };
+    const auto get = [](const IAST * ast) { return ast ? ast->clone() : nullptr; };
+    check_key("partition", get(definition->partition_by), metadata_snapshot->getPartitionKey());
+    check_key("sorting", get(definition->order_by ? definition->order_by : definition->primary_key), metadata_snapshot->getSortingKey());
+    /// `FINAL` takes a part with a level as merged by the rules of this table.
+    return merging_params.mode == MergingParams::Ordinary;
+}
+
+void StorageSharedMergeTree::restoreDataFromBackup(
+    RestorerFromBackup & restorer, const String & data_path_in_backup, const std::optional<ASTs> & partitions)
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::restoreDataFromBackup");
+    const auto backup = restorer.getBackup();
+    if (!backup->hasFiles(data_path_in_backup))
+        return;
+    if (restorer.getRestoreSettings().restore_broken_parts_as_detached)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{} does not support RESTORE with the setting `restore_broken_parts_as_detached`", getName());
+    /// The other replicas get the parts from the log.
+    if (!restorer.getRestoreCoordination()->acquireInsertingDataIntoReplicatedTable(zookeeper_info.full_path))
+        return;
+
+    const auto context = restorer.getContext();
+    PartitionStatement statement(*this, context);
+    const auto joined = session->getJoined();
+    updater->waitForHead(joined, [&] { statement.checkCancelled(); });
+    if (!updater->getSnapshot().parts.empty())
+    {
+        /// The path was written by hand and belongs to a living table. The rows can be the ones of the backup.
+        if (!restorer.existedBefore(*this))
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+                "The RESTORE has created the table {}, but there is data at its path {} in Keeper already, so this is a replica of another table. "
+                "Restore under another path", getStorageID().getNameForLogs(), zookeeper_info.path);
+        if (!restorer.isNonEmptyTableAllowed())
+            RestorerFromBackup::throwTableIsNotEmpty(getStorageID());
+    }
+
+    const auto metadata_snapshot = getInMemoryMetadataPtr(context, /*bypass_metadata_cache=*/ true);
+    const bool keep_level = checkDefinitionFromBackup(restorer, metadata_snapshot);
+
+    std::optional<std::unordered_set<String>> partition_ids;
+    if (partitions)
+        partition_ids = getPartitionIDsFromQuery(*partitions, context);
+    VectorWithMemoryTracking<std::pair<MergeTreePartInfo, String>> selected;
+    for (const auto & name : backup->listFiles(data_path_in_backup, /*recursive=*/ false))
+    {
+        const auto path = joinBackupPath(data_path_in_backup, name);
+        const auto info = MergeTreePartInfo::tryParsePartName(name, format_version);
+        if (!info || info->isPatch())
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "{} in the backup is not a part that can be restored", path);
+        if (!partition_ids || partition_ids->contains(info->getPartitionId()))
+            selected.emplace_back(*info, path);
+    }
+    if (selected.empty())
+        return;
+
+    const auto parts = std::make_shared<PartsOfRestore>(
+        std::static_pointer_cast<StorageSharedMergeTree>(shared_from_this()), backup, context, joined, metadata_snapshot, keep_level, selected.size());
+    for (const auto & [info, path] : selected)
+        restorer.addDataRestoreTask([parts, info, path, current_component = Coordination::getCurrentComponent()]
+        {
+            const auto task_component_guard = Coordination::setCurrentComponent(current_component);
+            parts->upload(info, path);
+        });
 }
 
 }

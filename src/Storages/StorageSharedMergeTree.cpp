@@ -4,7 +4,6 @@
 #include <Backups/BackupEntryWrappedWith.h>
 #include <Backups/BackupPathUtils.h>
 #include <Backups/BackupSettings.h>
-#include <Backups/RestorerFromBackup.h>
 #include <Core/ServerSettings.h>
 #include <Core/ServerUUID.h>
 #include <Core/Settings.h>
@@ -1143,11 +1142,6 @@ bool StorageSharedMergeTree::isWriterOfBackup(const std::vector<IBackupCoordinat
     return elected->replica_name == zookeeper_info.replica_name;
 }
 
-void StorageSharedMergeTree::restoreDataFromBackup(RestorerFromBackup &, const String &, const std::optional<ASTs> &)
-{
-    throwNotImplemented("RESTORE");
-}
-
 IStorage::DataValidationTasksPtr StorageSharedMergeTree::getCheckTaskList(const CheckTaskFilter & check_task_filter, ContextPtr query_context)
 {
     /// Throws if the table has no parts to show, because that does not mean that they are fine.
@@ -1251,7 +1245,7 @@ void StorageSharedMergeTree::movePartitionToTable(const StoragePtr &, const ASTP
 
 void StorageSharedMergeTree::attachRestoredParts(MutableDataPartsVector &&, const ContextPtr &, const std::optional<ZooKeeperRetriesInfo> &)
 {
-    throwNotImplemented("RESTORE");
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Parts of a backup are attached by `restoreDataFromBackup`");
 }
 
 }

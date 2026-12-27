@@ -29,6 +29,7 @@ namespace DB
 {
 
 class DiskObjectStorage;
+class IBackup;
 using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
 struct ZooKeeperRetriesInfo;
 
@@ -331,6 +332,13 @@ private:
     CopiedPart copyPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const DataPartPtr & source, const MergeTreePartInfo & info, Int32 metadata_version,
         bool keep_calculated_files, const PartitionStatement & statement, const ContextPtr & query_context);
+    /// The parts that one RESTORE uploads.
+    class PartsOfRestore;
+    CopiedPart uploadPartFromBackup(
+        const SharedMergeTreeSession::JoinedPtr & joined, const IBackup & backup, const String & path_in_backup, const MergeTreePartInfo & info,
+        const StorageMetadataPtr & metadata_snapshot, const PartitionStatement & statement, const ContextPtr & query_context);
+    /// Throws if the parts of the backup would not fit this table. Returns whether they keep their level.
+    bool checkDefinitionFromBackup(const RestorerFromBackup & restorer, const StorageMetadataPtr & metadata_snapshot) const;
     /// One commit adds all of these parts and, with `replace`, removes all others of the partition. Keeps `copies` if it returns false.
     bool tryReplacePartition(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool replace, CopiedParts & copies,

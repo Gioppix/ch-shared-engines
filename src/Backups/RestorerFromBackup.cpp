@@ -349,6 +349,11 @@ void RestorerFromBackup::findDatabasesAndTablesInBackup()
         }
     }
     waitFutures();
+
+    /// No host creates a table before all hosts have passed this stage.
+    std::lock_guard lock{mutex};
+    for (auto & [table_name, table_info] : table_infos)
+        table_info.existed_before = DatabaseCatalog::instance().isTableExist(StorageID{table_name.database, table_name.table}, context);
 }
 
 void RestorerFromBackup::logNumberOfDatabasesAndTablesToRestore() const
@@ -1529,6 +1534,22 @@ bool RestorerFromBackup::isTableDefinitionSameAsInBackup(const IStorage & storag
 {
     std::lock_guard lock{mutex};
     return tables_with_same_definition.contains(&storage);
+}
+
+bool RestorerFromBackup::existedBefore(const IStorage & storage) const
+{
+    std::lock_guard lock{mutex};
+    return std::ranges::any_of(table_infos | std::views::values,
+        [&](const auto & table_info) { return table_info.storage.get() == &storage && table_info.existed_before; });
+}
+
+ASTPtr RestorerFromBackup::getCreateQueryFromBackup(const IStorage & storage) const
+{
+    std::lock_guard lock{mutex};
+    for (const auto & table_info : table_infos | std::views::values)
+        if (table_info.storage.get() == &storage)
+            return table_info.create_table_query;
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "The table {} is not restored from this backup", storage.getStorageID().getNameForLogs());
 }
 
 void RestorerFromBackup::insertDataToTables()
