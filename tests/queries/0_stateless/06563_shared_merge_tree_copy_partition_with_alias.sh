@@ -49,6 +49,19 @@ sql "ALTER TABLE alias ADD COLUMN x UInt64 DEFAULT al + 1"
 create alias_type "al UInt8 ALIAS a + 300, x UInt64 DEFAULT al + 1"
 copy alias alias_type
 
+echo "-- the statement that the message names"
+for source in without_default ordinary_without_default; do
+    create "$source" "b UInt64"
+    sql "INSERT INTO $source (p, k, a, b) SELECT 1 + number % 3, number, number, 0 FROM numbers(30)"
+    sql "ALTER TABLE $source ADD COLUMN x UInt64"
+    create "to_$source" "b UInt64, x UInt64 DEFAULT 5"
+    way_out=$(sql "ALTER TABLE to_$source ATTACH PARTITION 1 FROM $source" | grep -oP -m1 'Run ALTER TABLE \.\.\. \K.*(?= there first)')
+    echo "$way_out"
+    sql "ALTER TABLE $source $way_out"
+    copy "$source" "to_$source"
+    sql "SELECT count(), sum(x) FROM to_$source"
+done
+
 echo "-- an index or a projection over an ALIAS column"
 number=0
 for definition in "INDEX i al TYPE minmax GRANULARITY 1" "INDEX i al * 2 TYPE set(0) GRANULARITY 1" "" "PROJECTION i (SELECT k % 2, sum(al) GROUP BY k % 2)"; do
