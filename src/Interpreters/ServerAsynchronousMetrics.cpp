@@ -503,6 +503,7 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
         size_t max_part_count_for_partition = 0;
         size_t max_deleted_objects = 0;
         size_t max_time_since_cleaning = 0;
+        size_t max_log_entries = 0;
 
         size_t number_of_databases = 0;
         for (const auto & [db_name, _] : databases)
@@ -598,6 +599,7 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
                 {
                     calculateMax(max_deleted_objects, table_shared_merge_tree->getObjectsDeletedInLastHour());
                     calculateMax(max_time_since_cleaning, table_shared_merge_tree->getSecondsSinceCleaningIsDue());
+                    calculateMax(max_log_entries, table_shared_merge_tree->getLogLength());
                     calculateMax(max_unopened_parts, table_shared_merge_tree->getUnopenedPartsCount());
                     calculateMax(max_unresolved_attempts, table_shared_merge_tree->getUnresolvedAttemptsCount());
                 }
@@ -670,6 +672,8 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
         new_values["SharedMergeTreeMaxUnresolvedAttempts"] = { max_unresolved_attempts, "Maximum number of commits of this server to a `SharedMergeTree` table whose outcome is not known, because the reply of ClickHouse Keeper was lost, across all such tables. It should go back to zero as soon as ClickHouse Keeper answers." };
 
         new_values["SharedMergeTreeMaxTimeSinceCleaning"] = { max_time_since_cleaning, "Maximum number of seconds that a `SharedMergeTree` table of this server waits already for a round of cleaning that removes all it can. 0 if nothing waits. If it grows, no server cleans the table, or `last_cleaning` of the table in ClickHouse Keeper has an error." };
+
+        new_values["SharedMergeTreeMaxLogEntries"] = { max_log_entries, "Maximum number of entries in the log of a `SharedMergeTree` table in ClickHouse Keeper, across all such tables, when this server has read it for the last time. It reads it only together with new entries, so on a table without writes the value can be old. If it is above 10,000, no replica cleans the table, or one replica holds back the log: see `holds_cleaning` in `system.shared_merge_tree_epochs`. Each new part then costs every replica one more request to the object storage." };
 
         new_values["MaxPartCountForPartition"] = { max_part_count_for_partition, "Maximum number of parts per partition across all partitions of all tables of MergeTree family. Values larger than 300 indicates misconfiguration, overload, or massive data loading." };
 

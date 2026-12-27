@@ -664,6 +664,9 @@ public:
     /// of it is read at the same moment, so it proves nothing.
     ReplicaStatuses readReplicas(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
+    /// Nothing if no round of cleaning has ended yet. If the record is damaged, `error` says so.
+    std::optional<SharedMergeTree::LastCleaning> readLastCleaning(zkutil::ZooKeeper & keeper) const;
+
     /// The number of the last entry of the log. The names of all entries can be a long list, so this looks for it above the
     /// position of the own epoch: no later entry is ever removed as long as that is open. Returns nothing if it was closed.
     std::optional<Int64> findLogHead(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, Int64 position) const;

@@ -28,6 +28,7 @@ namespace DB
 {
 
 class DiskObjectStorage;
+class SharedMergeTreeGarbageReader;
 using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
 struct ZooKeeperRetriesInfo;
 
@@ -173,10 +174,14 @@ public:
         size_t unresolved = 0;
         /// Nothing if the epoch was closed in the meantime.
         std::optional<Int64> log_head;
+        std::optional<SharedMergeTree::LastCleaning> last_cleaning;
         /// Why there is nothing from Keeper. Then the only replica is the one of this server, without its state.
         String exception;
     };
     EpochsStatus getEpochsStatus() const;
+
+    /// For `system.shared_merge_tree_garbage`. Throws if the replica is readonly.
+    std::unique_ptr<SharedMergeTreeGarbageReader> getGarbageReader() const;
 
     /// For `system.virtual_parts`.
     using PartsSnapshot = SharedMergeTreePartsUpdater::Snapshot;
@@ -186,6 +191,7 @@ public:
     /// For `system.asynchronous_metrics`.
     size_t getUnopenedPartsCount() const { return updater->getUnopenedCount(); }
     size_t getUnresolvedAttemptsCount() const { return updater->getUnresolvedCount(); }
+    UInt64 getLogLength() const { return updater->getLogLength(); }
 
     struct RunningJobs
     {
