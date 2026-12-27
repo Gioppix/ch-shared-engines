@@ -18,7 +18,7 @@ cluster = ClickHouseCluster(__file__)
 for replica in (1, 2):
     cluster.add_instance(
         f"node{replica}",
-        main_configs=["configs/storage.xml"],
+        main_configs=["configs/storage.xml", "configs/cluster.xml"],
         macros={"replica": str(replica)},
         with_minio=True,
         with_zookeeper=True,
@@ -79,6 +79,48 @@ def test_server_dies_before_the_commit_of_its_merge():
     assert node1.query(content) == "4\t6\t['all_0_3_2']\n"
     node2.query("SYSTEM SYNC REPLICA t")
     assert node2.query(content) == "4\t6\t['all_0_3_2']\n"
+
+
+def test_backup_of_replicas_at_different_positions():
+    """Both replicas take part in the BACKUP, but one of them has applied less of the log. The backup has the parts of one position:
+    the sources of a merge together with its result would be the same rows twice. The table stays for the audit."""
+    for node in (node1, node2):
+        node.query(
+            "CREATE TABLE b (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/backup/b', '{replica}') "
+            "ORDER BY k SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        )
+    for k in (1, 2):
+        node1.query(f"INSERT INTO b VALUES ({k})")
+    node2.query("SYSTEM SYNC REPLICA b")
+
+    def children(path):
+        return node1.query(f"SELECT name FROM system.zookeeper WHERE path = '{path}' ORDER BY name").split()
+
+    def replicas_in_backup():
+        paths = ["/clickhouse/backups"]
+        for name in ("backup-", "shared_merge_tree_replicas", ""):
+            paths = [f"{path}/{child}" for path in paths for child in children(path) if child.startswith(name)]
+        return [child for path in paths for child in children(path)]
+
+    backup = f"S3('http://minio1:9001/{cluster.minio_bucket}/backups/b', 'minio', 'ClickHouse_Minio_P@ssw0rd')"
+    node2.query("SYSTEM ENABLE FAILPOINT smt_updater_pause")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(node1.query, f"BACKUP TABLE b ON CLUSTER both TO {backup}")
+        end = time.monotonic() + 120
+        while replicas_in_backup() != ["1"]:
+            assert time.monotonic() < end and not running.done()
+            time.sleep(0.1)
+        node1.query("OPTIMIZE TABLE b SETTINGS optimize_throw_if_noop = 1")
+        node1.query("INSERT INTO b VALUES (3)")
+        node2.query("SYSTEM DISABLE FAILPOINT smt_updater_pause")
+        assert "BACKUP_CREATED" in running.result()
+
+    assert node2.contains_in_log("Backing up 2 parts of the table after the log entry")
+    assert not node1.contains_in_log("parts of the table after the log entry")
+    node1.query("CREATE TABLE restored (k UInt64) ENGINE = MergeTree ORDER BY k")
+    node1.query(f"RESTORE TABLE b AS restored FROM {backup} SETTINGS allow_different_table_def = 1")
+    assert node1.query("SELECT count(), sum(k), uniqExact(_part) FROM restored") == "3\t6\t2\n"
+    node1.query("DROP TABLE restored SYNC")
 
 
 def test_replicated_database():
