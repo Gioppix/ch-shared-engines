@@ -109,7 +109,7 @@ for table in full packed packed_without; do
     sql "INSERT INTO $table VALUES (1, 1), (2, 2)"
     # A duplicate of it, and a part without a token.
     sql "INSERT INTO $table VALUES (1, 1), (2, 2)"
-    sql "INSERT INTO $table SETTINGS insert_deduplicate = 0 VALUES (3, 3)"
+    sql "INSERT INTO $table SETTINGS deduplicate_insert = 'disable' VALUES (3, 3)"
     sql "SELECT '$table', count(), sum(k) FROM $table"
 done
 # The log entry of a part with full storage contains the manifest, and the manifest contains the small files. So the token of the
