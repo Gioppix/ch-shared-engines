@@ -1,0 +1,431 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
+
+#include <Disks/DiskObjectStorage/DiskObjectStorage.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
+#include <Storages/StorageSharedMergeTree.h>
+#include <Common/Exception.h>
+#include <Common/FailPoint.h>
+#include <Common/MapWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/logger_useful.h>
+#include <Common/thread_local_rng.h>
+#include <base/scope_guard.h>
+
+#include <algorithm>
+#include <random>
+
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+}
+
+namespace FailPoints
+{
+    extern const char smt_sweep_pause_after_list[];
+    extern const char smt_sweep_pause_before_delete[];
+}
+
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsSeconds shared_merge_tree_orphaned_objects_lifetime;
+    extern const MergeTreeSettingsSeconds shared_merge_tree_sweep_period;
+    extern const MergeTreeSettingsUInt64 shared_merge_tree_max_orphaned_parts_in_sweep;
+}
+
+namespace
+{
+
+/// Then the next round goes on, so that a large table does not hold back the rest of the cleaning.
+constexpr UInt64 max_slice_ms = 10 * 1000;
+constexpr size_t objects_between_checks = 1000;
+constexpr size_t orphans_in_one_step = 100;
+/// After an error, a refused deletion, or while the deletion is held back.
+constexpr Int64 retry_seconds = 3600;
+/// The quiet period: an upload that was given up can arrive so many periods after the last write. A later one has to wait for a write.
+constexpr Int64 idle_periods = 7;
+
+}
+
+struct SharedMergeTreeCleaner::Sweep
+{
+    /// Behind all caches, because a cache lists nothing.
+    ObjectStoragePtr object_storage;
+    String prefix;
+    /// When the sweep began, by the clock of Keeper in seconds.
+    Int64 started = 0;
+    Int64 max_modification_time = 0;
+
+    /// The first step: what is old and was not live when the sweep began. That only chooses what to look at.
+    UInt64 shard = 0;
+    ObjectStorageIteratorPtr iterator;
+    SharedMergeTreeKeeper::UIDs live;
+    SharedMergeTreeKeeper::UIDs candidates;
+    size_t foreign_objects = 0;
+
+    /// The second step: no record names them. But a cleaner can have deleted the objects and then the record since they were listed.
+    bool is_listed = false;
+    VectorWithMemoryTracking<String> unowned;
+    /// The last step: they still have objects. All are counted before the first one goes.
+    VectorWithMemoryTracking<String> orphans;
+    bool is_counted = false;
+    size_t deleted_parts = 0;
+};
+
+Int64 SharedMergeTreeCleaner::getSweepPeriod() const
+{
+    return std::min<Int64>((*storage.getSettings())[MergeTreeSetting::shared_merge_tree_sweep_period].totalSeconds(), max_lifetime_seconds);
+}
+
+std::optional<UInt64> SharedMergeTreeCleaner::getSweepDelayMs() const
+{
+    if (!getSweepPeriod())
+        return {};
+    /// Also if a sweep was running already when somebody has asked for one.
+    if (is_sweep_requested_now)
+        return 0;
+    const UInt64 elapsed_ms = sweep_watch.elapsedMilliseconds();
+    return sweep_wait_ms - std::min(sweep_wait_ms, elapsed_ms);
+}
+
+void SharedMergeTreeCleaner::delaySweep(Int64 seconds)
+{
+    sweep_wait_ms = 1000 * std::max<Int64>(1, seconds);
+    sweep_watch.restart();
+}
+
+bool SharedMergeTreeCleaner::sweep(const JoinedPtr & joined)
+{
+    if (!getSweepPeriod())
+    {
+        current_sweep.reset();
+        return true;
+    }
+    /// The setting can become 0 at any time. Then there is no delay, and nothing to do.
+    if (getSweepDelayMs() != UInt64{0})
+        return true;
+
+    /// If something throws, the next try begins from the start, and not in the next round already.
+    delaySweep(std::min(retry_seconds, getSweepPeriod()));
+    auto sweep = std::exchange(current_sweep, {});
+    if (!findObstacle().empty())
+    {
+        is_sweep_requested_now = false;
+        return true;
+    }
+    if (!sweep)
+    {
+        sweep = beginSweep(joined);
+        if (!sweep)
+            return getSweepDelayMs() != UInt64{0};
+    }
+    auto go_on_later = [&]
+    {
+        sweep_wait_ms = 0;
+        current_sweep = std::move(sweep);
+        return false;
+    };
+
+    const Stopwatch watch;
+    if (!sweep->is_listed)
+    {
+        if (!listCandidates(*joined, *sweep, watch))
+            return go_on_later();
+        FailPointInjection::pauseFailPoint(FailPoints::smt_sweep_pause_after_list);
+        auto found = findOrphans(joined, sweep->candidates, /*were_orphans=*/ false);
+        if (!found)
+            return true;
+        sweep->unowned.assign(found->begin(), found->end());
+        sweep->candidates.clear();
+        sweep->live.clear();
+    }
+    for (; !sweep->unowned.empty(); sweep->unowned.pop_back())
+    {
+        checkStopped();
+        if (watch.elapsedMilliseconds() >= max_slice_ms)
+            return go_on_later();
+        if (!listOldObjects(*joined, *sweep, sweep->unowned.back()).empty())
+            sweep->orphans.push_back(sweep->unowned.back());
+    }
+    if (!sweep->is_counted)
+    {
+        /// Not only the ones above the limit stay: if a defect made parts that are needed look like orphans, each one would be too many.
+        const UInt64 max_orphans = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_orphaned_parts_in_sweep];
+        if (max_orphans && sweep->orphans.size() > max_orphans)
+        {
+            finishSweep(*sweep, fmt::format("The objects of {} parts belong to nobody, which is more than the setting "
+                "`shared_merge_tree_max_orphaned_parts_in_sweep` ({}) allows, so none of them was deleted. One of them is {}",
+                sweep->orphans.size(), max_orphans, sweep->orphans.front()));
+            return true;
+        }
+        sweep->is_counted = true;
+    }
+    if (!sweep->orphans.empty())
+    {
+        const auto lease = takeLease(*joined);
+        if (!lease)
+            return go_on_later();
+        HeldLease held{*lease};
+        SCOPE_EXIT({ giveUpLease(*joined, held.lease); });
+        switch (deleteOrphans(joined, held, *sweep))
+        {
+            case Outcome::Done:
+                break;
+            case Outcome::Stop:
+                return go_on_later();
+            case Outcome::Failed:
+                /// After the delay from above.
+                current_sweep = std::move(sweep);
+                return true;
+        }
+        if (has_lost_writes)
+            return true;
+    }
+    if (sweep->deleted_parts)
+        LOG_INFO(log, "The sweep has deleted the objects of {} parts that belonged to nobody", sweep->deleted_parts);
+    finishSweep(*sweep, {});
+    return true;
+}
+
+std::shared_ptr<SharedMergeTreeCleaner::Sweep> SharedMergeTreeCleaner::beginSweep(const JoinedPtr & joined)
+{
+    checkStopped();
+    /// Only for the clock of Keeper, so that all replicas agree about the time. The list needs no lease.
+    const auto lease = takeLease(*joined);
+    if (!lease)
+    {
+        sweep_wait_ms = 0;
+        return {};
+    }
+    const Int64 now = lease->ctime / 1000;
+    giveUpLease(*joined, *lease);
+
+    const Int64 period = getSweepPeriod();
+    if (!period)
+        return {};
+    const Int64 lifetime = std::min<Int64>(
+        (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_orphaned_objects_lifetime].totalSeconds(), max_lifetime_seconds);
+    const auto times = joined->table->readSweepTimes(*joined->keeper, joined->epoch);
+    /// Then the records that this server knows are not all that can need an object.
+    if (times.has_features)
+    {
+        is_sweep_requested_now = false;
+        delaySweep(period);
+        return {};
+    }
+    /// Another replica can have made the last sweep, and only its result counts.
+    has_sweep_failed = times.has_error;
+    /// A time in the future is damaged, or the clock of Keeper went back. This sweep replaces it.
+    if (times.swept && *times.swept <= now && !is_sweep_requested_now)
+    {
+        std::optional<Int64> wait;
+        if (*times.swept + period > now)
+            wait = *times.swept + period - now;
+        /// An object that arrived at the end of the quiet period has to become old before the last sweep.
+        else if (*times.swept > times.last_change + idle_periods * period + lifetime)
+            wait = period;
+        if (wait)
+        {
+            /// With a random part, so that not all replicas begin at the same time.
+            delaySweep(*wait + std::uniform_int_distribution<Int64>(0, *wait / 10)(thread_local_rng));
+            return {};
+        }
+    }
+
+    auto sweep = std::make_shared<Sweep>();
+    sweep->object_storage = storage.overlay_disk->getObjectStorage();
+    while (auto underlying = sweep->object_storage->getUnderlying())
+        sweep->object_storage = std::move(underlying);
+    sweep->prefix = storage.getObjectPath("");
+    sweep->started = now;
+    sweep->max_modification_time = now - lifetime;
+    for (const auto & part : storage.updater->getSnapshot().parts)
+        sweep->live.insert(part.record->uid);
+    is_sweep_requested_now = false;
+    return sweep;
+}
+
+bool SharedMergeTreeCleaner::isOldObject(const Sweep & sweep, const RelativePathWithMetadata & object)
+{
+    return object.metadata && object.metadata->is_last_modified_known
+        && object.metadata->last_modified.epochTime() <= sweep.max_modification_time;
+}
+
+std::optional<String> SharedMergeTreeCleaner::tryGetUID(const Joined & current, const Sweep & sweep, const String & path)
+{
+    if (!path.starts_with(sweep.prefix))
+        return {};
+    const auto & marker = current.table->getMarker();
+    const auto id = SharedMergeTree::AttemptID::tryParseBlobKey(
+        std::string_view(path).substr(sweep.prefix.size()), marker.incarnation, marker.shards);
+    if (!id)
+        return {};
+    return id->toString();
+}
+
+bool SharedMergeTreeCleaner::listCandidates(const Joined & current, Sweep & sweep, const Stopwatch & watch)
+{
+    const auto & marker = current.table->getMarker();
+    for (; sweep.shard < marker.shards; ++sweep.shard, sweep.iterator.reset())
+    {
+        if (!sweep.iterator)
+        {
+            checkStopped();
+            if (watch.elapsedMilliseconds() >= max_slice_ms)
+                return false;
+            sweep.iterator = sweep.object_storage->iterate(
+                fmt::format("{}{:02x}/{}/", sweep.prefix, sweep.shard, marker.incarnation),
+                /*max_keys=*/ 0, /*with_tags=*/ false, /*start_after=*/ {});
+        }
+        for (size_t i = 1; sweep.iterator->isValid(); sweep.iterator->next(), ++i)
+        {
+            if (i % objects_between_checks == 0)
+            {
+                checkStopped();
+                /// The iterator stays at this object.
+                if (watch.elapsedMilliseconds() >= max_slice_ms)
+                    return false;
+            }
+            const auto object = sweep.iterator->current();
+            const auto uid = tryGetUID(current, sweep, object->relative_path);
+            if (!uid)
+            {
+                if (!sweep.foreign_objects++)
+                    LOG_WARNING(log, "The object {} has a name that no object of this table can have, so it stays", object->relative_path);
+                continue;
+            }
+            /// Whether its other objects are old, too, is checked later.
+            if (isOldObject(sweep, *object) && !sweep.live.contains(*uid))
+                sweep.candidates.insert(*uid);
+        }
+    }
+    sweep.is_listed = true;
+    return true;
+}
+
+StoredObjects SharedMergeTreeCleaner::listOldObjects(const Joined & current, const Sweep & sweep, const String & uid)
+{
+    const auto & marker = current.table->getMarker();
+    auto directory = SharedMergeTree::AttemptID::parse(uid).blobKey(marker.incarnation, marker.shards, 0);
+    directory.pop_back();
+    StoredObjects result;
+    for (auto it = sweep.object_storage->iterate(
+             sweep.prefix + directory, /*max_keys=*/ 0, /*with_tags=*/ false, /*start_after=*/ {});
+         it->isValid(); it->next())
+    {
+        const auto object = it->current();
+        if (tryGetUID(current, sweep, object->relative_path) != uid)
+            continue;
+        if (!isOldObject(sweep, *object))
+            return {};
+        result.emplace_back(object->relative_path);
+    }
+    return result;
+}
+
+std::optional<SharedMergeTreeKeeper::UIDs> SharedMergeTreeCleaner::findOrphans(
+    const JoinedPtr & joined, const SharedMergeTreeKeeper::UIDs & candidates, bool were_orphans)
+{
+    if (candidates.empty())
+        return SharedMergeTreeKeeper::UIDs{};
+
+    auto get_live = [&]
+    {
+        /// Not `waitForHead`: the task that applies the log can be waiting for a thread of the same pool. The parts are read below.
+        storage.updater->applyToHeadInBackground(joined, /*partition_ids=*/ {});
+        checkStopped();
+        SharedMergeTreeKeeper::UIDs live;
+        for (const auto & part : storage.updater->getSnapshot().parts)
+        {
+            /// Nobody can get a uid after it had no owner once.
+            if (were_orphans && candidates.contains(part.record->uid))
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "The part {} is live, but its uid {} belonged to nobody before",
+                    part.info.getPartNameForLogs(), part.record->uid);
+            live.insert(part.record->uid);
+        }
+        return live;
+    };
+    auto found = joined->table->findOrphans(*joined->keeper, joined->epoch, candidates, get_live);
+    if (found.unknown.empty())
+        return std::move(found.uids);
+
+    /// The time of the last sweep stays as it is. So the next sweep is due at once for all other replicas, and they stop, too.
+    has_lost_writes = true;
+    auto message = fmt::format("Keeper knows nothing about the epochs of {} parts that have objects, so it has lost writes. "
+        "This replica deletes nothing of the table any more. One of the parts is {}", found.unknown.size(), *found.unknown.begin());
+    LOG_ERROR(log, "{}", message);
+    rememberError(std::move(message));
+    return {};
+}
+
+SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteOrphans(const JoinedPtr & joined, HeldLease & held, Sweep & sweep)
+{
+    const Stopwatch watch;
+    while (!sweep.orphans.empty())
+    {
+        /// The proof again, now after a list of exactly the objects that go.
+        MapWithMemoryTracking<String, StoredObjects> objects;
+        SharedMergeTreeKeeper::UIDs uids;
+        const size_t count = std::min(orphans_in_one_step, sweep.orphans.size());
+        for (size_t i = sweep.orphans.size() - count; i < sweep.orphans.size(); ++i)
+        {
+            checkStopped();
+            if (!keepLease(*joined, held))
+                return Outcome::Stop;
+            auto listed = listOldObjects(*joined, sweep, sweep.orphans[i]);
+            if (listed.empty())
+                continue;
+            uids.insert(sweep.orphans[i]);
+            objects.emplace(sweep.orphans[i], std::move(listed));
+        }
+        const auto proven = findOrphans(joined, uids, /*were_orphans=*/ true);
+        if (!proven)
+            return Outcome::Done;
+        FailPointInjection::pauseFailPoint(FailPoints::smt_sweep_pause_before_delete);
+
+        for (size_t i = 0; i < count; ++i, sweep.orphans.pop_back())
+        {
+            /// Not before the first one, otherwise slow lists could stop every round before it has deleted anything.
+            if (i && watch.elapsedMilliseconds() >= max_slice_ms)
+                return Outcome::Stop;
+            if (const auto obstacle = findObstacle(); !obstacle.empty())
+            {
+                rememberError(String(obstacle));
+                return Outcome::Failed;
+            }
+            const auto & uid = sweep.orphans.back();
+            /// Its epoch can have been closed between two reads. Then the next sweep finds it again.
+            if (!proven->contains(uid))
+                continue;
+            const auto & to_delete = objects.at(uid);
+            LOG_INFO(log, "Deleting {} objects that belong to nobody. The first one of them is {}", to_delete.size(), to_delete.front().remote_path);
+            const size_t objects_in_one_step = getPace().objects_in_one_step;
+            for (size_t start = 0; start < to_delete.size(); start += objects_in_one_step)
+            {
+                StoredObjects step(to_delete.begin() + start, to_delete.begin() + std::min(start + objects_in_one_step, to_delete.size()));
+                if (const auto outcome = deleteStep(*joined, held, step); outcome != Outcome::Done)
+                    return outcome;
+            }
+            ++sweep.deleted_parts;
+        }
+    }
+    return Outcome::Done;
+}
+
+void SharedMergeTreeCleaner::finishSweep(const Sweep & sweep, String error)
+{
+    if (!error.empty())
+        LOG_ERROR(log, "{}", error);
+    has_sweep_failed = !error.empty();
+    round_sweep = SharedMergeTreeKeeper::Sweep{sweep.started, std::move(error)};
+    delaySweep(getSweepPeriod());
+}
+
+}
