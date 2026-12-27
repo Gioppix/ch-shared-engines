@@ -64,6 +64,10 @@ check_waited alter
 sql "DELETE FROM a WHERE k = 1 SETTINGS lightweight_deletes_sync = 0"
 check_waited mutation
 sql "SELECT count(), sum(a), sum(c), max(d) FROM a"
+# The next `ALTER` waits for the mutation of the one before.
+sql "ALTER TABLE a MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0"
+sql "ALTER TABLE a UPDATE a = a + 1 WHERE 1 SETTINGS mutations_sync = 2"
+sql "ALTER TABLE a MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 
 echo "-- an ALTER is cancelled after its commit, before the object storage has the entry: the column stays"
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
