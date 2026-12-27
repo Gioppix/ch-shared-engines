@@ -254,6 +254,7 @@ public:
 
 protected:
     Chunk generate() override
+    try
     {
         auto component_guard = Coordination::setCurrentComponent("MergeTreeTextIndexSource::generate");
 
@@ -283,6 +284,12 @@ protected:
             return {};
 
         return Chunk(std::move(result_columns), total_rows);
+    }
+    catch (...)
+    {
+        if (current_part)
+            current_part->storage.explainReadError(current_part);
+        throw;
     }
 
 private:
@@ -381,7 +388,7 @@ private:
             }
             else if (column_name == "part_name")
             {
-                auto column = col_with_type.type->createColumnConst(block_size, current_part_name);
+                auto column = col_with_type.type->createColumnConst(block_size, current_part->name);
                 columns[pos]->insertManyFrom(column->getDataColumn(), 0, block_size);
             }
             else if (column_name == "dictionary_compression")
@@ -585,6 +592,7 @@ private:
                 return false;
 
             const auto & part = (*data_parts)[idx];
+            current_part = part;
             if (!loadHeader(*part))
                 continue;
 
@@ -597,7 +605,6 @@ private:
                 initPostingsCursor(*part);
 
             dictionary_buf = std::make_unique<CompressedReadBufferFromFile>(std::move(dict_file));
-            current_part_name = part->name;
             return true;
         }
     }
@@ -647,7 +654,7 @@ private:
     bool read_postings = false;
 
     /// State for current part
-    String current_part_name;
+    MergeTreeData::DataPartPtr current_part;
     std::unique_ptr<CompressedReadBufferFromFile> dictionary_buf;
 
     /// State for KeyCondition-based block filtering

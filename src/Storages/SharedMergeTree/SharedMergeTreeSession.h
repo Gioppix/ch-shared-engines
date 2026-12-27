@@ -86,6 +86,14 @@ public:
     };
     using JoinedPtr = std::shared_ptr<const Joined>;
 
+    /// The epoch under which this server has its parts: as long as it is open, other replicas keep their objects. It can be closed
+    /// already, and it can belong to an earlier session.
+    struct Protector
+    {
+        std::shared_ptr<const SharedMergeTreeKeeper> table;
+        SharedMergeTreeKeeper::JoinedEpoch epoch;
+    };
+
     /// How the storage takes part in joining.
     struct Callbacks
     {
@@ -100,6 +108,8 @@ public:
         /// The epoch goes on in a new session, so the parts are still the right ones. Returns why this is not possible, if Keeper
         /// does not have everything that it has confirmed before.
         std::function<std::optional<String>(const JoinedPtr &)> resume;
+        /// See the setting `shared_merge_tree_max_log_entries`.
+        std::function<UInt64()> get_max_log_entries;
         /// Before a join with a new epoch. Returns which entries of the log are missing although this process knows them.
         std::function<std::optional<String>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &)> find_lost_entries;
         /// `can_read` is false if other replicas do not have to keep the data of this one any more.
@@ -122,6 +132,13 @@ public:
 
     /// Looks at the epoch as soon as possible, without waiting for its watch.
     void schedule();
+
+    /// For a replica that is too far behind the log. Without an open epoch, it holds back nobody. It joins again from the set of parts.
+    /// `was_in_vain` is true if it has not caught up since the last join. Then it waits longer each time. Returns false if the epoch
+    /// can still be open.
+    bool closeLateEpoch(const Joined & current, bool was_in_vain);
+    /// The last join has helped, so the next one does not have to wait.
+    void onLogApplied();
 
     /// The table that `SYSTEM RESTORE REPLICA` has joined.
     struct RestoredTable
@@ -194,6 +211,11 @@ public:
 
     /// The id of a new fence of this epoch. All fences take their numbers from here, so no two of them are the same.
     SharedMergeTree::AttemptID makeFence(const Joined & current);
+
+    /// Called while the exception of a failed read is handled, usually because an object of the part was not found. Returns the
+    /// exception for the client: the object was deleted because the epoch was closed that has to protect it, or it is lost, or nobody
+    /// knows. Without `protector` it is known that the epoch was closed.
+    std::exception_ptr explainMissingObject(const String & part_name, const std::optional<Protector> & protector);
 
     JoinedPtr tryGetJoined() const;
     /// Throws an exception with the reason if the replica is readonly.
@@ -326,6 +348,10 @@ private:
     /// returns the milliseconds until the next one. Returns nothing if the epoch was closed.
     std::optional<UInt64> signLife(zkutil::ZooKeeper & keeper);
     void forgetHeld();
+    /// The parts could not be loaded in the epoch `held`, so it holds back the whole log. This must not go on for ever.
+    void closeUnloadedEpoch(const zkutil::ZooKeeperPtr & keeper);
+    /// The pause after a join that has not helped a replica that is too far behind.
+    std::optional<Obstacle> findPauseBeforeJoin() const;
     /// Returns false if the epoch can still be open.
     bool closeEpoch(const Joined & current);
 
@@ -358,6 +384,11 @@ private:
     bool readonly_ends_by_itself;
     time_t readonly_start_time = 0;
     std::optional<CurrentMetrics::Increment> readonly_metric;
+
+    /// The joins since the replica has caught up with the log for the last time, and the time since the epoch of the last one was
+    /// closed because of the length of the log.
+    size_t joins_in_vain = 0;
+    Stopwatch since_join_in_vain;
 
     /// The number for the next entry that an own epoch writes without a block number. Joining uses 0.
     std::atomic<UInt64> next_fence = 1;

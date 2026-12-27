@@ -171,6 +171,11 @@ public:
 
     void getStatus(ReplicatedTableStatus & res, bool with_zk_fields) override;
     bool isTableReadOnly() const override;
+    /// If an object is missing, the reason depends on the epoch under which this server has the part.
+    void explainReadError(const DataPartPtr & data_part) const override;
+    /// With the present exception. The code is `CORRUPTED_DATA` only if nobody was allowed to delete an object of the part.
+    std::exception_ptr explainMissingObject(const IMergeTreeDataPart & part) const;
+    void reportBrokenPart(DataPartPtr data_part) const override;
     time_t getAbsoluteDelay() const override;
     void getReplicaDelays(time_t & out_absolute_delay, time_t & out_relative_delay) override;
     bool waitForProcessingQueue(UInt64 max_wait_milliseconds, SyncReplicaMode sync_mode, std::unordered_set<String> source_replicas) override;
@@ -342,6 +347,8 @@ private:
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
+    /// With 0, a replica could never have an entry that it has not applied yet.
+    UInt64 getMaxLogEntries() const;
 
     /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`. `tryStartPart` returns nothing if this
     /// server still writes another part to the directory.

@@ -10,6 +10,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMemoryTracker.h>
+#include <Common/CurrentMetrics.h>
 #include <Common/CurrentThread.h>
 #include <Common/DateLUT.h>
 #include <Common/ElapsedTimeProfileEventIncrement.h>
@@ -28,13 +29,22 @@
 #include <Common/scope_guard_safe.h>
 
 #include <algorithm>
+#include <thread>
 
+
+namespace CurrentMetrics
+{
+    extern const Metric DelayedInserts;
+}
 
 namespace ProfileEvents
 {
+    extern const Event DelayedInserts;
+    extern const Event DelayedInsertsMilliseconds;
     extern const Event DuplicatedAsyncInserts;
     extern const Event DuplicatedInsertedBlocks;
     extern const Event DuplicationElapsedMicroseconds;
+    extern const Event RejectedInserts;
     extern const Event SelfDuplicatedAsyncInserts;
 }
 
@@ -53,6 +63,8 @@ namespace ErrorCodes
 
 namespace MergeTreeSetting
 {
+    extern const MergeTreeSettingsUInt64 max_delay_to_insert;
+    extern const MergeTreeSettingsUInt64 min_delay_to_insert_ms;
     extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
 }
 
@@ -149,6 +161,7 @@ void SharedMergeTreeSink::onStart()
     /// Before any row is read.
     waitUntilJoined();
     storage.delayInsertOrThrowIfNeeded(nullptr, context, /*allow_throw=*/ false);
+    delayOrThrowIfLogIsTooLong(/*allow_throw=*/ true);
 }
 
 void SharedMergeTreeSink::onFinish()
@@ -160,7 +173,10 @@ void SharedMergeTreeSink::onFinish()
 void SharedMergeTreeSink::consume(Chunk & chunk)
 {
     if (has_consumed)
+    {
         storage.delayInsertOrThrowIfNeeded(nullptr, context, /*allow_throw=*/ false);
+        delayOrThrowIfLogIsTooLong(/*allow_throw=*/ false);
+    }
     has_consumed = true;
 
     const auto deduplication_info = chunk.getChunkInfos().getSafe<DeduplicationInfo>();
@@ -505,6 +521,60 @@ SharedMergeTreeSession::JoinedPtr SharedMergeTreeSink::tryGetJoined(ZooKeeperRet
         retries.setUserError(Exception(
             ErrorCodes::TABLE_IS_READ_ONLY, "The replica is in readonly mode at the moment: {}", storage.session->getReadonlyReason()));
     return joined;
+}
+
+void SharedMergeTreeSink::delayOrThrowIfLogIsTooLong(bool allow_throw) const
+{
+    const UInt64 max_entries = storage.getMaxLogEntries();
+    if (const auto known_length = storage.updater->tryGetLogLength(); known_length && *known_length <= max_entries)
+        return;
+
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSink::delayOrThrowIfLogIsTooLong");
+    /// Others make the log shorter, and this replica does not notice that before the next entry. Or there are entries that it has not
+    /// read yet.
+    UInt64 length = 0;
+    String reason;
+    auto retries = createRetries("SharedMergeTreeSink::delayOrThrowIfLogIsTooLong");
+    retries.retryLoop([&]
+    {
+        const auto joined = tryGetJoined(retries);
+        if (!joined)
+            return;
+        length = storage.updater->readLogLength(*joined);
+        if (allow_throw && length / 2 >= max_entries)
+        {
+            const auto applied = storage.updater->getPosition();
+            reason = joined->table->explainLongLog(
+                *joined->keeper, joined->epoch, storage.session->getIdentity().replica, applied, storage.updater->getNewestEntry(), max_entries);
+        }
+    });
+    if (length <= max_entries)
+        return;
+
+    if (!reason.empty())
+    {
+        ProfileEvents::increment(ProfileEvents::RejectedInserts);
+        /// Clients repeat an insert after this error.
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+            "The table does not accept inserts at the moment, and nothing was inserted. Keeper works, but the log of the table has {} "
+            "entries, at least twice as many as the setting `shared_merge_tree_max_log_entries` ({}), because {}", length, max_entries, reason);
+    }
+
+    const auto settings = storage.getSettings();
+    const UInt64 max_delay_ms = 1000 * std::max<UInt64>(1, (*settings)[MergeTreeSetting::max_delay_to_insert]);
+    const double excess = static_cast<double>(length - max_entries) / static_cast<double>(max_entries);
+    const UInt64 delay_ms = std::min(
+        max_delay_ms,
+        std::max<UInt64>((*settings)[MergeTreeSetting::min_delay_to_insert_ms], static_cast<UInt64>(static_cast<double>(max_delay_ms) * std::min(1.0, excess))));
+
+    ProfileEvents::increment(ProfileEvents::DelayedInserts);
+    CurrentMetrics::Increment metric_increment(CurrentMetrics::DelayedInserts);
+    LOG_INFO(storage.log, "Delaying an insert by {} ms, because the log of the table has {} entries, more than {}", delay_ms, length, max_entries);
+
+    const Stopwatch watch;
+    while (watch.elapsedMilliseconds() < delay_ms && !isCancelled() && !context->isShutdownCalled())
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min<UInt64>(100, delay_ms)));
+    ProfileEvents::increment(ProfileEvents::DelayedInsertsMilliseconds, watch.elapsedMilliseconds());
 }
 
 SharedMergeTreeSession::JoinedPtr SharedMergeTreeSink::waitUntilJoined() const

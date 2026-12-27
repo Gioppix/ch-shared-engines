@@ -1,0 +1,30 @@
+-- the second replica is slow: it closes its epoch and joins again
+20
+-- it cannot read the parts when it joins: it does not hold back the log, and waits before it tries again
+1
+-- SYSTEM RESTORE REPLICA does not wait for that
+(BAD_ARGUMENTS)
+so there is nothing to restore
+60
+-- a replica is gone: inserts are refused until it is back
+(TABLE_IS_READ_ONLY)
+Keeper works, but the log of the table has N entries, at least twice as many as the setting `shared_merge_tree_max_log_entries` (3), because the replica 2 has applied it only to the entry N of N
+1	1
+1
+-- the replica that inserts does not advance: the log was short when it has read it
+(TABLE_IS_READ_ONLY)
+Keeper works, but the log of the table has N entries, at least twice as many as the setting `shared_merge_tree_max_log_entries` (3), because the replica 1 has applied it only to the entry N of N
+1	1
+1
+-- the same if the replies of its commits are lost, and for a replica that has not inserted for some time
+nothing was inserted. Keeper works, but the log of the table
+nothing was inserted. Keeper works, but the log of the table
+1
+-- nobody is behind, but nothing is cleaned
+(TABLE_IS_READ_ONLY)
+Keeper works, but the log of the table has N entries, at least twice as many as the setting `shared_merge_tree_max_log_entries` (3), because its entries wait for the cleaner, and no round of cleaning has ended yet
+1	1
+-- the state in the object storage is behind
+(TABLE_IS_READ_ONLY)
+Keeper works, but the log of the table has N entries, at least twice as many as the setting `shared_merge_tree_max_log_entries` (3), because the state of the table in the object storage contains it only to the entry N of N, and a recovery without Keeper needs the rest
+1	1
