@@ -297,10 +297,10 @@ void checkAlterOfDerivedData(
     if (new_metadata.hasSortingKey())
     {
         ReadColumns sorted(new_metadata.getColumns());
-        sorted.add(*new_metadata.getSortingKeyAST());
+        sorted.add(*new_metadata.getSortingKey().expression_list_ast);
         ReadColumns primary(new_metadata.getColumns());
         if (new_metadata.hasPrimaryKey())
-            primary.add(*new_metadata.getPrimaryKeyAST());
+            primary.add(*new_metadata.getPrimaryKey().expression_list_ast);
         for (const auto & [name, column] : sorted.get())
             if (!primary.get().contains(name) && changed.hasOtherExpression(column))
                 throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
