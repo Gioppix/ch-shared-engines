@@ -60,6 +60,8 @@
 #include <Storages/System/StorageSystemReplicas.h>
 #include <Storages/System/StorageSystemDatabaseReplicas.h>
 #include <Storages/System/StorageSystemReplicationQueue.h>
+#include <Storages/System/StorageSystemSharedMergeTreeEpochs.h>
+#include <Storages/System/StorageSystemVirtualParts.h>
 #include <Storages/System/StorageSystemDistributionQueue.h>
 #include <Storages/System/StorageSystemServerSettings.h>
 #include <Storages/System/StorageSystemSettings.h>
@@ -3157,6 +3159,64 @@ total_replicas:      1
 zookeeper_exception:
 is_session_expired:  0
 ```
+)DOCS_MD");
+    attach<StorageSystemSharedMergeTreeEpochs>(context, system_database, "shared_merge_tree_epochs", R"DOCS_MD(
+.description
+Contains a row for each replica of the `SharedMergeTree` tables on this server, as ClickHouse Keeper shows it. The replica can be on another server, or its server can be gone.
+
+The objects of merged and dropped parts are kept in the object storage until each replica has applied the log entry that removes them, and no query on it reads them. This table shows which replica is behind, and which one holds back the cleaning.
+
+Each table needs a few requests to ClickHouse Keeper, so use conditions on `database` and `table`. If ClickHouse Keeper does not answer, the query does not fail, and the reason is in `exception`.
+
+.examples
+Find servers that do not come back. Remove such a replica with [`SYSTEM DROP REPLICA`](/reference/statements/system#drop-replica).
+
+```sql
+SELECT database, table, replica_name, last_sign_time, entries_behind, holds_cleaning
+FROM system.shared_merge_tree_epochs
+WHERE state = 'silent' AND last_sign_time < now() - INTERVAL 10 MINUTE;
+```
+
+Find commits whose outcome is not known. Only the server that has sent them knows about them.
+
+```sql
+SELECT hostName(), database, table, unresolved_attempts
+FROM clusterAllReplicas('default', system.shared_merge_tree_epochs)
+WHERE unresolved_attempts > 0;
+```
+
+.see_also
+- [system.replicas](/reference/system-tables/replicas)
+)DOCS_MD");
+    attach<StorageSystemVirtualParts>(context, system_database, "virtual_parts", R"DOCS_MD(
+.description
+Contains the parts of the `SharedMergeTree` tables on this server, and the parts that running merges and mutations of all replicas will add.
+
+A part that another replica has written is known at once, but its metadata has to be read from the object storage before it is in [system.parts](/reference/system-tables/parts). If that fails, for example because the object storage throttles or the part is damaged, only this table shows the part and the reason.
+
+The parts come from the memory of this server. The running merges and mutations need a request to ClickHouse Keeper for each table, so use conditions on `database`, `table` and `partition_id`.
+
+.examples
+Find parts that this server cannot open.
+
+```sql
+SELECT database, table, name, open_exception
+FROM system.virtual_parts
+WHERE NOT is_open AND open_exception != '';
+```
+
+Show what is being merged, and by which replica.
+
+```sql
+SELECT job_replica, job_type, job_create_time, job_result, groupArray(name) AS parts, sum(bytes_on_disk) AS bytes
+FROM system.virtual_parts
+WHERE database = 'default' AND table = 'hits' AND job_type != '' AND name != job_result
+GROUP BY ALL;
+```
+
+.see_also
+- [system.parts](/reference/system-tables/parts)
+- [system.merges](/reference/system-tables/merges)
 )DOCS_MD");
     attach<StorageSystemReplicationQueue>(context, system_database, "replication_queue", R"DOCS_MD(
 .description

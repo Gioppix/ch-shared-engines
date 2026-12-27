@@ -134,6 +134,7 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
 
     GarbageList result;
     const Int64 newest = sequences.back();
+    result.newest_entry = newest;
     /// An entry in use is only read to see that nobody deletes what is still in use. These have a limit of their own, because
     /// a long query can hold the oldest ones, and that must not hold back all the others.
     VectorWithMemoryTracking<Int64> selected;
@@ -175,6 +176,7 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
             if (*garbage.sequence == newest)
             {
                 result.is_newest_garbage = !garbage.parts.empty();
+                result.is_finished = garbage.parts.empty() && sequences.size() == 1 && lists[1].names.empty();
                 continue;
             }
             if (garbage.parts.empty())
@@ -231,7 +233,7 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
     const auto record_path = garbage.sequence ? logPath(*garbage.sequence) : retiredPath(garbage.parts.at(0).uid);
     while (true)
     {
-        CleaningPlan result{.garbage = garbage, .unreferenced = {}, .referenced = {}, .list = {}, .list_version = 0};
+        CleaningPlan result{.garbage = garbage, .unreferenced = {}, .referenced = {}, .list = {}, .list_version = 0, .has_changed_list = false};
         Coordination::Stat stat;
         result.list = parseRecord<Cleaning>(keeper.get(cleaningPath(), &stat));
         result.list_version = stat.version;
@@ -279,6 +281,7 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
         if (code == Error::ZOK)
         {
             result.list_version = dynamic_cast<const Coordination::SetResponse &>(*responses.back()).stat.version;
+            result.has_changed_list = true;
             return result;
         }
         if (code != Error::ZNONODE && code != Error::ZBADVERSION)

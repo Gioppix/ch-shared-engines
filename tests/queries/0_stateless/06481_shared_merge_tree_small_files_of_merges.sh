@@ -31,6 +31,7 @@ function merge()
             SETTINGS storage_policy = 's3_cache', min_rows_for_full_part_storage = 0, min_rows_for_wide_part = 0,
                 max_bytes_to_buffer_for_packed_part = 0, primary_key_lazy_load = 1, columns_and_secondary_indices_sizes_lazy_calculation = 1,
                 prewarm_mark_cache = 0, prewarm_primary_key_cache = 0, use_primary_key_cache = 0,
+                cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000,
                 shared_merge_tree_disable_merges_and_mutations_assignment = 1, $settings"
     done
     sql "INSERT INTO ${table}1 SELECT toString(number), toString(number) FROM numbers(500)"

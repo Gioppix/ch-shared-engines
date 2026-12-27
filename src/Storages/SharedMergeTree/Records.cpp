@@ -9,6 +9,7 @@
 namespace DB::ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+    extern const int CORRUPTED_DATA;
     extern const int UNKNOWN_FORMAT_VERSION;
 }
 
@@ -46,6 +47,11 @@ void checkPath(std::string_view path, int error_code)
     }
 }
 
+}
+
+bool isDamagedRecord(const Exception & e)
+{
+    return e.code() == ErrorCodes::CORRUPTED_DATA || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION;
 }
 
 void checkKeeperPath(std::string_view path)
@@ -202,6 +208,12 @@ template <> struct Codec<Replica>
         checkUUID(r.server);
         checkUUID(r.table_uuid);
         require(r.table_uuid != "00000000000000000000000000000000", "table uuid");
+        io.optionalRow("database replica", r.database_replica, [](auto & row, auto & value) { row(value.path, value.shard, value.replica); });
+        if (r.database_replica)
+        {
+            checkPath(r.database_replica->path, io.userInputError());
+            require(!r.database_replica->shard.empty() && !r.database_replica->replica.empty(), "database replica");
+        }
     }
 };
 
@@ -287,6 +299,8 @@ template <> struct Codec<Mutations>
     {
         io.field("next", r.next);
         require(r.next < 10'000'000'000ULL, "next");
+        io.optional("altered", r.altered);
+        require(!r.altered || *r.altered > 0, "altered");
     }
 };
 
