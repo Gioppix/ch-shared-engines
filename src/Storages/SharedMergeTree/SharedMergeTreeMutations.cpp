@@ -91,7 +91,10 @@ std::optional<Int64> SharedMergeTreeMutations::chooseVersion(const MergeTreePart
         if (!limits.before.by_id.contains(entry->znode_name) || (limits.first_open_update && *limits.first_open_update < version))
             break;
 
-        const bool is_alone = entry->commands.containBarrierCommand();
+        /// The job drops columns and indexes after all other commands, and those read the part as it was. So it would lose an `UPDATE` of a
+        /// column that was cleared before.
+        const bool is_alone = entry->isAlterMutation() || entry->commands.containBarrierCommand()
+            || std::ranges::any_of(entry->commands, &MutationCommand::isDropOrRename);
         if (chosen)
         {
             if (is_alone)
@@ -103,7 +106,7 @@ std::optional<Int64> SharedMergeTreeMutations::chooseVersion(const MergeTreePart
 
         chosen = version;
         ++count;
-        if (is_alone || entry->isAlterMutation() || (limits.max_mutations && count == limits.max_mutations))
+        if (is_alone || (limits.max_mutations && count == limits.max_mutations))
             break;
     }
     return chosen;

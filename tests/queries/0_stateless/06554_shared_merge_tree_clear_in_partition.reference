@@ -18,3 +18,22 @@ BAD_ARGUMENTS
 0
 1	5	25
 2	5	30
+-- UPDATE c = c + 100 WHERE 1
+on the fly	1	5	535	0
+on the fly	2	5	530	0
+done	1	5	535	0
+done	2	5	530	0
+-- UPDATE d = c WHERE c < 100
+on the fly	1	5	35	35
+on the fly	2	5	30	30
+done	1	5	35	35
+done	2	5	30	30
+-- DELETE WHERE c = 7
+on the fly	2	5	30	0
+done	2	5	30	0
+-- MATERIALIZE INDEX i
+1	1
+2	1
+-- an UPDATE of the column is faster
+affected by mutation
+(UPDATE c = 1 WHERE 1)

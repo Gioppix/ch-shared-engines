@@ -321,12 +321,10 @@ Int64 StorageSharedMergeTree::commitMutation(
         }
 
         const auto view = table.readMutations(*joined->keeper);
-        if (schema)
+        if (wait_for_mutations)
         {
             /// The replica knows all mutations of `view` after this. With a newer one, the commit is refused.
             updater->waitForHead(joined, check_cancelled);
-            /// A job of an earlier mutation would run with the new structure, but without the commands of this mutation. It would take
-            /// a renamed column for one that was dropped.
             if (wait_for_mutations())
                 continue;
         }

@@ -300,10 +300,11 @@ private:
     /// The partitions in which the commands can change something. The others of `view` get no block number.
     Strings getPartitionsToMutate(
         const SharedMergeTreeKeeper::MutationsView & view, const MutationCommands & commands, const ContextPtr & query_context) const;
-    /// Waits for the mutations that this replica knows. Returns false if there was nothing to wait for.
+    /// Waits for the mutations that this replica knows, or throws because of them. Returns false if there was nothing to wait for.
     using WaitForMutations = std::function<bool()>;
     /// Commits the mutation and returns the number of its log entry. With `schema`, it is the mutation of an `ALTER`, and the same entry
-    /// changes the structure. `wait_for_mutations` is needed only then: no other mutation may be unfinished at this moment.
+    /// changes the structure. `wait_for_mutations` is for statements that cannot come after every unfinished mutation. It is called when the
+    /// replica knows all that the commit comes after.
     /// With `only_version`, the commit is refused if the structure has another metadata version, otherwise the commands are checked again.
     Int64 commitMutation(
         ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, std::optional<Int32> only_version, const WaitForMutations & wait_for_mutations,

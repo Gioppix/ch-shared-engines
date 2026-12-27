@@ -307,18 +307,18 @@ void StorageSharedMergeTree::alterSchema(
         /// that nothing new has come first.
         const auto deadline = std::chrono::steady_clock::now()
             + std::chrono::milliseconds(query_settings[Setting::lock_acquire_timeout].totalMilliseconds());
+        /// The interpreter has done it too, but with the mutations that this replica knew then. An `UPDATE` that reads a column would never
+        /// end after the column was dropped, for example an `ALIAS`.
+        auto check_mutations = [&]
+        {
+            const auto unfinished = getUnfinishedMutationCommands();
+            for (const auto & command : schema_commands)
+                checkDropOrRenameCommandDoesntAffectInProgressMutations(command, unfinished, query_context);
+            checkAlterDoesntReorderInProgressMutationReads(schema_commands, unfinished, *old_metadata, change.metadata, query_context);
+        };
         if (mutation.commands.empty())
         {
             waitForMutationsBeforeAlter(/*only_of_alters=*/ true, deadline, check_cancelled);
-            /// The interpreter has done it too, but with the mutations that this replica knew then. An `UPDATE` that reads a column would
-            /// never end after the column was dropped, for example an `ALIAS`.
-            auto check_mutations = [&]
-            {
-                const auto unfinished = getUnfinishedMutationCommands();
-                for (const auto & command : schema_commands)
-                    checkDropOrRenameCommandDoesntAffectInProgressMutations(command, unfinished, query_context);
-                checkAlterDoesntReorderInProgressMutationReads(schema_commands, unfinished, *old_metadata, change.metadata, query_context);
-            };
             entry = commitAlter(joined, schema, check_mutations, check_cancelled);
         }
         else
@@ -335,12 +335,20 @@ void StorageSharedMergeTree::alterSchema(
             resolvePartitionIdsOfScopedCommands(mutation.commands, query_context);
             if (is_in_partition)
             {
-                /// It changes values and not the structure, like an `UPDATE`.
-                entry = commitMutation(mutation, /*schema=*/ nullptr, schema.version - 1, /*wait_for_mutations=*/ {}, query_context, check_cancelled);
+                /// It changes values and not the structure, like an `UPDATE`. But an unfinished `UPDATE` of the same column would win if it
+                /// is applied while reading.
+                auto check_earlier = [&]
+                {
+                    check_mutations();
+                    return false;
+                };
+                entry = commitMutation(mutation, /*schema=*/ nullptr, schema.version - 1, check_earlier, query_context, check_cancelled);
             }
             else
             {
                 mutation.alter_version = schema.version;
+                /// A job of an earlier mutation would run with the new structure, but without the commands of this mutation. It would take a
+                /// renamed column for one that was dropped.
                 auto wait_for_mutations = [&] { return waitForMutationsBeforeAlter(/*only_of_alters=*/ false, deadline, check_cancelled); };
                 entry = commitMutation(mutation, &schema, schema.version - 1, wait_for_mutations, query_context, check_cancelled);
             }
