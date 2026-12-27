@@ -1,34 +1,24 @@
--- wide
-MODIFY COLUMN b UInt64, RENAME COLUMN a TO g	1
-1
-MODIFY COLUMN lc String, RENAME COLUMN a TO g	1
-1
-MODIFY COLUMN b UInt64, DROP COLUMN lc, RENAME COLUMN e TO lc	1
-1
-MODIFY COLUMN b UInt64, RENAME COLUMN lc TO s, RENAME COLUMN a TO lc	1
-1
-MODIFY COLUMN b UInt64, DROP COLUMN n.y, RENAME COLUMN n.x TO n.z	1
-1
-RENAME COLUMN n.x TO n.z, DROP COLUMN n.y, MODIFY COLUMN b UInt64	1
-1
-MODIFY COLUMN b UInt64, CLEAR COLUMN n.y, RENAME COLUMN n.x TO n.z	1
-1
-MODIFY COLUMN b UInt64, MODIFY COLUMN lc String, RENAME COLUMN n.x TO n.z, RENAME COLUMN n.y TO n.w	1
-1
-MODIFY COLUMN n.y String, MODIFY COLUMN b UInt64, RENAME COLUMN n.x TO n.z	1
-1
--- packed
-MODIFY COLUMN b UInt64, RENAME COLUMN a TO g	1
-1
-MODIFY COLUMN b UInt64, DROP COLUMN n.y, RENAME COLUMN n.x TO n.z	1
-1
+-- wide, the old type has a file that the new one does not have, and a dropped name is used again
+0	100	200	0	[]	[]	e0
+1	101	201	1	[0]	['v0']	e1
+2	102	202	0	[0,1]	['v0','v1']	e2
+-- shared sizes, one column is dropped
+0	100	200	0	[]	d0	e0
+1	101	201	1	[0]	d1	e1
+2	102	202	0	[0,1]	d2	e2
+-- shared sizes, one column is cleared
+0	100	200	0	[]	[]	d0	e0
+1	101	201	1	[0]	['']	d1	e1
+2	102	202	0	[0,1]	['','']	d2	e2
+-- shared sizes, one column does not have them any more
+0	100	200	0	[]	[]	d0	e0
+1	101	201	1	[0]	[\'v0\']	d1	e1
+2	102	202	0	[0,1]	[\'v0\',\'v1\']	d2	e2
 -- compact
-MODIFY COLUMN b UInt64, RENAME COLUMN a TO g	1
-1
-MODIFY COLUMN b UInt64, DROP COLUMN n.y, RENAME COLUMN n.x TO n.z	1
-1
+0	100	200	0	[]	d0	e0
+1	101	201	1	[0]	d1	e1
+2	102	202	0	[0,1]	d2	e2
 -- replicated
-MODIFY COLUMN b UInt64, RENAME COLUMN a TO g	1
-1
-MODIFY COLUMN b UInt64, DROP COLUMN n.y, RENAME COLUMN n.x TO n.z	1
-1
+0	100	200	0	[]	d0	e0
+1	101	201	1	[0]	d1	e1
+2	102	202	0	[0,1]	d2	e2
