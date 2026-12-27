@@ -17,6 +17,7 @@
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageQueryRunner.h>
 #include <Storages/StorageReplicatedMergeTree.h>
+#include <Storages/StorageSharedMergeTree.h>
 #include <base/defines.h>
 #include <base/scope_guard.h>
 #include <base/sleep.h>
@@ -102,6 +103,13 @@ void ReplicationCommands::restoreReplica()
     getContext()->checkAccess(AccessType::SYSTEM_RESTORE_REPLICA, table_id);
 
     const StoragePtr table_ptr = DatabaseCatalog::instance().getTable(table_id, getContext());
+
+    if (const auto shared = castStorage<StorageSharedMergeTree>(table_ptr, DeferredTable::Load))
+    {
+        getContext()->onQueryExecutionStarted();
+        shared->restoreReplica();
+        return;
+    }
 
     auto * const table_replicated_ptr = castStorage<StorageReplicatedMergeTree>(table_ptr, DeferredTable::Load).get();
 
