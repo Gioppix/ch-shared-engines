@@ -748,12 +748,18 @@ std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
     if (refused.reason == SharedMergeTreeKeeper::Refused::Reason::Metadata)
     {
         insert.reset();
+        const auto refused_version = checked_metadata_version.value_or(record.metadata_version);
         const auto query_status = context->getProcessListElement();
         checked_metadata_version = storage.getMetadataVersionForCommit(joined_ptr, *metadata_snapshot, [&]
         {
             if (query_status)
                 query_status->checkTimeLimit();
         });
+        /// An `ALTER` changes the node together with the log, so by now the version is a higher one. Otherwise somebody else has changed the
+        /// node, and every further try would be refused too.
+        if (*checked_metadata_version == refused_version)
+            throw Coordination::Exception(refused.code,
+                "Keeper has refused it at the path {}, but the log has no newer structure than the version {}", refused.path, refused_version);
         LOG_DEBUG(storage.log, "The table was altered while the part {} was written. It is committed with the metadata version {}",
             part->name, *checked_metadata_version);
         return Refusal::Metadata;
