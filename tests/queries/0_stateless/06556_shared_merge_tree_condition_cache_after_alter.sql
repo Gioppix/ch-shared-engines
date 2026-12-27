@@ -23,3 +23,13 @@ SELECT count() FROM t PREWHERE x = 3;
 ALTER TABLE t MODIFY COLUMN x DEFAULT 4;
 SELECT k FROM t WHERE x = 4 ORDER BY k LIMIT 1;
 SELECT count() FROM t WHERE x = 2;
+
+-- If Keeper has lost an `ALTER`, the next one gets the same metadata version, but only after the table was attached again. So a table that was
+-- attached begins without entries.
+DETACH TABLE t;
+ATTACH TABLE t;
+SYSTEM STOP MERGES t;
+SELECT count() FROM t WHERE x = 2 SETTINGS log_comment = '06556_after_attach';
+SYSTEM FLUSH LOGS query_log;
+SELECT ProfileEvents['QueryConditionCacheHits'] FROM system.query_log
+WHERE event_date >= yesterday() AND current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment = '06556_after_attach';
