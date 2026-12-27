@@ -67,7 +67,19 @@ function insert_until_refused()
     done
     grep -oE "\([A-Z_]{4,}\)" <<< "$output" | tail -n 1
     grep -oE "Keeper works, but .*" <<< "$output" | head -n 1 | sed -E 's/(\.|: While executing) .*//; s/[0-9]+ entries/N entries/; s/entry [0-9]+ of [0-9]+/entry N of N/'
+    # If it was the replica itself that did not advance.
+    sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
+    sql "SYSTEM SYNC REPLICA $table"
     sql "SELECT count() = $i - 1, count() BETWEEN 3 AND 7 FROM $table"
+}
+
+function insert_until_accepted()
+{
+    for _ in {1..300}; do
+        [[ -z $(sql "INSERT INTO $1 VALUES (100)") ]] && break
+        sleep 0.1
+    done
+    sql "SELECT count() FROM $1 WHERE k = 100"
 }
 
 echo "-- the second replica is slow: it closes its epoch and joins again"
@@ -103,11 +115,14 @@ sql "DETACH TABLE gone_2"
 sql "SYSTEM DISABLE FAILPOINT smt_disconnect_like_crash"
 insert_until_refused gone_1
 sql "ATTACH TABLE gone_2"
-for _ in {1..300}; do
-    [[ -z $(sql "INSERT INTO gone_1 VALUES (100)") ]] && break
-    sleep 0.1
-done
-sql "SELECT count() FROM gone_1 WHERE k = 100"
+insert_until_accepted gone_1
+
+echo "-- the replica that inserts does not advance: it has seen a short log, and only its own commits tell it more"
+create stuck 1 3 "cleanup_delay_period = 1"
+sql "SYSTEM SYNC REPLICA stuck_1"
+sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
+insert_until_refused stuck_1
+insert_until_accepted stuck_1
 
 echo "-- nobody is behind, but nothing is cleaned"
 create kept 1 3 "cleanup_delay_period = 100000, max_cleanup_delay_period = 100001"
