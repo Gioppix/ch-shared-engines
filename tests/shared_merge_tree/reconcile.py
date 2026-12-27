@@ -973,10 +973,8 @@ class Audit:
                 self.errors.append(f"missing first state {first} of {inc}")
             if not first and (not table or table["state"] == "on"):
                 self.errors.append(f"missing start of the recovery of {inc}")
-            for name, path in objects.items():
-                if name != first:
-                    # Two servers can turn recovery on at the same time. The state of the slower one never counts.
-                    print(f"pending candidate {path}")
+            # Two servers can turn recovery on at the same time. The state of the slower one never counts, and it stays.
+            for path in objects.values():
                 self.check_first_state(inc, table, path)
 
     def check_first_state(self, inc, table, path):
