@@ -206,12 +206,7 @@ public:
 
     /// Other statements copy their parts again if a commit was lost, but a RESTORE has uploaded them once, which can take hours. So as soon as
     /// it is proven that the commit is not in the log, its step takes the parts back at its beginning, and sends them with other numbers.
-    void takeBack(CopiedParts & copies)
-    {
-        for (size_t i = 0; i < absent_parts.size(); ++i)
-            copies[i].new_part = std::move(absent_parts[i]);
-        absent_parts.clear();
-    }
+    void takeBack(CopiedParts & copies);
 
     /// For a statement from the log of a `Replicated` database. Its last commit also finishes the entry of the database. Otherwise a server
     /// that dies between the two would leave an entry that another replica executes again. Each commit before that checks that this
@@ -1109,6 +1104,13 @@ void StorageSharedMergeTree::PartitionStatement::discardCopies(CopiedParts & cop
     discard(new_parts);
 }
 
+void StorageSharedMergeTree::PartitionStatement::takeBack(CopiedParts & copies)
+{
+    for (size_t i = 0; i < absent_parts.size(); ++i)
+        copies[i].new_part = std::move(absent_parts[i]);
+    absent_parts.clear();
+}
+
 std::optional<Refused> StorageSharedMergeTree::PartitionStatement::sendCopies(
     const SharedMergeTreeSession::Joined & joined, std::unique_ptr<SharedMergeTreeKeeper::Commit> & commit, const LogEntry & entry,
     const SharedMergeTreeKeeper::PartitionViews & views, CopiedParts & copies, Source * source)
@@ -1833,7 +1835,7 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
             throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
                 "{} is the inner table of a view that existed before the RESTORE, and the view was not compared with the one in the backup, so nobody "
                 "knows whether the parts have the same keys. Do not use the setting `allow_different_table_def` for it", getStorageID().getNameForLogs());
-        return {.keep_level = merging_params.mode == MergingParams::Ordinary, .has_same_granularity = true};
+        return {.keep_level = merging_params.mode == MergingParams::Ordinary, .has_same_granularity = true, .calculated_differently = {}};
     }
     const auto * definition = query->as<ASTCreateQuery>() ? query->as<ASTCreateQuery>()->storage : nullptr;
     if (!definition || !definition->engine)
@@ -1849,15 +1851,18 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
                 "The structure of {} was changed by an ALTER since the RESTORE has compared it with the backup. Nothing was restored. Repeat the RESTORE",
                 getStorageID().getNameForLogs());
         /// The rules of `Graphite` are in the config of the server.
-        return {.keep_level = merging_params.mode != MergingParams::Graphite, .keep_calculated_files = true, .has_same_granularity = true, .has_same_types = true};
+        return {
+            .keep_level = merging_params.mode != MergingParams::Graphite, .keep_calculated_files = true, .has_same_granularity = true,
+            .has_same_types = true, .calculated_differently = {}};
     }
 
     const auto get = [](const IAST * ast) { return ast ? ast->clone() : nullptr; };
     const auto & columns = metadata_snapshot->getColumns();
     ColumnsDescription columns_in_backup;
-    if (const auto * list = query->as<ASTCreateQuery>()->columns_list; list && list->columns)
+    const auto * list = query->as<ASTCreateQuery>()->columns_list;
+    if (list && list->columns)
         columns_in_backup = InterpreterCreateQuery::getColumnsDescription(
-            *list->columns, restorer.getContext(), LoadingStrictnessLevel::ATTACH, /*is_restore_from_backup=*/ true);
+            *list, restorer.getContext(), LoadingStrictnessLevel::ATTACH, /*is_restore_from_backup=*/ true);
     /// The names of the types, because `equals` takes two time zones for the same type, but keys and defaults can depend on them.
     for (const auto & column : columns_in_backup.getAllPhysical())
     {
@@ -1916,8 +1921,8 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
         return fmt::format("{}", fmt::join(res, ", "));
     };
     MapWithMemoryTracking<String, ASTPtr> ttls_in_backup;
-    if (const auto * columns = query->as<ASTCreateQuery>()->columns_list; columns && columns->columns)
-        for (const auto & child : columns->columns->children)
+    if (list && list->columns)
+        for (const auto & child : list->columns->children)
             if (const auto * column = child->as<ASTColumnDeclaration>(); column && column->getTTL())
                 ttls_in_backup.emplace(column->name, column->getTTL());
     MapWithMemoryTracking<String, ASTPtr> ttls;
@@ -1944,7 +1949,8 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
         return res;
     };
     DefinitionInBackup result{
-        .keep_level = merging_params.mode == MergingParams::Ordinary, .has_same_granularity = has_same_granularity, .has_same_types = true};
+        .keep_level = merging_params.mode == MergingParams::Ordinary, .has_same_granularity = has_same_granularity, .has_same_types = true,
+        .calculated_differently = {}};
     String different_base;
     for (const auto & column : columns_in_backup)
     {
