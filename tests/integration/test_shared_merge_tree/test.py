@@ -8,9 +8,10 @@ from helpers.cluster import ClickHouseCluster
 # What the tests of this file leave behind, all of them up to this one: dropped tables, and their objects. That is one marker for
 # each dropped table, one object for each part that was written, nothing else. The audit after each test compares these numbers.
 RETAINED = {
-    "test_replicated_database": (1, 3),
-    "test_drop_replica_of_a_database": (6, 12),
-    "test_deletion_is_switched_off": (7, 14),
+    "test_backup_of_replicas_at_different_positions": (1, 5),
+    "test_replicated_database": (2, 8),
+    "test_drop_replica_of_a_database": (7, 17),
+    "test_deletion_is_switched_off": (8, 19),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -83,10 +84,12 @@ def test_server_dies_before_the_commit_of_its_merge():
 
 def test_backup_of_replicas_at_different_positions():
     """Both replicas take part in the BACKUP, but one of them has applied less of the log. The backup has the parts of one position:
-    the sources of a merge together with its result would be the same rows twice. The table stays for the audit."""
+    the sources of a merge together with its result would be the same rows twice."""
+    # The default form of a path, which the audit expects of a dropped table.
+    path = "/clickhouse/tables/0d9c4b7e-6a15-4f3c-8b2d-1e7f5a9c3b20/s1"
     for node in (node1, node2):
         node.query(
-            "CREATE TABLE b (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/backup/b', '{replica}') "
+            f"CREATE TABLE b (k UInt64) ENGINE = SharedMergeTree('{path}', '{{replica}}') "
             "ORDER BY k SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
         )
     for k in (1, 2):
@@ -121,6 +124,12 @@ def test_backup_of_replicas_at_different_positions():
     node1.query(f"RESTORE TABLE b AS restored FROM {backup} SETTINGS allow_different_table_def = 1")
     assert node1.query("SELECT count(), sum(k), uniqExact(_part) FROM restored") == "3\t6\t2\n"
     node1.query("DROP TABLE restored SYNC")
+
+    # The audit knows only the objects of the tables.
+    for item in list(cluster.minio_client.list_objects(cluster.minio_bucket, "backups/", recursive=True)):
+        cluster.minio_client.remove_object(cluster.minio_bucket, item.object_name)
+    for node in (node1, node2):
+        node.query("DROP TABLE b SYNC")
 
 
 def test_replicated_database():
