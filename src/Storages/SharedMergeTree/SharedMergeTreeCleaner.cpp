@@ -59,6 +59,8 @@ constexpr size_t entries_in_one_step = 1000;
 /// So that the time in milliseconds cannot overflow.
 constexpr Int64 max_lifetime_seconds = 100LL * 365 * 24 * 3600;
 constexpr UInt64 minutes_in_window = 60;
+/// Another replica can have released the last reference of a part and then died before it has deleted the part.
+constexpr UInt64 max_referenced_age_ms = 3600 * 1000;
 
 struct Pace
 {
@@ -422,6 +424,12 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
     holding.max_ctime = lease->ctime - 1000 * lifetime;
     holding.max_ctime_of_dropped = lease->ctime - 1000 * std::max(lifetime, dropped_lifetime);
 
+    if (referenced_watch.elapsedMilliseconds() >= max_referenced_age_ms)
+    {
+        holding.referenced.clear();
+        referenced_watch.restart();
+    }
+
     const Stopwatch watch;
     size_t removed_entries = 0;
     size_t removed_parts = 0;
@@ -566,7 +574,12 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeGarbage(const Join
             }))
             return Outcome::Stop;
         if (is_finished)
+        {
+            for (const auto & part : plan->unreferenced)
+                for (const auto & dep : part.deps)
+                    holding.referenced.erase(dep.uid);
             return Outcome::Done;
+        }
         /// Another cleaner has changed the list. The parts are divided again, and to delete an object twice does no harm.
     }
 }

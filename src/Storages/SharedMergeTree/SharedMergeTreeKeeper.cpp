@@ -505,6 +505,12 @@ String SharedMergeTreeKeeper::referencesPath(const String & uid) const
     return joinZooKeeperPath(marker.root, "refs", uid);
 }
 
+String SharedMergeTreeKeeper::referencePath(const String & owner, const String & referrer) const
+{
+    checkComponent(referrer);
+    return joinZooKeeperPath(referencesPath(owner), referrer);
+}
+
 String SharedMergeTreeKeeper::logPath() const
 {
     return joinZooKeeperPath(tablePath(), "log");
@@ -1302,6 +1308,7 @@ SharedMergeTreeKeeper::Commit::Commit(
     , joined(joined_)
     , marker(table.markerPath())
     , incarnation(table.marker.incarnation)
+    , root(table.marker.root)
     , shards(table.marker.shards)
     , epoch_path(table.epochPath(joined.epoch))
     , kind(kind_)
@@ -1856,13 +1863,33 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
         auto path = entry.isDetachedRemoval(part) ? joinZooKeeperPath(table, "detached", part.uid) : joinZooKeeperPath(table, "parts", part.name);
         ops.emplace_back(makeRemoveRequest(path, -1));
     }
+    /// The owners whose objects cannot be deleted before this commit, with the number and the size of their objects. As long as a
+    /// record that uses them is in the table, the cleaner does not look at them, and the reference is there as soon as it is gone.
+    UnorderedMapWithMemoryTracking<std::string_view, std::pair<UInt64, UInt64>> protected_owners;
+    for (const auto & part : entry.removed)
+    {
+        protected_owners.emplace(part.uid, std::pair{part.own_blobs, part.own_bytes});
+        for (const auto & dep : part.deps)
+            protected_owners.emplace(dep.uid, std::pair{dep.own_blobs, dep.own_bytes});
+    }
     const size_t first_output = ops.size();
     auto add = [&](const PartRecord & part, const String & path)
     {
-        if (!part.deps.empty())
-            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "SharedMergeTree commit with references is not supported");
         part.checkOwnKeys(incarnation, shards);
         persistent(ops, path, serializeRecord(part));
+        for (const auto & dep : part.deps)
+        {
+            if (dep.incarnation != incarnation)
+                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "The part {} uses objects of another SharedMergeTree table", part.name);
+            const auto owner = protected_owners.find(dep.uid);
+            if (owner == protected_owners.end() || owner->second != std::pair{dep.own_blobs, dep.own_bytes})
+                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                    "The part {} uses objects of {}, but no part that this commit removes has the same ones", part.name, dep.uid);
+            const auto references = joinZooKeeperPath(root, "refs", dep.uid);
+            ops.emplace_back(makeCreateRequest(references, "", zkutil::CreateMode::Persistent, /*ignore_if_exists=*/ true));
+            persistent(ops, joinZooKeeperPath(references, part.uid),
+                serializeRecord(Reference{incarnation, table, dep.own_blobs, dep.own_bytes, {}}));
+        }
     };
     for (const auto & added : entry.added)
     {

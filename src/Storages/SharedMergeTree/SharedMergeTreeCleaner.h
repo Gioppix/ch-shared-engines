@@ -161,6 +161,8 @@ private:
 
     /// Only for `task`.
     SharedMergeTreeKeeper::Holding holding;
+    /// Since `holding.referenced` was empty.
+    Stopwatch referenced_watch;
 
     /// The objects that this replica has deleted in each minute.
     struct DeletedObjects
