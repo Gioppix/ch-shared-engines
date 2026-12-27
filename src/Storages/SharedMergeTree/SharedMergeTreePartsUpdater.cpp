@@ -815,9 +815,17 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
     catch (...)
     {
         error = std::current_exception();
-        tryLogCurrentException(log, fmt::format("Cannot open the part {}", part->record->name));
-        if (isObjectStorageNotFoundException(error))
-            error = storage.session->explainMissingObject(part->record->name, getProtector());
+        try
+        {
+            tryLogCurrentException(log, fmt::format("Cannot open the part {}", part->record->name));
+            if (isObjectStorageNotFoundException(error))
+                error = storage.session->explainMissingObject(part->record->name, getProtector());
+        }
+        catch (...)
+        {
+            /// For example without memory. The part has to be tried again in any case, and somebody can be waiting for it.
+            error = std::current_exception();
+        }
     }
 
     if (opened && !is_added)

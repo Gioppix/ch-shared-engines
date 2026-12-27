@@ -60,6 +60,7 @@ namespace FailPoints
     extern const char smt_drop_replica_pause_before_removal[];
     extern const char smt_disconnect_like_crash[];
     extern const char smt_epoch_status_fail[];
+    extern const char smt_explain_missing_object_fail[];
     extern const char smt_join_lose_reply[];
     extern const char smt_join_out_of_memory[];
     extern const char smt_join_throw_before_request[];
@@ -217,6 +218,8 @@ std::exception_ptr SharedMergeTreeSession::explainMissingObject(const String & p
 {
     using EpochStatus = SharedMergeTreeKeeper::EpochStatus;
 
+    fiu_do_on(FailPoints::smt_explain_missing_object_fail,
+        { throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while a missing object is explained"); });
     const auto error = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
     auto describe_closed = [&](const String & reason)
     {

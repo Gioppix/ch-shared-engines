@@ -14,6 +14,7 @@ function disable_failpoints()
     $CLICKHOUSE_CLIENT -q "
         SYSTEM DISABLE FAILPOINT smt_select_pause_before_read;
         SYSTEM DISABLE FAILPOINT smt_epoch_status_fail;
+        SYSTEM DISABLE FAILPOINT smt_explain_missing_object_fail;
         SYSTEM DISABLE FAILPOINT smt_session_pause;
     "
 }
@@ -64,10 +65,11 @@ function close_epoch()
 
 for replica in 1 2; do
     # Each part is one object.
-    sql "CREATE TABLE r$replica (p UInt8, k UInt64, v UInt64 STATISTICS(minmax), INDEX i v TYPE minmax) ENGINE = SharedMergeTree('$path', '$replica')
+    sql "CREATE TABLE r$replica (p UInt8, k UInt64, v UInt64 STATISTICS(minmax), s String MATERIALIZED toString(v),
+            INDEX i v TYPE minmax, INDEX t s TYPE text(tokenizer = 'splitByNonAlpha')) ENGINE = SharedMergeTree('$path', '$replica')
         PARTITION BY p ORDER BY k
         SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, index_granularity = 100,
-            min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
+            min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0, min_bytes_for_wide_part = 0"
 done
 # Closes an epoch in the ordinary way, and `close_epoch` copies its record.
 sql "DETACH TABLE r1"
@@ -115,15 +117,29 @@ check "$(query "EXPLAIN indexes = 1 SELECT sum(k) FROM r2 WHERE p = 1 AND v < 50
 check "$(query "SELECT sum(k) FROM r2 WHERE p = 1 AND v < 500" 0 1)" "$open"
 check "$(query "EXPLAIN SELECT sum(k) FROM r2 WHERE p = 1 AND v < 500 AND k != 7" 1)" "$open"
 
+echo "-- the table functions that read files of the parts"
+check "$(query "SELECT sum(k) FROM mergeTreeIndex(currentDatabase(), r2)")" "$open"
+check "$(query "SELECT max(\`v.mark\`) FROM mergeTreeIndex(currentDatabase(), r2, with_marks = true)")" "$open"
+check "$(query "SELECT max(token) FROM mergeTreeTextIndex(currentDatabase(), r2, t)")" "$open"
+check "$(query "SELECT codec_block_counts FROM mergeTreeCodecBlockCounts(currentDatabase(), r2)")" "$open"
+
 echo "-- Keeper does not answer"
 sql "SYSTEM ENABLE FAILPOINT smt_epoch_status_fail"
 check "$(query "SELECT sum(v) FROM r2 WHERE p = 1")" "It is not known whether"
 sql "SYSTEM DISABLE FAILPOINT smt_epoch_status_fail"
 
-echo "-- the part is opened"
+echo "-- the part is opened, and at first even the explanation fails"
+sql "SYSTEM ENABLE FAILPOINT smt_explain_missing_object_fail"
 sql "DETACH TABLE r2"
 sql "ATTACH TABLE r2"
-check "$(query "SELECT sum(v) FROM r2 WHERE p = 1")" "$open"
+query "SELECT sum(v) FROM r2 WHERE p = 1" | grep -oE "Injected failure while a missing object is explained" | head -n 1
+sql "SYSTEM DISABLE FAILPOINT smt_explain_missing_object_fail"
+for _ in {1..300}; do
+    output=$(query "SELECT sum(v) FROM r2 WHERE p = 1")
+    [[ "$output" == *"Injected failure"* ]] || break
+    sleep 0.1
+done
+check "$output" "$open"
 
 echo "-- the part is neither removed nor called broken: with the object, it can be read again"
 restore_object
