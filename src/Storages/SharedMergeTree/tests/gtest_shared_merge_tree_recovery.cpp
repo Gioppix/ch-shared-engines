@@ -360,6 +360,7 @@ public:
         record.storage = "packed";
         record.metadata_end = 8;
         record.index_end = 16;
+        record.metadata_hash = String(32, '0');
         record.own_blobs = 1;
         record.own_bytes = 100;
         record.blobs.emplace_back(AttemptID::parse(uid).blobKey(root_a, 16, 0), 100, "data.packed");
