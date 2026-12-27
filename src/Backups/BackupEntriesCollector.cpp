@@ -899,7 +899,8 @@ void BackupEntriesCollector::makeBackupEntriesForTablesDefs()
         LOG_TRACE(log, "Adding the definition of {} to backup", tableNameWithTypeToString(table_name.database, table_name.table, false));
         checkIsQueryCancelled();
 
-        ASTPtr new_create_query = table_info.create_table_query;
+        /// The storage compares its structure with the original one, see `tryGetCreateTableQuery`.
+        const ASTPtr new_create_query = table_info.create_table_query->clone();
         table_info.replicated_table_zk_path = extractZooKeeperPathFromReplicatedTableDef(new_create_query->as<const ASTCreateQuery &>(), context);
         adjustCreateQueryForBackup(new_create_query, context->getGlobalContext());
         renameDatabaseAndTableNameInCreateQuery(new_create_query, renaming_map, context->getGlobalContext());
