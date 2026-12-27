@@ -1,0 +1,6 @@
+-- a query reads the next entry
+30	435
+-- the position goes on, and it says that the old parts are not removed yet
+-- until they are
+0
+30	435

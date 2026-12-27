@@ -317,11 +317,7 @@ bool StorageSharedMergeTree::findDoneMutations(const SharedMergeTreeSession::Joi
     /// The order is important. A block that is not open any more was either committed, and then its part is in the log, or it will
     /// never exist. And every later block has a higher number than the mutation.
     const auto open_blocks = joined->table->readFirstOpenBlocks(*joined->keeper, Strings(partitions.begin(), partitions.end()));
-    snapshot = updater->applyToHead(joined, partitions, [&]
-    {
-        if (shutdown_called)
-            throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
-    });
+    snapshot = updater->applyToHeadInBackground(joined, partitions);
     const auto versions = getFirstVersions(snapshot);
 
     bool waits_for_block = false;
@@ -382,7 +378,7 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
     SharedMergeTreeMergeTask::Selected res;
     res.table_lock = lockForShare(RWLockImpl::NO_QUERY, (*settings)[MergeTreeSetting::lock_acquire_timeout_for_background_operations]);
 
-    const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled, /*for_mutations=*/ true);
+    const auto candidates = readMergeCandidates(joined, partition_id, check_cancelled, /*in_schedule_pool=*/ true, /*for_mutations=*/ true);
     res.metadata_snapshot = candidates.metadata_snapshot;
     const auto now = SharedMergeTreeMergeHints::getTime();
     for (const auto & listed : candidates.predicate->getPartition(partition_id).jobs)
