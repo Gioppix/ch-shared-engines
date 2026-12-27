@@ -7237,6 +7237,96 @@ void checkKeysIndicesAndProjectionsBuildAsLoaded(const StorageInMemoryMetadata &
         ProjectionDescription::getProjectionFromAST(projection.definition_ast, columns, &metadata.partition_key, context);
 }
 
+/// The parts keep what was calculated from a column: the bounds of the TTL, projections, and indices. If one ALTER drops the column and
+/// creates another one with its name, the new definitions are valid, but what the parts have would count for the new column: the TTL
+/// would delete rows by the values of the old column, and queries would return or skip rows by them.
+void checkUsedColumnsAreNotReplaced(
+    const AlterCommands & commands, const StorageInMemoryMetadata & old_metadata, const StorageInMemoryMetadata & new_metadata, bool share_nested_offsets)
+{
+    const auto & new_columns = new_metadata.columns;
+    NameSet replaced_columns;
+    NameSet dropped_indices;
+    NameSet dropped_projections;
+    for (const auto & command : commands)
+    {
+        if (command.ignore || command.clear || command.partition)
+            continue;
+
+        if (command.type == AlterCommand::DROP_INDEX)
+            dropped_indices.insert(command.index_name);
+        else if (command.type == AlterCommand::DROP_PROJECTION)
+            dropped_projections.insert(command.projection_name);
+        else if (command.type == AlterCommand::DROP_COLUMN)
+        {
+            if (new_columns.has(command.column_name))
+                replaced_columns.insert(command.column_name);
+            if (share_nested_offsets)
+                for (const auto & column : old_metadata.columns.getNested(command.column_name))
+                    if (new_columns.has(column.name))
+                        replaced_columns.insert(column.name);
+        }
+    }
+
+    if (replaced_columns.empty())
+        return;
+
+    auto check = [&](const Names & used_names, const String & user, std::string_view what_works)
+    {
+        for (const auto & name : used_names)
+        {
+            const auto column = new_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, name);
+            const String column_name = column ? column->getNameInStorage() : name;
+            if (replaced_columns.contains(column_name))
+                throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
+                    "Cannot drop the column {} and create another one with the same name in one ALTER, because {} uses it, and the existing "
+                    "parts would keep what was calculated from the old column. {}",
+                    backQuoteIfNeed(column_name), user, what_works);
+        }
+    };
+
+    if (old_metadata.hasAnyTTL())
+    {
+        auto check_ttl = [&](const TTLDescription & ttl, const String & user)
+        {
+            for (const auto * columns : {&ttl.expression_source_columns, &ttl.where_expression_source_columns})
+                check(columns->getNames(), user, "Use another name for the new column");
+        };
+
+        const auto & table_ttl = new_metadata.table_ttl;
+        check_ttl(table_ttl.rows_ttl, "the TTL of the table");
+        for (const auto * ttls : {&table_ttl.rows_where_ttl, &table_ttl.move_ttl, &table_ttl.recompression_ttl, &table_ttl.group_by_ttl})
+            for (const auto & ttl : *ttls)
+                check_ttl(ttl, "the TTL of the table");
+        /// The bounds of the TTL of a column go together with the column.
+        for (const auto & [column_name, ttl] : new_metadata.column_ttls_by_name)
+            if (!replaced_columns.contains(column_name))
+                check_ttl(ttl, fmt::format("the TTL of the column {}", backQuoteIfNeed(column_name)));
+    }
+
+    for (const auto & projection : new_metadata.projections)
+        if (old_metadata.projections.has(projection.name) && !dropped_projections.contains(projection.name))
+            check(projection.required_columns, fmt::format("the projection {}", backQuoteIfNeed(projection.name)),
+                "Drop the projection first, then the column, and create both again");
+
+    for (const auto & index : new_metadata.secondary_indices)
+    {
+        if (!old_metadata.secondary_indices.has(index.name) || dropped_indices.contains(index.name))
+            continue;
+
+        /// The expression reads the source of an ALIAS column, and the definition names the column itself.
+        Names used_names = index.expression->getRequiredColumns();
+        if (auto definition = index.definition_ast->as<ASTIndexDeclaration &>().getExpression())
+        {
+            RequiredSourceColumnsVisitor::Data columns_of_definition;
+            RequiredSourceColumnsVisitor(columns_of_definition).visit(definition);
+            const auto names = columns_of_definition.requiredColumns();
+            used_names.insert(used_names.end(), names.begin(), names.end());
+        }
+        check(used_names, fmt::format("the index {}", backQuoteIfNeed(index.name)),
+            index.isImplicitlyCreated() ? "Use another name for the new column" : "Drop the index first, then the column, and create both again");
+    }
+}
+
 }
 
 void MergeTreeData::checkAlterIsPossible(const AlterCommands & commands, ContextPtr local_context) const
@@ -7636,6 +7726,9 @@ void MergeTreeData::checkAlterEligibility(const AlterCommands & commands, Contex
     if (local_context->getClientInfo().is_shared_catalog_internal && !SharedDatabaseCatalog::isInitialQuery(local_context))
         is_initial_alter = false;
 #endif
+
+    if (is_initial_alter)
+        checkUsedColumnsAreNotReplaced(commands, old_metadata, new_metadata, share_nested_offsets);
 
     /// With the strict setting every build of this ALTER already ran in the mode of loading.
     if (is_initial_alter && (!shouldThrowOnVariantTypeMismatch() || !shouldThrowOnDynamicTypeMismatch()))
