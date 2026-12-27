@@ -47,6 +47,7 @@ namespace FailPoints
     extern const char smt_keep_unknown_outcome[];
     extern const char smt_log_limit_for_small_files_is_three[];
     extern const char smt_position_write_lose_reply[];
+    extern const char smt_remove_parts_pause[];
     extern const char smt_updater_pause[];
     extern const char smt_updater_task_pause[];
 }
@@ -1053,6 +1054,7 @@ void SharedMergeTreePartsUpdater::forgetRemovedParts() noexcept
 {
     try
     {
+        FailPointInjection::pauseFailPoint(FailPoints::smt_remove_parts_pause);
         has_removed_parts = storage.removeUnusedParts();
     }
     catch (...)
