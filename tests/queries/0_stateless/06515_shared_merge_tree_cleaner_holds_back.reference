@@ -1,0 +1,10 @@
+-- nothing is old enough, and the first merge has reached the limit
+young: 2 merges in the log, 0 objects deleted
+many: 1 merges in the log, 3 objects deleted
+-- a replica without these settings deletes the rest
+young: 0 merges in the log, 5 objects deleted
+many: 0 merges in the log, 5 objects deleted
+8	131
+8	131
+8	131
+8	131
