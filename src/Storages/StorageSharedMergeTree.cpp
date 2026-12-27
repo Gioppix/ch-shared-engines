@@ -4,6 +4,7 @@
 #include <Core/ServerSettings.h>
 #include <Core/ServerUUID.h>
 #include <Core/Settings.h>
+#include <Databases/DatabaseReplicatedHelpers.h>
 #include <Databases/IDatabase.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
@@ -218,6 +219,21 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             {
                 const auto database = DatabaseCatalog::instance().tryGetDatabase(getStorageID().database_name);
                 return !database || database->getEngineName() == "Replicated";
+            },
+            .get_database_replica = [this]() -> std::optional<DatabaseReplica>
+            {
+                /// `RENAME DATABASE` changes the catalog before the name in this table, so the name can lead to nothing for a moment.
+                /// The UUID leads to the database as soon as the table is attached, and no database is renamed before that.
+                const auto table_id = getStorageID();
+                auto database = table_id.hasUUID() ? DatabaseCatalog::instance().tryGetByUUID(table_id.uuid).first : nullptr;
+                if (!database)
+                    database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
+                if (database->getEngineName() != "Replicated")
+                    return {};
+                return DatabaseReplica{
+                    .path = getReplicatedDatabaseZooKeeperPath(database),
+                    .shard = getReplicatedDatabaseShardName(database),
+                    .replica = getReplicatedDatabaseReplicaName(database)};
             },
         });
 

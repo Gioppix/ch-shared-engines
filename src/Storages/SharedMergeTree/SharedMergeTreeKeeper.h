@@ -267,6 +267,10 @@ public:
         const SharedMergeTree::LogEntry & close, const JoinedEpoch * author = nullptr,
         std::optional<Observation> observation = {}, const std::optional<String> & must_not_exist = {}) const;
 
+    /// The names whose last owner was this replica of a `Replicated` database. There can be more than one, if its server got another
+    /// name by its config and has created the table again. Throws if a record is damaged, because it can be one of them.
+    Strings findMembers(zkutil::ZooKeeper & keeper, const SharedMergeTree::DatabaseReplica & database_replica) const;
+
     /// The table exists, but nobody uses it. This is only possible after `removeMember`.
     bool hasNoMembers(zkutil::ZooKeeper & keeper) const;
 
