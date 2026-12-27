@@ -119,6 +119,8 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands
 
     checkDefinition(new_metadata, *new_settings);
     SharedMergeTree::checkAlterOfDerivedData(commands, *old_metadata, new_metadata, query_context);
+    if (!SharedMergeTree::getColumnsLeftInParts(commands, *old_metadata, new_metadata).empty())
+        throwNotImplemented("ALTER that changes existing parts");
 
     /// Parts store when their rows expire, but not to which TTL these times belong. After a change, a merge would still delete rows by the
     /// old one. A TTL that is new does no harm, because nobody has calculated anything for it. So this has to be refused until merges know
@@ -241,6 +243,10 @@ void StorageSharedMergeTree::alterSchema(
         throw Exception(ErrorCodes::CANNOT_ASSIGN_ALTER,
             "The table was altered by another query in the meantime (metadata version {}, but this query was checked against {}). Repeat the query",
             old_metadata->getMetadataVersion(), checked_metadata->getMetadataVersion());
+    /// With `enable_shared_storage_snapshot_in_query = 0` the query keeps no metadata, so both are the same, whatever the interpreter has seen.
+    /// The commit checks that it is still this version.
+    commands.validate(shared_from_this(), query_context);
+    checkAlterIsPossible(commands, query_context);
 
     /// Both keep that they are prepared.
     auto schema_commands = commands;

@@ -6025,13 +6025,18 @@ private:
 
 }
 
+scope_guard MergeTreeData::claimTemporaryDataDirectory(const DiskPtr & disk, const String & directory) const
+{
+    return claimTemporaryPartDirectory(disk, directory, /*may_have_leftover=*/ false);
+}
+
 TemporaryDataOnDiskScopePtr MergeTreeData::createPartDiskTemporaryDataScope(const DiskPtr & disk, const TemporaryDataOnDiskSettings & settings) const
 {
     /// The `tmp_` prefix lets the cleanup of old temporary directories remove the directory left by a crash, and the
     /// postfix keeps the replicas sharing the table's directory apart.
     String postfix = getPostfixForTempPartName();
     String name = "tmp_data_" + (postfix.empty() ? "" : postfix + "_") + toString(UUIDHelpers::generateV4());
-    auto claim = claimTemporaryPartDirectory(disk, name, /*may_have_leftover=*/ false);
+    auto claim = claimTemporaryDataDirectory(disk, name);
 
     String directory = pathToGenericString(fs::path(relative_data_path) / name);
     disk->createDirectories(directory);

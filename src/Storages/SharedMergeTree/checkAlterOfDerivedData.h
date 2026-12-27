@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Core/Names.h>
 #include <Interpreters/Context_fwd.h>
 
 namespace DB
@@ -15,6 +16,11 @@ namespace SharedMergeTree
 /// could answer for a column that has other values after the `ALTER`. See section 7 of the design.
 void checkAlterOfDerivedData(
     const AlterCommands & commands, const StorageInMemoryMetadata & old_metadata, const StorageInMemoryMetadata & new_metadata, const ContextPtr & context);
+
+/// Columns that leave something in the parts although their `ALTER` needs no mutation in the other engines: a stored column that becomes an
+/// `ALIAS` leaves its data, and an `ALIAS` that is dropped leaves its automatic index. The next column with this name would get them.
+Names getColumnsLeftInParts(
+    const AlterCommands & commands, const StorageInMemoryMetadata & old_metadata, const StorageInMemoryMetadata & new_metadata);
 
 }
 

@@ -1961,6 +1961,9 @@ public:
     /// temporary directories skips it while it is in use, and the scope removes it when destroyed.
     TemporaryDataOnDiskScopePtr createPartDiskTemporaryDataScope(const DiskPtr & disk, const TemporaryDataOnDiskSettings & settings) const;
 
+    /// Claims the name of such a directory before it is created. The guard is released after the directory was removed.
+    virtual scope_guard claimTemporaryDataDirectory(const DiskPtr & disk, const String & directory) const;
+
     /// Throws if the current query is cancelled or exceeds `max_execution_time`, whatever its `timeout_overflow_mode`.
     void waitForOutdatedPartsToBeLoaded() const;
     void waitForUnexpectedPartsToBeLoaded() const;

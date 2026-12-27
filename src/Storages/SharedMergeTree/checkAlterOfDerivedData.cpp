@@ -4,6 +4,7 @@
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTIndexDeclaration.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/IndicesDescription.h>
 #include <Storages/SharedMergeTree/ReadColumns.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Common/Exception.h>
@@ -174,6 +175,14 @@ public:
         return hasOtherExpression(*old_column, column) || (is_alias && old_column->type->getName() != column.type->getName());
     }
 
+    /// The same for an `ALIAS`, or what was one. The values of other columns are stored, and an automatic index was calculated from them.
+    bool hasOtherExpressionOfAlias(const ColumnDescription & column) const
+    {
+        const auto * old_column = old_columns.tryGet(column.name);
+        return old_column && hasOtherExpression(column)
+            && (old_column->default_desc.kind == ColumnDefaultKind::Alias || column.default_desc.kind == ColumnDefaultKind::Alias);
+    }
+
 private:
     static bool hasOtherExpression(const ColumnDescription & left, const ColumnDescription & right)
     {
@@ -251,17 +260,22 @@ void checkAlterOfDerivedData(
 
     for (const auto & index : new_metadata.getSecondaryIndices())
     {
-        if (index.isImplicitlyCreated() || !old_metadata.getSecondaryIndices().has(index.name))
+        if (!old_metadata.getSecondaryIndices().has(index.name))
             continue;
+        const bool is_automatic = index.isImplicitlyCreated();
+        const std::string_view way_out = is_automatic
+            ? "It is an automatic index and cannot be dropped alone. Drop the column of the index and add it again with another statement"
+            : "Drop the index, change the column, add the index again, and use MATERIALIZE INDEX";
         ReadColumns read(new_metadata.getColumns());
         read.add(*index.expression_list_ast);
         /// The list contains the expression of an `ALIAS` column instead of its name.
         read.add(*index.definition_ast->as<const ASTIndexDeclaration &>().getExpression());
         for (const auto & [name, column] : read.get())
-            if (changed.hasOtherExpression(column))
+            /// An automatic index over a stored column has the values of the parts, whatever the `DEFAULT` is.
+            if (is_automatic ? changed.hasOtherExpressionOfAlias(column) : changed.hasOtherExpression(column))
                 throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
-                    "The expression of the column {} cannot be changed, because the index {} depends on it. "
-                    "Drop the index, change the column, add the index again, and use MATERIALIZE INDEX", backQuote(name), backQuote(index.name));
+                    "The expression of the column {} cannot be changed, because the index {} depends on it. {}",
+                    backQuote(name), backQuote(index.name), way_out);
 
         for (const auto & expression : index.expression_list_ast->children)
         {
@@ -273,11 +287,50 @@ void checkAlterOfDerivedData(
                 if (changed.hasTypeWithoutMutation(name) && !(identifier && identifier->name() == name))
                     throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
                         "The type of the column {} cannot be changed to {}, because the index {} contains the result of an expression with this "
-                        "column, and this change does not calculate it again. "
-                        "Drop the index, change the column, add the index again, and use MATERIALIZE INDEX",
-                        backQuote(name), column.type->getName(), backQuote(index.name));
+                        "column, and this change does not calculate it again. {}",
+                        backQuote(name), column.type->getName(), backQuote(index.name), way_out);
         }
     }
+
+    /// The rows of a part are sorted by the values that the columns had when it was written. A column that was added to the sorting key later
+    /// is missing in older parts, and all of its values there are the default of the type.
+    if (new_metadata.hasSortingKey())
+    {
+        ReadColumns sorted(new_metadata.getColumns());
+        sorted.add(*new_metadata.getSortingKeyAST());
+        ReadColumns primary(new_metadata.getColumns());
+        if (new_metadata.hasPrimaryKey())
+            primary.add(*new_metadata.getPrimaryKeyAST());
+        for (const auto & [name, column] : sorted.get())
+            if (!primary.get().contains(name) && changed.hasOtherExpression(column))
+                throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
+                    "The expression of the column {} cannot be changed, because the sorting key depends on it. Parts from before the column "
+                    "was added would not be sorted any more", backQuote(name));
+    }
+}
+
+Names getColumnsLeftInParts(
+    const AlterCommands & commands, const StorageInMemoryMetadata & old_metadata, const StorageInMemoryMetadata & new_metadata)
+{
+    NameSet renamed;
+    for (const auto & command : commands)
+        if (!command.ignore && command.type == AlterCommand::RENAME_COLUMN)
+            renamed.insert(command.column_name);
+
+    const auto & old_columns = old_metadata.getColumns();
+    const auto & new_columns = new_metadata.getColumns();
+    Names result;
+    for (const auto & column : old_columns)
+    {
+        if (renamed.contains(column.name))
+            continue;
+        const bool leaves_data = old_columns.hasPhysical(column.name) && new_columns.has(column.name) && !new_columns.hasPhysical(column.name);
+        const bool leaves_index = !old_columns.hasPhysical(column.name) && !new_columns.has(column.name)
+            && old_metadata.getSecondaryIndices().has(IMPLICITLY_ADDED_MINMAX_INDEX_PREFIX + column.name);
+        if (leaves_data || leaves_index)
+            result.push_back(column.name);
+    }
+    return result;
 }
 
 }
