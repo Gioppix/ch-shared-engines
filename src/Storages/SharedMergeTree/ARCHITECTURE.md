@@ -1304,6 +1304,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 | `mutations/<n>` | the text of `ReplicatedMergeTreeMutationEntry`, without `format version` |
 | `cleaning` | repeated `uid`. Each has a record in `log` or `retired`, as long as the table is not being dropped |
 | `cleaner` | `epoch` of the holder |
+| `last_cleaning` | `finished` (the end of the last round without an error, in seconds since 1970, missing if there was none yet), `replica` (the last one that has cleaned), `error` (of its round, missing without one, never empty, at most 1,000 bytes). The node is created by the first round. If its content is damaged, the next round without an error replaces it |
 | `recovery` | `generation`, `state`, `position`. In this document only 0, `off` and 0 |
 
 **First values.** `CREATE` writes entry 0, and `closed_epochs/<author>` for its author (section 7). A replica that joins writes `applied: -1`, which means that nothing is applied, and `resolved` with four zeros. After reading the part set it continues from the head it saw, and it writes its position at the end of the join. Counters start at 0, and a mark is the next counter to be given out when nothing is open. `mutations` starts with `next: 0`.
