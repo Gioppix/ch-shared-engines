@@ -49,7 +49,7 @@ check bool "b UInt8" "tuple()" "(toString(b), k)" "number % 2" "b Bool" "toStrin
 check array "c Array(UInt8)" "tuple()" "(toString(c[1]), k)" "[number % 2]" "c Array(Bool)" "toString(c[1]) = '1'"
 
 echo "-- refused: another partition ID"
-check day "d Date" "d" "k" "toDate('2026-01-01') + number % 3" "d UInt16" "d = toDate('2026-01-02')"
+check day "d Date" "d" "k" "toDate('2026-01-01') + number % 3" "d UInt16" "toUInt16(d) = toUInt16(toDate('2026-01-02'))"
 
 echo "-- refused: a TTL depends on the column"
 check row_ttl "d DateTime('UTC')" "tuple()" "k TTL toDate(d) + INTERVAL 100 YEAR" "$hours" "d DateTime('Asia/Tokyo')" "toHour(d) = 5"
