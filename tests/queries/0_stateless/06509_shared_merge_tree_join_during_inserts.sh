@@ -14,7 +14,9 @@ path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
 
 function create()
 {
-    $CLICKHOUSE_CLIENT -q "CREATE TABLE r$1 (k UInt64) ENGINE = SharedMergeTree('$path', '$1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    # A merge of the skipped part would bring its rows back.
+    $CLICKHOUSE_CLIENT -q "CREATE TABLE r$1 (k UInt64) ENGINE = SharedMergeTree('$path', '$1') ORDER BY k
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 }
 
 # Commits one part after the other until it is killed.
