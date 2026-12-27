@@ -320,7 +320,9 @@ private:
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
-    /// The bounds of the TTL come with a copied part, and merges delete rows by them.
+    /// The bounds of the TTL come with a copied part, and merges delete rows by them. The columns that a TTL reads have the same types
+    /// already, because the structure is compared. This check can go as soon as merges ignore the bounds of parts without a `ttl hash`
+    /// in their record: a copied part gets none.
     static void checkHasSameTTL(
         const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
         const String & command);
