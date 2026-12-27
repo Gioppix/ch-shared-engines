@@ -37,6 +37,8 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -493,6 +495,15 @@ void StorageSharedMergeTree::startup()
     /// A join can have changed the definition already.
     definition_task->activateAndSchedule();
     background_operations_assignee.start();
+
+    /// It goes on after this table is dropped, because this can be the last one of the server.
+    const auto storage = overlay_disk->getObjectStorage();
+    SharedMergeTreeDroppedTablesCleaner::instance().add(getContext(), {
+        .zookeeper_name = zookeeper_info.zookeeper_name,
+        .root = getContext()->getServerSettings()[ServerSetting::shared_merge_tree_root_path],
+        .endpoint = storage->getDescription(),
+        .bucket = storage->getObjectsNamespace(),
+        .prefix = storage->getCommonKeyPrefix()}, storage);
 }
 
 void StorageSharedMergeTree::shutdown(bool is_drop)
@@ -560,11 +571,13 @@ void StorageSharedMergeTree::drop()
     }
 
     /// The default path has the UUID of the table in a parent of its node. Only empty nodes are removed, so not as long as the table
-    /// has another replica or another shard.
+    /// has another replica or another shard, and only the ones that were made from the macro `{uuid}`.
     {
         auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::drop");
-        zookeeper_info.dropAncestorZnodesIfNeeded(getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_info.zookeeper_name));
+        SharedMergeTreeDroppedTable::removeEmptyParents(
+            *getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_info.zookeeper_name), zookeeper_info.path, zookeeper_info.path_prefix_for_drop);
     }
+    SharedMergeTreeDroppedTablesCleaner::instance().wakeup();
 
     /// Only the files in memory. The records of all blobs are marked as shared, so nothing is deleted in object storage.
     dropAllData();
