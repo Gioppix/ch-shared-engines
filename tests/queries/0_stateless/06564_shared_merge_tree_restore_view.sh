@@ -27,8 +27,8 @@ function show()
 }
 
 backup="Disk('backups', '${CLICKHOUSE_TEST_UNIQUE_NAME}')"
-sql "CREATE TABLE source (k UInt64) ENGINE = MergeTree ORDER BY k"
-sql "CREATE MATERIALIZED VIEW v ENGINE = SharedSummingMergeTree ORDER BY k SETTINGS storage_policy = 's3_cache' AS SELECT k % 3 AS k, sum(k) AS s FROM source GROUP BY k"
+sql "CREATE TABLE source (n UInt64) ENGINE = MergeTree ORDER BY n"
+sql "CREATE MATERIALIZED VIEW v ENGINE = SharedSummingMergeTree ORDER BY k SETTINGS storage_policy = 's3_cache' AS SELECT n % 3 AS k, sum(n) AS s FROM source GROUP BY k"
 inner=$(sql "SELECT name FROM system.tables WHERE database = currentDatabase() AND name LIKE '.inner%'")
 # Nothing in the backup shows this index.
 sql "ALTER TABLE \`$inner\` ADD INDEX i s TYPE minmax"

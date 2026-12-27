@@ -41,7 +41,11 @@ function check()
     local j=0 definition
     for definition in "${@:4}"; do
         j=$((j + 1))
-        sql "CREATE TABLE t$i$j ${definition/ENGINE = /ENGINE = Shared} ${settings:-SETTINGS} storage_policy = 's3_cache'"
+        definition="${definition/ENGINE = /ENGINE = Shared}"
+        # The path and the replica come before the other arguments of the engine.
+        [[ $definition == *MergeTree\(* ]] && definition="${definition/MergeTree(/MergeTree('$path/t$i$j', '1', }" ||
+            definition="${definition/MergeTree/MergeTree('$path/t$i$j', '1')}"
+        sql "CREATE TABLE t$i$j $definition ${settings:-SETTINGS} storage_policy = 's3_cache'"
         sql "RESTORE TABLE source$i AS t$i$j FROM $(backup $i) SETTINGS allow_different_table_def = 1" | result
         sql "SELECT count(), sum(cityHash64(*)) = (SELECT sum(cityHash64(*)) FROM source$i) FROM t$i$j SETTINGS enable_filesystem_cache = 0"
     done
@@ -67,7 +71,7 @@ check "the version sorts the rows" "$columns, v) ORDER BY k" "SELECT number % 10
 check "a column is missing" "(k UInt64, c UInt64) ENGINE = MergeTree ORDER BY k" "VALUES (1, 10)" "(k UInt64) ENGINE = MergeTree ORDER BY k"
 
 echo "-- a part can have an older type than its table"
-sql "CREATE TABLE e (k UInt64, e Enum8('a' = 1)) ENGINE = SharedMergeTree('$path/{uuid}', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "CREATE TABLE e UUID '$(sql "SELECT generateUUIDv4()")' (k UInt64, e Enum8('a' = 1)) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3_cache'"
 sql "INSERT INTO e VALUES (1, 'a')"
 sql "ALTER TABLE e MODIFY COLUMN e Enum8('a' = 1, 'b' = 2)"
 sql "INSERT INTO e VALUES (2, 'b')"

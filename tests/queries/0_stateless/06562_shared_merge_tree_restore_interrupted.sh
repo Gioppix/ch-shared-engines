@@ -66,7 +66,7 @@ restore source altered
 show altered
 
 echo "-- the table is altered after the comparison of the definitions"
-sql "CREATE TABLE indexed (k UInt64, INDEX i k TYPE minmax) ENGINE = SharedMergeTree('$path/{uuid}', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "CREATE TABLE indexed UUID '$(sql "SELECT generateUUIDv4()")' (k UInt64, INDEX i k TYPE minmax) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3_cache'"
 sql "INSERT INTO indexed VALUES (1), (2)"
 sql "BACKUP TABLE indexed TO $(backup indexed)" | cut -f 2
 sql "SYSTEM ENABLE FAILPOINT smt_restore_pause_before_definition"
