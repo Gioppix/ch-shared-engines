@@ -2413,9 +2413,13 @@ time in which a connected replica gives a sign of life counts as that time.
         {"27.1", 0, 600, "Closing an epoch too early costs a replica a complete join, and a lost replica delays only the cleaning"}, \
         {"26.6", 0, 0, "New setting which controls for how long an inactive replica is taken into account by the background cleanup (0 means two ZooKeeper session timeouts)"}) \
     DECLARE(UInt64, shared_merge_tree_max_log_entries, 100000, R"(
-How far a replica of a `SharedMergeTree` table that has no session in Keeper can be behind the log of the table and still keep its
-epoch by signs of life. If it is further behind, its epoch is closed after `shared_merge_tree_inactive_replica_cutoff_seconds` also
-when it gives them, because it would hold back the log of the whole table.
+The number of entries that the log of a `SharedMergeTree` table in Keeper should not exceed. The slowest replica holds back the log.
+
+- A replica that is further behind closes its epoch and joins the table again.
+- A replica that is further behind and has no session in Keeper loses its epoch after
+  `shared_merge_tree_inactive_replica_cutoff_seconds`, also if it gives signs of life.
+- If the log is longer for another reason, inserts are delayed, up to `max_delay_to_insert`. From twice this number on they are refused
+  with `TABLE_IS_READ_ONLY`, and the message says what holds back the log.
 )", 0, \
         {"27.1", 100000, 100000, "New setting"}) \
     DECLARE(Bool, allow_reduce_blocking_parts_task, true, R"(
@@ -3204,6 +3208,21 @@ contain none of them.
 `0` never writes these files to Keeper.
 )", 0, \
         {"27.1", 16384, 16384, "New setting"}) \
+    DECLARE(UInt64, shared_merge_tree_recovery_period_seconds, 0, R"(
+For `SharedMergeTree` only. If it is not `0` when a table is created, the table writes its state to the object storage at least this
+often, in seconds, so that it can be recovered if ClickHouse Keeper loses all of its data. The object storage has to support conditional
+writes (`If-None-Match`), otherwise the table is not created. Of two servers that write the same object at the same moment, only one may
+succeed. `CREATE` cannot find out whether a service guarantees this. AWS S3 was tested with many writers at the same time. Test any other
+service like this before you rely on it.
+
+A table keeps this property for its whole life: it cannot be turned on or off later. So a table that has to survive the loss of Keeper
+must be created with it.
+
+This is not finished. The state is written only once, when the table is created, and there is no statement yet that recovers a table.
+Parts and log entries that are not needed any more are never deleted, because the state in the object storage does not contain what
+came after them.
+)", 0, \
+        {"27.1", 0, 0, "New setting"}) \
     \
     /** Compress marks and primary key. */ \
     DECLARE(Bool, compress_marks, true, R"(

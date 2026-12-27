@@ -90,9 +90,8 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
         sequences.push_back(parseLogName(name));
     std::ranges::sort(sequences);
 
-    const auto recovery_path = tablePath() + "/recovery";
     const auto & epochs = lists[2].names;
-    Strings paths{markerPath(), recovery_path, cleaningPath()};
+    Strings paths{markerPath(), recoveryPath(), cleaningPath()};
     const size_t first_epoch = paths.size();
     for (const auto & epoch : epochs)
     {
@@ -438,9 +437,17 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
             for (const auto & dep : part.deps)
                 own_references.push_back(referencePath(dep.uid, part.uid));
         }
+        const size_t marker_index = paths.size();
         paths.push_back(markerPath());
+        /// If all parts are in the list already, no multi checks this.
+        paths.push_back(replacedPath());
         auto references = keeper.tryGetChildren(paths);
-        checkMarkerRead(references[garbage.parts.size()], paths.back(), joined.marker_czxid, tablePath());
+        checkMarkerRead(references[marker_index], paths[marker_index], joined.marker_czxid, tablePath());
+        if (const auto & replaced = references[marker_index + 1]; replaced.error != Error::ZNONODE)
+        {
+            checkRead(replaced, paths[marker_index + 1]);
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table {} was recovered in another Keeper, so nothing is deleted here", tablePath());
+        }
 
         /// They go together with the record of their part. Without one of them, somebody could have deleted objects that were in use.
         auto existing_references = keeper.exists(own_references);
@@ -480,8 +487,9 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
         /// Without the check of the record, a slow cleaner could add a part that nobody ever removes from the list.
         Requests ops{
             checkMarker(joined),
-            zkutil::makeCheckRequest(record_path, -1),
-            zkutil::makeSetRequest(cleaningPath(), serializeRecord(result.list), result.list_version)};
+            zkutil::makeCheckRequest(record_path, -1)};
+        checkNotReplaced(ops);
+        ops.emplace_back(zkutil::makeSetRequest(cleaningPath(), serializeRecord(result.list), result.list_version));
         Responses responses;
         const auto code = tryWrite(keeper, ops, responses);
         if (code == Error::ZOK)
@@ -527,6 +535,7 @@ bool SharedMergeTreeKeeper::finishCleaning(zkutil::ZooKeeper & keeper, const Joi
             ops.emplace_back(zkutil::makeRemoveRequest(referencePath(dep.uid, part.uid), -1));
     for (const auto & path : plan.empty_references)
         ops.emplace_back(zkutil::makeRemoveRequest(path, -1));
+    checkNotReplaced(ops);
 
     Responses responses;
     const auto code = tryWrite(keeper, ops, responses);
@@ -642,7 +651,7 @@ bool SharedMergeTreeKeeper::closeInactiveEpoch(
 
     const auto path = epochPath(epoch.epoch);
     const auto proof = tablePath() + "/closed_epochs/" + epoch.epoch;
-    const Requests ops{
+    Requests ops{
         checkEpoch(joined),
         /// Not the version of the children: each sign of life changes that one, too.
         zkutil::makeCheckRequest(path, -1, false, Coordination::Stat{
@@ -655,6 +664,7 @@ bool SharedMergeTreeKeeper::closeInactiveEpoch(
         zkutil::makeRemoveRequest(path, -1),
         zkutil::makeCreateRequest(proof, serializeRecord(ClosedEpoch{close.created, {}}), zkutil::CreateMode::Persistent),
         zkutil::makeCreateRequest(tablePath() + "/log/log-", serializeRecord(close), zkutil::CreateMode::PersistentSequential)};
+    checkNotReplaced(ops);
     Responses responses;
     const auto code = tryWrite(keeper, ops, responses);
     if (code == Error::ZOK)
@@ -703,6 +713,7 @@ SharedMergeTreeKeeper::CompactResult SharedMergeTreeKeeper::compactClosedEpochs(
         ops.emplace_back(zkutil::makeRemoveRequest(list_path + "/" + nodes[i], -1));
     }
     ops.emplace_back(zkutil::makeSetRequest(list_path, serializeRecord(closed), list.stat.version));
+    checkNotReplaced(ops);
     Responses results;
     const auto code = tryWrite(keeper, ops, results);
     if (code == Error::ZOK)
@@ -726,6 +737,7 @@ void SharedMergeTreeKeeper::removeEntries(
             Requests ops{checkMarker(joined)};
             for (const auto sequence : batch)
                 ops.emplace_back(zkutil::makeRemoveRequest(logPath(sequence), -1));
+            checkNotReplaced(ops);
             Responses responses;
             const auto code = tryWrite(keeper, ops, responses);
             if (code == Error::ZOK)
@@ -808,7 +820,8 @@ SharedMergeTreeKeeper::VoidRangeCleaning SharedMergeTreeKeeper::removeVoidRanges
 
         if (check_cancelled)
             check_cancelled();
-        const Requests ops{checkMarker(joined), zkutil::makeSetRequest(blockNumbersPath(partition), serializeRecord(numbers), view.version)};
+        Requests ops{checkMarker(joined), zkutil::makeSetRequest(blockNumbersPath(partition), serializeRecord(numbers), view.version)};
+        checkNotReplaced(ops);
         Responses responses;
         const auto code = tryWrite(keeper, ops, responses);
         if (code == Error::ZOK)
@@ -825,6 +838,65 @@ SharedMergeTreeKeeper::VoidRangeCleaning SharedMergeTreeKeeper::removeVoidRanges
         result.is_finished = false;
     }
     return result;
+}
+
+String SharedMergeTreeKeeper::explainLongLog(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & own_replica, Int64 applied, Int64 newest_entry,
+    UInt64 max_log_entries) const
+{
+    auto is_late = [&](Int64 position)
+    {
+        return position < 0 || static_cast<UInt64>(std::max<Int64>(0, newest_entry - position)) > max_log_entries;
+    };
+
+    /// The replica that asks can be stuck, so it does not know the newest entry. The numbers have no gaps.
+    if (const Int64 limit = applied + static_cast<Int64>(max_log_entries) + 1; newest_entry < limit && keeper.exists(logPath(limit)))
+        newest_entry = limit;
+
+    const auto epochs = keeper.getChildren(tablePath() + "/epochs");
+    Strings paths;
+    for (const auto & epoch : epochs)
+    {
+        if (epoch == joined.epoch)
+            continue;
+        paths.push_back(epochPath(epoch));
+        paths.push_back(positionPath(epoch));
+    }
+    auto reads = keeper.tryGet(paths);
+    Int64 lowest = applied;
+    String replica = own_replica;
+    for (size_t i = 0; i < paths.size(); i += 2)
+    {
+        /// The epoch was closed since the list was read.
+        if (reads[i].error == Error::ZNONODE || reads[i + 1].error == Error::ZNONODE)
+            continue;
+        checkRead(reads[i], paths[i]);
+        checkRead(reads[i + 1], paths[i + 1]);
+        const auto position = parseRecord<Position>(reads[i + 1].data).applied;
+        if (position >= lowest)
+            continue;
+        lowest = position;
+        replica = parseRecord<Epoch>(reads[i].data).replica;
+    }
+    if (lowest < 0)
+        return fmt::format("the replica {} has not finished joining the table and needs all of it", replica);
+    if (is_late(lowest))
+        return fmt::format("the replica {} has applied it only to the entry {} of {}", replica, lowest, newest_entry);
+
+    if (has_recovery)
+        if (const auto recovery = parseRecord<Recovery>(keeper.get(recoveryPath())); is_late(recovery.position))
+            return fmt::format("the state of the table in the object storage contains it only to the entry {} of {}, and a recovery without "
+                "Keeper needs the rest", recovery.position, newest_entry);
+
+    /// No replica is behind, so nobody should remove one.
+    String data;
+    if (!keeper.tryGet(lastCleaningPath(), data))
+        return "its entries wait for the cleaner, and no round of cleaning has ended yet";
+    const auto last_cleaning = parseRecord<LastCleaning>(data);
+    if (last_cleaning.error)
+        return fmt::format("its entries wait for the cleaner, and the last round of cleaning on the replica {} has failed: {}",
+            last_cleaning.replica, *last_cleaning.error);
+    return "its entries wait for the cleaner, which keeps the parts that they have removed for some time, or as long as somebody uses them";
 }
 
 void SharedMergeTreeKeeper::writeLastCleaning(

@@ -84,7 +84,8 @@ public:
     /// because the record has a hash of them.
     void keepSmallFiles(IMergeTreeDataPart & part, UInt64 max_bytes);
 
-    /// The record of the finished part under its final name. For a part with full storage, this writes the manifest.
+    /// The record of the finished part under its final name. For a part with full storage, this writes the manifest. An inserted part
+    /// with packed storage gets one too if it has more than one object and the table can be recovered without Keeper.
     SharedMergeTree::PartRecord makeRecord(IMergeTreeDataPart & part);
 
     /// After `makeRecord`. Throws if a server could not open the part, as far as that is known without a request to object storage. For a
@@ -117,7 +118,8 @@ private:
         SharedMergeTreeSession::JoinedPtr joined_, char kind, const String & directory, std::function<void()> on_discard_, LoggerPtr log_,
         SharedMergeTreePartDirectories::WriterPtr writer_);
 
-    void writeManifest(const SharedMergeTree::Manifest & manifest, SharedMergeTree::PartRecord & record);
+    /// Returns the bytes of the object.
+    String writeManifest(const SharedMergeTree::Manifest & manifest, SharedMergeTree::PartRecord & record);
     void deleteObjects();
 
     enum class State
