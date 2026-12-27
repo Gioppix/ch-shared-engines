@@ -35,10 +35,12 @@ function wait_for()
     echo "timeout: $1"
 }
 
+# Each part is one object, whatever settings the test runner chooses.
 function create()
 {
     sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$2', '$1') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
+            min_bytes_for_full_part_storage = 1000000000, min_rows_for_full_part_storage = 1000000000, min_bytes_for_wide_part = 1000000000"
 }
 
 # Sets `incarnation` and `url`, the place of all objects of the disk.
