@@ -161,3 +161,6 @@ for i in 1 2; do
     sql "SELECT count() FROM types$i WHERE n IS NULL"
     sql "SELECT k FROM types$i WHERE v = 55::UInt64::Variant(UInt64, String, Date)"
 done
+
+# The tables stay. A merge or a mutation in the background would stop at the failpoint of a later test.
+for table in $(sql "SELECT name FROM system.tables WHERE database = currentDatabase()"); do sql "SYSTEM STOP MERGES $table"; done
