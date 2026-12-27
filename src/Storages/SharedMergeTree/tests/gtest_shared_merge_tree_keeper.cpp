@@ -2071,12 +2071,32 @@ TEST_F(SharedMergeTreeKeeperTest, ReplaceIsOneCommitWithSeveralBlockNumbers)
 
     auto view = readPartition();
     {
-        /// Whoever gives up leaves nothing behind that holds back merges. That is more than one multi can create.
+        /// Whoever gives up leaves nothing behind that holds back merges.
         auto commit = allocate_replace(view, 250);
         EXPECT_EQ(commit->blockNumbers().size(), 250);
         EXPECT_TRUE(std::ranges::is_sorted(commit->blockNumbers()));
         EXPECT_LT(commit->blockNumber(), commit->blockNumbers().front());
         EXPECT_EQ(zk->getChildren(parent).size(), 251);
+    }
+    EXPECT_TRUE(zk->getChildren(parent).empty());
+
+    {
+        /// Another statement asks for a number before each request. If that was a drop between two of these numbers, it would remove only
+        /// some of the new parts.
+        Strings others;
+        std::function<void()> ask_for_number = [&]
+        {
+            others.push_back(zk->create(parent + "/block-", "", zkutil::CreateMode::EphemeralSequential));
+            keeper->before_write = ask_for_number;
+        };
+        keeper->before_write = ask_for_number;
+        const auto commit = allocate_replace(view, 250);
+        keeper->before_write = {};
+        EXPECT_FALSE(others.empty());
+        EXPECT_EQ(commit->blockNumbers().size(), 250);
+        EXPECT_EQ(commit->blockNumbers().back() - commit->blockNumber(), 250);
+        for (const auto & path : others)
+            zk->remove(path);
     }
     EXPECT_TRUE(zk->getChildren(parent).empty());
 
