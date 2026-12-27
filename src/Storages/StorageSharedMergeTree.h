@@ -468,6 +468,8 @@ private:
     /// not contain mutations. Throws after a while, or at once if there is nothing to wait for.
     std::pair<SharedMergeTreePartsUpdater::HeldParts, StorageMetadataPtr> holdCompleteParts(
         const std::optional<NameSet> & partition_ids, const CheckCancelled & check_cancelled);
+    /// Whether the definition stays the same when this structure is put into it. Settings do not count.
+    bool hasStructure(const ASTPtr & create_query, const StorageInMemoryMetadata & metadata_snapshot) const;
     /// Throws if the definition that the backup has stored is not the one of the parts.
     void checkDefinitionInBackup(const BackupEntriesCollector & backup_entries_collector, const StorageInMemoryMetadata & metadata_snapshot) const;
 
@@ -538,7 +540,8 @@ private:
         MapWithMemoryTracking<String, String> calculated_differently;
     };
     /// Throws if the parts would not fit the table.
-    DefinitionInBackup checkDefinitionFromBackup(const RestorerFromBackup & restorer, const StorageMetadataPtr & metadata_snapshot) const;
+    DefinitionInBackup checkDefinitionFromBackup(
+        const RestorerFromBackup & restorer, const String & data_path_in_backup, const StorageMetadataPtr & metadata_snapshot) const;
     /// One commit adds all of these parts and, with `replace`, removes all others of the partition. Keeps `copies` if it returns false.
     bool tryReplacePartition(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool replace, CopiedParts & copies,

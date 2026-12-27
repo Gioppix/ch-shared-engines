@@ -62,11 +62,17 @@ public:
     /// Whether the definition of the table was checked to be the same as in the backup.
     bool isTableDefinitionSameAsInBackup(const IStorage & storage) const;
 
-    /// Whether this server had the table before the RESTORE. Otherwise the RESTORE has created it.
-    bool existedBefore(const IStorage & storage) const;
-
-    /// The definition of the table in the backup, with the new names.
-    ASTPtr getCreateQueryFromBackup(const IStorage & storage) const;
+    struct TableOfData
+    {
+        /// The definition in the backup, with the new names. Null for the inner table of a view, because the backup has only the one of the view.
+        ASTPtr create_query;
+        /// Whether that, or the one of the view, was checked to be the same as in the backup.
+        bool has_same_definition = true;
+        /// Whether this server had the table, or the view, before the RESTORE. Otherwise the RESTORE has created it.
+        bool existed_before = false;
+    };
+    /// The table of the backup to which this data belongs. The data of an inner table is at the path of its view, or directly below it.
+    TableOfData getTableOfData(const IStorage & storage, const String & data_path_in_backup) const;
 
     /// Adds a data restore task which will be later returned by getDataRestoreTasks().
     /// This function can be called by implementations of IStorage::restoreFromBackup() in inherited storage classes.

@@ -22,7 +22,8 @@ function sql()
 
 function clean_up()
 {
-    sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_block_numbers; SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_commit" > /dev/null
+    sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_block_numbers; SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_commit;
+        SYSTEM DISABLE FAILPOINT smt_restore_pause_before_definition" > /dev/null
 }
 trap clean_up EXIT
 
@@ -63,6 +64,21 @@ cat "$log"
 show altered
 restore source altered
 show altered
+
+echo "-- the table is altered after the comparison of the definitions"
+sql "CREATE TABLE indexed (k UInt64, INDEX i k TYPE minmax) ENGINE = SharedMergeTree('$path/{uuid}', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "INSERT INTO indexed VALUES (1), (2)"
+sql "BACKUP TABLE indexed TO $(backup indexed)" | cut -f 2
+sql "SYSTEM ENABLE FAILPOINT smt_restore_pause_before_definition"
+sql "RESTORE TABLE indexed AS dropped FROM $(backup indexed)" | grep -oE "RESTORED|\([A-Z_]+\)$" > "$log" &
+sql "SYSTEM WAIT FAILPOINT smt_restore_pause_before_definition PAUSE"
+sql "ALTER TABLE dropped DROP INDEX i"
+sql "SYSTEM NOTIFY FAILPOINT smt_restore_pause_before_definition"
+wait
+cat "$log"
+show dropped
+sql "RESTORE TABLE indexed AS not_dropped FROM $(backup indexed)" | cut -f 2
+sql "SELECT count(), sum(secondary_indices_compressed_bytes) > 0 FROM system.parts WHERE database = currentDatabase() AND table = 'not_dropped' AND active"
 
 echo "-- the query is killed before the commit"
 create killed "k % 2"

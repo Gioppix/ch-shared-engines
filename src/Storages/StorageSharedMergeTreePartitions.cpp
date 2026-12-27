@@ -94,6 +94,7 @@ namespace FailPoints
     extern const char smt_partition_fail_after_acknowledge[];
     extern const char smt_replace_partition_pause_before_block_numbers[];
     extern const char smt_replace_partition_pause_before_commit[];
+    extern const char smt_restore_pause_before_definition[];
 }
 
 namespace Setting
@@ -195,8 +196,12 @@ public:
     /// For a statement from the log of a `Replicated` database. Its last commit also finishes the entry of the database. Otherwise a server
     /// that dies between the two would leave an entry that another replica executes again. Each commit before that checks that this
     /// replica still executes the entry: after the end of a session, another one can have finished it, and new rows would be removed.
-    /// For the first commit of a `RESTORE`: Keeper refuses it if the table has any part, whichever server has added it.
-    void setNeedsEmptyTable() { needs_empty_table = true; }
+    /// With `needs_empty_table_`, Keeper refuses the commit if the table has any part, whichever server has added it.
+    void setRestore(bool needs_empty_table_)
+    {
+        is_restore = true;
+        needs_empty_table = needs_empty_table_;
+    }
 
     void setDatabaseTransaction(const ContextPtr & context, bool finishes_entry_)
     {
@@ -344,6 +349,14 @@ public:
                 }
                 else if (!active_node_path.empty())
                     extra.push_back(zkutil::makeCheckRequest(active_node_path, -1));
+                /// Whoever has to clean up after a RESTORE that has ended half-way needs the names, also if the outcome is not known.
+                if (is_restore)
+                {
+                    Strings names;
+                    for (const auto & added : entry.added)
+                        names.push_back(added.part.name);
+                    LOG_INFO(storage.log, "The RESTORE is about to add the parts {}", fmt::join(names, ", "));
+                }
                 /// The entry can be applied before the reply arrives.
                 for (const auto & [attempt, part] : new_parts)
                 {
@@ -487,6 +500,7 @@ private:
 
     ZooKeeperMetadataTransactionPtr database_transaction;
     bool finishes_entry = false;
+    bool is_restore = false;
     bool needs_empty_table = false;
     String active_node_path;
     Coordination::Requests database_ops;
@@ -1658,8 +1672,7 @@ private:
             {
                 /// Of its own, because it can end with a commit whose outcome is unknown.
                 PartitionStatement commit(*storage, context);
-                if (needs_empty_table && !start)
-                    commit.setNeedsEmptyTable();
+                commit.setRestore(/*needs_empty_table_=*/ needs_empty_table && !start);
                 commit.run("the RESTORE", [&](const JoinedPtr & current)
                 {
                     if (!copies.empty() && copies.front().new_part.attempt->getJoined().epoch.epoch != current->epoch.epoch)
@@ -1671,9 +1684,12 @@ private:
             {
                 const bool is_unknown = e.code() == ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION;
                 if (start || is_unknown)
-                    e.addMessage("While attaching {} parts of a backup to the table {}: {} of them are there{}. "
-                        "Run TRUNCATE TABLE before the RESTORE is repeated", total, storage->getStorageID().getNameForLogs(), start,
-                        is_unknown ? fmt::format(", and nobody knows yet whether the next {} are, too", std::min(max_parts_of_replace, total - start)) : "");
+                    e.addMessage("While attaching {} parts of a backup to the table {}: {} of them are there{}. {}",
+                        total, storage->getStorageID().getNameForLogs(), start,
+                        is_unknown ? fmt::format(", and nobody knows yet whether the next {} are, too", std::min(max_parts_of_replace, total - start)) : "",
+                        needs_empty_table
+                            ? "The table was empty before. If nothing was inserted since, run TRUNCATE TABLE before the RESTORE is repeated"
+                            : "The table can have other rows, which TRUNCATE TABLE would remove too. The names of the added parts are in the log of the server");
                 throw;
             }
         }
@@ -1775,18 +1791,36 @@ void checkMutationsInBackup(
 
 }
 
-StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefinitionFromBackup(const RestorerFromBackup & restorer, const StorageMetadataPtr & metadata_snapshot) const
+StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefinitionFromBackup(
+    const RestorerFromBackup & restorer, const String & data_path_in_backup, const StorageMetadataPtr & metadata_snapshot) const
 {
-    const auto query = restorer.getCreateQueryFromBackup(*this);
+    const auto table = restorer.getTableOfData(*this, data_path_in_backup);
+    const auto & query = table.create_query;
+    if (!query)
+    {
+        /// Only the views can be compared. Somebody can have altered the inner table of the backup, so an index can be another one.
+        if (table.existed_before && !table.has_same_definition)
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+                "{} is the inner table of a view that existed before the RESTORE, and the view was not compared with the one in the backup, so nobody "
+                "knows whether the parts have the same keys. Do not use the setting `allow_different_table_def` for it", getStorageID().getNameForLogs());
+        return {.keep_level = merging_params.mode == MergingParams::Ordinary, .keep_calculated_files = false, .calculated_differently = {}};
+    }
     const auto * definition = query->as<ASTCreateQuery>() ? query->as<ASTCreateQuery>()->storage : nullptr;
     if (!definition || !definition->engine)
         throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "The backup has no engine in the definition of {}", getStorageID().getNameForLogs());
     if (!definition->engine->name.ends_with("MergeTree"))
         throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "The table {} cannot be restored from a backup of the engine {}",
             getStorageID().getNameForLogs(), definition->engine->name);
-    if (restorer.isTableDefinitionSameAsInBackup(*this))
+    if (table.has_same_definition)
+    {
+        /// It was compared some time ago. The parts could have files of an index that was dropped since.
+        if (!hasStructure(query, *metadata_snapshot))
+            throw Exception(ErrorCodes::METADATA_MISMATCH,
+                "The structure of {} was changed by an ALTER since the RESTORE has compared it with the backup. Nothing was restored. Repeat the RESTORE",
+                getStorageID().getNameForLogs());
         /// The rules of `Graphite` are in the config of the server.
         return {.keep_level = merging_params.mode != MergingParams::Graphite, .keep_calculated_files = true, .calculated_differently = {}};
+    }
 
     /// The parts are named by the partition key and sorted by the sorting key.
     const auto check_key = [&](const char * what, const ASTPtr & in_backup, const KeyDescription & expected)
@@ -1884,19 +1918,20 @@ void StorageSharedMergeTree::restoreDataFromBackup(
     if (!updater->getSnapshot().parts.empty())
     {
         /// The path was written by hand and belongs to a living table. The rows can be the ones of the backup.
-        if (!restorer.existedBefore(*this))
+        if (!restorer.getTableOfData(*this, data_path_in_backup).existed_before)
             throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
                 "The RESTORE has created the table {}, but there is data at its path {} in Keeper already, so this is a replica of another table. "
                 "Restore under another path", getStorageID().getNameForLogs(), zookeeper_info.path);
         if (!restorer.isNonEmptyTableAllowed())
             throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
                 "Cannot restore the table {} because it already contains some data. If an earlier RESTORE has ended with an error, it can have "
-                "succeeded nevertheless, completely or in part. Run TRUNCATE TABLE to repeat it. With the settings `structure_only` = 1 or "
+                "succeeded nevertheless, completely or in part. Only if the table has no other rows, run TRUNCATE TABLE to repeat it. With the settings `structure_only` = 1 or "
                 "`restore_table_data` = 0 no data is restored, and with `allow_non_empty_tables` = 1 the rows are added", getStorageID().getNameForLogs());
     }
 
+    FailPointInjection::pauseFailPoint(FailPoints::smt_restore_pause_before_definition);
     const auto metadata_snapshot = getInMemoryMetadataPtr(context, /*bypass_metadata_cache=*/ true);
-    const auto definition = checkDefinitionFromBackup(restorer, metadata_snapshot);
+    const auto definition = checkDefinitionFromBackup(restorer, data_path_in_backup, metadata_snapshot);
 
     std::optional<std::unordered_set<String>> partition_ids;
     if (partitions)
