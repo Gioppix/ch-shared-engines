@@ -2041,6 +2041,82 @@ TEST_F(SharedMergeTreeKeeperTest, DetachedPartIsAttachedOnce)
     EXPECT_EQ(zk->getChildren(table.referencesPath(source.uid)).size(), 2);
 }
 
+TEST_F(SharedMergeTreeKeeperTest, ReplaceIsOneCommitWithSeveralBlockNumbers)
+{
+    const auto old_parts = insertParts(2);
+    const auto parent = table.blockNumbersPath("all");
+    UInt64 counter = 0;
+    auto allocate_replace = [&](const PartitionViews & view, size_t count)
+    {
+        return table.allocateReplace(client, joined, AttemptID{owner.epoch, 'f', 10 + counter++}, "all", &view.at("all"), count);
+    };
+    auto make_replace = [&](const auto & commit)
+    {
+        auto replace = entry("replace", 'f', AttemptID::parse(zkutil::zooKeeperNodeName(commit.fencePath())).counter);
+        for (const auto & old : old_parts)
+            replace.removed.push_back(parseRecord<PartRecord>(zk->get(table.partsPath() + "/" + old.name)));
+        for (const auto block : commit.blockNumbers())
+        {
+            auto & part = replace.added.emplace_back().part;
+            part = parseRecord<PartRecord>(zk->get(table.partsPath() + "/" + old_parts.front().name));
+            const AttemptID id{owner.epoch, 'c', static_cast<UInt64>(block)};
+            part.uid = id.toString();
+            part.name = fmt::format("all_{0}_{0}_2", block);
+            part.blobs.front().key = id.blobKey(marker.incarnation, marker.shards, 0);
+        }
+        replace.void_ranges.push_back({{0, commit.blockNumber() - 1}, "all"});
+        return replace;
+    };
+
+    auto view = readPartition();
+    {
+        /// Whoever gives up leaves nothing behind that holds back merges. That is more than one multi can create.
+        auto commit = allocate_replace(view, 250);
+        EXPECT_EQ(commit->blockNumbers().size(), 250);
+        EXPECT_TRUE(std::ranges::is_sorted(commit->blockNumbers()));
+        EXPECT_LT(commit->blockNumber(), commit->blockNumbers().front());
+        EXPECT_EQ(zk->getChildren(parent).size(), 251);
+    }
+    EXPECT_TRUE(zk->getChildren(parent).empty());
+
+    {
+        /// A later drop takes the block numbers away. Then neither the new parts nor the removal of the old ones is committed.
+        auto commit = allocate_replace(view, 2);
+        const auto drop = table.allocateDrop(client, joined, "all", view.at("all"));
+        table.removeEarlierFences(*drop, view.at("all"));
+        EXPECT_EQ(zk->getChildren(parent).size(), 2);
+        const auto refused = commit->send(make_replace(*commit), pin(0), {}, nullptr, &view);
+        ASSERT_TRUE(std::holds_alternative<Refused>(refused));
+        EXPECT_EQ(std::get<Refused>(refused).reason, Refused::Reason::Fence);
+        for (const auto & old : old_parts)
+            EXPECT_TRUE(zk->exists(table.partsPath() + "/" + old.name));
+    }
+    EXPECT_TRUE(zk->getChildren(parent).empty());
+
+    auto commit = allocate_replace(view, 2);
+    auto wrong = make_replace(*commit);
+    wrong.added.pop_back();
+    EXPECT_THROW(commit->send(wrong, pin(0), {}, nullptr, &view), Exception);
+    wrong = make_replace(*commit);
+    --wrong.void_ranges.front().last;
+    EXPECT_THROW(commit->send(wrong, pin(0), {}, nullptr, &view), Exception);
+    std::swap(wrong.added[0], wrong.added[1]);
+    EXPECT_THROW(commit->send(wrong, pin(0), {}, nullptr, &view), Exception);
+    EXPECT_FALSE(commit->mayBeCommitted());
+
+    const auto replace = make_replace(*commit);
+    ASSERT_TRUE(std::holds_alternative<Committed>(commit->send(replace, pin(0), {}, nullptr, &view)));
+    Strings names;
+    for (const auto & added : replace.added)
+        names.push_back(added.part.name);
+    auto parts = zk->getChildren(table.partsPath());
+    std::ranges::sort(parts);
+    EXPECT_EQ(parts, names);
+    EXPECT_TRUE(zk->getChildren(parent).empty());
+    EXPECT_FALSE(zk->exists(commit->fencePath()));
+    EXPECT_EQ(parseRecord<BlockNumbers>(zk->get(parent)).void_ranges.front().last, commit->blockNumber() - 1);
+}
+
 TEST_F(SharedMergeTreeKeeperTest, ReferenceNeedsARemovedPart)
 {
     auto merge = prepareMerge();

@@ -691,10 +691,16 @@ public:
             return fence;
         }
 
-        /// Only of an insert, `allocateDrop` or `allocateAttach`.
+        /// Only of an insert, `allocateDrop`, `allocateAttach` or an `allocateReplace` that removes the parts below it.
         Int64 blockNumber() const
         {
             return block;
+        }
+
+        /// Only of `allocateReplace`: one for each new part, in ascending order.
+        const VectorWithMemoryTracking<Int64> & blockNumbers() const
+        {
+            return new_blocks;
         }
 
     private:
@@ -704,6 +710,8 @@ public:
         {
             Block,
             Drop,
+            /// New parts in place of all others of the partition, or in addition to them.
+            Replace,
             Job,
             Attempt,
         };
@@ -731,6 +739,9 @@ public:
         String partition;
         String fence;
         Int64 block = 0;
+        /// Besides `fence`, which alone decides about the outcome. They are removed by the commit, too.
+        Strings block_paths;
+        VectorWithMemoryTracking<Int64> new_blocks;
         State state = State::Allocated;
         String id;
         Floor floor{-1, {}};
@@ -781,6 +792,13 @@ public:
     /// The block number of one attached part.
     std::unique_ptr<Commit> allocateAttach(
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const String & partition) const;
+
+    /// For `REPLACE PARTITION` and `ATTACH PARTITION FROM`: one block number for each of `count` new parts. With `view`, there is one
+    /// more below them, and the commit removes all parts below that one, as the commit of a drop does. `view` has to be older than
+    /// this call. Ask for them only when the new parts are complete, because no merge goes across these numbers.
+    std::unique_ptr<Commit> allocateReplace(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,
+        const String & partition, const PartitionView * view, size_t count) const;
 
     /// Removes each fence below the one of the drop whose operation can add a part. After that, only merges can change the parts
     /// below it. The operations notice it and take a new block number.
