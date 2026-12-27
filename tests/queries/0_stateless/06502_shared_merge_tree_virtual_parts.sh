@@ -37,8 +37,7 @@ function show()
 }
 
 for i in 1 2; do
-    sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
-    sql "SYSTEM STOP MERGES r$i"
+    sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
 
 echo "-- parts that cannot be opened"
@@ -69,7 +68,6 @@ sql "SELECT count() FROM r2 WHERE NOT ignore(k)"
 show 2
 
 echo "-- a merge of the other replica"
-sql "SYSTEM START MERGES r1"
 sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
 sql "OPTIMIZE TABLE r1 PARTITION 1 SETTINGS optimize_throw_if_noop = 1" &
 sql "SYSTEM WAIT FAILPOINT smt_merge_pause_before_commit PAUSE"
