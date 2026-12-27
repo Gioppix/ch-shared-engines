@@ -86,6 +86,8 @@ echo "-- another table has the name"
 remove_name_of_running_replica r2
 create r3 2
 restore r2 "belongs to another table"
+# The operator reads the advice on this server first. DROP TABLE would drop the table on all servers of a Replicated database.
+sql "SYSTEM DROP REPLICA '2' FROM TABLE r2" | grep -oE "Run this on another server|\([A-Z_]{4,}\)$" | sort -u
 sql "DROP TABLE r3 SYNC"
 restore r2
 check r2

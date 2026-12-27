@@ -1116,7 +1116,8 @@ std::optional<SharedMergeTreeSession::MemberObservation> StorageSharedMergeTree:
     const String & replica, const QueryStatusPtr & query_status) const
 {
     if (replica == zookeeper_info.replica_name)
-        throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED, "Cannot drop the local replica {}. Use DROP TABLE instead", replica);
+        throw Exception(ErrorCodes::TABLE_WAS_NOT_DROPPED, "Cannot drop the local replica {}. Run this on another server. "
+            "DROP TABLE removes this replica, too, but in a Replicated database it drops the table on all servers", replica);
     if (query_status)
         query_status->checkTimeLimit();
 

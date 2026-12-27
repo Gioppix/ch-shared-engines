@@ -11,6 +11,8 @@ with 2 parts and 2 rows
 -- another table has the name
 (REPLICA_ALREADY_EXISTS)
 belongs to another table
+(TABLE_WAS_NOT_DROPPED)
+Run this on another server
 5	15
 -- the table was dropped, and then another one was created with the same definition
 (NOT_IMPLEMENTED)

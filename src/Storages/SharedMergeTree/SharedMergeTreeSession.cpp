@@ -129,7 +129,8 @@ String describeOtherMember(const SharedMergeTreeSession::Identity & identity, co
 {
     return fmt::format(
         "The name {} in the table at {} belongs to another table (server {}, table UUID {}). If that one is gone, remove the name with "
-        "SYSTEM DROP REPLICA, and then use SYSTEM RESTORE REPLICA here. If it is not, all rows are there, and a new table with the same path and "
+        "SYSTEM DROP REPLICA on another server that has this table, or with FROM ZKPATH on a server that does not have it, and then use "
+        "SYSTEM RESTORE REPLICA here. If it is not, all rows are there, and a new table with the same path and "
         "another replica name has them, too",
         identity.replica, identity.table_path, member.server, member.table_uuid);
 }
