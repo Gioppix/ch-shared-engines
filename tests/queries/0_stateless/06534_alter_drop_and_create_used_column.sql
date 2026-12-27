@@ -11,6 +11,7 @@ CREATE TABLE t
     projected UInt64,
     indexed UInt64,
     `tuple` Tuple(x UInt64, y UInt64),
+    u_tuple Tuple(x UInt64, y UInt64) DEFAULT (7, 7),
     aliased UInt64 ALIAS unused + 1,
     `n.x` Array(UInt64),
     `n.y` Array(UInt64),
@@ -18,11 +19,11 @@ CREATE TABLE t
     own DateTime TTL own + INTERVAL 1 DAY,
     d DateTime,
     u UInt64,
-    PROJECTION p (SELECT k, projected ORDER BY projected),
+    u2 UInt64 DEFAULT 8,
+    PROJECTION p (SELECT k, projected, `n.x` ORDER BY projected),
     INDEX i indexed TYPE minmax GRANULARITY 1,
     INDEX i_tuple `tuple`.x TYPE minmax GRANULARITY 1,
-    INDEX i_alias aliased TYPE minmax GRANULARITY 1,
-    INDEX i_nested `n.x` TYPE bloom_filter GRANULARITY 1
+    INDEX i_alias aliased TYPE minmax GRANULARITY 1
 )
 ENGINE = MergeTree ORDER BY k TTL expires + INTERVAL 1 DAY
 SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, add_minmax_index_for_numeric_columns = 0, add_minmax_index_for_temporal_columns = 0;
@@ -39,24 +40,27 @@ ALTER TABLE t DROP COLUMN expires_v, ADD COLUMN expires_v DateTime DEFAULT now()
 ALTER TABLE t DROP COLUMN expires_v, RENAME COLUMN d TO expires_v; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 ALTER TABLE t DROP COLUMN projected, ADD COLUMN projected UInt64 DEFAULT 7; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 ALTER TABLE t DROP COLUMN projected, RENAME COLUMN u TO projected; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
-ALTER TABLE t DROP COLUMN indexed, ADD COLUMN indexed UInt64 DEFAULT 7; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 ALTER TABLE t DROP COLUMN indexed, RENAME COLUMN u TO indexed; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 -- With another command in between.
 ALTER TABLE t DROP COLUMN indexed, MODIFY COLUMN d DateTime64(3), RENAME COLUMN u TO indexed; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
--- The index uses only a part of the column, the source of an `ALIAS`, or a column of a `Nested` that is dropped as a whole.
-ALTER TABLE t DROP COLUMN `tuple`, ADD COLUMN `tuple` Tuple(x UInt64, y UInt64) DEFAULT (7, 7); -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+-- An index over a part of the column, one over an `ALIAS`, and a projection with a column of a `Nested` that is dropped as a whole.
+ALTER TABLE t DROP COLUMN `tuple`, RENAME COLUMN u_tuple TO `tuple`; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 ALTER TABLE t DROP COLUMN aliased, ADD COLUMN aliased UInt64 ALIAS u; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+ALTER TABLE t DROP COLUMN indexed, ADD COLUMN indexed UInt64 ALIAS u; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 ALTER TABLE t DROP COLUMN n, ADD COLUMN `n.x` Array(UInt64); -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 
 SELECT 'nothing has changed', count(), sum(projected), sum(indexed), sum(aliased), sum(`tuple`.x), any(u) FROM t;
 
--- Allowed: nothing uses the column, only its own TTL does, or the same statement drops the index and the projection as well.
+-- Allowed: nothing uses the column, only its own TTL does, an index does and the new column is not in the parts, or the same statement drops
+-- the index and the projection as well.
 ALTER TABLE t DROP COLUMN `n.y`, ADD COLUMN `n.y` Array(UInt64);
 ALTER TABLE t DROP COLUMN own, ADD COLUMN own DateTime DEFAULT toDateTime('2100-01-01 00:00:00', 'UTC') TTL own + INTERVAL 1 DAY;
-ALTER TABLE t DROP INDEX i, DROP COLUMN indexed, ADD COLUMN indexed UInt64 DEFAULT 7, ADD INDEX i indexed TYPE minmax GRANULARITY 1;
+ALTER TABLE t DROP COLUMN indexed, ADD COLUMN indexed UInt64 DEFAULT 7;
+SELECT 'added beside the index', count() FROM t WHERE indexed = 7;
+ALTER TABLE t DROP INDEX i, DROP COLUMN indexed, RENAME COLUMN u2 TO indexed, ADD INDEX i indexed TYPE minmax GRANULARITY 1;
 ALTER TABLE t DROP PROJECTION p, DROP COLUMN projected, RENAME COLUMN u TO projected, ADD PROJECTION p (SELECT k, projected ORDER BY projected);
 ALTER TABLE t MATERIALIZE INDEX i, MATERIALIZE PROJECTION p;
-SELECT 'indexed', count() FROM t WHERE indexed = 7;
+SELECT 'indexed', count() FROM t WHERE indexed = 8;
 SELECT 'projected', count() FROM t WHERE projected = 7 SETTINGS optimize_use_projections = 1;
 SELECT 'own', countIf(own = toDateTime('2100-01-01 00:00:00', 'UTC')) FROM t;
 

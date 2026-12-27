@@ -7240,11 +7240,13 @@ void checkKeysIndicesAndProjectionsBuildAsLoaded(const StorageInMemoryMetadata &
 /// The parts keep what was calculated from a column: the bounds of the TTL, projections, and indices. If one ALTER drops the column and
 /// creates another one with its name, the new definitions are valid, but what the parts have would count for the new column: the TTL
 /// would delete rows by the values of the old column, and queries would return or skip rows by them.
+/// An index is not read for a part that does not have its column, so a new stored column may be added beside an index.
 void checkUsedColumnsAreNotReplaced(
     const AlterCommands & commands, const StorageInMemoryMetadata & old_metadata, const StorageInMemoryMetadata & new_metadata, bool share_nested_offsets)
 {
     const auto & new_columns = new_metadata.columns;
     NameSet replaced_columns;
+    NameSet names_after_rename;
     NameSet dropped_indices;
     NameSet dropped_projections;
     for (const auto & command : commands)
@@ -7256,6 +7258,8 @@ void checkUsedColumnsAreNotReplaced(
             dropped_indices.insert(command.index_name);
         else if (command.type == AlterCommand::DROP_PROJECTION)
             dropped_projections.insert(command.projection_name);
+        else if (command.type == AlterCommand::RENAME_COLUMN)
+            names_after_rename.insert(command.rename_to);
         else if (command.type == AlterCommand::DROP_COLUMN)
         {
             if (new_columns.has(command.column_name))
@@ -7270,13 +7274,18 @@ void checkUsedColumnsAreNotReplaced(
     if (replaced_columns.empty())
         return;
 
-    auto check = [&](const Names & used_names, const String & user, std::string_view what_works)
+    NameSet columns_replaced_in_index;
+    for (const auto & name : replaced_columns)
+        if (names_after_rename.contains(name) || !old_metadata.columns.hasPhysical(name) || !new_columns.hasPhysical(name))
+            columns_replaced_in_index.insert(name);
+
+    auto check = [&](const NameSet & replaced, const Names & used_names, const String & user, std::string_view what_works)
     {
         for (const auto & name : used_names)
         {
             const auto column = new_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, name);
             const String column_name = column ? column->getNameInStorage() : name;
-            if (replaced_columns.contains(column_name))
+            if (replaced.contains(column_name))
                 throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
                     "Cannot drop the column {} and create another one with the same name in one ALTER, because {} uses it, and the existing "
                     "parts would keep what was calculated from the old column. {}",
@@ -7289,7 +7298,7 @@ void checkUsedColumnsAreNotReplaced(
         auto check_ttl = [&](const TTLDescription & ttl, const String & user)
         {
             for (const auto * columns : {&ttl.expression_source_columns, &ttl.where_expression_source_columns})
-                check(columns->getNames(), user, "Use another name for the new column");
+                check(replaced_columns, columns->getNames(), user, "Use another name for the new column");
         };
 
         const auto & table_ttl = new_metadata.table_ttl;
@@ -7305,7 +7314,7 @@ void checkUsedColumnsAreNotReplaced(
 
     for (const auto & projection : new_metadata.projections)
         if (old_metadata.projections.has(projection.name) && !dropped_projections.contains(projection.name))
-            check(projection.required_columns, fmt::format("the projection {}", backQuoteIfNeed(projection.name)),
+            check(replaced_columns, projection.required_columns, fmt::format("the projection {}", backQuoteIfNeed(projection.name)),
                 "Drop the projection first, then the column, and create both again");
 
     for (const auto & index : new_metadata.secondary_indices)
@@ -7322,7 +7331,7 @@ void checkUsedColumnsAreNotReplaced(
             const auto names = columns_of_definition.requiredColumns();
             used_names.insert(used_names.end(), names.begin(), names.end());
         }
-        check(used_names, fmt::format("the index {}", backQuoteIfNeed(index.name)),
+        check(columns_replaced_in_index, used_names, fmt::format("the index {}", backQuoteIfNeed(index.name)),
             index.isImplicitlyCreated() ? "Use another name for the new column" : "Drop the index first, then the column, and create both again");
     }
 }
