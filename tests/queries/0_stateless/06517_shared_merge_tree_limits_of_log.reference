@@ -2,6 +2,10 @@
 20
 -- it cannot read the parts when it joins: it does not hold back the log, and waits before it tries again
 1
+-- SYSTEM RESTORE REPLICA does not wait for that
+(BAD_ARGUMENTS)
+so there is nothing to restore
+60
 -- a replica is gone: inserts are refused until it is back
 (TABLE_IS_READ_ONLY)
 Keeper works, but the log of the table has N entries, at least twice as many as the setting `shared_merge_tree_max_log_entries` (3), because the replica 2 has applied it only to the entry N of N
