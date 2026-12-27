@@ -1094,6 +1094,16 @@ TEST_F(SharedMergeTreeCleaningTest, OrphanIsOnlyWhatNobodyCanOwn)
     EXPECT_EQ(find_orphans({part.uid}).first, Set{});
     zk->remove(table.retiredPath(part.uid));
 
+    /// A part that uses the objects of an owner without a record is damage.
+    auto user = makePart("all_2_2_0", other);
+    user.deps.push_back({part.uid, marker.incarnation, part.own_blobs, part.own_bytes});
+    for (const auto & path : {table.partsPath() + "/" + user.name, table.detachedPath() + "/" + user.uid})
+    {
+        zk->create(path, serializeRecord(user), zkutil::CreateMode::Persistent);
+        EXPECT_EQ(errorOf([&] { find_orphans({part.uid}); }), ErrorCodes::CORRUPTED_DATA);
+        zk->remove(path);
+    }
+
     /// A reference without a record of its owner is damage.
     addReference(part, other);
     EXPECT_EQ(errorOf([&] { find_orphans({part.uid}); }), ErrorCodes::CORRUPTED_DATA);

@@ -3183,9 +3183,9 @@ WHERE state != 'active';
 Find tables whose cleaning has failed.
 
 ```sql
-SELECT DISTINCT database, table, last_cleaning_time, last_cleaning_replica, last_cleaning_error
+SELECT DISTINCT database, table, last_cleaning_time, last_cleaning_replica, last_cleaning_error, last_sweep_error
 FROM system.shared_merge_tree_epochs
-WHERE last_cleaning_error != '';
+WHERE last_cleaning_error != '' OR last_sweep_error != '';
 ```
 
 Find commits whose outcome is not known. Only the server that has sent them knows about them.
