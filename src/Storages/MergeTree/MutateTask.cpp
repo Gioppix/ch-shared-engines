@@ -5959,8 +5959,19 @@ bool MutateTask::prepare()
         ctx->execute_ttl_type = MutationHelpers::shouldExecuteTTL(ctx->metadata_snapshot, ctx->interpreter->getColumnDependencies());
 
     if (ctx->execute_ttl_type == ExecuteTTLType::NORMAL)
-        MutationHelpers::dropTTLInfosOfChangedInputs(
-            ctx->new_data_part->ttl_infos, *ctx->metadata_snapshot, ctx->interpreter->getColumnsChangedByCommands());
+    {
+        /// The stored bounds can be those of the TTL before an `ALTER`. If all rows have expired by them, `TTLTransform` would delete the rows
+        /// without a look at the current TTL.
+        if (std::ranges::contains(ctx->commands_for_part, MutationCommand::MATERIALIZE_TTL, &MutationCommand::type))
+        {
+            ctx->new_data_part->ttl_infos.table_ttl = {};
+            ctx->new_data_part->ttl_infos.rows_where_ttl.clear();
+            ctx->new_data_part->ttl_infos.columns_ttl.clear();
+        }
+        else
+            MutationHelpers::dropTTLInfosOfChangedInputs(
+                ctx->new_data_part->ttl_infos, *ctx->metadata_snapshot, ctx->interpreter->getColumnsChangedByCommands());
+    }
 
     /// As a merge does, drop the stored TTL applied times without the setting, but only if `ttl.txt` is written again.
     /// A hardlinked `ttl.txt` keeps them, so the part in memory must keep them too.
