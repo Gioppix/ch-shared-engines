@@ -1,0 +1,6 @@
+-- the pool gets full
+-- each insert lets the replica look for a merge, but it takes no more jobs
+jobs	1
+taken	1
+-- all parts are merged as soon as there are free slots
+1	1

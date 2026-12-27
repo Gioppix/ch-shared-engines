@@ -3,6 +3,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
+#include <Common/SipHash.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -18,7 +19,9 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+    extern const int CORRUPTED_DATA;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int UNKNOWN_FORMAT_VERSION;
 }
 
 namespace SharedMergeTree
@@ -228,6 +231,7 @@ protected:
         part.storage = "packed";
         part.metadata_end = 10;
         part.index_end = 20;
+        part.metadata_hash = String(32, '0');
         part.own_blobs = 1;
         part.own_bytes = 100;
         part.blobs.push_back({AttemptID::parse(result.id).blobKey(marker.incarnation, marker.shards, 0), 100, "data.packed"});
@@ -1786,6 +1790,7 @@ TEST_F(SharedMergeTreeKeeperTest, CheckKeysInsideInlineManifest)
     added.small_files = serializeRecord(manifest);
     part.manifest = ManifestLocation{
         AttemptID::parse(part.uid).blobKey(marker.incarnation, marker.shards, 1), added.small_files->size()};
+    part.metadata_hash = sipHash128String(*added.small_files);
     part.own_bytes += added.small_files->size();
     EXPECT_NO_THROW(serializeRecord(change));
     EXPECT_THROW(insert->send(change, pin(0)), Exception);
@@ -2594,7 +2599,13 @@ TEST_F(SharedMergeTreeKeeperTest, RemoveOnlyInactiveNameAndKeepTheTable)
     EXPECT_THROW(table.removeMember(*zk, "r1", owner.epoch, close), Exception);
     EXPECT_TRUE(zk->exists(table.replicaPath("r1")));
     EXPECT_FALSE(zk->exists(table.logPath(1)));
-    EXPECT_EQ(table.removeMember(*zk, "r1", owner.epoch, close, nullptr, observe()), RemoveResult::Removed);
+    /// Another node shows that its server has come back.
+    zk->create("/server_is_alive", "", zkutil::CreateMode::Persistent);
+    EXPECT_EQ(table.removeMember(*zk, "r1", owner.epoch, close, nullptr, observe(), "/server_is_alive"), RemoveResult::Active);
+    EXPECT_TRUE(zk->exists(table.replicaPath("r1")));
+    EXPECT_FALSE(zk->exists(table.logPath(1)));
+    zk->remove("/server_is_alive");
+    EXPECT_EQ(table.removeMember(*zk, "r1", owner.epoch, close, nullptr, observe(), "/server_is_alive"), RemoveResult::Removed);
     EXPECT_EQ(table.removeMember(*zk, "r1", owner.epoch, close), RemoveResult::NotFound);
     EXPECT_TRUE(zk->getChildren("/t/members").empty());
     EXPECT_TRUE(zk->getChildren("/t/epochs").empty());
@@ -3176,6 +3187,64 @@ TEST_F(SharedMergeTreeKeeperTest, DropRefusesMalformedPartitionAndFenceNames)
     zk->remove(jobs + "/bad");
     table.finishDrop(*zk);
     EXPECT_FALSE(zk->exists("/t"));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, DropGoesOnAfterDamagedRecords)
+{
+    auto part = insertEntry(0).added.front().part;
+    const auto uid = AttemptID{owner.epoch, 'c', 1}.toString();
+    Strings unknown{table.partsPath() + "/" + part.name, "/t/detached/" + uid, "/t/retired/" + uid, table.logPath(1)};
+    for (const auto & path : unknown)
+        zk->create(path, "format version: 2\n", zkutil::CreateMode::Persistent);
+    /// These cannot hold a reference, so nobody looks at them.
+    zk->create("/t/deduplication_hashes/all_1", "format version: 2\n", zkutil::CreateMode::Persistent);
+    zk->create("/t/closed_epochs/" + String(32, '7'), "x", zkutil::CreateMode::Persistent);
+    ASSERT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+
+    /// A newer server can know more about each of these, so each one stops the drop. Everything else can be gone by then.
+    while (!unknown.empty())
+    {
+        String message;
+        try
+        {
+            table.finishDrop(*zk);
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), ErrorCodes::UNKNOWN_FORMAT_VERSION);
+            message = e.message();
+        }
+        const auto found = std::ranges::find_if(unknown, [&](const auto & path) { return message.contains(path); });
+        ASSERT_NE(found, unknown.end()) << message;
+        for (const auto & path : unknown)
+            EXPECT_TRUE(zk->exists(path)) << path;
+        EXPECT_TRUE(zk->exists("/t/dropping-" + marker.incarnation));
+
+        /// Damage does not stop it.
+        zk->set(*found, "format version: 1\nuid: x");
+        unknown.erase(found);
+    }
+    table.finishDrop(*zk);
+    EXPECT_FALSE(zk->exists("/t"));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, NobodyUsesTableWithDamagedRecovery)
+{
+    for (const auto & [data, code] : {std::pair("", ErrorCodes::CORRUPTED_DATA), std::pair("format version: 1\ngeneration", ErrorCodes::CORRUPTED_DATA),
+             std::pair("format version: 1\ngeneration: 0\nstate: future\nposition: 0\n", ErrorCodes::UNKNOWN_FORMAT_VERSION)})
+    {
+        zk->set("/t/recovery", data);
+        const auto opened = SharedMergeTreeKeeper::tryOpen(*zk, "/t", marker.root);
+        ASSERT_EQ(opened.state, OpenState::Damaged) << data;
+        try
+        {
+            std::rethrow_exception(opened.error);
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), code) << data;
+        }
+    }
 }
 
 TEST_F(SharedMergeTreeKeeperTest, DropDoesNotParseAnotherTablesRecords)

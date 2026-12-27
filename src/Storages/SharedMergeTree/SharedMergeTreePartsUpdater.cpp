@@ -149,13 +149,11 @@ void SharedMergeTreePartsUpdater::stop()
     opening_pool.wait();
 }
 
-SharedMergeTreePartsUpdater::TrackedPartPtr SharedMergeTreePartsUpdater::track(
-    const PartRecord & record, std::optional<String> small_files) const
+SharedMergeTreePartsUpdater::TrackedPartPtr SharedMergeTreePartsUpdater::track(const PartRecord & record) const
 {
     auto res = std::make_shared<TrackedPart>();
     res->info = MergeTreePartInfo::fromPartName(record.name, storage.format_version);
     res->record = std::make_shared<const PartRecord>(record);
-    res->small_files = std::move(small_files);
     return res;
 }
 
@@ -581,7 +579,9 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
     TrackedParts added;
     for (auto & record : entry.added)
     {
-        auto part = track(record.part, std::move(record.small_files));
+        auto part = track(record.part);
+        part->small_files = std::move(record.small_files);
+        part->small_files_entry = number;
         const auto info = part->info;
         added.emplace(info, std::move(part));
     }
@@ -601,15 +601,11 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} adds the part {} again", number, part->record->name);
     }
 
-    AppliedEntry applied{number, entry.id, {}};
-    for (const auto & record : entry.removed)
-        applied.removed.push_back(record.uid);
-
     LOG_TRACE(log, "Applying the log entry {} of the type '{}' from the replica {}: {} parts are added, {} are removed",
         number, entry.type, entry.replica, added.size(), removed.size());
     change(std::move(added), removed, {number, entry.id});
     /// Nothing can fail between these two, so no running merge misses that its sources are gone.
-    storage.onApplied(applied);
+    storage.onApplied(entry);
 }
 
 void SharedMergeTreePartsUpdater::change(
@@ -748,6 +744,13 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
     bool is_added = false;
     try
     {
+        /// This is only a copy, so the part does not need it. But it can come from a defect of the writer.
+        if (part->small_files && !part->record->isMetadata(*part->small_files))
+        {
+            LOG_WARNING(log, "The small files of the part {} ({}) in the log entry {} are damaged. They are read from the object storage",
+                part->record->name, part->record->uid, part->small_files_entry);
+            part->small_files.reset();
+        }
         opened = storage.openPart(*part->record, part->small_files);
         chassert(opened->getNameForCacheKey() == StorageSharedMergeTree::getPartDirectory(part->record->name, part->record->uid));
         part->small_files.reset();

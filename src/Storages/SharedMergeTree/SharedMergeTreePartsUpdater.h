@@ -55,15 +55,6 @@ public:
 
     using Floor = SharedMergeTreeKeeper::Floor;
 
-    /// What an applied entry has changed.
-    struct AppliedEntry
-    {
-        Int64 number = -1;
-        String id;
-        /// The uids of the parts that are not active any more.
-        VectorWithMemoryTracking<String> removed;
-    };
-
     /// A commit whose reply was lost. Nothing of it can be deleted until `resolveCommits` has found out what has become of it.
     /// `commit` keeps the floor, so its evidence stays in the log until then.
     struct Unresolved
@@ -156,8 +147,9 @@ private:
     {
         MergeTreePartInfo info;
         std::shared_ptr<const SharedMergeTree::PartRecord> record;
-        /// From the log entry, until the part is open. Only used by whoever opens the part.
+        /// The copy from this log entry, until the part is open. Only used by whoever opens the part.
         std::optional<String> small_files;
+        Int64 small_files_entry = -1;
 
         /// Guarded by `opening_mutex`.
         MergeTreeData::DataPartPtr part;
@@ -201,7 +193,7 @@ private:
         TrackedParts parts;
     };
 
-    TrackedPartPtr track(const SharedMergeTree::PartRecord & record, std::optional<String> small_files = {}) const;
+    TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
     static void checkSupported(Int64 number, const SharedMergeTree::LogEntry & entry);
     struct ReadEntry
     {

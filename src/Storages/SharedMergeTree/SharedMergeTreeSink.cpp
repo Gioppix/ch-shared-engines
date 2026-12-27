@@ -36,7 +36,6 @@ namespace ProfileEvents
     extern const Event DuplicatedInsertedBlocks;
     extern const Event DuplicationElapsedMicroseconds;
     extern const Event SelfDuplicatedAsyncInserts;
-    extern const Event SharedMergeTreeSmallFilesLeftOutOfLongLog;
 }
 
 namespace DB
@@ -55,7 +54,6 @@ namespace ErrorCodes
 namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
-    extern const MergeTreeSettingsUInt64 shared_merge_tree_max_bytes_of_small_files_in_log;
 }
 
 namespace FailPoints
@@ -85,9 +83,6 @@ namespace
 /// An insert is successful as soon as its entry is in the log. It waits a moment, so that statements that do not wait for the
 /// log, such as reads from `system.parts`, see its part.
 constexpr UInt64 max_wait_for_own_entry_ms = 1000;
-/// For one log entry, whatever the setting allows for a part. An entry of an insert adds one part. Every replica reads it.
-/// The bytes are counted before they are escaped, which doubles them at most.
-constexpr UInt64 max_bytes_of_small_files_in_entry = 256 * 1024;
 
 /// For work that comes after the commit and that the insert does not depend on. With an exception, the client would insert the
 /// rows again.
@@ -275,12 +270,7 @@ void SharedMergeTreeSink::finishDelayedParts()
         Stopwatch watch;
         {
             ProfileEventsScope counters_scope(&new_part.counters);
-            UInt64 max_bytes = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_bytes_of_small_files_in_log];
-            if (max_bytes != 0 && storage.updater->isLogTooLongForSmallFiles())
-            {
-                ProfileEvents::increment(ProfileEvents::SharedMergeTreeSmallFilesLeftOutOfLongLog);
-                max_bytes = 0;
-            }
+            const UInt64 max_bytes = storage.getMaxBytesOfSmallFiles();
 
             /// Each time the rows of at least one token are removed.
             while (true)
@@ -288,7 +278,7 @@ void SharedMergeTreeSink::finishDelayedParts()
                 if (query_status)
                     query_status->checkTimeLimit();
 
-                SharedMergeTreePartAttempt::keepSmallFiles(*new_part.temp_part->part, std::min(max_bytes, max_bytes_of_small_files_in_entry));
+                new_part.attempt->keepSmallFiles(*new_part.temp_part->part, max_bytes);
                 new_part.temp_part->finalize();
                 new_part.temp_part->part->getDataPartStorage().commitTransaction();
 
@@ -526,7 +516,7 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
     const auto tokens = getTokens(new_part);
 
     auto record = attempt.makeRecord(*part);
-    const auto small_files = SharedMergeTreePartAttempt::takeSmallFiles(*part, record);
+    const auto small_files = attempt.takeSmallFiles();
 
     FailPointInjection::pauseFailPoint(FailPoints::smt_insert_pause_before_commit);
 

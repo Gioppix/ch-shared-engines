@@ -77,14 +77,16 @@ public:
     /// The part belongs to this epoch and cannot be committed under another one.
     const SharedMergeTreeSession::Joined & getJoined() const { return *joined; }
 
-    /// The record of the finished part under its final name. For a part with full storage, this writes the manifest.
-    SharedMergeTree::PartRecord makeRecord(const IMergeTreeDataPart & part) const;
+    /// Has to be called before the archives of the part and of its projections are written. Their beginnings are kept in memory,
+    /// because the record has a hash of them.
+    void keepSmallFiles(IMergeTreeDataPart & part, UInt64 max_bytes);
 
-    /// For the log entry: the beginning of the archive up to `metadata_end`. With it, a replica opens the part without a request
-    /// to object storage. `keepSmallFiles` has to be called before the archive is written. Returns nothing if it is longer than
-    /// `max_bytes`, and for a part with full storage.
-    static void keepSmallFiles(IMergeTreeDataPart & part, size_t max_bytes);
-    static std::optional<String> takeSmallFiles(IMergeTreeDataPart & part, const SharedMergeTree::PartRecord & record);
+    /// The record of the finished part under its final name. For a part with full storage, this writes the manifest.
+    SharedMergeTree::PartRecord makeRecord(IMergeTreeDataPart & part);
+
+    /// After `makeRecord`, for the log entry: the bytes that the metadata hash covers. With them, a replica opens a packed part
+    /// without a request to object storage. Returns nothing if they are longer than `max_bytes` or the limit of an entry.
+    std::optional<String> takeSmallFiles();
 
     /// Directly before a request is sent. From here on nothing is deleted, unless `discard` is called. Another request can be sent
     /// as soon as it is proven that the last one is not in the log and never will be.
@@ -100,7 +102,7 @@ private:
         SharedMergeTreeSession::JoinedPtr joined_, char kind, const String & directory, std::function<void()> on_discard_, LoggerPtr log_,
         SharedMergeTreePartDirectories::WriterPtr writer_);
 
-    void writeManifest(const SharedMergeTree::Manifest & manifest, SharedMergeTree::PartRecord & record) const;
+    void writeManifest(const SharedMergeTree::Manifest & manifest, SharedMergeTree::PartRecord & record);
 
     enum class State
     {
@@ -118,6 +120,9 @@ private:
     const LoggerPtr log;
     SharedMergeTreePartDirectories::WriterPtr writer;
     String id_string;
+    size_t max_bytes_of_small_files = 0;
+    /// The beginning of the archive up to `metadata_end`, or the manifest of a part with full storage.
+    String small_files;
     State state = State::Writing;
 };
 

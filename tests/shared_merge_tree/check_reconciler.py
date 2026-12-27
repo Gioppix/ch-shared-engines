@@ -12,7 +12,7 @@ import reconcile
 from kazoo.exceptions import NoNodeError
 
 from reconcile import Audit, Bucket, KeeperSnapshot, main
-from records import lines, part_name, read_log, read_manifest, read_part, read_retired, record
+from records import lines, part_name, read_log, read_manifest, read_part, read_retired, record, siphash128
 
 ROOT = "/root"
 INC = "a" * 32
@@ -26,9 +26,10 @@ UID = f"{EPOCH}-i0"
 BLOB = f"00/{INC}/{EPOCH}/i0/0"
 TABLE = f"recovery/{INC}/table"
 IDENTITY = f"incarnation: {INC}\nroot id: {EPOCH}\nshards: 1\n"
+HASH = siphash128(b"d")
 PART = (
     f"name: p_1_1_1\nuid: {UID}\nrows: 1\nbytes: 4\nuncompressed bytes: 4\nmetadata version: 0\n"
-    f"partition: 00\nchecksum: FAFAFAFAFAFAFAFAFAFAFAFAFAFAFAFA\ncreated: 1\nstorage: packed\nhead: 1\t2\nown blobs: 1\nown bytes: 4\nblob: {BLOB}\t4\tdata.packed\n"
+    f"partition: 00\nchecksum: FAFAFAFAFAFAFAFAFAFAFAFAFAFAFAFA\ncreated: 1\nstorage: packed\nhead: 1\t2\nmetadata hash: {HASH}\nown blobs: 1\nown bytes: 4\nblob: {BLOB}\t4\tdata.packed\n"
 )
 SCHEMA = b"metadata format version: 1\nmode: 0\nsign column: \nprimary key: a\n"
 
@@ -38,6 +39,17 @@ def encode(text):
 
 
 class RecordTest(unittest.TestCase):
+    def test_siphash(self):
+        # The values are from `lower(hex(reverse(sipHash128(...))))` of a server.
+        for size, expected in (
+            (0, "f711edcba8b6b5e5e983a656dbc1b532"),
+            (1, "3d3c7f02d94fd3a6b66674a890b4162b"),
+            (7, "d641d8be4d20e945c138b61f0eb99c90"),
+            (8, "f930f1dd122d01d361b497043ded19cc"),
+            (200, "60d072af03d521496d73a2e67a817003"),
+        ):
+            self.assertEqual(siphash128(bytes(i * 37 % 256 for i in range(size))), expected)
+
     def test_part_limits(self):
         last = (1 << 31) - 1
         self.assertEqual(part_name(f"p-A3_0_{last}_999999998_{last}"), ("p-A3", 0, last, 999999998, last))
@@ -199,6 +211,32 @@ class RecordTest(unittest.TestCase):
         ):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 read_manifest(data, UID)
+        columns = encode(f"uid: {UID}\nfile: invalidated_system_columns.txt\t1\n\n") + b"x"
+        self.assertEqual(read_manifest(columns, UID), [])
+        with self.assertRaisesRegex(ValueError, "patch part"):
+            read_manifest(columns, UID, True)
+        with self.assertRaisesRegex(ValueError, "object for"):
+            read_manifest(encode(f"uid: {UID}\nblob: {BLOB}\t1\tinvalidated_system_columns.txt\n\n"), UID)
+
+    def test_invalidated_columns(self):
+        def check(part):
+            read_part(lines(encode(part)))
+
+        columns = "invalidated columns: _block_number\\n_block_offset\\n\n"
+        check(PART + columns)
+        full = PART.replace("storage: packed\nhead: 1\t2", "storage: full\nhead: 0\t0").split("blob: ")[0]
+        full += f"manifest: {BLOB}\t4\n"
+        check(full)
+        patch_part = PART.replace("p_1_1_1", "patch-a-p_1_1_0_2").replace(UID, EPOCH + "-u0")
+        check(patch_part)
+        for part, message in (
+            (full + columns, "full or a patch"),
+            (patch_part + columns, "full or a patch"),
+            (PART + "invalidated columns: \n", "empty"),
+            (PART + f"blob: {BLOB[:-1]}1\t4\tinvalidated_system_columns.txt\n", "object for"),
+        ):
+            with self.subTest(part=part), self.assertRaisesRegex(ValueError, message):
+                check(part)
 
     def test_log_shape(self):
         def entry(kind, extra="", identity=None):
@@ -235,6 +273,7 @@ class RecordTest(unittest.TestCase):
             entry("alter"),
             encode(CREATE),
             entry("insert", "", UID),
+            entry("update"),
             entry("insert", add, EPOCH + "-i1"),
             entry("insert", add[:-1], UID),
             entry("insert", add[:-1] + "small files: ab\n\n", UID),
@@ -265,7 +304,7 @@ class RecordTest(unittest.TestCase):
         def log(kind, name, extra=""):
             suffix = {"merge": "m", "mutate": "m", "insert": "i", "update": "u"}.get(kind, "c") + "7"
             uid = f"{EPOCH}-{suffix}"
-            identity = f"{EPOCH}-f8" if kind in {"move in", "replace"} else uid
+            identity = f"{EPOCH}-f8" if kind in {"move in", "replace", "update"} else uid
             part = PART.replace("p_1_1_1", name).replace(UID, uid).replace("/i0/", f"/{suffix}/")
             if kind == "move in":
                 extra += f"cross: {EPOCH}-f9\t{INC}\n"
@@ -296,10 +335,30 @@ class RecordTest(unittest.TestCase):
         read_log(log("attach", "p_4_4_0", detached.replace("p_1_1_0", "p_1_2_2_3")), 1)
         read_log(log("update", "patch-a-p_1_1_0_2"), 1)
         read_log(log("update", "patch-a-p_0_0_0_1"), 1)
+
+        def update(count, uid=lambda i: i + 6):
+            data = log("update", "patch-a-p_1_1_0_2")
+            for i in range(2, count + 1):
+                part = log("update", f"patch-a-p_{i}_{i}_0_2").split(b"add: ")[1]
+                data += b"add: " + part.replace(b"u7", f"u{uid(i)}".encode())
+            return data
+
+        read_log(update(1000), 1)
+        with self.assertRaisesRegex(ValueError, "wrong number of patch parts"):
+            read_log(update(1001), 1)
+        with self.assertRaisesRegex(ValueError, "duplicate addition uid"):
+            read_log(update(2, lambda i: 7), 1)
         read_log(log("merge", "p_1_1_1", remove), 1)
         read_log(log("mutate", "p_1_1_0_2", remove), 1)
         with self.assertRaisesRegex(ValueError, "unexpected uid kind"):
             read_log(log("insert", "p_1_1_1").replace(b"-i7", b"-m7").replace(b"/i7/", b"/m7/"), 1)
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            read_log(
+                log("update", "patch-a-p_1_1_0_2").replace(
+                    b"id: " + EPOCH.encode() + b"-f8", b"id: " + EPOCH.encode() + b"-u7"
+                ),
+                1,
+            )
         for data in (
             log("insert", "p_1_1_2"),
             log("insert", "patch-a-p_1_1_0"),
@@ -1508,7 +1567,7 @@ class AuditTest(unittest.TestCase):
         part = PART.replace("p_1_1_1", name).replace(UID, uid).replace(BLOB, key)
         self.nodes[f"/t/parts/{name}"] = part
         self.nodes["/t/log/log-0000000002"] = (
-            f"type: update\nepoch: {EPOCH}\nid: {uid}\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
+            f"type: update\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 1\n"
             f"add: {name}\n{part}\n"
         )
         self.objects[key] = b"data"
@@ -1627,6 +1686,44 @@ class AuditTest(unittest.TestCase):
                 self.nodes["/t/parts/p_1_1_1"] = PART.replace(field, change)
                 self.assertIn("unexplained", self.audit()[1])
 
+    def test_metadata_hash(self):
+        path = "/t/parts/p_1_1_1"
+        log = "/t/log/log-0000000001"
+        second = BLOB[:-1] + "1"
+        self.objects[second] = b"123456"
+
+        def check(projections, expected, digest=HASH, blob=f"blob: {second}\t6\ta.proj/data.packed\n"):
+            part = (
+                PART.replace(HASH, digest)
+                .replace("own blobs: 1", "own blobs: 2")
+                .replace("own bytes: 4", "own bytes: 10")
+            )
+            part += blob + "".join(f"projection: {line}\n" for line in projections)
+            nodes = {path: part, log: self.nodes[log].replace(PART, part)}
+            with self.subTest(projections=projections, digest=digest), patch.dict(self.nodes, nodes):
+                if expected is None:
+                    self.assertEqual(self.audit(), (0, ""))
+                elif isinstance(expected, str):
+                    self.assertIn(expected, self.audit()[1])
+                else:
+                    with self.assertRaisesRegex(ValueError, expected[0]):
+                        self.audit()
+
+        good = f"a\t2\t{siphash128(b'12')}"
+        whole = f"a\t6\t{siphash128(b'123456')}"
+        check([good], None)
+        check([whole], None)
+        check([good], "wrong metadata hash of data.packed", digest=siphash128(b"da"))
+        check([f"a\t3\t{siphash128(b'12')}"], "wrong metadata hash of a.proj/data.packed")
+        check([whole.replace("\t6\t", "\t7\t")], "packed head outside a.proj/data.packed")
+        check([f"a\t0\t{siphash128(b'')}"], ["empty head"])
+        for lines_ in ([], [good, good], [good, good.replace("a", "b", 1)], [good.replace("a", "b", 1)]):
+            check(lines_, ["disagree with its record"])
+        check([good], ["disagree with its record"], blob=f"blob: {second}\t6\ta.proj/other\n")
+        # Without the object there is nothing to compare, and the audit names the reason.
+        self.objects.pop(second)
+        check([good], f"missing blob {second}")
+
     def test_head_out_of_bounds(self):
         for key in ("/t/parts/p_1_1_1", "/t/log/log-0000000001"):
             self.nodes[key] = self.nodes[key].replace("head: 1\t2", "head: 1\t4")
@@ -1641,7 +1738,7 @@ class AuditTest(unittest.TestCase):
         log = "/t/log/log-0000000001"
         self.nodes[log] = (
             self.nodes[log].replace("own blobs: 1", "own blobs: 2").replace("own bytes: 4", "own bytes: 10")[:-1]
-            + f"blob: {second}\t6\tp.proj/data.packed\n\n"
+            + f"projection: p\t2\t{siphash128(b'12')}\nblob: {second}\t6\tp.proj/data.packed\n\n"
         )
         self.nodes["/t/log/log-0000000002"] = (
             f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
@@ -1695,7 +1792,8 @@ class AuditTest(unittest.TestCase):
         log = "/t/log/log-0000000001"
         self.nodes[log] = (
             self.nodes[log].split("storage:")[0]
-            + f"storage: full\nhead: 0\t0\nown blobs: 2\nown bytes: {total}\nmanifest: {manifest_key}\t{len(manifest)}\n\n"
+            + f"storage: full\nhead: 0\t0\nmetadata hash: {siphash128(manifest)}\n"
+            + f"own blobs: 2\nown bytes: {total}\nmanifest: {manifest_key}\t{len(manifest)}\n\n"
         )
         self.nodes["/t/log/log-0000000002"] = (
             f"type: drop\nepoch: {EPOCH}\nid: {EPOCH}-f2\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
@@ -1707,6 +1805,14 @@ class AuditTest(unittest.TestCase):
             self.assertIn("manifest small files mismatch", self.audit()[1])
         self.objects[manifest_key] = manifest.replace(b"\t4\t", b"\t3\t")
         self.assertIn("size mismatch", self.audit()[1])
+        self.assertIn("wrong metadata hash of the manifest", self.audit()[1])
+        for change, message in (
+            (("head:", f"projection: a\t2\t{HASH}\nhead:"), "full part"),
+            ((f"manifest: {manifest_key}\t{len(manifest)}", f"blob: {BLOB}\t4\tx.bin"), "full part"),
+        ):
+            with patch.dict(self.nodes, {log: self.nodes[log].replace(*change)}):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
+                    self.audit()
 
     def test_partial_retired_owner(self):
         owner = EPOCH + "-i1"
@@ -2388,7 +2494,7 @@ class AuditTest(unittest.TestCase):
                 self.nodes["/t/parts/p_1_1_1"] = PART + line + "\n"
                 self.audit()
         self.nodes["/t/parts/p_1_1_1"] = PART.replace("data.packed", "other")
-        with self.assertRaisesRegex(ValueError, "expected one data.packed"):
+        with self.assertRaisesRegex(ValueError, "disagree with its record"):
             self.audit()
         self.nodes["/t/parts/p_1_1_1"] = PART
         self.objects.pop(BLOB)

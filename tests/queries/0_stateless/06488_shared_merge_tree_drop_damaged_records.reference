@@ -1,0 +1,9 @@
+-- damaged records are removed, too
+0
+Error	It has 1 bytes, the first ones are 'x': Invalid SharedMergeTree field 'format version'
+-- a newer server may have written the record, so somebody has to decide, and the statement does not wait for that
+(UNKNOWN_FORMAT_VERSION)
+newer
+1
+-- the server goes on by itself afterwards
+0
