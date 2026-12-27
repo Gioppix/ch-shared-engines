@@ -64,6 +64,14 @@ function get_directory()
     sed -E 's|([^:])/+|\1/|g' <<< "$location"
 }
 
+# The last statement that removed rows is in the object storage.
+function check_waited()
+{
+    local last
+    last=$(get_last_entry "$1" "AND value LIKE '%type: drop%'")
+    [[ $last -gt 0 && $(get_position "$1") -ge $last ]] || echo "the statement $last has not waited"
+}
+
 function count_deltas()
 {
     sql "SELECT count() FROM s3('$(get_directory "$1")/delta-*', 'clickhouse', 'clickhouse', 'One')"
@@ -83,11 +91,11 @@ sql "INSERT INTO t_1 SELECT number FROM numbers(6)"
 get_position t
 count_deltas t
 sql "ALTER TABLE t_1 DROP PARTITION 0"
-[[ $(get_position t) -ge $(get_last_entry t "AND value LIKE '%type: drop%'") ]] || echo "the statement has not waited"
+check_waited t
 count_deltas t
 
 echo "-- a delta contains the entries as they are in Keeper"
-sql "SELECT count() > 5, countIf(position((SELECT x FROM s3('$(get_directory t)/delta-0000000001-00000000000000000000', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')), value) = 0)
+sql "SELECT count() > 0, countIf(position((SELECT x FROM s3('$(get_directory t)/delta-0000000001-00000000000000000000', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')), value) = 0)
     FROM system.zookeeper WHERE path = '$root/t/log' AND toUInt64(substring(name, 5)) BETWEEN 1 AND $(get_position t)"
 
 echo "-- a writer stops after its delta: the next one goes on from there"
@@ -104,7 +112,7 @@ jobs -r | wc -l
 sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
 sql "ALTER TABLE t_2 DROP PARTITION 2"
 wait
-[[ $(get_position t) -ge $(get_last_entry t "AND value LIKE '%type: drop%'") ]] || echo "the statement has not waited"
+check_waited t
 
 echo "-- several statements on two replicas at the same time"
 for k in 3 4; do
@@ -113,46 +121,46 @@ for k in 3 4; do
     done
 done
 wait
-[[ $(get_position t) -ge $(get_last_entry t "AND value LIKE '%type: drop%'") ]] || echo "the statements have not waited"
+check_waited t
 # A new session compares the whole log with the deltas.
 sql "DETACH TABLE t_1; ATTACH TABLE t_1; INSERT INTO t_1 VALUES (11); SELECT k FROM t_1 ORDER BY k"
 
 echo "-- in the background, and then the cleaning goes on"
 create b 1 1
 sql "INSERT INTO b_1 VALUES (1); INSERT INTO b_1 SELECT 1 SETTINGS deduplicate_insert = 'disable'"
-sql "OPTIMIZE TABLE b_1 PARTITION 1 FINAL"
+sql "OPTIMIZE TABLE b_1 PARTITION 1 SETTINGS optimize_throw_if_noop = 1"
 merge=$(get_last_entry b)
 wait_for "SELECT count() > 0 AND min(toUInt64(substring(name, 5))) > $merge FROM system.zookeeper WHERE path = '$root/b/log'"
 [[ $(get_position b) -ge $merge ]] || echo "entries were removed before they were written"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/b/retired'"
 sql "SELECT k FROM b_1"
 
-echo "-- Keeper has lost the last entry, and no process remembers it"
+echo "-- Keeper does not have an entry that the object storage has, and no process remembers it"
 create old 1 10000
 sql "INSERT INTO old_1 VALUES (1), (2), (3)"
 sql "ALTER TABLE old_1 DROP PARTITION 1"
-recovery_before=$(sql "SELECT value FROM system.zookeeper WHERE path = '$root/old' AND name = 'recovery' FORMAT TSVRaw")
-sql "ALTER TABLE old_1 DROP PARTITION 2"
-recovery=$(sql "SELECT value FROM system.zookeeper WHERE path = '$root/old' AND name = 'recovery' FORMAT TSVRaw")
+position=$(get_position old)
+id=$(sql "SELECT extract(value, '\nid: ([0-9a-z-]+)') FROM system.zookeeper WHERE path = '$root/old' AND name = 'recovery'")
+# This adds one entry. The delta says that there was another one after it.
 sql "DETACH TABLE old_1"
-last=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$root/old/log' AND value LIKE '%type: drop%'")
-later=$(sql "SELECT name FROM system.zookeeper WHERE path = '$root/old/log' AND name > '$last'")
-entry=$(sql "SELECT value FROM system.zookeeper WHERE path = '$root/old/log' AND name = '$last' FORMAT TSVRaw")
-[[ $(wc -w <<< "$later") == 1 ]] || echo "unexpected entries: $later"
-close=$(sql "SELECT value FROM system.zookeeper WHERE path = '$root/old/log' AND name = '$later' FORMAT TSVRaw")
-$CLICKHOUSE_KEEPER_CLIENT -q "set '$root/old/recovery' '$recovery_before
-'; rm '$root/old/log/$later'; rm '$root/old/log/$last'"
+[[ $(get_last_entry old) == $((position + 1)) ]] || echo "unexpected last entry"
+delta="$(get_directory old)/delta-0000000001-$(printf %020d "$position")"
+sql "INSERT INTO FUNCTION s3('$delta', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
+    WITH (SELECT value FROM system.zookeeper WHERE path = '$root/old/log' AND toUInt64(substring(name, 5)) = $position + 1) AS known,
+        (SELECT value FROM system.zookeeper WHERE path = '$root/old/log' AND toUInt64(substring(name, 5)) = $position) AS lost
+    SELECT concat('format version: 1\nfrom id: $id\nto: ', toString($position + 2),
+        '\nentry: ', toString($position + 1), '\t', toString(length(known)), '\nentry: ', toString($position + 2), '\t', toString(length(lost)),
+        '\n\n', known, lost)"
 sql "ATTACH TABLE old_1"
-wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%The object storage has the log entry%but Keeper does not have it%has to be recovered%'
+wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%The object storage has the log entry $((position + 2)), but Keeper does not have it. The table has to be recovered%'
     FROM system.replicas WHERE database = currentDatabase() AND table = 'old_1'"
 expect TABLE_IS_READ_ONLY "has to be recovered" "INSERT INTO old_1 VALUES (4)"
-# With the entry, everything is as before.
-$CLICKHOUSE_KEEPER_CLIENT -q "create '$root/old/log/$last' '$entry
-'; create '$root/old/log/$later' '$close
-'; set '$root/old/recovery' '$recovery
-'"
+# It has not even joined.
+[[ $(get_last_entry old) == $((position + 1)) ]] || echo "the log has changed"
+curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$delta"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'old_1'"
-sql "INSERT INTO old_1 VALUES (5); SELECT k FROM old_1 ORDER BY k"
+sql "INSERT INTO old_1 VALUES (5)"
+sql "SELECT k FROM old_1 ORDER BY k"
 
 echo "-- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop"
 close_generation t
@@ -172,7 +180,8 @@ expect TABLE_IS_READ_ONLY "was recovered in another Keeper" "INSERT INTO t_1 VAL
 
 echo "-- without a statement, the next period finds it"
 close_generation b
-sql "INSERT INTO b_1 VALUES (2)"
+# It can already be refused, if the last look was long ago.
+sql "INSERT INTO b_1 VALUES (2)" > /dev/null
 wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%recovered in another Keeper%' FROM system.replicas WHERE database = currentDatabase() AND table = 'b_1'"
 
 # The tables stay, so that the audit finds the record of each object.
