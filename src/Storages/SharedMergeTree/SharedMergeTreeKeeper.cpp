@@ -1883,7 +1883,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
                 throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "The part {} uses objects of another SharedMergeTree table", part.name);
             const auto owner = protected_owners.find(dep.uid);
             if (owner == protected_owners.end() || owner->second != std::pair{dep.own_blobs, dep.own_bytes})
-                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
                     "The part {} uses objects of {}, but no part that this commit removes has the same ones", part.name, dep.uid);
             const auto references = joinZooKeeperPath(root, "refs", dep.uid);
             ops.emplace_back(makeCreateRequest(references, "", zkutil::CreateMode::Persistent, /*ignore_if_exists=*/ true));

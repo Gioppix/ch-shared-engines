@@ -988,7 +988,8 @@ TEST_F(SharedMergeTreeCleaningTest, OwnerGoesAfterTheLastPartThatUsesIt)
     auto clean_all = [&]
     {
         size_t count = 0;
-        for (const auto & garbage : find().garbage)
+        const auto found = find();
+        for (const auto & garbage : found.garbage)
         {
             const auto cleaning = begin(garbage);
             EXPECT_TRUE(cleaning && finish(*cleaning));
