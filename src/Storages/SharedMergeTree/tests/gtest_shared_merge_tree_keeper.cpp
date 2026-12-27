@@ -2599,7 +2599,13 @@ TEST_F(SharedMergeTreeKeeperTest, RemoveOnlyInactiveNameAndKeepTheTable)
     EXPECT_THROW(table.removeMember(*zk, "r1", owner.epoch, close), Exception);
     EXPECT_TRUE(zk->exists(table.replicaPath("r1")));
     EXPECT_FALSE(zk->exists(table.logPath(1)));
-    EXPECT_EQ(table.removeMember(*zk, "r1", owner.epoch, close, nullptr, observe()), RemoveResult::Removed);
+    /// Another node shows that its server has come back.
+    zk->create("/server_is_alive", "", zkutil::CreateMode::Persistent);
+    EXPECT_EQ(table.removeMember(*zk, "r1", owner.epoch, close, nullptr, observe(), "/server_is_alive"), RemoveResult::Active);
+    EXPECT_TRUE(zk->exists(table.replicaPath("r1")));
+    EXPECT_FALSE(zk->exists(table.logPath(1)));
+    zk->remove("/server_is_alive");
+    EXPECT_EQ(table.removeMember(*zk, "r1", owner.epoch, close, nullptr, observe(), "/server_is_alive"), RemoveResult::Removed);
     EXPECT_EQ(table.removeMember(*zk, "r1", owner.epoch, close), RemoveResult::NotFound);
     EXPECT_TRUE(zk->getChildren("/t/members").empty());
     EXPECT_TRUE(zk->getChildren("/t/epochs").empty());

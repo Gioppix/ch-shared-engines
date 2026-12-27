@@ -69,3 +69,92 @@ def test_server_dies_before_the_commit_of_its_merge():
     assert node1.query(content) == "4\t6\t['all_0_3_2']\n"
     node2.query("SYSTEM SYNC REPLICA t")
     assert node2.query(content) == "4\t6\t['all_0_3_2']\n"
+
+
+def test_replicated_database():
+    """The replicas get the table from the log of the database, and a new one from the metadata of the database in Keeper."""
+
+    create_database = "CREATE DATABASE r ENGINE = Replicated('/clickhouse/databases/r', 's1', '{replica}')"
+    for node in (node1, node2):
+        node.query(create_database)
+    node1.query("CREATE TABLE r.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3'")
+    node1.query("INSERT INTO r.t VALUES (1)")
+    node2.query("INSERT INTO r.t VALUES (2)")
+    for node in (node1, node2):
+        node.query("SYSTEM SYNC REPLICA r.t")
+        assert node.query("SELECT k FROM r.t ORDER BY k") == "1\n2\n"
+
+    uuid = node1.query("SELECT uuid FROM system.tables WHERE database = 'r' AND name = 't'").strip()
+    members = f"SELECT name FROM system.zookeeper WHERE path = '/clickhouse/tables/{uuid}/s1/members' ORDER BY name"
+    assert node1.query(members) == "1\n2\n"
+
+    node2.query("DROP DATABASE r SYNC")
+    assert node1.query(members) == "1\n"
+    node2.query(create_database)
+    node2.query("SYSTEM SYNC DATABASE REPLICA r")
+    assert node1.query(members) == "1\n2\n"
+    assert node2.query("SELECT k FROM r.t ORDER BY k") == "1\n2\n"
+
+    # Each replica drops its own table, and the last one the data. The statement does not wait for the end of this on node2.
+    node1.query("DROP TABLE r.t SYNC")
+    nodes = f"SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = '{uuid}'"
+    node1.query_with_retry(nodes, retry_count=60, sleep_time=1, check_callback=lambda result: result == "0\n")
+    assert node1.query(nodes) == "0\n"
+
+    for node in (node1, node2):
+        node.query("DROP DATABASE r SYNC")
+
+
+def test_drop_replica_of_a_database():
+    """The name of a server that is gone is removed from the tables of its databases. No table is created or dropped for that, so
+    the data stays also if there was no other replica. The server does no harm when it comes back."""
+    # The database, the shard of node2 in it, and whether node1 has the database too.
+    databases = [("same_shard", "s1", True), ("other_shard", "s2", True), ("only_there", "s1", False)]
+    paths = {}
+    for database, shard, on_node1 in databases:
+        engine = f"Replicated('/clickhouse/databases/{database}', '%s', '{{replica}}')"
+        node2.query(f"CREATE DATABASE {database} ENGINE = {engine % shard}")
+        if on_node1:
+            node1.query(f"CREATE DATABASE {database} ENGINE = {engine % 's1'}")
+        node2.query(f"CREATE TABLE {database}.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3'")
+        node2.query(f"INSERT INTO {database}.t VALUES (1)")
+        uuid = node2.query(f"SELECT uuid FROM system.tables WHERE database = '{database}' AND name = 't'").strip()
+        paths[database] = f"/clickhouse/tables/{uuid}/{shard}"
+
+    def members(database):
+        path = f"{paths[database]}/members"
+        return node1.query(f"SELECT name FROM system.zookeeper WHERE path = '{path}' ORDER BY name").split()
+
+    def drop_replica(database, shard, on_node1):
+        source = f"DATABASE {database}" if on_node1 else f"ZKPATH '/clickhouse/databases/{database}'"
+        return f"SYSTEM DROP DATABASE REPLICA '2' FROM SHARD '{shard}' FROM {source} WITH TABLES"
+
+    statements = [drop_replica(*database) for database in databases]
+    for statement in statements:
+        assert "is active" in node1.query_and_get_error(statement)
+    assert [members(database) for database, _, _ in databases] == [["1", "2"], ["2"], ["2"]]
+    node2.stop_clickhouse(kill=True)
+    # Each statement is refused until the session of node2 has ended, and then waits until the epoch of the table counts as dead.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(databases)) as pool:
+        list(pool.map(lambda statement: node1.query_with_retry(statement, retry_count=120, sleep_time=1), statements))
+    assert [members(database) for database, _, _ in databases] == [["1"], [], []]
+
+    for number, (database, _, _) in enumerate(databases):
+        node1.query(
+            f"CREATE TABLE left_{number} (k UInt64) ENGINE = SharedMergeTree('{paths[database]}', 'new') "
+            "ORDER BY k SETTINGS storage_policy = 's3'"
+        )
+    node2.start_clickhouse()
+    for number, (database, shard, on_node1) in enumerate(databases):
+        node2.query(f"DROP DATABASE {database} SYNC")
+        if database == "same_shard":
+            # The way back for node2.
+            node2.query(f"CREATE DATABASE {database} ENGINE = Replicated('/clickhouse/databases/{database}', '{shard}', '{{replica}}')")
+            node2.query(f"SYSTEM SYNC DATABASE REPLICA {database}")
+            assert node2.query(f"SELECT k FROM {database}.t") == "1\n"
+            node2.query(f"DROP DATABASE {database} SYNC")
+        assert node1.query(f"SELECT k FROM left_{number}") == "1\n"
+        if on_node1:
+            node1.query(f"DROP DATABASE {database} SYNC")
+        node1.query(f"DROP TABLE left_{number} SYNC")
+        assert members(database) == []
