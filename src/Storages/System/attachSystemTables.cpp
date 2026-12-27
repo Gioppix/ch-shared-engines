@@ -61,6 +61,7 @@
 #include <Storages/System/StorageSystemDatabaseReplicas.h>
 #include <Storages/System/StorageSystemReplicationQueue.h>
 #include <Storages/System/StorageSystemSharedMergeTreeEpochs.h>
+#include <Storages/System/StorageSystemVirtualParts.h>
 #include <Storages/System/StorageSystemDistributionQueue.h>
 #include <Storages/System/StorageSystemServerSettings.h>
 #include <Storages/System/StorageSystemSettings.h>
@@ -3186,6 +3187,36 @@ WHERE unresolved_attempts > 0;
 
 .see_also
 - [system.replicas](/reference/system-tables/replicas)
+)DOCS_MD");
+    attach<StorageSystemVirtualParts>(context, system_database, "virtual_parts", R"DOCS_MD(
+.description
+Contains the parts of the `SharedMergeTree` tables on this server, and the parts that running merges and mutations of all replicas will add.
+
+A part that another replica has written is known at once, but its metadata has to be read from the object storage before it is in [system.parts](/reference/system-tables/parts). If that fails, for example because the object storage throttles or the part is damaged, only this table shows the part and the reason.
+
+The parts come from the memory of this server. The running merges and mutations need a request to ClickHouse Keeper for each table, so use conditions on `database`, `table` and `partition_id`.
+
+.examples
+Find parts that this server cannot open.
+
+```sql
+SELECT database, table, name, open_exception
+FROM system.virtual_parts
+WHERE NOT is_open AND open_exception != '';
+```
+
+Show what is being merged, and by which replica.
+
+```sql
+SELECT job_replica, job_type, job_create_time, job_result, groupArray(name) AS parts, sum(bytes_on_disk) AS bytes
+FROM system.virtual_parts
+WHERE database = 'default' AND table = 'hits' AND job_type != '' AND name != job_result
+GROUP BY ALL;
+```
+
+.see_also
+- [system.parts](/reference/system-tables/parts)
+- [system.merges](/reference/system-tables/merges)
 )DOCS_MD");
     attach<StorageSystemReplicationQueue>(context, system_database, "replication_queue", R"DOCS_MD(
 .description

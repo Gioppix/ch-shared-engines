@@ -10,6 +10,11 @@
 #include <string_view>
 
 
+namespace DB
+{
+class Exception;
+}
+
 namespace DB::SharedMergeTree
 {
 
@@ -211,5 +216,8 @@ struct Cleaning
 /// enforce the same constraints, including on records supplied by a local writer.
 template <typename T> T parseRecord(std::string_view text);
 template <typename T> String serializeRecord(const T & record);
+
+/// Whether `parseRecord` throws such an exception for content that it does not accept.
+bool isDamagedRecord(const Exception & e);
 
 }

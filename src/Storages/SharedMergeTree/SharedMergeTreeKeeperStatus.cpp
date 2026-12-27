@@ -11,13 +11,6 @@
 namespace DB
 {
 
-namespace ErrorCodes
-{
-    extern const int CANNOT_PARSE_ESCAPE_SEQUENCE;
-    extern const int CORRUPTED_DATA;
-    extern const int UNKNOWN_FORMAT_VERSION;
-}
-
 using namespace SharedMergeTree;
 using Coordination::Error;
 
@@ -34,8 +27,7 @@ std::optional<T> tryParseRecord(const String & data, const String & path, String
     }
     catch (const Exception & e)
     {
-        if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION
-            && e.code() != ErrorCodes::CANNOT_PARSE_ESCAPE_SEQUENCE)
+        if (!isDamagedRecord(e))
             throw;
         exception = fmt::format("Cannot read {}: {}", path, e.message());
         return {};

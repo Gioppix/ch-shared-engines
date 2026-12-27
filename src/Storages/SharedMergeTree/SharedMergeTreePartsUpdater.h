@@ -44,6 +44,8 @@ public:
         std::shared_ptr<const SharedMergeTree::PartRecord> record;
         /// Null while the part is not opened.
         MergeTreeData::DataPartPtr part;
+        /// Why the last attempt to open it has failed. It is made again and again.
+        std::exception_ptr error;
     };
 
     /// The parts of the table after the entry `position`.
