@@ -1,0 +1,35 @@
+replica 1	1	1000	1
+replica 2	1	1000	1
+detached	0
+-- the request to replace the partition is lost
+UNKNOWN_STATUS_OF_TRANSACTION
+1 unknown
+0 unknown
+replica 1	1	1000	1
+replica 2	1	1000	1
+detached	0
+-- the reply is lost
+UNKNOWN_STATUS_OF_TRANSACTION
+1 unknown
+0 unknown
+replica 1	30	735	3
+replica 2	30	735	3
+detached	0
+-- the request to detach three parts is lost
+UNKNOWN_STATUS_OF_TRANSACTION
+1 unknown
+0 unknown
+replica 1	30	735	3
+replica 2	30	735	3
+detached	0
+-- the reply is lost
+UNKNOWN_STATUS_OF_TRANSACTION
+1 unknown
+0 unknown
+replica 1	0	0	0
+replica 2	0	0	0
+detached	3
+-- nothing is left over from them
+replica 1	30	735	3
+replica 2	30	735	3
+detached	0

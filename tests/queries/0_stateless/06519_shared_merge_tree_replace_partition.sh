@@ -65,7 +65,7 @@ for storage in packed full; do
         sql "ALTER TABLE ${storage}_1 ATTACH PARTITION 1 FROM ${storage}_$source"
     done
     show $storage
-    echo "-- the version is the one of this table, and only a part that was merged by the same rules keeps its level"
+    echo "-- the version is the one of this table, and a part that was merged by other rules counts as not merged"
     sql "SELECT name, extract(value, 'metadata version: ([0-9]+)'), extract(value, 'storage: ([a-z]+)')
         FROM system.zookeeper WHERE path = '$path/parts' ORDER BY toUInt64(splitByChar('_', name)[2])"
     sql "SELECT p, count() FROM ${storage}_2 GROUP BY p ORDER BY p SETTINGS optimize_use_projections = 1, force_optimize_projection = 1"
