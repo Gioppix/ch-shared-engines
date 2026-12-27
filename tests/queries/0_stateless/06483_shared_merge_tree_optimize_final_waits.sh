@@ -96,25 +96,28 @@ cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-first3"
 grep -o -m1 'QUERY_WAS_CANCELLED' "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-second3"
 show 3
 
-echo "-- some rows have expired since the other merge began, so there is another one"
+echo "-- with a TTL there is another merge only if some rows have expired since the other one began"
 table=e
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE/e"
 for i in 1 2; do
     sql "CREATE TABLE e$i (p UInt8, k UInt64, t DateTime) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k TTL t
         SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
-sql "INSERT INTO e1 SELECT 4, number, '2100-01-01 00:00:00' FROM numbers(10)"
-expires=$(sql "SELECT toUnixTimestamp(now() + 5)")
-sql "INSERT INTO e1 SELECT 4, number, fromUnixTimestamp($expires) FROM numbers(5, 10)"
-sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
-optimize 1 4 FINAL first4
-sql "SYSTEM WAIT FAILPOINT smt_merge_pause_before_commit PAUSE"
-wait_for "SELECT now() > fromUnixTimestamp($expires)"
-optimize 2 4 FINAL second4
-wait_until_it_waits second4
-sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
-wait
-cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-first4" "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-second4"
-show 4
+for partition in 4 5; do
+    sql "INSERT INTO e1 SELECT $partition, number, '2100-01-01 00:00:00' FROM numbers(10)"
+    seconds=$([[ $partition == 4 ]] && echo 5 || echo 1000000)
+    expires=$(sql "SELECT toUnixTimestamp(now() + $seconds)")
+    sql "INSERT INTO e1 SELECT $partition, number, fromUnixTimestamp($expires) FROM numbers(5, 10)"
+    sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
+    optimize 1 $partition FINAL first$partition
+    sql "SYSTEM WAIT FAILPOINT smt_merge_pause_before_commit PAUSE"
+    [[ $partition == 4 ]] && wait_for "SELECT now() > fromUnixTimestamp($expires)"
+    optimize 2 $partition FINAL second$partition
+    wait_until_it_waits second$partition
+    sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
+    wait
+    cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-first$partition" "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-second$partition"
+    show $partition
+done
 
 rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-first"* "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-second"*
