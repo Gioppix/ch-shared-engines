@@ -57,10 +57,10 @@ function wait_for_mutations()
 echo "-- waiting, then done"
 number=0
 for change in "ALTER TABLE t UPDATE v = 2 WHERE 1" "ALTER TABLE t DELETE WHERE k < 25" "DELETE FROM t WHERE k < 25" "ALTER TABLE t MATERIALIZE COLUMN m" \
-    "ALTER TABLE t CLEAR COLUMN c IN PARTITION 1, CLEAR COLUMN c IN PARTITION 2, CLEAR COLUMN c IN PARTITION 3, CLEAR COLUMN c IN PARTITION 4, CLEAR COLUMN c IN PARTITION 5"; do
+    "$(printf 'ALTER TABLE t CLEAR COLUMN c IN PARTITION %s; ' 1 2 3 4 5)"; do
     number=$((number + 1))
     create "t$number"
-    sql "${change/ t / t$number }"
+    sql "${change// t / t$number }"
     echo "$(echo "$change" | grep -oE "UPDATE|DELETE FROM|DELETE|MATERIALIZE COLUMN|CLEAR COLUMN" | head -n 1): $(leave "t$number")"
     wait_for_mutations "t$number"
     echo "done: $(leave "t$number")"

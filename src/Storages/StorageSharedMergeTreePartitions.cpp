@@ -171,7 +171,7 @@ void checkHasMutations(
         return;
 
     throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-        "Cannot execute {}, because mutations of {} were accepted and have not reached all of these parts yet: {}, the oldest one is {} ({}){}. "
+        "Cannot execute {}, because mutations of {} were accepted and have not reached all of these parts yet: {}, the oldest one is {} {}{}. "
         "Nothing would execute them after this statement. Wait until they are done, see system.mutations, or give them up with KILL MUTATION. "
         "If there is always a new one, pause the statements that create them",
         command, table.getNameForLogs(), count, oldest->id, oldest->command, oldest->error.empty() ? "" : ", it has failed with: " + oldest->error);

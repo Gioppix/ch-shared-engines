@@ -20,5 +20,7 @@ detached	mutations	1
 detached	after KILL	0
 METADATA_MISMATCH
 OPTIMIZE TABLE ... PARTITION ... FINAL
+METADATA_MISMATCH
+OPTIMIZE TABLE ... PARTITION ... FINAL
 detached	rows	3
 optimized_1	attached	10
