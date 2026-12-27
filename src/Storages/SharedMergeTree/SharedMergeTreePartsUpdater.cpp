@@ -1298,7 +1298,7 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
         if (!current->keeper->expired() && may_go_on()
             && current->epoch.epoch == commit.epoch())
         {
-            const auto parts = commit.describe();
+            const auto what = commit.describe();
             try
             {
                 fiu_do_on(FailPoints::smt_keep_unknown_outcome,
@@ -1307,13 +1307,13 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
                 });
                 if (const auto sequence = std::visit([&](auto & sent) { return sent->resolve(*current->keeper); }, commit.commit))
                 {
-                    LOG_INFO(log, "The commit of {} had succeeded with the log entry {}, although its reply was lost", parts, *sequence);
+                    LOG_INFO(log, "The commit of {} had succeeded with the log entry {}, although its reply was lost", what, *sequence);
                     for (const auto & attempt : commit.attempts)
                         attempt->setCommitted();
                 }
                 else
                 {
-                    LOG_INFO(log, "The commit of {} has failed, and this is final. Deleting the objects", parts);
+                    LOG_INFO(log, "The commit of {} has failed, and this is final. Deleting the objects", what);
                     for (const auto & attempt : commit.attempts)
                     {
                         auto part = takeLocalPart(attempt->uid());
@@ -1331,11 +1331,11 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
                 {
                     /// The evidence is gone, for example an entry of the log. So the position does not wait for it any more. If the log
                     /// has the entry after all, the part is read from its objects.
-                    tryLogCurrentException(log, fmt::format("Nobody can tell any more whether {} was committed, so the objects stay", parts));
+                    tryLogCurrentException(log, fmt::format("Nobody can tell any more whether {} was committed, so the objects stay", what));
                     forgetLocalParts(commit);
                     continue;
                 }
-                tryLogCurrentException(log, fmt::format("Cannot find out yet whether {} was committed", parts));
+                tryLogCurrentException(log, fmt::format("Cannot find out yet whether {} was committed", what));
                 has_failed = true;
             }
         }
