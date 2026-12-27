@@ -498,6 +498,11 @@ String SharedMergeTreeKeeper::cleaningPath() const
     return joinZooKeeperPath(tablePath(), "cleaning");
 }
 
+String SharedMergeTreeKeeper::lastCleaningPath() const
+{
+    return joinZooKeeperPath(tablePath(), "last_cleaning");
+}
+
 String SharedMergeTreeKeeper::retiredPath(const String & uid) const
 {
     checkComponent(uid);

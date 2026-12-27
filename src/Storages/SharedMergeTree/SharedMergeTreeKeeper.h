@@ -317,6 +317,7 @@ public:
     String replacedPath() const;
     String cleanerPath() const;
     String cleaningPath() const;
+    String lastCleaningPath() const;
     String retiredPath(const String & uid) const;
     /// Its children are the parts that use objects of this one.
     String referencesPath(const String & uid) const;
@@ -409,6 +410,23 @@ public:
     bool removeTokens(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Lease & lease, const TokenNodes & nodes,
         const std::function<void()> & check_cancelled = {}) const;
+
+    struct VoidRangeCleaning
+    {
+        /// False if a range was added meanwhile. Then try again.
+        bool is_finished = true;
+        size_t removed = 0;
+        /// For each range that has to stay the last token in it. While that one exists, the range cannot go.
+        TokenNodes last_tokens;
+    };
+
+    /// Removes each void range that no token has a block in. If one cannot be read, no range is removed.
+    VoidRangeCleaning removeVoidRanges(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const std::function<void()> & check_cancelled = {}) const;
+
+    /// Writes how a round of cleaning has ended, with an empty `error` if it had none.
+    void writeLastCleaning(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & replica, Int64 now, std::string_view error) const;
 
     /// What a statement needs to know that takes rows out of a partition.
     struct PartitionView
@@ -519,6 +537,46 @@ public:
     /// A lost reply does no harm. A write that grows.
     void appendEmptyEntry(
         zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const SharedMergeTree::LogEntry & entry, Int64 newest_entry) const;
+
+    /// An open epoch without `active`, so its replica has no session. All of this was read at the same moment.
+    struct InactiveEpoch
+    {
+        String epoch;
+        String replica;
+        UInt64 session_timeout_ms = 0;
+        Int64 czxid = 0;
+        /// Each reconnect changes it, also one whose session has ended again. The end of a session does not.
+        Int64 pzxid = 0;
+        Int32 alive_version = 0;
+        Int32 position_version = 0;
+        /// The replica holds back too much of the log. Then a sign of life does not protect its epoch.
+        bool is_behind = false;
+
+        /// Whether nobody has used the epoch between this read and the later one.
+        bool isUnusedUntil(const InactiveEpoch & later) const;
+    };
+
+    /// The own epoch is never one of them. A stale read does no harm: `closeInactiveEpoch` compares all of it again.
+    VectorWithMemoryTracking<InactiveEpoch> findInactiveEpochs(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, UInt64 max_log_entries) const;
+    /// Only after the whole cutoff, with what was read when it began. Afterwards nothing that was written under this epoch can be
+    /// committed, and cleaning does not wait for the replica. The replica stays a member and joins again when it comes back.
+    /// Returns false if somebody has used the epoch since, or if it is closed already. A write that grows.
+    bool closeInactiveEpoch(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const InactiveEpoch & epoch, const SharedMergeTree::LogEntry & close) const;
+
+    enum class CompactResult
+    {
+        /// There are only a few nodes, or somebody else has changed the list at the same time.
+        Nothing,
+        /// This has written the list. More nodes can be left.
+        Moved,
+        /// The list has no room, so the nodes stay.
+        Full,
+    };
+    /// Moves the proofs that epochs were closed from their own nodes into one list, if there are many. No proof is ever lost.
+    /// A write that grows.
+    CompactResult compactClosedEpochs(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
     /// What Keeper shows about one replica.
     struct ReplicaStatus

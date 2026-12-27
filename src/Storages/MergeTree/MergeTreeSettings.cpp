@@ -2377,14 +2377,21 @@ the implementation applies a minimum of 200 ms, so the next run is jittered in [
 )", 0, \
         {"26.4", 300, 1800, "Increase default replica set background update interval to 30 minutes"}, \
         {"26.2", 300, 300, "New setting"}) \
-    DECLARE(Seconds, shared_merge_tree_inactive_replica_cutoff_seconds, 0, R"(
-For how long an inactive replica is still taken into account by the background cleanup
-(`OutdatedPartsQuorumThread`): while a replica has been inactive for less than this many seconds,
-it still holds back removal of outdated parts and truncation of finished mutations. A value of 0
-means use the default of two ZooKeeper session timeouts.
-Only in ClickHouse Cloud
+    DECLARE(Seconds, shared_merge_tree_inactive_replica_cutoff_seconds, 600, R"(
+For how long a replica of a `SharedMergeTree` table without a session in Keeper still holds back the cleaning of merged and dropped
+parts and of the log. After that, another replica closes its epoch. When the replica comes back, it cannot commit anything that it has
+begun before, and it reads the whole set of parts again. No data is lost. A query that such a replica still runs can fail with an
+exception. The time begins when another replica that is cleaning sees that the session has ended. A value that is smaller than the
+time in which a connected replica gives a sign of life counts as that time.
 )", 0, \
+        {"27.1", 0, 600, "Closing an epoch too early costs a replica a complete join, and a lost replica delays only the cleaning"}, \
         {"26.6", 0, 0, "New setting which controls for how long an inactive replica is taken into account by the background cleanup (0 means two ZooKeeper session timeouts)"}) \
+    DECLARE(UInt64, shared_merge_tree_max_log_entries, 100000, R"(
+How far a replica of a `SharedMergeTree` table that has no session in Keeper can be behind the log of the table and still keep its
+epoch by signs of life. If it is further behind, its epoch is closed after `shared_merge_tree_inactive_replica_cutoff_seconds` also
+when it gives them, because it would hold back the log of the whole table.
+)", 0, \
+        {"27.1", 100000, 100000, "New setting"}) \
     DECLARE(Bool, allow_reduce_blocking_parts_task, true, R"(
 Background task which reduces blocking parts for shared merge tree tables.
 Only in ClickHouse Cloud

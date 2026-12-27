@@ -502,6 +502,7 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
 
         size_t max_part_count_for_partition = 0;
         size_t max_deleted_objects = 0;
+        size_t max_time_since_cleaning = 0;
 
         size_t number_of_databases = 0;
         for (const auto & [db_name, _] : databases)
@@ -596,6 +597,7 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
                 if (const auto table_shared_merge_tree = castStorage<StorageSharedMergeTree>(table, DeferredTable::Skip))
                 {
                     calculateMax(max_deleted_objects, table_shared_merge_tree->getObjectsDeletedInLastHour());
+                    calculateMax(max_time_since_cleaning, table_shared_merge_tree->getSecondsSinceCleaningIsDue());
                     calculateMax(max_unopened_parts, table_shared_merge_tree->getUnopenedPartsCount());
                     calculateMax(max_unresolved_attempts, table_shared_merge_tree->getUnresolvedAttemptsCount());
                 }
@@ -666,6 +668,8 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
         new_values["SharedMergeTreeMaxObjectsDeletedInHour"] = { max_deleted_objects, "Maximum number of objects of merged and dropped parts that this server has deleted from the object storage in the last hour, across `SharedMergeTree` tables. The setting `shared_merge_tree_max_deleted_objects_per_hour` of the table limits it." };
         new_values["SharedMergeTreeMaxUnopenedParts"] = { max_unopened_parts, "Maximum number of parts of a `SharedMergeTree` table that this server knows but has not opened yet, across all such tables. If it stays above zero, see `open_exception` in `system.virtual_parts`." };
         new_values["SharedMergeTreeMaxUnresolvedAttempts"] = { max_unresolved_attempts, "Maximum number of commits of this server to a `SharedMergeTree` table whose outcome is not known, because the reply of ClickHouse Keeper was lost, across all such tables. It should go back to zero as soon as ClickHouse Keeper answers." };
+
+        new_values["SharedMergeTreeMaxTimeSinceCleaning"] = { max_time_since_cleaning, "Maximum number of seconds that a `SharedMergeTree` table of this server waits already for a round of cleaning that removes all it can. 0 if nothing waits. If it grows, no server cleans the table, or `last_cleaning` of the table in ClickHouse Keeper has an error." };
 
         new_values["MaxPartCountForPartition"] = { max_part_count_for_partition, "Maximum number of parts per partition across all partitions of all tables of MergeTree family. Values larger than 300 indicates misconfiguration, overload, or massive data loading." };
 
