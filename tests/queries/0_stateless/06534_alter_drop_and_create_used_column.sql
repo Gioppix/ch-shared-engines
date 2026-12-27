@@ -49,6 +49,11 @@ ALTER TABLE t DROP COLUMN aliased, ADD COLUMN aliased UInt64 ALIAS u; -- { serve
 ALTER TABLE t DROP COLUMN indexed, ADD COLUMN indexed UInt64 ALIAS u; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 ALTER TABLE t DROP COLUMN n, ADD COLUMN `n.x` Array(UInt64); -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 
+-- The TTL follows the rename, and then the column is dropped.
+ALTER TABLE t RENAME COLUMN expires TO expires_later, DROP COLUMN expires_later, ADD COLUMN expires_later DateTime DEFAULT now() + INTERVAL 1 YEAR; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+-- The name was a part of a column and becomes a column of its own.
+ALTER TABLE t DROP COLUMN `tuple`, ADD COLUMN `tuple.x` UInt64 DEFAULT 7; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+
 SELECT 'nothing has changed', count(), sum(projected), sum(indexed), sum(aliased), sum(`tuple`.x), any(u) FROM t;
 
 -- Allowed: nothing uses the column, only its own TTL does, an index does and the new column is not in the parts, or the same statement drops
@@ -64,6 +69,22 @@ SELECT 'indexed', count() FROM t WHERE indexed = 8;
 SELECT 'projected', count() FROM t WHERE projected = 7 SETTINGS optimize_use_projections = 1;
 SELECT 'own', countIf(own = toDateTime('2100-01-01 00:00:00', 'UTC')) FROM t;
 
+-- Two columns exchange their names, and the index follows.
+ALTER TABLE t RENAME COLUMN indexed TO tmp, RENAME COLUMN unused TO indexed, RENAME COLUMN tmp TO unused; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+ALTER TABLE t DROP COLUMN aliased, DROP INDEX i_alias;
+ALTER TABLE t RENAME COLUMN indexed TO tmp, RENAME COLUMN unused TO indexed, RENAME COLUMN tmp TO unused;
+SELECT 'exchanged', countIf(unused = 8), sum(indexed) FROM t WHERE unused = 8;
+
+DROP TABLE t;
+
+-- The TTL uses a part of a column, and the new column has the name of the part, or the other way around.
+CREATE TABLE t (k UInt64, a Tuple(x DateTime), `b.x` DateTime, y DateTime) ENGINE = MergeTree ORDER BY k TTL a.x + INTERVAL 1 DAY, `b.x` + INTERVAL 1 DAY DELETE WHERE k > 5
+SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, add_minmax_index_for_temporal_columns = 0;
+SYSTEM STOP TTL MERGES t;
+INSERT INTO t SELECT number, tuple(now() - INTERVAL 30 DAY), now() - INTERVAL 30 DAY, now() + INTERVAL 1 YEAR FROM numbers(10);
+ALTER TABLE t DROP COLUMN a, ADD COLUMN `a.x` DateTime DEFAULT y; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+ALTER TABLE t DROP COLUMN `b.x`, ADD COLUMN b Tuple(x DateTime) DEFAULT tuple(y); -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+SELECT 'a part of a column', count() FROM t;
 DROP TABLE t;
 
 -- An index that the setting creates.

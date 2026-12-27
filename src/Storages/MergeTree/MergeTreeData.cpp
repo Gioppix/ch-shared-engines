@@ -7237,16 +7237,33 @@ void checkKeysIndicesAndProjectionsBuildAsLoaded(const StorageInMemoryMetadata &
         ProjectionDescription::getProjectionFromAST(projection.definition_ast, columns, &metadata.partition_key, context);
 }
 
-/// The parts keep what was calculated from a column: the bounds of the TTL, projections, and indices. If one ALTER drops the column and
-/// creates another one with its name, the new definitions are valid, but what the parts have would count for the new column: the TTL
-/// would delete rows by the values of the old column, and queries would return or skip rows by them.
-/// An index is not read for a part that does not have its column, so a new stored column may be added beside an index.
+/// The parts keep what was calculated from a column: the bounds of the TTL, projections, and indices. If a name in their definitions means
+/// another column after the ALTER, for example because the ALTER drops the column and creates one with its name, the new definitions are
+/// valid, but what the parts have would count for the new column: the TTL would delete rows by the values of the old column, and queries
+/// would return or skip rows by them.
 void checkUsedColumnsAreNotReplaced(
     const AlterCommands & commands, const StorageInMemoryMetadata & old_metadata, const StorageInMemoryMetadata & new_metadata, bool share_nested_offsets)
 {
+    const auto & old_columns = old_metadata.columns;
     const auto & new_columns = new_metadata.columns;
-    NameSet replaced_columns;
-    NameSet names_after_rename;
+
+    /// What has become of the columns of the old definition.
+    struct ColumnState
+    {
+        /// The last one, if the column was dropped.
+        String name;
+        bool is_dropped = false;
+    };
+    std::unordered_map<String, ColumnState> states;
+    for (const auto & column : old_columns)
+        states.emplace(column.name, ColumnState{.name = column.name});
+
+    auto is_now = [](const ColumnState & state, const String & name) { return !state.is_dropped && state.name == name; };
+    auto has_old_column = [&](const String & name)
+    {
+        return std::ranges::any_of(states, [&](const auto & item) { return is_now(item.second, name); });
+    };
+
     NameSet dropped_indices;
     NameSet dropped_projections;
     for (const auto & command : commands)
@@ -7259,80 +7276,98 @@ void checkUsedColumnsAreNotReplaced(
         else if (command.type == AlterCommand::DROP_PROJECTION)
             dropped_projections.insert(command.projection_name);
         else if (command.type == AlterCommand::RENAME_COLUMN)
-            names_after_rename.insert(command.rename_to);
+        {
+            for (auto & [_, state] : states)
+                if (is_now(state, command.column_name))
+                    state.name = command.rename_to;
+        }
         else if (command.type == AlterCommand::DROP_COLUMN)
         {
-            if (new_columns.has(command.column_name))
-                replaced_columns.insert(command.column_name);
-            if (share_nested_offsets)
-                for (const auto & column : old_metadata.columns.getNested(command.column_name))
-                    if (new_columns.has(column.name))
-                        replaced_columns.insert(column.name);
+            const bool is_whole_nested = share_nested_offsets && !has_old_column(command.column_name);
+            for (auto & [_, state] : states)
+                if (is_now(state, command.column_name)
+                    || (is_whole_nested && !state.is_dropped && state.name.starts_with(command.column_name + ".")))
+                    state.is_dropped = true;
         }
     }
 
-    if (replaced_columns.empty())
-        return;
-
-    NameSet columns_replaced_in_index;
-    for (const auto & name : replaced_columns)
-        if (names_after_rename.contains(name) || !old_metadata.columns.hasPhysical(name) || !new_columns.hasPhysical(name))
-            columns_replaced_in_index.insert(name);
-
-    auto check = [&](const NameSet & replaced, const Names & used_names, const String & user, std::string_view what_works)
+    auto check = [&](const NameSet & used_names, const String & user, std::string_view what_works, bool is_index)
     {
-        for (const auto & name : used_names)
+        for (const auto & used_name : used_names)
         {
-            const auto column = new_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, name);
-            const String column_name = column ? column->getNameInStorage() : name;
-            if (replaced.contains(column_name))
-                throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
-                    "Cannot drop the column {} and create another one with the same name in one ALTER, because {} uses it, and the existing "
-                    "parts would keep what was calculated from the old column. {}",
-                    backQuoteIfNeed(column_name), user, what_works);
+            const auto old_column = old_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, used_name);
+            if (!old_column)
+                continue;
+
+            /// The definitions follow a rename.
+            const String old_name = old_column->getNameInStorage();
+            const auto & state = states.at(old_name);
+            const auto new_column = new_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, state.name + used_name.substr(old_name.size()));
+            if (!new_column)
+                continue;
+
+            const String new_name = new_column->getNameInStorage();
+            if (!state.is_dropped && new_name == state.name)
+                continue;
+
+            /// An index is not read for a part that does not have its column, so a new stored column may have the name of a dropped one.
+            if (is_index && new_name == state.name && !has_old_column(new_name) && old_columns.hasPhysical(old_name) && new_columns.hasPhysical(new_name))
+                continue;
+
+            throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
+                "The name {} would mean another column after this ALTER, but {} uses it, and the existing parts would keep what was "
+                "calculated from the old column {}. {}",
+                backQuoteIfNeed(used_name), user, backQuoteIfNeed(old_name), what_works);
         }
     };
 
-    if (old_metadata.hasAnyTTL())
+    auto get_names = [](const ASTPtr & expression) -> NameSet
     {
-        auto check_ttl = [&](const TTLDescription & ttl, const String & user)
-        {
-            for (const auto * columns : {&ttl.expression_source_columns, &ttl.where_expression_source_columns})
-                check(replaced_columns, columns->getNames(), user, "Use another name for the new column");
-        };
+        if (!expression)
+            return {};
+        RequiredSourceColumnsVisitor::Data data;
+        RequiredSourceColumnsVisitor(data).visit(expression);
+        return data.requiredColumns();
+    };
 
-        const auto & table_ttl = new_metadata.table_ttl;
+    auto check_ttl = [&](const TTLDescription & ttl, const String & user)
+    {
+        for (const auto & expression : {ttl.expression_ast, ttl.where_expression_ast})
+            check(get_names(expression), user, "Use another name for the new column", /*is_index=*/ false);
+    };
+
+    if (new_metadata.hasAnyTableTTL())
+    {
+        const auto & table_ttl = old_metadata.table_ttl;
         check_ttl(table_ttl.rows_ttl, "the TTL of the table");
         for (const auto * ttls : {&table_ttl.rows_where_ttl, &table_ttl.move_ttl, &table_ttl.recompression_ttl, &table_ttl.group_by_ttl})
             for (const auto & ttl : *ttls)
                 check_ttl(ttl, "the TTL of the table");
-        /// The bounds of the TTL of a column go together with the column.
-        for (const auto & [column_name, ttl] : new_metadata.column_ttls_by_name)
-            if (!replaced_columns.contains(column_name))
-                check_ttl(ttl, fmt::format("the TTL of the column {}", backQuoteIfNeed(column_name)));
     }
 
-    for (const auto & projection : new_metadata.projections)
-        if (old_metadata.projections.has(projection.name) && !dropped_projections.contains(projection.name))
-            check(replaced_columns, projection.required_columns, fmt::format("the projection {}", backQuoteIfNeed(projection.name)),
-                "Drop the projection first, then the column, and create both again");
+    /// The bounds of the TTL of a column go together with the column.
+    for (const auto & [column_name, ttl] : old_metadata.column_ttls_by_name)
+        if (const auto & state = states.at(column_name); !state.is_dropped && new_metadata.column_ttls_by_name.contains(state.name))
+            check_ttl(ttl, fmt::format("the TTL of the column {}", backQuoteIfNeed(column_name)));
 
-    for (const auto & index : new_metadata.secondary_indices)
+    for (const auto & projection : old_metadata.projections)
+        if (new_metadata.projections.has(projection.name) && !dropped_projections.contains(projection.name))
+            check(NameSet(projection.required_columns.begin(), projection.required_columns.end()),
+                fmt::format("the projection {}", backQuoteIfNeed(projection.name)),
+                "Drop the projection first, then the column, and create both again", /*is_index=*/ false);
+
+    for (const auto & index : old_metadata.secondary_indices)
     {
-        if (!old_metadata.secondary_indices.has(index.name) || dropped_indices.contains(index.name))
+        if (!new_metadata.secondary_indices.has(index.name) || dropped_indices.contains(index.name))
             continue;
 
         /// The expression reads the source of an ALIAS column, and the definition names the column itself.
-        Names used_names = index.expression->getRequiredColumns();
-        if (auto definition = index.definition_ast->as<ASTIndexDeclaration &>().getExpression())
-        {
-            RequiredSourceColumnsVisitor::Data columns_of_definition;
-            RequiredSourceColumnsVisitor(columns_of_definition).visit(definition);
-            const auto names = columns_of_definition.requiredColumns();
-            used_names.insert(used_names.end(), names.begin(), names.end());
-        }
-        check(columns_replaced_in_index, used_names, fmt::format("the index {}", backQuoteIfNeed(index.name)),
-            index.isImplicitlyCreated() ? "Use another name for the new column" : "Drop the index first, then the column, and create both again");
+        NameSet used_names = get_names(index.definition_ast->as<ASTIndexDeclaration &>().getExpression());
+        const auto required_columns = index.expression->getRequiredColumns();
+        used_names.insert(required_columns.begin(), required_columns.end());
+        check(used_names, fmt::format("the index {}", backQuoteIfNeed(index.name)),
+            index.isImplicitlyCreated() ? "Use another name for the new column" : "Drop the index first, then the column, and create both again",
+            /*is_index=*/ true);
     }
 }
 
