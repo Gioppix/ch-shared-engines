@@ -7313,7 +7313,7 @@ void checkUsedColumnsAreNotReplaced(
             /// The definitions follow the rename of a column. But some of them keep the old name of its subcolumn.
             String name_now = state.name + used_name.substr(old_name.size());
             if (kind == User::ImplicitIndex
-                || (used_name != old_name && !new_names.contains(name_now) && new_names.contains(used_name)))
+                || (kind == User::Definition && used_name != old_name && !new_names.contains(name_now) && new_names.contains(used_name)))
                 name_now = used_name;
             const auto new_column = new_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, name_now);
             if (!new_column)

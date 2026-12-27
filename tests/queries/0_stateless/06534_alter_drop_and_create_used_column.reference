@@ -1,10 +1,4 @@
-nothing has changed	10	45	45	55	45	7
-added beside the index	10
-indexed	10
-projected	10
-own	10
-a part of a column	10
-alias	1
-index over a part	1
-1
-10	45	new
+TTL	10	80
+index	10
+index and projection	10
+automatic index	1
