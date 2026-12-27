@@ -35,7 +35,7 @@ sql "CREATE TABLE $db.t (p UInt8, k UInt64) ENGINE = SharedMergeTree('/clickhous
 sql "INSERT INTO $db.t VALUES (1, 1), (2, 2), (3, 3)"
 
 sql "SYSTEM ENABLE FAILPOINT smt_drop_partition_pause_before_commit"
-sql "TRUNCATE TABLE $db.t" | grep -o -m1 "Exception" &
+(sql "TRUNCATE TABLE $db.t" | grep -q "Exception" && echo "refused") &
 timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_drop_partition_pause_before_commit PAUSE" || echo "timeout"
 sql "SYSTEM RECONNECT ZOOKEEPER"
 for _ in {1..300}; do
