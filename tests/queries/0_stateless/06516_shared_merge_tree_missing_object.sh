@@ -203,3 +203,34 @@ delete_object
 finish_paused_query "the replica has joined the table again since the query began"
 restore_object
 sql "SELECT count() FROM r1"
+
+echo "-- CHECK TABLE and a missing object of a projection"
+path="/clickhouse/tables/$CLICKHOUSE_DATABASE/c"
+sql "CREATE TABLE c (k UInt64, v UInt64, PROJECTION pr (SELECT k, v ORDER BY v)) ENGINE = SharedMergeTree('$path', '1') ORDER BY k
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
+        min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
+sql "DETACH TABLE c"
+sql "ATTACH TABLE c"
+sql "INSERT INTO c SELECT number, number FROM numbers(10)"
+part=$(sql "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'c' AND active")
+key="$prefix/$(sql "SELECT extract(value, 'blob: ([^\t]*)\t[0-9]+\t[^\n]*pr.proj') FROM system.zookeeper WHERE path = '$path/parts' AND name = '$part'")"
+object="s3('$bucket/$key', 'clickhouse', 'clickhouse', 'RawBLOB', 'data String')"
+content=$(sql "SELECT base64Encode(data) FROM $object")
+delete_object
+
+function check_table()
+{
+    sql "SYSTEM DROP FILESYSTEM CACHE"
+    sql "CHECK TABLE c SETTINGS check_query_single_value_result = 0"
+}
+
+output=$(check_table)
+cut -f 1,2 <<< "$output"
+check "$output" "broken projection"
+sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+close_epoch 1
+check "$(check_table)" "of the replica was closed"
+restore_object
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+wait_for "SELECT count() == 10 FROM c"
+check_table | cut -f 1,2

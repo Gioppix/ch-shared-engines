@@ -226,7 +226,7 @@ std::exception_ptr SharedMergeTreeSession::explainMissingObject(const String & p
         /// The watch can be late.
         schedule();
         return std::make_exception_ptr(Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-            "Cannot read the part {}, because {}. So other replicas do not keep its objects any more, and one of them is gone. "
+            "Cannot read the part {}, because {}. So other replicas do not keep its objects any more. "
             "The query can be repeated: {}", part_name, reason, error));
     };
     if (!protector)
@@ -244,7 +244,7 @@ std::exception_ptr SharedMergeTreeSession::explainMissingObject(const String & p
     catch (const Exception & e)
     {
         return std::make_exception_ptr(Exception(ErrorCodes::KEEPER_EXCEPTION,
-            "An object of the part {} is missing. It is not known whether it was deleted because the epoch {} of this replica was closed, "
+            "Cannot read the part {}. It is not known whether an object was deleted because the epoch {} of this replica was closed, "
             "or whether data is lost, because Keeper cannot be asked ({}): {}", part_name, epoch, e.message(), error));
     }
 

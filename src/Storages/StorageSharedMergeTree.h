@@ -153,6 +153,8 @@ public:
     bool isTableReadOnly() const override;
     /// If an object is missing, the reason depends on the epoch under which this server has the part.
     void explainReadError(const DataPartPtr & data_part) const override;
+    /// With the present exception. The code is `CORRUPTED_DATA` only if nobody was allowed to delete an object of the part.
+    std::exception_ptr explainMissingObject(const IMergeTreeDataPart & part) const;
     void reportBrokenPart(DataPartPtr data_part) const override;
     time_t getAbsoluteDelay() const override;
     void getReplicaDelays(time_t & out_absolute_delay, time_t & out_relative_delay) override;

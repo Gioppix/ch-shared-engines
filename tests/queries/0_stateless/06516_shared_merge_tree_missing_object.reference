@@ -29,3 +29,8 @@ Injected failure while a missing object is explained
 -- the replica has joined again during the query, and the part was dropped before that
 (TABLE_IS_READ_ONLY)
 1000
+-- CHECK TABLE and a missing object of a projection
+all_0_0_0	0
+(BROKEN_PROJECTION)
+(ABORTED)
+all_0_0_0	1
