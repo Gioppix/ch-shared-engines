@@ -859,6 +859,31 @@ Manifest StorageSharedMergeTree::readManifest(const PartRecord & record) const
     return parseRecord<Manifest>(readMetadata(record, path, record.manifest->size, record.metadata_hash)->getData());
 }
 
+void StorageSharedMergeTree::setBlockNumber(IMergeTreeDataPart & part, Int64 block_number)
+{
+    part.info.min_block = block_number;
+    part.info.max_block = block_number;
+    part.setName(part.getNewName(part.info));
+
+    /// With `part_minmax_index_columns = 'with_block_number_offset'`, parts are skipped by the range of `_block_number`. So the index
+    /// may never be older than the block number, or queries would leave out the rows of the part.
+    const auto metadata_snapshot = part.getMetadataSnapshot();
+    const auto settings = part.storage.getSettings();
+    const auto columns = getMinMaxColumns(*metadata_snapshot, settings);
+    const auto num_key_columns = getMinMaxColumns(*metadata_snapshot, settings, MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY).size();
+    const auto old_index = part.getMinMaxIndex();
+    if (columns.size() == num_key_columns && old_index->hyperrectangle.size() <= num_key_columns)
+        return;
+    auto index = std::make_shared<IMergeTreeDataPart::MinMaxIndex>(*old_index);
+    if (!index->initialized)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The part {} has no min-max index before its commit", part.name);
+    /// The ranges of an earlier request go in any case: the setting can change between two requests. An unknown range skips nothing.
+    index->hyperrectangle.erase(index->hyperrectangle.begin() + num_key_columns, index->hyperrectangle.end());
+    index->hyperrectangle.resize(columns.size(), Range::createWholeUniverse());
+    index->setComputedBlockColumns(part, part.rows_count, metadata_snapshot);
+    part.setMinMaxIndex(std::move(index));
+}
+
 void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid)
 {
     const auto directory_name = getPartDirectory(part.name, uid);
