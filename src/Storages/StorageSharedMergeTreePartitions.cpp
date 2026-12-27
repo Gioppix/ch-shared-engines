@@ -289,8 +289,8 @@ public:
     /// See `SharedMergeTreeKeeper::Commit::send` for `metadata_version`.
     std::optional<Refused> send(
         const SharedMergeTreeSession::Joined & joined, std::unique_ptr<SharedMergeTreeKeeper::Commit> & commit, const LogEntry & entry,
-        const SharedMergeTreeKeeper::PartitionViews & views, NewParts && new_parts, bool is_last, std::optional<Int32> metadata_version = {},
-        bool keep_refused_parts = false, Source * source = nullptr)
+        const SharedMergeTreeKeeper::PartitionViews & views, NewParts && new_parts, bool is_last, bool keep_refused_parts = false,
+        Source * source = nullptr, std::optional<Int32> metadata_version = {})
     {
         const String source_id = source ? source->commit.entry.id : "";
         const auto result = [&]
@@ -720,7 +720,8 @@ bool StorageSharedMergeTree::tryAttachPart(
     part = openPart(entry.added.front().part, /*small_files=*/ {});
     FailPointInjection::pauseFailPoint(FailPoints::smt_attach_pause_before_commit);
     /// Refused if another statement has taken the detached part, if a drop of the partition has taken the block number away, or after an `ALTER`.
-    return !statement.send(*joined, attach, entry, /*views=*/ {}, std::move(new_parts), /*is_last=*/ true, metadata_version);
+    return !statement.send(*joined, attach, entry, /*views=*/ {}, std::move(new_parts), /*is_last=*/ true, /*keep_refused_parts=*/ false,
+        /*source=*/ nullptr, metadata_version);
 }
 
 PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
