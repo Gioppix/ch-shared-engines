@@ -1,0 +1,12 @@
+-- never used, beside REPLACE
+replica 1	10	10
+replica 2	10	10
+-- never used, beside DROP
+replica 1	10	10
+replica 2	10	10
+-- used and emptied, beside REPLACE
+replica 1	10	10
+replica 2	10	10
+-- with rows, beside REPLACE
+replica 1	10	10
+replica 2	10	10
