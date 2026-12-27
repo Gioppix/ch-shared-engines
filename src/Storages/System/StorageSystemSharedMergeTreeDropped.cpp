@@ -57,7 +57,7 @@ ColumnsDescription StorageSystemSharedMergeTreeDropped::getColumnsDescription()
         {"state", std::move(state),
             "`removing records`: the drop has not finished in ClickHouse Keeper, and the path cannot be used yet. "
             "`deleting objects`: only the objects are left. They are deleted after `shared_merge_tree_dropped_tables_lifetime`, "
-            "and the row disappears after seven more of these periods. "
+            "and the row disappears after seven more of these periods, but not before one day has passed. "
             "`unknown`: the registration cannot be read, see `last_error`."},
         {"endpoint", make_intrusive<DataTypeString>(), "The object storage with the data. Only servers with a disk for the same endpoint, bucket and prefix delete it."},
         {"bucket", make_intrusive<DataTypeString>(), "The bucket with the data."},

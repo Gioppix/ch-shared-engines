@@ -1486,9 +1486,9 @@ How many seconds the data of a `SharedMergeTree` table stays in the object stora
 
 The time is meant for an operator who has to stop the deletion, see `shared_merge_tree_delete_objects`. There is no statement that brings a dropped table back.
 
-Data that another table still uses stays until that table does not need it any more. The registration of the table in ClickHouse Keeper stays for seven more of these periods, so that an upload that arrives late is deleted, too. `system.shared_merge_tree_dropped` shows the tables whose data is not completely deleted.
+Data that another table still uses stays until that table does not need it any more. The registration of the table in ClickHouse Keeper stays for seven more of these periods, and for at least one day, so that an upload that arrives late is deleted, too. `system.shared_merge_tree_dropped` shows the tables whose data is not completely deleted.
 
-With `0`, the data is deleted at once. This is meant for tests.
+With `0`, the data is deleted at once.
 
 **Example**
 

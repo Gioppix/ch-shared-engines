@@ -3165,7 +3165,7 @@ is_session_expired:  0
 .description
 Contains a row for each `SharedMergeTree` table that all replicas have dropped and whose data is not completely deleted from the object storage. It shows the tables of all servers with the same `shared_merge_tree_root_path`.
 
-A server with a table of this engine on the same disk deletes the data after the time in the server setting `shared_merge_tree_dropped_tables_lifetime` (1 day by default). Data that another table still uses stays until that table does not need it any more. When nothing is left, the row stays for seven more of these periods, so that an upload that arrives late is deleted, too.
+A server with a table of this engine on the same disk deletes the data after the time in the server setting `shared_merge_tree_dropped_tables_lifetime` (1 day by default). Data that another table still uses stays until that table does not need it any more. When nothing is left, the row stays for seven more of these periods, and for at least one day, so that an upload that arrives late is deleted, too.
 
 Reading this table needs the right `SHOW TABLES` for all databases. Otherwise it is empty.
 

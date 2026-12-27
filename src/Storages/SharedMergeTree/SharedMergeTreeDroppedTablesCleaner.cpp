@@ -47,11 +47,16 @@ std::atomic<UInt64> lifetime_seconds = 24 * 60 * 60;
 
 /// So that a time in milliseconds cannot overflow.
 constexpr UInt64 max_lifetime_seconds = 100ULL * 365 * 24 * 3600;
-/// An upload that was sent before the drop can arrive late. So the registration stays for so many further lifetimes.
+/// An upload that was sent before the drop can arrive late. So the registration stays for so many further lifetimes, and for at least a
+/// day, because how late an upload can be does not depend on the setting.
 constexpr UInt64 quiet_lifetimes = 7;
+constexpr UInt64 min_quiet_ms = 24ULL * 3600 * 1000;
 /// Usually the server that has dropped the table removes its records itself.
 constexpr Int64 max_wait_for_records_ms = 60 * 1000;
+constexpr UInt64 min_period_ms = 10 * 1000;
 constexpr UInt64 max_period_ms = 3600 * 1000;
+/// Each look lists all shards.
+constexpr UInt64 min_wait_after_look_ms = 3600 * 1000;
 constexpr UInt64 renew_lease_ms = 60 * 1000;
 /// Not more than one request can delete.
 constexpr size_t objects_in_one_step = 1000;
@@ -101,21 +106,37 @@ private:
         Stopwatch watch{};
     };
 
+    struct Times
+    {
+        UInt64 lifetime_ms;
+        UInt64 quiet_ms;
+        UInt64 wait_after_look_ms;
+        UInt64 period_ms;
+
+        bool operator==(const Times &) const = default;
+    };
+
+    static Times getTimes()
+    {
+        constexpr Times without_waiting{.lifetime_ms = 0, .quiet_ms = 0, .wait_after_look_ms = 0, .period_ms = 1000};
+        fiu_do_on(FailPoints::smt_dropped_tables_have_no_lifetime, { return without_waiting; });
+        const UInt64 lifetime_ms = 1000 * SharedMergeTreeDroppedTablesCleaner::getLifetime();
+        return {
+            .lifetime_ms = lifetime_ms,
+            .quiet_ms = std::max(quiet_lifetimes * lifetime_ms, min_quiet_ms),
+            .wait_after_look_ms = std::max(lifetime_ms, min_wait_after_look_ms),
+            .period_ms = std::clamp(lifetime_ms / 24, min_period_ms, max_period_ms)};
+    }
+
     struct Waiting
     {
-        UInt64 lifetime;
+        Times times;
         UInt64 wait_ms;
         Stopwatch watch{};
 
         /// Another lifetime counts at once.
-        bool isTooEarly() const { return lifetime == getLifetime() && watch.elapsedMilliseconds() < wait_ms; }
+        bool isTooEarly() const { return times == getTimes() && watch.elapsedMilliseconds() < wait_ms; }
     };
-
-    static UInt64 getLifetime()
-    {
-        fiu_do_on(FailPoints::smt_dropped_tables_have_no_lifetime, { return 0; });
-        return SharedMergeTreeDroppedTablesCleaner::getLifetime();
-    }
 
     static String getRandomHolder()
     {
@@ -185,7 +206,7 @@ private:
         {
             tryLogCurrentException(log, "Cannot read the list of dropped tables, will try again");
         }
-        task->scheduleAfter(std::clamp<UInt64>(1000 * getLifetime() / 24, 1000, max_period_ms));
+        task->scheduleAfter(getTimes().period_ms);
     }
 
     void process(zkutil::ZooKeeper & keeper, const String & incarnation)
@@ -220,10 +241,10 @@ private:
 
         /// By the clock of Keeper alone. If it has gone back, the table is young.
         const Int64 age_ms = lease->ctime - table.getDropTime();
-        const UInt64 lifetime = getLifetime();
-        const Int64 lifetime_ms = 1000 * static_cast<Int64>(lifetime);
+        const auto times = getTimes();
+        const Int64 lifetime_ms = static_cast<Int64>(times.lifetime_ms);
         /// Nothing can happen before, so do not ask Keeper about each of many tables in every round.
-        auto wait = [&](Int64 wait_ms) { waiting.insert_or_assign(incarnation, Waiting{lifetime, static_cast<UInt64>(wait_ms)}); };
+        auto wait = [&](UInt64 wait_ms) { waiting.insert_or_assign(incarnation, Waiting{times, wait_ms}); };
         if (table.isRecordLeft(keeper))
         {
             /// The next round looks again.
@@ -238,14 +259,14 @@ private:
         }
         if (age_ms < lifetime_ms)
         {
-            wait(std::min(lifetime_ms - age_ms, lifetime_ms));
+            wait(static_cast<UInt64>(std::min(lifetime_ms - age_ms, lifetime_ms)));
             return;
         }
 
         /// What is left after that belongs to other tables, too, or is an upload that arrives late.
-        if (deleteObjects(keeper, table, held) || age_ms < static_cast<Int64>(1 + quiet_lifetimes) * lifetime_ms)
+        if (deleteObjects(keeper, table, held) || age_ms < lifetime_ms + static_cast<Int64>(times.quiet_ms))
         {
-            wait(lifetime_ms);
+            wait(times.wait_after_look_ms);
             return;
         }
         /// Nothing is left. The object `table` goes first: without the registration nobody would look for it any more.

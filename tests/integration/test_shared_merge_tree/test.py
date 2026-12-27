@@ -9,13 +9,13 @@ from helpers.cluster import ClickHouseCluster
 
 # What the tests of this file leave behind, all of them up to this one: dropped tables, and their objects. That is one marker for
 # each dropped table, one object for each part that was written, nothing else. The audit after each test compares these numbers.
-# The last test deletes all of it and drops one more table.
+# The last test deletes the objects of the parts, except the one of its last table.
 RETAINED = {
     "test_replicated_database": (1, 3),
     "test_drop_replica_of_a_database": (6, 12),
     "test_deletion_is_switched_off": (7, 14),
     "test_sweep_deletes_only_what_nobody_can_own": (8, 16),
-    "test_objects_of_dropped_tables_are_deleted": (1, 1),
+    "test_objects_of_dropped_tables_are_deleted": (10, 11),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -419,6 +419,19 @@ def test_objects_of_dropped_tables_are_deleted():
         objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
         return sum(f"/{incarnation}/" in item.object_name for item in objects)
 
+    def wait_for_deletion(node, expected):
+        """Until only these dropped tables have objects of parts."""
+        incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
+        assert len(incarnations) == 9
+        end = time.monotonic() + timeout
+        while True:
+            objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
+            names = [item.object_name for item in objects if "/recovery/" not in item.object_name]
+            if {i for i in incarnations if any(f"/{i}/" in name for name in names)} == expected:
+                return
+            assert time.monotonic() < end
+            time.sleep(0.1)
+
     def create(name, table_path):
         for node in (node1, node2):
             node.query(
@@ -426,9 +439,11 @@ def test_objects_of_dropped_tables_are_deleted():
                 "storage_policy = 's3', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
             )
 
-    incarnation_of = f"SELECT substring(name, 7) FROM system.zookeeper WHERE path = '{path}' AND name LIKE 'table-%'"
+    def incarnation_of():
+        return f"SELECT substring(name, 7) FROM system.zookeeper WHERE path = '{path}' AND name LIKE 'table-%'"
+
     create("x", path)
-    incarnation = node1.query(incarnation_of).strip()
+    incarnation = node1.query(incarnation_of()).strip()
     dropped = f"SELECT state, last_error LIKE '%can be recovered%' FROM system.shared_merge_tree_dropped WHERE incarnation = '{incarnation}'"
     for k in range(3):
         node1.query(f"INSERT INTO x VALUES ({k})")
@@ -450,7 +465,7 @@ def test_objects_of_dropped_tables_are_deleted():
     reload_config(node2, 0)
     wait_for(node2, dropped, "deleting objects\t1")
     assert node2.query(f"SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = '{uuid}'") == "0\n"
-    wait_for(node2, "SELECT count() FROM system.shared_merge_tree_dropped", "1")
+    wait_for_deletion(node2, {incarnation})
     assert count_objects() == 5
 
     node2.query("SYSTEM ENABLE FAILPOINT smt_dropped_table_pause_before_delete")
@@ -459,11 +474,12 @@ def test_objects_of_dropped_tables_are_deleted():
     assert count_objects() == 4
     node2.stop_clickhouse(kill=True)
 
-    # Its lease ends with its session.
+    # Its lease ends with its session. The registrations stay for a day, with the marker of each table, because an upload can be late.
     write_config(node1, 0)
     node1.start_clickhouse()
-    wait_for(node1, "SELECT count() FROM system.shared_merge_tree_dropped", "0")
-    assert count_objects() == 0
+    wait_for_deletion(node1, set())
+    assert count_objects() == 1
+    assert node1.query(dropped) == "deleting objects\t0\n"
     wait_for(node1, "SELECT count() FROM system.dropped_tables WHERE table = 'x'", "0")
     node2.start_clickhouse()
 
@@ -471,9 +487,12 @@ def test_objects_of_dropped_tables_are_deleted():
     for node in (node1, node2):
         node.exec_in_container(["rm", config])
         reload_config(node, 86400)
+    # The audit does not expect two dropped tables with one path.
+    path = f"/clickhouse/tables/{uuid}/s2"
     create("y", path)
-    incarnation = node1.query(incarnation_of).strip()
+    incarnation = node1.query(incarnation_of()).strip()
+    node1.query("INSERT INTO y VALUES (1)")
     for node in (node1, node2):
         node.query("DROP TABLE y SYNC")
-    assert node1.query("SELECT path, state, last_error FROM system.shared_merge_tree_dropped") == f"{path}\tdeleting objects\t\n"
-    assert count_objects() == 1
+    assert node1.query(f"SELECT path, state, last_error FROM system.shared_merge_tree_dropped WHERE incarnation = '{incarnation}'") == f"{path}\tdeleting objects\t\n"
+    assert count_objects() == 2
