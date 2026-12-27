@@ -38,6 +38,7 @@ using Floor = SharedMergeTreeKeeper::Floor;
 using Committed = SharedMergeTreeKeeper::Committed;
 using Unknown = SharedMergeTreeKeeper::Unknown;
 using Refused = SharedMergeTreeKeeper::Refused;
+using Commit = SharedMergeTreeKeeper::Commit;
 using Insert = SharedMergeTreeKeeper::Insert;
 using ExistingToken = SharedMergeTreeKeeper::ExistingToken;
 using TokenHashes = SharedMergeTreeKeeper::TokenHashes;
