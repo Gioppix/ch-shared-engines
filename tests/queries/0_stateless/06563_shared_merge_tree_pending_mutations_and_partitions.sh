@@ -38,10 +38,12 @@ function count_errors() { grep -oE '\([A-Z_]{8,}\)' | sort | uniq -c | sed 's/^ 
 function copy() { sql "ALTER TABLE $1_copy REPLACE PARTITION 4 FROM $1; ALTER TABLE $1_copy ATTACH PARTITION 5 FROM $1" | count_errors; }
 function leave()
 {
-    local part
-    part=$(sql "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = '$1' AND active AND partition = '2'")
-    sql "ALTER TABLE $1 DETACH PARTITION 1; ALTER TABLE $1 DETACH PART '$part'; ALTER TABLE $1 MOVE PARTITION 3 TO TABLE $1_copy;
-        ALTER TABLE $1_copy REPLACE PARTITION 4 FROM $1; ALTER TABLE $1_copy ATTACH PARTITION 5 FROM $1" | count_errors
+    local part partitions=(1 2 3 4 5)
+    # All of them in the same partition.
+    [[ -n ${2:-} ]] && partitions=("$2" "$2" "$2" "$2" "$2")
+    part=$(sql "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = '$1' AND active AND partition = '${partitions[1]}'")
+    sql "ALTER TABLE $1 DETACH PARTITION ${partitions[0]}; ALTER TABLE $1 DETACH PART '$part'; ALTER TABLE $1 MOVE PARTITION ${partitions[2]} TO TABLE $1_copy;
+        ALTER TABLE $1_copy REPLACE PARTITION ${partitions[3]} FROM $1; ALTER TABLE $1_copy ATTACH PARTITION ${partitions[4]} FROM $1" | count_errors
 }
 
 function wait_for_mutations()
@@ -57,11 +59,12 @@ function wait_for_mutations()
 echo "-- waiting, then done"
 number=0
 for change in "ALTER TABLE t UPDATE v = 2 WHERE 1" "ALTER TABLE t DELETE WHERE k < 25" "DELETE FROM t WHERE k < 25" "ALTER TABLE t MATERIALIZE COLUMN m" \
-    "$(printf 'ALTER TABLE t CLEAR COLUMN c IN PARTITION %s; ' 1 2 3 4 5)"; do
+    "ALTER TABLE t CLEAR COLUMN c IN PARTITION 1"; do
     number=$((number + 1))
     create "t$number"
-    sql "${change// t / t$number }"
-    echo "$(echo "$change" | grep -oE "UPDATE|DELETE FROM|DELETE|MATERIALIZE COLUMN|CLEAR COLUMN" | head -n 1): $(leave "t$number")"
+    sql "${change/ t / t$number }"
+    partition=$(echo "$change" | grep -oP "IN PARTITION \K.*")
+    echo "$(echo "$change" | grep -oE "UPDATE|DELETE FROM|DELETE|MATERIALIZE COLUMN|CLEAR COLUMN" | head -n 1): $(leave "t$number" "$partition")"
     wait_for_mutations "t$number"
     echo "done: $(leave "t$number")"
     sql "ALTER TABLE t$number ATTACH PARTITION 1; ALTER TABLE t$number ATTACH PARTITION 2;
