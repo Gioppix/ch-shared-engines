@@ -20,6 +20,11 @@ std::shared_ptr<ReplicatedMergeTreeMutationEntry> SharedMergeTreeMutations::pars
     return std::make_shared<ReplicatedMergeTreeMutationEntry>(ReplicatedMergeTreeMutationEntry::parse(mutation.text, mutation.id));
 }
 
+static bool hasDropOrRename(const ReplicatedMergeTreeMutationEntry & entry)
+{
+    return std::ranges::any_of(entry.commands, &MutationCommand::isDropOrRename);
+}
+
 void SharedMergeTreeMutations::add(EntryPtr entry)
 {
     const auto & id = entry->znode_name;
@@ -38,6 +43,8 @@ void SharedMergeTreeMutations::add(EntryPtr entry)
         ++alter_mutations;
         altered = std::max(altered, entry->alter_version);
     }
+    else
+        clear_mutations += hasDropOrRename(*entry);
     by_id.emplace(id, std::move(entry));
 }
 
@@ -56,6 +63,8 @@ void SharedMergeTreeMutations::forget(const String & id)
     }
     if (it->second->isAlterMutation())
         --alter_mutations;
+    else
+        clear_mutations -= hasDropOrRename(*it->second);
     by_id.erase(it);
 }
 
@@ -93,8 +102,7 @@ std::optional<Int64> SharedMergeTreeMutations::chooseVersion(const MergeTreePart
 
         /// The job drops columns and indexes after all other commands, and those read the part as it was. So it would lose an `UPDATE` of a
         /// column that was cleared before.
-        const bool is_alone = entry->isAlterMutation() || entry->commands.containBarrierCommand()
-            || std::ranges::any_of(entry->commands, &MutationCommand::isDropOrRename);
+        const bool is_alone = entry->isAlterMutation() || entry->commands.containBarrierCommand() || hasDropOrRename(*entry);
         if (chosen)
         {
             if (is_alone)

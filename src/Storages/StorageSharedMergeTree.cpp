@@ -703,15 +703,18 @@ bool StorageSharedMergeTree::hasBoundsOfCurrentTTL(const IMergeTreeDataPart & pa
     return hash.empty() || part.isEmpty() || part.getTTLHash() == hash;
 }
 
-MergeTreeData::MutationsSnapshotPtr StorageSharedMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & params) const
+MergeTreeData::MutationsSnapshotPtr StorageSharedMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & original_params) const
 {
     using MutationsSnapshot = ReplicatedMergeTreeQueue::MutationsSnapshot;
-    auto snapshot = std::make_shared<MutationsSnapshot>(params, MutationCounters{}, MutationsSnapshot::MutationsByPartititon{}, DataPartsVector{});
-
-    if (params.mutations_before_parts)
+    if (original_params.mutations_before_parts)
         FailPointInjection::pauseFailPoint(FailPoints::smt_snapshot_pause_after_parts);
 
+    auto params = original_params;
     const auto mutations = params.mutations_before_parts ? params.mutations_before_parts : updater->getMutations();
+    /// A column that was cleared in one partition is read as cleared at once, as in `MergeTree`.
+    params.need_alter_mutations |= mutations->hasClearMutations();
+    auto snapshot = std::make_shared<MutationsSnapshot>(params, MutationCounters{}, MutationsSnapshot::MutationsByPartititon{}, DataPartsVector{});
+
     const Int64 min_metadata_version = std::min(params.min_part_metadata_version, params.min_patch_metadata_version);
     const bool need_metadata_mutations = min_metadata_version < params.metadata_version && mutations->hasAlterMutations();
     if (params.need_data_mutations || params.need_alter_mutations || need_metadata_mutations)

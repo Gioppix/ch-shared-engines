@@ -63,6 +63,7 @@ for next in "UPDATE c = c + 100 WHERE 1" "UPDATE d = c WHERE c < 100" "DELETE WH
     create "$table"
     for i in 1 2; do sql "SYSTEM STOP MERGES ${table}_$i"; done
     sql "ALTER TABLE ${table}_1 CLEAR COLUMN c IN PARTITION 1 SETTINGS alter_sync = 0"
+    sql "SELECT 'cleared', p, count(), sum(c), countIf(c = 7) FROM ${table}_1 WHERE c IN (3, 7, 8) GROUP BY p ORDER BY p"
     sql "ALTER TABLE ${table}_1 $next SETTINGS mutations_sync = 0"
     sql "SELECT 'on the fly', p, count(), sum(c), sum(d) FROM ${table}_1 GROUP BY p ORDER BY p SETTINGS apply_mutations_on_fly = 1"
     for i in 1 2; do sql "SYSTEM START MERGES ${table}_$i"; done
