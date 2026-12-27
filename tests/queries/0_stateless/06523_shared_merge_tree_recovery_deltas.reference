@@ -10,6 +10,7 @@
 5
 10
 11
+-- a statement that finds nothing to do waits, too, because it can be the second attempt of one that was committed
 -- in the background, and then the cleaning goes on
 0
 1

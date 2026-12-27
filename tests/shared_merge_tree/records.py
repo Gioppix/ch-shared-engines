@@ -4,6 +4,7 @@ import re
 import struct
 from collections import defaultdict
 from dataclasses import dataclass, field
+from io import BytesIO
 from typing import NamedTuple
 
 HEX = "[0-9a-f]{32}"
@@ -421,6 +422,37 @@ def small_file(manifest, name):
             return payload[: number(size)]
         payload = payload[number(size) :]
     return None
+
+
+def packed_file(archive, name):
+    """The contents of a file in an archive such as `data.packed`. Nothing if its index does not have it."""
+    index = BytesIO(archive)
+
+    def take(size):
+        require(size <= len(archive) - index.tell(), "the index of a packed archive was cut")
+        return index.read(size)
+
+    version, count = struct.unpack("<BQ", take(9))
+    require(version <= 1, f"unknown version {version} of a packed archive")
+    places = {}
+    for _ in range(count):
+        size = shift = 0
+        more = True
+        while more:
+            (byte,) = take(1)
+            size |= (byte & 0x7F) << shift
+            shift += 7
+            more = byte & 0x80
+        path = take(size)
+        require(path not in places, f"duplicate file {path} in a packed archive")
+        places[path] = struct.unpack("<QQ", take(16))
+        # The uncompressed size.
+        take(8 * version)
+    if name.encode() not in places:
+        return None
+    offset, size = places[name.encode()]
+    require(index.tell() <= offset and offset + size <= len(archive), f"{name} is outside of its packed archive")
+    return archive[offset : offset + size]
 
 
 LOG_KEYS = {

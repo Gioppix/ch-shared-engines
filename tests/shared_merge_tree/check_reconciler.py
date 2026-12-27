@@ -1,5 +1,6 @@
 """Small offline regression cases for the audit. No Keeper or S3 service is used."""
 
+import struct
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -12,7 +13,7 @@ import reconcile
 from kazoo.exceptions import NoNodeError
 
 from reconcile import Audit, Bucket, KeeperSnapshot, main
-from records import lines, part_name, read_log, read_manifest, read_part, read_retired, record, siphash128
+from records import lines, packed_file, part_name, read_log, read_manifest, read_part, read_retired, record, siphash128
 
 ROOT = "/root"
 INC = "a" * 32
@@ -36,6 +37,27 @@ SCHEMA = b"metadata format version: 1\nmode: 0\nsign column: \nprimary key: a\n"
 
 def encode(text):
     return ("format version: 1\n" + text).encode()
+
+
+def pack(files, version=0):
+    """An archive such as `data.packed`: version and number of files, their names and places, and then the files."""
+    offset = 9 + sum(17 + len(name) + 8 * version for name in files)
+    index = struct.pack("<BQ", version, len(files))
+    for name, content in files.items():
+        index += bytes([len(name)]) + name.encode() + struct.pack("<QQ", offset, len(content)) + bytes(8 * version)
+        offset += len(content)
+    return index + b"".join(files.values())
+
+
+def pack_insert(tokens):
+    """The first two files are not the one with the tokens, although they contain its text or its name."""
+    return pack(
+        {
+            "data.bin": encode("token: p_9\n") + b"insert_tokens.txt",
+            "partition.dat": encode(""),
+            "insert_tokens.txt": encode(tokens),
+        }
+    )
 
 
 class RecordTest(unittest.TestCase):
@@ -2351,10 +2373,9 @@ class AuditTest(unittest.TestCase):
 
     def turn_recovery_on(self):
         """The table was created with recovery, and has one insert with a token. Returns the name of its first state."""
-        archive = b"data insert_tokens.txt columns format version: 1\nttl format version: 1\n" + encode(
-            "token: p_7\n"
-        )
+        archive = pack_insert("token: p_7\n")
         part = PART.replace("own bytes: 4", f"own bytes: {len(archive)}").replace("\t4\t", f"\t{len(archive)}\t")
+        part = part.replace(HASH, siphash128(archive[:1]))
         entry = self.nodes["/t/log/log-0000000001"].replace(PART, part)
         first = f"first-0000000001-{0:020d}-{'7' * 32}"
         self.nodes |= {
@@ -2525,7 +2546,7 @@ class AuditTest(unittest.TestCase):
             "/t/recovery": f"generation: 1\nstate: on\nposition: 3\nid: {uid}\n",
         }
         self.nodes["/t/block_numbers/p"] += "void: 0\t1\n"
-        self.objects[blob] = self.objects[BLOB].replace(b"token: p_7\n", b"")
+        self.objects[blob] = pack_insert("")
         # The archive is shorter without its token.
         shorter = len(self.objects[blob])
         for path in (f"{log}3", "/t/parts/p_2_2_1"):
@@ -2829,10 +2850,17 @@ class AuditTest(unittest.TestCase):
     def test_recovery_of_inserts(self):
         self.turn_recovery_on()
         archive = self.objects[BLOB]
+        tokens = encode("token: p_7\n")
+        place = len(archive) - len(tokens), len(tokens)
         for before, after, message in (
             (b"token: p_7", b"token: p_8", "disagrees with its log entry"),
             (b"insert_tokens.txt", b"insert_tokens.bin", "without insert_tokens.txt"),
-            (b"\nformat version", b"\nformat_version", "without insert_tokens.txt"),
+            (tokens, tokens.replace(b"version: 1", b"version: 2"), "cannot be read"),
+            (tokens, tokens.replace(b"token:", b"other:"), "cannot be read"),
+            (tokens, tokens[:-1] + b" ", "cannot be read"),
+            # Behind the end of the archive, and in its index.
+            (struct.pack("<QQ", *place), struct.pack("<QQ", place[0] + 1, place[1]), "outside of its packed archive"),
+            (struct.pack("<QQ", *place), struct.pack("<QQ", 8, place[1]), "outside of its packed archive"),
         ):
             with self.subTest(after=after), patch.dict(self.objects, {BLOB: archive.replace(before, after)}):
                 self.assertIn(message, self.audit()[1])
@@ -2861,6 +2889,23 @@ class AuditTest(unittest.TestCase):
                     self.assertIn(message, self.audit()[1])
             self.objects.pop(manifest)
             self.assertIn("missing blob", self.audit()[1])
+
+    def test_packed_file(self):
+        files = {"a": b"1", "b" * 100: b"", "c": b"234"}
+        for version in (0, 1):
+            archive = pack(files, version)
+            for name, content in files.items():
+                self.assertEqual(packed_file(archive, name), content)
+            self.assertIsNone(packed_file(archive, "d"))
+            for size in range(len(archive) - 4):
+                with self.subTest(version=version, size=size), self.assertRaisesRegex(ValueError, "was cut"):
+                    packed_file(archive[:size], "d")
+        long = "c" * 300
+        self.assertEqual(packed_file(struct.pack("<BQH", 0, 1, 0x02AC) + long.encode() + struct.pack("<QQ", 327, 1) + b"x", long), b"x")
+        with self.assertRaisesRegex(ValueError, "unknown version 2"):
+            packed_file(pack(files, 2), "a")
+        with self.assertRaisesRegex(ValueError, "duplicate file"):
+            packed_file(pack(files).replace(b"\x01c", b"\x01a"), "a")
 
     def test_invalid_keeper_state(self):
         for path, data in (

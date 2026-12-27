@@ -22,6 +22,7 @@
 #include <Common/ProfileEventsScope.h>
 #include <Common/Stopwatch.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -264,7 +265,7 @@ bool SharedMergeTreeSink::upload(NewPart & new_part)
     new_part.attempt.reset();
     /// The epoch is the one from the beginning of the upload. If it is closed before the commit, the commit is refused.
     const auto joined = waitUntilJoined();
-    std::vector<std::pair<String, String>> extra_files;
+    VectorWithMemoryTracking<std::pair<String, String>> extra_files;
     if (joined->table->hasRecovery())
         extra_files.emplace_back(InsertTokens::file_name, serializeRecord(InsertTokens{getTokens(new_part), {}}));
     new_part.temp_part = storage.writer.writeTempPart(
@@ -538,7 +539,11 @@ void SharedMergeTreeSink::delayOrThrowIfLogIsTooLong(bool allow_throw) const
             return;
         length = storage.updater->readLogLength(*joined);
         if (allow_throw && length / 2 >= max_entries)
-            reason = joined->table->explainLongLog(*joined->keeper, joined->epoch, storage.updater->getPosition(), max_entries);
+        {
+            const auto applied = storage.updater->getPosition();
+            reason = joined->table->explainLongLog(
+                *joined->keeper, joined->epoch, storage.session->getIdentity().replica, applied, storage.updater->getNewestEntry(), max_entries);
+        }
     });
     if (length <= max_entries)
         return;

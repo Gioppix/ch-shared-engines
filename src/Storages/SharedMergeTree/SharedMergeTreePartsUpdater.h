@@ -100,6 +100,8 @@ public:
     /// After a proven commit, before the client gets the answer: queries that start later wait for this entry.
     /// Returns only when a recovery without Keeper would not undo the change, too. Inserts and merges do not wait for that: a recovery
     /// offers the parts of the inserts, and merges can run again.
+    /// This can throw after the commit, for example if the query is cancelled while it waits. So the caller has to note before that its
+    /// attempts are committed. Otherwise it would delete the objects of parts that are in the table.
     enum class Durability
     {
         ObjectStorage,
@@ -141,8 +143,11 @@ public:
     Int64 getPosition() const { return position; }
     /// Whether a new entry has to do without small files.
     bool isLogTooLongForSmallFiles() const;
-    /// The number of entries in the log when this replica has read it for the last time. Others can have made it shorter since.
-    UInt64 getLogLength() const { return log_length; }
+    /// The newest entry that this server has applied or committed.
+    Int64 getNewestEntry() const { return std::max<Int64>(position, acknowledged); }
+    /// The number of entries in the log when this replica has read it for the last time, and what this server has committed since.
+    /// If the updater is stuck, nobody else tells an insert that the log grows. Others can have made it shorter since.
+    UInt64 getLogLength() const { return log_length + static_cast<UInt64>(std::max<Int64>(0, acknowledged - position)); }
     UInt64 readLogLength(const Joined & current);
 
     /// The time of the oldest entry that was read and not applied, in milliseconds by the clock of Keeper. 0 if there is none.

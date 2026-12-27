@@ -669,7 +669,8 @@ SharedMergeTreeKeeper::VoidRangeCleaning SharedMergeTreeKeeper::removeVoidRanges
 }
 
 String SharedMergeTreeKeeper::explainLongLog(
-    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, Int64 newest_entry, UInt64 max_log_entries) const
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const String & own_replica, Int64 applied, Int64 newest_entry,
+    UInt64 max_log_entries) const
 {
     auto is_late = [&](Int64 position)
     {
@@ -686,8 +687,8 @@ String SharedMergeTreeKeeper::explainLongLog(
         paths.push_back(positionPath(epoch));
     }
     auto reads = keeper.tryGet(paths);
-    Int64 lowest = newest_entry;
-    String replica;
+    Int64 lowest = applied;
+    String replica = own_replica;
     for (size_t i = 0; i < paths.size(); i += 2)
     {
         /// The epoch was closed since the list was read.
@@ -695,10 +696,10 @@ String SharedMergeTreeKeeper::explainLongLog(
             continue;
         checkRead(reads[i], paths[i]);
         checkRead(reads[i + 1], paths[i + 1]);
-        const auto applied = parseRecord<Position>(reads[i + 1].data).applied;
-        if (applied >= lowest)
+        const auto position = parseRecord<Position>(reads[i + 1].data).applied;
+        if (position >= lowest)
             continue;
-        lowest = applied;
+        lowest = position;
         replica = parseRecord<Epoch>(reads[i].data).replica;
     }
     if (lowest < 0)
