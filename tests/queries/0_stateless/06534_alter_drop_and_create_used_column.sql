@@ -79,6 +79,10 @@ SYSTEM STOP TTL MERGES t;
 INSERT INTO t SELECT number, tuple(now() - INTERVAL 30 DAY), now() - INTERVAL 30 DAY, now() + INTERVAL 1 YEAR FROM numbers(10);
 ALTER TABLE t DROP COLUMN a, ADD COLUMN `a.x` DateTime DEFAULT y; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 ALTER TABLE t DROP COLUMN `b.x`, ADD COLUMN b Tuple(x DateTime) DEFAULT tuple(y); -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+-- The rename of the whole column leaves the name of the part in the TTL.
+ALTER TABLE t RENAME COLUMN a TO c, ADD COLUMN `a.x` DateTime DEFAULT y; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+ALTER TABLE t RENAME COLUMN a TO c, ADD COLUMN a Tuple(x DateTime) DEFAULT tuple(y); -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
+ALTER TABLE t ADD COLUMN `a.x` DateTime DEFAULT y; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 SELECT 'a part of a column', count() FROM t;
 DROP TABLE t;
 
@@ -89,6 +93,17 @@ ALTER TABLE t DROP COLUMN a, ADD COLUMN a UInt64 ALIAS k; -- { serverError ALTER
 ALTER TABLE t DROP COLUMN stored, ADD COLUMN stored UInt64 ALIAS k; -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN }
 ALTER TABLE t DROP PROJECTION p, DROP COLUMN a, ADD COLUMN a UInt64 ALIAS k, ADD PROJECTION p (SELECT k, a ORDER BY a);
 SELECT 'alias', count() FROM t WHERE a = 1;
+DROP TABLE t;
+
+-- The same for an index and for an `ALIAS` under it.
+CREATE TABLE t (k UInt64, a Tuple(x UInt64), b Tuple(x UInt64), al UInt64 ALIAS b.x, y UInt64,
+    INDEX i a.x TYPE minmax GRANULARITY 1, INDEX i_alias al TYPE minmax GRANULARITY 1)
+ENGINE = MergeTree ORDER BY k
+SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0;
+INSERT INTO t (k, a, b, y) SELECT number, tuple(number), tuple(number), 7 FROM numbers(10);
+SELECT 'index over a part', count() FROM t WHERE a.x = 1 AND al = 1;
+ALTER TABLE t RENAME COLUMN a TO c, ADD COLUMN a Tuple(x UInt64) DEFAULT tuple(y); -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN, UNKNOWN_IDENTIFIER }
+ALTER TABLE t RENAME COLUMN b TO c, ADD COLUMN b Tuple(x UInt64) DEFAULT tuple(y); -- { serverError ALTER_OF_COLUMN_IS_FORBIDDEN, ILLEGAL_COLUMN }
 DROP TABLE t;
 
 -- An index that the setting creates.

@@ -7291,18 +7291,22 @@ void checkUsedColumnsAreNotReplaced(
         }
     }
 
-    auto check = [&](const NameSet & used_names, const String & user, std::string_view what_works, bool is_index)
+    /// The names that the old and the new definition of `user` use.
+    auto check = [&](const NameSet & old_names, const NameSet & new_names, const String & user, std::string_view what_works, bool is_index)
     {
-        for (const auto & used_name : used_names)
+        for (const auto & used_name : old_names)
         {
             const auto old_column = old_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, used_name);
             if (!old_column)
                 continue;
 
-            /// The definitions follow a rename.
             const String old_name = old_column->getNameInStorage();
             const auto & state = states.at(old_name);
-            const auto new_column = new_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, state.name + used_name.substr(old_name.size()));
+            /// The definitions follow the rename of a column. But some of them keep the old name of its subcolumn.
+            String name_now = state.name + used_name.substr(old_name.size());
+            if (used_name != old_name && !new_names.contains(name_now) && new_names.contains(used_name))
+                name_now = used_name;
+            const auto new_column = new_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, name_now);
             if (!new_column)
                 continue;
 
@@ -7321,60 +7325,68 @@ void checkUsedColumnsAreNotReplaced(
         }
     };
 
-    auto get_names = [](const ASTPtr & expression) -> NameSet
+    auto add_names = [](NameSet & names, const ASTPtr & expression)
     {
         if (!expression)
-            return {};
+            return;
         RequiredSourceColumnsVisitor::Data data;
         RequiredSourceColumnsVisitor(data).visit(expression);
-        return data.requiredColumns();
+        names.merge(data.requiredColumns());
     };
-
-    auto check_ttl = [&](const TTLDescription & ttl, const String & user)
+    auto names_of_ttl = [&](const TTLDescription & ttl)
     {
-        for (const auto & expression : {ttl.expression_ast, ttl.where_expression_ast})
-            check(get_names(expression), user, "Use another name for the new column", /*is_index=*/ false);
+        NameSet names;
+        add_names(names, ttl.expression_ast);
+        add_names(names, ttl.where_expression_ast);
+        return names;
     };
-
-    if (new_metadata.hasAnyTableTTL())
+    auto names_of_table_ttl = [&](const TTLTableDescription & table_ttl)
     {
-        const auto & table_ttl = old_metadata.table_ttl;
-        check_ttl(table_ttl.rows_ttl, "the TTL of the table");
+        NameSet names = names_of_ttl(table_ttl.rows_ttl);
         for (const auto * ttls : {&table_ttl.rows_where_ttl, &table_ttl.move_ttl, &table_ttl.recompression_ttl, &table_ttl.group_by_ttl})
             for (const auto & ttl : *ttls)
-                check_ttl(ttl, "the TTL of the table");
-    }
+                names.merge(names_of_ttl(ttl));
+        return names;
+    };
+    /// An expression reads the source of an ALIAS column, and the definition names the column itself. An identifier in a projection can
+    /// also be an alias of its query, and then it is no column.
+    auto names_of_projection = [](const ProjectionDescription & projection)
+    {
+        NameSet names(projection.required_columns.begin(), projection.required_columns.end());
+        IdentifierNameSet identifiers;
+        projection.definition_ast->collectIdentifierNames(identifiers);
+        names.insert(identifiers.begin(), identifiers.end());
+        return names;
+    };
+    auto names_of_index = [&](const IndexDescription & index)
+    {
+        const auto required_columns = index.expression->getRequiredColumns();
+        NameSet names(required_columns.begin(), required_columns.end());
+        add_names(names, index.definition_ast->as<ASTIndexDeclaration &>().getExpression());
+        return names;
+    };
+
+    static constexpr std::string_view other_name = "Use another name for the new column";
+    if (new_metadata.hasAnyTableTTL())
+        check(names_of_table_ttl(old_metadata.table_ttl), names_of_table_ttl(new_metadata.table_ttl), "the TTL of the table", other_name, /*is_index=*/ false);
 
     /// The bounds of the TTL of a column go together with the column.
     for (const auto & [column_name, ttl] : old_metadata.column_ttls_by_name)
         if (const auto & state = states.at(column_name); !state.is_dropped && new_metadata.column_ttls_by_name.contains(state.name))
-            check_ttl(ttl, fmt::format("the TTL of the column {}", backQuoteIfNeed(column_name)));
+            check(names_of_ttl(ttl), names_of_ttl(new_metadata.column_ttls_by_name.at(state.name)),
+                fmt::format("the TTL of the column {}", backQuoteIfNeed(column_name)), other_name, /*is_index=*/ false);
 
     for (const auto & projection : old_metadata.projections)
         if (new_metadata.projections.has(projection.name) && !dropped_projections.contains(projection.name))
-        {
-            /// Like for an index below. An identifier can also be an alias in the query, and then it is no column.
-            NameSet used_names(projection.required_columns.begin(), projection.required_columns.end());
-            IdentifierNameSet identifiers;
-            projection.definition_ast->collectIdentifierNames(identifiers);
-            used_names.insert(identifiers.begin(), identifiers.end());
-            check(used_names, fmt::format("the projection {}", backQuoteIfNeed(projection.name)),
+            check(names_of_projection(projection), names_of_projection(new_metadata.projections.get(projection.name)),
+                fmt::format("the projection {}", backQuoteIfNeed(projection.name)),
                 "Drop the projection first, then the column, and create both again", /*is_index=*/ false);
-        }
 
     for (const auto & index : old_metadata.secondary_indices)
-    {
-        if (!new_metadata.secondary_indices.has(index.name) || dropped_indices.contains(index.name))
-            continue;
-
-        /// The expression reads the source of an ALIAS column, and the definition names the column itself.
-        NameSet used_names = get_names(index.definition_ast->as<ASTIndexDeclaration &>().getExpression());
-        const auto required_columns = index.expression->getRequiredColumns();
-        used_names.insert(required_columns.begin(), required_columns.end());
-        check(used_names, fmt::format("the index {}", backQuoteIfNeed(index.name)),
-            index.isImplicitlyCreated() ? "Use another name for the new column" : "Drop the index first, then the column, and create both again",
-            /*is_index=*/ true);
-    }
+        if (new_metadata.secondary_indices.has(index.name) && !dropped_indices.contains(index.name))
+            check(names_of_index(index), names_of_index(new_metadata.secondary_indices.getByName(index.name)),
+                fmt::format("the index {}", backQuoteIfNeed(index.name)),
+                index.isImplicitlyCreated() ? other_name : "Drop the index first, then the column, and create both again", /*is_index=*/ true);
 }
 
 }
