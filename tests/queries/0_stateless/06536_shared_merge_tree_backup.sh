@@ -29,6 +29,8 @@ function backup()
 {
     echo "Disk('backups', '${CLICKHOUSE_TEST_UNIQUE_NAME}_$1')"
 }
+# Large files are copied inside the object storage, and small ones, which are not objects, go through the server.
+s3_backup="S3(s3_conn, 'backups/$CLICKHOUSE_DATABASE/${CLICKHOUSE_TEST_UNIQUE_NAME}_both')"
 
 # The id is different each time.
 function status()
@@ -54,8 +56,8 @@ echo "-- two replicas in one backup: each path has all rows once"
 sql "INSERT INTO r1 VALUES (2), (4)"
 sql "INSERT INTO r1 VALUES (6)"
 sql "INSERT INTO r2 VALUES (1)"
-sql "BACKUP TABLE r1, TABLE r2 TO $(backup both)" | status
-sql "RESTORE TABLE r1 AS m1, TABLE r2 AS m2 FROM $(backup both) SETTINGS allow_different_table_def = 1" | status
+sql "BACKUP TABLE r1, TABLE r2 TO $s3_backup" | status
+sql "RESTORE TABLE r1 AS m1, TABLE r2 AS m2 FROM $s3_backup SETTINGS allow_different_table_def = 1" | status
 rows m1
 rows m2
 
@@ -105,7 +107,7 @@ while [[ $(has_entry "$merge")$(has_entry "$drop") != 00 ]] && ((SECONDS < end))
 echo "merge: $(has_entry "$merge"), drop: $(has_entry "$drop")"
 
 echo "-- the definition does not lead back to the living table"
-sql "CREATE TABLE d (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "CREATE TABLE d UUID '$(sql "SELECT generateUUIDv4()")' (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3_cache'"
 sql "INSERT INTO d VALUES (1)"
 sql "BACKUP TABLE d TO $(backup definition)" | status
 sql "RESTORE TABLE d AS d2 FROM $(backup definition) SETTINGS structure_only = 1" | status
