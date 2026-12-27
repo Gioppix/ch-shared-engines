@@ -74,6 +74,9 @@ public:
     void shutdown(bool is_drop) override;
     void drop() override;
 
+    /// `SYSTEM RESTORE REPLICA`: joins again after the name of this replica was removed.
+    void restoreReplica();
+
     void checkTableCanBeRenamed(const StorageID & new_name) const override;
     void rename(const String & new_path_to_table_data, const StorageID & new_table_id) override;
 

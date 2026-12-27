@@ -39,7 +39,7 @@ function way_back()
         [[ $reason == *"was removed from the table"* ]] && break
         sleep 0.1
     done
-    grep -o "drop this table and create it again\|Do not drop this table\|drop the database on this server and create it again\|another replica name in a database that is not Replicated" <<< "$reason"
+    grep -oi "drop this table\|drop the database\|use SYSTEM RESTORE REPLICA" <<< "$reason"
 }
 
 create 1
@@ -64,7 +64,7 @@ create 3
 members
 sql "SELECT * FROM r3"
 
-echo "-- DROP TABLE is the way back only if it is not replicated"
+echo "-- the way back is the same in a Replicated database, where DROP TABLE would drop the table everywhere"
 sql "ATTACH TABLE r1"
 way_back "currentDatabase()" r1
 db="${CLICKHOUSE_DATABASE}_replicated"
