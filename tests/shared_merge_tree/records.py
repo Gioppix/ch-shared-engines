@@ -373,6 +373,8 @@ class LogEntry(NamedTuple):
     tokens: set[str]
     voids: list[tuple[str, int, int]]
     unused_uid: str | None
+    # For each kind of part, the author has finished every attempt with a lower number.
+    resolved: dict[str, int]
 
 
 def check_ranges(kind, additions, removals, voids):
@@ -464,8 +466,7 @@ def read_log(data, sequence):
         match(FENCE, fields["id"])
     number(fields["id"][34:])
     number(fields["created"], 63)
-    for value in fields["resolved"]:
-        number(value)
+    resolved = {kind: number(value) for kind, value in zip("iumc", fields["resolved"], strict=True)}
     if "metadata version" in fields:
         number(fields["metadata version"])
     if "cross" in fields:
@@ -510,4 +511,5 @@ def read_log(data, sequence):
         tokens,
         voids,
         unused_uid,
+        resolved,
     )

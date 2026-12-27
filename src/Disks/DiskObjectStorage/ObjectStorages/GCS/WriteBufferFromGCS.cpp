@@ -176,6 +176,11 @@ void WriteBufferFromGCS::nextImpl()
             return;
         }
 
+        if (write_settings.object_storage_write_in_one_request)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "The object {} has to be written by a single request, but it is larger than max_single_part_upload_size = {}",
+                key, max_single_part_upload_size);
+
         /// The object is too large for a single request: hand everything accumulated so far to a
         /// resumable upload and stream the rest of the data through it.
         openWriteStream();
