@@ -52,7 +52,7 @@ function show()
 
 for i in 1 2; do
     sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k
-        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
 
 # The first replica merges the partition $1, and the second one runs OPTIMIZE FINAL $2 in the meantime. A new part arrives too.
