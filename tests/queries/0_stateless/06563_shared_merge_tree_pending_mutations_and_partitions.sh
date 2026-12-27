@@ -96,7 +96,7 @@ sql "ALTER TABLE altered DETACH PART '$(sql "SELECT name FROM system.parts WHERE
 
 echo "-- from tables of other engines"
 create plain "MergeTree" default
-create replicated "ReplicatedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/replicated', '1')" default
+create replicated "ReplicatedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/replicated', '1')" default
 for table in plain replicated; do
     sql "ALTER TABLE $table MATERIALIZE INDEX i"
     echo "$table: $(copy $table)"
