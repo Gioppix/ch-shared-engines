@@ -69,8 +69,19 @@ public:
             throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     }
 
-    /// Calls `step` until it returns true, also in a new session.
+    /// `repeat` for a statement, which returns when the object storage has its entry, if the table can be recovered from it.
     void run(const String & what, const std::function<bool(const JoinedPtr &)> & step)
+    {
+        has_committed = false;
+        repeat(what, step);
+        /// A statement that is repeated can find nothing to do, because the first one was committed. But that one was not confirmed, so the
+        /// object storage may not have its entry yet. Whoever has committed something has waited for that already.
+        if (!has_committed)
+            storage.waitForRecovery(storage.updater->getPosition());
+    }
+
+    /// Calls `step` until it returns true, also in a new session.
+    void repeat(const String & what, const std::function<bool(const JoinedPtr &)> & step)
     {
         ZooKeeperRetriesControl retries("StorageSharedMergeTree::PartsRemoval", storage.log.load(), {
             settings[Setting::keeper_max_retries],
@@ -95,6 +106,7 @@ public:
                     sent.reset();
                     if (sequence)
                     {
+                        has_committed = true;
                         storage.updater->acknowledge(*sequence, sent_id);
                         if (is_last)
                             return;
@@ -122,9 +134,6 @@ public:
             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
                 "Unknown whether {} was finished, because the reply of Keeper was lost: {}. The statement can be repeated", what, e.message());
         }
-        /// A statement that is repeated can find nothing to do, because the first one was committed. But that one was not confirmed, so the
-        /// object storage may not have its entry yet.
-        storage.waitForRecovery(storage.updater->getPosition());
     }
 
     LogEntry makeEntry(const SharedMergeTreeSession::Joined & joined) const
@@ -147,6 +156,7 @@ public:
         const auto result = commit->send(entry, storage.updater->pinFloor(), /*extra=*/ {}, /*tokens=*/ nullptr, &views);
         if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
         {
+            has_committed = true;
             storage.updater->acknowledge(committed->sequence, entry.id);
             LOG_INFO(storage.log, "Removed {} parts with the log entry {}", entry.removed.size(), committed->sequence);
             return {};
@@ -189,6 +199,7 @@ private:
     std::unique_ptr<SharedMergeTreeKeeper::Commit> sent;
     String sent_id;
     bool is_last = false;
+    bool has_committed = false;
 };
 
 /// The proof is in `ARCHITECTURE.md`, section 7, "`DROP PARTITION`". The model is `Partition.tla`.
@@ -260,7 +271,7 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
     if (partition_id)
         partition_ids.push_back(*partition_id);
     else
-        PartsRemoval(*this, query_context).run("the drop of all partitions", [&](const JoinedPtr & joined)
+        PartsRemoval(*this, query_context).repeat("the drop of all partitions", [&](const JoinedPtr & joined)
         {
             partition_ids.clear();
             for (const auto & [id, view] : joined->table->readAllPartitions(*joined->keeper, joined->epoch))
