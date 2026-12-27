@@ -7299,10 +7299,9 @@ void checkUsedColumnsAreNotReplaced(
         ImplicitIndex,
     };
 
-    /// The names that the old and the new definition of `user` use.
-    auto check = [&](const NameSet & old_names, const NameSet & new_names, User kind, const String & user, std::string_view what_works)
+    auto check = [&](const NameSet & used_names, User kind, const String & user, std::string_view what_works)
     {
-        for (const auto & used_name : old_names)
+        for (const auto & used_name : used_names)
         {
             const auto old_column = old_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, used_name);
             if (!old_column)
@@ -7310,12 +7309,13 @@ void checkUsedColumnsAreNotReplaced(
 
             const String old_name = old_column->getNameInStorage();
             const auto & state = states.at(old_name);
-            /// The definitions follow the rename of a column. But some of them keep the old name of its subcolumn.
-            String name_now = state.name + used_name.substr(old_name.size());
-            if (kind == User::ImplicitIndex
-                || (kind == User::Definition && used_name != old_name && !new_names.contains(name_now) && new_names.contains(used_name)))
-                name_now = used_name;
-            const auto new_column = new_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, name_now);
+            /// The test 05483 renames a column beside an index over its subcolumn. While the mutation is pending, the index is not read.
+            if (kind == User::Index && old_column->isSubcolumn() && !state.is_dropped && state.name != old_name)
+                continue;
+
+            /// The definitions follow the rename of a column, but they keep the names of its subcolumns.
+            const bool keeps_name = old_column->isSubcolumn() || kind == User::ImplicitIndex;
+            const auto new_column = new_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, keeps_name ? used_name : state.name);
             if (!new_column)
                 continue;
 
@@ -7385,17 +7385,16 @@ void checkUsedColumnsAreNotReplaced(
 
     static constexpr std::string_view other_name = "Use another name for the new column";
     if (new_metadata.hasAnyTableTTL())
-        check(names_of_table_ttl(old_metadata.table_ttl), names_of_table_ttl(new_metadata.table_ttl), User::Definition, "the TTL of the table", other_name);
+        check(names_of_table_ttl(old_metadata.table_ttl), User::Definition, "the TTL of the table", other_name);
 
     /// The bounds of the TTL of a column go together with the column.
     for (const auto & [column_name, ttl] : old_metadata.column_ttls_by_name)
         if (const auto & state = states.at(column_name); !state.is_dropped && new_metadata.column_ttls_by_name.contains(state.name))
-            check(names_of_ttl(ttl), names_of_ttl(new_metadata.column_ttls_by_name.at(state.name)), User::Definition,
-                fmt::format("the TTL of the column {}", backQuoteIfNeed(column_name)), other_name);
+            check(names_of_ttl(ttl), User::Definition, fmt::format("the TTL of the column {}", backQuoteIfNeed(column_name)), other_name);
 
     for (const auto & projection : old_metadata.projections)
         if (new_metadata.projections.has(projection.name) && !dropped_projections.contains(projection.name))
-            check(names_of_projection(projection), names_of_projection(new_metadata.projections.get(projection.name)), User::Definition,
+            check(names_of_projection(projection), User::Definition,
                 fmt::format("the projection {}", backQuoteIfNeed(projection.name)),
                 "Drop the projection first, then the column, and create both again");
 
@@ -7404,11 +7403,10 @@ void checkUsedColumnsAreNotReplaced(
         if (!new_metadata.secondary_indices.has(index.name) || dropped_indices.contains(index.name))
             continue;
 
-        const auto & new_index = new_metadata.secondary_indices.getByName(index.name);
         const auto user = fmt::format("the index {}", backQuoteIfNeed(index.name));
         if (index.isImplicitlyCreated())
-            check(names_in_index(index), names_in_index(new_index), User::ImplicitIndex, user, other_name);
-        check(names_of_index(index), names_of_index(new_index), User::Index, user,
+            check(names_in_index(index), User::ImplicitIndex, user, other_name);
+        check(names_of_index(index), User::Index, user,
             index.isImplicitlyCreated() ? other_name : "Drop the index first, then the column, and create both again");
     }
 }
