@@ -1625,6 +1625,13 @@ bool SharedMergeTreeKeeper::removeTokens(
     return true;
 }
 
+void SharedMergeTreeKeeper::createPartition(
+    const std::shared_ptr<zkutil::ZooKeeper> & keeper, const JoinedEpoch & joined, const String & partition) const
+{
+    ZooKeeperWithFaultInjection client(keeper);
+    partitionBase(client, *keeper, joined, partition);
+}
+
 SharedMergeTreeKeeper::PartitionViews SharedMergeTreeKeeper::readPartitions(
     zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Strings & partitions) const
 {

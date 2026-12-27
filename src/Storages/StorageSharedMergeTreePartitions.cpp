@@ -762,7 +762,12 @@ bool StorageSharedMergeTree::tryReplacePartition(
     /// As for `DROP PARTITION`: before the block numbers, so that another statement which is committed in between is noticed.
     SharedMergeTreeKeeper::PartitionViews views;
     if (replace)
+    {
+        /// Also a partition that was never used needs the number of a drop. Without it, two statements at the same time do not notice
+        /// each other, and the rows of both stay.
+        table.createPartition(joined->keeper, joined->epoch, partition_id);
         views = table.readPartitions(*joined->keeper, joined->epoch, {partition_id});
+    }
     const auto view = views.find(partition_id);
     auto entry = statement.makeEntry(*joined, "replace");
     auto commit = table.allocateReplace(
@@ -875,8 +880,8 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
         return tryReplacePartition(joined, partition_id, replace, copies, statement);
     },
     replace ? "The statement can be repeated" : fmt::format(
-        "If it was, the rows are in the partition {} already, and to repeat the statement would add them again. Wait until `unresolved_attempts` "
-        "in `system.shared_merge_tree_epochs` is 0 and look at the partition first", partition_id));
+        "If it was, the rows are in the partition {} already, and to repeat the statement would add them again. On the server that ran the "
+        "statement, wait until `unresolved_attempts` in `system.shared_merge_tree_epochs` is 0, and look at the partition first", partition_id));
 
     if (!is_same_engine && !source_parts.empty() && metadata_snapshot->hasProjections())
         LOG_WARNING(log, "The parts of the partition {} were copied from another engine without their projections, so they are not merged "

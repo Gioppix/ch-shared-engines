@@ -1,0 +1,24 @@
+-- packed
+NO_FILE_IN_DATA_PART
+20	2	1
+The file checksums.txt of the new part all_0_1_1 (uid) does not describe
+20	2	1
+The file checksums.txt of the new part all_0_1_1 (uid) does not describe
+20	2	1
+The file columns_substreams.txt of the new part all_0_1_1 (uid) does not describe
+20	2	1
+20	1	1
+20	1	1
+1
+-- full
+NO_FILE_IN_DATA_PART
+20	2	1
+The file checksums.txt of the new part all_0_1_1 (uid) does not describe
+20	2	1
+The file checksums.txt of the new part all_0_1_1 (uid) does not describe
+20	2	1
+The file columns_substreams.txt of the new part all_0_1_1 (uid) does not describe
+20	2	1
+20	1	1
+20	1	1
+1

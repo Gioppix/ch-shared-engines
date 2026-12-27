@@ -34,6 +34,7 @@ public:
 
 private:
     friend class SharedMergeTreePartAttempt;
+    friend class SharedMergeTreePartDirectoriesTest;
 
     struct Writer
     {
@@ -47,7 +48,9 @@ private:
 
     /// Returns false if another new part uses the directory.
     bool tryAdd(const String & directory, const WriterPtr & writer);
-    void remove(const String & directory);
+    /// Does nothing if the directory belongs to another writer by now. An attempt releases it as soon as its outcome is known, and a merge
+    /// that is tried again uses the same name, maybe before the first attempt is destroyed.
+    void remove(const String & directory, const WriterPtr & writer);
     String createKey(Writer & writer);
     String createKeyUnlocked(Writer & writer);
     VectorWithMemoryTracking<String> getKeys(const Writer & writer) const;
@@ -85,6 +88,9 @@ public:
     /// the files were copied from another part, so `keepSmallFiles` has seen nothing, and the beginnings of the archives are read.
     SharedMergeTree::PartRecord makeRecord(IMergeTreeDataPart & part, bool is_copy = false);
 
+    /// After `makeRecord`. Throws if a server could not open the part, as far as that is known without a request to object storage. For a
+    /// part that replaces others: when their data is deleted, it is the only copy.
+    void checkPart(IMergeTreeDataPart & part) const;
     /// The record of a part, live or detached, that has the rows of `source` and uses its objects. It has none of its own.
     SharedMergeTree::PartRecord makeClone(const SharedMergeTree::PartRecord & source) const;
     /// The same for a part that is attached under a new name. The block numbers that are stored in it do not count any more. For
