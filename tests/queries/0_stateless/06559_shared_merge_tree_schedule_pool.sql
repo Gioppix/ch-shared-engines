@@ -6,6 +6,7 @@
 CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '1') ORDER BY k SETTINGS storage_policy = 's3_cache';
 INSERT INTO t VALUES (1);
 
+-- A task is only there while it is scheduled. These two always are, with a delay.
 SELECT DISTINCT pool, extract(log_name, '\\((.*)\\)') AS task FROM system.background_schedule_pool
-WHERE database = currentDatabase() AND table = 't' AND (pool = 'shared_merge_tree' OR task IN ('SharedMergeTreeSession', 'SharedMergeTreePartsUpdater'))
+WHERE database = currentDatabase() AND table = 't' AND task IN ('SharedMergeTreeSession', 'SharedMergeTreePartsUpdater')
 ORDER BY ALL;
