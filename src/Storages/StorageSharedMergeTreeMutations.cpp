@@ -409,7 +409,8 @@ Strings StorageSharedMergeTree::getPartitionsWithMutations(UInt64 max_bytes)
         const auto partition_id = part.info.getPartitionId();
         if (part.part && !partitions.contains(partition_id) && part.record->bytes <= max_bytes
             && snapshot.mutations->getNextMutationVersion(partition_id, part.info.getDataVersion())
-            && !merge_hints.isPostponed(part.record->name, now) && !merge_hints.isPartitionPostponed(partition_id, now, /*for_mutations=*/ true))
+            && !merge_hints.isPostponed(part.record->name, now)
+            && !merge_hints.isPartitionPostponed(partition_id, now, SharedMergeTreeMergeHints::Work::Mutation))
             partitions.insert(partition_id);
     }
     Strings result(partitions.begin(), partitions.end());

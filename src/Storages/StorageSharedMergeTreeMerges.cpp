@@ -10,7 +10,6 @@
 #include <Storages/MergeTree/FutureMergedMutatedPart.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
-#include <Storages/SharedMergeTree/SharedMergeTreePartsCollector.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
@@ -64,11 +63,13 @@ namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsBool allow_experimental_replacing_merge_with_cleanup;
     extern const MergeTreeSettingsDeduplicateMergeProjectionMode deduplicate_merge_projection_mode;
+    extern const MergeTreeSettingsSeconds empty_parts_lifetime;
     extern const MergeTreeSettingsBool enable_replacing_merge_with_cleanup_for_min_age_to_force_merge;
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
     extern const MergeTreeSettingsUInt64 max_number_of_merges_with_ttl_in_pool;
     extern const MergeTreeSettingsBool min_age_to_force_merge_on_partition_only;
     extern const MergeTreeSettingsUInt64 min_age_to_force_merge_seconds;
+    extern const MergeTreeSettingsBool remove_empty_parts;
     extern const MergeTreeSettingsBool shared_merge_tree_disable_merges_and_mutations_assignment;
 }
 
@@ -169,6 +170,15 @@ std::optional<MergeSelectorApplier> tryMakeMergeSelector(const MergeTreeData & s
         aggressive,
         /*range_filter_=*/ nullptr,
         storage.getStorageID());
+}
+
+/// A mutation can delete all rows of a part, but its log entry always adds a part. As `MergeTreeData::clearEmptyParts`.
+bool shouldRemoveEmptyPart(const IMergeTreeDataPart & part, const MergeTreeSettings & settings, time_t now)
+{
+    if (part.rows_count || !settings[MergeTreeSetting::remove_empty_parts])
+        return false;
+    const Int64 lifetime = settings[MergeTreeSetting::empty_parts_lifetime].totalSeconds();
+    return lifetime <= 0 || now - part.modification_time >= lifetime;
 }
 
 std::expected<void, PreformattedMessage> checkNotPostponed(const SharedMergeTreeMergeHints & hints, const String & part_name, UInt64 now)
@@ -790,7 +800,7 @@ bool StorageSharedMergeTree::optimize(
     return false;
 }
 
-Strings StorageSharedMergeTree::getPartitionsToMerge(const MergeSelectorApplier & selector)
+StorageSharedMergeTree::PartitionsToMerge StorageSharedMergeTree::getPartitionsToMerge(const MergeSelectorApplier & selector)
 {
     const auto now = SharedMergeTreeMergeHints::getTime();
     merge_hints.removeExpired(now);
@@ -801,13 +811,44 @@ Strings StorageSharedMergeTree::getPartitionsToMerge(const MergeSelectorApplier 
         std::make_shared<LocalMergePredicate>(),
         selector);
 
-    Strings res;
+    using Work = SharedMergeTreeMergeHints::Work;
+    PartitionsToMerge res;
     for (const auto & partition_id : may_be_merged)
-        if (!merge_hints.isPartitionPostponed(partition_id, now))
-            res.push_back(partition_id);
+        if (!merge_hints.isPartitionPostponed(partition_id, now, Work::Merge))
+            res.to_merge.push_back(partition_id);
+
+    const auto settings = getSettings();
+    const auto current_time = time(nullptr);
+    NameSet with_empty_parts;
+    for (const auto & part : snapshot->parts)
+        if (part.part && shouldRemoveEmptyPart(*part.part, *settings, current_time) && !merge_hints.isPostponed(part.record->name, now)
+            && !merge_hints.isPartitionPostponed(part.info.getPartitionId(), now, Work::RemovalOfEmptyPart))
+            with_empty_parts.insert(part.info.getPartitionId());
+    res.with_empty_parts.assign(with_empty_parts.begin(), with_empty_parts.end());
+
     /// Each commit wakes all replicas, and they should not all begin with the same partition.
-    std::ranges::shuffle(res, thread_local_rng);
+    std::ranges::shuffle(res.to_merge, thread_local_rng);
+    std::ranges::shuffle(res.with_empty_parts, thread_local_rng);
     return res;
+}
+
+std::expected<MergeSelectorChoices, SelectMergeFailure> StorageSharedMergeTree::selectEmptyPart(
+    const MergeCandidates & candidates, const SharedMergeTreePartsCollector::CanUsePart & can_use_part) const
+{
+    const auto settings = getSettings();
+    const auto current_time = time(nullptr);
+    for (const auto & part : candidates.snapshot->parts)
+    {
+        if (!part.part || !shouldRemoveEmptyPart(*part.part, *settings, current_time) || !can_use_part(part.record->name, part.info))
+            continue;
+        /// A merge of this part alone. It leaves no rows, so its log entry adds nothing.
+        return MergeSelectorChoices{MergeSelectorChoice{
+            .range = {buildPartProperties(part.part, candidates.metadata_snapshot, getStoragePolicy(), current_time)},
+            .range_patches = {},
+            .merge_type = MergeType::Regular}};
+    }
+    return std::unexpected(SelectMergeFailure{
+        SelectMergeFailure::Reason::NOTHING_TO_MERGE, PreformattedMessage::create("There is no part without rows that can be removed")});
 }
 
 bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & assignee)
@@ -828,11 +869,11 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
 
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::scheduleDataProcessingJob");
     const auto selector = tryMakeMergeSelector(*this, /*aggressive=*/ false);
-    const auto partitions = selector ? getPartitionsToMerge(*selector) : Strings{};
+    const auto partitions = selector ? getPartitionsToMerge(*selector) : PartitionsToMerge{};
     /// A merge comes first: it makes fewer parts to mutate.
     const auto max_bytes_to_mutate = CompactionStatistics::getMaxSourcePartBytesForMutation(*this);
     const auto partitions_with_mutations = getPartitionsWithMutations(max_bytes_to_mutate);
-    if (partitions.empty() && partitions_with_mutations.empty())
+    if (partitions.to_merge.empty() && partitions.with_empty_parts.empty() && partitions_with_mutations.empty())
         return false;
 
     /// If Keeper is short of memory, inserts and signs of life are more important than jobs.
@@ -847,12 +888,14 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     };
 
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selected;
-    const bool is_assigned = permit.run([&]
+    using Work = SharedMergeTreeMergeHints::Work;
+    auto try_select = [&](const String & partition_id, Work work)
     {
-        for (const auto & partition_id : partitions | std::views::take(max_partitions_in_round))
-        {
-            ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentAttempt);
-            selected = selectMerge(joined, partition_id, [&](const MergeCandidates & candidates)
+        ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentAttempt);
+        selected = selectMerge(
+            joined,
+            partition_id,
+            [&](const MergeCandidates & candidates) -> std::expected<MergeSelectorChoices, SelectMergeFailure>
             {
                 const auto now = SharedMergeTreeMergeHints::getTime();
                 for (const auto & listed : candidates.predicate->getPartition(partition_id).jobs)
@@ -862,25 +905,39 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
                     auto res = candidates.predicate->canUsePartInMerges(name, info);
                     return res ? checkNotPostponed(merge_hints, name, now) : res;
                 };
+                if (work == Work::RemovalOfEmptyPart)
+                    return selectEmptyPart(candidates, can_use_part);
                 return merger_mutator.selectPartsToMerge(
                     std::make_shared<SharedMergeTreePartsCollector>(candidates.snapshot, can_use_part),
                     candidates.predicate,
                     *selector,
                     PartitionIdsHint{partition_id});
-            }, check_cancelled);
+            },
+            check_cancelled);
 
-            if (selected && selected->assignment)
-                return true;
-            if (selected)
-            {
-                /// Another replica was faster. Its commit wakes this one, so there is no need to try again now.
-                ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentFailedWithConflict);
-                continue;
-            }
-            ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentFailedWithNothingToDo);
-            merge_hints.onNothingSelected(partition_id, SharedMergeTreeMergeHints::getTime());
-            LOG_TRACE(log, "Nothing to merge in the partition {}: {}", partition_id, selected.error().explanation.text);
+        if (selected && selected->assignment)
+            return true;
+        if (selected)
+        {
+            /// Another replica was faster. Its commit wakes this one, so there is no need to try again now.
+            ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentFailedWithConflict);
+            return false;
         }
+        ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentFailedWithNothingToDo);
+        merge_hints.onNothingSelected(partition_id, SharedMergeTreeMergeHints::getTime(), work);
+        LOG_TRACE(log, "Nothing to merge in the partition {}: {}", partition_id, selected.error().explanation.text);
+        return false;
+    };
+
+    const bool is_assigned = permit.run([&]
+    {
+        for (const auto & partition_id : partitions.to_merge | std::views::take(max_partitions_in_round))
+            if (try_select(partition_id, Work::Merge))
+                return true;
+        /// Before the mutations: they would only rewrite these parts, and they would be empty again.
+        for (const auto & partition_id : partitions.with_empty_parts | std::views::take(max_partitions_in_round))
+            if (try_select(partition_id, Work::RemovalOfEmptyPart))
+                return true;
 
         for (const auto & partition_id : partitions_with_mutations | std::views::take(max_partitions_in_round))
         {
@@ -897,7 +954,7 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
                 continue;
             }
             ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentFailedWithNothingToDo);
-            merge_hints.onNothingSelected(partition_id, SharedMergeTreeMergeHints::getTime(), /*for_mutations=*/ true);
+            merge_hints.onNothingSelected(partition_id, SharedMergeTreeMergeHints::getTime(), Work::Mutation);
         }
         return false;
     });

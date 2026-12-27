@@ -12,6 +12,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartsCollector.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/TableZnodeInfo.h>
@@ -373,8 +374,18 @@ private:
     std::expected<void, SelectMergeFailure> optimizeAnyPartition(const OptimizeOptions & options);
     /// `OPTIMIZE ... FINAL` of all partitions. Several of them are merged at the same time.
     std::expected<void, SelectMergeFailure> optimizeAllPartitions(const OptimizeOptions & options);
+    struct PartitionsToMerge
+    {
+        Strings to_merge;
+        /// They have a part without rows, which can be removed.
+        Strings with_empty_parts;
+    };
+
     /// The partitions in which this replica should look for a merge now, according to what it knows without asking Keeper.
-    Strings getPartitionsToMerge(const MergeSelectorApplier & selector);
+    PartitionsToMerge getPartitionsToMerge(const MergeSelectorApplier & selector);
+    /// A part without rows, for example after a mutation that has deleted all of them.
+    std::expected<MergeSelectorChoices, SelectMergeFailure> selectEmptyPart(
+        const MergeCandidates & candidates, const SharedMergeTreePartsCollector::CanUsePart & can_use_part) const;
     /// A new job for a merge that is finished, but whose commit is proven absent. `joined` can be a later session of its epoch.
     /// Returns false if its inputs are not free.
     bool tryAssignAgain(
