@@ -330,7 +330,7 @@ private:
                      fmt::format("{}{:02x}/{}/", prefix, shard, registry.incarnation), /*max_keys=*/ 0, /*with_tags=*/ false, /*start_after=*/ {});
                  it->isValid(); it->next())
             {
-                const auto & path = it->current()->relative_path;
+                const auto path = it->current()->relative_path;
                 ++found;
                 const auto id = path.starts_with(prefix)
                     ? AttemptID::tryParseBlobKey(std::string_view(path).substr(prefix.size()), registry.incarnation, registry.shards)
@@ -361,7 +361,7 @@ private:
         bool has_table = false;
         for (auto it = object_storage->iterate(directory, /*max_keys=*/ 0, /*with_tags=*/ false, /*start_after=*/ {}); it->isValid(); it->next())
         {
-            const auto & path = it->current()->relative_path;
+            const auto path = it->current()->relative_path;
             if (path != directory + "table")
                 throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
                     "The dropped table {} has the object {}, so it can be recovered, and its data stays", incarnation, path);
