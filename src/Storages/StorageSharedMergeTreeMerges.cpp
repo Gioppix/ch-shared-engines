@@ -417,6 +417,7 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
     bool is_busy = false;
     bool is_done = false;
     bool needs_slot = false;
+    bool has_newer_parts = false;
 
     auto choose_parts = [&](const MergeCandidates & candidates) -> std::expected<MergeSelectorChoices, SelectMergeFailure>
     {
@@ -429,6 +430,7 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
         is_busy = false;
         is_done = false;
         needs_slot = false;
+        has_newer_parts = false;
 
         if (options.deduplicate
             && (candidates.metadata_snapshot->getColumns() != options.deduplicate_metadata_snapshot->getColumns()
@@ -468,6 +470,11 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
                         && !hasExpiredData(*snapshot->parts.front().part, candidates.metadata_snapshot, first->time)));
             if (is_done)
                 return cannot_select(PreformattedMessage::create("Another merge has merged the partition"));
+
+            /// They were committed while the predicate was read: an insert at the first look, and later only merges of others, because
+            /// inserts have higher blocks.
+            has_newer_parts = std::ranges::any_of(
+                snapshot->parts, [&](const auto & part) { return !candidates.predicate->isKnownFromBefore(part.info); });
 
             position = snapshot->position;
             /// A partition without any insert so far has nothing to wait for.
@@ -534,6 +541,8 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
             needs_slot = false;
             continue;
         }
+        if (has_newer_parts)
+            continue;
         if (!is_busy || selected.error().reason == SelectMergeFailure::Reason::NOTHING_TO_MERGE)
             return std::unexpected(std::move(selected.error()));
 
