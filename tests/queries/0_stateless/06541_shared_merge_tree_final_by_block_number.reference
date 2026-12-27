@@ -1,0 +1,40 @@
+=== PARTITION BY p ORDER BY (p, k), optimize_on_insert = 0
+replica 1	[(2,'old')]
+replica 1	[(2,'old')]
+replica 2	[(2,'old')]
+replica 2	[(2,'old')]
+-- the two older parts are merged
+replica 1	[]
+replica 1	[]
+replica 2	[]
+replica 2	[]
+=== PARTITION BY p ORDER BY (p, k), optimize_on_insert = 1
+replica 1	[(2,'old')]
+replica 1	[(2,'old')]
+replica 2	[(2,'old')]
+replica 2	[(2,'old')]
+-- the two older parts are merged
+replica 1	[]
+replica 1	[]
+replica 2	[]
+replica 2	[]
+=== ORDER BY k, optimize_on_insert = 0
+replica 1	[(2,'old')]
+replica 1	[(2,'old')]
+replica 2	[(2,'old')]
+replica 2	[(2,'old')]
+-- the two older parts are merged
+replica 1	[]
+replica 1	[]
+replica 2	[]
+replica 2	[]
+=== ORDER BY k, optimize_on_insert = 1
+replica 1	[(2,'old')]
+replica 1	[(2,'old')]
+replica 2	[(2,'old')]
+replica 2	[(2,'old')]
+-- the two older parts are merged
+replica 1	[]
+replica 1	[]
+replica 2	[]
+replica 2	[]

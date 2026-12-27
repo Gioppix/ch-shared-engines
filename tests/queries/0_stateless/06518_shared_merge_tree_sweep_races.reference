@@ -1,0 +1,13 @@
+-- a whole sweep between the upload and the commit
+100	4950
+100	4950
+
+-- the commit is between the list of the objects and the look at Keeper
+200	19900
+200	19900
+
+-- merged parts are deleted between the list of their objects and the look at Keeper
+1
+200	19900
+200	19900
+
