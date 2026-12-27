@@ -1135,7 +1135,7 @@ class Audit:
             "epoch": [[creator, "closed", "0"]],
         }
         expected |= {
-            key: [] for key in ("mutation", "partition", "segment", "part", "detached", "token", "committed")
+            key: [] for key in ("mutation", "partition", "part", "detached", "token", "committed")
         }
         fields = {
             key: [list(row) for row in value] if isinstance(value, list) else value

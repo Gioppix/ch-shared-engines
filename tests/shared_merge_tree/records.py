@@ -369,11 +369,10 @@ def read_state(data):
             ),
             1,
         ),
-        {"altered": 1},
+        {"altered": 1, "segments": 1},
         {
             "mutation": 2,
             "partition": 2,
-            "segment": 1,
             "part": 3,
             "detached": 3,
             "token": 4,
@@ -384,6 +383,8 @@ def read_state(data):
     for key in ("generation", "metadata version", "next", "token window"):
         number(fields[key])
     number(fields["position"], 63)
+    if "segments" in fields:
+        require(number(fields["segments"]) > 0, "no segments")
     return fields
 
 

@@ -2429,7 +2429,7 @@ class AuditTest(unittest.TestCase):
             ("closed\t0", "closed\t1", "epoch"),
             ("next: 0", "next: 1", "next"),
             ("next: 0\n", f"next: 0\ncommitted: {UID}\n", "committed"),
-            ("next: 0\n", f"next: 0\nsegment: {INC}\npart: p_1_1_1\t{UID}\t0\n", "part"),
+            ("next: 0\n", f"next: 0\nsegments: 1\npart: p_1_1_1\t{UID}\t0\n", "part"),
         ):
             changed = state.replace(before, after)
             self.assertNotEqual(state, changed)
