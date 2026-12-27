@@ -697,7 +697,7 @@ public:
             return block;
         }
 
-        /// Only of `allocateReplace`: one for each new part, in ascending order.
+        /// Only of `allocateReplace` and `allocateAdditions`: one for each new part, in ascending order within a partition.
         const VectorWithMemoryTracking<Int64> & blockNumbers() const
         {
             return new_blocks;
@@ -742,6 +742,8 @@ public:
         /// Besides `fence`, which alone decides about the outcome. They are removed by the commit, too.
         Strings block_paths;
         VectorWithMemoryTracking<Int64> new_blocks;
+        /// The partition of each of them.
+        Strings new_partitions;
         State state = State::Allocated;
         String id;
         Floor floor{-1, {}};
@@ -799,6 +801,10 @@ public:
     std::unique_ptr<Commit> allocateReplace(
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,
         const String & partition, const PartitionView * view, size_t count) const;
+    /// For `RESTORE`: one block number for each new part, in the partition that has the same place in `partitions`. Nothing is removed.
+    std::unique_ptr<Commit> allocateAdditions(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,
+        const Strings & partitions) const;
 
     /// Removes each fence below the one of the drop whose operation can add a part. After that, only merges can change the parts
     /// below it. The operations notice it and take a new block number.
@@ -841,6 +847,9 @@ private:
         DropAuthor drop_author = DropAuthor::FreshEpoch, std::optional<Observation> observation = {},
         const std::optional<String> & local_data_directory = {}, const std::optional<String> & must_not_exist = {}) const;
 
+    std::unique_ptr<Commit> allocateNewParts(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,
+        const String & partition, const PartitionView * view, Strings new_partitions) const;
     Int64 partitionBase(
         ZooKeeperWithFaultInjection & client, zkutil::ZooKeeper & session, const JoinedEpoch & joined, const String & partition) const;
 

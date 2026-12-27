@@ -1705,11 +1705,34 @@ std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateRe
     std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const AttemptID & fence, const String & partition,
     const PartitionView * view, size_t count) const
 {
+    return allocateNewParts(std::move(client), joined, fence, partition, view, Strings(count, partition));
+}
+
+std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateAdditions(
+    std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const AttemptID & fence, const Strings & partitions) const
+{
+    if (partitions.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "No parts to add to the table {}", tablePath());
+    return allocateNewParts(std::move(client), joined, fence, partitions.front(), /*view=*/ nullptr, partitions);
+}
+
+std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateNewParts(
+    std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const AttemptID & fence, const String & partition,
+    const PartitionView * view, Strings new_partitions) const
+{
+    const size_t count = new_partitions.size();
     auto session = client->getKeeper();
     if (!session || session->expired())
         throw Coordination::Exception(Error::ZSESSIONEXPIRED);
-    const SharedMergeTreeBlockNumbers numbers(partition, view ? view->numbers.base : partitionBase(*client, *session, joined, partition));
+    MapWithMemoryTracking<String, SharedMergeTreeBlockNumbers> numbers;
+    if (view)
+        numbers.emplace(partition, SharedMergeTreeBlockNumbers(partition, view->numbers.base));
+    for (const auto & name : new_partitions)
+        if (!numbers.contains(name))
+            numbers.emplace(name, SharedMergeTreeBlockNumbers(name, partitionBase(*client, *session, joined, name)));
     std::unique_ptr<Commit> replace(new Commit(std::move(client), std::move(session), *this, joined, Commit::Kind::Replace, partition));
+    replace->new_partitions = std::move(new_partitions);
+    const auto get_partition = [&](size_t i) -> const String & { return view && !i ? partition : replace->new_partitions[i - (view != nullptr)]; };
     const auto path = joinZooKeeperPath(tablePath(), "attempts", fence.toString());
     {
         const Requests ops{
@@ -1731,7 +1754,7 @@ std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateRe
         Requests ops{checkEpoch(joined)};
         for (size_t i = start; i < std::min(start + zkutil::MULTI_BATCH_SIZE, total); ++i)
             ops.emplace_back(makeCreateRequest(
-                blockNumbersPath(partition) + "/block-",
+                blockNumbersPath(get_partition(i)) + "/block-",
                 serializeCommittingBlockOpToString(view && !i ? CommittingBlock::Op::Unknown : CommittingBlock::Op::NewPart),
                 zkutil::CreateMode::EphemeralSequential));
         Responses responses;
@@ -1745,7 +1768,7 @@ std::unique_ptr<SharedMergeTreeKeeper::Commit> SharedMergeTreeKeeper::allocateRe
     }
     for (size_t i = 0; i < total; ++i)
     {
-        const auto number = numbers.fromNodeName(zkutil::zooKeeperNodeName(replace->block_paths[i]));
+        const auto number = numbers.at(get_partition(i)).fromNodeName(zkutil::zooKeeperNodeName(replace->block_paths[i]));
         if (view && !i)
             replace->block = number;
         else
@@ -1951,7 +1974,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
         {
             const auto & part = entry.added[i].part;
             const auto info = MergeTreePartInfo::fromPartName(part.name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
-            if (info.getPartitionId() != partition || info.min_block != new_blocks[i] || info.max_block != new_blocks[i] || info.mutation
+            if (info.getPartitionId() != new_partitions[i] || info.min_block != new_blocks[i] || info.max_block != new_blocks[i] || info.mutation
                 || part.metadata_version != entry.added.front().part.metadata_version)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Part {} does not match the block number {} of {}", part.name, new_blocks[i], fence);
         }

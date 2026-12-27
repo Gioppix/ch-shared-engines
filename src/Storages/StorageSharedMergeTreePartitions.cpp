@@ -8,6 +8,8 @@
 #include <DataTypes/IDataType.h>
 #include <Disks/SingleDiskVolume.h>
 #include <Disks/TemporaryFileOnDisk.h>
+#include <IO/ReadBufferFromString.h>
+#include <IO/ReadHelpers.h>
 #include <IO/copyData.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Interpreters/Context.h>
@@ -19,6 +21,7 @@
 #include <Storages/MergeTree/DataPartStorageOnDiskBase.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MutationCommands.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
@@ -658,8 +661,14 @@ bool StorageSharedMergeTree::tryReplacePartition(
         views = table.readPartitions(*joined->keeper, joined->epoch, {partition_id});
     const auto view = views.find(partition_id);
     auto entry = statement.makeEntry(*joined, "replace");
-    auto commit = table.allocateReplace(
-        client, joined->epoch, SharedMergeTree::AttemptID::parse(entry.id), partition_id, view == views.end() ? nullptr : &view->second, copies.size());
+    const auto fence = SharedMergeTree::AttemptID::parse(entry.id);
+    Strings partitions;
+    partitions.reserve(copies.size());
+    for (const auto & copy : copies)
+        partitions.push_back(copy.new_part.part->info.getPartitionId());
+    auto commit = replace
+        ? table.allocateReplace(client, joined->epoch, fence, partition_id, view == views.end() ? nullptr : &view->second, copies.size())
+        : table.allocateAdditions(client, joined->epoch, fence, partitions);
     if (commit->blockNumber())
     {
         table.removeEarlierFences(*commit, view->second, [&] { statement.checkCancelled(); });
@@ -969,12 +978,14 @@ private:
     /// All tasks have ended their uploads, so nobody else uses this object.
     void attach()
     {
-        std::ranges::sort(uploaded, {}, [](const auto & part) { return std::tie(part.first.getPartitionId(), part.first.min_block); });
+        std::ranges::sort(uploaded, {}, [](const auto & part) { return std::tie(part.first.min_block, part.first.getPartitionId()); });
         const size_t total = uploaded.size();
-        for (size_t i = 0; i < total; ++i)
+        /// One commit adds up to a thousand parts, so most tables are restored as a whole or not at all.
+        for (size_t start = 0; start < total; start += max_parts_of_replace)
         {
             CopiedParts copies;
-            copies.push_back(std::move(uploaded[i].second));
+            for (size_t i = start; i < std::min(start + max_parts_of_replace, total); ++i)
+                copies.push_back(std::move(uploaded[i].second));
             SCOPE_EXIT_MEMORY_SAFE({
                 for (auto & copy : copies)
                     discard(copy);
@@ -983,17 +994,20 @@ private:
             {
                 /// Of its own, because it can end with a commit whose outcome is unknown.
                 PartitionStatement commit(*storage, context);
-                commit.run("the RESTORE of a part", [&](const JoinedPtr & current)
+                commit.run("the RESTORE", [&](const JoinedPtr & current)
                 {
                     if (!copies.empty() && copies.front().new_part.attempt->getJoined().epoch.epoch != current->epoch.epoch)
                         throw Exception(ErrorCodes::ABORTED, "This replica had to join the table again, so the uploaded parts cannot be used any more");
-                    return storage->tryReplacePartition(current, uploaded[i].first.getPartitionId(), /*replace=*/ false, copies, commit);
+                    return storage->tryReplacePartition(current, /*partition_id=*/ {}, /*replace=*/ false, copies, commit);
                 });
             }
             catch (Exception & e)
             {
-                e.addMessage("While attaching the parts of the backup to the table {}: {} of {} parts were attached. "
-                    "To repeat the RESTORE, run TRUNCATE TABLE before", storage->getStorageID().getNameForLogs(), i, total);
+                const bool is_unknown = e.code() == ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION;
+                if (start || is_unknown)
+                    e.addMessage("While attaching {} parts of a backup to the table {}: {} of them are there{}. "
+                        "Run TRUNCATE TABLE before the RESTORE is repeated", total, storage->getStorageID().getNameForLogs(), start,
+                        is_unknown ? fmt::format(", and nobody knows yet whether the next {} are, too", std::min(max_parts_of_replace, total - start)) : "");
                 throw;
             }
         }
@@ -1017,14 +1031,65 @@ private:
     size_t parts_left;
 };
 
+namespace
+{
+
+/// The other engines store the mutations that some part of the backup has not applied yet, and ignore them in RESTORE. Then an accepted
+/// `UPDATE` or `DELETE` is lost, and the values of a renamed column too.
+void checkMutationsInBackup(const IBackup & backup, const String & path, const StorageID & table_id)
+{
+    /// The names are numbers with leading zeros.
+    auto names = backup.listFiles(path, /*recursive=*/ false);
+    std::ranges::sort(names);
+    Strings missing;
+    for (const auto & name : names)
+    {
+        String text;
+        readStringUntilEOF(text, *backup.readFile(joinBackupPath(path, name)));
+        constexpr std::string_view prefix = "commands: ";
+        const auto begin = text.starts_with(prefix) ? 0 : text.find(fmt::format("\n{}", prefix));
+        if (begin == String::npos)
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "Cannot read the mutation {} in the backup of the table {}", name, table_id.getNameForLogs());
+        ReadBufferFromString in(std::string_view(text).substr(text.find(prefix, begin) + prefix.size()));
+        MutationCommands commands;
+        commands.readText(in, /*with_pure_metadata_commands=*/ false);
+        for (const auto & command : commands)
+        {
+            switch (command.type)
+            {
+                /// These change only files that are built again anyway, or the place of the rows.
+                case MutationCommand::MATERIALIZE_INDEX:
+                case MutationCommand::MATERIALIZE_PROJECTION:
+                case MutationCommand::MATERIALIZE_STATISTICS:
+                case MutationCommand::MATERIALIZE_TTL:
+                case MutationCommand::DROP_INDEX:
+                case MutationCommand::DROP_PROJECTION:
+                case MutationCommand::DROP_STATISTICS:
+                case MutationCommand::REWRITE_PARTS:
+                    break;
+                default:
+                    missing.push_back(command.ast_text);
+            }
+        }
+    }
+    if (!missing.empty())
+        throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+            "The backup was made before these mutations had reached all parts of the table, so the restored table {} would miss them: {}. "
+            "Restore the backup into a MergeTree table, run ALTER TABLE with them there again in this order, wait until they are done, "
+            "and then use ATTACH PARTITION ... FROM", table_id.getNameForLogs(), fmt::join(missing, "; "));
+}
+
+}
+
 StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefinitionFromBackup(const RestorerFromBackup & restorer, const StorageMetadataPtr & metadata_snapshot) const
 {
     const auto query = restorer.getCreateQueryFromBackup(*this);
     const auto * definition = query->as<ASTCreateQuery>() ? query->as<ASTCreateQuery>()->storage : nullptr;
     if (!definition || !definition->engine)
         throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "The backup has no engine in the definition of {}", getStorageID().getNameForLogs());
-    if (!definition->engine->name.starts_with("Shared"))
-        throwNotImplemented(fmt::format("RESTORE from a backup of {}", definition->engine->name));
+    if (!definition->engine->name.ends_with("MergeTree"))
+        throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "The table {} cannot be restored from a backup of the engine {}",
+            getStorageID().getNameForLogs(), definition->engine->name);
     if (restorer.isTableDefinitionSameAsInBackup(*this))
         /// The rules of `Graphite` are in the config of the server.
         return {.keep_level = merging_params.mode != MergingParams::Graphite, .keep_calculated_files = true};
@@ -1074,7 +1139,10 @@ void StorageSharedMergeTree::restoreDataFromBackup(
                 "The RESTORE has created the table {}, but there is data at its path {} in Keeper already, so this is a replica of another table. "
                 "Restore under another path", getStorageID().getNameForLogs(), zookeeper_info.path);
         if (!restorer.isNonEmptyTableAllowed())
-            RestorerFromBackup::throwTableIsNotEmpty(getStorageID());
+            throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
+                "Cannot restore the table {} because it already contains some data. If an earlier RESTORE has ended with an error, it can have "
+                "succeeded nevertheless, completely or in part. Run TRUNCATE TABLE to repeat it. With the settings `structure_only` = 1 or "
+                "`restore_table_data` = 0 no data is restored, and with `allow_non_empty_tables` = 1 the rows are added", getStorageID().getNameForLogs());
     }
 
     const auto metadata_snapshot = getInMemoryMetadataPtr(context, /*bypass_metadata_cache=*/ true);
@@ -1087,6 +1155,11 @@ void StorageSharedMergeTree::restoreDataFromBackup(
     for (const auto & name : backup->listFiles(data_path_in_backup, /*recursive=*/ false))
     {
         const auto path = joinBackupPath(data_path_in_backup, name);
+        if (name == "mutations")
+        {
+            checkMutationsInBackup(*backup, path, getStorageID());
+            continue;
+        }
         const auto info = MergeTreePartInfo::tryParsePartName(name, format_version);
         if (!info || info->isPatch())
             throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE, "{} in the backup is not a part that can be restored", path);
