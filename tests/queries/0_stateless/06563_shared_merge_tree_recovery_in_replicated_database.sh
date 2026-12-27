@@ -16,7 +16,6 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 db="${CLICKHOUSE_DATABASE}_replicated"
 db_path="/test/$CLICKHOUSE_DATABASE/db"
-table_path="/clickhouse/tables/$CLICKHOUSE_DATABASE/s1/t"
 result="${CLICKHOUSE_TMP}/truncate_$CLICKHOUSE_DATABASE.txt"
 
 function sql()
@@ -84,6 +83,8 @@ sql "CREATE DATABASE $db ENGINE = Replicated('$db_path', 's1', 'r1')"
 sql "CREATE TABLE $db.t (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{shard}/t', '{replica}') ORDER BY k
     SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
         shared_merge_tree_recovery_period_seconds = 10000"
+# A server macro can override the shard name of the database.
+table_path=$(sql "SELECT zookeeper_path FROM system.replicas WHERE database = '$db' AND table = 't'")
 sql "CREATE TABLE $db.other (k UInt64) ENGINE = MergeTree ORDER BY k"
 sql "CREATE TABLE $db.alias ENGINE = Alias('$db', 't')"
 sql "CREATE MATERIALIZED VIEW $db.view ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{shard}/view', '{replica}') ORDER BY k
@@ -157,7 +158,14 @@ sql "SELECT name FROM system.tables WHERE database = '$db'"
 show_reports
 disable_failpoints
 # Dropping the last replica writes to the object storage, too.
-wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '/clickhouse/tables/$CLICKHOUSE_DATABASE/s1' AND name = 't'"
+wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '${table_path%/*}' AND name = 't'"
+show_reports
+sql "DROP DATABASE $db SYNC"
 
-sql "DROP DATABASE $db"
+# The timed out entry did not prevent the drop from finishing. A new table at this path starts empty and can write again.
+sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$table_path', 'new') ORDER BY k
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000"
+sql "SELECT count() FROM t"
+sql "INSERT INTO t VALUES (5)"
+sql "SELECT k FROM t"
 rm "$result"
