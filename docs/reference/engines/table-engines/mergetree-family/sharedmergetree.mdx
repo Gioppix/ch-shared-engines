@@ -49,6 +49,14 @@ SYSTEM DROP REPLICA 'name' FROM TABLE events;
 
 For a `Replicated` database, use `SYSTEM DROP DATABASE REPLICA ... WITH TABLES`. As long as the name is registered, a `DROP TABLE` on the other servers does not drop the table. To find such names, compare `total_replicas` with `active_replicas` in `system.replicas`.
 
+If the name of a server that still runs was removed, its table becomes readonly. On this server, let it join again under the same name:
+
+```sql
+SYSTEM RESTORE REPLICA events;
+```
+
+No data is copied. If the table is readonly for another reason, the statement fails and says why.
+
 ## Detach and attach partitions {#detach-and-attach-partitions}
 
 ```sql
@@ -124,6 +132,17 @@ ALTER TABLE events ON CLUSTER my_cluster MODIFY SETTING shared_merge_tree_droppe
 `shared_merge_tree_dropped_tables_lifetime` is a server setting. Any server with a table of this family on the same disk can delete the objects of a dropped table, so the shortest time of all servers counts. It begins when the last replica is removed from ClickHouse Keeper, so when `UNDROP TABLE` does not work any more. **This time is no way back.** The list of the parts is gone from ClickHouse Keeper then, and without it nobody can tell which objects belonged to the table at the end.
 
 `system.shared_merge_tree_dropped` shows the dropped tables. A table stays there for some time after all its objects are deleted, because an upload can arrive late: for seven more of these periods, and for at least one day.
+
+To find out why the objects of removed parts are still there, look at `state` and `waits_for` in `system.shared_merge_tree_garbage`:
+
+```sql
+SELECT state, waits_for, count(), formatReadableSize(sum(own_bytes))
+FROM system.shared_merge_tree_garbage
+WHERE table = 'events'
+GROUP BY ALL;
+```
+
+If nothing is deleted at all, the columns `last_cleaning_error` and `last_sweep_error` in `system.shared_merge_tree_epochs` show the error.
 
 ## Stop the deletion of objects {#stop-the-deletion-of-objects}
 
