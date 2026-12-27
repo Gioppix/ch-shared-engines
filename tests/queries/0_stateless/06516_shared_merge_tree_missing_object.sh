@@ -131,8 +131,12 @@ sql "SYSTEM DISABLE FAILPOINT smt_epoch_status_fail"
 echo "-- the part is opened, and at first even the explanation fails"
 sql "SYSTEM ENABLE FAILPOINT smt_explain_missing_object_fail"
 sql "DETACH TABLE r2"
+# Otherwise the part can be opened without the object.
+sql "SYSTEM DROP FILESYSTEM CACHE"
 sql "ATTACH TABLE r2"
-query "SELECT sum(v) FROM r2 WHERE p = 1" | grep -oE "Injected failure while a missing object is explained" | head -n 1
+output=$(query "SELECT sum(v) FROM r2 WHERE p = 1")
+grep -oE "Injected failure while a missing object is explained" <<< "$output" | head -n 1
+[[ "$output" == *"While executing"* ]] && echo "the query has read the part"
 sql "SYSTEM DISABLE FAILPOINT smt_explain_missing_object_fail"
 for _ in {1..300}; do
     output=$(query "SELECT sum(v) FROM r2 WHERE p = 1")
@@ -140,6 +144,7 @@ for _ in {1..300}; do
     sleep 0.1
 done
 check "$output" "$open"
+[[ "$output" == *"While executing"* ]] && echo "the query has read the part"
 
 echo "-- the part is neither removed nor called broken: with the object, it can be read again"
 restore_object
