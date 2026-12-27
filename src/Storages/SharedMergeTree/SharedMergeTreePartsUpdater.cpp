@@ -277,10 +277,10 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
             for (size_t i = begin; i < end; ++i)
                 paths.push_back(parent + "/" + names[i]);
 
-            auto responses = joined_.keeper->tryGet(paths);
+            auto records = joined_.keeper->tryGet(paths);
             for (size_t i = begin; i < end; ++i)
             {
-                const auto & response = responses[i - begin];
+                const auto & response = records[i - begin];
                 if (response.error == Error::ZNONODE)
                 {
                     missing.insert(names[i]);
