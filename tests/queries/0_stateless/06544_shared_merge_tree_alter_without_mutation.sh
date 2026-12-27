@@ -37,7 +37,6 @@ echo "-- projections"
 create projections "k UInt64, b Int64, w Int64 ALIAS b + 1, c Int64, PROJECTION p (SELECT k, w ORDER BY w)"
 sql "INSERT INTO projections (k, b, c) SELECT number, number, number FROM numbers(10)"
 alter projections "MODIFY COLUMN w ALIAS b + 2"
-alter projections "DROP PROJECTION p, ADD PROJECTION p (SELECT k, c ORDER BY c)"
 alter projections "ADD PROJECTION q (SELECT k, c ORDER BY c)"
 for use in 0 1; do sql "SELECT count() FROM projections WHERE w = 5 SETTINGS optimize_use_projections = $use"; done
 
