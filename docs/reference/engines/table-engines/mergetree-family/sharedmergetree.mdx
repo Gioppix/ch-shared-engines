@@ -16,7 +16,7 @@ The engine is not finished. Do not keep data in it that you cannot load again. T
 ## Create a table {#create-a-table}
 
 ```sql
-CREATE TABLE events
+CREATE TABLE events ON CLUSTER my_cluster
 (
     time DateTime,
     user_id UInt64,
@@ -33,11 +33,13 @@ SETTINGS storage_policy = 's3';
 - The server setting `shared_merge_tree_root_path` has to be the same on all servers that share tables, and must not change while there are any.
 - The database has to be `Atomic` or `Replicated`.
 
-To add a replica, run the same `CREATE` on another server.
+The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` database, or if the statement names the UUID. So to add a replica later, take the UUID of the table from `system.tables` and run the same statement on the new server with `CREATE TABLE events UUID '...'` and without `ON CLUSTER`. With a path that has no `{uuid}`, the same `CREATE` is enough.
 
 ## Remove a replica {#remove-a-replica}
 
-`DROP TABLE` on one server removes only this replica. The last replica also drops the table with its data. In a `Replicated` database, `DROP TABLE` is executed on all servers, so it always drops the table with its data.
+`DROP TABLE` on one server removes only this replica. The last replica also drops the table, and its data cannot be read any more. In a `Replicated` database, `DROP TABLE` is executed on all servers, so it always drops the table.
+
+For now, `DROP TABLE` does not delete the objects of the table from the object storage.
 
 If a server is gone for good, its name stays registered:
 
@@ -45,7 +47,7 @@ If a server is gone for good, its name stays registered:
 SYSTEM DROP REPLICA 'name' FROM TABLE events;
 ```
 
-For a `Replicated` database, use `SYSTEM DROP DATABASE REPLICA ... WITH TABLES`. As long as the name is registered, a `DROP TABLE` on the other servers does not drop the table, and the data stays in the object storage. To find such names, compare `total_replicas` with `active_replicas` in `system.replicas`.
+For a `Replicated` database, use `SYSTEM DROP DATABASE REPLICA ... WITH TABLES`. As long as the name is registered, a `DROP TABLE` on the other servers does not drop the table. To find such names, compare `total_replicas` with `active_replicas` in `system.replicas`.
 
 ## How long removed data stays {#how-long-removed-data-stays}
 
