@@ -268,8 +268,9 @@ std::unique_ptr<SharedMergeTreePartAttempt> SharedMergeTreePartAttempt::tryStart
         return nullptr;
 
     scope_guard remove_directory([&] { directories->remove(directory, writer); });
+    /// `writer` is copied, because the guard needs it if the constructor throws.
     std::unique_ptr<SharedMergeTreePartAttempt> res(new SharedMergeTreePartAttempt(
-        directories, std::move(disk), std::move(joined), kind, directory, std::move(on_discard), std::move(log), std::move(writer)));
+        directories, std::move(disk), std::move(joined), kind, directory, std::move(on_discard), std::move(log), writer));
     remove_directory.release();
     return res;
 }
