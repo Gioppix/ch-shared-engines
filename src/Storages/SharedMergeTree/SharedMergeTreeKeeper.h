@@ -580,11 +580,6 @@ public:
         Floor floor{-1, {}};
     };
 
-    /// The fence of a commit without a block number.
-    std::unique_ptr<Commit> createAttempt(
-        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,
-        const String & type) const;
-
     /// Adopt a confirmed fence together with the session that created it.
     /// The caller owns it until this returns. For a job the caller must compare
     /// the entry's uid, target and ordered inputs with the assignment before
