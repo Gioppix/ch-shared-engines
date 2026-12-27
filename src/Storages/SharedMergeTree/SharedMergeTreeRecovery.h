@@ -47,7 +47,8 @@ public:
     /// After the last read that decides which objects can go, and before they are deleted.
     void lookBeforeDeletion(const Joined & current);
 
-    /// Returns when the object storage has this entry, so that a recovery does not undo it.
+    /// Returns when the object storage has this entry, so that a recovery does not undo it. The entry is committed, so nothing that this
+    /// throws may make the caller do the same again. If the table cannot go on, this is `UNKNOWN_STATUS_OF_TRANSACTION`.
     void waitForEntry(Int64 entry, const std::function<void()> & check_cancelled);
 
     /// After Keeper has refused a commit because of `T/replaced`.

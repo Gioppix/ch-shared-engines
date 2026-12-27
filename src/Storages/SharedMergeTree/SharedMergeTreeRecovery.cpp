@@ -27,6 +27,7 @@ namespace ErrorCodes
     extern const int CORRUPTED_DATA;
     extern const int FAULT_INJECTED;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
 namespace FailPoints
@@ -384,8 +385,17 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
             if (!lock)
                 continue;
 
-            /// Throws if somebody has to act first.
-            const auto current = storage.session->tryGetJoinedForInsert();
+            SharedMergeTreeSession::JoinedPtr current;
+            try
+            {
+                /// Throws if somebody has to act first.
+                current = storage.session->tryGetJoinedForInsert();
+            }
+            catch (const Exception & e)
+            {
+                /// Not with the code of a table that is readonly: for the statement, that would mean that it can begin again.
+                throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION, "{}", e.message());
+            }
             try
             {
                 if (current && writeDelta(*current))
