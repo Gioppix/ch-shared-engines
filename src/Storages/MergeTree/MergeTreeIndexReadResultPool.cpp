@@ -180,6 +180,7 @@ SkipIndexReadResultPtr MergeTreeSkipIndexReader::read(
     const NameSet & value_updated_columns,
     SkipIndexReadersOfPart * readers_of_part,
     const SkipIndexReadResult * result_before_runtime_filters)
+try
 {
     CurrentMetrics::Increment metric(CurrentMetrics::FilteringMarksWithSecondaryKeys);
 
@@ -504,6 +505,12 @@ SkipIndexReadResultPtr MergeTreeSkipIndexReader::read(
     }
 
     return res;
+}
+catch (...)
+{
+    if (const auto data_part = part_info->getDataPart())
+        data_part->storage.explainReadError(data_part);
+    throw;
 }
 
 bool SkipIndexReadResult::isGranuleBeyondTopKThreshold(size_t mark) const
