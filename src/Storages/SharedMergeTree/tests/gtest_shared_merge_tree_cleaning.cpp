@@ -1,3 +1,4 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeGarbageReader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 
 #include <Common/ZooKeeper/KeeperException.h>
@@ -1206,6 +1207,101 @@ TEST_F(SharedMergeTreeCleaningTest, NothingNewWhileListIsLong)
         uids.push_back(AttemptID{String(32, 'e'), 'i', i}.toString());
     setList(uids);
     EXPECT_EQ(sequencesOf(find().garbage), (Numbers{6}));
+}
+
+/// What `system.shared_merge_tree_garbage` shows.
+TEST_F(SharedMergeTreeCleaningTest, StatesOfGarbage)
+{
+    using Reader = SharedMergeTreeGarbageReader;
+    using State = Reader::State;
+    constexpr Int64 hour = 3600 * 1000;
+
+    const auto kept_by_other = insert(1);
+    const auto plain = insert(2);
+    const auto merged = merge({kept_by_other, plain}, "all_1_2_1");
+    auto drop = makeEntry("drop", 'f');
+    drop.void_ranges.emplace_back().partition = "all";
+    drop.void_ranges.back().last = 100;
+    drop.removed.push_back(insert(3));
+    const auto dropped = append(drop);
+    addReference(kept_by_other, String(32, 'f') + "-c0");
+
+    auto read = [&](Reader::Lifetimes lifetimes)
+    {
+        auto joined = std::make_shared<SharedMergeTreeSession::Joined>();
+        joined->keeper = zk;
+        joined->table = std::make_shared<const SharedMergeTreeKeeper>(marker, registry);
+        joined->epoch = first.joined;
+        Reader reader(joined, lifetimes);
+        Reader::Rows result;
+        while (auto rows = reader.readBatch())
+            result.insert(result.end(), rows->begin(), rows->end());
+        return result;
+    };
+    auto states = [](const Reader::Rows & rows)
+    {
+        VectorWithMemoryTracking<State> result;
+        for (const auto & row : rows)
+            result.push_back(row.state);
+        return result;
+    };
+    using States = VectorWithMemoryTracking<State>;
+
+    /// One replica has not passed the second entry, and the other one still reads the parts of the first.
+    setPosition(first, dropped, {merged});
+    setPosition(second, merged);
+    auto rows = read({0, 0});
+    ASSERT_EQ(rows.size(), 3);
+    EXPECT_EQ(states(rows), (States{State::WaitsForReplicas, State::WaitsForReplicas, State::WaitsForReplicas}));
+    EXPECT_EQ(rows[0].waits_for, Strings{"r1"});
+    EXPECT_EQ(rows[2].waits_for, Strings{"r2"});
+    EXPECT_EQ(rows[0].entry, merged);
+    EXPECT_EQ(rows[0].part.uid, kept_by_other.uid);
+    EXPECT_EQ(rows[0].references, 1);
+
+    setPositions(dropped);
+    EXPECT_EQ(states(read({0, 0})), (States{State::WaitsForReferences, State::Ready, State::Ready}));
+
+    /// Dropped parts have the longer one of both times.
+    rows = read({0, hour});
+    EXPECT_EQ(states(rows), (States{State::WaitsForReferences, State::Ready, State::WaitsForAge}));
+    EXPECT_EQ(rows[2].ready_time, rows[2].remove_time + hour);
+    rows = read({2 * hour, hour});
+    EXPECT_EQ(states(rows), (States{State::WaitsForReferences, State::WaitsForAge, State::WaitsForAge}));
+    EXPECT_EQ(rows[2].ready_time, rows[2].remove_time + 2 * hour);
+
+    Cleaning cleaning;
+    cleaning.uids.push_back(plain.uid);
+    zk->set(table.cleaningPath(), serializeRecord(cleaning));
+    EXPECT_EQ(states(read({hour, hour})), (States{State::WaitsForReferences, State::Deleting, State::WaitsForAge}));
+
+    /// The entry of a `retired` record is gone, so nothing but the references counts.
+    Retired retired;
+    static_cast<RemovedPart &>(retired) = kept_by_other;
+    zk->create(table.retiredPath(retired.uid), serializeRecord(retired), zkutil::CreateMode::Persistent);
+    zk->remove(table.logPath(merged));
+    zk->set(table.cleaningPath(), serializeRecord(Cleaning{}));
+    setPosition(second, -1);
+    rows = read({hour, hour});
+    EXPECT_EQ(states(rows), (States{State::WaitsForReplicas, State::WaitsForReferences}));
+    EXPECT_FALSE(rows[1].entry);
+    EXPECT_FALSE(rows[1].ready_time);
+
+    /// Damage of one record does not hide the others.
+    zk->set(table.positionPath(second.owner.epoch), "x");
+    rows = read({0, 0});
+    EXPECT_EQ(states(rows), (States{State::WaitsForReplicas, State::WaitsForReferences}));
+    EXPECT_EQ(rows[0].waits_for, Strings{"r2"});
+    EXPECT_NE(rows[0].exception.find(table.positionPath(second.owner.epoch)), String::npos);
+    zk->set(table.logPath(dropped), "x");
+    rows = read({0, 0});
+    EXPECT_EQ(states(rows), (States{State::Unknown, State::WaitsForReferences}));
+    EXPECT_EQ(rows[0].entry, dropped);
+    EXPECT_NE(rows[0].exception.find(table.logPath(dropped)), String::npos);
+
+    /// The path belongs to another table by now.
+    ++first.joined.marker_czxid;
+    EXPECT_THROW(read({0, 0}), Coordination::Exception);
 }
 
 }

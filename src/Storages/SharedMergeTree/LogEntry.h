@@ -76,4 +76,8 @@ struct LogEntry
 
 template <> LogEntry parseRecord<LogEntry>(std::string_view text);
 
+/// Whether a statement has dropped or replaced the parts that this entry removes, and nothing has taken over their rows. A person can
+/// have made a mistake then, so these parts are kept longer.
+bool hasDroppedParts(const LogEntry & entry);
+
 }
