@@ -58,7 +58,7 @@ The objects of a part are deleted some time after the part was removed from the 
 | a merge | `old_parts_lifetime`, 8 minutes by default |
 | `DROP PARTITION`, `DROP PART`, `TRUNCATE` | `shared_merge_tree_dropped_parts_lifetime`, 1 day by default |
 
-Both are settings of the table. Each replica uses its own value, and the smallest one counts. So change them on all replicas:
+Both are settings of the table. For dropped parts the larger one of the two counts, so with `shared_merge_tree_dropped_parts_lifetime = 0` they still stay for `old_parts_lifetime`. Each replica uses its own values, and any of them can delete the objects, so the replica with the shortest time counts. Change the settings on all replicas:
 
 ```sql
 ALTER TABLE events ON CLUSTER my_cluster MODIFY SETTING shared_merge_tree_dropped_parts_lifetime = 0;
@@ -76,7 +76,12 @@ While the deletion is stopped, the log of each table in ClickHouse Keeper grows 
 
 ## Restore a dropped partition {#restore-a-dropped-partition}
 
-As long as the objects are there, the script `utils/shared-merge-tree/restore_dropped_parts.py` can rebuild the parts that `DROP PARTITION`, `DROP PART` or `TRUNCATE` has removed. It changes nothing in ClickHouse Keeper or in the bucket.
+The script `utils/shared-merge-tree/restore_dropped_parts.py` can rebuild the parts that `DROP PARTITION`, `DROP PART` or `TRUNCATE` has removed. It changes nothing in ClickHouse Keeper or in the bucket. It works only if both of these are true:
+
+- The entry of the statement is still in the log of the table. `restore_dropped_parts.py --path <path of the table> --list` shows the entries.
+- The deletion of none of its parts has begun. A replica marks parts in ClickHouse Keeper before it deletes their first object, and the script refuses marked parts, even if all their objects are still there. To stop the deletion later does not remove the mark.
+
+So be quick, and do all three steps of the previous section. The first one alone keeps the objects, but a replica can still mark the parts. The second and the third one prevent that.
 
 1. Stop the deletion, as described above.
 2. Run the script. Its header describes the arguments.
