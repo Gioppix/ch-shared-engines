@@ -2046,7 +2046,7 @@ TEST_F(SharedMergeTreeKeeperTest, ReplaceIsOneCommitWithSeveralBlockNumbers)
     const auto old_parts = insertParts(2);
     const auto parent = table.blockNumbersPath("all");
     UInt64 counter = 0;
-    auto allocate_replace = [&](const PartitionViews & view, size_t count)
+    auto allocate_replace = [&](const SharedMergeTreeKeeper::PartitionViews & view, size_t count)
     {
         return table.allocateReplace(client, joined, AttemptID{owner.epoch, 'f', 10 + counter++}, "all", &view.at("all"), count);
     };
