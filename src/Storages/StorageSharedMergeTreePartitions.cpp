@@ -21,6 +21,7 @@
 #include <Common/LockMemoryExceptionInThread.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/OptimizedRegularExpression.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
 #include <Common/likePatternToRegexp.h>
 #include <Common/quoteString.h>
@@ -358,7 +359,11 @@ public:
             case Refused::Reason::Metadata:
                 /// An `ALTER` changes the node together with the log, so the next step sees a higher version. Otherwise somebody else has changed
                 /// the node, and every further step would be refused too.
-                if (!metadata_version || refused_metadata_version == metadata_version)
+                if (!metadata_version)
+                    throw Exception(ErrorCodes::METADATA_MISMATCH,
+                        "The structure of {} was changed by an ALTER since the statement has compared the two tables. Nothing was changed by this step. Repeat the statement",
+                        (refused.is_in_source ? source->storage : storage).getStorageID().getNameForLogs());
+                if (refused_metadata_version == metadata_version)
                     break;
                 refused_metadata_version = metadata_version;
                 return refused;
@@ -793,6 +798,65 @@ void StorageSharedMergeTree::checkHasSameTTL(
                     command, owner, expected[owner], found[owner], source.getStorageID().getNameForLogs());
 }
 
+void StorageSharedMergeTree::checkHasSameDefaults(
+    const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
+    const DataPartsVector & parts, const String & command)
+{
+    const auto get_default = [](const StorageInMemoryMetadata & table, const String & name) -> String
+    {
+        const auto * column = table.getColumns().tryGet(name);
+        if (!column || !column->default_desc.expression)
+            return {};
+        return toString(column->default_desc.kind) + " " + column->default_desc.expression->formatIgnoringRedundantParentheses();
+    };
+    SetWithMemoryTracking<String> different;
+    /// The default of any other column can contain them.
+    bool has_different_alias = false;
+    for (const auto & column : metadata.getColumns())
+        if (get_default(metadata, column.name) != get_default(source_metadata, column.name))
+        {
+            different.insert(column.name);
+            has_different_alias |= column.default_desc.kind == ColumnDefaultKind::Alias;
+        }
+    if (different.empty())
+        return;
+
+    for (const auto & part : parts)
+        for (const auto & column : metadata.getColumns().getAllPhysical())
+            if (!part->tryGetColumn(column.name) && (has_different_alias || different.contains(column.name)))
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot execute {}, because the part {} is older than the column {}, so the default of the table is calculated for it while "
+                    "reading. The defaults are different: '{}' here and '{}' in {}. Run ALTER TABLE ... MATERIALIZE COLUMN there first",
+                    command, part->name, backQuote(column.name), get_default(metadata, column.name), get_default(source_metadata, column.name),
+                    source.getStorageID().getNameForLogs());
+}
+
+StorageMetadataPtr StorageSharedMergeTree::getNewestMetadata(const CheckCancelled & check_cancelled) const
+{
+    /// Without a session, the statement fails later, or waits for one.
+    if (const auto joined = session->tryGetJoined())
+        updater->waitForHead(joined, check_cancelled);
+    return getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+}
+
+void StorageSharedMergeTree::checkCanBeCopied(const DataPartsVector & parts, Int32 metadata_version, const String & command) const
+{
+    /// After the parts were taken. So if an `ALTER` comes now, this refuses too much, but never too little.
+    const auto altered = updater->getMutations()->getAltered();
+    for (const auto & part : parts)
+    {
+        if (part->getMetadataVersion() > metadata_version)
+            throw Exception(ErrorCodes::METADATA_MISMATCH,
+                "Cannot execute {}, because the structure of {} was changed by an ALTER since the statement has compared the two tables. Repeat the statement",
+                command, getStorageID().getNameForLogs());
+        if (part->getMetadataVersion() < altered)
+            throw Exception(ErrorCodes::METADATA_MISMATCH,
+                "Cannot execute {}, because the part {} of {} does not have the structure of the last ALTER yet, and no mutation would change its copy. "
+                "Wait until the mutation is done, see system.mutations. If it was killed, run OPTIMIZE TABLE ... PARTITION ... FINAL",
+                command, part->name, getStorageID().getNameForLogs());
+    }
+}
+
 struct StorageSharedMergeTree::CopiedPart
 {
     PartitionStatement::NewPart new_part;
@@ -859,6 +923,8 @@ StorageSharedMergeTree::CopiedPart StorageSharedMergeTree::copyPart(
         .build();
     part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
     part->setMetadataVersion(metadata_version);
+    /// Empty if the source has another engine. Then nobody knows by which TTL its bounds were calculated, and a merge calculates them again.
+    part->setTTLHash(source->getTTLHash());
     part->modification_time = time(nullptr);
     part->version->loadAndUpdateMetadata();
     result.record = attempt->makeRecord(*part, /*source=*/ nullptr, /*min_metadata_version=*/ 0, /*is_copy=*/ true);
@@ -1044,8 +1110,13 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     if (is_all && replace)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "REPLACE PARTITION ALL FROM is not supported. Replace each partition by itself");
 
-    const auto metadata_snapshot = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
-    const auto source_metadata_snapshot = source_table->getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    const auto shared_source = castStorage<StorageSharedMergeTree>(source_table, DeferredTable::Load);
+    const bool is_same_engine = shared_source != nullptr;
+    const PartitionStatement search(*this, query_context);
+    const auto check_cancelled = [&] { search.checkCancelled(); };
+    const auto metadata_snapshot = getNewestMetadata(check_cancelled);
+    const auto source_metadata_snapshot = shared_source
+        ? shared_source->getNewestMetadata(check_cancelled) : source_table->getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
     auto & source = checkStructureAndGetMergeTreeData(
         source_table, source_metadata_snapshot, metadata_snapshot, /*allow_different_partition_key=*/ false);
     std::optional<String> only_partition_id;
@@ -1059,13 +1130,9 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     MapWithMemoryTracking<String, DataPartsVector> partitions;
     if (only_partition_id)
         partitions[*only_partition_id];
-    const auto shared_source = castStorage<StorageSharedMergeTree>(source_table, DeferredTable::Load);
-    const bool is_same_engine = shared_source != nullptr;
     if (shared_source)
     {
         /// All parts that were acknowledged on any replica. As long as they are held here, nobody deletes their objects.
-        const PartitionStatement search(*this, query_context);
-        const auto check_cancelled = [&] { search.checkCancelled(); };
         const auto source_joined = shared_source->session->tryGetJoined();
         if (!source_joined)
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table {} is in readonly mode at the moment", source.getStorageID().getNameForLogs());
@@ -1074,7 +1141,10 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
             partitions[part->info.getPartitionId()].push_back(part);
         shared_source->updater->checkReadable();
         for (const auto & [partition_id, parts] : partitions)
+        {
             source.assertNoPatchesForParts(parts, /*patches=*/ {}, get_command(partition_id));
+            shared_source->checkCanBeCopied(parts, source_metadata_snapshot->getMetadataVersion(), get_command(partition_id));
+        }
     }
     else
     {
@@ -1092,6 +1162,7 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     for (const auto & [partition_id, parts] : partitions)
     {
         source.assertNoUnappliedMetadataMutationsForParts(parts, source_metadata_snapshot, get_command(partition_id));
+        checkHasSameDefaults(*metadata_snapshot, source, *source_metadata_snapshot, parts, get_command(partition_id));
         checkCanCopy(parts, get_command(partition_id));
         if (parts.size() > max_parts_of_replace)
             throw Exception(ErrorCodes::LIMIT_EXCEEDED,
@@ -1192,7 +1263,9 @@ bool StorageSharedMergeTree::tryMovePartition(
         for (const auto & part : parts)
             data_parts.push_back(part.part);
         source.assertNoPatchesForParts(data_parts, /*patches=*/ {}, command);
+        source.checkCanBeCopied(data_parts, source_metadata_snapshot->getMetadataVersion(), command);
         source.assertNoUnappliedMetadataMutationsForParts(data_parts, source_metadata_snapshot, command);
+        checkHasSameDefaults(*metadata_snapshot, source, *source_metadata_snapshot, data_parts, command);
         checkCanCopy(data_parts, command);
 
         PartsToCopy parts_to_copy;
@@ -1286,8 +1359,10 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
     const auto lock = lockForShare(query_context->getCurrentQueryId(), query_settings[Setting::lock_acquire_timeout]);
     const auto source_lock = source.lockForShare(query_context->getCurrentQueryId(), query_settings[Setting::lock_acquire_timeout]);
 
-    const auto metadata_snapshot = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
-    const auto source_metadata_snapshot = source.getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    const PartitionStatement search(*this, query_context);
+    const auto check_cancelled = [&] { search.checkCancelled(); };
+    const auto metadata_snapshot = getNewestMetadata(check_cancelled);
+    const auto source_metadata_snapshot = source.getNewestMetadata(check_cancelled);
     checkStructureAndGetMergeTreeData(source, source_metadata_snapshot, metadata_snapshot);
     if (zookeeper_info.zookeeper_name != source.zookeeper_info.zookeeper_name)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
