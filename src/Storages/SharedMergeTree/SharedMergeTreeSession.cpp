@@ -391,7 +391,7 @@ void SharedMergeTreeSession::createOrJoin(
         if (opened.recovery.state == "starting")
         {
             /// Also if somebody else has created the table, whose server can be gone. What counts is what the next look finds.
-            startRecovery(*keeper, opened);
+            startRecovery(*keeper, definition, opened);
             continue;
         }
         rememberFirstLook(opened);
@@ -508,7 +508,7 @@ void SharedMergeTreeSession::createTable(
     unfinished.reset();
 }
 
-void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const OpenResult & opened) const
+void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened) const
 {
     const auto & table = *opened.table;
     const auto & recovery = opened.recovery;
@@ -527,7 +527,10 @@ void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Ope
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} has the id {}, but the recovery of the table starts with {}",
                 path, entry.id, *recovery.id);
 
-        StateFold fold({}, /*token_window=*/ 0);
+        TableState nothing;
+        nothing.incarnation = table.getMarker().incarnation;
+        nothing.generation = recovery.generation;
+        StateFold fold(std::move(nothing), definition.token_window);
         fold.apply(recovery.position, entry);
         const auto name = StateName{
             .is_first = true, .generation = recovery.generation, .position = recovery.position, .id = randomID()}.toString();

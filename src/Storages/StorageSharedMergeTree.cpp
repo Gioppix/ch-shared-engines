@@ -86,6 +86,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsBool allow_remote_fs_zero_copy_replication;
     extern const MergeTreeSettingsBool leader_election;
     extern const MergeTreeSettingsUInt64 packed_part_head_size;
+    extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_bytes_of_small_files_in_log;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_recovery_period_seconds;
     extern const MergeTreeSettingsBool table_disk;
@@ -344,6 +345,7 @@ SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
     definition.metadata = ReplicatedMergeTreeTableMetadata(*this, metadata_snapshot).toString();
     definition.columns = metadata_snapshot->getColumns().toString(/*include_comments=*/ true);
 
+    definition.token_window = (*getSettings())[MergeTreeSetting::replicated_deduplication_window];
     definition.has_recovery = (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds] != 0;
     definition.write_table_object = [this, storage, has_recovery = definition.has_recovery](const TableObject & object)
     {

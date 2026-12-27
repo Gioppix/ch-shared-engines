@@ -68,6 +68,8 @@ public:
         String columns;
         /// The table can be recovered without Keeper, see `RECOVERY.md`.
         bool has_recovery = false;
+        /// How many deduplication tokens a partition keeps. The recovery state contains it.
+        UInt64 token_window = 0;
         /// Object storage has no transaction with Keeper, so this is called before the table is created there.
         std::function<void(const SharedMergeTree::TableObject &)> write_table_object;
         /// Called only if Keeper has never created a table with this object, so nothing can refer to it.
@@ -203,7 +205,7 @@ private:
     using JoinMode = SharedMergeTreeKeeper::JoinMode;
 
     /// Writes the first state of a new table to the object storage, and turns recovery on.
-    void startRecovery(zkutil::ZooKeeper & keeper, const OpenResult & opened) const;
+    void startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened) const;
 
     zkutil::ZooKeeperPtr getKeeper() const;
     OpenResult open(zkutil::ZooKeeper & keeper) const;
