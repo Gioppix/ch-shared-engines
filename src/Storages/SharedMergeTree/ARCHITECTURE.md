@@ -1137,7 +1137,7 @@ Each item is one or a few pull requests, leaves `master` working, and brings its
 4. Moved to `RECOVERY.md`.
 5. The best size limit for small files in log entries, measured with many replicas and high insert rates.
 6. Encrypted disks: the overlay has to be placed below `DiskEncrypted`.
-7. How long one multi with 1,000 patch parts (1 to 4 MB) holds up other clients of Keeper, compared with the removes in section 7. And how long queries on a writing node wait for their position and for unopened parts, measured at p99 with a slow writer, several waves of new parts, and throttled object storage.
+7. How long queries on a writing node wait for their position and for unopened parts, measured at p99 with a slow writer, several waves of new parts, and throttled object storage. The other half of this question is answered (impl-b, 2026-12-27, 3 Keepers, release build, median of the longest wait of small writes by others): one multi with 1,000 patch parts holds them up for 38 ms with records of 1 KB and for 72 ms with 4 KB, and one with 10,000 removes for 66 ms. So the limits of 1,000 patch parts and 4 MB stay.
 8. Joining when segments cover only a part of the live set, and hot reads on a replica that did not merge. The local figures so far do not show that the speed of ClickHouse Cloud is reached.
 9. Sharing blobs between tables instead of copying. To be taken up if measurements show that copying is a disadvantage in practice.
 10. How many dead bytes merges leave in a part, for example from files of projections that are written and removed again. They stay until the part is retired. To be measured in M6. If it matters, the writer can delete such blobs before it sends the commit.
