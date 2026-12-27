@@ -27,6 +27,12 @@ UNFINISHED
 1	1
 1	2
 1	1
+-- OPTIMIZE FINAL does not wait for a mutation
+mutation ID is not finished for the part 1_0_0_0
+mutation ID is not finished for the part 1_0_0_0
+1
+1	2
+2	2
 -- the reply to the commit of a part is lost, or the request
 0
 1	2
