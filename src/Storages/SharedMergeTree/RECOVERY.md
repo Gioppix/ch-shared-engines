@@ -36,7 +36,7 @@ Objects under `<disk prefix>/recovery/<incarnation>/`. None is ever rewritten, e
 | Object | Content | Written |
 |---|---|---|
 | `table` | `T`, `<root>`, `root id`, shards, creation time. This is the marker of section 4 | at `CREATE`, or by a recovery |
-| `delta-<generation>-<from>` | the log entries after `from`, as they are in Keeper, up to the head at that time. **Written once** | every period if there are new entries (`shared_merge_tree_recovery_period_seconds`, 30 by default), and by each statement of the third row above before it returns |
+| `delta-<generation>-<from>` | the log entries after `from`, as they are in Keeper, up to the head at that time, or fewer if they have more than 8 MB. **Written once** | every period if there are new entries (`shared_merge_tree_recovery_period_seconds`, 30 by default), and by each statement of the third row above before it returns |
 | `base-<generation>-<position>-<id>` | a later state, always at the last position of a delta: the `id` of the entry there, schema, names of live parts, detached parts, unfinished mutations, `next` and `altered` of `T/mutations`, tokens, epochs with their marks | when the deltas exceed a tenth of the live parts, or 1,000 objects |
 | `segment-<id>` | records of up to 1,000 parts and the small metadata files of each | with a base. Reused while at least half of its parts live |
 | `predecessors` | all incarnations before this one. **Permanent** | by a recovery, before it copies anything |
@@ -60,6 +60,8 @@ Any replica may write a delta. Normally the holder of the cleaning lease does, w
 1. Read `T/recovery` with its version. Write `delta-<generation>-<position>`, by a request that fails if the object exists. If it exists, another writer was faster: read it, compare it with the log as described below, and use its last position. One delta serves all statements whose entries it contains.
 2. **Look** for `generation-<generation>`. If it says `closed`, somebody is recovering this incarnation: stop the whole table with `T/replaced`, see below.
 3. One multi: check `table-<incarnation>`, and set `T/recovery` to the last position of the delta at the version from step 1.
+
+**A delta ends after 8 MB of entries**, but it always has at least one, and the next one goes on from there, until every waiting statement has its entry. Deltas are written once, so they need a single `PUT` (see "Conditional writes are proven"), and that has a limit of size. After the object storage was away for some time, all entries up to the head can be more. Such a write would be refused each time: the position would stand still, and the statements would wait for good. Bases and segments decide nothing, so they need neither the condition nor a single `PUT`.
 
 **There is only one chain.** What follows a position is decided by one object, like every other question here. But deltas are deleted one day, so the chain needs a floor that is never missing:
 
@@ -375,7 +377,7 @@ The general rules of section 20 apply.
 | `part` | repeated: name, uid, segment. A segment is given by its number in the list above, beginning with 0 |
 | `detached` | repeated: uid, name, segment |
 | `token` | repeated: hash, name, uid and block of the inserted part, the oldest one first |
-| `epoch` | repeated: epoch, `open` or `closed`, the mark of the kind `i`. All epochs that have written or closed something. The author of entry 0 is `closed`. An author of a `close epoch` entry that never joined (section 7) is `open`, because the entry does not show that its commit has closed it. It has no inserts, so this decides nothing |
+| `epoch` | repeated: epoch, `open` or `closed`, the mark of the kind `i`. All epochs that have written or closed something. The author of entry 0 is `closed`. An author of a `close epoch` entry that never joined (section 7) is `open`, because the entry does not show that its commit has closed it. It has no inserts, so this decides nothing, and an audit must not compare it with the epochs in Keeper |
 | `committed` | repeated: the uid of a committed insert at or above the mark of its epoch |
 
 If two bases have the same position, either may be read. Everybody takes the one with the smaller `<id>`.

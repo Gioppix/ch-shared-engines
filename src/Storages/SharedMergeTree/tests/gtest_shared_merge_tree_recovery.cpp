@@ -57,7 +57,7 @@ public:
     std::unique_ptr<WriteBufferFromFileBase> writeObject( /// NOLINT
         const StoredObject & object, WriteMode mode, std::optional<ObjectAttributes> attributes, size_t buf_size, const WriteSettings & settings) override
     {
-        EXPECT_TRUE(settings.object_storage_write_in_one_request);
+        EXPECT_EQ(settings.object_storage_write_in_one_request, !settings.object_storage_write_if_none_match.empty());
         const bool is_failing = ++writes == failing_write || failure == Failure::IgnoreCondition;
         const auto current = is_failing ? failure : Failure::None;
         if (current == Failure::LostRequest)
@@ -475,7 +475,7 @@ TEST(SharedMergeTreeRecoveryState, Schema)
     auto mutation = [](const String & id, Int64 block)
     {
         return Mutation{id, "format version: 1\ncreate time: 2026-12-27 00:00:00\nsource replica: r1\nblock numbers count: 1\nall\t"
-            + std::to_string(block) + "\ncommands: DELETE WHERE 1\nalter version: -1\n"};
+            + std::to_string(block) + "\ncommands: DELETE WHERE 1\nalter version: -1"};
     };
 
     Log log;
@@ -600,10 +600,10 @@ protected:
         return name.toString();
     }
 
-    void writeDelta(Int64 from, Int64 to) const
+    void writeDelta(Int64 from, Int64 to, const String & from_id = {}) const
     {
         Delta delta;
-        delta.from_id = log.entries[from].id;
+        delta.from_id = from_id.empty() ? log.entries[from].id : from_id;
         for (Int64 i = from + 1; i <= to; ++i)
             delta.entries.emplace_back(i, serializeRecord(log.entries[i]));
         makeObjects().writeOnce(getDeltaName(1, from), delta);
@@ -722,10 +722,8 @@ TEST_F(SharedMergeTreeRecoveryChain, Damaged)
     EXPECT_THROW(read(), Exception);
 
     /// It begins where the chain has arrived, but after another entry.
-    std::swap(log.entries[2].id, log.entries[3].id);
-    writeDelta(2, 5);
+    writeDelta(2, 5, log.entries[3].id);
     EXPECT_THROW(read(), Exception);
-    std::swap(log.entries[2].id, log.entries[3].id);
 
     remove(getDeltaName(1, 2));
     writeDelta(2, 5);
