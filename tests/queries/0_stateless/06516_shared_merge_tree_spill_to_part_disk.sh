@@ -78,6 +78,6 @@ check_objects
 sql "SYSTEM FLUSH LOGS part_log"
 sql "SELECT event_type, count(), min(ProfileEvents['SerializationSpilledToPartDisk']) > 0
     FROM system.part_log WHERE database = currentDatabase() AND table = 't' AND error = 0 AND event_type IN ('NewPart', 'MergeParts')
-        AND event_time >= now() - INTERVAL 1 HOUR
+        AND event_time >= now() - INTERVAL 10 MINUTE
     GROUP BY event_type ORDER BY event_type"
 sql "SELECT count(), sum(rows) FROM system.parts WHERE database = currentDatabase() AND table = 't' AND active"
