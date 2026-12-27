@@ -23,17 +23,21 @@ function create()
 function refuse()
 {
     local result
-    result=$(create "$1" "zookeeper2:$path" "$2")
+    result=$(create "$1" "zookeeper2:$2" "$3")
     grep -o -m1 'SYSTEM RESTORE REPLICA' <<< "$result" || echo "Expected a refusal, got: $result"
 }
 
 path="/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 create original "$path" 30
 sql "INSERT INTO original VALUES (1)"
-refuse missing 0
-auxiliary="/test/chroot/auxiliary_zookeeper2$path"
+refuse missing "$path" 0
+
+# Test an empty node independently of the result for a missing node.
+create another "${path}_empty" 30
+auxiliary="/test/chroot/auxiliary_zookeeper2${path}_empty"
 $CLICKHOUSE_KEEPER_CLIENT -q "touch '$auxiliary'"
-refuse empty 30
+sql "SELECT count() FROM system.zookeeper WHERE path = '/test/chroot/auxiliary_zookeeper2' AND name = '${path#/}_empty' AND numChildren = 0"
+refuse empty "${path}_empty" 30
 sql "SELECT count() FROM system.zookeeper WHERE path = '$auxiliary'"
 
 # A second replica in the original Keeper can still join.
