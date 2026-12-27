@@ -112,6 +112,8 @@ namespace DB
     REGULAR(smt_slow_deletion_of_objects) \
     PAUSEABLE_ONCE(smt_sweep_pause_after_list) \
     PAUSEABLE_ONCE(smt_sweep_pause_before_delete) \
+    PAUSEABLE_ONCE(smt_dropped_table_pause_before_delete) \
+    REGULAR(smt_dropped_tables_have_no_lifetime) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \
     ONCE(smt_insert_retry_timeout) \

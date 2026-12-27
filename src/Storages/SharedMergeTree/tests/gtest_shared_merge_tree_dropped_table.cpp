@@ -5,8 +5,11 @@
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 
+#include <algorithm>
 #include <functional>
 #include <set>
+#include <span>
+#include <utility>
 
 
 namespace DB::ErrorCodes
@@ -21,14 +24,50 @@ using namespace DB::SharedMergeTree;
 namespace
 {
 
+/// Lets another client do something right before a certain request.
+class KeeperWithHook : public Coordination::TestKeeper
+{
+public:
+    using TestKeeper::TestKeeper;
+    using TestKeeper::multi;
+
+    void multi(const Coordination::Requests & requests, Coordination::MultiCallback callback) override
+    {
+        callHook(requests);
+        TestKeeper::multi(requests, std::move(callback));
+    }
+
+    void multi(std::span<const Coordination::RequestPtr> requests, Coordination::MultiCallback callback) override
+    {
+        callHook(requests);
+        TestKeeper::multi(requests, std::move(callback));
+    }
+
+    String hooked_path;
+    std::function<void()> hook;
+
+private:
+    void callHook(std::span<const Coordination::RequestPtr> requests)
+    {
+        if (hook && std::ranges::any_of(requests, [&](const auto & request)
+            { return dynamic_cast<const Coordination::GetRequest *>(request.get()) && request->getPath() == hooked_path; }))
+            std::exchange(hook, {})();
+    }
+};
+
 /// The nodes are written directly, as the last multi of a drop leaves them.
 class SharedMergeTreeDroppedTableTest : public ::testing::Test
 {
 protected:
     using UIDs = SharedMergeTreeKeeper::UIDs;
 
-    zkutil::ZooKeeper::Ptr zk = zkutil::ZooKeeper::createWithoutKillingPreviousSessions(
-        std::unique_ptr<Coordination::IKeeper>(std::make_unique<Coordination::TestKeeper>(zkutil::ZooKeeperArgs{})));
+    KeeperWithHook * impl = nullptr;
+    zkutil::ZooKeeper::Ptr zk = [this]
+    {
+        auto keeper = std::make_unique<KeeperWithHook>(zkutil::ZooKeeperArgs{});
+        impl = keeper.get();
+        return zkutil::ZooKeeper::createWithoutKillingPreviousSessions(std::unique_ptr<Coordination::IKeeper>(std::move(keeper)));
+    }();
     RootID root = SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", String(32, 'b'));
     const String incarnation = String(32, 'a');
     const String holder = String(32, 'c');
@@ -144,6 +183,24 @@ TEST_F(SharedMergeTreeDroppedTableTest, ReferencesOfOthersKeepObjects)
     /// The other table does not need it any more.
     zk->remove("/smt/refs/" + shared + "/" + uid('2', 0));
     EXPECT_EQ(findUnused(uids), (std::set<String>{free, own, shared, empty}));
+}
+
+TEST_F(SharedMergeTreeDroppedTableTest, ReferenceIsHandedOnMeanwhile)
+{
+    const auto owner = uid('1', 0);
+    const auto refs = "/smt/refs/" + owner + "/";
+    addReference(owner, uid('2', 0), referenceOf(String(32, 'e')));
+    /// After the list of referrers was read, another table clones the part, and the first one drops it.
+    impl->hooked_path = refs + uid('2', 0);
+    impl->hook = [&]
+    {
+        zk->create(refs + uid('3', 0), referenceOf(String(32, 'f')), zkutil::CreateMode::Persistent);
+        zk->remove(refs + uid('2', 0));
+    };
+    EXPECT_EQ(findUnused({owner}), std::set<String>{});
+    EXPECT_FALSE(impl->hook) << "nothing has happened in between";
+    EXPECT_EQ(findUnused({owner}), std::set<String>{});
+    EXPECT_TRUE(zk->exists(refs + uid('3', 0)));
 }
 
 TEST_F(SharedMergeTreeDroppedTableTest, LeaseAndEnd)

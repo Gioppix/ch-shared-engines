@@ -60,6 +60,7 @@
 #include <Storages/System/StorageSystemReplicas.h>
 #include <Storages/System/StorageSystemDatabaseReplicas.h>
 #include <Storages/System/StorageSystemReplicationQueue.h>
+#include <Storages/System/StorageSystemSharedMergeTreeDropped.h>
 #include <Storages/System/StorageSystemSharedMergeTreeEpochs.h>
 #include <Storages/System/StorageSystemVirtualParts.h>
 #include <Storages/System/StorageSystemDistributionQueue.h>
@@ -3159,6 +3160,26 @@ total_replicas:      1
 zookeeper_exception:
 is_session_expired:  0
 ```
+)DOCS_MD");
+    attach<StorageSystemSharedMergeTreeDropped>(context, system_database, "shared_merge_tree_dropped", R"DOCS_MD(
+.description
+Contains a row for each `SharedMergeTree` table that all replicas have dropped and whose data is not completely deleted from the object storage. It shows the tables of all servers with the same `shared_merge_tree_root_path`.
+
+A server with a table of this engine on the same disk deletes the data after the time in the server setting `shared_merge_tree_dropped_tables_lifetime` (1 day by default). Data that another table still uses stays until that table does not need it any more. When nothing is left, the row stays for seven more of these periods, so that an upload that arrives late is deleted, too.
+
+Reading this table needs the right `SHOW TABLES` for all databases. Otherwise it is empty.
+
+.examples
+Find tables whose data should have been deleted long ago. `last_error` is known only to the server that has tried, so ask all of them.
+
+```sql
+SELECT hostName(), path, incarnation, drop_time, state, last_error
+FROM clusterAllReplicas('default', system.shared_merge_tree_dropped)
+WHERE drop_time < now() - INTERVAL 10 DAY OR last_error != '';
+```
+
+.see_also
+- [system.replicas](/reference/system-tables/replicas)
 )DOCS_MD");
     attach<StorageSystemSharedMergeTreeEpochs>(context, system_database, "shared_merge_tree_epochs", R"DOCS_MD(
 .description

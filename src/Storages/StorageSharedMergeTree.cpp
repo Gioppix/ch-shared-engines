@@ -32,6 +32,8 @@
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/PartitionCommands.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/CurrentThread.h>
@@ -420,6 +422,15 @@ void StorageSharedMergeTree::startup()
     updater->start();
     session->start();
     background_operations_assignee.start();
+
+    /// It goes on after this table is dropped, because this can be the last one of the server.
+    const auto storage = overlay_disk->getObjectStorage();
+    SharedMergeTreeDroppedTablesCleaner::instance().add(getContext(), {
+        .zookeeper_name = zookeeper_info.zookeeper_name,
+        .root = getContext()->getServerSettings()[ServerSetting::shared_merge_tree_root_path],
+        .endpoint = storage->getDescription(),
+        .bucket = storage->getObjectsNamespace(),
+        .prefix = storage->getCommonKeyPrefix()}, storage);
 }
 
 void StorageSharedMergeTree::shutdown(bool is_drop)
@@ -487,8 +498,10 @@ void StorageSharedMergeTree::drop()
     /// has another replica or another shard.
     {
         auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::drop");
-        zookeeper_info.dropAncestorZnodesIfNeeded(getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_info.zookeeper_name));
+        SharedMergeTreeDroppedTable::removeEmptyParents(
+            *getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_info.zookeeper_name), zookeeper_info.path);
     }
+    SharedMergeTreeDroppedTablesCleaner::instance().wakeup();
 
     /// Only the files in memory. The records of all blobs are marked as shared, so nothing is deleted in object storage.
     dropAllData();

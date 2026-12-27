@@ -193,14 +193,19 @@ SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(zkutil::ZooK
             for (const auto & name : referrers[i].names)
                 references.push_back(owners[i] + "/" + name);
         }
-        /// A reference counts as the own one only if it says so itself. One that cannot be read stays, and so does the uid.
+        /// A reference counts as the own one only if it says so itself. One that cannot be read stays, and so does the uid. If one has
+        /// disappeared since the list was read, its table can have handed the uid on to another one before, so the next round decides.
         UnorderedSetWithMemoryTracking<String> used;
         Strings own;
         auto contents = keeper.tryGet(references);
         for (size_t i = 0; i < references.size(); ++i)
         {
+            const auto owner = references[i].substr(0, references[i].rfind('/'));
             if (contents[i].error == Error::ZNONODE)
+            {
+                used.insert(owner);
                 continue;
+            }
             checkRead(contents[i].error, references[i]);
             bool is_own = false;
             try
@@ -215,7 +220,7 @@ SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(zkutil::ZooK
             if (is_own)
                 own.push_back(references[i]);
             else
-                used.insert(references[i].substr(0, references[i].rfind('/')));
+                used.insert(owner);
         }
 
         for (size_t i = 0; i < own.size(); i += zkutil::MULTI_BATCH_SIZE)

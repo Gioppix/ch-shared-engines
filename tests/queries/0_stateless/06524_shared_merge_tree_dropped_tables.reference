@@ -1,0 +1,18 @@
+4	1
+-- another table uses the object of one insert
+-- one replica is left
+3	3
+4	1
+-- none is left
+1	1
+1
+/t	deleting objects	1	
+-- the other table does not need it any more
+0	0
+0
+0
+-- the drop stops in the middle
+/u	removing records	1	FAULT_INJECTED
+1	1
+0	0
+0
