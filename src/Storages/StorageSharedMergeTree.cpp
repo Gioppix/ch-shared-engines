@@ -1058,13 +1058,16 @@ void StorageSharedMergeTree::backupData(
     {
         const auto task_component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::backupData");
         /// Released at the end of this task by whoever does not write them.
-        const auto parts = std::exchange(held.parts, {});
+        auto parts = std::exchange(held.parts, {});
         const auto data_paths = coordination->getReplicatedDataPaths(zookeeper_info.full_path);
         if (!isWriterOfBackup(coordination->getSharedMergeTreeReplicas(zookeeper_info.full_path), data_paths))
             return;
 
         LOG_INFO(log, "Backing up {} parts of the table after the log entry {}", parts.size(), held.position);
         FailPointInjection::pauseFailPoint(FailPoints::smt_backup_pause_before_open);
+        /// They are copied in this order, and each one is released after that. Small parts are merged first, and then hold back an
+        /// entry of the log.
+        std::ranges::stable_sort(parts, {}, [](const auto & tracked) { return tracked->record->bytes; });
         for (const auto & tracked : parts)
         {
             const auto part = updater->openHeldPart(tracked, check_cancelled);
