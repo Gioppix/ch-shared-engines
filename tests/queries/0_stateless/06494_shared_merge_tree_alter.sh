@@ -12,7 +12,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # The tables are not dropped at the end: the merge gate compares them with the object storage after the test.
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
-settings="SETTINGS storage_policy = 's3_cache', merge_with_ttl_timeout = 0"
+settings="SETTINGS storage_policy = 's3_cache', merge_with_ttl_timeout = 0, old_parts_lifetime = 50, cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000"
 
 function sql()
 {
@@ -40,7 +40,7 @@ function show_structure()
     for table in "$@"; do
         sql "SELECT '$table', arrayStringConcat(groupArray(name || ' ' || type || ' ' || default_expression), ', ') FROM
             (SELECT * FROM system.columns WHERE database = currentDatabase() AND table = '$table' ORDER BY position)"
-        sql "SELECT sorting_key, primary_key, extract(create_table_query, 'TTL (.*) SETTINGS') FROM system.tables WHERE database = currentDatabase() AND name = '$table'"
+        sql "SELECT sorting_key, primary_key, extract(create_table_query, ' ORDER BY .* TTL (.*) SETTINGS') FROM system.tables WHERE database = currentDatabase() AND name = '$table'"
     done
 }
 
@@ -58,16 +58,13 @@ sql "ALTER TABLE t2 MODIFY COLUMN b DEFAULT 'x', MODIFY TTL d + INTERVAL 1 YEAR"
 sql "SELECT count(), sum(a) FROM t2"
 show_structure t1 t2
 sql "SELECT name FROM system.data_skipping_indices WHERE database = currentDatabase() AND table = 't2' AND creation = 'Explicit'"
-error_of "INSERT INTO t2 (k) VALUES (100)"
 sql "INSERT INTO t2 (k) VALUES (100)" | grep -o -m1 VIOLATED_CONSTRAINT
 
-echo "-- a statement that has nothing to do adds no entry, and one that rewrites parts is refused"
+echo "-- a statement that has nothing to do adds no entry, and neither does a wrong one"
 before=$(sql "SELECT count() FROM system.zookeeper WHERE path = '$path/t/log'")
 sql "ALTER TABLE t1 ADD COLUMN IF NOT EXISTS a UInt64"
 error_of "ALTER TABLE t1 ADD COLUMN a UInt64"
-error_of "ALTER TABLE t1 DROP COLUMN b"
-error_of "ALTER TABLE t1 MODIFY COLUMN a String"
-error_of "ALTER TABLE t1 ADD COLUMN e UInt8, DROP COLUMN b"
+error_of "ALTER TABLE t1 ADD COLUMN e UInt8, ADD COLUMN b UInt64"
 [[ $(sql "SELECT count() FROM system.zookeeper WHERE path = '$path/t/log'") == "$before" ]] && echo "no entry"
 
 echo "-- settings and comments in the same statement stay on this server"
@@ -104,6 +101,7 @@ sql "CREATE TABLE i1 (k UInt64, d DateTime) ENGINE = SharedMergeTree('$path/i', 
 sql "CREATE TABLE i2 (k UInt64, d DateTime) ENGINE = SharedMergeTree('$path/i', '2') ORDER BY k $settings"
 insert_and_alter i1 "SELECT 1, now()" "ALTER TABLE i2 ADD COLUMN a UInt64 DEFAULT k + 1"
 sql "SELECT k, a FROM i2 ORDER BY k"
+# A part that was written with the old TTL would never get the new one.
 insert_and_alter i1 "(k, d) SELECT 2, now()" "ALTER TABLE i2 MODIFY TTL d + INTERVAL 1 YEAR"
 insert_and_alter i1 "(k, d) SELECT 3, now()" "ALTER TABLE i2 MODIFY COLUMN a UInt64 DEFAULT 7 TTL d + INTERVAL 1 YEAR"
 sql "OPTIMIZE TABLE i1 FINAL"

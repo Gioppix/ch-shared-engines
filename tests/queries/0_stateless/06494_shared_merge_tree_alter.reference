@@ -1,0 +1,48 @@
+-- the other replica follows
+0	0	
+1	10	
+2	20	
+3	30	new
+4	40	new
+5	50	new
+6	150
+t1	k UInt64 , d DateTime , a UInt64 k * 10, b String \'x\', c UInt64 
+k, c	k	d + toIntervalYear(1)
+t2	k UInt64 , d DateTime , a UInt64 k * 10, b String \'x\', c UInt64 
+k, c	k	d + toIntervalYear(1)
+i
+VIOLATED_CONSTRAINT
+-- a statement that has nothing to do adds no entry, and neither does a wrong one
+DUPLICATE_COLUMN
+DUPLICATE_COLUMN
+no entry
+-- settings and comments in the same statement stay on this server
+t1	only here
+t2	for all
+t1	77
+t2	50
+-- a replica that was detached meanwhile, and a new one
+7	35
+METADATA_MISMATCH
+7
+t1	k UInt64 , d DateTime , a UInt64 k * 10, b String \'x\', c UInt64 , e UInt8 , f UInt64 5, g UInt64 
+k, c	k	d + toIntervalYear(1)
+t2	k UInt64 , d DateTime , a UInt64 k * 10, b String \'x\', c UInt64 , e UInt8 , f UInt64 5, g UInt64 
+k, c	k	d + toIntervalYear(1)
+-- an insert that has begun before the ALTER
+inserted
+1	2
+METADATA_MISMATCH
+METADATA_MISMATCH
+1	7
+-- two at the same time
+CANNOT_ASSIGN_ALTER
+i1	k UInt64 , d DateTime , a UInt64 7, y UInt64 
+k	k	d + toIntervalYear(1)
+i2	k UInt64 , d DateTime , a UInt64 7, y UInt64 
+k	k	d + toIntervalYear(1)
+-- every entry of an ALTER has the next version
+[1,2,3,4]
+4
+1
+1
