@@ -110,6 +110,8 @@ public:
         std::function<void(const SharedMergeTreeKeeper::OpenResult &, bool is_create)> check_table;
         /// For a table with the feature `recovery`.
         std::function<SharedMergeTreeRecoveryObjects(const String & incarnation)> get_recovery_objects;
+        /// Even a CREATE with recovery off must look for a previous table that can be recovered.
+        std::function<SharedMergeTreeRecoveryObjects(const String & table_path)> get_recovery_index;
         /// In each new session, before anything is committed in it.
         std::function<std::optional<RecoveryProblem>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &, Int64 marker_czxid)> check_recovery;
         /// After the last replica has left a table, and before its nodes are removed. Returns false if they have to stay.
