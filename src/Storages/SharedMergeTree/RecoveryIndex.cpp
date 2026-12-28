@@ -73,8 +73,11 @@ VectorWithMemoryTracking<String> readUnfinished(
         /// The entry of an incarnation that has ended can be deleted after the listing. Its end is never deleted.
         if (!entry && end)
             continue;
-        if (!entry || getRecoveryIndexName(entry->table_path) != hash)
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing or misplaced recovery index entry {} for the path {}", name, table_path);
+        if (!entry)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The recovery index entry {} for the path {} has disappeared since the listing. "
+                "Another server can have cleaned up a recovery that has lost, so try again", name, table_path);
+        if (getRecoveryIndexName(entry->table_path) != hash)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Misplaced recovery index entry {} for the path {}", name, table_path);
         checkKeeperPath(entry->table_path);
         if (entry->table_path == table_path && (!end || end->successor))
             result.emplace_back(std::move(name));
