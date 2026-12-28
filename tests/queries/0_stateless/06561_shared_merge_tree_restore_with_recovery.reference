@@ -1,0 +1,19 @@
+BACKUP_CREATED
+-- beside the living table
+RESTORED
+living	4	106
+restored	4	1006
+restored can be recovered with the restored rows
+2	2
+two incarnations
+living	1
+1
+restored	1
+1
+-- into a table without recovery, and into one that has it, unlike the backup
+RESTORED
+plain	3	6
+BACKUP_CREATED
+RESTORED
+other	3	6
+other can be recovered with the restored rows

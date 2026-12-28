@@ -1,0 +1,12 @@
+BACKUP_CREATED
+the same: RESTORED
+3	21	4
+another column: RESTORED
+3	21	4	5
+another default: would calculate others: x is 'UInt64 DEFAULT k * 8' there and 'UInt64 DEFAULT k * 7' in the backup (CANNOT_RESTORE_TABLE)
+no default: would calculate others: x is 'UInt64' there and 'UInt64 DEFAULT k * 7' in the backup (CANNOT_RESTORE_TABLE)
+another type: (CANNOT_RESTORE_TABLE)
+another alias: would calculate others: l is 'UInt64 ALIAS k + 2' there and 'UInt64 ALIAS k + 1' in the backup (CANNOT_RESTORE_TABLE)
+BACKUP_CREATED
+the parts have the values: RESTORED
+3	21	4

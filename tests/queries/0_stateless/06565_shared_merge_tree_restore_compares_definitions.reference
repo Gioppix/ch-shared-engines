@@ -1,0 +1,39 @@
+-- a part without adaptive granularity
+BACKUP_CREATED
+RESTORED
+10000	1
+-- another granularity
+BACKUP_CREATED
+(CANNOT_RESTORE_TABLE) does not fit the granularity
+0	0
+-- another time zone
+BACKUP_CREATED
+(CANNOT_RESTORE_TABLE) has the type DateTime('UTC') in the backup, and the type DateTime('Asia/Tokyo') in the table
+0	0
+-- another primary key
+BACKUP_CREATED
+(CANNOT_RESTORE_TABLE) The primary key of the table is (a, b), but in the backup it is (a)
+0	0
+RESTORED
+1000	1
+-- the version sorts the rows
+BACKUP_CREATED
+RESTORED
+100	1
+(CANNOT_RESTORE_TABLE) The sorting key of the table is (k, w), but in the backup it is (k, v)
+0	0
+-- a column is missing
+BACKUP_CREATED
+(CANNOT_RESTORE_TABLE) has the column c, which
+0	0
+-- a part can have an older type than its table
+BACKUP_CREATED
+RESTORED
+1	a
+2	b
+-- two replicas in one RESTORE
+BACKUP_CREATED
+(CANNOT_RESTORE_TABLE) with different partitions
+0	0
+RESTORED
+10	45

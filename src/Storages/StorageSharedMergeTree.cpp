@@ -1305,11 +1305,6 @@ QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &
     throwNotImplemented("lightweight updates");
 }
 
-void StorageSharedMergeTree::restoreDataFromBackup(RestorerFromBackup &, const String &, const std::optional<ASTs> &)
-{
-    throwNotImplemented("RESTORE");
-}
-
 IStorage::DataValidationTasksPtr StorageSharedMergeTree::getCheckTaskList(const CheckTaskFilter & check_task_filter, ContextPtr query_context)
 {
     /// Throws if the table has no parts to show, because that does not mean that they are fine.
@@ -1434,7 +1429,7 @@ void StorageSharedMergeTree::dropPartsNoWaitNoThrow(const Strings &)
 
 void StorageSharedMergeTree::attachRestoredParts(MutableDataPartsVector &&, const ContextPtr &, const std::optional<ZooKeeperRetriesInfo> &)
 {
-    throwNotImplemented("RESTORE");
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Parts of a backup are attached by `restoreDataFromBackup`");
 }
 
 }
