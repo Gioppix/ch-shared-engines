@@ -1213,7 +1213,7 @@ class Audit:
 
     def compare_bases(self, inc, name, base, other_name, other):
         """Servers can have different windows for tokens, and can spread the parts over segments in another way."""
-        ignored = {"token", "token window", "segments", "part", "detached"}
+        ignored = {"token", "token window", "segments", "part", "detached", "definition"}
         for key in sorted((base[0].keys() | other[0].keys()) - ignored):
             if sorted(base[0].get(key, [])) != sorted(other[0].get(key, [])):
                 self.errors.append(f"{name} and {other_name} of {inc} have a different {key}")
@@ -1346,6 +1346,8 @@ class Audit:
         fields = dict(read_state(self.bucket.read(path)))
         (creator,) = match(rf"({HEX})-f0", fields["id"])
         del fields["token window"]
+        # The statement of one replica, no other one has to agree with it.
+        fields.pop("definition", None)
         if table and creator not in table["closed"]:
             self.errors.append(f"{path} begins with {fields['id']}, which has not created the table")
         # Whether the chosen state has the right ones shows when the chain is compared with Keeper.

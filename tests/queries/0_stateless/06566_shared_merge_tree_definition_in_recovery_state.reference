@@ -1,0 +1,7 @@
+-- the first state
+first	ordinary	1000	0	0	1
+-- a new state
+base	ordinary	1000	0	0	1
+1
+-- a statement with a secret
+first	inline	1000	1	0	1

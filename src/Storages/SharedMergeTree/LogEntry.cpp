@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/PartRecordIO.h>
+#include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
@@ -21,7 +22,7 @@ void checkType(std::string_view type)
 {
     static constexpr std::string_view types[] =
     {
-        "create", "insert", "update", "attach", "merge", "mutate", "drop", "detach", "replace",
+        "create", "recovered", "insert", "update", "attach", "merge", "mutate", "drop", "detach", "replace",
         "move out", "move in", "alter", "mutation", "forget mutation", "close epoch", "empty",
     };
     require(std::ranges::contains(types, type), "log type");
@@ -166,8 +167,15 @@ void checkEntry(const LogEntry & entry)
     checkUnique(entry.forget_mutations, "duplicate forgotten mutation");
     auto id = AttemptID::parse(entry.id);
     require(id.epoch == entry.epoch, "log epoch");
-    bool schema = type == "create" || type == "alter";
+    bool schema = type == "create" || type == "recovered" || type == "alter";
     require(entry.metadata.has_value() == schema && entry.columns.has_value() == schema && entry.metadata_version.has_value() == schema, "schema");
+    require(entry.first.has_value() == (type == "recovered"), "first");
+    if (entry.first)
+    {
+        const auto first = StateName::parse(*entry.first);
+        require(first.is_first && first.generation == 1 && first.position == 0, "first");
+        require(entry.resolved == Resolved{}, "resolved");
+    }
     require(type == "alter" || entry.mutation.has_value() == (type == "mutation"), "mutation");
     if (entry.mutation)
         checkMutationID(entry.mutation->id);
@@ -205,7 +213,8 @@ void checkEntry(const LogEntry & entry)
     }
     else
     {
-        require(id.isFence(), "fence id");
+        /// `recovered` has the id of the last entry of the lost log.
+        require(id.isFence() || type == "recovered", "fence id");
         require(entry.added.empty() || type == "update" || type == "replace" || type == "move in", "add");
     }
     if (type == "update")
@@ -387,6 +396,7 @@ template <> struct Codec<LogEntry>
         io.optional("metadata", r.metadata);
         io.optional("columns", r.columns);
         io.optional("metadata version", r.metadata_version);
+        io.optional("first", r.first);
         io.optionalRow("mutation", r.mutation, [](auto & row, auto & mutation) { row(mutation.id, mutation.text); });
         io.list("forget mutation", r.forget_mutations);
         io.optional("closed", r.closed);

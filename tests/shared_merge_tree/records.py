@@ -373,7 +373,7 @@ def read_state(data):
             ),
             1,
         ),
-        {"altered": 1, "segments": 1},
+        {"altered": 1, "segments": 1, "definition": 1, "created": 1, "replica": 1},
         {
             "mutation": 2,
             "partition": 2,
@@ -389,6 +389,11 @@ def read_state(data):
     number(fields["position"], 63)
     if "segments" in fields:
         require(number(fields["segments"]) > 0, "no segments")
+    # Only the first state of a recovery says when and by whom it was written.
+    require(("created" in fields) == ("replica" in fields), "created and replica")
+    if "created" in fields:
+        number(fields["created"], 63)
+        require((fields["generation"], fields["position"]) == ("1", "0"), "created is only in the first state")
     return fields
 
 
@@ -460,6 +465,7 @@ def packed_file(archive, name):
 
 LOG_KEYS = {
     "create": {"metadata", "columns", "metadata version"},
+    "recovered": {"metadata", "columns", "metadata version", "first"},
     "insert": {"add", "token"},
     "update": {"add"},
     "attach": {"add", "remove"},
@@ -561,16 +567,19 @@ def read_log(data, sequence):
     fields = record(
         lines(data),
         common,
-        {"closed": 1, "cross": 2, "metadata": 1, "columns": 1, "metadata version": 1, "mutation": 2},
+        {"closed": 1, "cross": 2, "metadata": 1, "columns": 1, "metadata version": 1, "first": 1, "mutation": 2},
         {"forget mutation": 1, "void": 3, "token": 1, "add": 1, "detach": 1, "remove": -1},
     )
     kind = fields["type"]
     require(kind in LOG_KEYS and fields.keys() - common.keys() <= LOG_KEYS[kind], f"invalid log entry {kind}")
-    require((sequence == 0) == (kind == "create"), f"unexpected {kind} at {sequence}")
+    require((sequence == 0) == (kind in {"create", "recovered"}), f"unexpected {kind} at {sequence}")
     if kind == "create":
         require(fields["id"] == fields["epoch"] + "-f0", "invalid creation fence")
-    if kind in {"create", "alter"}:
+    if kind in {"create", "recovered", "alter"}:
         require(LOG_KEYS["create"] <= fields.keys(), f"missing schema in {kind}")
+    if kind == "recovered":
+        match(rf"first-0000000001-0{{20}}-{HEX}", fields.get("first", ""))
+        require(list(fields["resolved"]) == ["0"] * 4, "resolved in recovered")
     # A merge that leaves no rows adds no part. Its id is still the uid of the job.
     unused_uid = fields["id"] if kind == "merge" and not fields["add"] else None
     if unused_uid:
@@ -602,6 +611,9 @@ def read_log(data, sequence):
     require(fields["id"].startswith(fields["epoch"] + "-"), "wrong epoch in log id")
     if kind in {"insert", "attach", "merge", "mutate"}:
         require(unused_uid or fields["id"] == fields["add"][0].uid, "log id differs from added uid")
+    elif kind == "recovered":
+        # The id of the last entry of the lost log.
+        match(rf"{HEX}-[iumcf]{NUMBER}", fields["id"])
     else:
         match(FENCE, fields["id"])
     number(fields["id"][34:])

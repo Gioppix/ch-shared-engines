@@ -362,7 +362,8 @@ FoldedState readRecoveryState(
 }
 
 std::optional<StateName> writeRecoveryBase(
-    const SharedMergeTreeRecoveryObjects & objects, RecoveryChain && chain, const Recovery & recovery, UInt64 token_window)
+    const SharedMergeTreeRecoveryObjects & objects, RecoveryChain && chain, const Recovery & recovery, UInt64 token_window,
+    const String & definition)
 {
     const auto beginning = StateName::parse(chain.beginning);
     const StateName name{.is_first = false, .generation = beginning.generation, .position = chain.position, .id = randomID()};
@@ -376,6 +377,7 @@ std::optional<StateName> writeRecoveryBase(
 
     auto folded = std::move(chain).fold(token_window);
     auto & state = folded.state;
+    state.definition = definition;
 
     Segment segment;
     auto write_segment = [&]

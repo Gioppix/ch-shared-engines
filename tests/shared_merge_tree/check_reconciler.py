@@ -137,6 +137,22 @@ class RecordTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "creation fence"):
             read_log(encode(CREATE.replace("-f0", "-f1")), 0)
 
+    def test_first_entry_of_a_recovery(self):
+        # Its id is the one of the last entry of the lost log, here an insert.
+        first = f"first-{1:010d}-{0:020d}-{INC}"
+        entry = CREATE.replace("type: create", "type: recovered").replace("-f0", "-i5").replace("version: 0", "version: 3")
+        read_log(encode(entry + f"first: {first}\n"), 0)
+        for data, sequence in (
+            (entry, 0),
+            (CREATE + f"first: {first}\n", 0),
+            (entry + f"first: {first.replace('first', 'base')}\n", 0),
+            (entry + f"first: {first.replace('-0000000001-', '-0000000002-')}\n", 0),
+            (entry.replace("resolved: 0", "resolved: 1") + f"first: {first}\n", 0),
+            (entry + f"first: {first}\n", 1),
+        ):
+            with self.subTest(data=data, sequence=sequence), self.assertRaises(ValueError):
+                read_log(encode(data), sequence)
+
     def test_invalid_part(self):
         dep = f"dep: {EPOCH}-i5\t{INC}\t1\t4\n"
         for before, after in (

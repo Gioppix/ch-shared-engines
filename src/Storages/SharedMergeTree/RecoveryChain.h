@@ -60,7 +60,8 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
 /// and has to be read after the chain. The base has all records in segments of its own. If it used one of an older base, somebody else could
 /// delete that one before this base is written, and nobody would notice it. Returns nothing if somebody else has just written a newer base.
 std::optional<StateName> writeRecoveryBase(
-    const SharedMergeTreeRecoveryObjects & objects, RecoveryChain && chain, const Recovery & recovery, UInt64 token_window);
+    const SharedMergeTreeRecoveryObjects & objects, RecoveryChain && chain, const Recovery & recovery, UInt64 token_window,
+    const String & definition);
 
 /// Deletes all states, segments and deltas below the newest base. They do not count any more, also if one of them arrives later. Nothing at
 /// the same position is deleted: of two bases there, the one with the smaller id counts, and it can be the later one. `look` is called

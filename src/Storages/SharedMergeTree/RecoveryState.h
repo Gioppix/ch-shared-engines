@@ -82,6 +82,13 @@ struct TableState
     Int32 metadata_version = 0;
     String metadata;
     String columns;
+    /// A proposal for the operator if all definitions of the table are lost: the `CREATE` statement of the replica that has written this,
+    /// without secrets. Nothing depends on it.
+    std::optional<String> definition;
+    /// Only in the first state of a recovery: when and by whom it was written. Entry 0 of the new log takes both from here, so that
+    /// every server that builds the table writes the same.
+    std::optional<Int64> created;
+    std::optional<String> replica;
     UInt64 next_mutation = 0;
     /// The metadata version of the last `ALTER` with a mutation.
     std::optional<Int32> altered;

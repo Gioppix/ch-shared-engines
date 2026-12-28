@@ -61,6 +61,8 @@ struct LogEntry
     std::optional<String> metadata;
     std::optional<String> columns;
     std::optional<Int32> metadata_version;
+    /// Only in a `recovered` entry: the name of the state with which the table begins.
+    std::optional<String> first;
     std::optional<Mutation> mutation;
     VectorWithMemoryTracking<String> forget_mutations;
     std::optional<String> closed;

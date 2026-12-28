@@ -683,6 +683,79 @@ TEST(SharedMergeTreeRecoveryState, Schema)
     EXPECT_EQ(state.partitions.at(0).last_block, 9);
 }
 
+TEST(SharedMergeTreeRecoveryState, FirstStateOfARecovery)
+{
+    Log log;
+    log.schema("create", 0);
+    log.schema("alter", 1);
+    log.insert(epoch_a, 3, "all_2_2_0");
+    auto state = withSegment(log.fold());
+    state.position = 0;
+    state.definition = "CREATE TABLE t (k UInt64) COMMENT 'a\nb'";
+    state.created = 1234;
+    state.replica = "r9";
+    const auto text = serializeRecord(state);
+    const auto read = parseRecord<TableState>(text);
+    EXPECT_EQ(read.definition, state.definition);
+    EXPECT_EQ(read.created, 1234);
+    EXPECT_EQ(read.replica, "r9");
+    EXPECT_EQ(serializeRecord(read), text);
+
+    auto check_state = [&](auto change)
+    {
+        auto wrong = state;
+        change(wrong);
+        EXPECT_THROW(serializeRecord(wrong), Exception);
+    };
+    check_state([](TableState & wrong) { wrong.created.reset(); });
+    check_state([](TableState & wrong) { wrong.replica.reset(); });
+    check_state([](TableState & wrong) { wrong.position = 1; });
+    check_state([](TableState & wrong) { wrong.generation = 2; });
+
+    LogEntry entry;
+    entry.type = "recovered";
+    entry.id = state.id;
+    entry.epoch = AttemptID::parse(state.id).epoch;
+    entry.replica = *state.replica;
+    entry.created = *state.created;
+    entry.metadata = state.metadata;
+    entry.columns = state.columns;
+    entry.metadata_version = state.metadata_version;
+    const StateName first{.is_first = true, .generation = 1, .position = 0, .id = root_b};
+    entry.first = first.toString();
+    const auto entry_text = serializeRecord(entry);
+    EXPECT_EQ(parseRecord<LogEntry>(entry_text).first, entry.first);
+    EXPECT_EQ(serializeRecord(parseRecord<LogEntry>(entry_text)), entry_text);
+
+    auto check_entry = [&](auto change)
+    {
+        auto wrong = entry;
+        change(wrong);
+        EXPECT_THROW(serializeRecord(wrong), Exception);
+    };
+    check_entry([](LogEntry & wrong) { wrong.first.reset(); });
+    check_entry([](LogEntry & wrong) { wrong.type = "create"; });
+    check_entry([](LogEntry & wrong) { wrong.metadata.reset(); });
+    check_entry([](LogEntry & wrong) { wrong.resolved[0] = 1; });
+    check_entry([&](LogEntry & wrong) { wrong.first = StateName{.is_first = false, .generation = 1, .position = 0, .id = root_b}.toString(); });
+    check_entry([&](LogEntry & wrong) { wrong.first = StateName{.is_first = true, .generation = 2, .position = 0, .id = root_b}.toString(); });
+    check_entry([&](LogEntry & wrong) { wrong.first = StateName{.is_first = true, .generation = 1, .position = 1, .id = root_b}.toString(); });
+
+    /// The new log goes on from the state, and nobody can take the entry for the beginning of an empty table.
+    TableState empty;
+    empty.incarnation = root_a;
+    empty.generation = 1;
+    EXPECT_THROW(StateFold(empty, window).apply(0, entry), Exception);
+    EXPECT_THROW(StateFold(state, window).apply(1, entry), Exception);
+    StateFold fold(state, window);
+    fold.apply(1, log.insert(epoch_a, 4, "all_3_3_0"));
+    const auto next = std::move(fold).finish().state;
+    EXPECT_EQ(next.parts.size(), 2);
+    EXPECT_EQ(next.definition, state.definition);
+    EXPECT_FALSE(next.created);
+    EXPECT_FALSE(next.replica);
+}
+
 TEST(SharedMergeTreeRecoveryState, UnexpectedEntries)
 {
     auto check = [](auto add)
@@ -819,9 +892,10 @@ protected:
         EXPECT_EQ(chain.id, log.entries[position].id);
         auto expected = stateAt(position);
         auto state = withSegment(std::move(chain).fold(window));
-        /// Only the segments depend on the way.
+        /// Only the segments and the definition depend on the way.
         for (auto * current : {&expected, &state})
         {
+            current->definition.reset();
             current->segments = 1;
             for (auto & part : current->parts)
                 part.segment = 0;
@@ -843,7 +917,9 @@ protected:
 
     Recovery recoveryAt(Int64 position) const { return {.generation = 1, .state = "on", .position = position, .id = log.entries[position].id, .extensions = {}}; }
 
-    std::optional<StateName> writeBase(Int64 position) const { return writeRecoveryBase(makeObjects(), read(), recoveryAt(position), window); }
+    const String definition = "CREATE TABLE t (k UInt64) COMMENT 'a\nb'";
+
+    std::optional<StateName> writeBase(Int64 position) const { return writeRecoveryBase(makeObjects(), read(), recoveryAt(position), window, definition); }
 
     FoldedState readState() const
     {
@@ -896,6 +972,7 @@ protected:
         ASSERT_EQ(recovered.records.size(), expected.records.size());
         for (const auto & record : recovered.records)
             EXPECT_EQ(records.at(record.uid), serializeRecord(record));
+        recovered.state.definition.reset();
         EXPECT_EQ(serializeRecord(withSegment(std::move(recovered))), serializeRecord(stateAt(position)));
     }
 };
@@ -906,20 +983,21 @@ TEST_F(SharedMergeTreeRecoveryBase, Write)
     EXPECT_THROW(writeBase(2), Exception);
     auto recovery = recoveryAt(5);
     recovery.generation = 2;
-    EXPECT_THROW(writeRecoveryBase(makeObjects(), read(), recovery, window), Exception);
+    EXPECT_THROW(writeRecoveryBase(makeObjects(), read(), recovery, window, definition), Exception);
     recovery = recoveryAt(5);
     recovery.state = "starting";
-    EXPECT_THROW(writeRecoveryBase(makeObjects(), read(), recovery, window), Exception);
+    EXPECT_THROW(writeRecoveryBase(makeObjects(), read(), recovery, window, definition), Exception);
     /// Not where a delta ends.
     auto chain = read();
     chain.deltas.back().entries.pop_back();
-    EXPECT_THROW(writeRecoveryBase(makeObjects(), std::move(chain), recoveryAt(5), window), Exception);
+    EXPECT_THROW(writeRecoveryBase(makeObjects(), std::move(chain), recoveryAt(5), window, definition), Exception);
     EXPECT_TRUE(list("base-").empty());
     EXPECT_TRUE(list("segment-").empty());
 
     auto base = writeBase(5);
     ASSERT_TRUE(base);
     EXPECT_EQ(read().beginning, base->toString());
+    EXPECT_EQ(read().state.definition, definition);
     expectEverything(5);
     /// There is nothing new.
     EXPECT_THROW(writeBase(5), Exception);
@@ -994,7 +1072,7 @@ TEST_F(SharedMergeTreeRecoveryBase, MissingSegment)
         remove(segment);
         remove(base->toString());
     };
-    EXPECT_FALSE(writeRecoveryBase(makeObjects(), std::move(chain), recoveryAt(7), window));
+    EXPECT_FALSE(writeRecoveryBase(makeObjects(), std::move(chain), recoveryAt(7), window, definition));
     EXPECT_TRUE(is_replaced);
     storage->on_metadata = {};
     EXPECT_EQ(list("base-").size(), 1);
