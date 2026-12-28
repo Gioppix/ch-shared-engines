@@ -1907,6 +1907,11 @@ class AuditTest(unittest.TestCase):
         ):
             check(bad, "")
         check(good + good, "")
+        column = "column " + good
+        check(column, None)
+        check(good + column, None)
+        check(column.replace("0", ""), "")
+        check(column + column, "")
         # The log says that the part has no such key.
         with patch.dict(self.nodes, {path: PART + good}):
             self.assertIn("unexplained parts addition", self.audit()[1])

@@ -10,6 +10,7 @@
 #include <Backups/BackupCoordinationStage.h>
 #include <Backups/BackupMetadataFinder.h>
 #include <Backups/BackupSettings.h>
+#include <Backups/BackupPathUtils.h>
 #include <Backups/BackupUtils.h>
 #include <Backups/DDLAdjustingForBackupVisitor.h>
 #include <Backups/IBackup.h>
@@ -349,6 +350,11 @@ void RestorerFromBackup::findDatabasesAndTablesInBackup()
         }
     }
     waitFutures();
+
+    /// No host creates a table before all hosts have passed this stage.
+    std::lock_guard lock{mutex};
+    for (auto & [table_name, table_info] : table_infos)
+        table_info.existed_before = DatabaseCatalog::instance().isTableExist(StorageID{table_name.database, table_name.table}, context);
 }
 
 void RestorerFromBackup::logNumberOfDatabasesAndTablesToRestore() const
@@ -1529,6 +1535,29 @@ bool RestorerFromBackup::isTableDefinitionSameAsInBackup(const IStorage & storag
 {
     std::lock_guard lock{mutex};
     return tables_with_same_definition.contains(&storage);
+}
+
+RestorerFromBackup::TableOfData RestorerFromBackup::getTableOfData(const IStorage & storage, const String & data_path_in_backup) const
+{
+    std::lock_guard lock{mutex};
+    for (const auto & table_info : table_infos | std::views::values)
+        if (table_info.storage.get() == &storage)
+            return {table_info.create_table_query, tables_with_same_definition.contains(&storage), table_info.existed_before};
+
+    /// Several views can be restored from the data of one. Then the answer has to be right for each of them.
+    TableOfData res;
+    bool found = false;
+    for (const auto & table_info : table_infos | std::views::values)
+    {
+        if (table_info.data_path_in_backup != data_path_in_backup && table_info.data_path_in_backup != backupPathParent(data_path_in_backup))
+            continue;
+        found = true;
+        res.has_same_definition &= tables_with_same_definition.contains(table_info.storage.get());
+        res.existed_before |= table_info.existed_before;
+    }
+    if (!found)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The table {} is not restored from this backup", storage.getStorageID().getNameForLogs());
+    return res;
 }
 
 void RestorerFromBackup::insertDataToTables()

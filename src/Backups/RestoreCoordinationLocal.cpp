@@ -42,6 +42,13 @@ bool RestoreCoordinationLocal::acquireInsertingDataIntoReplicatedTable(const Str
     return acquired_data_in_replicated_tables.emplace(table_zk_path).second;
 }
 
+IRestoreCoordination::SharedMergeTreeReplica RestoreCoordinationLocal::acquireInsertingDataIntoSharedMergeTree(
+    const String & table_zk_path, const SharedMergeTreeReplica & replica)
+{
+    std::lock_guard lock{mutex};
+    return acquired_data_in_shared_merge_trees.emplace(table_zk_path, replica).first->second;
+}
+
 bool RestoreCoordinationLocal::acquireReplicatedAccessStorage(const String &)
 {
     return true;

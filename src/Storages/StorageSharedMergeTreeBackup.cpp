@@ -179,6 +179,18 @@ std::pair<SharedMergeTreePartsUpdater::HeldParts, StorageMetadataPtr> StorageSha
     }
 }
 
+bool StorageSharedMergeTree::hasStructure(const ASTPtr & create_query, const StorageInMemoryMetadata & metadata_snapshot) const
+{
+    const auto original = create_query->clone();
+    const auto expected = create_query->clone();
+    applyMetadataChangesToCreateQuery(expected, metadata_snapshot, getContext(), /*validate_new_create_query=*/ false);
+    /// Each replica has its own settings, and no part depends on them.
+    for (const auto & query : {original, expected})
+        if (auto * definition = query->as<ASTCreateQuery &>().storage; definition && definition->settings)
+            definition->reset(definition->settings);
+    return BackupUtils::compareRestoredTableDef(*expected, *original, getContext()->getGlobalContext());
+}
+
 void StorageSharedMergeTree::checkDefinitionInBackup(
     const BackupEntriesCollector & backup_entries_collector, const StorageInMemoryMetadata & metadata_snapshot) const
 {
@@ -187,21 +199,9 @@ void StorageSharedMergeTree::checkDefinitionInBackup(
     if (BackupUtils::isInnerTable(table_id.getDatabaseName(), table_id.getTableName()))
         return;
 
-    auto format = [](const ASTPtr & query)
-    {
-        /// Each replica has its own settings, and no part depends on them.
-        if (auto * definition = query->as<ASTCreateQuery &>().storage; definition && definition->settings)
-            definition->reset(definition->settings);
-        return query->formatWithSecretsOneLine();
-    };
     /// It was read before the parts, and an `ALTER` can have come in between.
-    if (const auto stored = backup_entries_collector.tryGetCreateTableQuery(table_id.getQualifiedName()))
-    {
-        const auto expected = stored->clone();
-        applyMetadataChangesToCreateQuery(expected, metadata_snapshot, getContext(), /*validate_new_create_query=*/ false);
-        if (format(stored->clone()) == format(expected))
-            return;
-    }
+    if (const auto stored = backup_entries_collector.tryGetCreateTableQuery(table_id.getQualifiedName()); stored && hasStructure(stored, metadata_snapshot))
+        return;
     throw Exception(ErrorCodes::INCONSISTENT_METADATA_FOR_BACKUP,
         "The table {} was altered or renamed during the BACKUP, so its definition in the backup does not fit its data. Repeat the BACKUP", table_id.getNameForLogs());
 }

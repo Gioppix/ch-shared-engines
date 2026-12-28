@@ -1,0 +1,43 @@
+BACKUP_CREATED
+-- the request is lost
+Do not repeat the RESTORE
+0 of them are there, and nobody knows yet whether the next 9 are
+(UNKNOWN_STATUS_OF_TRANSACTION)
+1 unknown
+0 unknown
+replica 1	0	0	0	0
+replica 2	0	0	0	0
+-- the reply is lost
+Do not repeat the RESTORE
+0 of them are there, and nobody knows yet whether the next 9 are
+(UNKNOWN_STATUS_OF_TRANSACTION)
+1 unknown
+0 unknown
+replica 1	30	735	9	3
+replica 2	30	735	9	3
+-- repeated
+it can have succeeded nevertheless
+(CANNOT_RESTORE_TABLE)
+replica 1	30	735	9	3
+replica 2	30	735	9	3
+-- after a TRUNCATE
+RESTORED
+replica 1	30	735	9	3
+replica 2	30	735	9	3
+-- the reply is lost, and the RESTORE goes on: its own parts are no reason to refuse it
+RESTORED
+replica 1	30	735	9	3
+replica 2	30	735	9	3
+-- the request is lost, and the RESTORE sends its parts again
+RESTORED
+replica 1	30	735	9	3
+replica 2	30	735	9	3
+-- a lost reply when the table already had rows
+Do not repeat the RESTORE
+0 of them are there, and nobody knows yet whether the next 9 are
+The table can have other rows
+(UNKNOWN_STATUS_OF_TRANSACTION)
+1 unknown
+0 unknown
+replica 1	60	1470	18	3
+replica 2	60	1470	18	3
