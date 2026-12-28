@@ -112,7 +112,7 @@ The same is needed for an index in two cases: if the `DEFAULT`, `MATERIALIZED` o
 
 The `DEFAULT`, `MATERIALIZED` or `ALIAS` expression of a column in the sorting key can only be changed if the primary key contains the column too.
 
-A type change that leaves the stored bytes unchanged can still change a key expression. For example, changing the time zone of a `DateTime` changes the result of `toHour(time)`, and changing `UInt8` to `Bool` changes the result of `toString(flag)`. `MODIFY COLUMN` refuses such changes inside sorting, primary, partition and sampling key expressions. A direct change between `Date` and `UInt16` in the partition key is also refused because it can change partition IDs. To rebuild the keys, create a new table and use `INSERT ... SELECT`.
+A type change that leaves the stored bytes unchanged can still change a key expression. For example, changing the time zone of a `DateTime` changes the result of `toHour(time)`, and changing `UInt8` to `Bool` changes the result of `toString(flag)`. `MODIFY COLUMN` refuses such changes inside sorting, primary, partition and sampling key expressions. In the partition key, a change is also refused if it would change partition IDs, for example from `Date` to `UInt16` or from `LowCardinality(Date)` to `Date`. To rebuild the keys, create a new table and use `INSERT ... SELECT`.
 
 ### Change a TTL {#change-a-ttl}
 

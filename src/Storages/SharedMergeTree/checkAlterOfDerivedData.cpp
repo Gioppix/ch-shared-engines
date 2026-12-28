@@ -190,16 +190,15 @@ public:
 
     /// The order, the partition and the primary index of existing parts still reflect the old key expressions. A mutation, for example for
     /// another element of the same `Tuple`, does not help: it writes the parts again, but does not sort them.
-    void checkTypesOfKey(
-        const KeyDescription & key, std::string_view key_name, const ColumnsDescription & new_columns, bool is_partition_key = false) const
+    void checkTypesOfKey(const KeyDescription & key, std::string_view key_name, const ColumnsDescription & new_columns) const
     {
         if (!key.expression_list_ast)
             return;
 
         for (const auto & expression : key.expression_list_ast->children)
         {
-            const bool is_column = expression->as<ASTIdentifier>();
-            if (is_column && !is_partition_key)
+            /// The order of the values themselves stays the same.
+            if (expression->as<ASTIdentifier>())
                 continue;
 
             /// A key reads a stored column directly, even if it has a MATERIALIZED expression.
@@ -220,10 +219,6 @@ public:
                 const auto old_type = recursiveRemoveLowCardinality(old_column->type);
                 const auto new_type = recursiveRemoveLowCardinality(new_column->type);
                 if (old_type->getName() == new_type->getName() || onlyAddsEnumValues(old_type, new_type))
-                    continue;
-
-                /// Even for a bare column, MergeTreePartition::getID prints a Date as YYYYMMDD and a UInt16 as a day number.
-                if (is_column && isDate(old_column->type) == isDate(new_column->type))
                     continue;
 
                 throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
@@ -286,6 +281,24 @@ private:
     SetWithMemoryTracking<String> dropped;
     SetWithMemoryTracking<String> has_type_without_mutation;
 };
+
+/// `MergeTreePartition::getID` prints a `Date` and an `IPv4` in their own way, but only if the element of the key has exactly this type. So
+/// the same value gets another ID as `UInt16`, and also as `LowCardinality(Date)`, which `toDate` returns for a `LowCardinality(String)`. The
+/// old parts keep the ID in their names, and the table could not be loaded any more.
+void checkTypesOfPartitionKey(const KeyDescription & old_key, const KeyDescription & new_key)
+{
+    chassert(old_key.data_types.size() == new_key.data_types.size());
+    for (size_t i = 0; i < old_key.data_types.size(); ++i)
+    {
+        const auto & old_type = old_key.data_types[i];
+        const auto & new_type = new_key.data_types[i];
+        if (isDate(old_type) != isDate(new_type) || isIPv4(old_type) != isIPv4(new_type))
+            throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
+                "Cannot change the type of {} in the partition key from {} to {}, because the same values would get other partition IDs, and "
+                "existing parts would keep the old ones. Create a new table and use INSERT ... SELECT",
+                backQuote(old_key.column_names[i]), old_type->getName(), new_type->getName());
+    }
+}
 
 /// All columns on which the data of the projection depends. With `SELECT *` these are all columns of the table.
 ReadColumns getReadColumns(const ProjectionDescription & projection, const ColumnsDescription & columns)
@@ -379,7 +392,8 @@ void checkAlterOfDerivedData(
     }
 
     const auto & new_columns = new_metadata.getColumns();
-    changed.checkTypesOfKey(old_metadata.getPartitionKey(), "partition key", new_columns, /*is_partition_key=*/ true);
+    checkTypesOfPartitionKey(old_metadata.getPartitionKey(), new_metadata.getPartitionKey());
+    changed.checkTypesOfKey(old_metadata.getPartitionKey(), "partition key", new_columns);
     changed.checkTypesOfKey(old_metadata.getSortingKey(), "sorting key", new_columns);
     if (old_metadata.isPrimaryKeyDefined())
         changed.checkTypesOfKey(old_metadata.getPrimaryKey(), "primary key", new_columns);

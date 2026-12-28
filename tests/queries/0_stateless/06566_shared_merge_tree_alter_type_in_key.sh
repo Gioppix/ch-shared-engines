@@ -15,7 +15,8 @@ set -e
 
 function sql()
 {
-    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --select_sequential_consistency 1 --alter_sync 2 --mutations_sync 2 -q "$1" 2>&1
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --select_sequential_consistency 1 --alter_sync 2 --mutations_sync 2 \
+        --allow_suspicious_low_cardinality_types 1 -q "$1" 2>&1
 }
 
 # Arguments: name, columns after `k`, partition key, sorting key and optional clauses, values for row `number`, change of type, condition.
@@ -31,6 +32,9 @@ function check()
     else
         echo "$1: $(grep -oE '\([A-Z_]{8,}\)' <<< "$result" | tail -n 1)"
     fi
+    # Loading a part compares the partition ID in its name with the one of its value.
+    sql "DETACH TABLE $1"
+    sql "ATTACH TABLE $1"
     # Not earlier, because some changes have a mutation.
     sql "SYSTEM STOP MERGES $1"
     sql "INSERT INTO $1 (k, ${2%% *}) SELECT number, $5 FROM numbers(96)"
@@ -54,6 +58,9 @@ check beside_mutation "t Tuple(e Enum8('b' = 1, 'a' = 2), x UInt8)" "tuple()" "(
 
 echo "-- refused: another partition ID"
 check day "d Date" "d" "k" "toDate('2026-01-01') + number % 3" "d UInt16" "toUInt16(d) = toUInt16(toDate('2026-01-02'))"
+check day_low_cardinality "d LowCardinality(Date)" "d" "k" "toDate('2026-01-01') + number % 3" "d Date" "d = '2026-01-02'"
+check day_of_string "t Tuple(s LowCardinality(String), x UInt8)" "toDate(t.s)" "k" "(toString(toDate('2026-01-01') + number % 3), 1)" "t Tuple(s String, x UInt8)" "toDate(t.s) = '2026-01-02'"
+check address_of_string "t Tuple(s LowCardinality(String), x UInt8)" "toIPv4(t.s)" "k" "('10.0.0.' || toString(number % 3), 1)" "t Tuple(s String, x UInt8)" "toIPv4(t.s) = toIPv4('10.0.0.1')"
 
 echo "-- refused: a TTL depends on the column"
 check row_ttl "d DateTime('UTC')" "tuple()" "k TTL toDate(d) + INTERVAL 100 YEAR" "$hours" "d DateTime('Asia/Tokyo')" "toHour(d) = 5"

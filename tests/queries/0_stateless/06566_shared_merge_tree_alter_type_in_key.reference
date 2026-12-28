@@ -24,6 +24,12 @@ beside_mutation: (ALTER_OF_COLUMN_IS_FORBIDDEN)
 -- refused: another partition ID
 day: (ALTER_OF_COLUMN_IS_FORBIDDEN)
 64	64	3
+day_low_cardinality: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+64	64	3
+day_of_string: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+64	64	3
+address_of_string: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+64	64	3
 -- refused: a TTL depends on the column
 row_ttl: (ALTER_OF_COLUMN_IS_FORBIDDEN)
 8	8	1
