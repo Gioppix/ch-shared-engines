@@ -197,7 +197,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     const MergingParams & merging_params_,
     std::unique_ptr<MergeTreeSettings> settings_,
     const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info,
-    const String & create_query_)
+    const String & create_query_without_secrets_)
     : MergeTreeData(
         table_id_,
         metadata_,
@@ -208,7 +208,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         /*require_part_metadata=*/ true,
         mode)
     , zookeeper_info(zookeeper_info_)
-    , create_query(create_query_)
+    , create_query_without_secrets(create_query_without_secrets_)
     , writer(*this)
     , merger_mutator(*this)
 {
@@ -394,7 +394,7 @@ SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
     definition.columns = metadata_snapshot->getColumns().toString(/*include_comments=*/ true);
 
     definition.token_window = (*getSettings())[MergeTreeSetting::replicated_deduplication_window];
-    definition.create_query = create_query;
+    definition.create_query = create_query_without_secrets;
     definition.has_recovery = (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds] != 0;
     definition.write_table_object = [this, storage, has_recovery = definition.has_recovery](const TableObject & object)
     {

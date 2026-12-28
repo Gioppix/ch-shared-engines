@@ -426,7 +426,7 @@ void SharedMergeTreeRecovery::writeBase(const Joined & current)
     const auto beginning = chain->beginning;
     const auto base = writeRecoveryBase(
         objects, std::move(*chain), read.recovery, (*storage.getSettings())[MergeTreeSetting::replicated_deduplication_window],
-        storage.create_query);
+        storage.create_query_without_secrets);
     if (!base)
     {
         LOG_DEBUG(log, "No new state is written, because another replica has just replaced {}", beginning);

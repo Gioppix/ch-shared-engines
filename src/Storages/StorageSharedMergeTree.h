@@ -63,7 +63,7 @@ public:
         const MergingParams & merging_params_,
         std::unique_ptr<MergeTreeSettings> settings_,
         const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info,
-        const String & create_query_);
+        const String & create_query_without_secrets_);
 
     ~StorageSharedMergeTree() override;
 
@@ -558,9 +558,9 @@ private:
     bool persistsTTLMergeTimes(const MergeTreeSettings &) const override { return true; }
 
     const TableZnodeInfo zookeeper_info;
-    /// The definition with which the table was created or loaded, without secrets. Later changes of the settings or of the name are not in
-    /// it. Only for `SharedMergeTree::TableState::definition`.
-    const String create_query;
+    /// The definition with which the table was created or loaded. Later changes of the settings or of the name are not in it. Only for
+    /// `SharedMergeTree::TableState::definition`.
+    const String create_query_without_secrets;
     MergeTreeDataWriter writer;
     MergeTreeDataMergerMutator merger_mutator;
 
