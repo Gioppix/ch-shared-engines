@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Decides each class by the rules in workloads.json.
+
+  report.py --first results/1 results/2 results/3 results/4 results/5 [--second results/6 ... results/10]
+
+One directory for each session, as written by run.py. A rehearsal, another version of workloads.json or a wrong number of sessions is refused.
+"""
+import argparse
+import collections
+import hashlib
+import json
+import math
+from pathlib import Path
+import statistics
+import sys
+
+HERE = Path(__file__).resolve().parent
+# Quantiles of the t distribution for 97.5 %, by degrees of freedom.
+T = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160,
+     14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093}
+# Classes whose items are percentiles. All others have one value for each item.
+PERCENTILES = {"lookup_hot": ("p50", "p99"), "small_insert": ("p50", "p99"), "insert_visible": ("p50", "p95"), "read_while_inserting": ("p50", "p95"),
+               "clickbench_clients": ("value", "p95")}
+
+
+class Refused(Exception):
+    pass
+
+
+def interval(values):
+    """(mean, low, high) of logarithms as ratios. One value for each session."""
+    mean = statistics.fmean(values)
+    if len(values) < 2:
+        return math.exp(mean), 0.0, math.inf
+    half = T[len(values) - 1] * statistics.stdev(values) / math.sqrt(len(values))
+    return math.exp(mean), math.exp(mean - half), math.exp(mean + half)
+
+
+def different_answers(records):
+    """The queries of `answers` with another result on the two sides, or with none."""
+    result = []
+    for record in records:
+        if record.get("class") == "answers":
+            ours, cloud = (record["results"][side][0] for side in ("ours", "cloud"))
+            if ours.get("invalid") or cloud.get("invalid"):
+                result.append(record["item"] + " (failed)")
+            elif ours["hash"] != cloud["hash"] and (ours.get("whole") is None or ours["whole"] != cloud.get("whole")):
+                result.append(record["item"] + (" (the whole result could not be compared)" if ours.get("whole_failed") or cloud.get("whole_failed") else ""))
+    return result
+
+
+def read_session(folder, sha, rehearsal):
+    """{class: {item: ratio, "failed by ours", "failed by cloud" or "failed by both"}}, the facts and the answers that differ."""
+    records = [json.loads(line) for line in (folder / "results.jsonl").read_text().splitlines()]
+    for record in records:
+        if record["workloads_sha256"] != sha:
+            raise Refused(f"{folder} was measured with another version of workloads.json")
+        if record["rehearsal"] and not rehearsal:
+            raise Refused(f"{folder} is a rehearsal")
+    values = collections.defaultdict(lambda: collections.defaultdict(list))
+    failed = collections.defaultdict(set)
+    runs = collections.Counter()
+    for record in records:
+        if "unit" not in record or record["class"] in ("prepare", "noise", "answers", "parts after the reads", "way to the server"):
+            continue
+        for side, results in record["results"].items():
+            for result in results:
+                for name in PERCENTILES.get(record["class"], ("value",)):
+                    item = record["item"] if name == "value" else f"{record['item']}, {name}"
+                    invalid = result.get("invalid")
+                    runs[record["class"], item, "invalid" if invalid else "valid"] += 1
+                    if invalid and invalid.startswith("failed"):
+                        failed[record["class"], item].add(side)
+                    elif not invalid:
+                        values[record["class"], item][side].append(result[name])
+    ratios = collections.defaultdict(dict)
+    for key in values.keys() | failed.keys():
+        name, item = key
+        if failed[key]:
+            ratios[name][item] = "failed by both" if len(failed[key]) == 2 else f"failed by {next(iter(failed[key]))}"
+            continue
+        if runs[(*key, "invalid")] > 0.2 * (runs[(*key, "invalid")] + runs[(*key, "valid")]):
+            raise Refused(f"{folder}: more than 20 % invalid runs of {name}, {item}, measure it again")
+        ratios[name][item] = statistics.median(values[key]["ours"]) / statistics.median(values[key]["cloud"])
+    facts = next(record["facts"] for record in records if "facts" in record)
+    return ratios, facts, different_answers(records) if any(record.get("class") == "answers" for record in records) else None
+
+
+def scores(sessions, name):
+    """The mean logarithm of the ratios of the class for each session, or why there is none."""
+    result = []
+    for ratios, _, _ in sessions:
+        items = ratios.get(name)
+        if not items:
+            return "not measured"
+        if "failed by ours" in items.values():
+            return "lost: " + next(item for item, ratio in items.items() if ratio == "failed by ours") + " fails on our side only"
+        numbers = [math.log(ratio) for ratio in items.values() if not isinstance(ratio, str)]
+        if not numbers:
+            return "not measured"
+        result.append(statistics.fmean(numbers))
+    return result
+
+
+def first_verdict(values, rule):
+    ratio, low, high = interval(values)
+    if ratio <= rule["met"]["point_estimate_at_most"] and high <= rule["met"]["upper_end_of_interval_at_most"]:
+        return "met"
+    return "lost" if low > 1 else "undecided"
+
+
+def decide(first, second, name, rule):
+    """(verdict, text)"""
+    one = scores(first, name)
+    if isinstance(one, str):
+        return ("lost" if one.startswith("lost") else "not measured"), one
+    text = "{:.3f} ({:.3f} to {:.3f})".format(*interval(one))
+    verdict = first_verdict(one, rule)
+    if not second or verdict == "lost":
+        return verdict, text
+    two = scores(second, name)
+    if isinstance(two, str):
+        return ("lost" if two.startswith("lost") else "not measured"), f"{text}, second series: {two}"
+    both = interval(one + two)
+    text += ", second series {:.3f} ({:.3f} to {:.3f})".format(*interval(two)) + ", both {:.3f} ({:.3f} to {:.3f})".format(*both)
+    if both[1] > 1:
+        return "lost", text
+    return ("met" if first_verdict(two, rule) == "met" and both[0] <= 1 else "not shown"), text
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--first", type=Path, nargs="+", required=True)
+    parser.add_argument("--second", type=Path, nargs="+", default=[])
+    parser.add_argument("--rehearsal", action="store_true", help="show the numbers of a rehearsal, without a decision")
+    args = parser.parse_args()
+    text = (HERE / "workloads.json").read_bytes()
+    workloads, sha = json.loads(text), hashlib.sha256(text).hexdigest()
+    rule, count = workloads["decision"], workloads["sessions"]["final_claim"]["count"]
+    claim = not args.rehearsal and len(args.first) == count and len(args.second) in (0, count)
+    if not claim and not args.rehearsal and len(args.first) != workloads["sessions"]["first"]["count"]:
+        raise Refused(f"a series has {count} sessions")
+    first, second = ([read_session(folder, sha, args.rehearsal) for folder in folders] for folders in (args.first, args.second))
+    if not claim:
+        print("NO DECISION: " + ("a rehearsal" if args.rehearsal else "the first small session") + ". The numbers only show that the scripts work.\n")
+    print("| Class | Ours / Cloud, 95 % interval | Verdict |\n|---|---|---|")
+    verdicts = {}
+    for item in workloads["classes"]:
+        verdicts[item["id"]], shown = decide(first, second, item["id"], rule)
+        print(f"| {item['id']} | {shown} | {verdicts[item['id']] if claim else '-'} |")
+    print("\nItems on which we are slower (geometric mean over the sessions):\n")
+    for item in workloads["classes"]:
+        found = collections.defaultdict(list)
+        for ratios, _, _ in first + second:
+            for name, ratio in ratios.get(item["id"], {}).items():
+                found[name].append(ratio)
+        for name, ratios in sorted(found.items()):
+            words = sorted({ratio for ratio in ratios if isinstance(ratio, str)})
+            if words:
+                print(f"- {item['id']}, {name}: {', '.join(words)}")
+            elif (ratio := math.exp(statistics.fmean(map(math.log, ratios)))) > 1:
+                print(f"- {item['id']}, {name}: {ratio:.2f}" + (" **above the limit for a single item**" if ratio > rule["single_item_at_most"] else ""))
+    for folder, (ratios, _, answers) in zip([*args.first, *args.second], first + second):
+        print(f"\nAnswers of the 43 queries, {folder.name}: " + ("not compared" if answers is None else "all equal" if not answers else
+              f"**{', '.join(answers)} differ**, also without the LIMIT."))
+        for name in sorted(name for name in ratios if ", " in name):
+            numbers = [math.log(ratio) for ratio in ratios[name].values() if not isinstance(ratio, str)]
+            print(f"Does not count: {name}: " + (f"{math.exp(statistics.fmean(numbers)):.3f} over {len(numbers)} queries" if numbers else "failed"))
+    control = [ratios.get("control", {}) for ratios, _, _ in first + second]
+    cores = [math.log(ratio) for items in control for name, ratio in items.items() if name != "one core" and not isinstance(ratio, str)]
+    one = [math.log(items["one core"]) for items in control if not isinstance(items.get("one core", ""), str)]
+    print("\nCPU, ours / Cloud: " + (f"all cores {math.exp(statistics.fmean(cores)):.3f}" if cores else "all cores not measured")
+          + (f", one core {math.exp(statistics.fmean(one)):.3f}" if one else ", one core not measured"))
+    print("Versions: " + "; ".join(sorted({json.dumps({side: fact["version"] for side, fact in facts.items()}) for _, facts, _ in first + second})))
+    if claim:
+        good = [name for name, verdict in verdicts.items() if verdict == "met"]
+        rest = {name: verdict for name, verdict in verdicts.items() if verdict != "met"}
+        print(f"\nAt least as fast as Cloud in {len(good)} of {len(verdicts)} classes" + (f". Not: {', '.join(f'{name} ({verdict})' for name, verdict in rest.items())}" if rest else ", in all of them") + ".")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Refused as error:
+        sys.exit(f"refused: {error}")

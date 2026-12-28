@@ -290,7 +290,7 @@ std::optional<std::pair<UInt64, String>> MergeTreeSelectProcessor::getPrewhereCo
             if (VirtualColumnUtils::isDeterministic(output))
             {
                 result.emplace(
-                    queryConditionCacheHash(output->getHash(), reader_settings.query_condition_cache_settings_salt),
+                    queryConditionCacheHash(output->getHash(), reader_settings.query_condition_cache_salt),
                     prewhere_info->prewhere_actions.getNames()[0]);
                 break;
             }
@@ -328,14 +328,14 @@ std::optional<std::pair<UInt64, String>> MergeTreeSelectProcessor::getPrewhereCo
                 /// `size_t` (not `UInt64`) so `boost::hash_combine` binds on platforms where
                 /// they differ (e.g. Apple, where `size_t` is `unsigned long` but `UInt64` is
                 /// `unsigned long long`).
-                size_t condition_hash = queryConditionCacheHash(condition->first, reader_settings.query_condition_cache_settings_salt);
+                size_t condition_hash = queryConditionCacheHash(condition->first, reader_settings.query_condition_cache_salt);
                 boost::hash_combine(condition_hash, *top_k_salt);
                 result.emplace(condition_hash, std::move(condition->second));
             }
             else if (condition)
             {
                 result.emplace(
-                    queryConditionCacheHash(condition->first, reader_settings.query_condition_cache_settings_salt),
+                    queryConditionCacheHash(condition->first, reader_settings.query_condition_cache_salt),
                     std::move(condition->second));
             }
             break;

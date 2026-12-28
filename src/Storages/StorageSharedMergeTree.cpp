@@ -732,6 +732,14 @@ DataTTLHashes StorageSharedMergeTree::getTTLHashes(const StorageInMemoryMetadata
     return ttl_hashes;
 }
 
+UInt64 StorageSharedMergeTree::getQueryConditionCacheSalt(const StorageInMemoryMetadata & metadata) const
+{
+    SipHash hash;
+    hash.update(query_condition_cache_nonce);
+    hash.update(metadata.getMetadataVersion());
+    return hash.get64();
+}
+
 bool StorageSharedMergeTree::hasBoundsOfCurrentTTL(
     const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata, DataTTLKind kind) const
 {
@@ -1295,11 +1303,6 @@ std::expected<void, PreformattedMessage> StorageSharedMergeTree::supportsLightwe
 QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &, ContextPtr)
 {
     throwNotImplemented("lightweight updates");
-}
-
-void StorageSharedMergeTree::backupData(BackupEntriesCollector &, const String &, const std::optional<ASTs> &)
-{
-    throwNotImplemented("BACKUP");
 }
 
 void StorageSharedMergeTree::restoreDataFromBackup(RestorerFromBackup &, const String &, const std::optional<ASTs> &)

@@ -10,7 +10,7 @@ The replicas of a `SharedMergeTree` table share one copy of the data. The data i
 There is one engine for each engine of the `MergeTree` family: `SharedMergeTree`, `SharedReplacingMergeTree`, `SharedSummingMergeTree`, `SharedAggregatingMergeTree`, `SharedCollapsingMergeTree`, `SharedVersionedCollapsingMergeTree`, `SharedCoalescingMergeTree` and `SharedGraphiteMergeTree`.
 
 <Note>
-The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: the lightweight `UPDATE`, mutations and every `ALTER` of the structure in a `Replicated` database, `FREEZE` and `FETCH` of partitions, `MOVE` of a partition to a disk or a volume, `CREATE TABLE ... CLONE AS`, `OPTIMIZE ... DRY RUN`, `BACKUP` and `RESTORE`.
+The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: the lightweight `UPDATE`, mutations and every `ALTER` of the structure in a `Replicated` database, `FREEZE` and `FETCH` of partitions, `MOVE` of a partition to a disk or a volume, `CREATE TABLE ... CLONE AS`, `OPTIMIZE ... DRY RUN`, and `RESTORE` into a table of this family.
 </Note>
 
 ## Create a table {#create-a-table}
@@ -56,6 +56,8 @@ SYSTEM RESTORE REPLICA events;
 ```
 
 No data is copied. If the table is readonly for another reason, the statement fails and says why.
+
+If a table could not be opened because of an error, for example because the object storage refused the access, it tries again by itself. The pause between two attempts grows up to 15 minutes, and `zookeeper_exception` in `system.replicas` has the error and the time of the next attempt. To try at once after the cause is corrected, use `DETACH TABLE` and `ATTACH TABLE`.
 
 ## Detach and attach partitions {#detach-and-attach-partitions}
 
@@ -131,11 +133,11 @@ ALTER TABLE events ATTACH PARTITION 202612 FROM events_old;
 ALTER TABLE events REPLACE PARTITION 202612 FROM events_old;
 ```
 
-`ATTACH PARTITION ... FROM` adds a copy of the partition, `REPLACE PARTITION` also removes what was in the partition before. All rows appear, and the old ones go, at the same moment. Both statements copy the source as it was at one moment while they are running. Rows that come into the source at the same time can be missing in the copy, but the source keeps them. `REPLACE PARTITION` removes everything that is in the partition of the target when it is committed. So do not write into this partition of the target, and do not move rows from the source to it, while a `REPLACE PARTITION` is running. Both tables need the same structure, partition key, sorting key and TTL. A copied part keeps the times at which its rows expire, so with another TTL the table would delete rows too early. A partition can have at most 1,000 parts. If it has more, merge them first with `OPTIMIZE TABLE ... PARTITION`.
+`ATTACH PARTITION ... FROM` adds a copy of the partition, `REPLACE PARTITION` also removes what was in the partition before. All rows appear, and the old ones go, at the same moment. Both statements copy the source as it was at one moment while they are running. Rows that come into the source at the same time can be missing in the copy, but the source keeps them. `REPLACE PARTITION` removes everything that is in the partition of the target when it is committed. So do not write into this partition of the target, and do not move rows from the source to it, while a `REPLACE PARTITION` is running. Both tables need the same structure, partition key, sorting key and TTL. The types of the columns must have the same names, so `DateTime('UTC')` and `DateTime('Asia/Tokyo')` are different: `toHour(time)` in a key gives another value for each. `MODIFY COLUMN` changes the time zone of a column that no key uses. A copied part keeps the times at which its rows expire, so with another TTL the table would delete rows too early. A partition can have at most 1,000 parts. If it has more, merge them first with `OPTIMIZE TABLE ... PARTITION`.
 
 If `ATTACH PARTITION ... FROM` ends with `UNKNOWN_STATUS_OF_TRANSACTION`, the rows can be in the table already, and to repeat the statement would add them again. On the server that ran the statement, wait until `unresolved_attempts` in `system.shared_merge_tree_epochs` is 0 for this table, and then look at the partition. The other servers show `NULL` there. `REPLACE PARTITION` can be repeated at once.
 
-Only parts that have every `ALTER` of the source behind them are copied or moved. While the mutation of an `ALTER` is not done, these statements end with an error. After `KILL MUTATION`, run `OPTIMIZE TABLE ... PARTITION ... FINAL` first. If a part is older than a column and the two tables have different defaults for it, run `MATERIALIZE COLUMN` in the source first.
+Only parts that have every `ALTER` of the source behind them are copied or moved. While the mutation of an `ALTER` is not done, these statements end with an error. After `KILL MUTATION`, run `OPTIMIZE TABLE ... PARTITION ... FINAL` first. If a part is older than a column and the two tables have different defaults for it, run `MATERIALIZE COLUMN` in the source first. If an index or a projection uses an `ALIAS` column, both tables need the same definition of this column.
 
 The source can be a table of any engine of the `MergeTree` family. The other direction does not work: a table of another engine cannot take partitions from a `SharedMergeTree` table, so use `INSERT ... SELECT` for that.
 
@@ -166,6 +168,21 @@ ALTER TABLE events MODIFY SETTING materialize_projections_on_merge = 1;
 ALTER TABLE events ATTACH PARTITION 202612 FROM events_old;
 OPTIMIZE TABLE events PARTITION 202612 FINAL;
 ```
+
+## Back up a table {#back-up-a-table}
+
+```sql
+BACKUP TABLE events TO S3('https://my-bucket.s3.amazonaws.com/backups/events', '...', '...');
+```
+
+[`BACKUP`](/concepts/features/backup-restore/overview) works as for other engines, and the backup has the same format. So it can also be restored into a `MergeTree` table. With `ON CLUSTER`, one replica writes the data.
+
+- **A `BACKUP` waits for mutations.** A backup does not contain them, so after a `RESTORE` the rows of a `DELETE` that is still running would be back. If the mutation is not done after `shared_merge_tree_backup_mutations_timeout` (a setting of the table, 10 minutes by default), the `BACKUP` fails with its name. So a table has no new backup while such a mutation runs, and with `BACKUP DATABASE` one table makes the whole statement fail.
+- If the table is altered at the same moment, the `BACKUP` can fail with `INCONSISTENT_METADATA_FOR_BACKUP`. Repeat it.
+- During the `BACKUP`, inserts and merges go on. The objects of merged parts stay until they are copied.
+- After a `MODIFY TTL` with `materialize_ttl_after_modify = 0`, run `ALTER TABLE ... MATERIALIZE TTL` before a `BACKUP` that you want to restore into a table of another engine. Otherwise that table can delete rows by the old TTL.
+- If a `BACKUP` names several replicas of one table, it has to name the same partitions for each of them.
+- The backup does not contain detached parts.
 
 ## How long removed data stays {#how-long-removed-data-stays}
 

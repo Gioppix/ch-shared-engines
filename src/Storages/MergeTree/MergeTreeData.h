@@ -1656,6 +1656,10 @@ public:
     /// they have to wait: for example, the mutation can move the time at which a row expires.
     virtual bool isTTLHeldBack(const MergeTreePartInfo & /*info*/, const StorageInMemoryMetadata & /*metadata*/) const { return false; }
 
+    /// Goes into the key of every entry of the query condition cache. An `ALTER` can change the values of a part without a new part: for
+    /// example, another default for a column that the part does not have.
+    virtual UInt64 getQueryConditionCacheSalt(const StorageInMemoryMetadata & /*metadata*/) const { return 0; }
+
     /// Whether nothing that was calculated from other values of a column ever answers for it: projections, indexes, the numbers of default
     /// values and the bounds of TTLs. So each merge and mutation calculates all of them again that depend on a column that it writes.
     virtual bool keepsDerivedDataExact() const { return false; }
