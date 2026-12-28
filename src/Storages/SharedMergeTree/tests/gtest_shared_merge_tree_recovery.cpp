@@ -153,6 +153,12 @@ protected:
     const String attempt = String(32, '2');
     const String last = String(32, '3');
 
+    void SetUp() override
+    {
+        SharedMergeTreeRecoveryObjectsTest::SetUp();
+        getIOThreadPool().initializeWithDefaultSettingsIfNotInitialized();
+    }
+
     SharedMergeTreeRecoveryObjects objects(const String & incarnation) const
     {
         return {storage, directory->path() + "/recovery/" + incarnation + "/", ReadSettings{}, WriteSettings{}};
