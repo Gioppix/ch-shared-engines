@@ -138,12 +138,12 @@ class RecordTest(unittest.TestCase):
             read_log(encode(CREATE.replace("-f0", "-f1")), 0)
 
     def test_first_entry_of_a_recovery(self):
-        # Its id is the one of the last entry of the lost log, here an insert.
         first = f"first-{1:010d}-{0:020d}-{INC}"
-        entry = CREATE.replace("type: create", "type: recovered").replace("-f0", "-i5").replace("version: 0", "version: 3")
+        entry = CREATE.replace("type: create", "type: recovered").replace("version: 0", "version: 3")
         read_log(encode(entry + f"first: {first}\n"), 0)
         for data, sequence in (
             (entry, 0),
+            (entry.replace("-f0", "-i5") + f"first: {first}\n", 0),
             (CREATE + f"first: {first}\n", 0),
             (entry + f"first: {first.replace('first', 'base')}\n", 0),
             (entry + f"first: {first.replace('-0000000001-', '-0000000002-')}\n", 0),

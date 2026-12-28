@@ -691,6 +691,7 @@ TEST(SharedMergeTreeRecoveryState, FirstStateOfARecovery)
     log.insert(epoch_a, 3, "all_2_2_0");
     auto state = withSegment(log.fold());
     state.position = 0;
+    state.id = creator + "-f0";
     state.definition = "CREATE TABLE t (k UInt64) COMMENT 'a\nb'";
     state.created = 1234;
     state.replica = "r9";
@@ -711,6 +712,10 @@ TEST(SharedMergeTreeRecoveryState, FirstStateOfARecovery)
     check_state([](TableState & wrong) { wrong.replica.reset(); });
     check_state([](TableState & wrong) { wrong.position = 1; });
     check_state([](TableState & wrong) { wrong.generation = 2; });
+    /// The author has to be an epoch that never writes again.
+    check_state([](TableState & wrong) { wrong.id = creator + "-i0"; });
+    check_state([](TableState & wrong) { wrong.id = epoch_a + "-f0"; });
+    check_state([](TableState & wrong) { wrong.id = root_b + "-f0"; });
 
     LogEntry entry;
     entry.type = "recovered";
@@ -736,6 +741,7 @@ TEST(SharedMergeTreeRecoveryState, FirstStateOfARecovery)
     check_entry([](LogEntry & wrong) { wrong.first.reset(); });
     check_entry([](LogEntry & wrong) { wrong.type = "create"; });
     check_entry([](LogEntry & wrong) { wrong.metadata.reset(); });
+    check_entry([](LogEntry & wrong) { wrong.id = creator + "-i0"; });
     check_entry([](LogEntry & wrong) { wrong.resolved[0] = 1; });
     check_entry([&](LogEntry & wrong) { wrong.first = StateName{.is_first = false, .generation = 1, .position = 0, .id = root_b}.toString(); });
     check_entry([&](LogEntry & wrong) { wrong.first = StateName{.is_first = true, .generation = 2, .position = 0, .id = root_b}.toString(); });

@@ -50,6 +50,11 @@ void checkState(const TableState & state)
     {
         require(state.generation == 1 && state.position == 0, "replica");
         checkName(*state.replica);
+        const auto id = AttemptID::parse(state.id);
+        require(id.isFence() && std::ranges::any_of(state.epochs, [&](const auto & epoch)
+        {
+            return epoch.epoch == id.epoch && epoch.state == "closed";
+        }), "author");
     }
 
     std::string_view previous;

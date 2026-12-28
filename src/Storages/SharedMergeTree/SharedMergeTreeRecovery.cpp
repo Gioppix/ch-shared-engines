@@ -53,9 +53,10 @@ namespace
 constexpr size_t max_bytes_in_delta = 8 * 1024 * 1024;
 /// The operator waits as many periods before a recovery, see "Operator procedure" in `RECOVERY.md`.
 constexpr UInt64 periods_between_looks = 10;
-/// The time that the operator waits before a recovery. It does not depend on the period of a table, which is a local setting that nobody
-/// knows any more when Keeper and all servers are lost.
-constexpr UInt64 max_ms_between_looks = 300'000;
+/// An operator waits for five minutes before a recovery, whatever the period of the table is: it is a local setting, and nobody knows it any
+/// more when Keeper and all servers are lost. One minute is left for the object that shows that the old side is alive, which can be older
+/// than the last look.
+constexpr UInt64 max_ms_between_looks = 240'000;
 /// A recovery reads the newest state and all deltas after it. So there is a new state after this number of deltas, or after as many entries
 /// as a tenth of the parts, but not after a few entries of a small table.
 constexpr size_t max_deltas_after_base = 1000;

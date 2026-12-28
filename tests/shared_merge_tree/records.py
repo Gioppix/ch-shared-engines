@@ -394,6 +394,8 @@ def read_state(data):
     if "created" in fields:
         number(fields["created"], 63)
         require((fields["generation"], fields["position"]) == ("1", "0"), "created is only in the first state")
+        (author,) = match(rf"({HEX})-f0", fields["id"])
+        require(any(epoch[:2] == [author, "closed"] for epoch in map(list, fields["epoch"])), "the author is not closed")
     return fields
 
 
@@ -573,7 +575,7 @@ def read_log(data, sequence):
     kind = fields["type"]
     require(kind in LOG_KEYS and fields.keys() - common.keys() <= LOG_KEYS[kind], f"invalid log entry {kind}")
     require((sequence == 0) == (kind in {"create", "recovered"}), f"unexpected {kind} at {sequence}")
-    if kind == "create":
+    if kind in {"create", "recovered"}:
         require(fields["id"] == fields["epoch"] + "-f0", "invalid creation fence")
     if kind in {"create", "recovered", "alter"}:
         require(LOG_KEYS["create"] <= fields.keys(), f"missing schema in {kind}")
@@ -611,9 +613,6 @@ def read_log(data, sequence):
     require(fields["id"].startswith(fields["epoch"] + "-"), "wrong epoch in log id")
     if kind in {"insert", "attach", "merge", "mutate"}:
         require(unused_uid or fields["id"] == fields["add"][0].uid, "log id differs from added uid")
-    elif kind == "recovered":
-        # The id of the last entry of the lost log.
-        match(rf"{HEX}-[iumcf]{NUMBER}", fields["id"])
     else:
         match(FENCE, fields["id"])
     number(fields["id"][34:])

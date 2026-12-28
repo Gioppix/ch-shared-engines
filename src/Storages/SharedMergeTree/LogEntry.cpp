@@ -213,8 +213,7 @@ void checkEntry(const LogEntry & entry)
     }
     else
     {
-        /// `recovered` has the id of the last entry of the lost log.
-        require(id.isFence() || type == "recovered", "fence id");
+        require(id.isFence(), "fence id");
         require(entry.added.empty() || type == "update" || type == "replace" || type == "move in", "add");
     }
     if (type == "update")
