@@ -2,6 +2,7 @@
 
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeEnum.h>
+#include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/IDataType.h>
 #include <Parsers/ASTIdentifier.h>
@@ -17,7 +18,6 @@
 #include <Common/quoteString.h>
 
 #include <algorithm>
-
 
 namespace DB
 {
@@ -188,11 +188,12 @@ public:
     /// The bytes of the values stay the same, but functions can give other results for them, such as `toHour` with another time zone.
     bool hasTypeWithoutMutation(const String & name) const { return has_type_without_mutation.contains(name); }
 
-    /// The order, the partition and the primary index of existing parts still reflect the old key expressions.
+    /// The order, the partition and the primary index of existing parts still reflect the old key expressions. A mutation, for example for
+    /// another element of the same `Tuple`, does not help: it writes the parts again, but does not sort them.
     void checkTypesOfKey(
         const KeyDescription & key, std::string_view key_name, const ColumnsDescription & new_columns, bool is_partition_key = false) const
     {
-        if (has_type_without_mutation.empty() || !key.expression_list_ast)
+        if (!key.expression_list_ast)
             return;
 
         for (const auto & expression : key.expression_list_ast->children)
@@ -207,13 +208,18 @@ public:
             for (const auto & name : names)
             {
                 const auto old_column = old_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::AllPhysical, name);
-                if (!old_column || !hasTypeWithoutMutation(old_column->getNameInStorage()))
+                if (!old_column)
                     continue;
 
                 /// The type of a sibling subcolumn can change independently.
                 const auto new_column = new_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::AllPhysical, name);
-                if (!new_column || old_column->type->getName() == new_column->type->getName()
-                    || onlyAddsEnumValues(old_column->type, new_column->type))
+                if (!new_column)
+                    continue;
+
+                /// Functions give the same results with `LowCardinality` and without it.
+                const auto old_type = recursiveRemoveLowCardinality(old_column->type);
+                const auto new_type = recursiveRemoveLowCardinality(new_column->type);
+                if (old_type->getName() == new_type->getName() || onlyAddsEnumValues(old_type, new_type))
                     continue;
 
                 /// Even for a bare column, MergeTreePartition::getID prints a Date as YYYYMMDD and a UInt16 as a day number.

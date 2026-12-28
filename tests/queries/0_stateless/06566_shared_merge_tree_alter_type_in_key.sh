@@ -24,7 +24,6 @@ function check()
 {
     sql "CREATE TABLE $1 (k UInt64, $2) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/$1', '1') PARTITION BY $3 ORDER BY $4
         SETTINGS storage_policy = 's3_cache', index_granularity = 2${8:-}"
-    sql "SYSTEM STOP MERGES $1"
     sql "INSERT INTO $1 (k, ${2%% *}) SELECT number, $5 FROM numbers(96)"
     local result
     if result=$(sql "ALTER TABLE $1 MODIFY COLUMN $6"); then
@@ -32,6 +31,8 @@ function check()
     else
         echo "$1: $(grep -oE '\([A-Z_]{8,}\)' <<< "$result" | tail -n 1)"
     fi
+    # Not earlier, because some changes have a mutation.
+    sql "SYSTEM STOP MERGES $1"
     sql "INSERT INTO $1 (k, ${2%% *}) SELECT number, $5 FROM numbers(96)"
     sql "SELECT (SELECT count() FROM $1 WHERE $7), countIf($7), uniqExact(_partition_id) FROM $1"
 }
@@ -49,6 +50,7 @@ check bool "b UInt8" "tuple()" "(toString(b), k)" "number % 2" "b Bool" "toStrin
 check array "c Array(UInt8)" "tuple()" "(toString(c[1]), k)" "[number % 2]" "c Array(Bool)" "toString(c[1]) = '1'"
 check enum_name "e Enum8('a' = 1, 'b' = 2)" "tuple()" "(toString(e), k)" "1 + number % 2" "e Enum8('x' = 1, 'b' = 2)" "toString(e) = 'b'"
 check enum_number "e Enum8('a' = 1, 'b' = 2)" "tuple()" "(toString(e), k)" "1 + number % 2" "e Int8" "toString(e) = 'b'"
+check beside_mutation "t Tuple(e Enum8('b' = 1, 'a' = 2), x UInt8)" "tuple()" "(toString(t.e), k)" "(1 + number % 2, 1)" "t Tuple(e Int8, x UInt16)" "toString(t.e) = 'b'"
 
 echo "-- refused: another partition ID"
 check day "d Date" "d" "k" "toDate('2026-01-01') + number % 3" "d UInt16" "toUInt16(d) = toUInt16(toDate('2026-01-02'))"
@@ -63,4 +65,5 @@ check zone_column_partition "d DateTime('UTC')" "d" "k" "toDateTime('2026-01-01 
 check enum "e Enum8('a' = 1, 'b' = 2)" "e" "(e, k)" "1 + number % 2" "e Enum8('a' = 1, 'b' = 2, 'c' = 3)" "e = 'b'"
 check enum_in_expression "e Enum8('a' = 1, 'b' = 2)" "toString(e)" "(toString(e), k)" "1 + number % 2" "e Enum8('a' = 1, 'b' = 2, 'c' = 3)" "toString(e) = 'b'"
 check other_part_of_tuple "t Tuple(d DateTime('UTC'), x DateTime('UTC'))" "tuple()" "(toHour(t.d), k)" "($hours, 0)" "t Tuple(d DateTime('UTC'), x DateTime('Asia/Tokyo'))" "toHour(t.d) = 5"
+check low_cardinality "t Tuple(s LowCardinality(String), x UInt8)" "tuple()" "(upper(t.s), k)" "(toString(number % 2), 1)" "t Tuple(s String, x UInt16)" "upper(t.s) = '1'"
 check materialized "d DateTime('UTC'), h UInt8 MATERIALIZED toHour(d)" "tuple()" "(h, k)" "$hours" "d DateTime('Asia/Tokyo')" "h = 5"
