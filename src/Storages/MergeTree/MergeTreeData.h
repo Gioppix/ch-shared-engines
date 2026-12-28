@@ -1644,13 +1644,21 @@ public:
     /// Whether the parts store the times of the last TTL merges, see the setting `persist_ttl_merge_times`.
     virtual bool persistsTTLMergeTimes(const MergeTreeSettings & settings) const;
 
-    /// Whether the bounds at which rows and values of the part expire were calculated with the TTLs in `metadata`. Otherwise nothing may be
-    /// deleted by them, and whoever applies a TTL calculates them again.
-    virtual bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & /*part*/, const StorageInMemoryMetadata & /*metadata*/) const { return true; }
+    /// Whether the bounds at which rows, or values of columns, of the part expire were calculated with the TTLs in `metadata`. Otherwise nothing
+    /// may be deleted by them, and whoever applies a TTL calculates them again.
+    virtual bool hasBoundsOfCurrentTTL(
+        const IMergeTreeDataPart & /*part*/, const StorageInMemoryMetadata & /*metadata*/, DataTTLKind /*kind*/) const
+    {
+        return true;
+    }
 
     /// Whether a mutation that a part with this name has not behind it gives another result if the TTLs of the table are applied first. Then
     /// they have to wait: for example, the mutation can move the time at which a row expires.
     virtual bool isTTLHeldBack(const MergeTreePartInfo & /*info*/, const StorageInMemoryMetadata & /*metadata*/) const { return false; }
+
+    /// Goes into the key of every entry of the query condition cache. An `ALTER` can change the values of a part without a new part: for
+    /// example, another default for a column that the part does not have.
+    virtual UInt64 getQueryConditionCacheSalt(const StorageInMemoryMetadata & /*metadata*/) const { return 0; }
 
     /// Whether nothing that was calculated from other values of a column ever answers for it: projections, indexes, the numbers of default
     /// values and the bounds of TTLs. So each merge and mutation calculates all of them again that depend on a column that it writes.

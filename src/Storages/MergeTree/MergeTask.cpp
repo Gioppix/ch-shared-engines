@@ -627,7 +627,7 @@ bool MergeTask::dropsAllRowsByTTL(const FutureMergedMutatedPart & future_part, c
         && (metadata.hasOnlyRowsTTL() || !metadata.hasProjections())
         && std::ranges::all_of(future_part.parts, [&](const auto & part)
             {
-                return isRowsTTLExpired(*part, time) && part->storage.hasBoundsOfCurrentTTL(*part, metadata)
+                return isRowsTTLExpired(*part, time) && part->storage.hasBoundsOfCurrentTTL(*part, metadata, DataTTLKind::Rows)
                     && !part->storage.isTTLHeldBack(part->info, metadata);
             });
 }
@@ -822,12 +822,16 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
             { return !part->isEmpty() && part->ttl_infos.table_ttl.min == 0; }))
         global_ctx->new_data_part->ttl_infos.table_ttl = {};
 
-    if (global_ctx->metadata_snapshot->hasAnyTTL()
-        && std::ranges::any_of(global_ctx->future_part->parts, [&](const auto & part)
-            { return !global_ctx->data->hasBoundsOfCurrentTTL(*part, *global_ctx->metadata_snapshot); }))
+    for (const auto kind : {DataTTLKind::Rows, DataTTLKind::Columns})
     {
-        LOG_INFO(ctx->log, "Some TTL values of the source parts belong to another TTL. Will calculate them forcefully during merge.");
-        global_ctx->new_data_part->ttl_infos.forgetBoundsOfDataTTLs();
+        if (!global_ctx->metadata_snapshot->hasAnyTTL()
+            || std::ranges::all_of(global_ctx->future_part->parts, [&](const auto & part)
+                { return global_ctx->data->hasBoundsOfCurrentTTL(*part, *global_ctx->metadata_snapshot, kind); }))
+            continue;
+
+        LOG_INFO(ctx->log, "Some {} TTL values of the source parts belong to another TTL. Will calculate them forcefully during merge.",
+            kind == DataTTLKind::Rows ? "rows" : "column");
+        global_ctx->new_data_part->ttl_infos.forgetBoundsOfDataTTLs(kind);
         ctx->need_remove_expired_values = true;
         ctx->force_ttl = true;
     }

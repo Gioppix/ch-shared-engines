@@ -1,0 +1,17 @@
+<clickhouse>
+    <remote_servers>
+        <both>
+            <shard>
+                <internal_replication>true</internal_replication>
+                <replica>
+                    <host>node1</host>
+                    <port>9000</port>
+                </replica>
+                <replica>
+                    <host>node2</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+        </both>
+    </remote_servers>
+</clickhouse>

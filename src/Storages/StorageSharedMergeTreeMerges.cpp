@@ -106,7 +106,8 @@ bool hasExpiredData(const IMergeTreeDataPart & part, const StorageMetadataPtr & 
     if (part.storage.isTTLHeldBack(part.info, *metadata_snapshot))
         return false;
     /// Without all bounds nobody knows.
-    if (!part.checkAllTTLCalculated(metadata_snapshot) || !part.storage.hasBoundsOfCurrentTTL(part, *metadata_snapshot))
+    if (!part.checkAllTTLCalculated(metadata_snapshot) || !part.storage.hasBoundsOfCurrentTTL(part, *metadata_snapshot, DataTTLKind::Rows)
+        || !part.storage.hasBoundsOfCurrentTTL(part, *metadata_snapshot, DataTTLKind::Columns))
         return true;
 
     const auto & bounds = part.ttl_infos;

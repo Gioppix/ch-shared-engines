@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Backups/IBackupCoordination.h>
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <IO/PackedFilesHead.h>
 #include <Storages/MergeTree/IReplicatedMergeTree.h>
@@ -18,6 +19,7 @@
 #include <base/scope_guard.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
+#include <Common/thread_local_rng.h>
 
 #include <atomic>
 #include <chrono>
@@ -33,6 +35,7 @@ namespace DB
 class SharedMergeTreeRecovery;
 
 class DiskObjectStorage;
+class IBackup;
 class SharedMergeTreeGarbageReader;
 using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
 struct ZooKeeperRetriesInfo;
@@ -103,12 +106,13 @@ public:
     /// `RENAME COLUMN`, the query would read defaults from it.
     StorageSnapshotPtr getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const override;
 
-    bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata) const override;
+    bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata, DataTTLKind kind) const override;
     bool isTTLHeldBack(const MergeTreePartInfo & info, const StorageInMemoryMetadata & metadata) const override;
+    UInt64 getQueryConditionCacheSalt(const StorageInMemoryMetadata & metadata) const override;
     bool keepsDerivedDataExact() const override { return true; }
 
-    /// `ttl hash` of a part that has bounds of the TTLs in `metadata`. Empty if there are none that delete or change something.
-    String getTTLHash(const StorageInMemoryMetadata & metadata) const;
+    /// Of a part that has bounds of the TTLs in `metadata`.
+    DataTTLHashes getTTLHashes(const StorageInMemoryMetadata & metadata) const;
 
     /// The parts share objects in the object storage, and a record in Keeper says who uses them. No file system limits the number of links.
     bool supportsCopyInsteadOfHardlinks() const override { return false; }
@@ -166,6 +170,7 @@ public:
 
     void truncate(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context, TableExclusiveLockHolder & table_lock) override;
 
+    void applyMetadataChangesToCreateQueryForBackup(const ASTPtr & create_query) const override;
     void backupData(BackupEntriesCollector & backup_entries_collector, const String & data_path_in_backup, const std::optional<ASTs> & partitions) override;
     void restoreDataFromBackup(RestorerFromBackup & restorer, const String & data_path_in_backup, const std::optional<ASTs> & partitions) override;
 
@@ -466,6 +471,18 @@ private:
     /// applies the log.
     [[nodiscard]] scope_guard registerMerge(SharedMergeTreeMergeTask & merge);
 
+    /// For the BACKUP that these replicas take part in: whether this one writes the data, for all `data_paths`. Throws if the
+    /// definitions in the backup may not fit the data.
+    bool isWriterOfBackup(const std::vector<IBackupCoordination::SharedMergeTreeReplica> & replicas, const Strings & data_paths) const;
+    /// The parts of one position of the log and their structure. Waits until no accepted mutation is missing in them, because a backup does
+    /// not contain mutations. Throws after a while, or at once if there is nothing to wait for.
+    std::pair<SharedMergeTreePartsUpdater::HeldParts, StorageMetadataPtr> holdCompleteParts(
+        const std::optional<NameSet> & partition_ids, const CheckCancelled & check_cancelled);
+    /// Whether the definition stays the same when this structure is put into it. Settings do not count.
+    bool hasStructure(const ASTPtr & create_query, const StorageInMemoryMetadata & metadata_snapshot) const;
+    /// Throws if the definition that the backup has stored is not the one of the parts.
+    void checkDefinitionInBackup(const BackupEntriesCollector & backup_entries_collector, const StorageInMemoryMetadata & metadata_snapshot) const;
+
     [[noreturn]] void throwNotImplemented(std::string_view what) const;
 
     void startBackgroundMovesIfNeeded() override { }
@@ -487,8 +504,13 @@ private:
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
+    /// `IDataType::equals` is true for types that store the same values, also if functions give other results for them: `DateTime` with another
+    /// time zone, or `Bool` and `UInt8`. So the names are compared, and of all stored columns: a key, an index, a projection, a TTL or the
+    /// default of another column can read each of them.
+    static void checkHasSameTypes(
+        const NamesAndTypesList & columns, const NamesAndTypesList & source_columns, const String & source_name, const String & command);
     /// The bounds of the TTL come with a copied part, and merges delete rows by them. The columns that a TTL reads have the same types
-    /// already, because the structure is compared. A copied part has the `ttl hash` of its source, and merges do not trust the bounds of a
+    /// already, see `checkHasSameTypes`. A copied part has the `ttl hash` of its source, and merges do not trust the bounds of a
     /// part with another one, so no row would be lost without this check. It stays until that is tested with copied parts.
     static void checkHasSameTTL(
         const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
@@ -522,6 +544,28 @@ private:
         const StorageMetadataPtr & metadata_snapshot, bool keep_calculated_files, CopiedParts & copies, const PartitionStatement & statement,
         const ContextPtr & query_context);
     void checkCanCopy(const DataPartsVector & parts, const String & command) const;
+    /// The parts that one RESTORE uploads.
+    class PartsOfRestore;
+    /// What the parts of a backup can keep in this table.
+    struct DefinitionInBackup
+    {
+        bool keep_level = false;
+        /// Skip indexes, projections and statistics.
+        bool keep_calculated_files = false;
+        /// Whether the backup and the table have the same `index_granularity`.
+        bool has_same_granularity = false;
+        /// Whether every column has the same type in both definitions. Then a part can have an older type that needed no mutation.
+        bool has_same_types = false;
+        /// Columns that the table calculates in another way than the one in the backup, with the reason. Each part needs values for them.
+        MapWithMemoryTracking<String, String> calculated_differently;
+    };
+    CopiedPart uploadPartFromBackup(
+        const SharedMergeTreeSession::JoinedPtr & joined, const IBackup & backup, const String & path_in_backup, const MergeTreePartInfo & info,
+        const StorageMetadataPtr & metadata_snapshot, const DefinitionInBackup & definition, const PartitionStatement & statement,
+        const ContextPtr & query_context);
+    /// Throws if the parts would not fit the table.
+    DefinitionInBackup checkDefinitionFromBackup(
+        const RestorerFromBackup & restorer, const String & data_path_in_backup, const StorageMetadataPtr & metadata_snapshot) const;
     /// One commit adds all of these parts and, with `replace`, removes all others of the partition. Keeps `copies` if it returns false.
     bool tryReplacePartition(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool replace, CopiedParts & copies,
@@ -575,10 +619,14 @@ private:
     MapWithMemoryTracking<String, MutationStatus> mutation_statuses;
     BackgroundSchedulePoolTaskHolder mutations_task;
 
-    /// The last result of `getTTLHash`.
-    mutable std::mutex ttl_hash_mutex;
-    mutable Int32 ttl_hash_version = -1;
-    mutable String ttl_hash;
+    /// If Keeper has lost an `ALTER`, the next one gets the same metadata version. The table has to be attached again before that, so a random
+    /// number of this object keeps the entries of the query condition cache apart.
+    const UInt64 query_condition_cache_nonce = thread_local_rng();
+
+    /// The last result of `getTTLHashes`.
+    mutable std::mutex ttl_hashes_mutex;
+    mutable Int32 ttl_hashes_version = -1;
+    mutable DataTTLHashes ttl_hashes;
 
     /// The last mutation of each partition that holds back the TTLs of one metadata version, by its block number. See `isTTLHeldBack`.
     mutable std::mutex ttl_holders_mutex;
