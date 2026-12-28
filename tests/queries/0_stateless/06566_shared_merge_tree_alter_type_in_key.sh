@@ -47,6 +47,8 @@ check zone_primary "d DateTime('UTC')" "tuple()" "(toHour(d), k) PRIMARY KEY toH
 check zone_sample "d DateTime('UTC')" "tuple()" "k SAMPLE BY toHour(d)" "$hours" "d DateTime('Asia/Tokyo')" "toHour(d) = 5" ", compatibility_allow_sampling_expression_not_in_primary_key = 1"
 check bool "b UInt8" "tuple()" "(toString(b), k)" "number % 2" "b Bool" "toString(b) = '1'"
 check array "c Array(UInt8)" "tuple()" "(toString(c[1]), k)" "[number % 2]" "c Array(Bool)" "toString(c[1]) = '1'"
+check enum_name "e Enum8('a' = 1, 'b' = 2)" "tuple()" "(toString(e), k)" "1 + number % 2" "e Enum8('x' = 1, 'b' = 2)" "toString(e) = 'b'"
+check enum_number "e Enum8('a' = 1, 'b' = 2)" "tuple()" "(toString(e), k)" "1 + number % 2" "e Int8" "toString(e) = 'b'"
 
 echo "-- refused: another partition ID"
 check day "d Date" "d" "k" "toDate('2026-01-01') + number % 3" "d UInt16" "toUInt16(d) = toUInt16(toDate('2026-01-02'))"
@@ -59,5 +61,6 @@ echo "-- possible: the key contains the column itself, or only another column de
 check zone_column "d DateTime('UTC')" "tuple()" "(d, k)" "$hours" "d DateTime('Asia/Tokyo')" "d = toDateTime('2026-01-01 05:00:00', 'UTC')"
 check zone_column_partition "d DateTime('UTC')" "d" "k" "toDateTime('2026-01-01 00:00:00', 'UTC') + number % 3" "d DateTime('Asia/Tokyo')" "d = toDateTime('2026-01-01 00:00:01', 'UTC')"
 check enum "e Enum8('a' = 1, 'b' = 2)" "e" "(e, k)" "1 + number % 2" "e Enum8('a' = 1, 'b' = 2, 'c' = 3)" "e = 'b'"
+check enum_in_expression "e Enum8('a' = 1, 'b' = 2)" "toString(e)" "(toString(e), k)" "1 + number % 2" "e Enum8('a' = 1, 'b' = 2, 'c' = 3)" "toString(e) = 'b'"
 check other_part_of_tuple "t Tuple(d DateTime('UTC'), x DateTime('UTC'))" "tuple()" "(toHour(t.d), k)" "($hours, 0)" "t Tuple(d DateTime('UTC'), x DateTime('Asia/Tokyo'))" "toHour(t.d) = 5"
 check materialized "d DateTime('UTC'), h UInt8 MATERIALIZED toHour(d)" "tuple()" "(h, k)" "$hours" "d DateTime('Asia/Tokyo')" "h = 5"

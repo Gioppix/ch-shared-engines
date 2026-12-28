@@ -1,5 +1,8 @@
 #include <Storages/SharedMergeTree/checkAlterOfDerivedData.h>
 
+#include <DataTypes/DataTypeArray.h>
+#include <DataTypes/DataTypeEnum.h>
+#include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/IDataType.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTIndexDeclaration.h>
@@ -117,6 +120,39 @@ void checkNames(const AlterCommands & commands)
     statistics.check("statistics of the column");
 }
 
+template <typename Type>
+bool keepsEnumValues(const IDataType & from, const IDataType & to)
+{
+    const auto * old_enum = typeid_cast<const Type *>(&from);
+    const auto * new_enum = typeid_cast<const Type *>(&to);
+    return old_enum && new_enum && std::ranges::all_of(old_enum->getValues(),
+        [&](const auto & value) { return std::ranges::contains(new_enum->getValues(), value); });
+}
+
+/// Then functions give the same results for the values that are stored. `EnumValues::containsAll` also allows another name for a number.
+bool onlyAddsEnumValues(DataTypePtr from, DataTypePtr to)
+{
+    while (true)
+    {
+        const auto * old_array = typeid_cast<const DataTypeArray *>(from.get());
+        const auto * new_array = typeid_cast<const DataTypeArray *>(to.get());
+        const auto * old_nullable = typeid_cast<const DataTypeNullable *>(from.get());
+        const auto * new_nullable = typeid_cast<const DataTypeNullable *>(to.get());
+        if (old_array && new_array)
+        {
+            from = old_array->getNestedType();
+            to = new_array->getNestedType();
+        }
+        else if (old_nullable && new_nullable)
+        {
+            from = old_nullable->getNestedType();
+            to = new_nullable->getNestedType();
+        }
+        else
+            return keepsEnumValues<DataTypeEnum8>(*from, *to) || keepsEnumValues<DataTypeEnum16>(*from, *to);
+    }
+}
+
 /// What happens to the columns of the new structure.
 class ChangedColumns
 {
@@ -174,7 +210,8 @@ public:
 
                 /// The type of a sibling subcolumn can change independently.
                 const auto new_column = new_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::AllPhysical, name);
-                if (!new_column || old_column->type->getName() == new_column->type->getName())
+                if (!new_column || old_column->type->getName() == new_column->type->getName()
+                    || onlyAddsEnumValues(old_column->type, new_column->type))
                     continue;
 
                 /// Even for a bare column, MergeTreePartition::getID prints a Date as YYYYMMDD and a UInt16 as a day number.

@@ -15,6 +15,10 @@ bool: (ALTER_OF_COLUMN_IS_FORBIDDEN)
 96	96	1
 array: (ALTER_OF_COLUMN_IS_FORBIDDEN)
 96	96	1
+enum_name: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+96	96	1
+enum_number: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+96	96	1
 -- refused: another partition ID
 day: (ALTER_OF_COLUMN_IS_FORBIDDEN)
 64	64	3
@@ -29,6 +33,8 @@ zone_column: ok
 zone_column_partition: ok
 64	64	3
 enum: ok
+96	96	2
+enum_in_expression: ok
 96	96	2
 other_part_of_tuple: ok
 8	8	1
