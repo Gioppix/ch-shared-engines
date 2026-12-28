@@ -17,6 +17,7 @@ import random
 import re
 import statistics
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -45,6 +46,22 @@ def download(source):
     if hashlib.sha256(text).hexdigest() != source["sha256"]:
         raise RuntimeError(f"{source['url']} has changed")
     return text.decode()
+
+
+def build_options(side):
+    """Keep the CPU and optimization flags, without local paths from the compiler command."""
+    builds = {}
+    for row in side.everywhere("_shard_num AS replica, name, value", "system.build_options",
+                               "name IN ('GIT_HASH', 'BUILD_TYPE', 'SYSTEM_PROCESSOR', 'CXX_COMPILER_VERSION', 'CXX_FLAGS') OR startsWith(name, 'USE_')"):
+        name, value = row["name"], row["value"]
+        if name == "CXX_FLAGS":
+            value = [flag for flag in value.split() if flag.startswith(("-march=", "-mcpu=", "-mtune=", "-O", "-flto"))]
+        builds.setdefault(row["replica"], {})[name] = value
+    for replica, options in builds.items():
+        for name in ("USE_EMBEDDED_COMPILER", "USE_VECTORSCAN"):
+            if options.get(name) not in ("ON", "1"):
+                print(f"Warning: {name} is not enabled on replica {replica} of our server", file=sys.stderr)
+    return builds
 
 
 def closed_loop(count, seconds, step):
@@ -125,6 +142,7 @@ class Session:
         self.done = self.read_finished()
         facts = {name: side.client.rows("SELECT version() AS version, (SELECT value FROM system.settings WHERE name = 'max_threads') AS default_threads")[0]
                  | {"replicas": side.replicas} for name, side in self.sides.items()}
+        facts["ours"]["build_options"] = build_options(self.sides["ours"])
         self.write([{"facts": facts, "started": time.time(), "cold_step": args.cold_step}])
 
     def read_finished(self):
