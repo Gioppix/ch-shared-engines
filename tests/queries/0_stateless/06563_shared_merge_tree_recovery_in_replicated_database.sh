@@ -27,6 +27,7 @@ function sql()
 function disable_failpoints()
 {
     sql "SYSTEM DISABLE FAILPOINT smt_updater_fail_at_request"
+    sql "SYSTEM DISABLE FAILPOINT restart_replica_fail_after_detach"
     sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
     sql "SYSTEM DISABLE FAILPOINT ddl_worker_short_wait_for_durability"
 }
@@ -156,6 +157,25 @@ sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
 wait
 wait_for_report
 show_reports
+sql "SELECT k FROM $db.t"
+
+echo "-- the same, and the table is restarted"
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
+start_truncate "${CLICKHOUSE_DATABASE}_restarted"
+insert_later 7
+sql "KILL QUERY WHERE query_id = '${CLICKHOUSE_DATABASE}_restarted' SYNC FORMAT Null"
+# The table is detached as long as this is on, but for not more than ten seconds.
+sql "SYSTEM ENABLE FAILPOINT restart_replica_fail_after_detach"
+errors=$(sql "SELECT sum(value) FROM system.errors WHERE name = 'UNKNOWN_TABLE'")
+sql "SYSTEM RESTART REPLICA $db.t" &
+wait_for "SELECT sum(value) > $errors FROM system.errors WHERE name = 'UNKNOWN_TABLE'"
+sql "SYSTEM DISABLE FAILPOINT restart_replica_fail_after_detach"
+wait
+show_reports
+sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+wait_for_report
+show_reports
+wait_for "SELECT count() FROM $db.t"
 sql "SELECT k FROM $db.t"
 
 echo "-- another statement was reported and still waits for its mutation. It does not stop the queue"

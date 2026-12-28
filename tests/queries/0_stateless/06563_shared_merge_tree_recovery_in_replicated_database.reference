@@ -19,6 +19,10 @@ reported by	1
 reported by	0
 reported by	1
 6
+-- the same, and the table is restarted
+reported by	0
+reported by	1
+7
 -- another statement was reported and still waits for its mutation. It does not stop the queue
 reported by	0
 reported by	1

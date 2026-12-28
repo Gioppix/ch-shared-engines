@@ -1057,12 +1057,12 @@ void StorageSharedMergeTree::waitForDurability(UInt64 timeout_ms, const std::fun
             catch (...)
             {
                 check();
-                /// After an exception, nobody would ever report the query. So an error that can go away, like a lost connection, only costs
-                /// time.
+                /// An error that can go away, like a lost connection, only costs time. The client must not get it for a query that has
+                /// succeeded.
                 tryLogCurrentException(log, "Cannot find out whether the object storage has the change, will try again");
             }
         }
-        sleepForMilliseconds(std::min<UInt64>(5000, 100ULL << std::min<size_t>(failures++, 6)));
+        sleepForMilliseconds(std::min<UInt64>(1000, 100ULL << std::min<size_t>(failures++, 4)));
     }
 }
 

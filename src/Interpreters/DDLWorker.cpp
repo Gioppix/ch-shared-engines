@@ -919,24 +919,40 @@ void DDLWorker::waitForDurability(DDLTaskBase & task, const StorageID & table_id
     UInt64 min_wait_ms = 10'000;
     fiu_do_on(FailPoints::ddl_worker_short_wait_for_durability, { max_wait_ms = min_wait_ms = 3'000; });
     const UInt64 timeout_ms = std::max(min_wait_ms, max_wait_ms - std::min(max_wait_ms, task.waited_for_initial_query_ms));
-    try
+    const auto check_stopped = [this]
     {
-        DatabaseCatalog::instance().getTable(table_id, context)->waitForDurability(timeout_ms, [this]
+        if (stop_flag)
+            throw Exception(ErrorCodes::UNFINISHED, "Replication was stopped");
+    };
+    const Stopwatch watch;
+    for (size_t failures = 0;; ++failures)
+    {
+        try
         {
-            if (stop_flag)
-                throw Exception(ErrorCodes::UNFINISHED, "Replication was stopped");
-        });
-    }
-    catch (Exception & e)
-    {
-        e.addMessage("The query was committed nevertheless, as the entry {} of the database", task.entry_name);
-        /// The worker takes the entry over, see `DatabaseReplicatedDDLWorker::initAndCheckTask`.
-        if (task.is_initial_query || stop_flag)
-            throw;
-        tryLogCurrentException(log, fmt::format("The entry {} is not reported as finished, because the change of the table {} is not safe yet",
-            task.entry_name, table_id.getNameForLogs()));
-        task.is_reported = false;
-        std::erase_if(task.ops, [&](const auto & op) { return op->getPath() == task.getFinishedNodePath(); });
+            check_stopped();
+            const UInt64 elapsed_ms = std::min(timeout_ms, watch.elapsedMilliseconds());
+            DatabaseCatalog::instance().getTable(table_id, context)->waitForDurability(timeout_ms - elapsed_ms, check_stopped);
+            return;
+        }
+        catch (Exception & e)
+        {
+            const bool is_too_late = watch.elapsedMilliseconds() >= timeout_ms;
+            e.addMessage("The query was committed nevertheless, as the entry {} of the database", task.entry_name);
+            /// The worker takes the entry over, see `DatabaseReplicatedDDLWorker::initAndCheckTask`.
+            if (task.is_initial_query || stop_flag)
+                throw;
+            tryLogCurrentException(log, fmt::format("The entry {} is not reported as finished{}, because the change of the table {} is not safe yet",
+                task.entry_name, is_too_late ? "" : " so far", table_id.getNameForLogs()));
+            if (is_too_late)
+            {
+                task.is_reported = false;
+                std::erase_if(task.ops, [&](const auto & op) { return op->getPath() == task.getFinishedNodePath(); });
+                return;
+            }
+        }
+        /// Nobody else would report the entry later, so no error ends this before the time is over. For example, `SYSTEM RESTART REPLICA`
+        /// ends the wait in the old table, and there is none until the new one is loaded. It cannot be dropped, because that is a later entry.
+        sleepForMilliseconds(std::min<UInt64>(1000, 100ULL << std::min<size_t>(failures, 4)));
     }
 }
 
