@@ -50,6 +50,7 @@ namespace FailPoints
     extern const char smt_keep_unknown_outcome[];
     extern const char smt_load_parts_fail[];
     extern const char smt_load_parts_out_of_memory[];
+    extern const char smt_open_part_pause[];
     extern const char smt_log_limit_for_small_files_is_three[];
     extern const char smt_position_write_lose_reply[];
     extern const char smt_remove_parts_pause[];
@@ -1021,6 +1022,7 @@ void SharedMergeTreePartsUpdater::scheduleAllOpenings()
 void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
 {
     setThreadName(ThreadName::MERGETREE_LOAD_ACTIVE_PARTS);
+    FailPointInjection::pauseFailPoint(FailPoints::smt_open_part_pause);
 
     MergeTreeData::MutableDataPartPtr opened;
     std::exception_ptr error;
