@@ -100,7 +100,8 @@ sql "ALTER TABLE altered MODIFY COLUMN c String"
 sql "ALTER TABLE altered DETACH PARTITION 1" | count_errors
 sql "ALTER TABLE altered DETACH PART '$(sql "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'altered' AND active AND partition = '2'")'" | count_errors
 
-# The mutation comes before the statement takes the parts, and fails for one of them each time. So the others have it already.
+# The mutation comes before the statement takes the parts, and fails for one of them each time. So the others have it already. The message of the
+# refused statement also names the error of the mutation, so there are two.
 function half()
 {
     sql "SYSTEM START MERGES $1; SYSTEM ENABLE FAILPOINT smt_replace_partition_pause_before_parts"
@@ -108,7 +109,7 @@ function half()
     timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_replace_partition_pause_before_parts PAUSE"
     sql "ALTER TABLE $1 UPDATE v = 2 + throwIf(k = 0) WHERE 1"
     for _ in {1..600}; do
-        [[ $(sql "SELECT parts_to_do FROM system.mutations WHERE database = currentDatabase() AND table = '$1' AND NOT is_done") == 1 ]] && break
+        [[ $(sql "SELECT parts_to_do = 1 AND latest_fail_reason != '' FROM system.mutations WHERE database = currentDatabase() AND table = '$1' AND NOT is_done") == 1 ]] && break
         sleep 0.1
     done
     sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_parts"

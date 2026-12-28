@@ -49,7 +49,9 @@ none refused
 1 (METADATA_MISMATCH)
 none refused
 -- some parts have it already
+1 (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)
 1 (SUPPORT_IS_DISABLED)
+1 (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)
 1 (SUPPORT_IS_DISABLED)
 -- from tables of other engines
 plain: none refused
