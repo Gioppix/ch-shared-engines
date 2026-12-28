@@ -92,7 +92,9 @@ struct TableObject
 struct Format
 {
     /// The table writes its state to the object storage, so that it can be recovered without Keeper, see `RECOVERY.md`.
-    static constexpr std::string_view recovery = "recovery";
+    /// The formats of a recovered table are not complete, and a server of this version would take the later ones for damage. So the name says
+    /// `draft`, and `recovery` stays free: the last change to these formats takes it, and every server from before refuses such a table.
+    static constexpr std::string_view recovery = "recovery draft";
 
     /// All features that this version knows. Every epoch names them: a feature can be added to a table that exists only if all its open epochs
     /// have it. An epoch without a feature, for example of an older version, does not support it.

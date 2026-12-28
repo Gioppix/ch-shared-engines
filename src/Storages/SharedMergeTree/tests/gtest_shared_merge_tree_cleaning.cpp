@@ -1147,7 +1147,7 @@ TEST_F(SharedMergeTreeCleaningTest, FeatureStopsSweep)
     EXPECT_EQ(find_orphans().size(), 1);
 
     const auto format = zk->get("/t/format");
-    zk->set("/t/format", format + "feature: recovery\n");
+    zk->set("/t/format", format + "feature: recovery draft\n");
     EXPECT_NE(errorOf([&] { find_orphans(); }), 0);
     EXPECT_TRUE(table.readSweepTimes(*zk, first.joined).has_features);
 

@@ -47,7 +47,7 @@ function write_node()
 create 1
 create 2
 echo "-- each epoch names the features of its server"
-sql "SELECT count(), countIf(value LIKE '%\nsupported feature: recovery\n%') FROM system.zookeeper WHERE path = '$path/epochs'"
+sql "SELECT count(), countIf(value LIKE '%\nsupported feature: recovery draft\n%') FROM system.zookeeper WHERE path = '$path/epochs'"
 
 echo "-- a table with an unknown feature"
 format=$(read_node "$path" format)
