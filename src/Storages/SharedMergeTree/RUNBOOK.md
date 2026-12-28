@@ -136,6 +136,35 @@ SELECT database, table, name, open_exception FROM system.virtual_parts WHERE NOT
 4. **A single part cannot be read, and all others can:** stop the deletion first, then look for the object in the bucket. `ALTER TABLE ... DETACH PART` takes the part out of the table, so that queries work again without its rows.
 5. When the storage is back, look for tables that are still readonly.
 
+## Merges fall behind
+
+The number of active parts keeps growing. Check the running merges on all replicas. Any of them can take a job for the table.
+
+```sql
+SELECT hostName(), result_part_name, num_parts, elapsed, progress
+FROM clusterAllReplicas('my_cluster', system.merges)
+WHERE database = 'db' AND table = 'events' AND NOT is_mutation
+ORDER BY elapsed DESC;
+```
+
+If the part log is enabled, look for the start and finish of each job on the same server. Allow for the time it takes to flush the log.
+
+```sql
+SELECT hostName(), event_time_microseconds, event_type, part_name,
+       length(merged_from) AS inputs, duration_ms, size_in_bytes,
+       ProfileEvents['DiskS3GetObject'] AS gets, error
+FROM clusterAllReplicas('my_cluster', system.part_log)
+WHERE database = 'db' AND table = 'events'
+  AND event_time >= now() - INTERVAL 15 MINUTE
+  AND event_type IN ('MergePartsStart', 'MergeParts')
+ORDER BY event_time_microseconds DESC
+LIMIT 100;
+```
+
+- **Long gaps before jobs start.** Check whether merges were stopped, whether parts are eligible to merge and whether other tables occupy the background pool.
+- **Long jobs.** Compare `duration_ms` and `gets` on the finish records for merges of similar size. A replica with cold inputs may fetch each part from object storage. Check for throttling before increasing concurrency.
+- **One job takes nearly all the parts and other cores are idle.** Try a smaller `max_parts_to_merge_at_once` on a test table. Several disjoint merges can then run together. Compare the time to drain the backlog, the parts left and the sum of `size_in_bytes` over successful merges, including later merges of their output. Smaller jobs can cost extra rewrites. This setting does not limit `OPTIMIZE FINAL`.
+
 ## The log grows
 
 Every change of a table is an entry in Keeper. The cleaner removes an entry when every replica has applied it and the objects of its removed parts are deleted.
