@@ -107,6 +107,38 @@ void MergeTreeDataPartTTLInfos::forgetBoundsOfDataTTLs()
     part_max_ttl = 0;
 }
 
+void MergeTreeDataPartTTLInfos::forgetBoundsOfDataTTLs(DataTTLKind kind)
+{
+    switch (kind)
+    {
+        case DataTTLKind::Rows:
+            table_ttl = {};
+            rows_where_ttl.clear();
+            group_by_ttl.clear();
+            break;
+        case DataTTLKind::Columns:
+            columns_ttl.clear();
+            break;
+    }
+
+    /// Of what is left.
+    part_min_ttl = 0;
+    part_max_ttl = 0;
+    updatePartMinMaxTTL(table_ttl);
+    for (const auto * infos : {&rows_where_ttl, &group_by_ttl})
+        for (const auto & [_, ttl_info] : *infos)
+            updatePartMinMaxTTL(ttl_info);
+    for (const auto & [_, ttl_info] : columns_ttl)
+        updatePartMinMaxColumnTTL(ttl_info);
+}
+
+bool MergeTreeDataPartTTLInfos::hasBoundsOfDataTTLs(DataTTLKind kind) const
+{
+    if (kind == DataTTLKind::Columns)
+        return !columns_ttl.empty();
+    return table_ttl.initialized() || !rows_where_ttl.empty() || !group_by_ttl.empty();
+}
+
 void MergeTreeDataPartTTLInfos::resetBounds()
 {
     MergeTreeDataPartTTLInfos reset;

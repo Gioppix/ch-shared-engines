@@ -17,6 +17,7 @@ import random
 import re
 import statistics
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -45,6 +46,22 @@ def download(source):
     if hashlib.sha256(text).hexdigest() != source["sha256"]:
         raise RuntimeError(f"{source['url']} has changed")
     return text.decode()
+
+
+def build_options(side):
+    """Keep the CPU and optimization flags, without local paths from the compiler command."""
+    builds = {}
+    for row in side.everywhere("_shard_num AS replica, name, value", "system.build_options",
+                               "name IN ('GIT_HASH', 'BUILD_TYPE', 'SYSTEM_PROCESSOR', 'CXX_COMPILER_VERSION', 'CXX_FLAGS') OR startsWith(name, 'USE_')"):
+        name, value = row["name"], row["value"]
+        if name == "CXX_FLAGS":
+            value = [flag for flag in value.split() if flag.startswith(("-march=", "-mcpu=", "-mtune=", "-O", "-flto"))]
+        builds.setdefault(row["replica"], {})[name] = value
+    for replica, options in builds.items():
+        for name in ("USE_EMBEDDED_COMPILER", "USE_VECTORSCAN"):
+            if options.get(name) not in ("ON", "1"):
+                print(f"Warning: {name} is not enabled on replica {replica} of our server", file=sys.stderr)
+    return builds
 
 
 def closed_loop(count, seconds, step):
@@ -102,6 +119,7 @@ class Session:
         for side in self.sides.values():
             if side.replicas != self.rig["replicas"] and not args.rehearsal:
                 raise ValueError(f"{side.name} has {side.replicas} replicas, the rig has {self.rig['replicas']}")
+        self.sides["ours"].settings = {**self.list["settings"]["ours_only"], **self.sides["ours"].settings}
         self.identity = {"workloads_sha256": hashlib.sha256(text).hexdigest(), "session": args.session, "rig": args.rig, "rehearsal": args.rehearsal}
         self.seed = args.session
         versions = {name: side.client.value("SELECT version()") for name, side in self.sides.items()}
@@ -125,6 +143,7 @@ class Session:
         self.done = self.read_finished()
         facts = {name: side.client.rows("SELECT version() AS version, (SELECT value FROM system.settings WHERE name = 'max_threads') AS default_threads")[0]
                  | {"replicas": side.replicas} for name, side in self.sides.items()}
+        facts["ours"]["build_options"] = build_options(self.sides["ours"])
         self.write([{"facts": facts, "started": time.time(), "cold_step": args.cold_step}])
 
     def read_finished(self):
@@ -229,9 +248,8 @@ class Session:
                 record["invalid"] = record.get("invalid") or "not in the query log"
                 continue
             record["server_ms"], record["counters"] = row["server_ms"], {name: row[name] for name in COUNTERS}
-            remote = row["ReadBufferFromS3Bytes"] + row["CachedReadBufferReadFromSourceBytes"]
-            # Both are results: a side that cannot keep a table in its caches, and one that has a cache which outlives a restart.
-            record["read_from_s3"] = remote
+            # On a filesystem cache miss the cache and the S3 reader can count the same bytes.
+            record["read_from_s3"] = row["ReadBufferFromS3Bytes"]
 
     def timed(self, side, sql, settings):
         side.client.execute("SELECT 1")
@@ -257,7 +275,9 @@ class Session:
                                 self.timed(side, text[index], settings)
                             look = [self.timed(side, text[runs], settings)]
                             self.add_counters(side, look, state)
-                            for _ in range(5 if look[0].get("read_from_s3") else 0):
+                            # A cache miss still warrants warming up even if the source is not S3.
+                            missed = look[0].get("read_from_s3") or look[0].get("counters", {}).get("CachedReadBufferReadFromSourceBytes")
+                            for _ in range(5 if missed else 0):
                                 self.timed(side, text[runs + 1], settings)
                         except ClickHouseError as error:
                             failed[side.name] = f"failed: {error}"[:400]
@@ -419,12 +439,16 @@ class Session:
             self.unit("answers", f"Q{number}", 0, measure)
 
     def defaults(self):
-        """clickbench_hot with the defaults of each side, because that is what a user sees. It does not count."""
+        """Three classes with the defaults of each side, because that is what a user sees. They do not count. One cold pass is enough for that."""
+        rows = self.prepare_lookup()
+        self.prepare_hits()
         settings, self.settings = self.settings, {"log_queries": 1}
         try:
-            self.prepare_hits()
-            queries = {f"Q{number}": line.replace(" hits", " {table}", 1) for number, line in enumerate(self.clickbench_queries())}
-            self.reads("clickbench_hot, defaults", "hits", queries, "hot", self.small(5, 5, 2), {})
+            lookups = {f"L{number}": sql for number, sql in enumerate(self.classes["lookup_cold"]["items"])}
+            hits = {f"Q{number}": line.replace(" hits", " {table}", 1) for number, line in enumerate(self.clickbench_queries())}
+            self.reads("clickbench_hot, defaults", "hits", hits, "hot", self.small(5, 5, 2), {})
+            self.reads("clickbench_cold, defaults", "hits", hits, "cold", 1, {})
+            self.reads("lookup_cold, defaults", "lookup", lookups, "cold", self.small(5, 5, 2), {}, rows)
         finally:
             self.settings = settings
 
@@ -494,7 +518,9 @@ class Session:
                             if body != f"{row}\n".encode():
                                 raise RuntimeError(f"wrong answer for {row}")
                             return seconds
-                        closed_loop(clients, self.small(10, 5), step)
+                        _, errors, _ = closed_loop(clients, self.small(10, 5), step)
+                        if errors:
+                            raise ClickHouseError(f"lookup warm-up: {errors[0]}")
                         counting[0] = prefix
                         times, errors, seconds = closed_loop(clients, self.small(item["seconds"], 10), step)
                         return self.latencies(times, errors, seconds, clients, self.server_times(side, prefix))

@@ -267,6 +267,7 @@ template <> struct Codec<PartRecord>
         io.field("uncompressed bytes", r.uncompressed_bytes);
         io.field("metadata version", r.metadata_version);
         io.optional("ttl hash", r.ttl_hash);
+        io.optional("column ttl hash", r.column_ttl_hash);
         partitionField(io, r.partition);
         io.each("minmax", r.minmax, [](auto & row, auto & file)
         {
@@ -306,6 +307,8 @@ template <> struct Codec<PartRecord>
         checkMetadataHash(r.metadata_hash);
         if (r.ttl_hash)
             checkHash(*r.ttl_hash, "ttl hash");
+        if (r.column_ttl_hash)
+            checkHash(*r.column_ttl_hash, "column ttl hash");
         UnorderedSetWithMemoryTracking<std::string_view> projection_names;
         for (const auto & projection : r.projections)
         {

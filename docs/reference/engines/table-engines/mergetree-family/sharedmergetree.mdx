@@ -10,7 +10,7 @@ The replicas of a `SharedMergeTree` table share one copy of the data. The data i
 There is one engine for each engine of the `MergeTree` family: `SharedMergeTree`, `SharedReplacingMergeTree`, `SharedSummingMergeTree`, `SharedAggregatingMergeTree`, `SharedCollapsingMergeTree`, `SharedVersionedCollapsingMergeTree`, `SharedCoalescingMergeTree` and `SharedGraphiteMergeTree`.
 
 <Note>
-The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: the lightweight `UPDATE`, mutations and every `ALTER` of the structure in a `Replicated` database, `FREEZE` and `FETCH` of partitions, `MOVE` of a partition to a disk or a volume, `CREATE TABLE ... CLONE AS`, `OPTIMIZE ... DRY RUN`, and `RESTORE` into a table of this family.
+The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: the lightweight `UPDATE`, mutations and every `ALTER` of the structure in a `Replicated` database, `FREEZE` and `FETCH` of partitions, `MOVE` of a partition to a disk or a volume, `CREATE TABLE ... CLONE AS` and `OPTIMIZE ... DRY RUN`.
 </Note>
 
 ## Create a table {#create-a-table}
@@ -32,6 +32,8 @@ SETTINGS storage_policy = 's3';
 - The table needs a disk that is backed by object storage. All replicas have to use the same bucket and prefix.
 - The server setting `shared_merge_tree_root_path` has to be the same on all servers that share tables, and must not change while there are any.
 - The database has to be `Atomic` or `Replicated`.
+
+The default settings are right for object storage. If the setting `compatibility` names a version before 27.1, set `load_marks_asynchronously = 1` and `load_primary_index_asynchronously = 1` as well. Otherwise queries on data that is not in the cache can be many times slower.
 
 The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` database, or if the statement names the UUID. So to add a replica later, take the UUID of the table from `system.tables` and run the same statement on the new server with `CREATE TABLE events UUID '...'` and without `ON CLUSTER`. With a path that has no `{uuid}`, the same `CREATE` is enough.
 
@@ -115,7 +117,7 @@ The `DEFAULT`, `MATERIALIZED` or `ALIAS` expression of a column in the sorting k
 
 ### Change a TTL {#change-a-ttl}
 
-After `MODIFY TTL`, only the new TTL deletes rows. With `materialize_ttl_after_modify = 0`, existing parts are not rewritten, and nothing is deleted from them until a merge has calculated the new TTL for their rows. To do that at once:
+After `MODIFY TTL`, only the new TTL deletes rows. With `materialize_ttl_after_modify = 0`, existing parts are not rewritten, and nothing is deleted from them until a merge has calculated the new TTL for their rows. The TTL of the table and the TTLs of the columns do not wait for each other: after a change of a column with a TTL, the rows of existing parts still expire by the TTL of the table. To calculate a new TTL at once:
 
 ```sql
 ALTER TABLE events MATERIALIZE TTL;
@@ -170,7 +172,7 @@ ALTER TABLE events ATTACH PARTITION 202612 FROM events_old;
 OPTIMIZE TABLE events PARTITION 202612 FINAL;
 ```
 
-## Back up a table {#back-up-a-table}
+## Back up and restore a table {#back-up-a-table}
 
 ```sql
 BACKUP TABLE events TO S3('https://my-bucket.s3.amazonaws.com/backups/events', '...', '...');
@@ -184,6 +186,20 @@ BACKUP TABLE events TO S3('https://my-bucket.s3.amazonaws.com/backups/events', '
 - After a `MODIFY TTL` with `materialize_ttl_after_modify = 0`, run `ALTER TABLE ... MATERIALIZE TTL` before a `BACKUP` that you want to restore into a table of another engine. Otherwise that table can delete rows by the old TTL.
 - If a `BACKUP` names several replicas of one table, it has to name the same partitions for each of them.
 - The backup does not contain detached parts.
+
+```sql
+RESTORE TABLE events AS events_copy FROM S3('https://my-bucket.s3.amazonaws.com/backups/events', '...', '...');
+```
+
+The restored table is a new one, also beside the original table: with `{uuid}` in its path, it has nothing in common with it. A path that was written without `{uuid}` stays as it is. If the original table still exists there, restore under another path: create the table first, and use `allow_different_table_def = 1`.
+
+- A single commit adds up to 1,000 parts. If a later commit fails, earlier batches stay in the table. If Keeper loses a reply, the last batch may also be there. Check the table before repeating the `RESTORE`. The server log lists the attempted part names in `The RESTORE is about to add the parts`. The message precedes the commit, so it does not prove that the parts were added.
+- The first commit requires an empty table unless the table already existed on this server and you set `allow_non_empty_tables = 1`. An `INSERT` or another `RESTORE` that adds rows before that commit makes it fail. Later inserts can succeed alongside the remaining batches. Only use `TRUNCATE TABLE` to start over if the table contains no other rows.
+- `RESTORE DATABASE` creates all tables first, so a materialized view that reads from Kafka can begin to insert at once. Detach the Kafka table before restoring the data, or create the destination table first and set `allow_non_empty_tables = 1`. With this setting, repeating a `RESTORE` can add the same rows twice.
+- With `allow_different_table_def = 1`, all keys, the types (with their time zones) and the TTL have to be the same, and the table needs all columns of the backup. A column can have another `DEFAULT` only if all parts have values for it (`ALTER TABLE ... MATERIALIZE COLUMN` before the `BACKUP`).
+- A backup of another engine in which a mutation has not reached all parts is refused. Wait until the mutations are done, and make another backup.
+- The backup of a `MergeTree` or `ReplicatedMergeTree` table can be restored too, which is a way to convert a table. Skip indexes, projections and statistics are left out then. Build them with `ALTER TABLE ... MATERIALIZE INDEX`, `MATERIALIZE PROJECTION` and `MATERIALIZE STATISTICS`. Until the projections are there, the restored parts are not merged with new ones.
+- **Run `ALTER TABLE ... APPLY PATCHES` before the `BACKUP` of a table of the other engines** if it has lightweight updates. Their backup does not contain updates that are not applied yet, and nothing in it shows that they are missing.
 
 ## How long removed data stays {#how-long-removed-data-stays}
 

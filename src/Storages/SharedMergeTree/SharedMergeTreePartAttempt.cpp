@@ -412,8 +412,10 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(
     /// A copy has the file of its source, and that can be older than what the record of the source says.
     record.metadata_version = std::max({part.getMetadataVersion(), source ? source->metadata_version : 0, min_metadata_version});
     part.setMetadataVersion(record.metadata_version);
-    if (!part.getTTLHash().empty())
-        record.ttl_hash = part.getTTLHash();
+    if (const auto & hash = part.getTTLHashes().rows; !hash.empty())
+        record.ttl_hash = hash;
+    if (const auto & hash = part.getTTLHashes().columns; !hash.empty())
+        record.column_ttl_hash = hash;
     record.checksum = part.checksums.getTotalChecksumHex();
     record.created = time(nullptr);
     record.storage = is_packed ? "packed" : "full";
