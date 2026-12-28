@@ -899,8 +899,9 @@ protected:
         {
             current->definition.reset();
             current->segments = 1;
-            for (auto & part : current->parts)
-                part.segment = 0;
+            for (auto * parts : {&current->parts, &current->detached})
+                for (auto & part : *parts)
+                    part.segment = 0;
         }
         EXPECT_EQ(serializeRecord(state), serializeRecord(expected));
     }
