@@ -70,6 +70,18 @@ public:
 
     using Floor = SharedMergeTreeKeeper::Floor;
 
+    struct TrackedPart;
+    /// The parts of the table after the entry `position`, for a backup. Each one stays readable after it was merged or dropped until
+    /// its pointer is gone: the entry that has removed it is in `in_use` for so long. They need not be open.
+    struct HeldParts
+    {
+        Int64 position = -1;
+        VectorWithMemoryTracking<std::shared_ptr<TrackedPart>> parts;
+        SharedMergeTreeMutationsPtr mutations;
+        /// How many log entries stay because of parts that somebody holds. Updated with the position of the replica.
+        std::shared_ptr<const std::atomic<size_t>> removing_entries;
+    };
+
     /// A commit whose reply was lost. Nothing of it can be deleted until `resolveCommits` has found out what has become of it.
     /// `commit` keeps the floor, so its evidence stays in the log until then.
     struct Unresolved
@@ -160,7 +172,7 @@ public:
     std::optional<SharedMergeTreeSession::Protector> tryGetProtector(const IMergeTreeDataPart & part) const;
     /// For a part that belongs to the current state of the table.
     std::optional<SharedMergeTreeSession::Protector> getProtector() const;
-    /// After `stop`: whether a query or an insert of this server still holds a part.
+    /// After `stop`: whether a query, an insert or a backup of this server still holds a part.
     bool isAnyPartInUse() const;
     /// Before a query takes its snapshot. Throws if this replica has no state that it may show.
     void waitForQuery(bool sequential_consistency, const JoinedPtr & joined_, const CheckCancelled & check_cancelled);
@@ -169,6 +181,10 @@ public:
     MergeTreeData::DataPartsVector getOpenedParts(const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {});
     /// Never null.
     SharedMergeTreeMutationsPtr getMutations() const;
+    /// Without partitions all parts.
+    HeldParts holdParts(const std::optional<NameSet> & partition_ids);
+    /// Opens the part if necessary, also if it was removed in the meantime.
+    MergeTreeData::DataPartPtr openHeldPart(const std::shared_ptr<TrackedPart> & part, const CheckCancelled & check_cancelled);
     /// Changes with each part that is added without being opened.
     UInt64 getUnopenedGeneration() const { return unopened_generation; }
     size_t getUnopenedCount() const { return unopened_count; }
@@ -219,7 +235,7 @@ public:
     /// Does not wait for the end of the period, because a statement can wait until all replicas have applied the entry.
     void publishPosition(Int64 entry);
 
-private:
+    /// Only for this class. Others just keep pointers to it.
     struct TrackedPart
     {
         MergeTreePartInfo info;
@@ -232,9 +248,14 @@ private:
         MergeTreeData::DataPartPtr part;
         bool is_opening = false;
         bool is_removed = false;
+        /// A backup has asked for it. Then it keeps `part` after it was removed, and can still be opened: another object for the
+        /// same part would need the same directory. Never goes back, since without a holder nothing keeps a removed part.
+        bool is_held = false;
         size_t failures = 0;
         std::exception_ptr error;
     };
+
+private:
     using TrackedPartPtr = std::shared_ptr<TrackedPart>;
     using TrackedParts = MapWithMemoryTracking<MergeTreePartInfo, TrackedPartPtr>;
 
@@ -260,6 +281,8 @@ private:
         VectorWithMemoryTracking<std::weak_ptr<const IMergeTreeDataPart>> parts;
 
         bool isInUse() const;
+        /// Not by a query.
+        bool isHeld() const;
     };
 
     /// One state of the table that is not visible yet.
@@ -361,6 +384,8 @@ private:
     Int64 last_removal = -1;
     std::atomic<UInt64> unopened_generation = 0;
     std::atomic<size_t> unopened_count = 0;
+    /// A backup can still use it when the table is gone.
+    const std::shared_ptr<std::atomic<size_t>> removing_entries = std::make_shared<std::atomic<size_t>>(0);
     std::atomic<Int64> oldest_unapplied_time = 0;
     std::atomic<time_t> last_update_time = 0;
     /// Replaced under the lock of the parts too, so with this lock it fits to them. Taken last.

@@ -829,6 +829,7 @@ scope_guard StorageSharedMergeTree::countAffectedRows(const AffectedRowsByMutati
 
 bool StorageSharedMergeTree::forgetMutations(const Strings & ids, const CheckCancelled & check_cancelled)
 {
+    bool was_removed_by_another = false;
     while (true)
     {
         const auto joined = session->getJoined();
@@ -862,9 +863,10 @@ bool StorageSharedMergeTree::forgetMutations(const Strings & ids, const CheckCan
         else
         {
             const auto & refused = std::get<Refused>(result);
-            /// Another replica was faster.
-            if (refused.extra_index && refused.code == Coordination::Error::ZNONODE)
-                return false;
+            /// Another replica was faster. Its entry has to be applied here, too, because the caller waits for the position of this replica.
+            /// Then the mutation is gone. If it is not, the log knows nothing of the removal.
+            if (refused.extra_index && refused.code == Coordination::Error::ZNONODE && !std::exchange(was_removed_by_another, true))
+                continue;
             if (refused.reason == Refused::Reason::Replaced)
                 recovery->throwReplaced();
             if (refused.reason == Refused::Reason::Epoch)
