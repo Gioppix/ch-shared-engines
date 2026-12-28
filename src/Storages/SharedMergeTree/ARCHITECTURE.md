@@ -1418,6 +1418,7 @@ Required: all except `partition` and `minmax` (both absent without a partition k
 | `type` | Written by | Keys |
 |---|---|---|
 | `create` | `CREATE`, always entry 0 | `metadata`, `columns`, `metadata version` |
+| `recovered` | `SYSTEM RESTORE REPLICA`, always entry 0, only with the feature `recovery` | `metadata`, `columns`, `metadata version`, `first`: the name of the state with which the table begins (`RECOVERY.md`) |
 | `insert` | insert | one `add`, `token` |
 | `update` | lightweight update | `add`: 1 to 1,000 patch parts, several of them can belong to the same original partition |
 | `attach` | `ATTACH`, `RESTORE` | one `add`, and `remove` of the detached record if there was one |
