@@ -775,6 +775,25 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     return results;
 }
 
+void StorageSharedMergeTree::checkHasSameTypes(
+    const NamesAndTypesList & columns, const NamesAndTypesList & source_columns, const String & source_name, const String & command)
+{
+    MapWithMemoryTracking<std::string_view, const IDataType *> source_types;
+    for (const auto & column : source_columns)
+        source_types.emplace(column.name, column.type.get());
+    for (const auto & column : columns)
+    {
+        const auto it = source_types.find(column.name);
+        if (it == source_types.end() || it->second->getName() == column.type->getName())
+            continue;
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "Cannot execute {}, because the column {} has the type {} here and {} in {}. The stored values are the same, but keys, indexes, "
+            "projections, TTLs and defaults can calculate something else from them, for example the hour in another time zone. Give both the same "
+            "type, or use INSERT ... SELECT",
+            command, backQuote(column.name), column.type->getName(), it->second->getName(), source_name);
+    }
+}
+
 void StorageSharedMergeTree::checkHasSameTTL(
     const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata, const String & command)
 {
@@ -799,40 +818,91 @@ void StorageSharedMergeTree::checkHasSameTTL(
                     command, owner, expected[owner], found[owner], source.getStorageID().getNameForLogs());
 }
 
+void StorageSharedMergeTree::checkHasSameDerivedData(
+    const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata, const String & command)
+{
+    /// What the files of the parts contain, by the name of the index or projection.
+    const auto get_contents = [](const StorageInMemoryMetadata & table)
+    {
+        MapWithMemoryTracking<String, String> res;
+        for (const auto & index : table.getSecondaryIndices())
+        {
+            auto & content = res["index " + backQuote(index.name)];
+            content = index.expression_list_ast->formatIgnoringRedundantParentheses();
+            for (const auto & type : index.data_types)
+                content += " " + type->getName();
+        }
+        for (const auto & projection : table.getProjections())
+        {
+            /// The tables can declare their columns in another order, and `SELECT *` follows it.
+            auto columns = projection.sample_block.getNamesAndTypesList();
+            columns.sort();
+            res["projection " + backQuote(projection.name)] = columns.toString();
+        }
+        return res;
+    };
+    const auto expected = get_contents(metadata);
+    for (const auto & [name, content] : get_contents(source_metadata))
+        if (const auto it = expected.find(name); it != expected.end() && it->second != content)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "Cannot execute {}, because the {} contains '{}' here and '{}' in {}, and it is copied with the parts. The tables define an ALIAS "
+                "column differently. Give both the same definition, drop the {}, or use INSERT ... SELECT",
+                command, name, it->second, content, source.getStorageID().getNameForLogs(), name);
+}
+
 void StorageSharedMergeTree::checkHasSameDefaults(
     const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
     const DataPartsVector & parts, const String & command)
 {
-    const auto get_default = [](const StorageInMemoryMetadata & table, const String & name) -> String
+    /// Such a column is stored nowhere, so the comparison of the structures leaves it out.
+    const auto is_computed = [](const ColumnDescription & column)
+    {
+        return column.default_desc.kind == ColumnDefaultKind::Alias || column.default_desc.kind == ColumnDefaultKind::Ephemeral;
+    };
+    const auto get_default = [&](const StorageInMemoryMetadata & table, const String & name) -> String
     {
         const auto * column = table.getColumns().tryGet(name);
-        if (!column || !column->default_desc.expression)
+        if (!column)
             return {};
-        return toString(column->default_desc.kind) + " " + column->default_desc.expression->formatIgnoringRedundantParentheses();
+        String res;
+        if (is_computed(*column))
+            res = column->type->getName() + " ";
+        else if (!column->default_desc.expression)
+            return {};
+        res += toString(column->default_desc.kind);
+        if (column->default_desc.expression)
+            res += " " + column->default_desc.expression->formatIgnoringRedundantParentheses();
+        return res;
     };
     SetWithMemoryTracking<String> different;
     /// The default of any other column can contain it.
-    std::optional<String> different_alias;
+    std::optional<String> different_base;
     for (const auto & column : metadata.getColumns())
         if (get_default(metadata, column.name) != get_default(source_metadata, column.name))
         {
             different.insert(column.name);
-            if (column.default_desc.kind == ColumnDefaultKind::Alias)
-                different_alias = column.name;
+            if (is_computed(column))
+                different_base = column.name;
         }
     if (different.empty())
         return;
 
     for (const auto & part : parts)
         for (const auto & column : metadata.getColumns().getAllPhysical())
-            if (!part->tryGetColumn(column.name) && (different_alias || different.contains(column.name)))
+            if (!part->tryGetColumn(column.name) && (different_base || different.contains(column.name)))
             {
-                const auto & name = different.contains(column.name) ? column.name : *different_alias;
+                const auto & name = different.contains(column.name) ? column.name : *different_base;
+                const auto column_name = backQuote(column.name);
+                /// Both write the values of the source into its parts. `MATERIALIZE COLUMN` needs a default.
+                const auto * source_column = source_metadata.getColumns().tryGet(column.name);
+                const auto way_out = source_column && source_column->default_desc.expression
+                    ? fmt::format("MATERIALIZE COLUMN {}", column_name)
+                    : fmt::format("UPDATE {} = {} WHERE 1", column_name, column_name);
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
                     "Cannot execute {}, because the part {} is older than the column {}, so the default of the table is calculated for it while "
-                    "reading. The definitions of {} are different: '{}' here and '{}' in {}. Run ALTER TABLE ... MATERIALIZE COLUMN {} there first",
-                    command, part->name, backQuote(column.name), backQuote(name), get_default(metadata, name), get_default(source_metadata, name),
-                    source.getStorageID().getNameForLogs(), backQuote(column.name));
+                    "reading. The definitions of {} are different: '{}' here and '{}' in {}. Run ALTER TABLE ... {} there first",
+                    command, part->name, column_name, backQuote(name), get_default(metadata, name), get_default(source_metadata, name),
+                    source.getStorageID().getNameForLogs(), way_out);
             }
 }
 
@@ -1128,8 +1198,13 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     if (!is_all)
         only_partition_id = getPartitionIDFromQuery(partition, query_context);
     const auto get_command = [&](const String & id) { return fmt::format("{} PARTITION {} FROM", replace ? "REPLACE" : "ATTACH", id); };
-    /// The TTL counts for all partitions.
-    checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, get_command(only_partition_id.value_or("ALL")));
+    /// These count for all partitions.
+    const auto command = get_command(only_partition_id.value_or("ALL"));
+    checkHasSameTypes(metadata_snapshot->getColumns().getAllPhysical(), source_metadata_snapshot->getColumns().getAllPhysical(),
+        source.getStorageID().getNameForLogs(), command);
+    checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, command);
+    if (shared_source)
+        checkHasSameDerivedData(*metadata_snapshot, source, *source_metadata_snapshot, command);
 
     /// All of them are taken and checked before the first commit. An insert into the source after that changes nothing.
     MapWithMemoryTracking<String, DataPartsVector> partitions;
@@ -1375,7 +1450,10 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
             source.zookeeper_info.zookeeper_name, zookeeper_info.zookeeper_name);
     const auto partition_id = getPartitionIDFromQuery(partition, query_context);
     const String command = fmt::format("MOVE PARTITION {} TO TABLE", partition_id);
+    checkHasSameTypes(metadata_snapshot->getColumns().getAllPhysical(), source_metadata_snapshot->getColumns().getAllPhysical(),
+        source.getStorageID().getNameForLogs(), command);
     checkHasSameTTL(*metadata_snapshot, source, *source_metadata_snapshot, command);
+    checkHasSameDerivedData(*metadata_snapshot, source, *source_metadata_snapshot, command);
 
     PartitionStatement statement(*this, query_context);
     statement.setDatabaseTransaction(query_context, /*finishes_entry=*/ true);

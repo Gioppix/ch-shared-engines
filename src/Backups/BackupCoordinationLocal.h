@@ -11,6 +11,7 @@
 #include <base/defines.h>
 #include <cstddef>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 
@@ -79,6 +80,9 @@ public:
     String getRocksDBDataPath(const String & rocksdb_dir) const override;
     String getRocksDBDataOwnerElectionId(const String & rocksdb_dir) const override;
 
+    void addSharedMergeTreeReplica(const String & table_zk_path, const SharedMergeTreeReplica & replica) override;
+    std::vector<SharedMergeTreeReplica> getSharedMergeTreeReplicas(const String & table_zk_path) const override;
+
     void addFileInfos(BackupFileInfos && file_infos) override;
     const BackupFileInfos & getFileInfos() const override;
     void forEachFileInfoForAllHosts(const std::function<void(const BackupFileInfo &)> & callback) const override;
@@ -101,6 +105,7 @@ private:
     BackupCoordinationFileInfos file_infos TSA_GUARDED_BY(file_infos_mutex);
     BackupCoordinationKeeperMapTables keeper_map_tables TSA_GUARDED_BY(keeper_map_tables_mutex);
     BackupCoordinationKeeperMapTables rocksdb_tables TSA_GUARDED_BY(rocksdb_tables_mutex);
+    std::unordered_map<String, std::vector<SharedMergeTreeReplica>> shared_merge_tree_replicas TSA_GUARDED_BY(shared_merge_tree_replicas_mutex);
     std::unordered_set<size_t> writing_files TSA_GUARDED_BY(writing_files_mutex);
 
     mutable std::mutex replicated_tables_mutex;
@@ -113,6 +118,7 @@ private:
     mutable std::mutex writing_files_mutex;
     mutable std::mutex keeper_map_tables_mutex;
     mutable std::mutex rocksdb_tables_mutex;
+    mutable std::mutex shared_merge_tree_replicas_mutex;
 
     std::atomic<bool> is_finished = false;
     std::atomic<bool> is_error_set = false;

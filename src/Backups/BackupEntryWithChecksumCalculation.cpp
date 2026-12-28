@@ -124,7 +124,10 @@ bool BackupEntryWithChecksumCalculation::hasPrecalculatedChecksum() const
 
 bool BackupEntryWithChecksumCalculation::canCalculateChecksumFromRemotePath() const
 {
-    return isChecksumFromRemotePathAllowed() && !getFilePath().empty() && getDisk() && getDisk()->areBlobPathsRandom();
+    if (!isChecksumFromRemotePathAllowed() || getFilePath().empty() || !getDisk() || !getDisk()->areBlobPathsRandom())
+        return false;
+    /// The metadata of a disk can contain a small file itself. Then there is no path to calculate from.
+    return !getDisk()->getStorageObjects(getFilePath()).empty();
 }
 
 

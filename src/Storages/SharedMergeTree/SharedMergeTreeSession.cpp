@@ -4,6 +4,7 @@
 #include <Core/UUID.h>
 #include <IO/ReadBufferFromFile.h>
 #include <IO/ReadHelpers.h>
+#include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/StorageID.h>
@@ -14,9 +15,11 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Common/CurrentMetrics.h>
+#include <Common/DateLUT.h>
 #include <Common/ErrnoException.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/LocalDateTime.h>
 #include <Common/SipHash.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -91,6 +94,10 @@ constexpr size_t max_close_ms = 3'000;
 /// After a join that was in vain. Each one costs a read of all parts and holds back the log again.
 constexpr UInt64 min_pause_before_join_ms = 10'000;
 constexpr UInt64 max_pause_before_join_ms = 600'000;
+/// After an exception that is not known to go away by itself. If the attempt has failed after its epoch was created, it leaves a closed
+/// epoch and an entry in the log. So the pause has the same end after any exception then, but begins with `min_retry_ms`.
+constexpr UInt64 min_pause_after_error_ms = 5'000;
+constexpr UInt64 max_pause_after_error_ms = 900'000;
 
 constexpr auto no_uuid_message
     = "A SharedMergeTree table needs a UUID, which a table has only in a database with the engine Atomic or Replicated";
@@ -1245,20 +1252,51 @@ void SharedMergeTreeSession::closeUnloadedEpoch(const zkutil::ZooKeeperPtr & kee
     forgetHeld();
 }
 
-std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::findPauseBeforeJoin() const
+std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::findPauseBeforeJoin(bool is_restored) const
 {
-    std::lock_guard lock(mutex);
-    if (!joins_in_vain)
-        return {};
-    const auto pause_ms = std::min(max_pause_before_join_ms, min_pause_before_join_ms << std::min<size_t>(joins_in_vain - 1, 10));
-    const auto elapsed_ms = since_join_in_vain.elapsedMilliseconds();
-    if (elapsed_ms >= pause_ms)
-        return {};
-    return Obstacle{
-        .reason = fmt::format(
-            "The replica was too far behind the log of the table (see the setting `shared_merge_tree_max_log_entries`), and to join again "
-            "has not helped {} times in a row, so it waits before the next time. The reason is in the log of this server", joins_in_vain),
-        .retry_ms = pause_ms - elapsed_ms};
+    if (const auto elapsed_ms = failed_joins.since_last.elapsedMilliseconds();
+        elapsed_ms < failed_joins.pause_ms && (failed_joins.ends_by_itself || !is_restored))
+        return Obstacle{
+            .reason = failed_joins.reason, .retry_ms = failed_joins.pause_ms - elapsed_ms, .ends_by_itself = failed_joins.ends_by_itself};
+
+    /// The operator has decided that it joins now.
+    if (!is_restored)
+    {
+        std::lock_guard lock(mutex);
+        const auto pause_ms = joins_in_vain
+            ? std::min(max_pause_before_join_ms, min_pause_before_join_ms << std::min<size_t>(joins_in_vain - 1, 10)) : 0;
+        const auto elapsed_ms = since_join_in_vain.elapsedMilliseconds();
+        if (elapsed_ms < pause_ms)
+            return Obstacle{
+                .reason = fmt::format(
+                    "The replica was too far behind the log of the table (see the setting `shared_merge_tree_max_log_entries`), and to join "
+                    "again has not helped {} times in a row, so it waits before the next time. The reason is in the log of this server",
+                    joins_in_vain),
+                .retry_ms = pause_ms - elapsed_ms};
+    }
+    return {};
+}
+
+UInt64 SharedMergeTreeSession::pauseAfterFailedJoin(const String & error, bool ends_by_itself)
+{
+    auto & failed = failed_joins;
+    /// From the last pause, not from the count: many short pauses must not make the first long one longer.
+    const UInt64 min_pause_ms = ends_by_itself ? min_retry_ms : min_pause_after_error_ms;
+    failed.pause_ms = std::clamp(2 * failed.pause_ms, min_pause_ms, max_pause_after_error_ms);
+    ++failed.count;
+    /// No statement waits for a long pause.
+    failed.ends_by_itself = ends_by_itself && failed.pause_ms <= max_retry_ms;
+    failed.since_last.restart();
+    const LocalDateTime next(time(nullptr) + static_cast<time_t>(failed.pause_ms / 1000), DateLUT::serverTimezoneInstance());
+    failed.reason = fmt::format("{}. Attempts to join that have failed in a row: {}, the next one is at {}", error, failed.count, toString(next));
+    if (failed.last_error != error && ends_by_itself)
+        LOG_WARNING(log, "Cannot join: {}", failed.reason);
+    else if (failed.last_error != error)
+        LOG_ERROR(log, "Cannot join: {}", failed.reason);
+    else
+        LOG_DEBUG(log, "Cannot join for the same reason as before, will try again in {} ms", failed.pause_ms);
+    failed.last_error = error;
+    return failed.pause_ms;
 }
 
 std::optional<UInt64> SharedMergeTreeSession::signLife(zkutil::ZooKeeper & keeper)
@@ -1300,6 +1338,7 @@ void SharedMergeTreeSession::run()
     }
 
     std::optional<size_t> next_run_ms;
+    const auto held_before = held;
     try
     {
         auto current = tryGetJoined();
@@ -1351,11 +1390,15 @@ void SharedMergeTreeSession::run()
             closeUnloadedEpoch(keeper);
         const bool has_to_join = !obstacle && !tryGetJoined();
         const bool is_restored = has_to_join && canJoinAgain(*keeper, request);
-        /// The operator has decided that it joins now.
-        if (has_to_join && !is_restored)
-            obstacle = findPauseBeforeJoin();
+        if (has_to_join)
+            obstacle = findPauseBeforeJoin(is_restored);
         if (has_to_join && !obstacle)
+        {
             obstacle = attach(keeper, is_restored ? request : nullptr);
+            /// Also if it has joined only to read.
+            if (held && is_held_loaded)
+                failed_joins = FailedJoins{};
+        }
 
         /// A statement waits longer only for what ends by itself.
         if (!obstacle)
@@ -1400,17 +1443,32 @@ void SharedMergeTreeSession::run()
         {
         }
 
-        if (!retry)
-            answerRestore(request, exception);
-        setReadonly(reason, /*can_read=*/ retry && is_held_loaded, /*ends_by_itself=*/ retry);
-        if (retry)
+        /// The next attempt closes this epoch, and the watch on it would begin yet another one at once.
+        const bool has_left_epoch = held && !is_held_loaded && held != held_before;
+        if (retry && !has_left_epoch)
         {
+            setReadonly(reason, /*can_read=*/ is_held_loaded, /*ends_by_itself=*/ true);
             next_run_ms = std::min<size_t>(max_retry_ms, min_retry_ms << std::min<size_t>(failures, 10));
             ++failures;
             LOG_WARNING(log, "Cannot join, will try again in {} ms: {}", *next_run_ms, reason);
         }
+        else if (held && is_held_loaded)
+        {
+            /// Not a join. To take the epoch over in the next session leaves nothing behind, so each sign of life tries it again.
+            answerRestore(request, exception);
+            if (getReadonlyReason() != reason)
+                LOG_ERROR(log, "The table stays in readonly mode: {}", reason);
+            setReadonly(reason, /*can_read=*/ false, /*ends_by_itself=*/ false);
+        }
         else
-            LOG_ERROR(log, "The table stays in readonly mode: {}", reason);
+        {
+            /// Final is only what `attach` has found out from the state in Keeper. Any other error can go away too, for example that the
+            /// object storage refuses everything while its credentials are renewed. But no statement waits for that.
+            next_run_ms = pauseAfterFailedJoin(reason, /*ends_by_itself=*/ retry);
+            if (!failed_joins.ends_by_itself)
+                answerRestore(request, exception);
+            setReadonly(failed_joins.reason, /*can_read=*/ false, failed_joins.ends_by_itself);
+        }
     }
 
     if (held && !tryGetJoined())
