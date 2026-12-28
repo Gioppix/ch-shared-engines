@@ -1395,13 +1395,14 @@ MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(
         while (res.size() < snapshot.size())
         {
             const auto & part = *snapshot[res.size()];
+            /// Also if a backup has opened it since. Then its objects stay only as long as the backup needs them.
+            if (part.is_removed)
+                break;
             if (part.part)
             {
                 res.push_back(part.part);
                 continue;
             }
-            if (part.is_removed)
-                break;
             if (opening_stopped)
                 throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table is shut down");
             if (part.failures > failures_before[res.size()])
