@@ -250,6 +250,44 @@ TEST_F(SharedMergeTreeRecoveryIndex, OnlyPermanentObjectsOfTheFirstIncarnationRe
     EXPECT_TRUE(read().current.empty());
 }
 
+TEST_F(SharedMergeTreeRecoveryIndex, ObjectsOfFinishedTablesCanBeDeleted)
+{
+    /// Of a dropped table, only the end has to be there.
+    index().write(initial, RecoveryIndexEntry{path, {}});
+    EXPECT_THROW(read(), Exception);
+    objects(initial).writeOnce("end", dropped);
+    EXPECT_TRUE(read().current.empty());
+
+    /// An attempt that has lost. As long as nobody has won, its objects have to be there.
+    index().write(attempt, RecoveryIndexEntry{path, {}});
+    objects(attempt).write("predecessors", Predecessors{{{last, root_a, 16}}, {}});
+    add(last, root_a);
+    EXPECT_THROW(read(), Exception);
+    objects(last).writeOnce("end", dropped);
+    const auto tables = read();
+    EXPECT_TRUE(tables.current.empty());
+    EXPECT_TRUE(tables.attempts.empty());
+}
+
+TEST_F(SharedMergeTreeRecoveryIndex, EntryDisappearsAfterTheListing)
+{
+    const auto file = std::filesystem::path(directory->path()) / "recovery_index" / getRecoveryIndexName(path) / initial;
+    storage->on_metadata = [&](const std::string & name)
+    {
+        if (name.ends_with("/" + initial))
+            std::filesystem::remove(file);
+    };
+    add(initial, root_a);
+    index().write(initial, RecoveryIndexEntry{path, {}});
+    EXPECT_THROW(read(), Exception);
+    EXPECT_FALSE(std::filesystem::exists(file));
+
+    objects(initial).writeOnce("end", dropped);
+    index().write(initial, RecoveryIndexEntry{path, {}});
+    EXPECT_TRUE(read().current.empty());
+    EXPECT_FALSE(std::filesystem::exists(file));
+}
+
 TEST_F(SharedMergeTreeRecoveryIndex, MisplacedEntry)
 {
     index().write(initial, RecoveryIndexEntry{"/other", {}});

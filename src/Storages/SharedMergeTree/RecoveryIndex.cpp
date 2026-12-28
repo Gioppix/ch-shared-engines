@@ -3,7 +3,9 @@
 #include <Storages/SharedMergeTree/RecordValidation.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
+#include <IO/SharedThreadPools.h>
 #include <Common/SetWithMemoryTracking.h>
+#include <Common/threadPoolCallbackRunner.h>
 
 #include <algorithm>
 
@@ -28,6 +30,56 @@ std::optional<TableObject> readTable(
     if (table && (table->incarnation != incarnation || table->table_path != table_path))
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object recovery/{}/table describes another table than the one at {}", incarnation, table_path);
     return table;
+}
+
+/// The incarnations in the index that were not simply dropped. Usually that is one at most, but the index has an entry for each table that
+/// was ever dropped at this path. So this reads as little as possible of them, and in parallel.
+VectorWithMemoryTracking<String> readUnfinished(
+    const String & table_path,
+    const SharedMergeTreeRecoveryObjects & index,
+    const std::function<SharedMergeTreeRecoveryObjects(const String &)> & get_objects,
+    const std::function<void()> & check_cancelled)
+{
+    struct Listed
+    {
+        String name;
+        std::optional<RecoveryIndexEntry> entry;
+        std::optional<IncarnationEnd> end;
+    };
+    VectorWithMemoryTracking<Listed> listed;
+    for (auto & name : index.list())
+    {
+        RecordIO::checkUUID(name);
+        listed.emplace_back(std::move(name));
+    }
+
+    ThreadPoolCallbackRunnerLocal<void> runner(getIOThreadPool().get(), ThreadName::REMOTE_FS_READ_THREAD_POOL);
+    for (auto & current : listed)
+    {
+        check_cancelled();
+        runner.enqueueAndKeepTrack([&, &current = current]
+        {
+            current.entry = index.tryRead<RecoveryIndexEntry>(current.name);
+            if (!current.entry || current.entry->table_path == table_path)
+                current.end = get_objects(current.name).tryRead<IncarnationEnd>("end");
+        });
+    }
+    runner.waitForAllToFinishAndRethrowFirstError();
+
+    const auto hash = getRecoveryIndexName(table_path);
+    VectorWithMemoryTracking<String> result;
+    for (auto & [name, entry, end] : listed)
+    {
+        /// The entry of an incarnation that has ended can be deleted after the listing. Its end is never deleted.
+        if (!entry && end)
+            continue;
+        if (!entry || getRecoveryIndexName(entry->table_path) != hash)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing or misplaced recovery index entry {} for the path {}", name, table_path);
+        checkKeeperPath(entry->table_path);
+        if (entry->table_path == table_path && (!end || end->successor))
+            result.emplace_back(std::move(name));
+    }
+    return result;
 }
 
 }
@@ -96,16 +148,10 @@ RecoveryIndex readRecoveryIndex(
         }
     };
 
-    const auto hash = getRecoveryIndexName(table_path);
-    for (const auto & name : index.list())
+    for (const auto & name : readUnfinished(table_path, index, get_objects, check_cancelled))
     {
         check_cancelled();
-        RecordIO::checkUUID(name);
-        const auto entry = index.tryRead<RecoveryIndexEntry>(name);
-        if (!entry || getRecoveryIndexName(entry->table_path) != hash)
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing or misplaced recovery index entry {} for the path {}", name, table_path);
-        checkKeeperPath(entry->table_path);
-        if (entry->table_path != table_path || real.contains(name))
+        if (real.contains(name))
             continue;
 
         /// Walk each history once, from its original `CREATE`. This also covers a listing that contains only the entry
@@ -116,7 +162,10 @@ RecoveryIndex readRecoveryIndex(
         {
             if (!history || !real.contains(history->predecessors.back().incarnation))
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "Unknown predecessor of the recovery attempt {} at {}", name, table_path);
-            result.attempts.emplace(name, *readTable(get_objects(name), name, table_path, /*required=*/ true));
+            /// After the decision for another successor, or for a drop, the objects of the attempt can be deleted.
+            const bool is_undecided = result.current.contains(history->predecessors.back().incarnation);
+            if (auto table = readTable(get_objects(name), name, table_path, /*required=*/ is_undecided))
+                result.attempts.emplace(name, std::move(*table));
         }
     }
     return result;
