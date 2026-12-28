@@ -46,6 +46,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_updater_fail_at_request[];
     extern const char smt_apply_log_pause_before_entry[];
     extern const char smt_keep_unknown_outcome[];
     extern const char smt_load_parts_fail[];
@@ -721,7 +722,13 @@ void SharedMergeTreePartsUpdater::applyLog()
     {
         /// Only a statement that asks for the head needs this. A watch comes from the server of this session anyway.
         if (request)
+        {
+            fiu_do_on(FailPoints::smt_updater_fail_at_request,
+            {
+                throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected failure before the log is read");
+            });
             current->keeper->sync(current->table->logPath());
+        }
 
         /// An own commit wakes the task up twice, through its watch and through `acknowledge`. The second time, nothing is new.
         const bool has_news = request || position < acknowledged || !isWatchingNextEntry();

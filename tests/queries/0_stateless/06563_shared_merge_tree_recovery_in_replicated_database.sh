@@ -26,6 +26,7 @@ function sql()
 
 function disable_failpoints()
 {
+    sql "SYSTEM DISABLE FAILPOINT smt_updater_fail_at_request"
     sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
     sql "SYSTEM DISABLE FAILPOINT ddl_worker_short_wait_for_durability"
 }
@@ -140,6 +141,45 @@ wait
 wait_for_report
 show_reports
 sql "SELECT k FROM $db.t"
+
+echo "-- the same, and the worker cannot read the log of the table at first"
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
+start_truncate "${CLICKHOUSE_DATABASE}_unread"
+insert_later 6
+sql "SYSTEM ENABLE FAILPOINT smt_updater_fail_at_request"
+errors=$(sql "SELECT sum(value) FROM system.errors WHERE name = 'KEEPER_EXCEPTION'")
+sql "KILL QUERY WHERE query_id = '${CLICKHOUSE_DATABASE}_unread' SYNC FORMAT Null"
+wait_for "SELECT sum(value) >= $errors + 3 FROM system.errors WHERE name = 'KEEPER_EXCEPTION'"
+show_reports
+sql "SYSTEM DISABLE FAILPOINT smt_updater_fail_at_request"
+sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+wait
+wait_for_report
+show_reports
+sql "SELECT k FROM $db.t"
+
+echo "-- another statement was reported and still waits for its mutation. It does not stop the queue"
+sql "CREATE TABLE $db.slow (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{shard}/slow', '{replica}') ORDER BY k
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+sql "INSERT INTO $db.slow VALUES (1, 1)"
+sql "ALTER TABLE $db.slow MODIFY COLUMN v String" --query_id "${CLICKHOUSE_DATABASE}_slow" --alter_sync 2 &
+wait_for "SELECT type = 'String' FROM system.columns WHERE database = '$db' AND table = 'slow' AND name = 'v'"
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
+start_truncate "${CLICKHOUSE_DATABASE}_beside"
+truncate_pid=$!
+show_reports
+sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+wait $truncate_pid
+show_reports
+sql "CREATE TABLE $db.next (k UInt64) ENGINE = MergeTree ORDER BY k" --database_replicated_initial_query_timeout_sec 30
+sql "SELECT count() FROM system.tables WHERE database = '$db' AND name = 'next'"
+sql "SELECT count() FROM system.processes WHERE query_id = '${CLICKHOUSE_DATABASE}_slow'"
+sql "ALTER TABLE $db.slow MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0"
+wait
+sql "SELECT * FROM $db.slow"
+sql "DROP TABLE $db.slow"
+sql "DROP TABLE $db.next"
+sql "INSERT INTO $db.t VALUES (6)"
 
 echo "-- the database is stopped before that"
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"

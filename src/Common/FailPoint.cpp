@@ -108,6 +108,7 @@ namespace DB
     REGULAR(smt_log_limit_for_small_files_is_three) \
     REGULAR(smt_insert_memory_limit_after_commit) \
     PAUSEABLE(smt_session_pause) \
+    REGULAR(smt_updater_fail_at_request) \
     PAUSEABLE(smt_updater_pause) \
     PAUSEABLE(smt_updater_task_pause) \
     PAUSEABLE(smt_recovery_task_pause) \
