@@ -1,0 +1,23 @@
+-- one failure
+TABLE_IS_READ_ONLY
+1
+2
+-- before the epoch is created, an attempt leaves nothing in Keeper
+0
+-- three failures
+0
+1
+2
+-- after the epoch was created, a sign of life does not begin the next attempt
+3
+1
+2
+3
+-- the same with an error that goes away by itself: the first pause has 0.1 s, each one twice as much, and a statement waits
+1
+1
+2
+3
+4
+-- one error of the other kind after several short pauses does not make the pause much longer
+4

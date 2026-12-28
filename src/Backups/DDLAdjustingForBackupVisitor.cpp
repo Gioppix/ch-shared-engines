@@ -47,7 +47,7 @@ namespace
 
     void visitStorageReplicatedTableEngine(ASTStorage & storage, const DDLAdjustingForBackupVisitor::Data & data)
     {
-        /// Precondition: engine_name.starts_with("Replicated") && engine_name.ends_with("MergeTree")
+        /// Precondition: engine_name starts with "Replicated" or "Shared", and ends with "MergeTree"
 
         /// Before storing the metadata in a backup we have to find a zookeeper path in its definition and turn the table's UUID in there
         /// back into "{uuid}", and also we probably can remove the zookeeper path and replica name if they're default.
@@ -109,7 +109,8 @@ namespace
             visitStorageSystemTableEngine(storage, data);
         else if (engine_name == "Alias")
             visitStorageAliasTableEngine(data);
-        else if (engine_name.starts_with("Replicated") && engine_name.ends_with("MergeTree"))
+        else if ((engine_name.starts_with("Replicated") || engine_name.starts_with("Shared")) && engine_name.ends_with("MergeTree"))
+            /// Without this, `RESTORE TABLE t AS t2` would use the path of `t`. For `SharedMergeTree` that means to join the living table.
             visitStorageReplicatedTableEngine(storage, data);
         else if (engine_name == "Replicated")
             visitStorageReplicatedDatabaseEngine(storage);

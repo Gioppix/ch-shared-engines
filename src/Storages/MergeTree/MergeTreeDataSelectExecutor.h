@@ -478,6 +478,7 @@ public:
         bool use_sampling,
         const MergeTreeData::MutationsSnapshotPtr & mutations_snapshot,
         const ReadFromMergeTree::Indexes & indexes,
+        UInt64 salt,
         const ContextPtr & context,
         LoggerPtr log);
 
