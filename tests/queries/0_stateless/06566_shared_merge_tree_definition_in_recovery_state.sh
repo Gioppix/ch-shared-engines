@@ -46,7 +46,8 @@ echo "-- a new state"
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_write_base_always"
 sql "ALTER TABLE ordinary ADD COLUMN v UInt64"
 for _ in {1..300}; do
-    [[ $(sql "SELECT count() FROM s3('$directory/{first,delta}-*', 'clickhouse', 'clickhouse', 'One')") == 0 ]] && break
+    [[ $(sql "SELECT countIf(_file LIKE 'base-%'), countIf(_file NOT LIKE 'base-%')
+        FROM s3('$directory/{first,delta,base}-*', 'clickhouse', 'clickhouse', 'One') FORMAT CSV") == "1,0" ]] && break
     sleep 0.1
 done
 sql "SYSTEM DISABLE FAILPOINT smt_recovery_write_base_always"
