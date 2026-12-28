@@ -494,7 +494,9 @@ class Session:
                             if body != f"{row}\n".encode():
                                 raise RuntimeError(f"wrong answer for {row}")
                             return seconds
-                        closed_loop(clients, self.small(10, 5), step)
+                        _, errors, _ = closed_loop(clients, self.small(10, 5), step)
+                        if errors:
+                            raise ClickHouseError(f"lookup warm-up: {errors[0]}")
                         counting[0] = prefix
                         times, errors, seconds = closed_loop(clients, self.small(item["seconds"], 10), step)
                         return self.latencies(times, errors, seconds, clients, self.server_times(side, prefix))
