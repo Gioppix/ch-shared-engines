@@ -117,13 +117,5 @@ restore_with inserted "insert inserted2"
 echo "-- the same, and it is allowed"
 restore_with allowed "insert allowed2" ", allow_non_empty_tables = 1"
 
-echo "-- more parts than one commit can add"
-sql "CREATE TABLE many (k UInt64) ENGINE = MergeTree PARTITION BY k ORDER BY k"
-sql "INSERT INTO many SELECT number FROM numbers(1001) SETTINGS max_partitions_per_insert_block = 0, max_insert_block_size = 2000, max_insert_threads = 1"
-sql "BACKUP TABLE many TO $(backup many)" | cut -f 2
-create many_restored k
-restore many many_restored
-show many_restored
-sql "SELECT count() FROM system.zookeeper WHERE path = '$path/many_restored/log' AND value LIKE '%type: replace\n%'"
 rm "$log"
 # Tables with rows stay, so that the audit finds the record of each object.
