@@ -6,6 +6,7 @@
 #include <Storages/SharedMergeTree/Records.h>
 #include <Common/Logger_fwd.h>
 
+#include <ctime>
 #include <optional>
 
 
@@ -47,6 +48,14 @@ public:
 
     /// The names of all objects, in no particular order. More than one request can be needed, and what changes meanwhile can be missing.
     VectorWithMemoryTracking<String> list() const;
+
+    struct ListedObject
+    {
+        String name;
+        /// By the clock of the object storage.
+        time_t last_modified = 0;
+    };
+    VectorWithMemoryTracking<ListedObject> listWithTimes() const;
 
     /// For objects that decide nothing any more. Throws if one of them can still be there. While the deletion of objects is switched off,
     /// nothing happens, and it returns false.

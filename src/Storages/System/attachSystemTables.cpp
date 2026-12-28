@@ -61,6 +61,7 @@
 #include <Storages/System/StorageSystemDatabaseReplicas.h>
 #include <Storages/System/StorageSystemReplicationQueue.h>
 #include <Storages/System/StorageSystemSharedMergeTreeDropped.h>
+#include <Storages/System/StorageSystemSharedMergeTreeRecoverable.h>
 #include <Storages/System/StorageSystemSharedMergeTreeEpochs.h>
 #include <Storages/System/StorageSystemSharedMergeTreeGarbage.h>
 #include <Storages/System/StorageSystemVirtualParts.h>
@@ -3181,6 +3182,35 @@ WHERE drop_time < now() - INTERVAL 10 DAY OR last_error != '';
 
 .see_also
 - [system.replicas](/reference/system-tables/replicas)
+)DOCS_MD");
+    attach<StorageSystemSharedMergeTreeRecoverable>(context, system_database, "shared_merge_tree_recoverable", R"DOCS_MD(
+.description
+Contains a row for each `SharedMergeTree` table whose state is in the object storage, so that it can be recovered if ClickHouse Keeper is lost. These are the tables that were created with a `shared_merge_tree_recovery_period_seconds` above 0 and were not dropped. A table that is in use has a row, too.
+
+This table does not need ClickHouse Keeper. It reads the objects of all disks of the server that store their data in object storage, with the states of all tables. This can take long, so use a condition on `path` if there are many tables. An error of one table, or of one disk, is in `last_error` and does not hide the others.
+
+Reading this table needs the right `SHOW TABLES` for all databases. Otherwise it is empty.
+
+.examples
+Compare the tables that can be recovered with what you expect, before you recover one of them:
+
+```sql
+SELECT path, state, last_write_time, parts, rows, uses_data_of, last_error
+FROM system.shared_merge_tree_recoverable
+ORDER BY path;
+```
+
+Get the statement for a table whose definition is lost on all servers. Check it before you execute it, and fill in the hidden secrets.
+
+```sql
+SELECT attach_query
+FROM system.shared_merge_tree_recoverable
+WHERE path = '/clickhouse/tables/01/hits'
+FORMAT TSVRaw;
+```
+
+.see_also
+- [system.shared_merge_tree_dropped](/reference/system-tables/shared_merge_tree_dropped)
 )DOCS_MD");
     attach<StorageSystemSharedMergeTreeEpochs>(context, system_database, "shared_merge_tree_epochs", R"DOCS_MD(
 .description
