@@ -60,7 +60,7 @@ echo "-- refused: another partition ID"
 check day "d Date" "d" "k" "toDate('2026-01-01') + number % 3" "d UInt16" "toUInt16(d) = toUInt16(toDate('2026-01-02'))"
 check day_low_cardinality "d LowCardinality(Date)" "d" "k" "toDate('2026-01-01') + number % 3" "d Date" "d = '2026-01-02'"
 check day_of_string "t Tuple(s LowCardinality(String), x UInt8)" "toDate(t.s)" "k" "(toString(toDate('2026-01-01') + number % 3), 1)" "t Tuple(s String, x UInt8)" "toDate(t.s) = '2026-01-02'"
-check address_of_string "t Tuple(s LowCardinality(String), x UInt8)" "toIPv4(t.s)" "k" "('10.0.0.' || toString(number % 3), 1)" "t Tuple(s String, x UInt8)" "toIPv4(t.s) = toIPv4('10.0.0.1')"
+check address_of_string "t Tuple(s String, x UInt8)" "toIPv4(t.s)" "k" "('10.0.0.' || toString(number % 3), 1)" "t Tuple(s LowCardinality(String), x UInt8)" "toIPv4(t.s) = toIPv4('10.0.0.1')"
 
 echo "-- refused: a TTL depends on the column"
 check row_ttl "d DateTime('UTC')" "tuple()" "k TTL toDate(d) + INTERVAL 100 YEAR" "$hours" "d DateTime('Asia/Tokyo')" "toHour(d) = 5"
