@@ -18,6 +18,7 @@ For the person who operates servers with `SharedMergeTree` tables. Each part say
 - **The clocks of the Keeper nodes** have to be synchronized. The time for which removed data stays is measured with them.
 - **The bucket:** all servers use the same bucket and prefix, and nothing else writes there. Prepare a policy that denies `DeleteObject` for this prefix, so that you can switch it on within a minute. Versioning of the bucket is the only way back for an object that was deleted.
 - **`background_schedule_pool_size`** stays at its default of 512 or above. With 16 threads and 1,000 tables, merges of all engines on the server fall behind (measured 2026-12-27).
+- **No `compatibility` below 26.9 in the profile of the users.** It turns off `load_marks_asynchronously`, and below 27.1 also `load_primary_index_asynchronously`. Then queries that are not in the cache wait for one request after the other. Measured on 2026-12-27 with 26 ms for each request: 4.4 s instead of 0.4 s for a query over many columns. If an older `compatibility` is needed, set both to `1` explicitly.
 - **Monitoring:** the alerts of the next part.
 
 ## Alerts
@@ -135,6 +136,35 @@ SELECT database, table, name, open_exception FROM system.virtual_parts WHERE NOT
 3. **403:** the credentials or the policy of the bucket. If you have denied `DeleteObject` yourself, only the cleaning fails with 403, and that is intended.
 4. **A single part cannot be read, and all others can:** stop the deletion first, then look for the object in the bucket. `ALTER TABLE ... DETACH PART` takes the part out of the table, so that queries work again without its rows.
 5. When the storage is back, look for tables that are still readonly.
+
+## Merges fall behind
+
+The number of active parts keeps growing. Check the running merges on all replicas. Any of them can take a job for the table.
+
+```sql
+SELECT hostName(), result_part_name, num_parts, elapsed, progress
+FROM clusterAllReplicas('my_cluster', system.merges)
+WHERE database = 'db' AND table = 'events' AND NOT is_mutation
+ORDER BY elapsed DESC;
+```
+
+If the part log is enabled, look for the start and finish of each job on the same server. Allow for the time it takes to flush the log.
+
+```sql
+SELECT hostName(), event_time_microseconds, event_type, part_name,
+       length(merged_from) AS inputs, duration_ms, size_in_bytes,
+       ProfileEvents['DiskS3GetObject'] AS gets, error
+FROM clusterAllReplicas('my_cluster', system.part_log)
+WHERE database = 'db' AND table = 'events'
+  AND event_time >= now() - INTERVAL 15 MINUTE
+  AND event_type IN ('MergePartsStart', 'MergeParts')
+ORDER BY event_time_microseconds DESC
+LIMIT 100;
+```
+
+- **Long gaps before jobs start.** Check whether merges were stopped, whether parts are eligible to merge and whether other tables occupy the background pool.
+- **Long jobs.** Compare `duration_ms` and `gets` on the finish records for merges of similar size. A replica with cold inputs may fetch each part from object storage. Check for throttling before increasing concurrency.
+- **One job takes nearly all the parts and other cores are idle.** Try a smaller `max_parts_to_merge_at_once` on a test table. Several disjoint merges can then run together. Compare the time to drain the backlog, the parts left and the sum of `size_in_bytes` over successful merges, including later merges of their output. Smaller jobs can cost extra rewrites. This setting does not limit `OPTIMIZE FINAL`.
 
 ## The log grows
 

@@ -11,6 +11,7 @@
 #include <Storages/DropPostponedException.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/SharedMergeTree/RecoveryChain.h>
+#include <Storages/SharedMergeTree/RecoveryIndex.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
@@ -445,8 +446,24 @@ void SharedMergeTreeSession::createOrJoin(
         {
             case SharedMergeTreeKeeper::OpenState::Missing:
             case SharedMergeTreeKeeper::OpenState::Empty:
+            {
+                /// An empty node can have been created after the loss of Keeper. See "CREATE TABLE over lost data" in RECOVERY.md.
+                const auto found = readRecoveryIndex(
+                    identity.table_path, callbacks.get_recovery_index(identity.table_path), callbacks.get_recovery_objects, check_cancelled);
+                if (!found.current.empty())
+                {
+                    /// A concurrent CREATE can have finished and written its index entry since our first look. Join that table as usual.
+                    const auto state = open(*keeper).state;
+                    if (state != SharedMergeTreeKeeper::OpenState::Missing && state != SharedMergeTreeKeeper::OpenState::Empty)
+                        continue;
+                    throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                        "Cannot create a table at {} because the object storage still has the table {} at this path. "
+                        "Check the Keeper configuration and use SYSTEM RESTORE REPLICA if Keeper was lost",
+                        identity.table_path, found.current.begin()->first);
+                }
                 createTable(*keeper, definition, unfinished);
                 continue;
+            }
             case SharedMergeTreeKeeper::OpenState::Dropping:
                 LOG_INFO(log, "Finishing the drop of the table {} at {} first", opened.table->getMarker().incarnation, identity.table_path);
                 try

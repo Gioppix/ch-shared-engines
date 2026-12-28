@@ -2164,6 +2164,63 @@ TEST_F(SharedMergeTreeKeeperTest, ReplaceIsOneCommitWithSeveralBlockNumbers)
     EXPECT_EQ(parseRecord<BlockNumbers>(zk->get(parent)).void_ranges.front().last, commit->blockNumber() - 1);
 }
 
+TEST_F(SharedMergeTreeKeeperTest, AdditionsToSeveralPartitionsAreOneCommit)
+{
+    const auto old = insertParts(1).front();
+    const Strings partitions{"a", "b", "a"};
+    auto make_additions = [&](const auto & commit)
+    {
+        auto result = entry("replace", 'f', AttemptID::parse(zkutil::zooKeeperNodeName(commit.fencePath())).counter);
+        for (size_t i = 0; i < partitions.size(); ++i)
+        {
+            auto & part = result.added.emplace_back().part;
+            part = parseRecord<PartRecord>(zk->get(table.partsPath() + "/" + old.name));
+            const AttemptID id{owner.epoch, 'c', i};
+            part.uid = id.toString();
+            part.name = fmt::format("{0}_{1}_{1}_2", partitions[i], commit.blockNumbers()[i]);
+            part.blobs.front().key = id.blobKey(marker.incarnation, marker.shards, 0);
+        }
+        return result;
+    };
+
+    {
+        auto commit = table.allocateAdditions(client, joined, AttemptID{owner.epoch, 'f', 10}, partitions);
+        ASSERT_EQ(commit->blockNumbers().size(), 3);
+        EXPECT_EQ(commit->blockNumber(), 0);
+        EXPECT_LT(commit->blockNumbers()[0], commit->blockNumbers()[2]);
+        EXPECT_EQ(zk->getChildren(table.blockNumbersPath("a")).size(), 2);
+        EXPECT_EQ(zk->getChildren(table.blockNumbersPath("b")).size(), 1);
+
+        /// A drop of one partition takes its block number away. Then nothing is added to the other one either.
+        const auto view = table.readPartitions(*zk, joined, {"b"});
+        const auto drop = table.allocateDrop(client, joined, "b", view.at("b"));
+        table.removeEarlierFences(*drop, view.at("b"));
+        const auto refused = commit->send(make_additions(*commit), pin(0));
+        ASSERT_TRUE(std::holds_alternative<Refused>(refused));
+        EXPECT_EQ(std::get<Refused>(refused).reason, Refused::Reason::Fence);
+        EXPECT_EQ(zk->getChildren(table.partsPath()), Strings{old.name});
+    }
+    EXPECT_TRUE(zk->getChildren(table.blockNumbersPath("a")).empty());
+    EXPECT_TRUE(zk->getChildren(table.blockNumbersPath("b")).empty());
+
+    auto commit = table.allocateAdditions(client, joined, AttemptID{owner.epoch, 'f', 11}, partitions);
+    /// The parts of two partitions are exchanged.
+    auto wrong = make_additions(*commit);
+    std::swap(wrong.added[0], wrong.added[1]);
+    EXPECT_THROW(commit->send(wrong, pin(0)), Exception);
+    /// Without a fence below the new parts, nothing can be removed.
+    wrong = make_additions(*commit);
+    wrong.void_ranges.push_back({{0, 0}, "a"});
+    EXPECT_THROW(commit->send(wrong, pin(0)), Exception);
+    EXPECT_FALSE(commit->mayBeCommitted());
+
+    ASSERT_TRUE(std::holds_alternative<Committed>(commit->send(make_additions(*commit), pin(0))));
+    EXPECT_EQ(zk->getChildren(table.partsPath()).size(), 4);
+    EXPECT_TRUE(zk->getChildren(table.blockNumbersPath("a")).empty());
+    EXPECT_TRUE(zk->getChildren(table.blockNumbersPath("b")).empty());
+    EXPECT_FALSE(zk->exists(commit->fencePath()));
+}
+
 /// `MOVE PARTITION` from `table` to another one.
 class SharedMergeTreeKeeperMoveTest : public SharedMergeTreeKeeperTest
 {
