@@ -33,6 +33,8 @@ SETTINGS storage_policy = 's3';
 - The server setting `shared_merge_tree_root_path` has to be the same on all servers that share tables, and must not change while there are any.
 - The database has to be `Atomic` or `Replicated`.
 
+The default settings are right for object storage. If the setting `compatibility` names a version before 27.1, set `load_marks_asynchronously = 1` and `load_primary_index_asynchronously = 1` as well. Otherwise queries on data that is not in the cache can be many times slower.
+
 The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` database, or if the statement names the UUID. So to add a replica later, take the UUID of the table from `system.tables` and run the same statement on the new server with `CREATE TABLE events UUID '...'` and without `ON CLUSTER`. With a path that has no `{uuid}`, the same `CREATE` is enough.
 
 ## Remove a replica {#remove-a-replica}

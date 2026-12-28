@@ -18,6 +18,7 @@ For the person who operates servers with `SharedMergeTree` tables. Each part say
 - **The clocks of the Keeper nodes** have to be synchronized. The time for which removed data stays is measured with them.
 - **The bucket:** all servers use the same bucket and prefix, and nothing else writes there. Prepare a policy that denies `DeleteObject` for this prefix, so that you can switch it on within a minute. Versioning of the bucket is the only way back for an object that was deleted.
 - **`background_schedule_pool_size`** stays at its default of 512 or above. With 16 threads and 1,000 tables, merges of all engines on the server fall behind (measured 2026-12-27).
+- **No `compatibility` below 26.9 in the profile of the users.** It turns off `load_marks_asynchronously`, and below 27.1 also `load_primary_index_asynchronously`. Then queries that are not in the cache wait for one request after the other. Measured on 2026-12-27 with 26 ms for each request: 4.4 s instead of 0.4 s for a query over many columns. If an older `compatibility` is needed, set both to `1` explicitly.
 - **Monitoring:** the alerts of the next part.
 
 ## Alerts
