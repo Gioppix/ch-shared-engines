@@ -37,7 +37,7 @@ function show_definitions()
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 sql "CREATE TABLE ordinary (k UInt64) ENGINE = SharedMergeTree('$path/ordinary', '1') ORDER BY k
-    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000 COMMENT 'a comment'"
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1 COMMENT 'a comment'"
 directory=$(get_directory "$path/ordinary")
 echo "-- the first state"
 show_definitions "$directory"
@@ -51,7 +51,7 @@ for _ in {1..300}; do
 done
 sql "SYSTEM DISABLE FAILPOINT smt_recovery_write_base_always"
 show_definitions "$directory"
-sql "SELECT countIf(line LIKE 'columns: %`v` UInt64%') > 0 FROM s3('$directory/base-*', 'clickhouse', 'clickhouse', 'LineAsString')"
+sql "SELECT countIf(line LIKE 'columns: %v% UInt64%') > 0 FROM s3('$directory/base-*', 'clickhouse', 'clickhouse', 'LineAsString')"
 
 echo "-- a statement with a secret"
 # The disk is another one than the one of the server, but it has the same objects.

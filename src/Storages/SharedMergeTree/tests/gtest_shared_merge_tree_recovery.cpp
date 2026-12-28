@@ -702,20 +702,21 @@ TEST(SharedMergeTreeRecoveryState, FirstStateOfARecovery)
     EXPECT_EQ(read.replica, "r9");
     EXPECT_EQ(serializeRecord(read), text);
 
-    auto check_state = [&](auto change)
+    auto check_replaced = []<typename Record>(String content, const String & from, const String & to, const Record *)
     {
-        auto wrong = state;
-        change(wrong);
-        EXPECT_THROW(serializeRecord(wrong), Exception);
+        const auto position = content.find(from);
+        ASSERT_NE(position, String::npos) << from;
+        content.replace(position, from.size(), to);
+        EXPECT_THROW(parseRecord<Record>(content), Exception) << content;
     };
-    check_state([](TableState & wrong) { wrong.created.reset(); });
-    check_state([](TableState & wrong) { wrong.replica.reset(); });
-    check_state([](TableState & wrong) { wrong.position = 1; });
-    check_state([](TableState & wrong) { wrong.generation = 2; });
+    auto check_state = [&](const String & from, const String & to) { check_replaced(text, from, to, &state); };
+    check_state("created: 1234\n", "");
+    check_state("replica: r9\n", "");
+    check_state("position: 0\n", "position: 1\n");
+    check_state("generation: 1\n", "generation: 2\n");
     /// The author has to be an epoch that never writes again.
-    check_state([](TableState & wrong) { wrong.id = creator + "-i0"; });
-    check_state([](TableState & wrong) { wrong.id = epoch_a + "-f0"; });
-    check_state([](TableState & wrong) { wrong.id = root_b + "-f0"; });
+    for (const auto & id : {creator + "-i0", epoch_a + "-f0", root_b + "-f0"})
+        check_state("id: " + creator + "-f0\n", "id: " + id + "\n");
 
     LogEntry entry;
     entry.type = "recovered";
@@ -732,20 +733,15 @@ TEST(SharedMergeTreeRecoveryState, FirstStateOfARecovery)
     EXPECT_EQ(parseRecord<LogEntry>(entry_text).first, entry.first);
     EXPECT_EQ(serializeRecord(parseRecord<LogEntry>(entry_text)), entry_text);
 
-    auto check_entry = [&](auto change)
-    {
-        auto wrong = entry;
-        change(wrong);
-        EXPECT_THROW(serializeRecord(wrong), Exception);
-    };
-    check_entry([](LogEntry & wrong) { wrong.first.reset(); });
-    check_entry([](LogEntry & wrong) { wrong.type = "create"; });
-    check_entry([](LogEntry & wrong) { wrong.metadata.reset(); });
-    check_entry([](LogEntry & wrong) { wrong.id = creator + "-i0"; });
-    check_entry([](LogEntry & wrong) { wrong.resolved[0] = 1; });
-    check_entry([&](LogEntry & wrong) { wrong.first = StateName{.is_first = false, .generation = 1, .position = 0, .id = root_b}.toString(); });
-    check_entry([&](LogEntry & wrong) { wrong.first = StateName{.is_first = true, .generation = 2, .position = 0, .id = root_b}.toString(); });
-    check_entry([&](LogEntry & wrong) { wrong.first = StateName{.is_first = true, .generation = 1, .position = 1, .id = root_b}.toString(); });
+    auto check_entry = [&](const String & from, const String & to) { check_replaced(entry_text, from, to, &entry); };
+    check_entry("first: " + *entry.first + "\n", "");
+    check_entry("type: recovered\n", "type: create\n");
+    check_entry("metadata: " + state.metadata + "\n", "");
+    check_entry(creator + "-f0\n", creator + "-i0\n");
+    check_entry("resolved: 0\t", "resolved: 1\t");
+    check_entry("first: first-0000000001-", "first: base-0000000001-");
+    check_entry("first: first-0000000001-", "first: first-0000000002-");
+    check_entry(first.toString(), StateName{.is_first = true, .generation = 1, .position = 1, .id = root_b}.toString());
 
     /// The new log goes on from the state, and nobody can take the entry for the beginning of an empty table.
     TableState empty;
