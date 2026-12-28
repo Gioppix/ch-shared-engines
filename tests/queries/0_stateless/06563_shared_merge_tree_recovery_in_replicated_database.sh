@@ -179,9 +179,9 @@ wait_for "SELECT count() FROM $db.t"
 sql "SELECT k FROM $db.t"
 
 echo "-- another statement was reported and still waits for its mutation. It does not stop the queue"
-sql "CREATE TABLE $db.slow (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{shard}/slow', '{replica}') ORDER BY k
-    SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+sql "CREATE TABLE $db.slow (k UInt64, v UInt64) ENGINE = ReplicatedMergeTree ORDER BY k"
 sql "INSERT INTO $db.slow VALUES (1, 1)"
+sql "SYSTEM STOP MERGES $db.slow"
 sql "ALTER TABLE $db.slow MODIFY COLUMN v String" --query_id "${CLICKHOUSE_DATABASE}_slow" --alter_sync 2 &
 wait_for "SELECT type = 'String' FROM system.columns WHERE database = '$db' AND table = 'slow' AND name = 'v'"
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
@@ -194,7 +194,7 @@ show_reports
 sql "CREATE TABLE $db.next (k UInt64) ENGINE = MergeTree ORDER BY k" --database_replicated_initial_query_timeout_sec 30
 sql "SELECT count() FROM system.tables WHERE database = '$db' AND name = 'next'"
 sql "SELECT count() FROM system.processes WHERE query_id = '${CLICKHOUSE_DATABASE}_slow'"
-sql "ALTER TABLE $db.slow MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0"
+sql "SYSTEM START MERGES $db.slow"
 wait
 sql "SELECT * FROM $db.slow"
 sql "DROP TABLE $db.slow"
