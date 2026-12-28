@@ -102,6 +102,7 @@ class Session:
         for side in self.sides.values():
             if side.replicas != self.rig["replicas"] and not args.rehearsal:
                 raise ValueError(f"{side.name} has {side.replicas} replicas, the rig has {self.rig['replicas']}")
+        self.sides["ours"].settings = {**self.list["settings"]["ours_only"], **self.sides["ours"].settings}
         self.identity = {"workloads_sha256": hashlib.sha256(text).hexdigest(), "session": args.session, "rig": args.rig, "rehearsal": args.rehearsal}
         self.seed = args.session
         versions = {name: side.client.value("SELECT version()") for name, side in self.sides.items()}
@@ -419,12 +420,16 @@ class Session:
             self.unit("answers", f"Q{number}", 0, measure)
 
     def defaults(self):
-        """clickbench_hot with the defaults of each side, because that is what a user sees. It does not count."""
+        """Three classes with the defaults of each side, because that is what a user sees. They do not count. One cold pass is enough for that."""
+        rows = self.prepare_lookup()
+        self.prepare_hits()
         settings, self.settings = self.settings, {"log_queries": 1}
         try:
-            self.prepare_hits()
-            queries = {f"Q{number}": line.replace(" hits", " {table}", 1) for number, line in enumerate(self.clickbench_queries())}
-            self.reads("clickbench_hot, defaults", "hits", queries, "hot", self.small(5, 5, 2), {})
+            lookups = {f"L{number}": sql for number, sql in enumerate(self.classes["lookup_cold"]["items"])}
+            hits = {f"Q{number}": line.replace(" hits", " {table}", 1) for number, line in enumerate(self.clickbench_queries())}
+            self.reads("clickbench_hot, defaults", "hits", hits, "hot", self.small(5, 5, 2), {})
+            self.reads("clickbench_cold, defaults", "hits", hits, "cold", 1, {})
+            self.reads("lookup_cold, defaults", "lookup", lookups, "cold", self.small(5, 5, 2), {}, rows)
         finally:
             self.settings = settings
 

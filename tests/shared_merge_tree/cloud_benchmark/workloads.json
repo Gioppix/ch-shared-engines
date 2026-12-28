@@ -71,9 +71,15 @@
       "max_threads": "cpus",
       "max_memory_usage": "80 % of memory_gib"
     },
-    "reported_only": "clickbench_hot once more with the defaults of each side, because that is what a user sees. It does not count for the decision.",
+    "ours_only": {
+      "load_primary_index_asynchronously": 1,
+      "merge_tree_read_end_tasks_per_stream": 32,
+      "min_marks_per_part_to_load_statistics": 64,
+      "read_in_order_max_bytes_to_prefetch": 134217728
+    },
+    "reported_only": "clickbench_hot, clickbench_cold and lookup_cold once more with the defaults of each side, because that is what a user sees. They do not count for the decision.",
     "both": {
-      "compatibility": "the older of the two versions",
+      "compatibility": "the older of the two versions. It also turns off newer defaults that only change how the data of a table is loaded, not what is calculated. Of these, a setting that both sides have is in all, with the faster value. A setting that only our version has is in ours_only, with its default. The README has the list. It was made from all changed settings and not from results.",
       "default_compression_codec": "ZSTD(1), set for the tables of both sides. By the public documentation the default is LZ4 in open source and ZSTD(1) in Cloud.",
       "tls": "Both sides are reached with TLS."
     },
