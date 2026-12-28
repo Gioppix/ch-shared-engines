@@ -226,7 +226,7 @@ ColumnsDescription StorageSystemSharedMergeTreeRecoverable::getColumnsDescriptio
         {"bytes", make_intrusive<DataTypeUInt64>(), "The size of these parts."},
         {"detached_parts", make_intrusive<DataTypeUInt64>(), "The number of detached parts in the state."},
         {"uses_data_of", make_intrusive<DataTypeArray>(make_intrusive<DataTypeString>()),
-            "The incarnations of other tables whose objects this table uses, for example after `ATTACH PARTITION ... FROM`."},
+            "The incarnations of other tables whose objects this table uses. After a recovery, it is the lost one."},
         {"attach_query", make_intrusive<DataTypeString>(),
             "A proposal for the `ATTACH TABLE` statement if no server has a definition of the table any more. Secrets are hidden, and the "
             "name and the settings are the ones of the replica that has written the state."},

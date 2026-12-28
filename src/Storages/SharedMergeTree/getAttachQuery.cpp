@@ -41,9 +41,12 @@ String getAttachQuery(const TableState & state, ContextPtr context)
     metadata.partition_key = KeyDescription::parse(shared.partition_key, metadata.columns, {}, context, /*allow_order=*/ false);
     const auto virtuals = MergeTreeData::createVirtuals(
         shared.partition_key.empty() ? nullptr : &metadata.partition_key, metadata.columns, context);
-    metadata.sorting_key = KeyDescription::parse(shared.sorting_key, metadata.columns, virtuals, context, /*allow_order=*/ true);
-    /// Without an own definition it is the sorting key. An `ALTER TABLE ... MODIFY ORDER BY` separates the two.
-    if (create.storage->primary_key || shared.primary_key != shared.sorting_key)
+    /// If the primary key has no definition of its own, only this field is there, and it is the sorting key. An
+    /// `ALTER TABLE ... MODIFY ORDER BY` separates the two.
+    const bool has_primary_key = !shared.sorting_key.empty();
+    metadata.sorting_key = KeyDescription::parse(
+        has_primary_key ? shared.sorting_key : shared.primary_key, metadata.columns, virtuals, context, /*allow_order=*/ true);
+    if (has_primary_key)
         metadata.primary_key = KeyDescription::parse(shared.primary_key, metadata.columns, virtuals, context, /*allow_order=*/ false);
     metadata.sampling_key = KeyDescription::parse(shared.sampling_expression, metadata.columns, virtuals, context, /*allow_order=*/ false);
 

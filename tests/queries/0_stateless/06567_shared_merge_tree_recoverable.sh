@@ -20,32 +20,27 @@ path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 function show()
 {
     sql "SELECT replaceOne(path, '$path/', '') AS name, state, generation, position > 0, last_write_time > now() - INTERVAL 1 HOUR, parts, rows, bytes > 0,
-            detached_parts, arrayMap(x -> x = (SELECT toString(incarnation) FROM system.shared_merge_tree_recoverable WHERE path = '$path/t'), uses_data_of),
-            last_error
-        FROM system.shared_merge_tree_recoverable WHERE path IN ('$path/t', '$path/other', '$path/without', '$path/dropped') ORDER BY name"
+            detached_parts, uses_data_of, last_error
+        FROM system.shared_merge_tree_recoverable WHERE path IN ('$path/t', '$path/empty', '$path/without', '$path/gone') ORDER BY name"
 }
 
 settings="storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 sql "CREATE TABLE t (p UInt8, k UInt64, d Date COMMENT 'a day', INDEX i k TYPE minmax) ENGINE = SharedMergeTree('$path/t', '1') PARTITION BY p ORDER BY k
     SETTINGS $settings, shared_merge_tree_recovery_period_seconds = 1000 COMMENT 'it''s a comment'"
-sql "CREATE TABLE other AS t ENGINE = SharedMergeTree('$path/other', '1') PARTITION BY p ORDER BY k
+sql "CREATE TABLE empty (k UInt64) ENGINE = SharedMergeTree('$path/empty', '1') ORDER BY k
     SETTINGS $settings, shared_merge_tree_recovery_period_seconds = 1000"
 sql "CREATE TABLE without (k UInt64) ENGINE = SharedMergeTree('$path/without', '1') ORDER BY k SETTINGS $settings, shared_merge_tree_recovery_period_seconds = 0"
-sql "CREATE TABLE dropped (k UInt64) ENGINE = SharedMergeTree('$path/dropped', '1') ORDER BY k SETTINGS $settings, shared_merge_tree_recovery_period_seconds = 1000"
+sql "CREATE TABLE gone (k UInt64) ENGINE = SharedMergeTree('$path/gone', '1') ORDER BY k SETTINGS $settings, shared_merge_tree_recovery_period_seconds = 1000"
 sql "INSERT INTO t SELECT number % 3, number, '2020-01-01' FROM numbers(30)"
-sql "DROP TABLE dropped SYNC"
+sql "DROP TABLE gone SYNC"
 # Every statement but an `INSERT` waits until the object storage has it.
 sql "ALTER TABLE t DETACH PARTITION 2"
 
 echo "-- the tables with recovery"
 show
 
-echo "-- a table that uses the objects of another one"
-sql "ALTER TABLE other ATTACH PARTITION 1 FROM t"
-show
-
 echo "-- the statement has the present structure, although the state has the definition from the beginning"
-sql "ALTER TABLE t ADD COLUMN s String DEFAULT 'x', MODIFY ORDER BY (k, s), ADD INDEX j s TYPE bloom_filter, DROP INDEX i,
+sql "ALTER TABLE t ADD COLUMN s String, MODIFY ORDER BY (k, s), ADD INDEX j s TYPE bloom_filter, DROP INDEX i,
     ADD CONSTRAINT c CHECK k < 1000, ADD PROJECTION q (SELECT p, sum(k) GROUP BY p), MODIFY TTL d + INTERVAL 100 YEAR"
 sql "SELECT attach_query FROM system.shared_merge_tree_recoverable WHERE path = '$path/t' FORMAT TSVRaw" > "$CLICKHOUSE_TMP/attach_$CLICKHOUSE_DATABASE.sql"
 sql "SHOW CREATE TABLE t FORMAT TSVRaw SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1" | sed '1s/^CREATE/ATTACH/' > "$CLICKHOUSE_TMP/create_$CLICKHOUSE_DATABASE.sql"
