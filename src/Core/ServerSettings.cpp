@@ -246,7 +246,7 @@ A value of `0` means unlimited.
 </Note>
 )", 0) \
     DECLARE(NonZeroUInt64, max_primary_index_loading_thread_pool_size, 128, R"(
-The maximum number of threads that load primary indexes of MergeTree parts from remote disks ahead of the index analysis, shared by all queries (see the setting `load_primary_index_asynchronously`). Merges use these threads as well, to load the column statistics of their source parts from remote disks. These threads mostly wait for the remote disk, so their number does not depend on the number of CPU cores.
+The maximum number of threads that load primary indexes of MergeTree parts from remote disks ahead of the index analysis, shared by all queries (see the setting `load_primary_index_asynchronously`). Merges of `SharedMergeTree` tables use these threads as well, to load the column statistics of their source parts. These threads mostly wait for the remote disk, so their number does not depend on the number of CPU cores.
 )", 0) \
     DECLARE(UInt64, max_primary_index_loading_thread_pool_free_size, 0, R"(
 If the number of **idle** threads that load primary indexes exceeds `max_primary_index_loading_thread_pool_free_size`, ClickHouse will release resources occupied by idling threads and decrease the pool size. Threads can be created again if necessary.

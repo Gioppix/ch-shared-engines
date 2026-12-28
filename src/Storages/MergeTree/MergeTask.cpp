@@ -635,11 +635,13 @@ bool MergeTask::dropsAllRowsByTTL(const FutureMergedMutatedPart & future_part, c
             });
 }
 
-/// Loads the statistics of the source parts on remote disks before the merge asks for them. Each part takes at least one request, so without
-/// this a merge of 100 parts waits for 100 requests, one after the other. Returns nullptr if it cannot help. The result refers to the arguments.
-static std::unique_ptr<PartsReadAhead> loadStatisticsAhead(const MergeTreeData::DataPartsVector & parts, const NameSet & columns)
+/// Loads the statistics of the source parts before the merge asks for them. Each part takes at least one request to object storage, so
+/// without this a merge of 100 parts waits for 100 requests, one after the other. Only for `SharedMergeTree`. Returns nullptr if it cannot
+/// help. The result refers to `parts` and `columns`.
+static std::unique_ptr<PartsReadAhead> loadStatisticsAhead(
+    const MergeTreeData & storage, const MergeTreeData::DataPartsVector & parts, const NameSet & columns)
 {
-    if (columns.empty())
+    if (!storage.isSharedStorage() || columns.empty())
         return nullptr;
 
     VectorWithMemoryTracking<PartsReadAhead::Part> to_load(parts.size());
@@ -1211,7 +1213,7 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
         for (const auto & [column_name, _] : global_ctx->gathered_data.statistics)
             statistics_to_load.insert(column_name);
 
-        const auto statistics_ahead = loadStatisticsAhead(global_ctx->future_part->parts, statistics_to_load);
+        const auto statistics_ahead = loadStatisticsAhead(*global_ctx->data, global_ctx->future_part->parts, statistics_to_load);
 
         for (size_t part_num = 0; part_num < global_ctx->future_part->parts.size(); ++part_num)
         {
