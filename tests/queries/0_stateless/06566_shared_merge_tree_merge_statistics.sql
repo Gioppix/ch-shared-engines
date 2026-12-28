@@ -17,7 +17,7 @@ SETTINGS storage_policy = 'default', auto_statistics_types = '';
 
 CREATE TABLE full_storage (k UInt64, a UInt64 STATISTICS(minmax, uniq), b String STATISTICS(uniq))
 ENGINE = SharedMergeTree('/clickhouse/tables/{database}/full_storage', '1') ORDER BY k
-SETTINGS min_bytes_for_full_part_storage = 0, storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, auto_statistics_types = '';
+SETTINGS min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = '1G', storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, auto_statistics_types = '';
 
 CREATE TABLE packed_storage (k UInt64, a UInt64 STATISTICS(minmax, uniq), b String STATISTICS(uniq))
 ENGINE = SharedMergeTree('/clickhouse/tables/{database}/packed_storage', '1') ORDER BY k
@@ -25,17 +25,17 @@ SETTINGS min_bytes_for_full_part_storage = '1G', storage_policy = 's3_cache', sh
 
 SYSTEM STOP MERGES plain;
 
-INSERT INTO plain SELECT number, number * 7, toString(number % 300) FROM numbers(2000) SETTINGS materialize_statistics_on_insert = 1;
-INSERT INTO plain SELECT number + 2000, 100000, 'x' FROM numbers(100) SETTINGS materialize_statistics_on_insert = 0;
-INSERT INTO plain SELECT number + 3000, number * 7, toString(number % 300) FROM numbers(2000) SETTINGS materialize_statistics_on_insert = 1;
+INSERT INTO plain SELECT number, number * 7, toString(number % 300) FROM numbers(900) SETTINGS materialize_statistics_on_insert = 1;
+INSERT INTO plain SELECT number + 1000, 100000, 'x' FROM numbers(100) SETTINGS materialize_statistics_on_insert = 0;
+INSERT INTO plain SELECT number + 2000, number * 7, toString(number % 300) FROM numbers(900) SETTINGS materialize_statistics_on_insert = 1;
 
-INSERT INTO full_storage SELECT number, number * 7, toString(number % 300) FROM numbers(2000) SETTINGS materialize_statistics_on_insert = 1;
-INSERT INTO full_storage SELECT number + 2000, 100000, 'x' FROM numbers(100) SETTINGS materialize_statistics_on_insert = 0;
-INSERT INTO full_storage SELECT number + 3000, number * 7, toString(number % 300) FROM numbers(2000) SETTINGS materialize_statistics_on_insert = 1;
+INSERT INTO full_storage SELECT number, number * 7, toString(number % 300) FROM numbers(900) SETTINGS materialize_statistics_on_insert = 1;
+INSERT INTO full_storage SELECT number + 1000, 100000, 'x' FROM numbers(100) SETTINGS materialize_statistics_on_insert = 0;
+INSERT INTO full_storage SELECT number + 2000, number * 7, toString(number % 300) FROM numbers(900) SETTINGS materialize_statistics_on_insert = 1;
 
-INSERT INTO packed_storage SELECT number, number * 7, toString(number % 300) FROM numbers(2000) SETTINGS materialize_statistics_on_insert = 1;
-INSERT INTO packed_storage SELECT number + 2000, 100000, 'x' FROM numbers(100) SETTINGS materialize_statistics_on_insert = 0;
-INSERT INTO packed_storage SELECT number + 3000, number * 7, toString(number % 300) FROM numbers(2000) SETTINGS materialize_statistics_on_insert = 1;
+INSERT INTO packed_storage SELECT number, number * 7, toString(number % 300) FROM numbers(900) SETTINGS materialize_statistics_on_insert = 1;
+INSERT INTO packed_storage SELECT number + 1000, 100000, 'x' FROM numbers(100) SETTINGS materialize_statistics_on_insert = 0;
+INSERT INTO packed_storage SELECT number + 2000, number * 7, toString(number % 300) FROM numbers(900) SETTINGS materialize_statistics_on_insert = 1;
 
 SELECT table, part_storage_type, count() FROM system.parts
 WHERE database = currentDatabase() AND active AND table != 'plain' GROUP BY ALL ORDER BY ALL;
@@ -51,7 +51,7 @@ OPTIMIZE TABLE full_storage FINAL;
 OPTIMIZE TABLE packed_storage FINAL;
 
 SELECT column, table, statistics, estimates.min, estimates.max, estimates.cardinality FROM system.parts_columns
-WHERE database = currentDatabase() AND active AND column != 'k' ORDER BY ALL;
+WHERE database = currentDatabase() AND active AND column IN ('a', 'b') ORDER BY ALL;
 
 SELECT count(), sum(a), uniqExact(b) FROM full_storage;
 SELECT count(), sum(a), uniqExact(b) FROM packed_storage;
