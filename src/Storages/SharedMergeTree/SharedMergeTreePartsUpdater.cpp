@@ -1395,13 +1395,15 @@ MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(
         while (res.size() < snapshot.size())
         {
             const auto & part = *snapshot[res.size()];
+            /// Before `part`, because a backup can have opened it since. Only the pointers of the backup keep the objects of such a part. It cannot
+            /// be added to `RemovedParts::parts`: `open` would have to wait for `apply_mutex`, which is held during requests to Keeper.
+            if (part.is_removed)
+                break;
             if (part.part)
             {
                 res.push_back(part.part);
                 continue;
             }
-            if (part.is_removed)
-                break;
             if (opening_stopped)
                 throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table is shut down");
             if (part.failures > failures_before[res.size()])
