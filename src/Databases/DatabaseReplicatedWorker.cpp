@@ -250,9 +250,9 @@ void DatabaseReplicatedDDLWorker::waitForForegroundTasks()
 {
     std::unique_lock lock{mutex};
     chassert(stop_flag || initial_queries_stopped);
-    if (foreground_tasks)
-        LOG_TRACE(log, "Waiting for {} admitted initial queries", foreground_tasks);
-    foreground_tasks_finished.wait(lock, [&] { return foreground_tasks == 0; });
+    if (!foreground_entries.empty())
+        LOG_TRACE(log, "Waiting for {} admitted initial queries", foreground_entries.size());
+    foreground_tasks_finished.wait(lock, [&] { return foreground_entries.empty(); });
 }
 
 void DatabaseReplicatedDDLWorker::initializeReplication()
@@ -609,14 +609,13 @@ String DatabaseReplicatedDDLWorker::tryEnqueueAndExecuteEntry(DDLLogEntry & entr
 
         /// The predicate above has checked `stop_flag` and `initial_queries_stopped` under `mutex`,
         /// so `waitForForegroundTasks` will wait for this query.
-        ++foreground_tasks;
+        foreground_entries.emplace(entry_name);
     }
 
     SCOPE_EXIT({
         std::lock_guard lock{mutex};
-        --foreground_tasks;
-        if (foreground_tasks == 0)
-            foreground_tasks_finished.notify_all();
+        foreground_entries.erase(entry_name);
+        foreground_tasks_finished.notify_all();
     });
 
     FailPointInjection::pauseFailPoint(FailPoints::database_replicated_pause_before_initial_query_execution);
@@ -824,7 +823,8 @@ DDLTaskPtr DatabaseReplicatedDDLWorker::initAndCheckTask(const String & entry_na
         Stopwatch watch;
         {
             std::unique_lock lock{mutex};
-            while (foreground_tasks && !stop_flag)
+            /// Not for the other ones: an `ALTER` that was reported long ago can still wait for its mutation.
+            while (foreground_entries.contains(entry_name) && !stop_flag)
                 foreground_tasks_finished.wait_for(lock, std::chrono::seconds(1));
         }
         if (stop_flag)

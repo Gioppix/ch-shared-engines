@@ -1040,6 +1040,7 @@ void StorageSharedMergeTree::waitForDurability(UInt64 timeout_ms, const std::fun
         if (watch.elapsedMilliseconds() >= timeout_ms)
             throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Waited {} seconds in vain", timeout_ms / 1000);
     };
+    size_t failures = 0;
     while (true)
     {
         check();
@@ -1053,14 +1054,15 @@ void StorageSharedMergeTree::waitForDurability(UInt64 timeout_ms, const std::fun
                 recovery->waitForEntry(updater->getPosition(), check);
                 return;
             }
-            catch (const Exception &)
+            catch (...)
             {
-                /// Otherwise the session has changed.
-                if (session->tryGetJoined() == joined)
-                    throw;
+                check();
+                /// After an exception, nobody would ever report the query. So an error that can go away, like a lost connection, only costs
+                /// time.
+                tryLogCurrentException(log, "Cannot find out whether the object storage has the change, will try again");
             }
         }
-        sleepForMilliseconds(100);
+        sleepForMilliseconds(std::min<UInt64>(5000, 100ULL << std::min<size_t>(failures++, 6)));
     }
 }
 
