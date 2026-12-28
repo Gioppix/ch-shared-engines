@@ -37,7 +37,11 @@ function read_node()
 
 function write_node()
 {
-    $CLICKHOUSE_KEEPER_CLIENT -q "set '$1' '${2%end}'"
+    # The client reads the value like a string literal.
+    local value="${2%end}"
+    value="${value//\\/\\\\}"
+    value="${value//\'/\\\'}"
+    $CLICKHOUSE_KEEPER_CLIENT -q "set '$1' '$value'"
 }
 
 create 1
