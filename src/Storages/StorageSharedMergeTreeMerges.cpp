@@ -860,12 +860,6 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     const auto joined = session->tryGetJoined();
     if (!joined)
         return false;
-    /// A replica that catches up would select from old parts, and other replicas are ahead of it anyway.
-    if (updater->isBusy())
-    {
-        LOG_TRACE(log, "Not selecting a merge, because the log of the table is being applied");
-        return false;
-    }
 
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::scheduleDataProcessingJob");
     const auto selector = tryMakeMergeSelector(*this, /*aggressive=*/ false);

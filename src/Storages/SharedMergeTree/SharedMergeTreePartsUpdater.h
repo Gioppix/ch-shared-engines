@@ -142,9 +142,6 @@ public:
     /// that does not help if it is small or if several types wait. So this thread applies the log itself, and throws if another one does
     /// that for too long. Not for queries, because the memory limit of a query, or its end, could stop it in the middle.
     Snapshot applyToHeadInBackground(const JoinedPtr & joined_, const NameSet & partition_ids);
-    /// True if another thread has been applying the log for a while. A task that comes back later anyway can ask this before it begins,
-    /// and then `applyToHeadInBackground` hardly ever throws because of that.
-    bool isBusy() const;
     /// The same without the parts. Returns false after the timeout.
     bool waitForHead(const JoinedPtr & joined_, const CheckCancelled & check_cancelled, std::optional<UInt64> timeout_ms = {});
 

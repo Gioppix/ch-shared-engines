@@ -80,7 +80,6 @@ constexpr size_t pinned_position_period_ms = 100;
 constexpr auto cancellation_period = std::chrono::milliseconds(100);
 /// How long a task of the background schedule pool waits for another thread that applies the log.
 constexpr auto max_background_wait = std::chrono::seconds(5);
-constexpr auto max_wait_until_busy = std::chrono::milliseconds(500);
 
 size_t getRetryDelay(size_t failures)
 {
@@ -1277,12 +1276,6 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::applyToHeadIn
         }
     }
     return getSnapshot(partition_ids);
-}
-
-bool SharedMergeTreePartsUpdater::isBusy() const
-{
-    std::unique_lock lock(apply_mutex, max_wait_until_busy);
-    return !lock;
 }
 
 void SharedMergeTreePartsUpdater::schedule()
