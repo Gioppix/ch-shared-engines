@@ -57,11 +57,11 @@ VectorWithMemoryTracking<String> readUnfinished(
     for (auto & current : listed)
     {
         check_cancelled();
-        runner.enqueueAndKeepTrack([&, &current = current]
+        runner.enqueueAndKeepTrack([&, &one = current]
         {
-            current.entry = index.tryRead<RecoveryIndexEntry>(current.name);
-            if (!current.entry || current.entry->table_path == table_path)
-                current.end = get_objects(current.name).tryRead<IncarnationEnd>("end");
+            one.entry = index.tryRead<RecoveryIndexEntry>(one.name);
+            if (!one.entry || one.entry->table_path == table_path)
+                one.end = get_objects(one.name).tryRead<IncarnationEnd>("end");
         });
     }
     runner.waitForAllToFinishAndRethrowFirstError();
