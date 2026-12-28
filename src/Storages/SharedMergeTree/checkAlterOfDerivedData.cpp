@@ -16,6 +16,8 @@
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/quoteString.h>
 
+#include <algorithm>
+
 
 namespace DB
 {
