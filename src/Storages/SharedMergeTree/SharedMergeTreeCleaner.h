@@ -56,6 +56,10 @@ private:
   * delay, so that somebody can switch off the deletion with the server setting `shared_merge_tree_delete_objects` and restore what
   * was dropped by mistake. So a replica that is dead or cut off from Keeper holds back all of that until `SYSTEM DROP REPLICA` closes
   * its epoch.
+  *
+  * A round needs many requests to Keeper, so it runs only when it is worth it: when enough entries can go, or one of them could have gone
+  * for some time already. Usually the replica knows from the entries that it has applied that nothing can go yet. Otherwise it asks Keeper
+  * once whether the other replicas have passed them. All of this only decides not to look closer, never what may go.
   */
 class SharedMergeTreeCleaner
 {
@@ -73,7 +77,7 @@ public:
     void wakeup();
 
     /// For each entry that is applied. Its multi has created the tokens, so they have its `czxid` and `ctime`.
-    void onEntry(const SharedMergeTree::LogEntry & entry, Int64 czxid, Int64 ctime) noexcept;
+    void onEntry(Int64 number, const SharedMergeTree::LogEntry & entry, Int64 czxid, Int64 ctime) noexcept;
     /// For a new epoch: this replica may not have seen each entry of the log.
     void onNewEpoch();
 
@@ -98,8 +102,31 @@ private:
 
     void run();
     void scheduleNextRun();
+    /// `is_distant`: a new entry brings it forward.
+    void scheduleRun(UInt64 next_ms, bool is_distant);
+    UInt64 getPeriodMs() const;
+    /// So that the replicas of a table do not all begin at the same time.
+    UInt64 getRandomDelayMs() const;
     /// Runs again when the first of the entries that are too young is old enough, or when the next sweep is due.
     void scheduleDistantRun();
+
+    /// Returns false if a round could do nothing useful now. Then the next look is already scheduled.
+    bool isRoundNeeded(const Joined & current);
+    struct Estimate
+    {
+        bool is_worth_a_round = false;
+        /// An entry could have gone for so long that a round would be worth it, but maybe a replica still needs it.
+        bool is_late = false;
+        /// Nothing could go, except for entries that are too young.
+        bool is_finished = true;
+        /// Until the first entry is late.
+        std::optional<UInt64> wait_ms;
+    };
+    /// What could go by the entries that this replica knows. Without `look`, as if no other replica needed any of them.
+    Estimate estimateWork(const SharedMergeTreeKeeper::CleaningLook * look) const;
+    /// With the mutex.
+    void setKeeperTime(Int64 time_ms);
+    void forgetEntries(const VectorWithMemoryTracking<Int64> & numbers);
 
     /// So that a replica that never comes back does not hold back the cleaning for ever. Returns false while there is one.
     bool closeLostEpochs(const Joined & current);
@@ -205,6 +232,19 @@ private:
     TokenNodes range_tokens;
     /// Whether a replica was lost, which can have released the last reference of a part without deleting it.
     bool must_check_references = false;
+    /// By `wakeup`, or because something about an entry could not be remembered.
+    bool is_full_round_requested = false;
+
+    /// The entries of the log that were still there when this replica looked last, and the ones that it has applied since.
+    struct WaitingEntry
+    {
+        SharedMergeTreeKeeper::Holding::Entry age;
+        bool has_removed_parts = false;
+    };
+    MapWithMemoryTracking<Int64, WaitingEntry> waiting;
+    /// A lower bound of the clock of Keeper, and the time since then.
+    Int64 keeper_time_ms = 0;
+    Stopwatch keeper_time_watch;
 
     /// Of the round that runs just now, for `T/last_cleaning`. The first error is kept.
     bool had_lease = false;
@@ -243,6 +283,7 @@ private:
     {
         SharedMergeTreeKeeper::InactiveEpoch epoch;
         Int64 session_id;
+        UInt64 wait_ms;
         Stopwatch watch{};
     };
     MapWithMemoryTracking<String, ObservedEpoch> observed_epochs;
@@ -250,6 +291,14 @@ private:
 
     /// All used only by the task. The epoch of the last round, and what was seen in it.
     String last_epoch;
+    /// Read before the last round, so whatever has changed since then is different in the next one.
+    std::optional<SharedMergeTreeKeeper::CleaningLook> last_look;
+    Stopwatch round_watch;
+    /// It had an error, or something is left that a look at Keeper does not show.
+    bool must_repeat_round = false;
+    bool has_removed_something = false;
+    /// The time until the next look at Keeper. It grows as long as nothing can be removed.
+    UInt64 look_delay_ms = 0;
     std::shared_ptr<Sweep> current_sweep;
     /// The next sweep, or the next part of this one, begins that long after `sweep_watch` was started.
     UInt64 sweep_wait_ms = 0;

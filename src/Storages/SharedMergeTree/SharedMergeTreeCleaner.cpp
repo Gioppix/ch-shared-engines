@@ -62,6 +62,14 @@ constexpr size_t entries_in_one_step = 1000;
 constexpr UInt64 minutes_in_window = 60;
 /// Another replica can have released the last reference of a part and then died before it has deleted the part.
 constexpr UInt64 max_referenced_age_ms = 3600 * 1000;
+/// A round is worth its requests if so many entries can go, ...
+constexpr size_t entries_worth_a_round = 100;
+/// ... or if one of them could have gone for so many periods. The time between two looks in vain does not get longer either.
+constexpr UInt64 max_delay_periods = 10;
+/// If so many entries wait, the replica looks in each period.
+constexpr size_t many_entries = 1000;
+/// A table that waits for something gets a round at least that often, in case a look overlooks what it waits for.
+constexpr UInt64 max_periods_without_round = 120;
 constexpr std::string_view lost_writes_message = "Keeper has lost writes of this table, so nothing of it is deleted";
 
 }
@@ -154,13 +162,14 @@ void SharedMergeTreeCleaner::wakeup()
     {
         std::lock_guard lock(mutex);
         is_round_requested = true;
+        is_full_round_requested = true;
         is_sweep_requested = true;
         must_check_ranges = true;
     }
     task->schedule();
 }
 
-void SharedMergeTreeCleaner::onEntry(const SharedMergeTree::LogEntry & entry, Int64 czxid, Int64 ctime) noexcept
+void SharedMergeTreeCleaner::onEntry(Int64 number, const SharedMergeTree::LogEntry & entry, Int64 czxid, Int64 ctime) noexcept
 {
     try
     {
@@ -176,10 +185,14 @@ void SharedMergeTreeCleaner::onEntry(const SharedMergeTree::LogEntry & entry, In
         for (const auto & hash : entry.tokens)
             tokens.add({hash, czxid, ctime});
         is_complete = was_complete;
+        setKeeperTime(ctime);
+        waiting.insert_or_assign(number, WaitingEntry{{ctime, hasDroppedParts(entry)}, !entry.removed.empty()});
     }
     catch (...)
     {
-        tryLogCurrentException(log, "Cannot remember new deduplication tokens");
+        tryLogCurrentException(log, "Cannot remember a new entry of the log");
+        std::lock_guard lock(mutex);
+        is_full_round_requested = true;
     }
 }
 
@@ -187,6 +200,7 @@ void SharedMergeTreeCleaner::onNewEpoch()
 {
     std::lock_guard lock(mutex);
     tokens.clear();
+    waiting.clear();
     is_complete = false;
     ++generation;
     must_check_ranges = true;
@@ -212,14 +226,37 @@ std::optional<UInt64> SharedMergeTreeCleaner::getSecondsSinceDue() const
     return due->elapsedMilliseconds() / 1000;
 }
 
+UInt64 SharedMergeTreeCleaner::getPeriodMs() const
+{
+    return 1000 * std::clamp<UInt64>((*storage.getSettings())[MergeTreeSetting::cleanup_delay_period], 1, max_lifetime_seconds);
+}
+
+UInt64 SharedMergeTreeCleaner::getRandomDelayMs() const
+{
+    const UInt64 max_random_ms
+        = 1000 * std::min<UInt64>((*storage.getSettings())[MergeTreeSetting::cleanup_delay_period_random_add], max_lifetime_seconds);
+    return std::uniform_int_distribution<UInt64>(0, max_random_ms)(thread_local_rng);
+}
+
 void SharedMergeTreeCleaner::scheduleNextRun()
 {
-    const auto settings = storage.getSettings();
-    const UInt64 max_random_ms = 1000 * (*settings)[MergeTreeSetting::cleanup_delay_period_random_add];
-    const UInt64 delay_ms = 1000 * std::max<UInt64>(1, (*settings)[MergeTreeSetting::cleanup_delay_period])
-        + std::uniform_int_distribution<UInt64>(0, max_random_ms)(thread_local_rng);
+    const UInt64 next_ms = getPeriodMs() + getRandomDelayMs();
     std::lock_guard lock(schedule_mutex);
-    task->scheduleAfter(delay_ms, /*overwrite=*/ std::exchange(is_waiting_for_distant_run, false));
+    task->scheduleAfter(next_ms, /*overwrite=*/ std::exchange(is_waiting_for_distant_run, false));
+}
+
+void SharedMergeTreeCleaner::scheduleRun(UInt64 next_ms, bool is_distant)
+{
+    /// A lost epoch is closed as soon as its time is over.
+    for (const auto & [_, observed] : observed_epochs)
+        next_ms = std::min(next_ms, observed.wait_ms - std::min(observed.wait_ms, observed.watch.elapsedMilliseconds()));
+    if (const auto sweep_delay_ms = getSweepDelayMs())
+        next_ms = std::min(next_ms, *sweep_delay_ms);
+    next_ms = std::max(next_ms, getPeriodMs()) + getRandomDelayMs();
+    std::lock_guard lock(schedule_mutex);
+    /// Not if a new entry has scheduled a run already.
+    if (task->scheduleAfter(next_ms, /*overwrite=*/ false))
+        is_waiting_for_distant_run = is_distant;
 }
 
 void SharedMergeTreeCleaner::scheduleDistantRun()
@@ -235,6 +272,132 @@ void SharedMergeTreeCleaner::scheduleDistantRun()
     /// Not if a new entry has scheduled a round already.
     if (task->scheduleAfter(std::max<Int64>(1000, *delay_ms), /*overwrite=*/ false))
         is_waiting_for_distant_run = true;
+}
+
+void SharedMergeTreeCleaner::setKeeperTime(Int64 time_ms)
+{
+    if (time_ms <= keeper_time_ms + static_cast<Int64>(keeper_time_watch.elapsedMilliseconds()))
+        return;
+    keeper_time_ms = time_ms;
+    keeper_time_watch.restart();
+}
+
+void SharedMergeTreeCleaner::forgetEntries(const VectorWithMemoryTracking<Int64> & numbers)
+{
+    std::lock_guard lock(mutex);
+    for (const auto number : numbers)
+        waiting.erase(number);
+}
+
+SharedMergeTreeCleaner::Estimate SharedMergeTreeCleaner::estimateWork(const SharedMergeTreeKeeper::CleaningLook * look) const
+{
+    const auto settings = storage.getSettings();
+    const Int64 lifetime_ms = 1000 * std::min<Int64>((*settings)[MergeTreeSetting::old_parts_lifetime].totalSeconds(), max_lifetime_seconds);
+    const Int64 dropped_lifetime_ms = std::max(lifetime_ms,
+        1000 * std::min<Int64>((*settings)[MergeTreeSetting::shared_merge_tree_dropped_parts_lifetime].totalSeconds(), max_lifetime_seconds));
+    const Int64 max_delay_ms = max_delay_periods * getPeriodMs();
+
+    std::lock_guard lock(mutex);
+    const Int64 now = keeper_time_ms + static_cast<Int64>(keeper_time_watch.elapsedMilliseconds());
+    Estimate res;
+    size_t ready_entries = 0;
+    for (const auto & [number, entry] : waiting)
+    {
+        /// The newest one stays. If it has removed parts, the round adds an empty one after it.
+        if (!entry.has_removed_parts && number == waiting.rbegin()->first)
+            continue;
+        Int64 ready_time = entry.age.ctime;
+        if (entry.has_removed_parts)
+            ready_time += entry.age.is_dropped ? dropped_lifetime_ms : lifetime_ms;
+        const bool is_ready = ready_time <= now;
+        const bool is_late = ready_time + max_delay_ms <= now;
+        res.is_finished &= !is_ready;
+        res.is_late |= is_late;
+        if (look && (number > look->passed_by_all || look->in_use.contains(number)))
+            continue;
+        ready_entries += is_ready;
+        if (is_late)
+            res.is_worth_a_round = true;
+        else
+            res.wait_ms = std::min<UInt64>(res.wait_ms.value_or(std::numeric_limits<UInt64>::max()), ready_time + max_delay_ms - now);
+    }
+    res.is_worth_a_round |= ready_entries >= entries_worth_a_round;
+    return res;
+}
+
+bool SharedMergeTreeCleaner::isRoundNeeded(const Joined & current)
+{
+    const UInt64 period_ms = getPeriodMs();
+    bool must_run = !last_look || must_repeat_round || getSweepDelayMs() == UInt64{0}
+        || round_watch.elapsedMilliseconds() >= max_periods_without_round * period_ms;
+    const auto session_id = current.keeper->getClientID();
+    for (const auto & [_, observed] : observed_epochs)
+        must_run |= observed.session_id != session_id || observed.watch.elapsedMilliseconds() >= observed.wait_ms;
+    {
+        std::lock_guard lock(mutex);
+        must_run |= is_full_round_requested;
+    }
+
+    auto finish = [&](const Estimate & estimate, bool is_finished)
+    {
+        /// An error stays until a round succeeds.
+        if (has_sweep_failed)
+            return;
+        std::lock_guard lock(mutex);
+        if (is_finished)
+            due.reset();
+        else if (!estimate.is_late)
+            due.emplace();
+    };
+
+    if (!must_run)
+    {
+        const auto estimate = estimateWork(nullptr);
+        if (!estimate.is_worth_a_round)
+        {
+            finish(estimate, estimate.is_finished && observed_epochs.empty());
+            look_delay_ms = period_ms;
+            if (estimate.wait_ms || !observed_epochs.empty() || getSweepDelayMs())
+                scheduleRun(estimate.wait_ms.value_or(std::numeric_limits<UInt32>::max()), /*is_distant=*/ true);
+            return false;
+        }
+    }
+
+    std::optional<SharedMergeTreeKeeper::CleaningLook> look;
+    try
+    {
+        look = current.table->lookBeforeCleaning(*current.keeper, current.epoch, last_look ? last_look->epochs : Strings{current.epoch.epoch});
+        std::lock_guard lock(mutex);
+        const auto newest = look->log.empty() ? -1 : look->log.back();
+        std::erase_if(waiting, [&](const auto & entry)
+        {
+            return entry.first < newest && !std::ranges::binary_search(look->log, entry.first);
+        });
+        /// They are older than the epoch, so nothing is known about their age. Unlike the others, the newest one can have to stay for ever.
+        for (const auto number : look->log)
+            waiting.try_emplace(number, WaitingEntry{{}, /*has_removed_parts=*/ number != newest});
+    }
+    catch (...)
+    {
+        /// The round finds out what is wrong.
+        tryLogCurrentException(log, "Cannot look whether something has to be cleaned");
+        last_look.reset();
+        return true;
+    }
+
+    must_run = must_run || look->is_deleting || look->epochs != last_look->epochs || look->retired_pzxid != last_look->retired_pzxid
+        || std::ranges::any_of(look->inactive_epochs, [&](const auto & epoch) { return !observed_epochs.contains(epoch); });
+    const auto estimate = estimateWork(&*look);
+    const bool has_many_entries = look->log.size() > many_entries;
+    const bool is_everybody_active = look->inactive_epochs.empty();
+    last_look = std::move(look);
+    if (must_run || estimate.is_worth_a_round)
+        return true;
+
+    finish(estimate, estimate.is_finished && is_everybody_active);
+    look_delay_ms = has_many_entries ? period_ms : std::min(2 * std::max(look_delay_ms, period_ms), max_delay_periods * period_ms);
+    scheduleRun(look_delay_ms, /*is_distant=*/ false);
+    return false;
 }
 
 void SharedMergeTreeCleaner::run()
@@ -267,6 +430,19 @@ void SharedMergeTreeCleaner::run()
         sweep_wait_ms = 0;
         has_sweep_failed = false;
         has_lost_writes = false;
+        last_look.reset();
+        must_repeat_round = false;
+        look_delay_ms = 0;
+    }
+    if (current && !isRoundNeeded(*current))
+        return;
+    round_watch.restart();
+    must_repeat_round = false;
+    has_removed_something = false;
+    bool was_requested = false;
+    {
+        std::lock_guard lock(mutex);
+        was_requested = std::exchange(is_full_round_requested, false);
     }
     auto run_step = [&](const char * what, auto && step)
     {
@@ -287,9 +463,20 @@ void SharedMergeTreeCleaner::run()
     };
     /// Each on its own, so that a problem with one of them does not hold back the others.
     run_step("close the epochs of lost replicas", [&] { return closeLostEpochs(*current); });
-    run_step("remove old deduplication tokens", [&] { return removeOldTokens(*current); });
+    /// No look at Keeper shows whether something of the next two is left.
+    run_step("remove old deduplication tokens", [&]
+    {
+        const bool is_complete_step = removeOldTokens(*current);
+        must_repeat_round |= !is_complete_step;
+        return is_complete_step;
+    });
     /// Afterwards, because a range goes when its last token is gone.
-    run_step("remove void ranges", [&] { return removeVoidRanges(*current); });
+    run_step("remove void ranges", [&]
+    {
+        const bool is_complete_step = removeVoidRanges(*current);
+        must_repeat_round |= !is_complete_step;
+        return is_complete_step;
+    });
     run_step("remove unused parts", [&] { return removeGarbage(*current); });
     /// The last one, because it can take long.
     run_step("sweep the objects that belong to nobody", [&] { return sweep(current); });
@@ -300,13 +487,21 @@ void SharedMergeTreeCleaner::run()
         rememberError(String(lost_writes_message));
     if (had_lease || round_sweep)
         writeLastCleaning(*current);
+    must_repeat_round |= !round_error.empty();
+    const UInt64 period_ms = getPeriodMs();
+    if (is_done || has_removed_something || current_sweep)
+        look_delay_ms = period_ms;
+    else
+        look_delay_ms = std::min(2 * std::max(look_delay_ms, period_ms), max_delay_periods * period_ms);
     if (is_done)
         scheduleDistantRun();
     else
-        scheduleNextRun();
+        scheduleRun(look_delay_ms, /*is_distant=*/ false);
+    std::lock_guard lock(mutex);
+    if (!had_lease && !is_done)
+        is_full_round_requested |= was_requested;
     if (!had_lease && !round_sweep)
         return;
-    std::lock_guard lock(mutex);
     /// After a sweep that has refused to delete, the time goes on until one succeeds. That raises an alert.
     if (!round_error.empty() || has_sweep_failed)
     {
@@ -370,7 +565,8 @@ bool SharedMergeTreeCleaner::closeLostEpochs(const Joined & current)
         /// Without `active`, its process can still give signs of life.
         const UInt64 wait_ms = std::max(
             cutoff_ms, SharedMergeTreeKeeper::observationTimeoutMs(keeper.getNegotiatedSessionTimeoutMS(), epoch.session_timeout_ms));
-        const auto [it, inserted] = observed_epochs.try_emplace(epoch.epoch, ObservedEpoch{epoch, session_id});
+        const auto [it, inserted] = observed_epochs.try_emplace(epoch.epoch, ObservedEpoch{epoch, session_id, wait_ms});
+        it->second.wait_ms = wait_ms;
         if (inserted)
             LOG_INFO(log, "The replica {} has no session. Its epoch {} will be closed if it does not come back within {} ms",
                 epoch.replica, epoch.epoch, wait_ms);
@@ -397,6 +593,7 @@ bool SharedMergeTreeCleaner::closeLostEpochs(const Joined & current)
             return false;
         /// If somebody has used it, the time begins again with the next read.
         observed_epochs.erase(it);
+        has_removed_something |= is_closed;
         if (is_closed)
             LOG_WARNING(log, "The replica {} had no session for {} ms, so its epoch {} was closed. It joins again when it comes back",
                 epoch.replica, elapsed_ms, epoch.epoch);
@@ -446,6 +643,10 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
     const Int64 lifetime = std::min<Int64>((*settings)[MergeTreeSetting::old_parts_lifetime].totalSeconds(), max_lifetime_seconds);
     const Int64 dropped_lifetime
         = std::min<Int64>((*settings)[MergeTreeSetting::shared_merge_tree_dropped_parts_lifetime].totalSeconds(), max_lifetime_seconds);
+    {
+        std::lock_guard lock(mutex);
+        setKeeperTime(lease->ctime);
+    }
     holding.max_ctime = lease->ctime - 1000 * lifetime;
     holding.max_ctime_of_dropped = lease->ctime - 1000 * std::max(lifetime, dropped_lifetime);
 
@@ -464,6 +665,7 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
     size_t removed_entries = 0;
     size_t removed_parts = 0;
     SCOPE_EXIT({
+        has_removed_something |= removed_entries > 0;
         if (removed_entries)
             LOG_DEBUG(log, "Removed {} entries of the log and {} parts", removed_entries, removed_parts);
     });
@@ -472,6 +674,12 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
         const std::string_view obstacle = findObstacle();
         holding.holds_all = !obstacle.empty();
         const auto found = table.findGarbage(keeper, current.epoch, entries_in_one_step, holding);
+        {
+            /// Now their age is known, also of the ones that are older than the epoch.
+            std::lock_guard lock(mutex);
+            for (const auto & [number, age] : holding.entries)
+                waiting.insert_or_assign(number, WaitingEntry{age, /*has_removed_parts=*/ true});
+        }
         if (holding.holds_all && found.newly_held)
             LOG_WARNING(log, "{}, so {} entries of the log have to stay", obstacle, found.held);
         /// In each such round, so that nobody forgets it.
@@ -486,11 +694,15 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
                 continue;
             }
             if (found.is_newest_garbage)
+            {
                 appendEmptyEntry(current, found.newest_entry);
+                has_removed_something = true;
+            }
             return found.is_finished;
         }
 
         table.removeEntries(keeper, current.epoch, found.empty_entries);
+        forgetEntries(found.empty_entries);
         removed_entries += found.empty_entries.size();
 
         bool has_failed = false;
@@ -513,6 +725,8 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
                 has_failed = true;
                 continue;
             }
+            if (garbage.sequence)
+                forgetEntries({*garbage.sequence});
             ++removed_entries;
             removed_parts += garbage.parts.size();
             FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_after_entry);
@@ -769,6 +983,7 @@ bool SharedMergeTreeCleaner::removeOldTokens(const Joined & current)
         for (const auto & node : nodes)
             tokens.remove(node);
     }
+    has_removed_something = true;
     LOG_DEBUG(log, "Removed {} old deduplication tokens", old.size());
     return true;
 }
@@ -812,6 +1027,7 @@ bool SharedMergeTreeCleaner::removeVoidRanges(const Joined & current)
         must_check_ranges = true;
     });
     auto result = current.table->removeVoidRanges(*current.keeper, current.epoch, [this] { checkStopped(); });
+    has_removed_something |= result.removed > 0;
     if (result.removed)
         LOG_DEBUG(log, "Removed {} void ranges, {} are left", result.removed, result.last_tokens.size());
     std::lock_guard lock(mutex);
