@@ -315,7 +315,8 @@ StorageMergeTreeAnalyzeIndexes::StorageMergeTreeAnalyzeIndexes(
     const ColumnsDescription & columns,
     std::vector<String> parts_,
     const ASTPtr & predicate_,
-    const OptionalVectorSearchParameters & vector_search_parameters_)
+    const OptionalVectorSearchParameters & vector_search_parameters_,
+    ContextPtr context)
     : StorageWithCommonVirtualColumns(table_id_)
     , source_table(resolveStorageProxyLoading(source_table_))
     , predicate(predicate_)
@@ -325,7 +326,11 @@ StorageMergeTreeAnalyzeIndexes::StorageMergeTreeAnalyzeIndexes(
     if (!merge_tree_data)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Storage MergeTreeAnalyzeIndexes expected MergeTree table, got: {}", source_table->getName());
 
-    data_parts = merge_tree_data->getDataPartsVectorForInternalUsage();
+    /// With a list of parts, the distributed index analysis asks for them. It analyzes the parts that are missing here on the initiator, so
+    /// nobody has to wait for them.
+    data_parts = parts_.empty()
+        ? merge_tree_data->getDataPartsVectorForIntrospection({MergeTreeData::DataPartKind::Regular}, context)
+        : merge_tree_data->getDataPartsVectorForInternalUsage();
     std::erase_if(data_parts, [](const MergeTreeData::DataPartPtr & part) { return part->isEmpty(); });
     if (!parts_.empty())
     {

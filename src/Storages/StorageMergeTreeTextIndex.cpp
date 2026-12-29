@@ -735,7 +735,8 @@ void ReadFromMergeTreeTextIndex::initializePipeline(QueryPipelineBuilder & pipel
 {
     /// Taken at read time: the storage outlives the query in a table created from the function before that was forbidden.
     /// NOLINT(storage-cast): the table function resolves the source table before building this.
-    auto data_parts = dynamic_cast<const MergeTreeData &>(*storage->source_table).getDataPartsVectorForInternalUsage();
+    auto data_parts = dynamic_cast<const MergeTreeData &>(*storage->source_table)
+        .getDataPartsVectorForIntrospection({MergeTreeData::DataPartKind::Regular}, context);
     std::erase_if(data_parts, [](const MergeTreeData::DataPartPtr & part) { return part->isEmpty(); });
     auto filtered_parts = VirtualColumnUtils::filterDataPartsWithExpression(data_parts, virtual_columns_filter);
 

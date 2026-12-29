@@ -1,0 +1,18 @@
+1	one
+-- the second part is not open: they wait until their time limit
+mergeTreeIndex (TIMEOUT_EXCEEDED)
+mergeTreeTextIndex (TIMEOUT_EXCEEDED)
+mergeTreeCodecBlockCounts (TIMEOUT_EXCEEDED)
+mergeTreeAnalyzeIndexes (TIMEOUT_EXCEEDED)
+-- with a list of parts, the caller sees which one is missing
+1
+-- it cannot be opened
+mergeTreeIndex (FAULT_INJECTED)
+mergeTreeTextIndex (FAULT_INJECTED)
+mergeTreeCodecBlockCounts (FAULT_INJECTED)
+mergeTreeAnalyzeIndexes (FAULT_INJECTED)
+-- it is open
+mergeTreeIndex 2
+mergeTreeTextIndex 2
+mergeTreeCodecBlockCounts 2
+mergeTreeAnalyzeIndexes 2

@@ -1319,19 +1319,38 @@ bool StorageSharedMergeTree::removeUnusedParts()
     return !getDataPartsStateRange(DataPartState::Outdated).empty();
 }
 
-std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr, SharedMergeTreeMutationsPtr>
-StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) const
+static std::function<void()> getCheckOfTimeLimit(const ContextPtr & local_context)
 {
-    auto check_cancelled = [query_status = local_context->getProcessListElementSafe()]
+    return [query_status = local_context->getProcessListElementSafe()]
     {
         if (query_status)
             query_status->checkTimeLimit(OverflowMode::THROW);
     };
+}
 
+void StorageSharedMergeTree::waitForStateOfQuery(const ContextPtr & local_context, const CheckCancelled & check_cancelled) const
+{
     const bool is_sequential = local_context->getSettingsRef()[Setting::select_sequential_consistency];
     /// With the reason, if there is no state to read or if only the newest one is allowed.
     const auto joined = is_sequential || !updater->isReadable() ? session->getJoined() : nullptr;
     updater->waitForQuery(is_sequential, joined, check_cancelled);
+}
+
+MergeTreeData::DataPartsVector StorageSharedMergeTree::getDataPartsVectorForIntrospection(DataPartsKinds kinds, ContextPtr local_context) const
+{
+    const auto check_cancelled = getCheckOfTimeLimit(local_context);
+    waitForStateOfQuery(local_context, check_cancelled);
+    auto parts = updater->getOpenedParts(check_cancelled);
+    updater->checkReadable();
+    std::erase_if(parts, [&](const auto & part) { return !std::ranges::contains(kinds, part->info.getKind()); });
+    return parts;
+}
+
+std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr, SharedMergeTreeMutationsPtr>
+StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) const
+{
+    const auto check_cancelled = getCheckOfTimeLimit(local_context);
+    waitForStateOfQuery(local_context, check_cancelled);
 
     /// After the wait, so that no mutation that the client knows is missing, and before the parts: a mutation that is added later is newer
     /// than this query, but one that is removed later can be needed for the parts.

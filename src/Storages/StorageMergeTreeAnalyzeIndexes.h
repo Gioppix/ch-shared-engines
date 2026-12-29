@@ -17,7 +17,8 @@ public:
         const ColumnsDescription & columns,
         std::vector<String> parts_,
         const ASTPtr & primary_key_predicate_,
-        const OptionalVectorSearchParameters & vector_search_parameters_);
+        const OptionalVectorSearchParameters & vector_search_parameters_,
+        ContextPtr context);
 
     void readImpl(
         QueryPlan & query_plan,
