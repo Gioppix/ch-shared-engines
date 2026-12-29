@@ -1,11 +1,24 @@
-t1	a	a, z	1
-t2	a	a, z	1
-t1	a	a	0
-t2	a	a	0
-t1	a	a	0
-t2	a	a	0
-t1	0
-t2	0
-t1	a	a, z	1
-t2	a	a, z	1
-10	[1,2,3,4,5,6,7,8,9,10]
+-- longer
+longer1	a	a, z	1
+longer2	a	a, z	1
+longer1	a	a	0
+longer2	a	a	0
+longer1	a	a	0
+longer2	a	a	0
+longer1	0
+longer2	0
+longer1	a	a, z	1
+longer2	a	a, z	1
+10	45
+-- shorter
+shorter1	a	a	1
+shorter2	a	a	1
+shorter1	a	a, b	1
+shorter2	a	a, b	1
+shorter1	a	a, b	1
+shorter2	a	a, b	1
+shorter1	0
+shorter2	0
+shorter1	a	a	1
+shorter2	a	a	1
+10	55

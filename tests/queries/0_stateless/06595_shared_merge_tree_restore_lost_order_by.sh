@@ -8,10 +8,9 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-# Keeper has lost the first ALTER that gave the table another sorting key than its primary key. The servers still have the new definition, and the
-# recovery goes back to the old one.
+# Keeper has lost an ALTER that has changed the sorting key. The servers still have the new definition, and the recovery goes back to the old one.
 
-path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
+path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 
 function sql()
 {
@@ -20,46 +19,57 @@ function sql()
 
 function show_keys()
 {
-    sql "SELECT name, primary_key, sorting_key, position(create_table_query, 'PRIMARY KEY') > 0 FROM system.tables WHERE database = currentDatabase() ORDER BY name"
+    sql "SELECT name, primary_key, sorting_key, position(create_table_query, 'PRIMARY KEY') > 0
+        FROM system.tables WHERE database = currentDatabase() AND name LIKE '$1%' ORDER BY name"
 }
 
-alter="ALTER TABLE t1 ADD COLUMN z UInt64, MODIFY ORDER BY (a, z)"
+function attach_again()
+{
+    for replica in 1 2; do
+        sql "DETACH TABLE $1$replica"
+        sql "ATTACH TABLE $1$replica"
+    done
+}
 
-for replica in 1 2; do
-    sql "CREATE TABLE t$replica (a UInt64, b UInt64) ENGINE = SharedMergeTree('$path', '$replica') ORDER BY a
-        SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000"
-done
-sql "$alter"
-sql "SYSTEM SYNC REPLICA t2"
-show_keys
-sql "INSERT INTO t1 SELECT 1, number, 10 - number FROM numbers(10)"
-# The `ALTER` has returned when the object storage had the log up to it. Without that object, it is lost like one that has not returned yet.
-incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path' AND name LIKE 'table-%'")
-directory=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/recovery/', name)
-    FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND name = '$incarnation' FORMAT TSV" | sed -E 's|([^:])/+|\1/|g')
-curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" \
-    "$directory/delta-0000000001-00000000000000000000"
+function check()
+{
+    local name=$1 keys=$2 alter=$3 rows=$4
+    echo "-- $name"
+    for replica in 1 2; do
+        sql "CREATE TABLE $name$replica (a UInt64, b UInt64) ENGINE = SharedMergeTree('$path/$name', '$replica') $keys
+            SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000"
+    done
+    sql "ALTER TABLE ${name}1 $alter"
+    sql "SYSTEM SYNC REPLICA ${name}2"
+    show_keys "$name"
+    sql "INSERT INTO ${name}1 SELECT $rows FROM numbers(10)"
+    # The `ALTER` has returned when the object storage had the log up to it. Without that object, it is lost like one that has not returned yet.
+    incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$name' AND name LIKE 'table-%'")
+    directory=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/recovery/', name)
+        FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND name = '$incarnation' FORMAT TSV" | sed -E 's|([^:])/+|\1/|g')
+    curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" \
+        "$directory/delta-0000000001-00000000000000000000"
 
-$CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path' 1000"
-for replica in 1 2; do
-    sql "DETACH TABLE t$replica"
-    sql "ATTACH TABLE t$replica"
-done
-sql "SYSTEM RESTORE REPLICA t1 FORCE"
-sql "SYSTEM RESTORE REPLICA t2"
-show_keys
-# The definition on the disk is the old one, too.
-for replica in 1 2; do
-    sql "DETACH TABLE t$replica"
-    sql "ATTACH TABLE t$replica"
-done
-show_keys
-sql "SELECT table, is_readonly FROM system.replicas WHERE database = currentDatabase() ORDER BY table"
+    $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/$name' 1000"
+    attach_again "$name"
+    sql "SYSTEM RESTORE REPLICA ${name}1 FORCE"
+    sql "SYSTEM RESTORE REPLICA ${name}2"
+    show_keys "$name"
+    # The definition on the disk is the old one, too.
+    attach_again "$name"
+    show_keys "$name"
+    sql "SELECT table, is_readonly FROM system.replicas WHERE database = currentDatabase() AND table LIKE '$name%' ORDER BY table"
 
-sql "$alter"
-sql "SYSTEM SYNC REPLICA t2"
-show_keys
-# The part has the order of the new key.
-name=$(sql "SELECT name FROM system.detached_parts WHERE database = currentDatabase() AND table = 't1'")
-sql "ALTER TABLE t1 ATTACH PART '$name' SETTINGS allow_attach_unconfirmed_parts = 1"
-sql "SELECT count(), groupArray(z) FROM (SELECT z FROM t1 ORDER BY a, z)"
+    sql "ALTER TABLE ${name}1 $alter"
+    sql "SYSTEM SYNC REPLICA ${name}2"
+    show_keys "$name"
+    # The part has the order of the new key.
+    part=$(sql "SELECT name FROM system.detached_parts WHERE database = currentDatabase() AND table = '${name}1'")
+    sql "ALTER TABLE ${name}1 ATTACH PART '$part' SETTINGS allow_attach_unconfirmed_parts = 1"
+    sql "SELECT count(), sum(b) FROM ${name}1 WHERE a = 1"
+}
+
+# Before it, the table has no primary key of its own.
+check longer "ORDER BY a" "ADD COLUMN z UInt64, MODIFY ORDER BY (a, z)" "1, number, 10 - number"
+# The column that comes back into the key is not new.
+check shorter "PRIMARY KEY a ORDER BY (a, b)" "MODIFY ORDER BY a" "1, 10 - number"
