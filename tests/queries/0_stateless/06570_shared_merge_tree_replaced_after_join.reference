@@ -1,0 +1,9 @@
+-- after a join
+0
+1
+TABLE_IS_READ_ONLY
+-- after a new session
+0
+0
+1
+TABLE_IS_READ_ONLY
