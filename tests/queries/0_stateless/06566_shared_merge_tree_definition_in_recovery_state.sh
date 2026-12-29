@@ -31,7 +31,8 @@ function get_directory()
 function show_definitions()
 {
     sql "SELECT extract(_file, '^[a-z]+'), extract(line, 'CREATE TABLE [^ ]*[.]([a-z]+) '), extract(line, 'recovery_period_seconds = ([0-9]+)'),
-            countSubstrings(line, '[HIDDEN]') > 0, countSubstrings(line, 'the_secret'), countSubstrings(line, 'SELECT'), line LIKE '%a comment%'
+            countSubstrings(line, '[HIDDEN]') > 0, countSubstrings(line, 'the_secret'), countSubstrings(line, 'SELECT'), line LIKE '%a comment%',
+            countSubstrings(line, 'old_parts_lifetime = 77')
         FROM s3('$1/{first,base}-*', 'clickhouse', 'clickhouse', 'LineAsString') WHERE line LIKE 'definition: %' ORDER BY _file"
 }
 
@@ -47,7 +48,7 @@ sql "SYSTEM ENABLE FAILPOINT smt_recovery_write_base_always"
 # After a restart, the server knows only an `ATTACH` statement.
 sql "DETACH TABLE ordinary; ATTACH TABLE ordinary"
 sql "RENAME TABLE ordinary TO renamed"
-sql "ALTER TABLE renamed MODIFY SETTING shared_merge_tree_recovery_period_seconds = 2"
+sql "ALTER TABLE renamed MODIFY SETTING old_parts_lifetime = 77"
 sql "ALTER TABLE renamed ADD COLUMN v UInt64"
 for _ in {1..300}; do
     [[ $(sql "SELECT countIf(_file LIKE 'base-%'), countIf(_file NOT LIKE 'base-%')
