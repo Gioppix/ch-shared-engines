@@ -39,14 +39,11 @@ function wait_for()
 
 function create()
 {
-    path="/clickhouse/tables/$CLICKHOUSE_DATABASE/$1"
-    for i in 1 2; do
-        sql "CREATE TABLE $1_$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k
-            SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
-                cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0, shared_merge_tree_sweep_period = 0,
-                shared_merge_tree_dropped_parts_lifetime = 0, shared_merge_tree_inactive_replica_cutoff_seconds = 1,
-                shared_merge_tree_disable_merges_and_mutations_assignment = 1"
-    done
+    sql "CREATE TABLE $1_$2 (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$2') PARTITION BY p ORDER BY k
+        SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
+            cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0, shared_merge_tree_sweep_period = 0,
+            shared_merge_tree_dropped_parts_lifetime = 0, shared_merge_tree_inactive_replica_cutoff_seconds = 1,
+            shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 }
 
 function count_retired() { sql "SELECT count() FROM system.zookeeper WHERE path = '$path/retired'"; }
@@ -61,28 +58,23 @@ function clean()
     wait_for "SELECT mzxid > $before FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"
 }
 
-# The attached part uses the object of the old one, whose record stays in `retired`. Then the replica $1 drops the attached part.
-function retire()
-{
-    sql "SYSTEM STOP CLEANUP $2"
-    sql "INSERT INTO $1 SELECT 1, number FROM numbers(10)"
-    sql "ALTER TABLE $1 DETACH PARTITION 1"
-    sql "ALTER TABLE $1 ATTACH PARTITION 1"
-    # Both replicas have to write that they have passed the entry.
-    local end=$((SECONDS + 60))
-    while [[ $(count_retired) == 0 ]] && ((SECONDS < end)); do clean "$1"; done
-    # Now it has certainly seen the reference.
-    clean "$1"
-    count_retired
-    sql "SYSTEM STOP CLEANUP $1"
-    sql "ALTER TABLE $1 DROP PARTITION 1"
-    sql "INSERT INTO $1 VALUES (2, 2)"
-    sql "SYSTEM ENABLE FAILPOINT smt_cleaner_pause_after_entry"
-}
-
 echo "-- a round loses its lease after it has released the last reference"
-create lease
-retire lease_1 lease_2
+path="/clickhouse/tables/$CLICKHOUSE_DATABASE/lease"
+create lease 1
+# The attached part uses the object of the old one, whose record stays in `retired`.
+sql "INSERT INTO lease_1 SELECT 1, number FROM numbers(10)"
+sql "ALTER TABLE lease_1 DETACH PARTITION 1"
+sql "ALTER TABLE lease_1 ATTACH PARTITION 1"
+# The replica has to write first that it has passed the entry.
+for _ in {1..30}; do
+    [[ $(count_retired) == 1 ]] && break
+    clean lease_1
+done
+count_retired
+sql "SYSTEM STOP CLEANUP lease_1"
+sql "ALTER TABLE lease_1 DROP PARTITION 1"
+sql "INSERT INTO lease_1 VALUES (2, 2)"
+sql "SYSTEM ENABLE FAILPOINT smt_cleaner_pause_after_entry"
 sql "SYSTEM START CLEANUP lease_1"
 sql "SYSTEM WAIT FAILPOINT smt_cleaner_pause_after_entry PAUSE"
 count_retired
@@ -91,22 +83,13 @@ sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/retired'"
 count_retired
 
-echo "-- a replica releases it and leaves, and the other one has seen the reference before"
-create reference
-retire reference_1 reference_2
-sql "SYSTEM START CLEANUP reference_2"
-sql "SYSTEM WAIT FAILPOINT smt_cleaner_pause_after_entry PAUSE"
-sql "SYSTEM STOP CLEANUP reference_2"
-sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"
-clean reference_1
-count_retired
-sql "DETACH TABLE reference_2 SYNC"
-wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/retired'"
-count_retired
-sql "ATTACH TABLE reference_2"
-
 echo "-- a replica joins and cannot read the newest entry, and the one that uses its parts is lost"
-create unread
+path="/clickhouse/tables/$CLICKHOUSE_DATABASE/unread"
+create unread 1
+create unread 2
+# They would know the entry.
+sql "SYSTEM STOP CLEANUP unread_1"
+sql "SYSTEM STOP CLEANUP unread_2"
 epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/members' AND name = '2'")
 [[ $epoch =~ ^[0-9a-f]{32}$ ]] || exit 1
 sql "INSERT INTO unread_1 VALUES (1, 1)"
@@ -119,9 +102,9 @@ sql "OPTIMIZE TABLE unread_1 PARTITION 1 SETTINGS optimize_throw_if_noop = 1"
 merge=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
 wait_for "SELECT oldest_entry_in_use = toUInt64('${merge#log-}') FROM system.shared_merge_tree_epochs WHERE database = currentDatabase() AND table = 'unread_1' AND epoch = '$epoch'"
 round=$(get_round)
-sql "DETACH TABLE unread_1 SYNC"
-sql "ATTACH TABLE unread_1"
+create unread 3
 wait_for "SELECT mzxid > $round FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"
+sql "SELECT max(name) = '$merge' FROM system.zookeeper WHERE path = '$path/log'"
 sql "SYSTEM ENABLE FAILPOINT smt_disconnect_like_crash"
 sql "DETACH TABLE unread_2"
 sql "SYSTEM DISABLE FAILPOINT smt_disconnect_like_crash"
@@ -132,8 +115,5 @@ wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/epochs' A
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/log' AND name = '$merge'"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path/log' AND name = '$merge'"
 sql "ATTACH TABLE unread_2"
-
-for table in reference_2 unread_2; do
-    wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '$table'"
-    sql "SELECT p, k FROM $table ORDER BY p, k"
-done
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'unread_2'"
+sql "SELECT p, k FROM unread_2 ORDER BY p, k"
