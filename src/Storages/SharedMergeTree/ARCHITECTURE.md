@@ -308,6 +308,14 @@ A `uid` has one life. `DETACH` and `ATTACH` create a new uid that refers to the 
 - Until `T/mutations` is used, the commit checks that `metadata` still has the version of the part. Later it is `altered` ("Parts that were not written in this table at this version" below).
 - Each replica keeps the detached records in memory, from the join and the log. `ATTACH` and `DROP DETACHED` apply the log to the head and look there. The asynchronous metrics ask every table for its detached parts, so a read from Keeper would stop all of these metrics while Keeper is away.
 
+**No part leaves the reach of a mutation that was accepted for it.** With `mutations_sync = 0` the client was told that its `UPDATE` or `DELETE` is accepted. If the partition is detached before the mutation has reached it, nothing is left to do, the mutation counts as done, and `ATTACH` brings the old values and the deleted rows back (found by verify). A moved or copied part keeps them for good. So `DETACH`, `MOVE`, `REPLACE` and `ATTACH PARTITION FROM` are refused as long as one of their parts has a lower data version than a mutation of its partition.
+
+- Only `MATERIALIZE INDEX`, `PROJECTION`, `STATISTICS` and `TTL` do not count. Every other command does, also `CLEAR COLUMN ... IN PARTITION` and one that is added later. A list of the dangerous ones would miss it, and the change would be lost without a message.
+- **`DETACH` and `MOVE`** read the version of `T/mutations`, apply the log to the head, look, and check this version in their commit. If it has changed, they look again. A mutation that commits after that counts as executed after the statement. `DETACH PARTITION` looks for the first time before it takes a block number, with `ALL` at all partitions: so a refused statement has detached nothing and has not disturbed any insert.
+- **`REPLACE` and `ATTACH PARTITION FROM`** look once, when they take the parts, and the commit checks nothing. The copy is the state of this moment, so a later mutation of the source is not in it, like a later insert. With the check, a copy that takes an hour would be refused at its end. Parts and mutations come from one position of the log, after it was applied to the head. So each mutation that was accepted before the statement began is seen, and none can have reached only some of the parts without being seen (found by judge-opus-2). For a source of another engine there is no common position, so its mutations are read before and after the parts, and the server knows only what its replica has read.
+- **The mutation of an `ALTER`** is covered by the metadata version of the parts. `REPLACE`, `ATTACH PARTITION FROM` and `MOVE` refuse a part below `altered`. `DETACH PARTITION` does too, because the partition could not be attached again. `DETACH PART` does not: if this mutation fails for one part each time, `KILL MUTATION` is refused, and this is the only way out besides `DROP PART`.
+- The exception names the number of the mutations, the oldest one with its command and its last error, and the ways out: wait, or `KILL MUTATION`. A table that gets new ones all the time never has a moment for `DETACH` and `MOVE`. We do not lock it for them, its writers have to pause.
+
 **`REPLACE PARTITION` and `ATTACH PARTITION FROM` in detail:**
 
 - Everything is one commit: the new parts, the removal of all parts below its first block number, and the void range of these. At most 1,000 parts can come and 10,000 can go. More is refused with `LIMIT_EXCEEDED` instead of being divided, because then a query could see half of it.
@@ -885,7 +893,7 @@ So there are three levels, and waiting goes only downwards:
 
 | Who waits | For what | Level | Limit |
 |---|---|---|---|
-| selection of merges and mutations, finished mutations | the head of the log | 2 for 1 | it applies the log in its own thread, and gives up after some seconds if somebody else holds the lock |
+| selection of merges and mutations, finished mutations | the head of the log | 2 for 1 | it applies the log in its own thread. If somebody else does that already, it waits for the end of a run that has begun after its request, and gives up after some seconds. Each run ends at the end of the log that it has read, even if a newer entry is there by then, so this is also short under steady inserts |
 | the task that deletes the directories of old parts | the threads that delete them | 2 for 2, other pool | none, and nobody waits for it on a thread |
 | sweep of orphans | the head of the log | 2 for 1 | as for the selection of merges, then the sweep begins again later |
 | a merge or mutation that has lost its session | the session | 2 for 1 | as long as it ran itself, at most the cutoff, and at most half of the threads (section 9) |

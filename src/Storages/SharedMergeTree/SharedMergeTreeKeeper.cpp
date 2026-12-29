@@ -2050,6 +2050,13 @@ SharedMergeTreeKeeper::MutationsView SharedMergeTreeKeeper::readMutations(zkutil
     return view;
 }
 
+Int32 SharedMergeTreeKeeper::readMutationsVersion(zkutil::ZooKeeper & keeper) const
+{
+    Coordination::Stat stat;
+    keeper.get(mutationsPath(), &stat);
+    return stat.version;
+}
+
 std::unique_ptr<SharedMergeTreeKeeper::Mutation> SharedMergeTreeKeeper::allocateMutation(
     std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const MutationsView & view,
     const Strings & partitions, const AttemptID & fence) const
@@ -2219,7 +2226,7 @@ void SharedMergeTreeKeeper::Commit::check(const LogEntry & entry, const Floor & 
     const bool can_send_again = kind == Kind::Drop || kind == Kind::Replace;
     if ((state != State::Allocated && !(can_send_again && state == State::Rejected)) || floor_.position < -1 || !floor_.pin)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid SharedMergeTree commit state or floor");
-    if (entry.epoch != joined.epoch || entry.type == "create" || entry.type == "close epoch")
+    if (entry.epoch != joined.epoch || entry.type == "create" || entry.type == "recovered" || entry.type == "close epoch")
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong SharedMergeTree entry for {}", epoch_path);
     if (!entry.tokens.empty() && kind != Kind::Block)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Only an insert can have deduplication tokens, not {}", fence);

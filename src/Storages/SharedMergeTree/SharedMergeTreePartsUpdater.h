@@ -137,10 +137,9 @@ public:
     /// Applies the log up to the head in the session of `joined_`, and returns the parts of these partitions. Throws if
     /// `joined_` is not the current one any more.
     Snapshot applyToHead(const JoinedPtr & joined_, const NameSet & partition_ids, const CheckCancelled & check_cancelled);
-    /// The same for a task of the background schedule pool. It must not wait for `task`, which needs a thread of the same pool: if the
-    /// tasks that wait take all threads, nobody ever reads the log. The pool runs only a part of its threads for one type of tasks, but
-    /// that does not help if it is small or if several types wait. So this thread applies the log itself, and throws if another one does
-    /// that for too long. Not for queries, because the memory limit of a query, or its end, could stop it in the middle.
+    /// The same for a task of the background schedule pool. If nobody applies the log at the moment, this thread does it itself. Otherwise it
+    /// waits for the end of a run that has begun after this call, and throws if that takes too long. Not for queries, because the memory
+    /// limit of a query, or its end, could stop it in the middle.
     Snapshot applyToHeadInBackground(const JoinedPtr & joined_, const NameSet & partition_ids);
     /// The same without the parts. Returns false after the timeout.
     bool waitForHead(const JoinedPtr & joined_, const CheckCancelled & check_cancelled, std::optional<UInt64> timeout_ms = {});
@@ -178,7 +177,10 @@ public:
     void waitForQuery(bool sequential_consistency, const JoinedPtr & joined_, const CheckCancelled & check_cancelled);
     /// All parts at one position, opened. With a partition only its parts, so that an unreadable part of another one does not
     /// matter.
-    MergeTreeData::DataPartsVector getOpenedParts(const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {});
+    /// `mutations_of_state` gets the mutations at the same position.
+    MergeTreeData::DataPartsVector getOpenedParts(
+        const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {},
+        SharedMergeTreeMutationsPtr * mutations_of_state = nullptr);
     /// Never null.
     SharedMergeTreeMutationsPtr getMutations() const;
     /// Without partitions all parts.
@@ -399,7 +401,7 @@ private:
     };
 
     /// Held while entries are applied, so by the task, by `applyToHeadInBackground` or by `activate`. Taken before the lock of the parts.
-    mutable std::timed_mutex apply_mutex;
+    mutable std::mutex apply_mutex;
     LoadedState loaded;
     /// The `id` of the entry `position`. Both change together, because another pair looks as if Keeper had lost writes.
     String last_applied_id;

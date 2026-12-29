@@ -64,7 +64,8 @@ public:
         ContextMutablePtr context_,
         const MergingParams & merging_params_,
         std::unique_ptr<MergeTreeSettings> settings_,
-        const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info);
+        const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info,
+        const String & create_query_without_secrets_);
 
     ~StorageSharedMergeTree() override;
 
@@ -532,6 +533,11 @@ private:
     /// For parts of this table that are copied to another one, with the structure that was compared. A copy gets the metadata version of the
     /// other table, so nothing would ever convert it, and columns that the other table does not know could appear later.
     void checkCanBeCopied(const DataPartsVector & parts, Int32 metadata_version, const String & command) const;
+    /// For parts of this table that leave it or are copied: throws if one of them does not have a mutation of `mutations` yet. Nothing would
+    /// execute it there any more, although it was accepted, and it would count as done. By partitions, the lowest data version of these parts.
+    /// The mutation of an `ALTER` does not count, the parts have a metadata version for that.
+    void checkHasAcceptedMutations(
+        const MapWithMemoryTracking<String, Int64> & lowest_versions, const SharedMergeTreeMutations & mutations, const String & command) const;
     /// Copies of parts of another table, or of this one, that only wait for their block numbers.
     struct CopiedPart;
     using CopiedParts = VectorWithMemoryTracking<CopiedPart>;
@@ -593,6 +599,9 @@ private:
     bool persistsTTLMergeTimes(const MergeTreeSettings &) const override { return true; }
 
     const TableZnodeInfo zookeeper_info;
+    /// The definition with which the table was created or loaded. Later changes of the settings or of the name are not in it. Only for
+    /// `SharedMergeTree::TableState::definition`.
+    const String create_query_without_secrets;
     MergeTreeDataWriter writer;
     MergeTreeDataMergerMutator merger_mutator;
 

@@ -55,9 +55,10 @@ sql "SELECT 'background', 'rows', count() FROM background"
 sql "OPTIMIZE TABLE background FINAL"
 show background
 
-# A part that has missed the mutation cannot be attached again. The message says how to avoid that.
+# A part that has missed the mutation cannot be attached again. So only a single part can be detached. The messages say how to avoid that.
 create detached 1
-sql "ALTER TABLE detached DETACH PARTITION tuple()"
+sql "ALTER TABLE detached DETACH PARTITION tuple()" | grep -o -m1 'METADATA_MISMATCH\|OPTIMIZE TABLE ... PARTITION ... FINAL' | sort -u
+sql "ALTER TABLE detached DETACH PART '$(sql "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'detached' AND active")'"
 sql "ALTER TABLE detached ATTACH PARTITION tuple()" | grep -o -m1 'METADATA_MISMATCH\|OPTIMIZE TABLE ... PARTITION ... FINAL' | sort -u
 sql "INSERT INTO detached SELECT now(), number FROM numbers(3)"
 sql "SELECT 'detached', 'rows', count() FROM detached"

@@ -45,6 +45,17 @@ void checkState(const TableState & state)
     AttemptID::parse(state.id);
     require(state.metadata_version >= 0, "metadata version");
     require(!state.altered || (*state.altered > 0 && *state.altered <= state.metadata_version), "altered");
+    require(state.created.has_value() == state.replica.has_value(), "created");
+    if (state.replica)
+    {
+        require(state.generation == 1 && state.position == 0, "replica");
+        checkName(*state.replica);
+        const auto id = AttemptID::parse(state.id);
+        require(id.isFence() && std::ranges::any_of(state.epochs, [&](const auto & epoch)
+        {
+            return epoch.epoch == id.epoch && epoch.state == "closed";
+        }), "author");
+    }
 
     std::string_view previous;
     for (const auto & mutation : state.mutations)
@@ -207,6 +218,9 @@ template <> struct Codec<TableState>
         io.field("metadata version", r.metadata_version);
         io.field("metadata", r.metadata);
         io.field("columns", r.columns);
+        io.optional("definition", r.definition);
+        io.optional("created", r.created);
+        io.optional("replica", r.replica);
         io.field("next", r.next_mutation);
         io.optional("altered", r.altered);
         io.field("token window", r.token_window);
@@ -270,7 +284,8 @@ StateFold::StateFold(TableState state_, UInt64 token_window)
 void StateFold::apply(Int64 number, const LogEntry & entry)
 {
     require(number == state.position + 1, "log number");
-    require((number == 0) == (entry.type == "create"), "log type");
+    /// `recovered` does not list the parts with which its table begins. Whoever began with it would come to an empty table.
+    require((number == 0) == (entry.type == "create") && entry.type != "recovered", "log type");
     checkCanApply(entry);
 
     applyEpochs(entry);
@@ -281,6 +296,8 @@ void StateFold::apply(Int64 number, const LogEntry & entry)
 
     state.position = number;
     state.id = entry.id;
+    state.created.reset();
+    state.replica.reset();
 }
 
 void StateFold::applyEpochs(const LogEntry & entry)
