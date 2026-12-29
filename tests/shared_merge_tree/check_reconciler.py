@@ -2505,7 +2505,7 @@ class AuditTest(unittest.TestCase):
         first = f"first-0000000001-{0:020d}-{'7' * 32}"
         self.metadata_version = 0
         self.nodes |= {
-            "/t/format": "layout version: 1\nfeature: recovery\n",
+            "/t/format": "layout version: 1\nfeature: recovery draft\n",
             "/t/recovery": f"generation: 1\nstate: on\nposition: 0\nid: {CREATOR}-f0\n",
             "/t/columns": b"a UInt64",
             "/t/closed_epochs": f"epoch: {CREATOR}\n",

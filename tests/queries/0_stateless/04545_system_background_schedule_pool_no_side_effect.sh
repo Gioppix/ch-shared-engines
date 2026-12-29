@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reading system.background_schedule_pool must not create a schedule pool as a side effect.
-# clickhouse-local always creates the general pool for the DDL background tasks; the other five are
+# clickhouse-local always creates the general pool for the DDL background tasks; the other six are
 # created lazily, so their *SchedulePoolSize metrics must still be 0 after the table is read.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

@@ -229,7 +229,7 @@ SharedMergeTreeSession::SharedMergeTreeSession(
     , readonly_start_time(time(nullptr))
     , readonly_metric(CurrentMetrics::ReadonlyReplica)
 {
-    task = context->getSchedulePool()->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreeSession)", [this] { run(); });
+    task = context->getSharedMergeTreeSchedulePool()->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreeSession)", [this] { run(); });
     task->deactivate();
 }
 
@@ -448,18 +448,28 @@ void SharedMergeTreeSession::createOrJoin(
             case SharedMergeTreeKeeper::OpenState::Empty:
             {
                 /// An empty node can have been created after the loss of Keeper. See "CREATE TABLE over lost data" in RECOVERY.md.
-                const auto found = readRecoveryIndex(
-                    identity.table_path, callbacks.get_recovery_index(identity.table_path), callbacks.get_recovery_objects, check_cancelled);
-                if (!found.current.empty())
+                auto look = [&]
+                {
+                    return readRecoveryIndex(
+                        identity.table_path, callbacks.get_recovery_index(identity.table_path), callbacks.get_recovery_objects, check_cancelled);
+                };
+                if (const auto first = look().current; !first.empty())
                 {
                     /// A concurrent CREATE can have finished and written its index entry since our first look. Join that table as usual.
                     const auto state = open(*keeper).state;
                     if (state != SharedMergeTreeKeeper::OpenState::Missing && state != SharedMergeTreeKeeper::OpenState::Empty)
                         continue;
+                    /// Of the tables that this Keeper knew at the first look, all have an `end` now. A table that only the second look
+                    /// finds can have been created after the path was free, so start again.
+                    const auto second = look().current;
+                    const auto lost = std::ranges::find_if(first, [&](const auto & table) { return second.contains(table.first); });
+                    if (lost == first.end())
+                        continue;
                     throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-                        "Cannot create a table at {} because the object storage still has the table {} at this path. "
-                        "Check the Keeper configuration and use SYSTEM RESTORE REPLICA if Keeper was lost",
-                        identity.table_path, found.current.begin()->first);
+                        "Cannot create a table at {}, because the object storage still has the data of the table {} with this path, and "
+                        "Keeper does not know it. Check the Keeper configuration. If Keeper was lost, this version cannot get the table back "
+                        "yet (SYSTEM RESTORE REPLICA), and a new table needs another path",
+                        identity.table_path, lost->first);
                 }
                 createTable(*keeper, definition, unfinished);
                 continue;
@@ -757,6 +767,8 @@ std::optional<UInt64> SharedMergeTreeSession::join(
     record.replica = identity.replica;
     record.server = identity.server;
     record.host = identity.host;
+    for (const auto feature : SharedMergeTree::Format::known_features)
+        record.supported_features.emplace_back(feature);
     record.created = time(nullptr);
     record.session_timeout_ms = keeper->getNegotiatedSessionTimeoutMS();
     record.data_directory = identity.data_directory;
