@@ -162,6 +162,34 @@ VectorWithMemoryTracking<UncertainInsert> findUncertainInserts(
     return result;
 }
 
+VectorWithMemoryTracking<String> readInsertTokens(const IObjectStorage & storage, const String & key_prefix, const PartRecord & record)
+{
+    if (record.manifest)
+    {
+        const StoredObject object(key_prefix + record.manifest->key, "", record.manifest->size);
+        for (const auto & file : parseRecord<Manifest>(readBeginning(storage, object, object.bytes_size)).files)
+            if (file.path == InsertTokens::file_name)
+                return parseRecord<InsertTokens>(file.data).tokens;
+    }
+    for (const auto & blob : record.blobs)
+    {
+        if (blob.path != DataPartStorageOnDiskPacked::DATA_FILE_NAME)
+            continue;
+        auto settings = getReadSettings();
+        settings.enable_filesystem_cache = false;
+        auto in = storage.readObject(StoredObject(key_prefix + blob.key, "", blob.size), settings);
+        const auto index = PackedFilesReader::readIndex(*in);
+        if (const auto it = index.find(InsertTokens::file_name); it != index.end())
+        {
+            in->seek(it->second.offset, SEEK_SET);
+            String text(it->second.size, 0);
+            in->readStrict(text.data(), text.size());
+            return parseRecord<InsertTokens>(text).tokens;
+        }
+    }
+    throw Exception(ErrorCodes::CORRUPTED_DATA, "The part {} of an insert has no file with its deduplication tokens", record.uid);
+}
+
 std::optional<Manifest> readUncertainInsert(const DataLocation & lost, const UncertainInsert & insert, const LoggerPtr & log)
 {
     /// Every insert waits for its last object, so nobody has got an answer to one that has not finished.

@@ -104,6 +104,8 @@ namespace DB
     ONCE(smt_join_lose_reply) \
     REGULAR(smt_open_part_fail) \
     PAUSEABLE_ONCE(smt_open_part_pause) \
+    REGULAR(smt_load_new_part_fail) \
+    PAUSEABLE_ONCE(smt_load_new_part_pause) \
     REGULAR(smt_epoch_status_fail) \
     REGULAR(smt_explain_missing_object_fail) \
     PAUSEABLE_ONCE(smt_select_pause_before_read) \

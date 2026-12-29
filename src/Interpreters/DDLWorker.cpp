@@ -13,6 +13,7 @@
 #include <Interpreters/Cluster.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLWorker.h>
+#include <Interpreters/InterpreterDropQuery.h>
 #include <Interpreters/executeDDLQueryOnCluster.h>
 #include <Interpreters/getNamedCollectionsOfQuery.h>
 #include <Interpreters/DatabaseCatalog.h>
@@ -31,8 +32,10 @@
 #include <Storages/AlterCommands.h>
 #include <Storages/IStorage.h>
 #include <Storages/PartitionCommands.h>
+#include <Storages/StorageAlias.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageProxy.h>
+#include <Storages/StorageSharedMergeTree.h>
 
 #include <Poco/Timestamp.h>
 #include <Common/FailPoint.h>
@@ -853,7 +856,7 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
                     }
                 }
 
-                task.execute_on_single_replica = storage && taskShouldBeExecutedOnLeader(task.query, storage) && !task.is_circular_replicated;
+                task.execute_on_single_replica = storage && taskShouldBeExecutedOnLeader(task.query, storage, context) && !task.is_circular_replicated;
             }
 
             if (isAlreadyExecuted(task, *zookeeper))
@@ -1052,10 +1055,47 @@ bool DDLWorker::canBeExecutedOnLeader(const ASTPtr & ast_ddl)
     return true;
 }
 
-bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage)
+/// Whether a materialized view hands the statement to its inner table. The other commands of an `ALTER` change the view itself on each server.
+static bool isHandedToInnerTable(const ASTPtr & ast_ddl)
+{
+    const auto * alter = ast_ddl->as<ASTAlterQuery>();
+    if (!alter)
+        return true;
+    return alter->command_list && std::ranges::all_of(alter->command_list->children, [](const ASTPtr & child)
+    {
+        const auto * command = child->as<ASTAlterCommand>();
+        return command->type != ASTAlterCommand::EXECUTE_COMMAND && !AlterCommand::parse(command);
+    });
+}
+
+/// Whether the statement reaches a `SharedMergeTree` through an alias or a materialized view. Then one server of the shard has to execute it: with
+/// each of them, an `ATTACH PARTITION ... FROM` would add all rows several times. `SYSTEM RESTART REPLICA` takes the table out of the catalog for
+/// some time, and this waits for it, like the statement.
+static bool isForSharedMergeTree(const ASTPtr & ast_ddl, const StoragePtr & storage, const ContextPtr & context)
+{
+    auto table = storage;
+    if (const auto alias = castStorage<StorageAlias>(table, DeferredTable::Load))
+    {
+        const auto [database, name] = alias->getTargetChain().back();
+        table = InterpreterDropQuery::tryGetOwnedTableToDrop(StorageID(database, name), context);
+        if (!table)
+            return false;
+    }
+    if (const auto view = castStorage<StorageMaterializedView>(table, DeferredTable::Load))
+    {
+        if (!view->hasInnerTable() || !isHandedToInnerTable(ast_ddl))
+            return false;
+        table = InterpreterDropQuery::tryGetOwnedTableToDrop(view->getTargetTableId(), context);
+    }
+    return table && castStorage<StorageSharedMergeTree>(table, DeferredTable::Load);
+}
+
+bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage, const ContextPtr & context)
 {
     if (!canBeExecutedOnLeader(ast_ddl))
         return false;
+    if (isForSharedMergeTree(ast_ddl, storage, context))
+        return true;
 
     /// A materialized view hands a `TRUNCATE` and the mutations of an `ALTER` to its inner table, so for a `TRUNCATE` and for an `ALTER`
     /// made of mutations only, the inner table's replication decides where it runs.

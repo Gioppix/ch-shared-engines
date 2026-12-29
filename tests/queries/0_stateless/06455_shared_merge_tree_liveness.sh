@@ -182,7 +182,8 @@ for table in $tables; do sql "ATTACH TABLE $table"; done
 sql "SELECT table, is_readonly, countSubstrings(zookeeper_exception, 'cannot tell whether its process has ended')
     FROM system.replicas WHERE database = currentDatabase() AND table != 't' ORDER BY table"
 expect TABLE_IS_READ_ONLY "SELECT count() FROM silent"
-for table in drop_silent drop_returned; do sql "DROP TABLE $table SYNC" & done
+# They have not read their parts, so nobody knows their size, and a drop with a limit would be refused.
+for table in drop_silent drop_returned; do sql "DROP TABLE $table SYNC SETTINGS max_table_size_to_drop = 0" & done
 # It was connected for a moment. Nothing but the version of the parent node shows it. The replicas do not look while the node is there,
 # because then they would begin to observe again when it is gone, and tell the reason below only for a moment. A replica that is
 # looking just now can still see it, so it needs a valid value.
