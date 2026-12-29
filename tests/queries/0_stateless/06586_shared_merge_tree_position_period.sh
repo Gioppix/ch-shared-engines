@@ -36,14 +36,14 @@ function look()
             AND path LIKE '$path/$2/epochs/%/position'"
 }
 
-# Inserts into all tables until the condition $1 is true.
+# Inserts into all tables until the condition $1 is true. Never the same row twice: a duplicate makes no entry in the log.
 function insert_until()
 {
     local end=$((SECONDS + 300))
     while ((SECONDS < end)); do
         for _ in 1 2 3; do
             for table in usual short_lifetime with_mutation; do
-                sql "INSERT INTO $table VALUES (1, 1)"
+                sql "INSERT INTO $table SELECT rand64(), 1"
             done
         done
         [[ $(look "$1" "$2" "$3") == 1 ]] && return
