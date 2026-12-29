@@ -73,6 +73,11 @@ constexpr UInt64 max_retry_ms = 5'000;
 const String replaced_reason
     = "The table was recovered in another Keeper, and everything goes on there. Here it can only be read and dropped";
 
+/// `SYSTEM RESTORE REPLICA` shows it too, because it can do nothing as long as Keeper has the nodes of the table.
+constexpr auto lost_entries_advice
+    = "The table has to be recovered from the object storage, and that is only possible if Keeper does not have it any more: start Keeper "
+      "without data, then use SYSTEM RESTORE REPLICA. Tables that were created without recovery are lost by that";
+
 bool startsWith(const VectorWithMemoryTracking<Delta::Entry> & entries, const VectorWithMemoryTracking<Delta::Entry> & prefix)
 {
     return entries.size() >= prefix.size()
@@ -198,12 +203,12 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
             if (chain->id != *read.recovery.id)
                 return Problem{.reason = fmt::format(
                     "Keeper does not have everything that it has confirmed before, for example because it was restored from an older "
-                    "snapshot. According to Keeper, the object storage has the log up to the entry {} with the id {}, but it does not. "
-                    "The table has to be recovered from the object storage", read.recovery.position, *read.recovery.id)};
+                    "snapshot. According to Keeper, the object storage has the log up to the entry {} with the id {}, but it does not. {}",
+                    read.recovery.position, *read.recovery.id, lost_entries_advice)};
             if (!startsWith(found.entries, chain->entries))
                 return Problem{.reason = fmt::format(
                     "Keeper does not have everything that it has confirmed before, for example because it was restored from an older "
-                    "snapshot. {}. The table has to be recovered from the object storage", describeEntry(chain->entries, found.entries))};
+                    "snapshot. {}. {}", describeEntry(chain->entries, found.entries), lost_entries_advice)};
 
             /// The table exists, and this replica has not committed anything yet.
             writeIndexEntry(table);
