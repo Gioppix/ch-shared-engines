@@ -1,0 +1,5 @@
+parts for each table	10	10
+-- there are as many jobs as slots
+more jobs than slots	0
+-- the places are given back, and all tables merge
+rows	1

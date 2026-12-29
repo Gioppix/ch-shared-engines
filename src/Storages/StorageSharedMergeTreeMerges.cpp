@@ -83,6 +83,7 @@ namespace ActionLocks
 namespace FailPoints
 {
     extern const char smt_assign_job_conflict[];
+    extern const char smt_assignment_pause_before_slot[];
     extern const char smt_merge_predicate_pause_before_log[];
 }
 
@@ -1000,6 +1001,7 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     if (!is_assigned)
         return false;
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentSuccessful);
+    FailPointInjection::pauseFailPoint(FailPoints::smt_assignment_pause_before_slot);
 
     const auto settings = getSettings();
     selected->cleanup = merging_params.mode == MergingParams::Mode::Replacing && selected->future_part->final
