@@ -19,15 +19,15 @@ detached	1	1_2_2_0		2	2	0	1	1
 -- the old records are cleaned, but the objects stay
 0
 -- attach a part, then the rest
-ATTACH PART	1	1_6_6_1	1_0_1_1
-ATTACH PARTITION	1	1_7_7_0	1_2_2_0
+ATTACH PART	1	1_N_N_1	1_0_1_1
+ATTACH PARTITION	1	1_N_N_0	1_2_2_0
 1	21	2090	201	2	0
 2	1	2000	1	1	0
 1	21
 2	1
 1
 -- the next owner of the same objects
-ATTACH PARTITION	1	1_8_8_1	1_6_6_1
+ATTACH PARTITION	1	1_N_N_1	1_N_N_1
 1	21	2090	201	2	0
 2	1	2000	1	1	0
 1	21
@@ -74,15 +74,15 @@ detached	1	1_2_2_0		2	2	0	1	1
 -- the old records are cleaned, but the objects stay
 0
 -- attach a part, then the rest
-ATTACH PART	1	1_6_6_1	1_0_1_1
-ATTACH PARTITION	1	1_7_7_0	1_2_2_0
+ATTACH PART	1	1_N_N_1	1_0_1_1
+ATTACH PARTITION	1	1_N_N_0	1_2_2_0
 1	21	2090	201	2	0
 2	1	2000	1	1	0
 1	21
 2	1
 1
 -- the next owner of the same objects
-ATTACH PARTITION	1	1_8_8_1	1_6_6_1
+ATTACH PARTITION	1	1_N_N_1	1_N_N_1
 1	21	2090	201	2	0
 2	1	2000	1	1	0
 1	21
