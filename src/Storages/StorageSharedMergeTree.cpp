@@ -1308,16 +1308,9 @@ bool StorageSharedMergeTree::removeUnusedParts()
 {
     if (const auto unused_parts = grabOldParts(/*force=*/ true); !unused_parts.empty())
     {
-        /// The server that deletes the objects also removes them from its cache. The others would keep the archives that they have loaded in
-        /// advance, with all columns, until the cache is full.
-        for (const auto & part : unused_parts)
-        {
-            const auto path = std::filesystem::path(part->getDataPartStorage().getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
-            if (const auto objects = overlay_disk->getStorageObjectsIfExist(path))
-                for (const auto & object : *objects)
-                    overlay_disk->getObjectStorage()->removeCacheIfExists(object.remote_path);
-        }
         clearPartsFromFilesystemAndRollbackIfError(unused_parts, "unused");
+        for (const auto & part : unused_parts)
+            new_parts_loader->onForgotten(part->getDataPartStorage().getPartDirectory());
     }
 
     auto lock = readLockParts();

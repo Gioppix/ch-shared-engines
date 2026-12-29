@@ -2,6 +2,7 @@
 
 #include <Core/BackgroundSchedulePool.h>
 #include <Interpreters/Context.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
@@ -862,6 +863,20 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
         for (const auto & [uid, record] : detached.added)
             if (detached_parts.contains(uid))
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} detaches the part {} ({}) again", number, record->name, uid);
+    }
+
+    if (entry.type == "merge")
+    {
+        std::lock_guard opening_lock(opening_mutex);
+        for (const auto & part : removed)
+        {
+            /// The storage forgets only parts that it knows, so those that are open.
+            if (!part->should_load || !part->part)
+                continue;
+            const auto archive = std::ranges::find(part->record->blobs, DataPartStorageOnDiskPacked::DATA_FILE_NAME, &Blob::path);
+            storage.new_parts_loader->onMerged(
+                StorageSharedMergeTree::getPartDirectory(part->record->name, part->record->uid), storage.getObjectPath(archive->key));
+        }
     }
 
     std::shared_ptr<SharedMergeTreeMutations> new_mutations;
