@@ -94,6 +94,15 @@ create_and_restart y
 run_during_restart "DROP TABLE y SYNC"
 count_inner
 
+echo "-- a DROP during a restart checks the size of the inner table, and a refused one leaves the view as it is"
+create_and_restart u
+run_during_restart "DROP TABLE u" "&max_table_size_to_drop=1"
+count_inner
+sql "INSERT INTO source VALUES (100)"
+sql "SELECT count() FROM u"
+sql "DROP TABLE u SYNC"
+count_inner
+
 echo "-- CREATE OR REPLACE during a restart checks the size of the inner table that it would drop"
 create_and_restart z
 run_during_restart "CREATE OR REPLACE MATERIALIZED VIEW z ENGINE = SharedMergeTree ORDER BY n SETTINGS storage_policy = 's3_cache'
