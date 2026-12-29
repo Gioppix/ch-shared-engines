@@ -82,7 +82,8 @@ public:
     void drop() override;
 
     /// `SYSTEM RESTORE REPLICA`: joins again after the name of this replica was removed.
-    void restoreReplica();
+    /// If Keeper has lost the table, recovers it from the object storage first. `is_forced`: also if it seems to be in use under another Keeper.
+    void restoreReplica(bool is_forced, const ZooKeeperRetriesInfo & retries_info);
 
     void checkTableCanBeRenamed(const StorageID & new_name) const override;
     void rename(const String & new_path_to_table_data, const StorageID & new_table_id) override;
@@ -357,6 +358,8 @@ private:
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
+    /// The objects of all tables below this root in Keeper.
+    SharedMergeTreeRecoveryObjects getRootObjects(const String & root_id) const;
     /// One object for each table with recovery that has ever had this path in Keeper, and maybe for others.
     SharedMergeTreeRecoveryObjects getRecoveryIndex(const String & table_path) const;
     /// With 0, a replica could never have an entry that it has not applied yet.

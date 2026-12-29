@@ -655,6 +655,7 @@ bool ParserSystemQuery::parseImpl(IParser::Pos & pos, ASTPtr & node, Expected & 
         {
             if (!parseQueryWithOnClusterAndMaybeTable(res, pos, expected, /* require table = */ true, /* allow_string_literal = */ false))
                 return false;
+            res->is_restore_forced = ParserKeyword(Keyword::FORCE).ignore(pos, expected);
             break;
         }
         case Type::RESTORE_DATABASE_REPLICA:

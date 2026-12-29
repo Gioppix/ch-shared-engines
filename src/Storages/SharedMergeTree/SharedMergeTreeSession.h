@@ -167,9 +167,17 @@ public:
         Int64 created_ms;
     };
 
+    struct RestoreResult
+    {
+        /// Empty if the replica has connected again by itself meanwhile.
+        std::optional<RestoredTable> table;
+        /// Keeper does not have the table, so there is nothing to join. `SharedMergeTreeRestore` can change that.
+        bool needs_recovery = false;
+    };
+
     /// For `SYSTEM RESTORE REPLICA`, if the name of this replica was removed: joins again as `CREATE` does. Returns after the join, and
-    /// throws with the reason if this is not what the table needs. Returns nothing if the replica has connected again by itself meanwhile.
-    std::optional<RestoredTable> restore(const std::function<void()> & check_cancelled);
+    /// throws with the reason if the statement cannot help.
+    RestoreResult restore(const std::function<void()> & check_cancelled);
 
     /// Stops the background task. The replica is readonly and does not join again. Can be called repeatedly, also before `start`.
     void stop();
@@ -249,6 +257,7 @@ public:
     time_t getReadonlyStartTime() const;
 
     const Identity & getIdentity() const { return identity; }
+    zkutil::ZooKeeperPtr getKeeper() const;
 
 private:
     /// For a statement about other replicas. Returns nothing if there is no table that this server has not joined.
@@ -261,7 +270,6 @@ private:
     /// Writes the first state of a new table to the object storage, and turns recovery on.
     void startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened) const;
 
-    zkutil::ZooKeeperPtr getKeeper() const;
     OpenResult open(zkutil::ZooKeeper & keeper) const;
 
     /// An attempt to create the table that did not succeed, or for which the reply was lost.
@@ -350,7 +358,7 @@ private:
     struct RestoreRequest
     {
         /// Only `task` uses it before the answer, and only the statement after it.
-        std::optional<RestoredTable> table;
+        RestoreResult result;
         bool is_answered = false;
         std::exception_ptr error = {};
     };

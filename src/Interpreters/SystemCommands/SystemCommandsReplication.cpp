@@ -92,40 +92,40 @@ public:
     void waitQueryRunner();
     void syncReplicatedDatabase(ASTSystemQuery & query);
     void syncTransactionLog();
-    void restoreReplica();
+    void restoreReplica(bool is_forced);
     void restoreDatabaseReplica(ASTSystemQuery & query);
     void stopReplicatedDDLQueries();
     void startReplicatedDDLQueries();
 };
 
-void ReplicationCommands::restoreReplica()
+void ReplicationCommands::restoreReplica(bool is_forced)
 {
     getContext()->checkAccess(AccessType::SYSTEM_RESTORE_REPLICA, table_id);
 
     const StoragePtr table_ptr = DatabaseCatalog::instance().getTable(table_id, getContext());
+    const auto & settings = getContext()->getSettingsRef();
+    const ZooKeeperRetriesInfo retries_info{
+        settings[Setting::keeper_max_retries],
+        settings[Setting::keeper_retry_initial_backoff_ms],
+        settings[Setting::keeper_retry_max_backoff_ms],
+        getContext()->getProcessListElementSafe()};
 
     if (const auto shared = castStorage<StorageSharedMergeTree>(table_ptr, DeferredTable::Load))
     {
         getContext()->onQueryExecutionStarted();
-        shared->restoreReplica();
+        shared->restoreReplica(is_forced, retries_info);
         return;
     }
+    if (is_forced)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "SYSTEM RESTORE REPLICA ... FORCE is only for SharedMergeTree tables");
 
     auto * const table_replicated_ptr = castStorage<StorageReplicatedMergeTree>(table_ptr, DeferredTable::Load).get();
 
     if (table_replicated_ptr == nullptr)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, table_is_not_replicated.data(), table_id.getNameForLogs());
 
-    const auto & settings = getContext()->getSettingsRef();
-
     getContext()->onQueryExecutionStarted();
-    table_replicated_ptr->restoreMetadataInZooKeeper(
-        ZooKeeperRetriesInfo{
-            settings[Setting::keeper_max_retries],
-            settings[Setting::keeper_retry_initial_backoff_ms],
-            settings[Setting::keeper_retry_max_backoff_ms],
-            getContext()->getProcessListElementSafe()},
-        false);
+    table_replicated_ptr->restoreMetadataInZooKeeper(retries_info, false);
 }
 
 void ReplicationCommands::restoreDatabaseReplica(ASTSystemQuery & query)
@@ -677,9 +677,9 @@ void registerSystemCommandsReplication(SystemCommandFactory & factory)
         commands.restartReplica(commands.table_id);
     });
 
-    register_command(Type::RESTORE_REPLICA, tableAccessOnCluster(AccessType::SYSTEM_RESTORE_REPLICA), [](ASTSystemQuery &, ReplicationCommands & commands)
+    register_command(Type::RESTORE_REPLICA, tableAccessOnCluster(AccessType::SYSTEM_RESTORE_REPLICA), [](ASTSystemQuery & query, ReplicationCommands & commands)
     {
-        commands.restoreReplica();
+        commands.restoreReplica(query.is_restore_forced);
     });
 
     register_command(Type::RESTORE_DATABASE_REPLICA, databaseAccessOnCluster(AccessType::SYSTEM_RESTORE_DATABASE_REPLICA), [](ASTSystemQuery & query, ReplicationCommands & commands)

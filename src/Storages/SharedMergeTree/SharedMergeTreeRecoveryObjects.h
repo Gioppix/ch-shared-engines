@@ -66,12 +66,16 @@ public:
     /// first object is written that decides something. The object `scratch-<id>` can stay behind.
     void checkConditionalWrites() const;
 
+    /// The clock that `last_modified` is from. Nobody knows how far the own one is from it. Writes an object `scratch-<id>`, too.
+    time_t getStorageTime() const;
+
 private:
     void writeContent(const String & name, const String & content) const;
     String writeContentOnce(const String & name, const String & content) const;
     std::optional<String> tryReadContent(const String & name) const;
     /// Throws if the object exists, but also after any other error.
     void writeIfAbsent(const String & name, const String & content) const;
+    void tryRemoveScratch(const String & name) const;
 
     const ObjectStoragePtr storage;
     const String directory;
