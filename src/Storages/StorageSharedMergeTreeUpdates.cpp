@@ -2,6 +2,7 @@
 
 #include <Core/Settings.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/MutationsNonDeterministicHelpers.h>
 #include <Interpreters/ProcessList.h>
 #include <Processors/Executors/CompletedPipelineExecutor.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -51,10 +52,12 @@ namespace
 /// Each of them has read all rows for nothing.
 constexpr size_t max_tries_of_update = 10;
 
-/// Inserts and mutations that have a lower number, but are not committed yet. They can be acknowledged before the update ends, so without
-/// this wait, nobody could tell why it has not changed their rows.
+/// Mutations that have a lower number, but are not committed yet. The patch will cover what they write, so the update has to read it.
+/// With `wait_for_inserts` also inserts. They can be acknowledged before the update ends, so without this wait, nobody could tell why it has not
+/// changed their rows.
 void waitForLowerBlocks(
-    const SharedMergeTreeSession::Joined & joined, const PartitionIdToMaxBlock & block_numbers, const std::function<void()> & check_cancelled)
+    const SharedMergeTreeSession::Joined & joined, const PartitionIdToMaxBlock & block_numbers, bool wait_for_inserts,
+    const std::function<void()> & check_cancelled)
 {
     static constexpr auto period = std::chrono::milliseconds(50);
     Strings partitions;
@@ -67,13 +70,57 @@ void waitForLowerBlocks(
         return std::ranges::any_of(state.committing_blocks, [&](const CommittingBlock & block)
         {
             return block.number < block_numbers.at(state.partition)
-                && (block.op == CommittingBlock::Op::NewPart || block.op == CommittingBlock::Op::Mutation);
+                && (block.op == CommittingBlock::Op::Mutation || (wait_for_inserts && block.op == CommittingBlock::Op::NewPart));
         });
     };
     while (std::ranges::any_of(jobs.read(*joined.keeper, partitions, /*read_operations=*/ true), is_waiting))
     {
         check_cancelled();
         std::this_thread::sleep_for(period);
+    }
+}
+
+/// What a command changes that nobody can apply while reading. As long as a part has it before it, an update would calculate its values from old
+/// ones, and its patch would cover the new ones. A new type of command has to be thought about before it is added here.
+std::optional<std::string_view> getObstacle(const MutationCommand & command, const StorageInMemoryMetadata & metadata, const ContextPtr & context)
+{
+    switch (command.type)
+    {
+        case MutationCommand::DELETE:
+        case MutationCommand::UPDATE:
+        {
+            const auto result = findFirstNonDeterministicFunction(command, context);
+            if (result.subquery || result.nondeterministic_function_name)
+                return "has a subquery or a non-deterministic function";
+            return {};
+        }
+        case MutationCommand::DROP_COLUMN:
+            /// The patch stores the values that the rows have now. After such a mutation, they have others.
+            if (command.isClearOfBlockColumns(metadata))
+                return "clears the columns `_block_number` and `_block_offset`";
+            return {};
+        case MutationCommand::MATERIALIZE_COLUMN:
+            return "calculates the values of a column again";
+        case MutationCommand::MATERIALIZE_TTL:
+            if (metadata.hasAnyColumnTTL() || metadata.hasAnyGroupByTTL())
+                return "applies a TTL that changes values";
+            return {};
+        /// Readers apply them.
+        case MutationCommand::READ_COLUMN:
+        case MutationCommand::RENAME_COLUMN:
+        case MutationCommand::APPLY_DELETED_MASK:
+        case MutationCommand::APPLY_PATCHES:
+        /// They change no values.
+        case MutationCommand::MATERIALIZE_INDEX:
+        case MutationCommand::MATERIALIZE_PROJECTION:
+        case MutationCommand::MATERIALIZE_STATISTICS:
+        case MutationCommand::DROP_INDEX:
+        case MutationCommand::DROP_PROJECTION:
+        case MutationCommand::DROP_STATISTICS:
+        case MutationCommand::REWRITE_PARTS:
+        case MutationCommand::ALTER_WITHOUT_MUTATION:
+        case MutationCommand::EMPTY:
+            return {};
     }
 }
 
@@ -174,44 +221,54 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
 
     const auto & numbers = holder.update->blockNumbers();
     const auto block_numbers = std::make_shared<PartitionIdToMaxBlock>(numbers.begin(), numbers.end());
-    if (query_context->getSettingsRef()[Setting::update_sequential_consistency])
-        waitForLowerBlocks(*joined, *block_numbers, check_cancelled);
+    waitForLowerBlocks(*joined, *block_numbers, query_context->getSettingsRef()[Setting::update_sequential_consistency], check_cancelled);
 
     /// All earlier updates of these columns are committed, because this one has the lock. So their patches are read.
     updater->waitForHead(joined, check_cancelled);
     /// The mutation of an `ALTER` can have a lower number than the update, although it was committed later. Readers would take the patch for
     /// newer than a `RENAME COLUMN` that it does not know. An `ALTER` that comes after this look is found by the commit, which checks the
     /// version of the structure.
-    const auto mutations = updater->getMutations();
+    const auto snapshot = updater->getSnapshot(NameSet(partitions.begin(), partitions.end()));
+    const auto & mutations = snapshot.mutations;
     if (mutations->getAltered() != view.mutations.altered.value_or(0))
     {
         LOG_DEBUG(log, "The table was altered while the update {} got its block numbers, trying again", holder.id);
         return {};
     }
 
-    /// The patch stores the values of `_block_number` and `_block_offset` that the rows have now. After such a mutation, they have others.
+    /// All mutations with a lower number are known now.
     for (const auto & [partition_id, block_number] : *block_numbers)
     {
         const auto in_partition = mutations->getByPartition().find(partition_id);
         if (in_partition == mutations->getByPartition().end())
             continue;
-        std::lock_guard lock(mutation_statuses_mutex);
         for (const auto & [version, entry] : in_partition->second)
         {
             if (version >= block_number)
                 break;
-            const auto status = mutation_statuses.find(entry->znode_name);
-            if ((status == mutation_statuses.end() || !status->second.is_done)
-                && std::ranges::any_of(entry->commands, [&](const auto & command) { return command.isClearOfBlockColumns(*holder.metadata_snapshot); }))
-                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-                    "Cannot execute a lightweight update, because mutation {} that clears columns `_block_number` and `_block_offset` "
-                    "is not finished. Wait until it finishes, or kill it", entry->znode_name);
+            const bool is_done = std::ranges::none_of(snapshot.parts, [&](const auto & part)
+            {
+                return part.info.getPartitionId() == partition_id
+                    && (part.info.getDataVersion() < version
+                        || (entry->isAlterMutation() && part.record->metadata_version < entry->alter_version));
+            });
+            if (is_done)
+                continue;
+            for (const auto & command : entry->commands)
+                if (const auto obstacle = getObstacle(command, *holder.metadata_snapshot, query_context))
+                    throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                        "Cannot execute a lightweight update, because the mutation {} is not finished, and it {}. Wait until it finishes, or kill it",
+                        entry->znode_name, *obstacle);
         }
     }
 
     auto update_context = Context::createCopy(query_context);
     /// Only the rows below the block numbers, and nothing from a partition without one.
     update_context->setPartitionIdToMaxBlock(getStorageID().uuid, block_numbers);
+    /// Otherwise the new values could be calculated from ones that an earlier update or mutation has replaced, and the patch would cover its change.
+    /// Mutations with a higher number are not applied, because of the block numbers.
+    update_context->setSetting("apply_patch_parts", Field(true));
+    update_context->setSetting("apply_mutations_on_fly", Field(true));
     /// Updates currently don't work with parallel replicas.
     update_context->setSetting("max_parallel_replicas", Field(1));
     /// The analysis of the predicate can have left one from before the block numbers.
