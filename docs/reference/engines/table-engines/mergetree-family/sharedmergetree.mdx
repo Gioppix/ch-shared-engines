@@ -93,6 +93,8 @@ The [lightweight `UPDATE`](/reference/statements/update) needs a table that was 
 
 `ALTER TABLE` changes the table on all replicas. If existing parts have to be rewritten, for example for `MODIFY COLUMN` with another type, a mutation does that in the background, see `system.mutations`. Queries see the new structure at once.
 
+The mutations of a partition run one after the other. If one fails, the later ones wait behind it. A statement that waits for its mutation (`mutations_sync`, `alter_sync`) then ends with `UNFINISHED` and the error of the earlier one. Its own mutation is accepted nevertheless, so do not repeat the statement: it goes on when the earlier one is done, or after `KILL MUTATION`. With `ON CLUSTER`, the code of such an error is `ABORTED`, and the statement is executed only once. The column `latest_fail_reason` of `system.mutations` is only filled on the server that has tried the mutation, so read it from all servers with `clusterAllReplicas`.
+
 ### What an ALTER waits for {#what-an-alter-waits-for}
 
 An `ALTER` that rewrites parts waits until all earlier mutations of the table are done, also an `UPDATE` or `DELETE`. It waits for at most `lock_acquire_timeout`, 120 seconds by default, and then ends with `CANNOT_ASSIGN_ALTER` and changes nothing. So a long `UPDATE` holds it up, and with a steady stream of them it can fail. Meanwhile, other `ALTER` statements of the structure on the same server wait too, and can end with `TIMEOUT_EXCEEDED`:
@@ -131,7 +133,7 @@ ALTER TABLE events DROP COLUMN IF EXISTS message;
 
 ### With ON CLUSTER {#changes-with-on-cluster}
 
-One replica of each shard executes the statement, and never twice, even if its server stops before it can report that. The replicas of a shard share the data, so with one shard you do not need `ON CLUSTER` for `TRUNCATE`, `DELETE`, `UPDATE` and an `ALTER` of the structure or of partitions. Settings and comments belong to each server, so an `ALTER` for these needs it.
+One replica of each shard executes the statement, and never twice, even if its server stops before it can report that. If the server stops while the statement waits for its mutation (`mutations_sync`, `alter_sync`), the statement ends without waiting any more, so look at `system.mutations` then. The replicas of a shard share the data, so with one shard you do not need `ON CLUSTER` for `TRUNCATE`, `DELETE`, `UPDATE` and an `ALTER` of the structure or of partitions. Settings and comments belong to each server, so an `ALTER` for these needs it.
 
 These statements are refused with `ON CLUSTER` (`SUPPORT_IS_DISABLED`). Run them on one server of each shard instead:
 

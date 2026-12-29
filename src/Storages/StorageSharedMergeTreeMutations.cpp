@@ -43,6 +43,7 @@ namespace ErrorCodes
     extern const int KEEPER_EXCEPTION;
     extern const int LOGICAL_ERROR;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int UNFINISHED;
 }
 
 namespace FailPoints
@@ -78,6 +79,8 @@ constexpr size_t max_forgotten_mutations_in_entry = 100;
 /// A query takes the parts first and the mutations a moment later. If a mutation is forgotten in between, a part that is still old would be
 /// read as if there was nothing to change in it. And a client can still wait for the mutation.
 constexpr time_t min_age_of_forgotten_mutation = 300;
+/// Every replica finds out for itself that a mutation is done, and all of them do so at about the same time.
+constexpr time_t max_wait_for_positions_after_mutation = 60;
 
 /// The lowest versions of the parts of each partition.
 struct FirstVersions
@@ -551,13 +554,66 @@ void StorageSharedMergeTree::waitForDoneMutation(const String & id, UInt64 mutat
             checkMutationStatus(status, {id});
             if (status->is_done)
                 break;
-            mutation_statuses_changed.wait_for(lock, std::chrono::milliseconds(max_wait_ms));
+            /// It reads the parts, and their lock is never taken after this one.
+            lock.unlock();
+            throwIfHeldBack(id);
+            lock.lock();
+            /// It can have been done meanwhile, and nobody notifies again.
+            if (const auto own = mutation_statuses.find(id); own == mutation_statuses.end() || !own->second.is_done)
+                mutation_statuses_changed.wait_for(lock, std::chrono::milliseconds(max_wait_ms));
         }
     }
     /// Otherwise it would run again after a recovery, and until then queries would see the rows that it has deleted.
     waitForRecovery(done_position);
     if (mutations_sync >= 2)
         waitForActiveReplicas(done_position, check_cancelled);
+}
+
+void StorageSharedMergeTree::throwIfHeldBack(const String & id) const
+{
+    const auto mutations = updater->getMutations();
+    const auto & entries = mutations->getEntries();
+    const auto own = entries.find(id);
+    if (own == entries.end())
+        return;
+    const auto & own_blocks = own->second->block_numbers;
+
+    struct Failure
+    {
+        String mutation_id;
+        String part;
+        String partition;
+        String reason;
+    };
+    VectorWithMemoryTracking<Failure> failures;
+    {
+        std::lock_guard lock(mutation_statuses_mutex);
+        for (const auto & [earlier_id, earlier] : entries)
+        {
+            const auto it = mutation_statuses.find(earlier_id);
+            if (it == mutation_statuses.end() || it->second.is_done || it->second.latest_fail_reason.empty())
+                continue;
+            const auto & part = it->second.latest_failed_part;
+            const auto partition = MergeTreePartInfo::fromPartName(part, format_version).getPartitionId();
+            const auto own_block = own_blocks.find(partition);
+            const auto earlier_block = earlier->block_numbers.find(partition);
+            if (own_block != own_blocks.end() && earlier_block != earlier->block_numbers.end() && earlier_block->second < own_block->second)
+                failures.push_back({earlier_id, part, partition, it->second.latest_fail_reason});
+        }
+    }
+
+    for (const auto & failure : failures)
+    {
+        /// The status keeps the error until the whole mutation is done, also if another replica has mutated the part meanwhile, or if the part was
+        /// merged or dropped. Then it has another name or is gone, and the error does not hold anybody back.
+        const auto snapshot = updater->getSnapshot({failure.partition});
+        if (std::ranges::none_of(snapshot.parts, [&](const auto & part) { return part.record->name == failure.part; }))
+            continue;
+        throw Exception(ErrorCodes::UNFINISHED,
+            "The mutation {} was accepted, but it has to wait for the earlier mutation {}, which fails for the part {}: {} "
+            "The mutation {} is not lost and goes on when the earlier one is done, or was given up with KILL MUTATION. Do not repeat the statement, "
+            "otherwise it is applied twice", id, failure.mutation_id, failure.part, failure.reason, id);
+    }
 }
 
 bool StorageSharedMergeTree::waitForMutationsBeforeAlter(
@@ -673,6 +729,18 @@ bool StorageSharedMergeTree::findDoneMutations(const SharedMergeTreeSession::Joi
     if (has_done)
         updater->publishPosition(snapshot.last_removal);
     return waits_for_block;
+}
+
+bool StorageSharedMergeTree::canStatementsWaitForPosition() const
+{
+    const auto mutations = updater->getMutations();
+    const auto now = time(nullptr);
+    std::lock_guard lock(mutation_statuses_mutex);
+    return std::ranges::any_of(mutations->getEntries(), [&](const auto & entry)
+    {
+        const auto it = mutation_statuses.find(entry.first);
+        return it == mutation_statuses.end() || !it->second.is_done || now < it->second.finish_time + max_wait_for_positions_after_mutation;
+    });
 }
 
 Strings StorageSharedMergeTree::getPartitionsWithMutations(UInt64 max_bytes)
@@ -798,6 +866,9 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
             source->record->name, source->record->metadata_version, *version, metadata_version, passed_over_alter->znode_name);
 
     const bool count_affected_rows = (*settings)[MergeTreeSetting::count_affected_rows_in_mutations];
+    /// `REMOVE TTL` waits for the mutations of earlier `ALTER`s, but not for a `MATERIALIZE TTL`. Without any TTL there is nothing to calculate,
+    /// and the interpreter would refuse the command, so the part could never pass this mutation.
+    const bool has_ttl = res.metadata_snapshot->hasAnyTTL();
     auto commands = std::make_shared<MutationCommands>();
     res.mutation.emplace();
     for (const auto & entry : mutations.getEntriesFor(source->info, *version))
@@ -805,6 +876,8 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
         res.mutation->ids.push_back(entry->znode_name);
         for (size_t i = 0; i < entry->commands.size(); ++i)
         {
+            if (!has_ttl && entry->commands[i].type == MutationCommand::MATERIALIZE_TTL)
+                continue;
             auto & command = commands->emplace_back(entry->commands[i]);
             if (count_affected_rows)
                 command.command_identifier = MutationCommandIdentifier{parse<UInt64>(entry->znode_name), i};

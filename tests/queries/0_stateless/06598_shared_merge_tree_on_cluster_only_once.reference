@@ -1,0 +1,23 @@
+-- an earlier mutation fails
+so it is not executed again
+mutations	2
+1
+-- the own mutation fails
+so it is not executed again
+mutations	1
+-- the own mutation is killed
+so it is not executed again
+mutations	0
+0
+-- Keeper does not answer to the commit of the mutation
+mutations	1
+1
+-- an error after the commit
+so it is not executed again
+so it is not executed again
+2
+k
+v
+added
+-- an error before the commit
+2

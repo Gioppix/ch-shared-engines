@@ -43,6 +43,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeOnClusterStatement.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
@@ -358,7 +359,7 @@ public:
         has_last_commit = false;
         repeat(what, step, after_unknown_outcome);
         if (finishes_entry && !has_last_commit)
-            SharedMergeTreeDatabaseEntry::markWithoutCommit(on_cluster_entry, *named_table->session->getJoined());
+            SharedMergeTreeDatabaseEntry::markWithoutCommit(on_cluster_entry, *named_table->session);
         /// A statement that is repeated can find nothing to do, because the first one was committed. But that one was not confirmed, so the
         /// object storage may not have its entry yet. After the last commit, the statement has waited for that already.
         if (is_report_deferred)
@@ -574,27 +575,27 @@ public:
                         .czxid = -1, .mzxid = -1, .ctime = -1, .mtime = -1, .version = -1, .cversion = -1,
                         .aversion = -1, .ephemeralOwner = -1, .dataLength = -1, .numChildren = 0, .pzxid = -1}));
                 }
-                String executed_table_path = database_transaction ? database_transaction->getExecutedTablePath() : "";
-                /// Of the table that the statement names.
-                const auto & incarnation = (source ? source->joined : joined).table->getMarker().incarnation;
+                const bool finishes_statement = is_last && finishes_entry;
                 if (on_cluster_entry)
-                    executed_table_path = ZooKeeperMetadataTransaction::getExecutedTablePath(on_cluster_entry->path, incarnation);
-                if (is_last && finishes_entry)
+                {
+                    /// Of the table that the statement names.
+                    const auto & incarnation = (source ? source->joined : joined).table->getMarker().incarnation;
+                    std::ranges::move(SharedMergeTreeDatabaseEntry::makeRequestsOnCluster(*on_cluster_entry, incarnation, finishes_statement),
+                        std::back_inserter(extra));
+                    if (!finishes_statement)
+                        SharedMergeTreeOnClusterStatement::setRepeatable(entry.id);
+                }
+                else if (finishes_statement)
                 {
                     takeDatabaseOperations();
                     extra.insert(extra.end(), database_ops.begin(), database_ops.end());
-                    if (on_cluster_entry)
-                        std::ranges::move(ZooKeeperMetadataTransaction::makeExecutedTableRequests(on_cluster_entry->path, incarnation),
-                            std::back_inserter(extra));
                 }
-                else
+                else if (!active_node_path.empty())
                 {
-                    if (!active_node_path.empty())
-                        extra.push_back(zkutil::makeCheckRequest(active_node_path, -1));
-                    /// Another server does not always wait for this one, for example in a shard with the same table. If it has finished the
-                    /// statement, new rows stay.
-                    if ((on_cluster_entry || !active_node_path.empty()) && !executed_table_path.empty())
-                        extra.push_back(zkutil::makeCheckRequest(executed_table_path, -1, /*not_exists=*/ true));
+                    extra.push_back(zkutil::makeCheckRequest(active_node_path, -1));
+                    /// A shard with the same table does not wait for this one. If it has finished the statement, new rows stay.
+                    if (const auto & path = database_transaction->getExecutedTablePath(); !path.empty())
+                        extra.push_back(zkutil::makeCheckRequest(path, -1, /*not_exists=*/ true));
                 }
                 /// Whoever has to clean up after a RESTORE that has ended half-way needs the names, also if the outcome is not known.
                 if (is_restore)
@@ -969,7 +970,7 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
 
     if (partition_ids.empty())
     {
-        SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *session->getJoined());
+        SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *session);
         const auto transaction = query_context->getZooKeeperMetadataTransaction();
         commitBeforeReport(transaction);
         /// See `PartitionStatement::run`.
@@ -2133,6 +2134,8 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
         }
         attached.push_back(partition_id);
     }
+    if (attached.empty())
+        SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *session);
 
     if (!is_same_engine && !attached.empty() && metadata_snapshot->hasProjections())
         LOG_WARNING(log, "The parts of the partitions {} were copied from another engine without their projections, so they are not merged "

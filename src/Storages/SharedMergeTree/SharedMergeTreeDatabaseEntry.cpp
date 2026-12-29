@@ -82,14 +82,27 @@ bool SharedMergeTreeDatabaseEntry::isContained(const DistributedQueryEntry & que
     return joined.keeper->exists(ZooKeeperMetadataTransaction::getExecutedTablePath(entry_path, marker.incarnation));
 }
 
+Coordination::Requests SharedMergeTreeDatabaseEntry::makeRequestsOnCluster(const OnClusterEntry & entry, const String & incarnation, bool is_last)
+{
+    /// The queue deletes old entries, also while a server is frozen that executes one, and with the entry its mark. It removes this node first.
+    Coordination::Requests requests{zkutil::makeCheckRequest(zkutil::joinZooKeeperPath(entry.path, "active"), -1)};
+    if (is_last)
+        std::ranges::move(ZooKeeperMetadataTransaction::makeExecutedTableRequests(entry.path, incarnation), std::back_inserter(requests));
+    else
+        requests.push_back(zkutil::makeCheckRequest(
+            ZooKeeperMetadataTransaction::getExecutedTablePath(entry.path, incarnation), -1, /*not_exists=*/ true));
+    return requests;
+}
+
 void SharedMergeTreeDatabaseEntry::markWithoutCommit(
-    const std::shared_ptr<const OnClusterEntry> & on_cluster_entry, const SharedMergeTreeSession::Joined & joined)
+    const std::shared_ptr<const OnClusterEntry> & on_cluster_entry, const SharedMergeTreeSession & session)
 {
     if (!on_cluster_entry)
         return;
-    const auto requests = ZooKeeperMetadataTransaction::makeExecutedTableRequests(on_cluster_entry->path, joined.table->getMarker().incarnation);
+    const auto joined = session.getJoined();
+    const auto requests = makeRequestsOnCluster(*on_cluster_entry, joined->table->getMarker().incarnation, /*is_last=*/ true);
     Coordination::Responses responses;
-    const auto code = joined.keeper->tryMulti(requests, responses);
+    const auto code = joined->keeper->tryMulti(requests, responses);
     /// An earlier attempt or another server was faster.
     if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
         throw Coordination::Exception::fromPath(code, on_cluster_entry->path);
@@ -117,7 +130,7 @@ const Coordination::Requests & SharedMergeTreeDatabaseEntry::getRequests(const S
         if (!begin(transaction, on_cluster_entry, joined))
             throw Exception(ErrorCodes::UNFINISHED, "Another server has executed the statement in the meantime");
         if (on_cluster_entry)
-            requests = ZooKeeperMetadataTransaction::makeExecutedTableRequests(on_cluster_entry->path, joined.table->getMarker().incarnation);
+            requests = makeRequestsOnCluster(*on_cluster_entry, joined.table->getMarker().incarnation, /*is_last=*/ true);
         else if (is_report_deferred)
             transaction->moveOpsBeforeReportTo(requests);
         else

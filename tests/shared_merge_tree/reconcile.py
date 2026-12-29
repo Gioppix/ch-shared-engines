@@ -417,6 +417,8 @@ class Audit:
         self.running = {}
         # The tables that have changed since they were read, with the reason. None stands for anything else.
         self.changed = {}
+        # The objects that show that a root is in use. Only their time changes.
+        self.signs_of_life = set()
         # Findings of earlier readings that nothing has made doubtful.
         self.kept = {}
 
@@ -1835,6 +1837,7 @@ class Audit:
                     continue
                 alive = re.fullmatch(ALIVE_KEY, key)
                 if alive and not size and alive[1] in {self.root_id, *self.root_ids.values()}:
+                    self.signs_of_life.add(path)
                     if not self.tables:
                         # One for each root, and nobody deletes it. Without a table, nothing else explains it.
                         print(f"sign of life {path}")
@@ -1993,7 +1996,9 @@ class Audit:
         """Fill and return `changed`. What was seen once stays there, because a node can come and go."""
         if self.inventory is not None:
             objects, uploads = self.bucket.inventory()
-            keys = [path for path, _ in self.inventory[0].items() ^ objects.items()]
+            keys = {path for path, _ in self.inventory[0].items() ^ objects.items()}
+            # A server writes the sign of life again every 30 seconds. An audit of a large table takes longer.
+            keys = [path for path in keys if not (path in self.signs_of_life and objects.get(path, [1])[0] == 0)]
             keys += [path for (path, _), _ in self.inventory[1].items() ^ uploads.items()]
             for path in keys:
                 owner = self.owner_of_key(path.removeprefix(self.prefix))

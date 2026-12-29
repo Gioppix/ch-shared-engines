@@ -17,11 +17,16 @@ mutation, mutation, alter, replace, replace, detach, attach, drop, move out
 mutation, mutation, alter, replace, replace, detach, attach, drop
 2	30
 -- statements that find nothing to change are marked too, because rows can come before the second attempt
-6
+7
 -- the table looks itself
 3	31
+-- the queue deletes the entry, and with it the mark, while the server stands before the first of several commits
+6	66
 -- refused, because it would have several commits
 it has several commits
 it has several commits
 it has several commits
 3	31
+-- a mutation that fails after its commit is an error, although the entry is marked
+Cannot parse string 'abc' as UInt64
+1	0

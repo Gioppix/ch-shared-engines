@@ -2,7 +2,6 @@
 
 #include <Databases/ReplicatedDatabaseEntry.h>
 #include <Interpreters/Context.h>
-#include <Interpreters/DDLTask.h>
 #include <Interpreters/PartLog.h>
 #include <Interpreters/ProcessList.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
@@ -173,7 +172,7 @@ void SharedMergeTreeSinkPatch::onFinish()
         return;
     if (new_parts.empty())
     {
-        SharedMergeTreeDatabaseEntry::markWithoutCommit(context->getOnClusterEntry(), *holder.joined);
+        SharedMergeTreeDatabaseEntry::markWithoutCommit(context->getOnClusterEntry(), *storage.session);
         holder.release();
         return;
     }
@@ -265,7 +264,7 @@ std::optional<Int64> SharedMergeTreeSinkPatch::send(LogEntry & entry)
     /// If another server has executed the statement in the meantime, Keeper refuses this one. The queue tries it again and finds that out.
     Coordination::Requests extra;
     if (const auto on_cluster_entry = context->getOnClusterEntry())
-        extra = ZooKeeperMetadataTransaction::makeExecutedTableRequests(on_cluster_entry->path, joined.table->getMarker().incarnation);
+        extra = SharedMergeTreeDatabaseEntry::makeRequestsOnCluster(*on_cluster_entry, joined.table->getMarker().incarnation, /*is_last=*/ true);
 
     /// The entry can be applied before the reply arrives.
     for (auto & new_part : new_parts)

@@ -32,6 +32,7 @@
 #include <Storages/AlterCommands.h>
 #include <Storages/IStorage.h>
 #include <Storages/PartitionCommands.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeOnClusterStatement.h>
 #include <Storages/StorageAlias.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageProxy.h>
@@ -675,15 +676,18 @@ bool DDLWorker::tryExecuteQuery(DDLTaskBase & task, const ZooKeeperPtr & zookeep
         /// this server formatted rather than text the initiator typed, so `makeQueryContext` resets `dialect`
         /// on the replay context and the parse of the text is not bounded by the entry's `max_query_size`
         /// (the setting itself is kept: it also bounds the metadata size an `ALTER` may produce).
-        executeQuery(
-            istr,
-            nullwb,
-            query_context,
-            {},
-            QueryFlags{
-                .internal = internal,
-                .distributed_backup_restore = task.entry.is_backup_restore,
-                .parse_server_formatted_query_text = true });
+        SharedMergeTreeOnClusterStatement::run(query_context, [&]
+        {
+            executeQuery(
+                istr,
+                nullwb,
+                query_context,
+                {},
+                QueryFlags{
+                    .internal = internal,
+                    .distributed_backup_restore = task.entry.is_backup_restore,
+                    .parse_server_formatted_query_text = true });
+        });
 
         if (auto txn = query_context->getZooKeeperMetadataTransaction())
         {

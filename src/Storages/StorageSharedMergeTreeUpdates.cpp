@@ -219,7 +219,7 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
         checkTTLsReadNoUpdatedColumn(*metadata, commands.getAllUpdatedColumns());
         if (getPartitionsToMutate(table.readMutations(*joined->keeper), commands, query_context, /*commands_run_in_background=*/ false).empty())
         {
-            SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *joined);
+            SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *session);
             return QueryPipeline{};
         }
         table.enableLightweightUpdates(*joined->keeper, joined->epoch);
@@ -240,7 +240,7 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
     const auto partitions = getPartitionsToMutate(view, commands, query_context, /*commands_run_in_background=*/ false);
     if (partitions.empty())
     {
-        SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *joined);
+        SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *session);
         return QueryPipeline{};
     }
 
