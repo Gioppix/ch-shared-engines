@@ -300,12 +300,16 @@ private:
         LOG_INFO(log, "Finishing the drop of the table {} at {}", registry.incarnation, registry.table_path);
         if (opened.table->hasRecovery())
         {
-            /// The records have to be in the object storage before they go from Keeper, and then `end` decides whose they are.
-            checkTableObject(registry);
-            SharedMergeTreeRecovery::writeEndOfDroppedTable(
-                keeper, *opened.table, opened.marker_czxid, getObjects(fmt::format("recovery/{}/", registry.incarnation)), check_cancelled);
+            /// The records have to be in the object storage before they go from Keeper. `end` is written after them, and decides whose they are.
             if (!checkEnd(registry))
-                throw Exception(ErrorCodes::CORRUPTED_DATA, "The end of the dropped table {} has disappeared, so its records stay", registry.incarnation);
+            {
+                checkTableObject(registry);
+                SharedMergeTreeRecovery::writeEndOfDroppedTable(
+                    keeper, *opened.table, opened.marker_czxid, getObjects(fmt::format("recovery/{}/", registry.incarnation)), check_cancelled);
+                if (!checkEnd(registry))
+                    throw Exception(ErrorCodes::CORRUPTED_DATA,
+                        "The end of the dropped table {} has disappeared, so its records stay", registry.incarnation);
+            }
         }
         else
             checkRecovery(registry);
