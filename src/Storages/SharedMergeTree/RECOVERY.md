@@ -272,7 +272,7 @@ The blobs of the old incarnation are not deleted at first, because the engine ne
 - `after-drop` of the holder says `deleted`,
 - the holder has a successor or is a lost attempt, and it is registered in `<root>/dropped_tables` or its `table` object is gone. The successor has had references of its own since before the decision.
 
-Both are permanent, so it does not matter how long ago they were read. A holder of which nothing is known keeps its references, for example because the prefix of the disk is wrong. An attempt that is still being built has a predecessor without `end`, so it keeps them too.
+Both are permanent, so it does not matter how long ago they were read. A holder of which nothing is known keeps its references, for example because the prefix of the disk is wrong. An attempt that is still being built has a predecessor without `end`, or without `after-drop` if that one was dropped, so it keeps them too.
 
 **A second recovery in the same root** can need blobs of an incarnation that was released or dropped. They exist for certain as long as the lost table has a reference to them. So the multi that creates a reference to such an owner also checks one that the lost table holds to the same uid, by its `czxid`. If there is none, the attempt is given up.
 
@@ -280,7 +280,7 @@ Both are permanent, so it does not matter how long ago they were read. A holder 
 
 **Who may delete.** Before a worker deletes a blob or releases a reference, it looks, after its last read from Keeper, whether it still has the right. It needs only permanent objects for that, so the right cannot get lost when something is cleaned up:
 
-1. Start with the incarnation that owns the blob or the reference. If it is a lost attempt, start with its direct predecessor instead, because the `end` of that one decided.
+1. Start with the incarnation that owns the blob or the reference. If it is a lost attempt, start with its direct predecessor instead, because the `end` of that one decided. If that says `dropped`, only `after-drop` decides: until then, an attempt can still bring the table back.
 2. Follow `end` from successor to successor, until an incarnation has no successor. If `end` says `dropped`, `after-drop` can name a successor, too.
 3. The side that has the right is the **root** of that last incarnation. It is the `root id` in the `end` that names it. If nothing names it, it is the `root id` in its own `end`, or in its `table` object, which exists as long as there is no `end`.
 4. The worker may go on if this is its own root, **and** the last incarnation says `dropped` or its newest generation is not `closed`.

@@ -29,6 +29,9 @@ struct Decision
     std::optional<String> successor;
     /// The table was dropped, and nobody can bring it back.
     bool is_deleted = false;
+
+    /// Otherwise it was dropped, and somebody can still bring it back as another incarnation.
+    bool isFinal() const { return successor || is_deleted; }
 };
 
 std::optional<Decision> readDecision(const String & incarnation, const GetObjects & get_objects)
@@ -40,11 +43,16 @@ std::optional<Decision> readDecision(const String & incarnation, const GetObject
     if (end->successor)
         return Decision{.root_id = end->root_id, .successor = end->successor};
     if (const auto after = objects.tryRead<AfterDrop>(after_drop_name))
+    {
+        if (!after->successor && after->root_id != end->root_id)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The table {} was dropped under the root with the id {}, but {} has decided to delete it",
+                incarnation, end->root_id, after->root_id);
         return Decision{.root_id = after->root_id, .successor = after->successor, .is_deleted = !after->successor};
+    }
     return Decision{.root_id = end->root_id, .successor = {}};
 }
 
-/// Only for an incarnation without a decision: the one that it was made from, if that one has decided for something else.
+/// Only for an incarnation without a decision: the one that it was made from.
 struct Predecessor
 {
     String incarnation;
@@ -58,6 +66,12 @@ std::optional<Predecessor> readPredecessor(const String & incarnation, const Get
         return {};
     const auto & direct = record->predecessors.back().incarnation;
     return Predecessor{direct, readDecision(direct, get_objects)};
+}
+
+/// Whether the one that it was made from has decided for something else.
+bool hasLost(const String & incarnation, const Predecessor & predecessor)
+{
+    return predecessor.decision && predecessor.decision->isFinal() && predecessor.decision->successor != incarnation;
 }
 
 }
@@ -75,7 +89,7 @@ RecoveryRight findRecoveryRight(const String & incarnation, const String & root_
             result.obstacle = fmt::format("The dropped table {} has no object `{}` that says that it was dropped", incarnation, incarnation_end_name);
             return result;
         }
-        if (!predecessor->decision || predecessor->decision->successor == incarnation)
+        if (!hasLost(incarnation, *predecessor))
         {
             result.obstacle = fmt::format("The incarnation {} is a table, or it can become one: it was made from {}, and nothing says that it was "
                 "dropped or has lost", incarnation, predecessor->incarnation);
@@ -137,7 +151,7 @@ bool hasGivenUpReferences(const String & incarnation, bool is_registered, const 
         if (decision)
             return false;
         const auto predecessor = readPredecessor(incarnation, get_objects);
-        if (!predecessor || !predecessor->decision || predecessor->decision->successor == incarnation)
+        if (!predecessor || !hasLost(incarnation, *predecessor))
             return false;
     }
     /// Its successor has references of its own since before the decision. But only whoever has released it has looked that this one is

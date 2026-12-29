@@ -1393,22 +1393,31 @@ class Audit:
             return None
         return record(lines(self.bucket.read(path)), {"decision": 1, "root id": 1}, {"successor": 1})
 
+    def read_decision(self, inc):
+        """What was decided about an incarnation. One that was dropped can still come back until `after-drop` is written."""
+        end = self.read_end(inc)
+        path = f"{self.prefix}recovery/{inc}/after-drop"
+        if end and end["decision"] == "dropped" and path in self.objects:
+            after = record(lines(self.bucket.read(path)), {"decision": 1, "root id": 1}, {"successor": 1})
+            return after if "successor" in after else {**end, "decision": "deleted"}
+        return end
+
     def find_root(self, inc):
         """The id of the root that may delete the objects of an incarnation, or None if nobody may."""
-        end = self.read_end(inc)
+        end = self.read_decision(inc)
         if not end:
             # Another recovery of the same table was faster, or it was dropped.
             path = f"{self.prefix}recovery/{inc}/predecessors"
             if path not in self.objects:
                 return None
             *_, (source, _, _) = read_predecessors(self.bucket.read(path))
-            end = self.read_end(source)
-            if not end or end.get("successor") == inc:
+            end = self.read_decision(source)
+            if not end or end["decision"] == "dropped" or end.get("successor") == inc:
                 return None
         seen = set()
         while "successor" in end and end["successor"] not in seen:
             seen.add(end["successor"])
-            following = self.read_end(end["successor"])
+            following = self.read_decision(end["successor"])
             if not following:
                 # Then it is in use, and its root knows it.
                 return end["root id"] if end["successor"] in self.tables else None

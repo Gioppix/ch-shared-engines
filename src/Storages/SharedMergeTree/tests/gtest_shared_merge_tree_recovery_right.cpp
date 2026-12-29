@@ -137,10 +137,33 @@ TEST_F(SharedMergeTreeRecoveryRightTest, CameBackAfterDrop)
 {
     end(a, first_root, {});
     expectOnly({a}, first_root);
-    objects(b).write("predecessors", Predecessors{{{a, first_root, 16}}, {}});
+    for (const auto & attempt : {b, lost})
+        objects(attempt).write("predecessors", Predecessors{{{a, first_root, 16}}, {}});
+    /// Both are still being built, and one of them can win.
+    expectOnly({b, lost}, "");
+    EXPECT_FALSE(hasGivenUp(b, true));
     decideAfterDrop(a, second_root, b);
-    expectOnly({a}, second_root);
+    expectOnly({a, lost}, second_root);
     EXPECT_EQ(find(a, second_root).successor, b);
+    EXPECT_TRUE(find(lost, second_root).is_lost_attempt);
+    EXPECT_TRUE(hasGivenUp(lost, true));
+    expectOnly({b}, "");
+    EXPECT_FALSE(hasGivenUp(b, true));
+}
+
+TEST_F(SharedMergeTreeRecoveryRightTest, AttemptsOfDeletedTable)
+{
+    objects(b).write("predecessors", Predecessors{{{a, first_root, 16}}, {}});
+    end(a, first_root, {});
+    expectOnly({b}, "");
+    decideAfterDrop(a, first_root, {});
+    expectOnly({a, b}, first_root);
+    EXPECT_TRUE(find(b, first_root).is_lost_attempt);
+
+    /// Only the root that has dropped a table can decide to delete it.
+    end(c, third_root, {});
+    decideAfterDrop(c, fourth_root, {});
+    EXPECT_THROW(find(c, third_root), Exception);
 }
 
 TEST_F(SharedMergeTreeRecoveryRightTest, WrongObjects)
