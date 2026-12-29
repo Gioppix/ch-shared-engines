@@ -25,6 +25,7 @@ function clean_up()
     for name in smt_cleaner_pause_after_entry smt_backup_pause_before_open smt_disconnect_like_crash smt_join_out_of_memory; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
+    sql "SYSTEM START CLEANUP"
 }
 trap clean_up EXIT
 
@@ -86,12 +87,18 @@ function release()
     count_retired
 }
 
+# The failpoint stops the first cleaner that comes there, also the one of a table that another test has left. Tables that are created later are
+# not stopped by this.
+sql "SYSTEM STOP CLEANUP"
+
 echo "-- a round loses its lease"
 release lease
 $CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/cleaner'"
 sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/retired'"
 count_retired
+# It must not come to the failpoint of the next part.
+sql "SYSTEM STOP CLEANUP lease_1"
 
 echo "-- a round loses its session, and the next ones have none"
 release session

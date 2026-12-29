@@ -289,7 +289,11 @@ template <> struct Codec<PartRecord>
         io.optionalRow("manifest", r.manifest, [](auto & row, auto & location) { row(location.key, location.size); });
         io.field("own bytes", r.own_bytes);
         io.each("dep", r.deps, [](auto & row, auto & dep) { dependency(row, dep); });
-        io.optionalRow("unconfirmed", r.unconfirmed, [](auto & row, auto & value) { row(value.status, value.written); });
+        io.optionalRow("unconfirmed", r.unconfirmed, [](auto & row, auto & value)
+        {
+            row(value.status, value.written);
+            optionalColumn(row, value.recovered_version);
+        });
 
         checkRemovedPart(r);
         if (r.unconfirmed)
@@ -299,6 +303,8 @@ template <> struct Codec<PartRecord>
             require(status == "open" || status == "closed" || status == "duplicate", "unconfirmed");
             require(AttemptID::parse(r.uid).kind == 'c' && !info.isPatch() && info.min_block == info.max_block && !info.level && !info.mutation,
                 "unconfirmed part");
+            require(!r.unconfirmed->recovered_version || (*r.unconfirmed->recovered_version >= 0 && *r.unconfirmed->recovered_version < r.metadata_version),
+                "version of an unconfirmed part");
             /// The recovery that has found it has copied its objects. Later ones refer to the copy.
             require(r.own_blobs ? r.deps.empty() : r.deps.size() == 1, "objects of an unconfirmed part");
         }

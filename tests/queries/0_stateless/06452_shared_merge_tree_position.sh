@@ -2,7 +2,7 @@
 # Tags: zookeeper, no-fasttest, no-parallel, long
 # no-fasttest: needs S3
 # no-parallel: failpoints
-# long: a replica writes its position every 10 to 20 seconds
+# long: with `old_parts_lifetime = 160`, a replica writes its position every 10 to 20 seconds
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -41,7 +41,8 @@ function wait_for_position()
 
 # Each part is one object, because the merge gate compares the number of objects.
 sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k
-    SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
+        old_parts_lifetime = 160"
 wait_for_position 0
 
 sql "SYSTEM ENABLE FAILPOINT smt_position_write_lose_reply"

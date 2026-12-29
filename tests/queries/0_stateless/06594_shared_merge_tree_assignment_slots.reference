@@ -1,0 +1,6 @@
+parts for each table	10	10
+-- the merges of another table leave two slots
+-- five tables have something to merge, and create two jobs
+jobs	2
+-- the places are given back, and all tables merge
+rows	1

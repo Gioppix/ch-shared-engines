@@ -35,6 +35,18 @@ function wait_for_readonly()
     is_readonly "$1"
 }
 
+# A replica looks writable until it has noticed that its session is gone. Only an answer of Keeper proves that it has a new one.
+function sync()
+{
+    local output
+    local end=$((SECONDS + 60))
+    while ((SECONDS < end)); do
+        output=$(sql "SYSTEM SYNC REPLICA $1") && return
+        sleep 0.2
+    done
+    echo "timeout: $output"
+}
+
 function create()
 {
     sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$root/$1', '1') ORDER BY k
@@ -66,7 +78,7 @@ replace attached
 echo "-- after a new session"
 create connected
 sql "SYSTEM RECONNECT ZOOKEEPER"
-sql "SYSTEM SYNC REPLICA connected"
+sync connected
 wait_for_readonly connected 0 60
 replace connected
 

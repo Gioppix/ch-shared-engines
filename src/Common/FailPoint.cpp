@@ -102,6 +102,8 @@ namespace DB
     ONCE(smt_join_lose_reply) \
     REGULAR(smt_open_part_fail) \
     PAUSEABLE_ONCE(smt_open_part_pause) \
+    REGULAR(smt_load_new_part_fail) \
+    PAUSEABLE_ONCE(smt_load_new_part_pause) \
     REGULAR(smt_epoch_status_fail) \
     REGULAR(smt_explain_missing_object_fail) \
     PAUSEABLE_ONCE(smt_select_pause_before_read) \
@@ -109,6 +111,7 @@ namespace DB
     ONCE(smt_lose_part_object) \
     REGULAR(smt_keep_unknown_outcome) \
     REGULAR(smt_log_limit_for_small_files_is_three) \
+    REGULAR(smt_unpublished_entries_limit_is_three) \
     REGULAR(smt_insert_memory_limit_after_commit) \
     PAUSEABLE(smt_session_pause) \
     PAUSEABLE(smt_session_pause_before_joined) \
@@ -645,6 +648,7 @@ namespace DB
     REGULAR(smt_new_part_loses_stream) \
     ONCE(smt_write_manifest_fail) \
     ONCE(smt_assign_job_conflict) \
+    PAUSEABLE(smt_assignment_pause_before_slot) \
     ONCE(smt_partition_fail_after_acknowledge) \
     PAUSEABLE_ONCE(smt_metadata_update_pause_before_apply) \
     PAUSEABLE(mt_pause_before_register_mutation) \
