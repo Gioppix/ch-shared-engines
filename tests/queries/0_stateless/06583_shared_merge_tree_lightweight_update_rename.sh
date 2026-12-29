@@ -28,10 +28,11 @@ function sql()
     $CLICKHOUSE_CLIENT --enable_lightweight_update 1 -q "$1"
 }
 
+# With a condition, only those that are not done yet. A mutation is forgotten much later than it is done.
 function wait_for_no_mutations()
 {
-    for _ in {1..300}; do
-        [[ $(sql "SELECT count() FROM system.mutations WHERE database = currentDatabase() AND table = '$1'") == 0 ]] && return
+    for _ in {1..600}; do
+        [[ $(sql "SELECT count() FROM system.mutations WHERE database = currentDatabase() AND table = '$1' AND ${2:-1}") == 0 ]] && return
         sleep 0.2
     done
     echo "timeout: mutations of $1"
@@ -79,7 +80,7 @@ for window in before_block_number after_block_number before_commit; do
         before=$(sql "SELECT sum(b) FROM t${number}_1")
         for replica in 1 2; do sql "ALTER TABLE t${number}_$replica MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0"; done
         sql "OPTIMIZE TABLE t${number}_2 FINAL"
-        wait_for_no_mutations "t${number}_2"
+        wait_for_no_mutations "t${number}_2" "NOT is_done"
         echo "$window $state: $outcome $before $(sql "SELECT sum(b) FROM t${number}_2")"
         for replica in 1 2; do sql "SYSTEM STOP MERGES t${number}_$replica"; done
     done

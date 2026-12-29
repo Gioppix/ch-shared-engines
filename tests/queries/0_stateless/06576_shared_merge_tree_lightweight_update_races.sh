@@ -146,6 +146,20 @@ show 4
 sql "OPTIMIZE TABLE r2 PARTITION 4 FINAL"
 show 4 0
 
+echo "-- parts that are all newer than a running update can be merged without the patch of a later one"
+sql "CREATE TABLE newer (k UInt64, v UInt64, s String) ENGINE = SharedMergeTree('${path}_newer', '1') ORDER BY k
+    SETTINGS storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+sql "INSERT INTO newer VALUES (0, 0, '')"
+start smt_update_pause_before_commit "UPDATE newer SET v = 1000 WHERE 1"
+sql "INSERT INTO newer VALUES (2, 2, '')"
+sql "UPDATE newer SET s = 'new' WHERE 1"
+sql "INSERT INTO newer VALUES (4, 4, '')"
+sql "OPTIMIZE TABLE newer SETTINGS optimize_throw_if_noop = 1"
+finish smt_update_pause_before_commit
+sql "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'newer' AND active AND partition_id = 'all' ORDER BY name"
+sql "SELECT * FROM newer ORDER BY k"
+sql "SELECT * FROM newer ORDER BY k SETTINGS apply_patch_parts = 0"
+
 echo "-- DETACH PARTITION finds an update that was committed after its look"
 start smt_drop_partition_pause_before_commit "ALTER TABLE r2 DETACH PARTITION 4"
 sql "UPDATE r1 SET s = 'newer' WHERE p = 4"

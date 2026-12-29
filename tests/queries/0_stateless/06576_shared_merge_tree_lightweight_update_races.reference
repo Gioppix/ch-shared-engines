@@ -23,6 +23,15 @@ TIMEOUT_EXCEEDED
 2	1000	new
 1	1000	new
 2	1000	new
+-- parts that are all newer than a running update can be merged without the patch of a later one
+all_0_0_0
+all_2_4_1
+0	1000	new
+2	2	new
+4	4	
+0	0	
+2	2	
+4	4	
 -- DETACH PARTITION finds an update that was committed after its look
 SUPPORT_IS_DISABLED
 1	1000	newer
