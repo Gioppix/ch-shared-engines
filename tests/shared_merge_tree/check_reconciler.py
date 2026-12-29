@@ -1089,6 +1089,19 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate closure"):
             self.audit()
 
+    def test_features(self):
+        layout = self.nodes["/t/format"]
+        updates = {"/t/format": layout + "feature: lightweight updates\n"}
+        partition = {"/t/block_numbers/patch-a-p": "base: 0\n", "/t/jobs/patch-a-p": b""}
+        for nodes in (updates, updates | partition):
+            with self.subTest(nodes=nodes), patch.dict(self.nodes, nodes):
+                self.assertEqual(self.audit(), (0, ""))
+        with patch.dict(self.nodes, partition):
+            self.assertEqual(self.audit(), (1, "patch partitions without the feature in /t"))
+        with patch.dict(self.nodes, {"/t/format": layout + "feature: future\n"}):
+            with self.assertRaisesRegex(ValueError, "unsupported table format"):
+                self.audit()
+
     def test_position_changes_while_log_is_read(self):
         """A server does not need an entry any more and writes this, and then a cleaner removes the entry. All is well."""
         position = f"/t/epochs/{EPOCH}/position"
@@ -1175,7 +1188,12 @@ class AuditTest(unittest.TestCase):
         for path in ("/t/metadata", "/t/mutations"):
             with self.subTest(path=path):
                 self.assertEqual(self.audit(late_join=newer, rewritten=path), (0, ""))
-        with patch.dict(self.nodes, {"/t/block_numbers/patch-a-p": "base: 0\n", "/t/jobs/patch-a-p": b""}):
+        updated = {
+            "/t/format": self.nodes["/t/format"] + "feature: lightweight updates\n",
+            "/t/block_numbers/patch-a-p": "base: 0\n",
+            "/t/jobs/patch-a-p": b"",
+        }
+        with patch.dict(self.nodes, updated):
             self.assertEqual(self.audit(late_join=newer), (0, ""))
         self.nodes["/t/block_numbers/p"] += "void: 0\t0\n"
         self.assertEqual(self.audit(late_join=newer), (0, ""))
@@ -1757,6 +1775,7 @@ class AuditTest(unittest.TestCase):
                 run(*args)
 
     def test_patch_parents(self):
+        self.nodes["/t/format"] += "feature: lightweight updates\n"
         partition = f"patch-{'e' * 32}-p"
         name = f"{partition}_0_0_0_2"
         uid = EPOCH + "-u0"
