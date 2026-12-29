@@ -105,8 +105,10 @@ sql "SELECT name FROM system.columns WHERE database = currentDatabase() AND tabl
 
 echo "-- an error in a later command of the same statement"
 create several
-get_error "ALTER TABLE several $on_cluster UPDATE v = v + 1 WHERE 1, ADD COLUMN added UInt8, UPDATE added = (SELECT throwIf(1, 'like without memory', 241::Int16)) WHERE 1
-    SETTINGS allow_custom_error_code_in_throwif = 1, allow_nondeterministic_mutations = 1"
+# The memory limit is reached while the second command is checked. The mutation is committed already then.
+get_error "ALTER TABLE several $on_cluster UPDATE v = v + 1 WHERE 1, ADD COLUMN IF NOT EXISTS added UInt64 DEFAULT length(range(50000000))
+    SETTINGS max_memory_usage = 100000000"
+count_mutations several
 sql "SELECT v FROM several"
 
 echo "-- an error before the commit"
