@@ -330,7 +330,7 @@ public:
         return registry;
     }
 
-    /// Whether the table has the feature `recovery`. It is the same for all epochs that can write.
+    /// Whether the table has the feature `Format::recovery`. It is the same for all epochs that can write.
     bool hasRecovery() const { return has_recovery; }
 
     String metadataPath() const;

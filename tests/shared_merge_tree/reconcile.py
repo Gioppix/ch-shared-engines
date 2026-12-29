@@ -381,7 +381,7 @@ class Audit:
         self.refs = {}
         self.epochs = {}
         self.root_ids = {}
-        # The tables with the feature `recovery`, and what their first state has to contain.
+        # The tables with the feature `recovery draft`, and what their first state has to contain.
         self.recovery = {}
         self.recovery_objects = defaultdict(dict)
         # The entries in the index by path, each with its hash, and the sizes of the blobs of dropped tables.

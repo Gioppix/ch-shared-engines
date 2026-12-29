@@ -108,7 +108,7 @@ public:
     {
         /// Throws if the disk of this server does not fit the table, or for a new replica its definition.
         std::function<void(const SharedMergeTreeKeeper::OpenResult &, bool is_create)> check_table;
-        /// For a table with the feature `recovery`.
+        /// For a table with the feature `Format::recovery`.
         std::function<SharedMergeTreeRecoveryObjects(const String & incarnation)> get_recovery_objects;
         /// Even a CREATE with recovery off must look for a previous table that can be recovered.
         std::function<SharedMergeTreeRecoveryObjects(const String & table_path)> get_recovery_index;
