@@ -28,7 +28,7 @@ We measured this with our own engine and with `ReplicatedMergeTree` before the d
 
 **The quota makes our own score better.** With 32 clients the median gets 4.4 times better and the 99th percentile 3.4 times worse, and both have the same weight. So the ratio of the whole class gets smaller by about 6 %, if nothing changes with one client. That is more than the 5 % for the noise, so it can decide the class.
 
-**Network and disk are limited, too.** The larger machines have more of both. So our servers get the values that AWS lists for machines of the size of the rig:
+**Network and disk are limited, too.** The larger machines have more of both. So our servers get the values of machines of the size of the rig, from the lists of AWS or measured:
 
 | | `m7gd.xlarge` (small rig) | `m7gd.2xlarge` (full rig) | `m7gd.4xlarge` (what they run on) |
 |---|---:|---:|---:|
@@ -36,12 +36,15 @@ We measured this with our own engine and with `ReplicatedMergeTree` before the d
 | Network, burst, Gbit/s | 12.5 | 15 | 15 |
 | Local NVMe, random reads per second | 67,083 | 134,167 | 268,333 |
 | Local NVMe, writes per second | 33,542 | 67,084 | 134,167 |
+| Local NVMe, MB read per second, measured | 325 | 649 | 1,294 |
+| Local NVMe, MB written per second, measured | 153 | 306 | 615 |
 
 `limits.py` sets them, with the memory and the CPU quota. We may lose a class because of a limit, but we do not want to win one because of the machine. The limits are not exactly what EC2 does:
 
 - EC2 gives a machine credits for the network, one account for each direction, and says that a burst lasts "typically from 5 to 60 minutes". `limits.py` keeps the same accounts, with 5 minutes, the least. It looks at them twice a second. We tested it with small values: 3 seconds at the burst value, then the baseline, in both directions.
+- `limits.py` has to run for the whole session. `run.py` stores its state at the start and at the end, and `report.py` refuses a session in which it had ended or was started again in between.
 - The network limit is for the whole machine, as on EC2. The packets per second and the number of connections are not limited.
-- For the disk, only the operations per second are limited, because AWS lists no bytes per second. Reads from the page cache in memory are not limited, as on every machine.
+- AWS lists only operations of 4 KiB for the disk, but scans and merges read and write larger blocks. So we measured the bytes per second on 2026-12-29, once on a new machine of each size, with `fio` and `--direct=1` on 60 GB that had been written before: random reads of 128 KiB with 4 jobs and a queue of 32, and writes of 1 MiB with a queue of 32, for 60 seconds each. The operations of 4 KiB were 4 to 5 % above the list of AWS on all three. Another machine of the same size can differ. Reads from the page cache in memory are not limited, as on every machine.
 - What Cloud has is not known. These are the limits of our rig, and no statement about Cloud.
 
 **That Cloud has a quota is a guess from outside.** The times of its queries with many clients had the shape of a quota in the rehearsal. We do not know how it limits the CPU. So this is what keeps everybody able to judge the choice:

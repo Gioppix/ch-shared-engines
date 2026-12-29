@@ -147,7 +147,19 @@ class Session:
         facts["ours"]["build_options"] = build_options(self.sides["ours"])
         # The rule of the control queries can have lowered it.
         facts["ours"]["cpu_limit"] = sorted(float(row["value"]) for row in self.sides["ours"].everywhere("value", "system.asynchronous_metrics", "metric = 'CGroupMaxCPU'"))
-        self.write([{"facts": facts, "started": time.time(), "cold_step": args.cold_step}])
+        self.write([{"facts": facts, "limits": self.limits(), "started": time.time(), "cold_step": args.cold_step}])
+
+    def limits(self):
+        """The limits of each of our servers. report.py refuses a session in which nobody kept them."""
+        command = self.sides["ours"].config.get("limits")
+        if not command:
+            if not self.rehearsal:
+                raise ValueError("the side ours needs the command `limits`")
+            return []
+        servers = [json.loads(line) for line in subprocess.run(command, check=True, capture_output=True, text=True).stdout.splitlines()]
+        if len(servers) != self.sides["ours"].replicas:
+            raise RuntimeError(f"the command `limits` answered for {len(servers)} servers")
+        return servers
 
     def read_finished(self):
         """The finished units. Removes the rest of an interrupted write."""
@@ -809,7 +821,7 @@ def main():
         parser.error(f"unknown classes {sorted(set(chosen) - set(known))}")
     for name in chosen:
         getattr(session, name)()
-    session.write([{"finished": chosen, "at": time.time()}])
+    session.write([{"finished": chosen, "limits": session.limits(), "at": time.time()}])
 
 
 if __name__ == "__main__":

@@ -52,7 +52,9 @@
         "network_burst_gbps": 12.5,
         "network_burst_seconds": 300,
         "disk_reads_per_second": 67083,
-        "disk_writes_per_second": 33542
+        "disk_writes_per_second": 33542,
+        "disk_read_bytes_per_second": 325000000,
+        "disk_write_bytes_per_second": 153000000
       },
       "cloud": "2 replicas of 16 GiB"
     },
@@ -66,7 +68,9 @@
         "network_burst_gbps": 15,
         "network_burst_seconds": 300,
         "disk_reads_per_second": 134167,
-        "disk_writes_per_second": 67084
+        "disk_writes_per_second": 67084,
+        "disk_read_bytes_per_second": 649000000,
+        "disk_write_bytes_per_second": 306000000
       },
       "cloud": "3 replicas of 28 GiB"
     },

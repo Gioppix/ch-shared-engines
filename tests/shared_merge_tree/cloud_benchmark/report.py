@@ -50,6 +50,21 @@ def different_answers(records):
     return result
 
 
+def limits_kept(records):
+    """Whether limits.py ran on our servers from the start of each run of run.py to its end. Otherwise they may have had more network than the rig.
+    Between two runs it may be started again, for the rule of the control queries."""
+    started, finished = None, False
+    for record in records:
+        if "limits" not in record:
+            continue
+        now = [server["started"] for server in record["limits"] if server["accounts_kept"]]
+        if not now or len(now) != len(record["limits"]) or (started and now != started):
+            return False
+        finished = "finished" in record
+        started = None if finished else now
+    return finished
+
+
 def read_session(folder, sha, rehearsal):
     """{class: {item: ratio, "failed by ours", "failed by cloud" or "failed by both"}}, the facts and the answers that differ."""
     records = [json.loads(line) for line in (folder / "results.jsonl").read_text().splitlines()]
@@ -58,6 +73,8 @@ def read_session(folder, sha, rehearsal):
             raise Refused(f"{folder} was measured with another version of workloads.json")
         if record["rehearsal"] and not rehearsal:
             raise Refused(f"{folder} is a rehearsal")
+    if not rehearsal and not limits_kept(records):
+        raise Refused(f"{folder}: the limits of our servers were not kept until the end")
     values = collections.defaultdict(lambda: collections.defaultdict(list))
     failed = collections.defaultdict(set)
     runs = collections.Counter()
