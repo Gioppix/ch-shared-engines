@@ -83,6 +83,12 @@ constexpr auto cancellation_period = std::chrono::milliseconds(100);
 /// How long a task of the background schedule pool waits for another thread that applies the log.
 constexpr UInt64 max_background_wait_ms = 5000;
 
+/// In milliseconds, as Keeper has it in `ctime`. Whoever reads it needs only seconds.
+Int64 getLocalTime()
+{
+    return 1000 * static_cast<Int64>(time(nullptr));
+}
+
 size_t getRetryDelay(size_t failures)
 {
     return std::min<size_t>(max_retry_ms, 100ul << std::min<size_t>(failures, 10));
@@ -195,6 +201,49 @@ SharedMergeTreePartsUpdater::TrackedPartPtr SharedMergeTreePartsUpdater::track(c
     return res;
 }
 
+void SharedMergeTreePartsUpdater::repairMetadataVersion(
+    std::shared_ptr<const PartRecord> & record, bool is_detached, Int32 table_version, const SharedMergeTreeMutations & known_mutations) const
+{
+    if (record->metadata_version <= table_version)
+        return;
+    /// An insert from before a recovery can have the structure of an `ALTER` that was lost with Keeper. Then its version is right.
+    if (record->unconfirmed)
+        return;
+
+    /// Only mutations have given such a version to a part: first one that had nothing to do in it, and later ones have kept it. A merge writes
+    /// the right one. So the number of the last mutation tells what the part has. It has each `ALTER` with a mutation up to this number, because
+    /// no command is ever skipped because of the version: it only decides how a part is read, and if a renamed column would be lost, the mutation
+    /// fails. And it has none with a higher number, because such an `ALTER` is not committed before all earlier mutations are done. An `ALTER` is
+    /// not forgotten as long as a part does not have its mutation, except by `KILL MUTATION`. A part that was attached has a new number, but
+    /// `ATTACH` has always refused a version above the one of the table.
+    Int32 version = table_version;
+    const Int32 altered = known_mutations.getAltered();
+    bool has_last_alter = !altered;
+    const auto info = MergeTreePartInfo::fromPartName(record->name, storage.format_version);
+    if (const auto in_partition = known_mutations.getByPartition().find(info.getPartitionId());
+        in_partition != known_mutations.getByPartition().end())
+        for (const auto & [number, entry] : in_partition->second)
+        {
+            if (!entry->isAlterMutation())
+                continue;
+            if (number > info.getDataVersion())
+                version = std::min(version, entry->alter_version - 1);
+            else if (entry->alter_version == altered)
+                has_last_alter = true;
+        }
+    /// Nothing keeps a mutation for a detached part. If the last one of an `ALTER` is not known any more, the part may have been detached before
+    /// it. Then it must not be attached, see `checkHasMutationsOfAlters`.
+    if (is_detached && !has_last_alter)
+        version = std::min(version, altered - 1);
+
+    LOG_WARNING(log, "The {}part {} ({}) has the metadata version {}, but the table has only {}. An earlier version of the server has taken it from "
+        "another table. The part is used with the version {}",
+        is_detached ? "detached " : "", record->name, record->uid, record->metadata_version, table_version, version);
+    auto repaired = std::make_shared<PartRecord>(*record);
+    repaired->metadata_version = version;
+    record = std::move(repaired);
+}
+
 SharedMergeTreeMutations::EntryPtr SharedMergeTreePartsUpdater::parseMutation(const Mutation & mutation) const
 {
     auto entry = SharedMergeTreeMutations::parse(mutation);
@@ -286,15 +335,23 @@ bool SharedMergeTreePartsUpdater::isLogTooLongForSmallFiles() const
 
 std::optional<UInt64> SharedMergeTreePartsUpdater::tryGetLogLength() const
 {
-    std::shared_ptr<std::atomic<bool>> is_outdated;
+    std::shared_ptr<std::atomic<Int64>> unread_since;
     {
         std::lock_guard lock(state_mutex);
-        is_outdated = has_unread_entry;
+        unread_since = has_unread_since;
     }
     const UInt64 length = log_length;
-    if (!is_outdated || *is_outdated)
+    if (!unread_since || *unread_since)
         return {};
     return length;
+}
+
+Int64 SharedMergeTreePartsUpdater::getOldestUnappliedTime() const
+{
+    if (const Int64 since = oldest_unapplied_time)
+        return since;
+    std::lock_guard lock(state_mutex);
+    return has_unread_since ? has_unread_since->load() : 0;
 }
 
 Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
@@ -461,6 +518,11 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
     /// If this server cannot read the structure, the table stays readonly with this reason.
     storage.checkSchema(state.schema);
 
+    for (const auto & [_, part] : state.parts)
+        repairMetadataVersion(part->record, /*is_detached=*/ false, state.schema.version, state.mutations);
+    for (auto & [_, record] : state.detached)
+        repairMetadataVersion(record, /*is_detached=*/ true, state.schema.version, state.mutations);
+
     std::lock_guard apply_lock(apply_mutex);
     loaded = std::move(state);
     return loaded.position;
@@ -511,8 +573,8 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         }
         /// The entries before this position were not applied here, and their tokens are not known.
         storage.cleaner->onNewEpoch();
-        /// It belongs to the last session.
-        setNextEntryWatch({});
+        /// The last watch belongs to the last session, and until the first run nobody knows whether there are newer entries.
+        setNextEntryWatch(makeFiredWatch());
         oldest_unapplied_time = 0;
         has_reached_head = false;
         /// The session has written this at the end of the join.
@@ -570,8 +632,9 @@ std::optional<String> SharedMergeTreePartsUpdater::resume(const JoinedPtr & join
     }
     /// The last write can have lost its reply.
     is_published_known = false;
-    /// It belongs to the last session.
-    setNextEntryWatch({});
+    /// As in `activate`. If the watch has fired already, the replica has been behind since then, and not only since this session.
+    if (!next_entry_watch.fired_at || !*next_entry_watch.fired_at)
+        setNextEntryWatch(makeFiredWatch());
     state_changed.notify_all();
     task->schedule();
     resolving_task->schedule();
@@ -676,24 +739,33 @@ void SharedMergeTreePartsUpdater::handleClosedEpoch(const Joined & joined_)
 
 bool SharedMergeTreePartsUpdater::isWatchingNextEntry() const
 {
-    return next_entry_watch.has_fired && !*next_entry_watch.has_fired && next_entry_watch.entry == position + 1;
+    return next_entry_watch.fired_at && !*next_entry_watch.fired_at && next_entry_watch.entry == position + 1;
+}
+
+SharedMergeTreePartsUpdater::EntryWatch SharedMergeTreePartsUpdater::makeFiredWatch() const
+{
+    return {position + 1, std::make_shared<std::atomic<Int64>>(getLocalTime())};
 }
 
 bool SharedMergeTreePartsUpdater::watchNextEntry(const Joined & current)
 {
-    auto has_fired = std::make_shared<std::atomic<bool>>(false);
+    auto fired_at = std::make_shared<std::atomic<Int64>>(0);
     auto callback = std::make_shared<Coordination::WatchCallback>(
-        [has_fired, schedule = task->getWatchCallback()](const Coordination::WatchResponse & response)
+        [fired_at, schedule = task->getWatchCallback()](const Coordination::WatchResponse & response)
         {
-            /// First of all, so that the run which this starts reads the log.
-            *has_fired = true;
+            /// First of all, so that the run which this starts reads the log. This also happens if the task never gets a thread.
+            *fired_at = getLocalTime();
             (*schedule)(response);
         });
 
     const Int64 entry = position + 1;
     if (current.keeper->existsWatch(current.table->logPath(entry), nullptr, callback))
+    {
+        /// Under steady inserts this is the usual case. All earlier entries are applied, so the time begins again.
+        setNextEntryWatch(makeFiredWatch());
         return true;
-    setNextEntryWatch({entry, std::move(has_fired)});
+    }
+    setNextEntryWatch({entry, std::move(fired_at)});
     return false;
 }
 
@@ -701,7 +773,7 @@ void SharedMergeTreePartsUpdater::setNextEntryWatch(EntryWatch watch)
 {
     next_entry_watch = std::move(watch);
     std::lock_guard lock(state_mutex);
-    has_unread_entry = next_entry_watch.has_fired;
+    has_unread_since = next_entry_watch.fired_at;
 }
 
 void SharedMergeTreePartsUpdater::run()
@@ -767,7 +839,6 @@ void SharedMergeTreePartsUpdater::applyLog()
                 applyEntry(number, entry);
                 storage.cleaner->onEntry(entry, czxid, ctime);
             }
-            oldest_unapplied_time = 0;
 
             if (read->entries.size() < max_entries)
             {
@@ -778,6 +849,8 @@ void SharedMergeTreePartsUpdater::applyLog()
                 /// until then nobody else gets the lock, nobody who waits for the head gets an answer, and no position is written.
                 if (!isWatchingNextEntry() && watchNextEntry(*current))
                     task->schedule();
+                /// Only now, because until then the watch still has the time from before this run.
+                oldest_unapplied_time = 0;
                 break;
             }
             max_entries = getNextReadSize(max_entries, *read);
@@ -825,9 +898,13 @@ void SharedMergeTreePartsUpdater::applyLog()
 void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
 {
     TrackedParts added;
+    /// All earlier entries are applied, so this is the structure from the time of the entry.
+    const auto metadata_snapshot = storage.getInMemoryMetadataPtr(storage.getContext(), /*bypass_metadata_cache=*/ true);
+    const auto table_version = metadata_snapshot->getMetadataVersion();
     for (auto & record : entry.added)
     {
         auto part = track(record.part);
+        repairMetadataVersion(part->record, /*is_detached=*/ false, table_version, *getMutations());
         part->small_files = std::move(record.small_files);
         part->small_files_entry = number;
         const auto info = part->info;
@@ -837,7 +914,9 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
     VectorWithMemoryTracking<TrackedPartPtr> removed;
     DetachedChange detached;
     for (const auto & record : entry.detached)
-        detached.added.emplace(record.uid, std::make_shared<const PartRecord>(record));
+        repairMetadataVersion(
+            detached.added.emplace(record.uid, std::make_shared<const PartRecord>(record)).first->second, /*is_detached=*/ true, table_version,
+            *getMutations());
     {
         auto lock = storage.readLockParts();
         for (const auto & record : entry.removed)

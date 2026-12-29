@@ -8,6 +8,7 @@ Then repeat this ALTER
 [('p','UInt8'),('k','UInt64')]
 1	unconfirmed
 2	unconfirmed
+4	unconfirmed
 -- a server that has not applied it, and another one that has
 0
 Then repeat this ALTER

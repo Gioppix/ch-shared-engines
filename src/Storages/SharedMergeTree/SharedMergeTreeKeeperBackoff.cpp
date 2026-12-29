@@ -71,9 +71,8 @@ SharedMergeTreeKeeperBackoff::Request SharedMergeTreeKeeperBackoff::tryStartSign
 
 SharedMergeTreeKeeperBackoff::Request SharedMergeTreeKeeperBackoff::tryStart(Write write, Time now) noexcept
 {
-    std::unique_lock lock(mutex, std::try_to_lock);
-    if (!lock)
-        return Request(shared_from_this(), write, 1);
+    /// Nobody holds it during a request to Keeper.
+    std::lock_guard lock(mutex);
     if (write == Write::SignOfLife && !signs_refused)
         return Request(shared_from_this(), write, 0);
     if (now < until)
