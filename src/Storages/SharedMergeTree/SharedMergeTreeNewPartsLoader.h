@@ -46,7 +46,7 @@ public:
 
     /// A merge has removed a part that was loaded here. When nobody uses it any more, `onForgotten` drops its archive from the filesystem cache.
     /// Only the server that deletes the object does this otherwise, and the others would fill their caches with merged parts, with all their
-    /// columns. Not for parts that were removed in another way, because then a clone often uses the same object.
+    /// columns. Not for parts that were removed in another way, because then a clone can use the same object.
     void onMerged(const String & part_directory, const String & object_path);
     void onForgotten(const String & part_directory) noexcept;
 
