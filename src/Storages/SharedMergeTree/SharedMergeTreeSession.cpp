@@ -1079,10 +1079,12 @@ bool SharedMergeTreeSession::canJoinAgain(zkutil::ZooKeeper & keeper, const Rest
             && opened.table->getMarker().incarnation == request->result.table->incarnation && belongsTo(*opened.member, identity)
             && own_epochs.contains(opened.member->epoch))
             return true;
-        switch (chooseRestoreMethod(keeper, opened))
+        const auto method = chooseRestoreMethod(keeper, opened);
+        /// Also before a recovery, otherwise the statement recovers the table and then fails.
+        callbacks.check_database_replica();
+        switch (method)
         {
             case RestoreMethod::JoinAgain:
-                callbacks.check_database_replica();
                 return true;
             case RestoreMethod::Recover:
                 request->result.needs_recovery = true;
