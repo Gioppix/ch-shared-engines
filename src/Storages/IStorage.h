@@ -773,9 +773,10 @@ public:
     /// just created the table from the newest definition. If the table of the shard is as new, it needs no query from before that.
     virtual bool needsReplicatedQuery(Int64 /*query_time_ms*/, bool /*is_new*/) const { return false; }
 
-    /// Whether the table has the structure of the definition in a `Replicated` database. Settings and the comment of the table do not count.
-    /// An engine with its own copy of the structure in Keeper compares that one, because this replica can be behind it.
-    virtual bool hasStructureOfReplicatedDefinition(const ASTPtr & /*create_query*/) const { return true; }
+    /// For a replica of a `Replicated` database that has skipped queries and keeps its table. Takes over from the definition in the database what
+    /// every replica changes for itself, such as settings and comments. Returns false if the structure is another one. An engine with its own copy
+    /// of the structure in Keeper compares that one, because this replica can be behind it.
+    virtual bool updateFromReplicatedDefinition(const ASTPtr & /*create_query*/, const ContextPtr & /*query_context*/) { return true; }
 
     virtual void setMutationCSN(const String & /*mutation_id*/, UInt64 /*csn*/);
 

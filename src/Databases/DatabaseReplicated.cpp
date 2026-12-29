@@ -1843,14 +1843,17 @@ static UUID getTableUUIDIfReplicated(const String & metadata, ContextPtr context
     return create.uuid;
 }
 
-void DatabaseReplicated::checkStructureAfterRecovery(
-    const ZooKeeperPtr & current_zookeeper, const String & table_name, const String & definition, UInt32 max_log_ptr) const
+void DatabaseReplicated::updateTableAfterRecovery(const ZooKeeperPtr & current_zookeeper, const String & table_name, const String & definition,
+                                                  UInt32 max_log_ptr, const ContextPtr & query_context)
 {
     try
     {
         const auto table = tryGetTable(table_name, getContext());
-        if (!table || table->hasStructureOfReplicatedDefinition(
-                parseQueryFromMetadataInZooKeeper(getContext(), getDatabaseName(), zookeeper_path, table_name, definition)))
+        if (!table || table->updateFromReplicatedDefinition(
+                parseQueryFromMetadataInZooKeeper(getContext(), getDatabaseName(), zookeeper_path, table_name, definition), query_context))
+            return;
+        /// Then the table is right, and was altered outside of the database.
+        if (const auto cluster = tryGetCluster(); cluster && cluster->getShardsInfo().size() == 1)
             return;
 
         /// The table can have a newer structure than the definition that was read before.
@@ -1866,8 +1869,8 @@ void DatabaseReplicated::checkStructureAfterRecovery(
     }
     catch (...)
     {
-        /// It is only a message, and the recovery has to go on.
-        tryLogCurrentException(log, fmt::format("Cannot compare the structure of the table {} with the definition in the database", backQuote(table_name)));
+        /// The table can be used as it is, and the recovery has to go on.
+        tryLogCurrentException(log, fmt::format("Cannot bring the table {} in line with the definition in the database", backQuote(table_name)));
     }
 }
 
@@ -2301,11 +2304,8 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
     }
     LOG_INFO(log, "All tables are created successfully");
 
-    /// The table of a single shard is always right.
-    const auto cluster = tryGetCluster();
     for (const auto & [_, table_name] : zk_replicated_id_to_name)
-        if (!cluster || cluster->getShardsInfo().size() > 1)
-            checkStructureAfterRecovery(current_zookeeper, table_name, table_name_to_metadata.at(table_name), max_log_ptr);
+        updateTableAfterRecovery(current_zookeeper, table_name, table_name_to_metadata.at(table_name), max_log_ptr, make_query_context());
 
     UInt32 first_entry_to_mark_finished = new_replica ? max_log_ptr_at_creation : our_log_ptr;
     /// NOTE first_entry_to_mark_finished can be 0 if our replica has crashed just after creating its nodes in ZK,

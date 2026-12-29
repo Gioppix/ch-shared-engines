@@ -157,7 +157,7 @@ public:
     /// Also waits until this replica has applied the entries of the statement, so that the next query of the database finds the new structure.
     void waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped) override;
     bool needsReplicatedQuery(Int64 query_time_ms, bool is_new) const override;
-    bool hasStructureOfReplicatedDefinition(const ASTPtr & create_query) const override;
+    bool updateFromReplicatedDefinition(const ASTPtr & create_query, const ContextPtr & query_context) override;
 
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;
@@ -293,6 +293,7 @@ private:
     /// For an `ALTER` that replaces the definition in the `Replicated` database by the one of this shard, which has the structure `metadata`.
     /// Throws if they differ, because the shard has missed another `ALTER`: nobody would get that one from the definition any more.
     void checkDefinitionInDatabase(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const;
+    void takeSettingsAndComments(const ASTPtr & create_query, const ContextPtr & query_context);
     /// Settings and comments belong to this server only.
     void alterLocally(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder);
     void alterSchema(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard);
