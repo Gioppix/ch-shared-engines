@@ -7,6 +7,7 @@
 #include <Parsers/StorageID.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSignOfLife.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
@@ -261,15 +262,7 @@ private:
             /// The next round looks again.
             if (age_ms < std::min(max_wait_for_records_ms, lifetime_ms))
                 return;
-            /// With recovery, the records have to be in the object storage before they go from Keeper. Only whoever drops the table, or
-            /// creates one at the same path, writes them there, and then `end`.
-            checkRecovery(registry);
-            fiu_do_on(FailPoints::smt_drop_table_throw_before_cleanup,
-            {
-                throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the nodes of a dropped table are removed");
-            });
-            LOG_INFO(log, "Finishing the drop of the table {} at {}", incarnation, registry.table_path);
-            table.finishDrop(keeper, [this] { checkStopped(); });
+            finishDrop(keeper, table);
         }
         if (age_ms < lifetime_ms)
         {
@@ -291,6 +284,47 @@ private:
         is_removed = table.remove(keeper, held.lease);
         if (is_removed)
             LOG_INFO(log, "All objects of the dropped table {} at {} are deleted", incarnation, registry.table_path);
+    }
+
+    /// The server that has dropped the table does this itself, unless it has stopped in the middle.
+    void finishDrop(zkutil::ZooKeeper & keeper, const SharedMergeTreeDroppedTable & table) const
+    {
+        const auto & registry = table.getRegistry();
+        const auto check_cancelled = [this] { checkStopped(); };
+        const auto opened = SharedMergeTreeKeeper::tryOpen(keeper, registry.table_path, location.root, /*replica=*/ {}, check_cancelled);
+        if (opened.error)
+            std::rethrow_exception(opened.error);
+        /// Somebody else was faster, and the path can belong to another table by now.
+        if (opened.state != SharedMergeTreeKeeper::OpenState::Dropping || opened.table->getMarker().incarnation != registry.incarnation)
+            return;
+        LOG_INFO(log, "Finishing the drop of the table {} at {}", registry.incarnation, registry.table_path);
+        if (opened.table->hasRecovery())
+        {
+            /// The records have to be in the object storage before they go from Keeper, and then `end` decides whose they are.
+            checkTableObject(registry);
+            SharedMergeTreeRecovery::writeEndOfDroppedTable(
+                keeper, *opened.table, opened.marker_czxid, getObjects(fmt::format("recovery/{}/", registry.incarnation)), check_cancelled);
+            if (!checkEnd(registry))
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "The end of the dropped table {} has disappeared, so its records stay", registry.incarnation);
+        }
+        else
+            checkRecovery(registry);
+        fiu_do_on(FailPoints::smt_drop_table_throw_before_cleanup,
+        {
+            throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the nodes of a dropped table are removed");
+        });
+        table.finishDrop(keeper, check_cancelled);
+    }
+
+    /// Two services can have the same names, and nobody would find what is written into the wrong one.
+    void checkTableObject(const RegistryEntry & registry) const
+    {
+        const auto object = getObjects(fmt::format("recovery/{}/", registry.incarnation)).tryRead<TableObject>("table");
+        if (!object || object->incarnation != registry.incarnation || object->table_path != registry.table_path || object->root != location.root
+            || object->root_id != registry.root_id || object->shards != registry.shards)
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "The object {}recovery/{}/table is missing or describes another table than the dropped one at {}, so its records stay in Keeper",
+                prefix, registry.incarnation, registry.table_path);
     }
 
     /// Returns whether there were any.
