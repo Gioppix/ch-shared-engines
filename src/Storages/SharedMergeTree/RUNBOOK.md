@@ -234,10 +234,28 @@ SELECT sum(here) AS rows_of_part, sumIf(here, elsewhere >= here) AS rows_twice F
 );
 ```
 
-      **Only if both numbers are the same,** take the part out with `ALTER TABLE db.table DETACH PART 'its new name'` and drop it. Then run the query again before you take out the next one: if two attached parts have the same rows, each of them looks like the double of the other, and one has to stay. If only some rows are there twice, delete these as described below. Rows that your source has twice are counted too. At the end, run `SYSTEM START MERGES db.table` on every server.
+      **Only if both numbers are the same,** take the part out with `ALTER TABLE db.table DETACH PART 'its new name'` and drop it. Then run the query again before you take out the next one: if two attached parts have the same rows, each of them looks like the double of the other, and one has to stay. Rows that your source has twice are counted too.
+
+      **If only some rows are there twice,** replace the part by the rows that are missing without it. Do this while the merges are stopped, because a merge changes the name of the part. It works on one server and does not reach materialized views again:
+
+```sql
+CREATE TABLE only_here AS db.table ENGINE = MergeTree PARTITION BY ... ORDER BY ...;  -- the same keys and TTL as the table
+INSERT INTO only_here SELECT * EXCEPT (here, elsewhere, n) FROM
+(
+    SELECT *, countIf(_part = 'its new name') AS here, countIf(_part != 'its new name') AS elsewhere
+    FROM db.table WHERE _partition_id = 'its partition_id' GROUP BY ALL HAVING here > elsewhere
+)
+ARRAY JOIN range(here - elsewhere) AS n;
+ALTER TABLE db.table DETACH PART 'its new name';
+ALTER TABLE db.table ATTACH PARTITION ALL FROM only_here;
+DROP TABLE only_here;
+```
+
+      Compare the number of rows, and only then drop the detached part.
+      At the end, run `SYSTEM START MERGES db.table` on every server.
     - **`INSERT_WAS_DEDUPLICATED`** has two meanings, so read the message:
       - *It "knows all of its deduplication tokens":* the table has the rows already. Drop the part.
-      - *It "knows 1 of its 2", for example:* **do not drop the part.** With asynchronous inserts, one part has rows of several clients, and only some of them have repeated theirs. The rows of the others are only here. Attach the part with `SETTINGS allow_attach_unconfirmed_parts = 1, deduplicate_insert = 'disable'`, look for the double rows with the query above, and delete them in this part after you have started the merges again: `ALTER TABLE db.table DELETE WHERE _part = 'its new name' AND ...`, with a condition for these rows. Look up the name directly before that, a merge changes it.
+      - *It "knows 1 of its 2", for example:* **do not drop the part.** With asynchronous inserts, one part has rows of several clients, and only some of them have repeated theirs. The rows of the others are only here. Attach the part with `SETTINGS allow_attach_unconfirmed_parts = 1, deduplicate_insert = 'disable'`, and replace it by its missing rows as described above.
       - Never put `deduplicate_insert = 'disable'` into a script for all parts. It also attaches those whose rows are all there.
     - **`SharedSummingMergeTree`, `SharedAggregatingMergeTree` and the collapsing engines:** the query does not find double rows if the rows of the table were merged since. The same holds for rows that a mutation has changed. Compare the sums with your source there, and if you cannot do that, leave the part detached.
     - **If a client repeats its insert after the part was attached,** the table recognizes it, as long as it keeps the tokens: the last 10,000 of the whole table (`replicated_deduplication_window`), and one hour at most (`replicated_deduplication_window_seconds`). An insert has one token for each block and partition, and an asynchronous one has one for each client, so on a busy table this can be minutes. If clients have written already, the other order works as well, for the same time.
