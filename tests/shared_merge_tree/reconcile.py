@@ -973,8 +973,8 @@ class Audit:
                 self.register(inc, kind, part)
                 if kind != "retired" and "unconfirmed" in part.metadata:
                     require(kind == "detached" and inc in self.predecessors, f"unconfirmed part {path}")
-                # Nobody reads the version of a retired part.
-                if kind != "retired" and part.metadata is not None:
+                # Nobody reads the version of a retired part, and an insert from before a recovery can have the one of an ALTER that was lost.
+                elif kind != "retired" and part.metadata is not None:
                     part_versions.append((path, number(part.metadata["metadata version"])))
                 if kind == "detached":
                     require(part.uid[33] == "c", f"invalid detached uid {part.uid}")

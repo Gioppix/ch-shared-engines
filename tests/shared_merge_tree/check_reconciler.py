@@ -2972,6 +2972,11 @@ class AuditTest(unittest.TestCase):
                 first: self.objects[first].replace(b"partition: p\t2", b"partition: p\t3").replace(b"token: ", row.encode() + b"token: "),
             }
 
+        # Written after an `ALTER` that was lost.
+        newer = part.replace("metadata version: 0", "metadata version: 9")
+        self.assertNotEqual(newer, part)
+        with patch.dict(self.objects, add(newer)), patch.dict(self.nodes, {f"/t/detached/{uid}": newer}):
+            self.assertEqual(self.audit_recovered(), (0, ""))
         with patch.dict(self.objects, add(part)):
             self.assertEqual(self.audit_recovered(), (0, ""))
             with patch.dict(self.objects):
