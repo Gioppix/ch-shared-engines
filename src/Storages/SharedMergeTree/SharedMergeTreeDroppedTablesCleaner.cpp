@@ -6,6 +6,7 @@
 #include <Interpreters/Context.h>
 #include <Parsers/StorageID.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
+#include <Storages/SharedMergeTree/RecoveryRight.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
@@ -13,6 +14,7 @@
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -135,6 +137,16 @@ private:
             .period_ms = std::clamp(lifetime_ms / 24, min_period_ms, max_period_ms)};
     }
 
+    struct Recovery
+    {
+        /// Only if the table had recovery.
+        RecoveryRight right{};
+        bool has_recovery = false;
+        bool has_table = false;
+        VectorWithMemoryTracking<String> chain{};
+        VectorWithMemoryTracking<String> attempts{};
+    };
+
     struct Waiting
     {
         Times times;
@@ -232,7 +244,8 @@ private:
         if (registry.endpoint != location.endpoint || registry.bucket != location.bucket || registry.prefix != location.prefix)
             return;
 
-        const SharedMergeTreeDroppedTable table(location.root, incarnation, registry, stat);
+        const auto root_id = parseRecord<RootID>(keeper.get(location.root + "/id")).root_id;
+        const SharedMergeTreeDroppedTable table(location.root, root_id, incarnation, registry, stat);
         const auto lease = table.takeLease(keeper, holder);
         if (!lease || !lease->is_own)
             return;
@@ -270,8 +283,21 @@ private:
             return;
         }
 
+        /// Also if there is nothing to delete, so that `last_error` has the reason why the table stays.
+        auto recovery = checkRecovery(registry, root_id);
+        if (recovery.has_recovery && !recovery.right.is_deleted && !recovery.right.successor && !recovery.right.is_lost_attempt)
+        {
+            /// From here on nobody can bring the table back.
+            checkDeletionIsEnabled();
+            getRecoveryObjects(incarnation).writeOnce(
+                after_drop_name, AfterDrop{.decision = "deleted", .root_id = root_id, .successor = {}, .extensions = {}});
+            /// Somebody can have brought it back a moment ago.
+            recovery = checkRecovery(registry, root_id);
+        }
+        const bool has_attempts = registerRelatives(keeper, table, recovery);
+
         /// What is left after that belongs to other tables, too, or is an upload that arrives late.
-        if (deleteObjects(keeper, table, held) || age_ms < lifetime_ms + static_cast<Int64>(times.quiet_ms))
+        if (deleteObjects(keeper, table, root_id, recovery, held) || has_attempts || age_ms < lifetime_ms + static_cast<Int64>(times.quiet_ms))
         {
             wait(times.wait_after_look_ms);
             return;
@@ -280,7 +306,7 @@ private:
         checkDeletionIsEnabled();
         /// A table without parts had no batch that has proven it, and a living one needs these objects.
         table.checkIsDropped(keeper);
-        removeRecoveryObjects(registry);
+        removeRecoveryObjects(registry, root_id);
         is_removed = table.remove(keeper, held.lease);
         if (is_removed)
             LOG_INFO(log, "All objects of the dropped table {} at {} are deleted", incarnation, registry.table_path);
@@ -303,12 +329,12 @@ private:
             /// The records have to be in the object storage before they go from Keeper, and then `end` decides whose they are.
             checkTableObject(registry);
             SharedMergeTreeRecovery::writeEndOfDroppedTable(
-                keeper, *opened.table, opened.marker_czxid, getObjects(fmt::format("recovery/{}/", registry.incarnation)), check_cancelled);
+                keeper, *opened.table, opened.marker_czxid, getRecoveryObjects(registry.incarnation), check_cancelled);
             if (!checkEnd(registry))
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The end of the dropped table {} has disappeared, so its records stay", registry.incarnation);
         }
         else
-            checkRecovery(registry);
+            checkRecovery(registry, registry.root_id);
         fiu_do_on(FailPoints::smt_drop_table_throw_before_cleanup,
         {
             throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the nodes of a dropped table are removed");
@@ -319,7 +345,7 @@ private:
     /// Two services can have the same names, and nobody would find what is written into the wrong one.
     void checkTableObject(const RegistryEntry & registry) const
     {
-        const auto object = getObjects(fmt::format("recovery/{}/", registry.incarnation)).tryRead<TableObject>("table");
+        const auto object = getRecoveryObjects(registry.incarnation).tryRead<TableObject>("table");
         if (!object || object->incarnation != registry.incarnation || object->table_path != registry.table_path || object->root != location.root
             || object->root_id != registry.root_id || object->shards != registry.shards)
             throw Exception(ErrorCodes::CORRUPTED_DATA,
@@ -327,12 +353,70 @@ private:
                 prefix, registry.incarnation, registry.table_path);
     }
 
-    /// Returns whether there were any.
-    bool deleteObjects(zkutil::ZooKeeper & keeper, const SharedMergeTreeDroppedTable & table, HeldLease & held)
+    /// Registers what belongs to the dropped table, and what nobody else cleans: the attempts to recover it that have lost, and the tables from
+    /// which it was recovered, if it was not released before. Returns whether an attempt still has objects, because without this
+    /// registration nobody would find it any more.
+    bool registerRelatives(zkutil::ZooKeeper & keeper, const SharedMergeTreeDroppedTable & table, const Recovery & recovery) const
     {
         const auto & registry = table.getRegistry();
-        /// Also if there is nothing to delete, so that `last_error` has the reason why the table stays.
-        auto recovery = checkRecovery(registry);
+        const auto objects = getRecoveryObjects(registry.incarnation);
+        VectorWithMemoryTracking<RegistryEntry> others;
+        /// One without objects was cleaned already, or it has stopped before it wrote anything.
+        auto add_if_left = [&](const String & incarnation, const String & root_id, UInt64 shards)
+        {
+            checkStopped();
+            if (!hasObjects(incarnation, shards))
+                return false;
+            auto other = registry;
+            other.incarnation = incarnation;
+            other.root_id = root_id;
+            other.shards = shards;
+            other.foreign = 1;
+            other.returnable = {};
+            other.extensions.clear();
+            others.push_back(std::move(other));
+            return true;
+        };
+
+        bool has_attempts = false;
+        for (const auto & attempt : recovery.attempts)
+        {
+            if (attempt == recovery.right.successor)
+                continue;
+            if (const auto root = objects.tryRead<RootID>(getRecoveryAttemptName(attempt)))
+                has_attempts |= add_if_left(attempt, root->root_id, registry.shards);
+        }
+        if (recovery.right.is_deleted)
+            if (const auto record = objects.tryRead<Predecessors>("predecessors"))
+                for (const auto & predecessor : record->predecessors)
+                    add_if_left(predecessor.incarnation, predecessor.root_id, predecessor.shards);
+        table.registerOthers(keeper, others);
+        return has_attempts;
+    }
+
+    bool hasObjects(const String & incarnation, UInt64 shards) const
+    {
+        if (getRecoveryObjects(incarnation).tryRead<TableObject>("table"))
+            return true;
+        for (UInt64 shard = 0; shard < shards; ++shard)
+            if (object_storage->iterate(
+                    fmt::format("{}{:02x}/{}/", prefix, shard, incarnation), /*max_keys=*/ 1, /*with_tags=*/ false, /*start_after=*/ {})->isValid())
+                return true;
+        return false;
+    }
+
+    /// Returns whether there were any.
+    bool deleteObjects(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeDroppedTable & table, const String & root_id, Recovery & recovery, HeldLease & held)
+    {
+        const auto & registry = table.getRegistry();
+        SetWithMemoryTracking<String> given_up;
+        auto has_given_up = [&](const String & other, bool is_registered)
+        {
+            if (!given_up.contains(other) && hasGivenUpReferences(other, is_registered, get_recovery_objects))
+                given_up.insert(other);
+            return given_up.contains(other);
+        };
         size_t found = 0;
         size_t deleted = 0;
         String foreign;
@@ -355,14 +439,13 @@ private:
             SharedMergeTreeDroppedTable::UIDs uids;
             for (const auto & [uid, _] : batch)
                 uids.insert(uid);
-            const auto unused = table.findUnused(keeper, uids);
-            /// After the last read from Keeper, because these objects decide who may delete. When `end` says that the table was dropped,
-            /// nobody can begin to recover it any more, so the list from the beginning of the round is still good. Without `end`, the table
-            /// had no recovery, and only a new list can show that nobody has recovered it nevertheless.
-            if (!recovery.is_ended)
-                recovery = checkRecovery(registry);
-            else if (!checkEnd(registry))
-                throw Exception(ErrorCodes::CORRUPTED_DATA, "The end of the dropped table {} has disappeared, so its data stays", registry.incarnation);
+            const auto unused = table.findUnused(keeper, uids, has_given_up);
+            /// After the last read from Keeper, because these objects decide who may delete. With recovery, the ones that are never deleted
+            /// are enough. Without it, only a new list can show that nobody has recovered the table nevertheless.
+            if (recovery.has_recovery)
+                recovery.right = checkRight(registry, root_id);
+            else
+                recovery = checkRecovery(registry, root_id);
             if (!recovery.has_table)
                 throw Exception(ErrorCodes::CORRUPTED_DATA,
                     "The object {}recovery/{}/table of a dropped table is missing, so its data stays", prefix, registry.incarnation);
@@ -407,23 +490,15 @@ private:
         return found != 0;
     }
 
-    struct Recovery
-    {
-        /// `end` says that the table was dropped. A table without recovery has no `end`.
-        bool is_ended = false;
-        bool has_table = false;
-        VectorWithMemoryTracking<String> chain{};
-    };
-
     /// Whether this side may delete the data and the records of the dropped table, or somebody else may need them. Throws if it may not.
     /// Keeper itself cannot tell: `T/format` is gone, and the table can have been recovered under another Keeper.
-    Recovery checkRecovery(const RegistryEntry & registry) const
+    Recovery checkRecovery(const RegistryEntry & registry, const String & root_id) const
     {
         Recovery result;
         /// In this order. Whoever recovers the table writes `attempt-...` first and then looks for `end`. So either they find it and stop,
         /// or the list has their object.
-        result.is_ended = checkEnd(registry);
-        for (auto & name : getObjects(fmt::format("recovery/{}/", registry.incarnation)).list())
+        result.right = findRecoveryRight(registry.incarnation, root_id, get_recovery_objects);
+        for (auto & name : getRecoveryObjects(registry.incarnation).list())
         {
             const auto kind = getRecoveryObjectKind(name);
             if (kind == RecoveryObjectKind::Table)
@@ -431,23 +506,38 @@ private:
                 result.has_table = true;
                 continue;
             }
-            if (kind == RecoveryObjectKind::Relative || kind == RecoveryObjectKind::Unknown)
-                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-                    "The dropped table {} has the object {}, so another table can need its data, and it stays", registry.incarnation, name);
-            if (!result.is_ended)
-                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-                    "The dropped table {} has the object {}, so it can be recovered, but no object `{}` that says that it was dropped. "
-                    "So its data stays", registry.incarnation, name, incarnation_end_name);
-            if (kind == RecoveryObjectKind::Chain)
+            result.has_recovery = true;
+            if (auto attempt = tryParseRecoveryAttemptName(name))
+                result.attempts.push_back(std::move(*attempt));
+            else if (kind == RecoveryObjectKind::Chain)
                 result.chain.push_back(std::move(name));
+            else if (kind == RecoveryObjectKind::Unknown || (kind == RecoveryObjectKind::Relative && name != "predecessors"))
+                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                    "The dropped table {} has the object {}, which this version does not know, so its data stays", registry.incarnation, name);
         }
+        if (result.has_recovery)
+            throwIfNotAllowed(result.right);
         return result;
+    }
+
+    /// The same if the names of the objects are known already.
+    RecoveryRight checkRight(const RegistryEntry & registry, const String & root_id) const
+    {
+        auto right = findRecoveryRight(registry.incarnation, root_id, get_recovery_objects);
+        throwIfNotAllowed(right);
+        return right;
+    }
+
+    static void throwIfNotAllowed(const RecoveryRight & right)
+    {
+        if (!right.obstacle.empty())
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{}, so its data stays", right.obstacle);
     }
 
     /// Returns whether there is an `end`. Throws if it does not say that this side has dropped the table.
     bool checkEnd(const RegistryEntry & registry) const
     {
-        const auto end = getObjects(fmt::format("recovery/{}/", registry.incarnation)).tryRead<IncarnationEnd>(incarnation_end_name);
+        const auto end = getRecoveryObjects(registry.incarnation).tryRead<IncarnationEnd>(incarnation_end_name);
         if (!end)
             return false;
         if (end->successor || end->decision != "dropped")
@@ -462,9 +552,9 @@ private:
     }
 
     /// When no blob is left. What was decided stays for ever, so if the server stops between two steps, the next round goes on.
-    void removeRecoveryObjects(const RegistryEntry & registry) const
+    void removeRecoveryObjects(const RegistryEntry & registry, const String & root_id) const
     {
-        const auto objects = getObjects(fmt::format("recovery/{}/", registry.incarnation));
+        const auto objects = getRecoveryObjects(registry.incarnation);
         auto remove_from = [](const SharedMergeTreeRecoveryObjects & from, const VectorWithMemoryTracking<String> & names)
         {
             if (!from.remove(names))
@@ -475,13 +565,13 @@ private:
             throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while the last objects of the dropped table {} are deleted", registry.incarnation);
         };
 
-        auto recovery = checkRecovery(registry);
-        if (recovery.is_ended)
+        auto recovery = checkRecovery(registry, root_id);
+        if (recovery.has_recovery)
         {
             remove_from(getObjects(fmt::format("recovery_index/{}/", getRecoveryIndexName(registry.table_path))), {registry.incarnation});
             fiu_do_on(FailPoints::smt_dropped_table_throw_after_index, { inject_failure(); });
             /// A writer that was stalled can add one late.
-            for (; !recovery.chain.empty(); recovery = checkRecovery(registry))
+            for (; !recovery.chain.empty(); recovery = checkRecovery(registry, root_id))
             {
                 checkStopped();
                 remove_from(objects, recovery.chain);
@@ -495,6 +585,11 @@ private:
     SharedMergeTreeRecoveryObjects getObjects(const String & directory) const
     {
         return {storage_with_caches, prefix + directory, context->getReadSettings(), context->getWriteSettings()};
+    }
+
+    SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const
+    {
+        return getObjects(fmt::format("recovery/{}/", incarnation));
     }
 
     void remove(const StoredObjects & objects) const
@@ -519,6 +614,8 @@ private:
     const String prefix;
     const String holder;
     const LoggerPtr log;
+    const std::function<SharedMergeTreeRecoveryObjects(const String &)> get_recovery_objects
+        = [this](const String & incarnation) { return getRecoveryObjects(incarnation); };
 
     /// The tables with which there is nothing to do for now. Only for the task.
     MapWithMemoryTracking<String, Waiting> waiting;

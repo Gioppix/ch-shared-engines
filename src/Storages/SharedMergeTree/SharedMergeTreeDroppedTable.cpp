@@ -2,6 +2,7 @@
 
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperRequests.h>
 #include <Common/Exception.h>
+#include <Common/MapWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Core/UUID.h>
 #include <IO/ReadHelpers.h>
@@ -38,11 +39,13 @@ void checkRead(Error error, const String & path)
 }
 
 SharedMergeTreeDroppedTable::SharedMergeTreeDroppedTable(
-    const String & root_, const String & incarnation, const RegistryEntry & registry_, const Coordination::Stat & node)
-    : root(root_), registry(registry_), czxid(node.czxid), ctime(node.ctime)
+    const String & root_, const String & root_id_, const String & incarnation, const RegistryEntry & registry_, const Coordination::Stat & node)
+    : root(root_), root_id(root_id_), registry(registry_), czxid(node.czxid), ctime(node.ctime)
 {
     if (registry.incarnation != incarnation)
         throw Exception(ErrorCodes::METADATA_MISMATCH, "The node {} describes the incarnation {}", path(), registry.incarnation);
+    if (!registry.foreign && registry.root_id != root_id)
+        throw Exception(ErrorCodes::METADATA_MISMATCH, "The dropped table {} belongs to another root than {}", incarnation, root);
 }
 
 String SharedMergeTreeDroppedTable::listPath(const String & root)
@@ -155,8 +158,8 @@ void SharedMergeTreeDroppedTable::checkIsDropped(zkutil::ZooKeeper & keeper) con
     checkRead(reads[1].error, paths[1]);
     if (reads[0].stat.czxid != czxid)
         throw Exception(ErrorCodes::METADATA_MISMATCH, "The node {} was replaced", paths[0]);
-    if (parseRecord<RootID>(reads[1].data).root_id != registry.root_id)
-        throw Exception(ErrorCodes::METADATA_MISMATCH, "The dropped table {} belongs to another root than {}", registry.incarnation, root);
+    if (parseRecord<RootID>(reads[1].data).root_id != root_id)
+        throw Exception(ErrorCodes::METADATA_MISMATCH, "The root {} was replaced while the dropped table {} was cleaned", root, registry.incarnation);
     for (size_t i = 2; i < paths.size(); ++i)
     {
         if (reads[i].error == Error::ZOK)
@@ -168,7 +171,30 @@ void SharedMergeTreeDroppedTable::checkIsDropped(zkutil::ZooKeeper & keeper) con
         throw Coordination::Exception(Error::ZSESSIONEXPIRED, "The dropped table {} was checked in several sessions", registry.incarnation);
 }
 
-SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(zkutil::ZooKeeper & keeper, const UIDs & uids) const
+void SharedMergeTreeDroppedTable::registerOthers(zkutil::ZooKeeper & keeper, const VectorWithMemoryTracking<RegistryEntry> & others) const
+{
+    registerOthers(keeper, root, {checkNode()}, others);
+}
+
+void SharedMergeTreeDroppedTable::registerOthers(
+    zkutil::ZooKeeper & keeper, const String & root, const Requests & proof, const VectorWithMemoryTracking<RegistryEntry> & others)
+{
+    for (const auto & other : others)
+    {
+        Requests ops = proof;
+        ops.push_back(zkutil::makeCheckRequest(root + "/tables/" + other.incarnation, -1, /*not_exists=*/ true));
+        ops.push_back(zkutil::makeCreateRequest(listPath(root) + "/" + other.incarnation, serializeRecord(other), zkutil::CreateMode::Persistent));
+        Responses responses;
+        const auto code = tryWrite(keeper, ops, responses);
+        /// Somebody else was faster, or the reply of the first attempt was lost.
+        if (code == Error::ZNODEEXISTS && zkutil::getFailedOpIndex(code, responses) == ops.size() - 1)
+            continue;
+        zkutil::KeeperMultiException::check(code, ops, responses);
+    }
+}
+
+SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(
+    zkutil::ZooKeeper & keeper, const UIDs & uids, const HasGivenUp & has_given_up) const
 {
     const auto session_id = keeper.getClientID();
     checkIsDropped(keeper);
@@ -195,7 +221,13 @@ SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(zkutil::ZooK
         /// A reference counts as the own one only if it says so itself. One that cannot be read stays, and so does the uid. If one has
         /// disappeared since the list was read, its table can have handed the uid on to another one before, so the next round decides.
         UnorderedSetWithMemoryTracking<String> used;
-        Strings own;
+        struct Held
+        {
+            String path;
+            Int64 czxid;
+        };
+        VectorWithMemoryTracking<Held> released;
+        MapWithMemoryTracking<String, VectorWithMemoryTracking<Held>> by_others;
         zkutil::ZooKeeper::MultiTryGetResponse contents;
         for (size_t i = 0; i < references.size(); ++i)
         {
@@ -210,27 +242,57 @@ SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(zkutil::ZooK
                 continue;
             }
             checkRead(contents[in_batch].error, references[i]);
-            bool is_own = false;
+            Held reference{references[i], contents[in_batch].stat.czxid};
             try
             {
-                is_own = parseRecord<Reference>(contents[in_batch].data).incarnation == registry.incarnation;
+                const auto holder = parseRecord<Reference>(contents[in_batch].data).incarnation;
+                if (holder == registry.incarnation)
+                    released.push_back(std::move(reference));
+                else
+                    by_others[holder].push_back(std::move(reference));
             }
             catch (const Exception & e)
             {
                 if (!isDamagedRecord(e))
                     throw;
-            }
-            if (is_own)
-                own.push_back(references[i]);
-            else
                 used.insert(owner);
+            }
         }
 
-        for (size_t i = 0; i < own.size(); i += zkutil::MULTI_BATCH_SIZE)
+        /// After the references. A table that has given them up never takes them back, so the answer is still right when they are removed.
+        Strings holders;
+        for (const auto & [holder, _] : by_others)
+        {
+            holders.push_back(root + "/tables/" + holder);
+            holders.push_back(listPath(root) + "/" + holder);
+        }
+        auto registrations = keeper.tryGet(holders);
+        for (size_t i = 0; auto & [holder, references_of_holder] : by_others)
+        {
+            const auto is_there = [&](size_t index)
+            {
+                if (registrations[index].error != Error::ZNONODE)
+                    checkRead(registrations[index].error, holders[index]);
+                return registrations[index].error == Error::ZOK;
+            };
+            const bool is_table = is_there(i);
+            const bool is_registered = is_there(i + 1);
+            i += 2;
+            if (!is_table && has_given_up(holder, is_registered))
+                std::ranges::move(references_of_holder, std::back_inserter(released));
+            else
+                for (const auto & reference : references_of_holder)
+                    used.insert(reference.path.substr(0, reference.path.rfind('/')));
+        }
+
+        for (size_t i = 0; i < released.size(); i += zkutil::MULTI_BATCH_SIZE)
         {
             Requests ops{checkNode()};
-            for (size_t j = i; j < std::min(i + zkutil::MULTI_BATCH_SIZE, own.size()); ++j)
-                ops.push_back(zkutil::makeRemoveRequest(own[j], -1));
+            for (size_t j = i; j < std::min(i + zkutil::MULTI_BATCH_SIZE, released.size()); ++j)
+            {
+                ops.push_back(checkIdentity(released[j].path, released[j].czxid));
+                ops.push_back(zkutil::makeRemoveRequest(released[j].path, -1));
+            }
             Responses responses;
             /// If another server has released one of them meanwhile, the next round goes on.
             zkutil::KeeperMultiException::check(keeper.tryMulti(ops, responses), ops, responses);

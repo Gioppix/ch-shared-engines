@@ -17,9 +17,14 @@ public:
     using UIDs = SharedMergeTreeKeeper::UIDs;
     using Lease = SharedMergeTreeKeeper::Lease;
 
-    /// `node` is the one that was read, and `registry` its content. Throws if they do not belong together or to this root.
+    /// Says whether an incarnation that is not in `<root>/tables` has given up its references for good, see `hasGivenUpReferences`.
+    using HasGivenUp = std::function<bool(const String & incarnation, bool is_registered)>;
+
+    /// `node` is the one that was read, and `registry` its content. `root_id` is the content of `<root>/id`. Throws if they do not belong
+    /// together or to this root.
     SharedMergeTreeDroppedTable(
-        const String & root, const String & incarnation, const SharedMergeTree::RegistryEntry & registry_, const Coordination::Stat & node);
+        const String & root, const String & root_id_, const String & incarnation, const SharedMergeTree::RegistryEntry & registry_,
+        const Coordination::Stat & node);
 
     static String listPath(const String & root);
     static Strings list(zkutil::ZooKeeper & keeper, const String & root);
@@ -46,8 +51,16 @@ public:
 
     /// Which of the uids no other table uses. Nobody can begin to use them later: a new reference needs a record that uses the uid
     /// already, and such a record has a reference, too. The objects must have been listed before the call. Releases the references
-    /// that the dropped table held itself. Throws if the table is not completely dropped.
-    UIDs findUnused(zkutil::ZooKeeper & keeper, const UIDs & uids) const;
+    /// that the dropped table held itself, and those of tables that have given them up. Throws if the table is not completely dropped.
+    UIDs findUnused(zkutil::ZooKeeper & keeper, const UIDs & uids, const HasGivenUp & has_given_up) const;
+
+    /// Registers other incarnations whose objects this side has to delete, too, as long as this one is registered. Those that are
+    /// registered already stay as they are.
+    void registerOthers(zkutil::ZooKeeper & keeper, const VectorWithMemoryTracking<SharedMergeTree::RegistryEntry> & others) const;
+    /// The same with the proof of the caller, at the beginning of each request.
+    static void registerOthers(
+        zkutil::ZooKeeper & keeper, const String & root, const Coordination::Requests & proof,
+        const VectorWithMemoryTracking<SharedMergeTree::RegistryEntry> & others);
 
     /// Before anything is deleted that a living table needs. Throws if the table is not completely dropped or anything is not the one
     /// that was registered.
@@ -62,6 +75,7 @@ private:
     Coordination::RequestPtr checkNode() const;
 
     const String root;
+    const String root_id;
     const SharedMergeTree::RegistryEntry registry;
     const Int64 czxid;
     const Int64 ctime;

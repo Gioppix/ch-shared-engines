@@ -55,6 +55,23 @@ struct IncarnationEnd
     bool operator==(const IncarnationEnd &) const = default;
 };
 
+inline constexpr auto after_drop_name = "after-drop";
+
+/// `after-drop`: whether a table that was dropped can still come back. Only if `end` says `dropped`. The cleaner writes it before it deletes
+/// the first object, so nobody brings back a table without its data.
+struct AfterDrop
+{
+    /// `deleted` or `successor`.
+    String decision;
+    /// Of the side that has decided.
+    String root_id;
+    /// The incarnation of the successor.
+    std::optional<String> successor;
+    Extensions extensions;
+
+    bool operator==(const AfterDrop &) const = default;
+};
+
 /// `predecessors`: all incarnations before this one. The last one is the direct predecessor.
 struct Predecessors
 {
@@ -98,13 +115,15 @@ String getGenerationEndName(UInt64 generation);
 String getGenerationStartName(UInt64 generation);
 /// The object contains the `RootID` of the attempt.
 String getRecoveryAttemptName(const String & incarnation);
+/// The incarnation, or nothing if the name is not one of an attempt.
+std::optional<String> tryParseRecoveryAttemptName(std::string_view name);
 
 /// What an object in `recovery/<incarnation>/` means for whoever cleans up the dropped table.
 enum class RecoveryObjectKind
 {
     /// `table`. Every table has it, also without recovery.
     Table,
-    /// `end`, `start-...` and `generation-...` are never deleted.
+    /// `end`, `after-drop`, `start-...` and `generation-...` are never deleted.
     Decision,
     /// The states and the log: `first-...`, `base-...`, `segment-...` and `delta-...`. Also a `scratch-...` that was left behind.
     Chain,
