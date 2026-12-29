@@ -129,6 +129,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_block_numbers) \
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_commit) \
     PAUSEABLE_ONCE(smt_move_partition_pause_after_copy) \
+    PAUSEABLE_ONCE(smt_move_partition_pause_before_last_look) \
     PAUSEABLE_ONCE(smt_move_partition_pause_before_commit) \
     REGULAR(smt_drop_partition_in_small_chunks) \
     PAUSEABLE_ONCE(smt_backup_pause_before_open) \

@@ -94,6 +94,7 @@ namespace FailPoints
     extern const char smt_drop_partition_in_small_chunks[];
     extern const char smt_move_partition_pause_after_copy[];
     extern const char smt_move_partition_pause_before_commit[];
+    extern const char smt_move_partition_pause_before_last_look[];
     extern const char smt_partition_fail_after_acknowledge[];
     extern const char smt_replace_partition_pause_before_block_numbers[];
     extern const char smt_replace_partition_pause_before_parts[];
@@ -1676,6 +1677,7 @@ bool StorageSharedMergeTree::tryMovePartition(
         auto commit = table.allocateReplace(
             client, joined->epoch, SharedMergeTree::AttemptID::parse(in.id), partition_id, /*view=*/ nullptr, copies.size(), in.type);
         statement.addCopies(*commit, copies, in);
+        FailPointInjection::pauseFailPoint(FailPoints::smt_move_partition_pause_before_last_look);
         FailPointInjection::pauseFailPoint(FailPoints::smt_move_partition_pause_before_commit);
 
         PartitionStatement::Source other{
