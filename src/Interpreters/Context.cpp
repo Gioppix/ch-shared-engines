@@ -281,6 +281,8 @@ namespace CurrentMetrics
     extern const Metric BackgroundQueryThreads;
     extern const Metric BackgroundQueryThreadsActive;
     extern const Metric BackgroundQueryThreadsScheduled;
+    extern const Metric BackgroundSharedMergeTreeSchedulePoolTask;
+    extern const Metric BackgroundSharedMergeTreeSchedulePoolSize;
     extern const Metric BackgroundStreamingSchedulePoolTask;
     extern const Metric BackgroundStreamingSchedulePoolSize;
     extern const Metric MarksLoaderThreads;
@@ -475,6 +477,7 @@ namespace ServerSetting
     extern const ServerSettingsUInt64 background_schedule_pool_size;
     extern const ServerSettingsUInt64 background_schedule_pool_initial_size;
     extern const ServerSettingsFloat background_schedule_pool_max_parallel_tasks_per_type_ratio;
+    extern const ServerSettingsUInt64 background_shared_merge_tree_schedule_pool_size;
     extern const ServerSettingsUInt64 background_streaming_schedule_pool_size;
     extern const ServerSettingsBool disable_insertion_and_mutation;
     extern const ServerSettingsBool display_secrets_in_show_and_select;
@@ -866,6 +869,8 @@ struct ContextSharedPart : boost::noncopyable
     mutable BackgroundSchedulePoolPtr iceberg_schedule_pool TSA_GUARDED_BY(schedule_pools_mutex); /// A thread pool that runs background metadata refresh for all active Iceberg tables
     OnceFlag streaming_schedule_pool_initialized;
     mutable BackgroundSchedulePoolPtr streaming_schedule_pool TSA_GUARDED_BY(schedule_pools_mutex); /// A thread pool that runs streaming background jobs
+    OnceFlag shared_merge_tree_schedule_pool_initialized;
+    mutable BackgroundSchedulePoolPtr shared_merge_tree_schedule_pool TSA_GUARDED_BY(schedule_pools_mutex); /// For the tasks of `SharedMergeTree` that others wait for: the session and the log
 
 #if defined(OS_LINUX) || defined(OS_DARWIN)
     OnceFlag directory_watch_reactor_initialized;
@@ -1392,6 +1397,7 @@ struct ContextSharedPart : boost::noncopyable
         BackgroundSchedulePoolPtr delete_message_broker_schedule_pool;
         BackgroundSchedulePoolPtr delete_iceberg_schedule_pool;
         BackgroundSchedulePoolPtr delete_streaming_schedule_pool;
+        BackgroundSchedulePoolPtr delete_shared_merge_tree_schedule_pool;
 #if defined(OS_LINUX) || defined(OS_DARWIN)
         std::shared_ptr<DirectoryWatchReactor> delete_directory_watch_reactor;
 #endif
@@ -1528,6 +1534,7 @@ struct ContextSharedPart : boost::noncopyable
             delete_message_broker_schedule_pool = std::move(message_broker_schedule_pool);
             delete_iceberg_schedule_pool = std::move(iceberg_schedule_pool);
             delete_streaming_schedule_pool = std::move(streaming_schedule_pool);
+            delete_shared_merge_tree_schedule_pool = std::move(shared_merge_tree_schedule_pool);
         }
 
 #if defined(OS_LINUX) || defined(OS_DARWIN)
@@ -1572,6 +1579,8 @@ struct ContextSharedPart : boost::noncopyable
         join_background_pool(std::move(delete_message_broker_schedule_pool));
         join_background_pool(std::move(delete_iceberg_schedule_pool));
         join_background_pool(std::move(delete_streaming_schedule_pool));
+        /// The last one, because tasks of the other pools can wait for its tasks.
+        join_background_pool(std::move(delete_shared_merge_tree_schedule_pool));
 
 #if defined(OS_LINUX) || defined(OS_DARWIN)
         /// The tables are shut down by now, so this is normally the last reference and stops the reactor thread.
@@ -7122,6 +7131,25 @@ BackgroundSchedulePoolPtr Context::getStreamingSchedulePool() const
     return shared->streaming_schedule_pool;
 }
 
+BackgroundSchedulePoolPtr Context::getSharedMergeTreeSchedulePool() const
+{
+    callOnce(shared->shared_merge_tree_schedule_pool_initialized, [&] {
+        auto created_pool = BackgroundSchedulePool::create(
+            shared->server_settings[ServerSetting::background_shared_merge_tree_schedule_pool_size],
+            shared->server_settings[ServerSetting::background_schedule_pool_initial_size],
+            /// The sessions can wait for a slow object storage, all at once. The other half goes on with the logs, see `ARCHITECTURE.md`, section 8.
+            /*max_parallel_tasks_per_type_ratio*/ 0.5,
+            CurrentMetrics::BackgroundSharedMergeTreeSchedulePoolTask,
+            CurrentMetrics::BackgroundSharedMergeTreeSchedulePoolSize,
+            DB::ThreadName::SHARED_MERGE_TREE_SCHEDULE_POOL);
+        std::lock_guard lock(shared->schedule_pools_mutex);
+        shared->shared_merge_tree_schedule_pool = std::move(created_pool);
+    });
+
+    SharedLockGuard lock(shared->schedule_pools_mutex);
+    return shared->shared_merge_tree_schedule_pool;
+}
+
 BackgroundSchedulePoolPtr Context::getBufferFlushSchedulePoolIfExists() const
 {
     SharedLockGuard lock(shared->schedule_pools_mutex);
@@ -7156,6 +7184,12 @@ BackgroundSchedulePoolPtr Context::getStreamingSchedulePoolIfExists() const
 {
     SharedLockGuard lock(shared->schedule_pools_mutex);
     return shared->streaming_schedule_pool;
+}
+
+BackgroundSchedulePoolPtr Context::getSharedMergeTreeSchedulePoolIfExists() const
+{
+    SharedLockGuard lock(shared->schedule_pools_mutex);
+    return shared->shared_merge_tree_schedule_pool;
 }
 
 void Context::configureServerWideThrottling()

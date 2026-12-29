@@ -117,6 +117,8 @@ sql "SELECT k FROM t ORDER BY k"
 echo "-- without an entry nobody can tell any more"
 start_insert_with_lost_reply smt_commit_write_zk_fail_before_op "INSERT INTO t VALUES (2)"
 close_epoch t "$(get_epoch t)"
+# As long as Keeper has not ended the old session, the insert still has its fence, and removing it proves that the request did not arrive.
+wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/t/block_numbers/all'"
 sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_resolve"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 get_error

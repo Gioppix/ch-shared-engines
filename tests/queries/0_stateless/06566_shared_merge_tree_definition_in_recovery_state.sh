@@ -11,8 +11,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_recovery_write_base_always"' EXIT
 
-# If Keeper and all servers are lost, the settings of a table and its name are only in the state in the object storage. The state never has
-# a secret of the statement.
+# If Keeper and all servers are lost, the settings of a table and its name are only in the state in the object storage. It hides
+# the credentials in the statement.
 
 function sql()
 {
@@ -31,7 +31,8 @@ function get_directory()
 function show_definitions()
 {
     sql "SELECT extract(_file, '^[a-z]+'), extract(line, 'CREATE TABLE [^ ]*[.]([a-z]+) '), extract(line, 'recovery_period_seconds = ([0-9]+)'),
-            countSubstrings(line, '[HIDDEN]') > 0, countSubstrings(line, 'the_secret'), line LIKE '%a comment%'
+            countSubstrings(line, '[HIDDEN]') > 0, countSubstrings(line, 'the_secret'), countSubstrings(line, 'SELECT'), line LIKE '%a comment%',
+            countSubstrings(line, 'old_parts_lifetime = 77')
         FROM s3('$1/{first,base}-*', 'clickhouse', 'clickhouse', 'LineAsString') WHERE line LIKE 'definition: %' ORDER BY _file"
 }
 
@@ -44,7 +45,11 @@ show_definitions "$directory"
 
 echo "-- a new state"
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_write_base_always"
-sql "ALTER TABLE ordinary ADD COLUMN v UInt64"
+# After a restart, the server knows only an `ATTACH` statement.
+sql "DETACH TABLE ordinary; ATTACH TABLE ordinary"
+sql "RENAME TABLE ordinary TO renamed"
+sql "ALTER TABLE renamed MODIFY SETTING old_parts_lifetime = 77"
+sql "ALTER TABLE renamed ADD COLUMN v UInt64"
 for _ in {1..300}; do
     [[ $(sql "SELECT countIf(_file LIKE 'base-%'), countIf(_file NOT LIKE 'base-%')
         FROM s3('$directory/{first,delta,base}-*', 'clickhouse', 'clickhouse', 'One') FORMAT CSV") == "1,0" ]] && break
@@ -61,3 +66,9 @@ sql "CREATE TABLE inline (k UInt64) ENGINE = SharedMergeTree('$path/inline', '1'
     SETTINGS disk = disk(type = s3, endpoint = '$endpoint', access_key_id = 'clickhouse', secret_access_key = 'clickhouse',
         header = 'x-amz-meta-test: the_secret'), shared_merge_tree_recovery_period_seconds = 1000 COMMENT 'a comment'"
 show_definitions "$(get_directory "$path/inline")"
+
+echo "-- a statement that also fills the table"
+sql "CREATE TABLE filled ENGINE = SharedMergeTree('$path/filled', '1') ORDER BY k
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000 COMMENT 'a comment' AS SELECT 1 AS k"
+# The table had a temporary name.
+show_definitions "$(get_directory "$path/filled")"

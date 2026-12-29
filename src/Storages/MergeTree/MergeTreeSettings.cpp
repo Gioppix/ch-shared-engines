@@ -2417,7 +2417,7 @@ For `SharedMergeTree` only. How many seconds a `BACKUP` waits for mutations that
 reached all parts yet. A backup does not contain mutations, so without the wait the restored
 table would have rows that were deleted, or values from before an `UPDATE`. After that time
 the `BACKUP` fails with the name of the mutation. Mutations that only calculate indexes,
-projections, statistics or TTLs do not matter.
+projections or statistics do not matter.
 )", 0, \
         {"27.1", 10 * 60, 10 * 60, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_log_entries, 100000, R"(
@@ -3229,7 +3229,8 @@ must be created with it.
 Statements like `DROP PARTITION` return only after the object storage has got them, so a recovery does not undo them. Inserts do not
 wait. If Keeper has lost entries that the object storage has, the table is readonly, because it has to be recovered.
 
-This is not finished. There is no statement yet that recovers a table, and if the table is dropped, its objects are not deleted.
+This is not finished. There is no statement yet that recovers a table, and if the table is dropped, its objects are not deleted. A table
+that is created with it can only be used by this version: later ones refuse it. Drop it before you update the server.
 )", 0, \
         {"27.1", 0, 0, "New setting"}) \
     \

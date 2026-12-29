@@ -2,7 +2,7 @@
 
 For the person who operates servers with `SharedMergeTree` tables. Each part says what you see, what it means, and what to do. The statements themselves are explained on the page for users, `docs/reference/engines/table-engines/mergetree-family/sharedmergetree.mdx`. The reasons are in `ARCHITECTURE.md`.
 
-**State on 2026-12-27.** The engine is not finished. The formats are not frozen, so an update of the server can make existing tables unreadable. A table cannot be restored yet if ClickHouse Keeper has lost its data. The parts of this text about recovery and backup follow when they work. Numbers without a source are defaults of settings. Measured ones say when and how.
+**State on 2026-12-27.** The engine is not finished. The formats are frozen, except for tables that were created with recovery (`shared_merge_tree_recovery_period_seconds` above 0, it is 0 by default): later versions refuse them. A table cannot be restored yet if ClickHouse Keeper has lost its data. The parts of this text about recovery and backup follow when they work. Numbers without a source are defaults of settings. Measured ones say when and how.
 
 ## Never do this
 
@@ -18,6 +18,7 @@ For the person who operates servers with `SharedMergeTree` tables. Each part say
 - **The clocks of the Keeper nodes** have to be synchronized. The time for which removed data stays is measured with them.
 - **The bucket:** all servers use the same bucket and prefix, and nothing else writes there. Prepare a policy that denies `DeleteObject` for this prefix, so that you can switch it on within a minute. Versioning of the bucket is the only way back for an object that was deleted.
 - **`background_schedule_pool_size`** stays at its default of 512 or above. With 16 threads and 1,000 tables, merges of all engines on the server fall behind (measured 2026-12-27).
+- **No `compatibility` below 26.9 in the profile of the users.** It turns off `load_marks_asynchronously`, and below 27.1 also `load_primary_index_asynchronously`. Then queries that are not in the cache wait for one request after the other. Measured on 2026-12-27 with 26 ms for each request: 4.4 s instead of 0.4 s for a query over many columns. If an older `compatibility` is needed, set both to `1` explicitly.
 - **Monitoring:** the alerts of the next part.
 
 ## Alerts
@@ -56,7 +57,7 @@ SELECT count() FROM system.replicas WHERE engine LIKE 'Shared%' AND (is_readonly
   With 1,000 tables it took about 2.5 minutes after a `kill -9` until all of them took inserts again (measured 2026-12-27 on a machine under high load).
 - **Several servers:** one after the other. Go on with the next one when the last one is ready.
 - **A server that is away for more than 10 minutes** (`shared_merge_tree_inactive_replica_cutoff_seconds`) does not hold up the others any more. When it comes back, it reads the whole list of parts again. Nothing is lost.
-- **Update:** read the release notes first. As long as the formats are not frozen, try it with a copy of the data and not with the only one.
+- **Update and downgrade:** servers with an older and a newer version can use the same tables, so update one after the other. **You can go back** as long as nobody has used a new feature of the engine that needs another format. The first use adds it to `T/format`, and it needs a setting. After that an older server refuses the table with `UNKNOWN_FORMAT_VERSION` and the name of the feature, and changes nothing. So update all servers and wait some days before you use such a feature. **The files of the parts are not covered by that.** All replicas share them, and for them the rules of ClickHouse for an update and a downgrade apply, as for `MergeTree`. A newer version can write them in a way that the older one cannot read, only because the default of a setting has changed, for example of `serialization_info_version` or `string_serialization_version`, and nothing warns you before. So look for such changes in the release notes before the update, and keep the old values in the section `replicated_merge_tree` of the server configuration, which counts for this engine, until you do not need the way back any more. **Tables that were created with recovery** have to be dropped before the update, with the version that has made them. `SELECT value FROM system.zookeeper WHERE path = '<path of the table>' AND name = 'format'` shows `feature: recovery draft` for them.
 
 ## Add, remove and replace a server
 
@@ -97,7 +98,7 @@ FROM system.replicas WHERE engine LIKE 'Shared%' ORDER BY absolute_delay DESC LI
 ```
 
 - **`last_queue_update_exception` is not empty:** the server cannot apply an entry, for example because it does not know a function in the structure of the table. Update it, or bring its configuration in line with the others. It goes on by itself, no entry is skipped.
-- **It is empty, and all tables are behind:** the server or Keeper is overloaded. Look at the threads of `BackgroundSchedulePool` and at the latency of Keeper.
+- **It is empty, and all tables are behind:** the server or Keeper is overloaded. Look at the threads of the pool that applies the logs (metrics `BackgroundSharedMergeTreeSchedulePoolTask` and `BackgroundSharedMergeTreeSchedulePoolSize`) and at the latency of Keeper.
 - A query that has to see all acknowledged rows can ask for it with `select_sequential_consistency = 1`.
 
 ## Keeper is away
@@ -118,6 +119,7 @@ This means: all nodes lost their disks, or Keeper was restored from an older sna
 2. **Stop all servers** with these tables. Do not drop anything, also not later.
 3. Keep everything as it is: the bucket, the disks of the servers, and what is left of Keeper.
 4. **There is no tool yet that restores the tables.** The objects are still there, but the list of the parts is not. Ask somebody who knows the engine before you go on.
+5. If you need a new, empty table in the meantime, give it another path. `CREATE TABLE` refuses the old path if the lost table was created with recovery. Without recovery, it accepts the path, and then the old table is hard to find.
 
 An older snapshot is no help on its own: it does not know the newest parts, and it names parts whose objects are deleted already.
 
@@ -135,6 +137,35 @@ SELECT database, table, name, open_exception FROM system.virtual_parts WHERE NOT
 3. **403:** the credentials or the policy of the bucket. If you have denied `DeleteObject` yourself, only the cleaning fails with 403, and that is intended.
 4. **A single part cannot be read, and all others can:** stop the deletion first, then look for the object in the bucket. `ALTER TABLE ... DETACH PART` takes the part out of the table, so that queries work again without its rows.
 5. When the storage is back, look for tables that are still readonly.
+
+## Merges fall behind
+
+The number of active parts keeps growing. Check the running merges on all replicas. Any of them can take a job for the table.
+
+```sql
+SELECT hostName(), result_part_name, num_parts, elapsed, progress
+FROM clusterAllReplicas('my_cluster', system.merges)
+WHERE database = 'db' AND table = 'events' AND NOT is_mutation
+ORDER BY elapsed DESC;
+```
+
+If the part log is enabled, look for the start and finish of each job on the same server. Allow for the time it takes to flush the log.
+
+```sql
+SELECT hostName(), event_time_microseconds, event_type, part_name,
+       length(merged_from) AS inputs, duration_ms, size_in_bytes,
+       ProfileEvents['DiskS3GetObject'] AS gets, error
+FROM clusterAllReplicas('my_cluster', system.part_log)
+WHERE database = 'db' AND table = 'events'
+  AND event_time >= now() - INTERVAL 15 MINUTE
+  AND event_type IN ('MergePartsStart', 'MergeParts')
+ORDER BY event_time_microseconds DESC
+LIMIT 100;
+```
+
+- **Long gaps before jobs start.** Check whether merges were stopped, whether parts are eligible to merge and whether other tables occupy the background pool.
+- **Long jobs.** Compare `duration_ms` and `gets` on the finish records for merges of similar size. A replica with cold inputs may fetch each part from object storage. Check for throttling before increasing concurrency.
+- **One job takes nearly all the parts and other cores are idle.** Try a smaller `max_parts_to_merge_at_once` on a test table. Several disjoint merges can then run together. Compare the time to drain the backlog, the parts left and the sum of `size_in_bytes` over successful merges, including later merges of their output. Smaller jobs can cost extra rewrites. This setting does not limit `OPTIMIZE FINAL`.
 
 ## The log grows
 
@@ -197,5 +228,4 @@ After that:
 
 - Recovery after Keeper has lost data (R5 and R6 of the plan), with the order in which servers and Keeper are started again.
 - `BACKUP` and `RESTORE`.
-- Update and downgrade, after the formats are frozen.
 - Numbers for memory, disk and Keeper, from the runs of perf and verify.

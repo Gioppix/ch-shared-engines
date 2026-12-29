@@ -13,6 +13,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
+#include <Storages/SharedMergeTree/SharedMergeTreePartsCollector.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/TableZnodeInfo.h>
@@ -35,6 +36,7 @@ namespace DB
 class SharedMergeTreeRecovery;
 
 class DiskObjectStorage;
+class IBackup;
 class SharedMergeTreeGarbageReader;
 using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
 struct ZooKeeperRetriesInfo;
@@ -104,13 +106,13 @@ public:
     /// `RENAME COLUMN`, the query would read defaults from it.
     StorageSnapshotPtr getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const override;
 
-    bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata) const override;
+    bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata, DataTTLKind kind) const override;
     bool isTTLHeldBack(const MergeTreePartInfo & info, const StorageInMemoryMetadata & metadata) const override;
     UInt64 getQueryConditionCacheSalt(const StorageInMemoryMetadata & metadata) const override;
     bool keepsDerivedDataExact() const override { return true; }
 
-    /// `ttl hash` of a part that has bounds of the TTLs in `metadata`. Empty if there are none that delete or change something.
-    String getTTLHash(const StorageInMemoryMetadata & metadata) const;
+    /// Of a part that has bounds of the TTLs in `metadata`.
+    DataTTLHashes getTTLHashes(const StorageInMemoryMetadata & metadata) const;
 
     /// The parts share objects in the object storage, and a record in Keeper says who uses them. No file system limits the number of links.
     bool supportsCopyInsteadOfHardlinks() const override { return false; }
@@ -357,6 +359,8 @@ private:
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
+    /// The present one, for `SharedMergeTree::TableState::definition`.
+    String getDefinitionWithoutSecrets() const;
     /// One object for each table with recovery that has ever had this path in Keeper, and maybe for others.
     SharedMergeTreeRecoveryObjects getRecoveryIndex(const String & table_path) const;
     /// With 0, a replica could never have an entry that it has not applied yet.
@@ -447,8 +451,18 @@ private:
     std::expected<void, SelectMergeFailure> optimizeAnyPartition(const OptimizeOptions & options);
     /// `OPTIMIZE ... FINAL` of all partitions. Several of them are merged at the same time.
     std::expected<void, SelectMergeFailure> optimizeAllPartitions(const OptimizeOptions & options);
+    struct PartitionsToMerge
+    {
+        Strings to_merge;
+        /// They have a part without rows, which can be removed.
+        Strings with_empty_parts;
+    };
+
     /// The partitions in which this replica should look for a merge now, according to what it knows without asking Keeper.
-    Strings getPartitionsToMerge(const MergeSelectorApplier & selector);
+    PartitionsToMerge getPartitionsToMerge(const MergeSelectorApplier & selector);
+    /// A part without rows, for example after a mutation that has deleted all of them.
+    std::expected<MergeSelectorChoices, SelectMergeFailure> selectEmptyPart(
+        const MergeCandidates & candidates, const SharedMergeTreePartsCollector::CanUsePart & can_use_part) const;
     /// A new job for a merge that is finished, but whose commit is proven absent. `joined` can be a later session of its epoch.
     /// Returns false if its inputs are not free.
     bool tryAssignAgain(
@@ -470,6 +484,8 @@ private:
     /// not contain mutations. Throws after a while, or at once if there is nothing to wait for.
     std::pair<SharedMergeTreePartsUpdater::HeldParts, StorageMetadataPtr> holdCompleteParts(
         const std::optional<NameSet> & partition_ids, const CheckCancelled & check_cancelled);
+    /// Whether the definition stays the same when this structure is put into it. Settings do not count.
+    bool hasStructure(const ASTPtr & create_query, const StorageInMemoryMetadata & metadata_snapshot) const;
     /// Throws if the definition that the backup has stored is not the one of the parts.
     void checkDefinitionInBackup(const BackupEntriesCollector & backup_entries_collector, const StorageInMemoryMetadata & metadata_snapshot) const;
 
@@ -534,6 +550,28 @@ private:
         const StorageMetadataPtr & metadata_snapshot, bool keep_calculated_files, CopiedParts & copies, const PartitionStatement & statement,
         const ContextPtr & query_context);
     void checkCanCopy(const DataPartsVector & parts, const String & command) const;
+    /// The parts that one RESTORE uploads.
+    class PartsOfRestore;
+    /// What the parts of a backup can keep in this table.
+    struct DefinitionInBackup
+    {
+        bool keep_level = false;
+        /// Skip indexes, projections and statistics.
+        bool keep_calculated_files = false;
+        /// Whether the backup and the table have the same `index_granularity`.
+        bool has_same_granularity = false;
+        /// Whether every column has the same type in both definitions. Then a part can have an older type that needed no mutation.
+        bool has_same_types = false;
+        /// Columns that the table calculates in another way than the one in the backup, with the reason. Each part needs values for them.
+        MapWithMemoryTracking<String, String> calculated_differently;
+    };
+    CopiedPart uploadPartFromBackup(
+        const SharedMergeTreeSession::JoinedPtr & joined, const IBackup & backup, const String & path_in_backup, const MergeTreePartInfo & info,
+        const StorageMetadataPtr & metadata_snapshot, const DefinitionInBackup & definition, const PartitionStatement & statement,
+        const ContextPtr & query_context);
+    /// Throws if the parts would not fit the table.
+    DefinitionInBackup checkDefinitionFromBackup(
+        const RestorerFromBackup & restorer, const String & data_path_in_backup, const StorageMetadataPtr & metadata_snapshot) const;
     /// One commit adds all of these parts and, with `replace`, removes all others of the partition. Keeps `copies` if it returns false.
     bool tryReplacePartition(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool replace, CopiedParts & copies,
@@ -558,8 +596,7 @@ private:
     bool persistsTTLMergeTimes(const MergeTreeSettings &) const override { return true; }
 
     const TableZnodeInfo zookeeper_info;
-    /// The definition with which the table was created or loaded. Later changes of the settings or of the name are not in it. Only for
-    /// `SharedMergeTree::TableState::definition`.
+    /// The definition with which the table was created or loaded, for `getDefinitionWithoutSecrets`.
     const String create_query_without_secrets;
     MergeTreeDataWriter writer;
     MergeTreeDataMergerMutator merger_mutator;
@@ -594,10 +631,10 @@ private:
     /// number of this object keeps the entries of the query condition cache apart.
     const UInt64 query_condition_cache_nonce = thread_local_rng();
 
-    /// The last result of `getTTLHash`.
-    mutable std::mutex ttl_hash_mutex;
-    mutable Int32 ttl_hash_version = -1;
-    mutable String ttl_hash;
+    /// The last result of `getTTLHashes`.
+    mutable std::mutex ttl_hashes_mutex;
+    mutable Int32 ttl_hashes_version = -1;
+    mutable DataTTLHashes ttl_hashes;
 
     /// The last mutation of each partition that holds back the TTLs of one metadata version, by its block number. See `isTTLHeldBack`.
     mutable std::mutex ttl_holders_mutex;

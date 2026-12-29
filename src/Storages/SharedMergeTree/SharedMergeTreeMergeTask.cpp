@@ -321,19 +321,23 @@ void SharedMergeTreeMergeTask::finishPart()
     if (!mutate_task && !new_part->rows_count)
         StorageSharedMergeTree::forgetPart(std::exchange(new_part, nullptr));
     else
-        new_part->setTTLHash(getTTLHashOfNewPart());
+        new_part->setTTLHashes(getTTLHashesOfNewPart());
 }
 
-String SharedMergeTreeMergeTask::getTTLHashOfNewPart() const
+DataTTLHashes SharedMergeTreeMergeTask::getTTLHashesOfNewPart() const
 {
-    const auto hash = storage.getTTLHash(*selected.metadata_snapshot);
+    auto res = storage.getTTLHashes(*selected.metadata_snapshot);
+    /// Then the bounds of both kinds are of the present TTLs, no matter what the sources had.
+    if (mutate_task ? !mutate_task->keepsTTLBounds() : (*merge_list_entry)->is_removing_expired_values.load())
+        return res;
+    /// Otherwise nobody knows what the bounds in the new part belong to if some source has those of another TTL. A merge leaves them out. The
+    /// old hash is not kept: the same TTL can come back after the column that it reads was dropped and added again.
     const auto & sources = selected.future_part->parts;
-    if (hash.empty() || std::ranges::all_of(sources, [&](const auto & part) { return part->getTTLHash() == hash; }))
-        return hash;
-    /// Some source has bounds of other TTLs. Either all were calculated again, or nobody knows what the ones in the new part belong to. The old
-    /// hash is not kept: the same TTL can come back after the column that it reads was dropped and added again.
-    const bool has_calculated = mutate_task ? !mutate_task->keepsTTLBounds() : (*merge_list_entry)->is_removing_expired_values.load();
-    return has_calculated ? hash : String();
+    if (!std::ranges::all_of(sources, [&](const auto & part) { return part->getTTLHashes().rows == res.rows; }))
+        res.rows.clear();
+    if (!std::ranges::all_of(sources, [&](const auto & part) { return part->getTTLHashes().columns == res.columns; }))
+        res.columns.clear();
+    return res;
 }
 
 void SharedMergeTreeMergeTask::commit()

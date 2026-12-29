@@ -21,6 +21,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLTask.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Parsers/ASTCreateQuery.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Interpreters/PartLog.h>
 #include <Interpreters/ProcessList.h>
@@ -40,7 +41,8 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeGarbageReader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
-#include <Storages/SharedMergeTree/getTTLHash.h>
+#include <Storages/SharedMergeTree/getAttachQuery.h>
+#include <Storages/SharedMergeTree/getTTLHashes.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
@@ -370,6 +372,20 @@ SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryIndex(const St
     return {
         overlay_disk->getObjectStorage(), getObjectPath(fmt::format("recovery_index/{}/", getRecoveryIndexName(table_path))),
         getContext()->getReadSettings(), getContext()->getWriteSettings()};
+}
+
+String StorageSharedMergeTree::getDefinitionWithoutSecrets() const
+{
+    const auto table_id = getStorageID();
+    if (const auto database = DatabaseCatalog::instance().tryGetDatabase(table_id.database_name))
+    {
+        const auto query = database->tryGetCreateTableQuery(table_id.table_name, getContext());
+        /// Another table can have taken the name in the meantime.
+        if (const auto * create = query ? query->as<ASTCreateQuery>() : nullptr; create && create->uuid == table_id.uuid)
+            return SharedMergeTree::getDefinition(*create);
+    }
+    /// A `CREATE`, `DROP` or `RENAME` is running.
+    return create_query_without_secrets;
 }
 
 SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryObjects(const String & incarnation) const
@@ -720,20 +736,20 @@ StorageSnapshotPtr StorageSharedMergeTree::getStorageSnapshot(const StorageMetad
     return snapshot;
 }
 
-String StorageSharedMergeTree::getTTLHash(const StorageInMemoryMetadata & metadata) const
+DataTTLHashes StorageSharedMergeTree::getTTLHashes(const StorageInMemoryMetadata & metadata) const
 {
     /// Also for a projection, whose metadata has no version.
     if (!metadata.hasAnyTTL())
         return {};
     /// The structure of a version never changes.
     const auto version = metadata.getMetadataVersion();
-    std::lock_guard lock(ttl_hash_mutex);
-    if (ttl_hash_version != version)
+    std::lock_guard lock(ttl_hashes_mutex);
+    if (ttl_hashes_version != version)
     {
-        ttl_hash = SharedMergeTree::getTTLHash(metadata);
-        ttl_hash_version = version;
+        ttl_hashes = SharedMergeTree::getTTLHashes(metadata);
+        ttl_hashes_version = version;
     }
-    return ttl_hash;
+    return ttl_hashes;
 }
 
 UInt64 StorageSharedMergeTree::getQueryConditionCacheSalt(const StorageInMemoryMetadata & metadata) const
@@ -744,10 +760,16 @@ UInt64 StorageSharedMergeTree::getQueryConditionCacheSalt(const StorageInMemoryM
     return hash.get64();
 }
 
-bool StorageSharedMergeTree::hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata) const
+bool StorageSharedMergeTree::hasBoundsOfCurrentTTL(
+    const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata, DataTTLKind kind) const
 {
-    const auto hash = getTTLHash(metadata);
-    return hash.empty() || part.isEmpty() || part.getTTLHash() == hash;
+    const auto hashes = getTTLHashes(metadata);
+    if ((hashes.rows.empty() && hashes.columns.empty()) || part.isEmpty())
+        return true;
+    /// The bounds of a TTL that was removed belong to no TTL. They would only delay the other ones.
+    if (hashes.get(kind).empty())
+        return !part.ttl_infos.hasBoundsOfDataTTLs(kind);
+    return part.getTTLHashes().get(kind) == hashes.get(kind);
 }
 
 MergeTreeData::MutationsSnapshotPtr StorageSharedMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & original_params) const
@@ -1203,7 +1225,7 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         /// part was copied, which means nothing here.
         part->setMetadataVersion(record.metadata_version);
         part->modification_time = record.created;
-        part->setTTLHash(record.ttl_hash.value_or(""));
+        part->setTTLHashes({.rows = record.ttl_hash.value_or(""), .columns = record.column_ttl_hash.value_or("")});
         part->version->loadAndUpdateMetadata();
 
         if (part->checksums.getTotalChecksumHex() != record.checksum || part->rows_count != record.rows)
@@ -1301,11 +1323,6 @@ std::expected<void, PreformattedMessage> StorageSharedMergeTree::supportsLightwe
 QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &, ContextPtr)
 {
     throwNotImplemented("lightweight updates");
-}
-
-void StorageSharedMergeTree::restoreDataFromBackup(RestorerFromBackup &, const String &, const std::optional<ASTs> &)
-{
-    throwNotImplemented("RESTORE");
 }
 
 IStorage::DataValidationTasksPtr StorageSharedMergeTree::getCheckTaskList(const CheckTaskFilter & check_task_filter, ContextPtr query_context)
@@ -1432,7 +1449,7 @@ void StorageSharedMergeTree::dropPartsNoWaitNoThrow(const Strings &)
 
 void StorageSharedMergeTree::attachRestoredParts(MutableDataPartsVector &&, const ContextPtr &, const std::optional<ZooKeeperRetriesInfo> &)
 {
-    throwNotImplemented("RESTORE");
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Parts of a backup are attached by `restoreDataFromBackup`");
 }
 
 }

@@ -1,0 +1,14 @@
+-- each epoch names the features of its server
+2	2
+-- a table with an unknown feature
+Unknown required SharedMergeTree feature 'future'
+(UNKNOWN_FORMAT_VERSION)
+2
+['1','2']
+-- an entry of the log with a patch part
+refused: 1
+1
+the patch part
+(UNKNOWN_FORMAT_VERSION)
+-- as before
+[1,2]

@@ -1,8 +1,16 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/PartRecord.h>
 #include <Storages/SharedMergeTree/Records.h>
+#include <Storages/SharedMergeTree/getTTLHashes.h>
+#include <Interpreters/InterpreterCreateQuery.h>
+#include <Parsers/ASTCreateQuery.h>
+#include <Parsers/ParserCreateQuery.h>
+#include <Parsers/parseQuery.h>
+#include <Storages/StorageInMemoryMetadata.h>
 #include <Common/Exception.h>
 #include <Common/SipHash.h>
+#include <Common/tests/gtest_global_context.h>
+#include <Common/tests/gtest_global_register.h>
 #include <Poco/AutoPtr.h>
 #include <Poco/ConsoleChannel.h>
 #include <Poco/Logger.h>
@@ -381,10 +389,10 @@ TEST(SharedMergeTreeRecords, RecoverableTable)
     Format format;
     EXPECT_FALSE(format.has(Format::recovery));
     format.features.emplace_back(Format::recovery);
-    const String format_text = "format version: 1\nlayout version: 1\nfeature: recovery\n";
+    const String format_text = "format version: 1\nlayout version: 1\nfeature: recovery draft\n";
     EXPECT_EQ(serializeRecord(format), format_text);
     EXPECT_TRUE(parseRecord<Format>(format_text).has(Format::recovery));
-    EXPECT_THROW(parseRecord<Format>(format_text + "feature: recovery\n"), Exception);
+    EXPECT_THROW(parseRecord<Format>(format_text + "feature: recovery draft\n"), Exception);
 
     const auto id = AttemptID{epoch, 'f', 0}.toString();
     auto text = [&](const String & generation, const String & state, const String & last, const String & id_line)
@@ -739,20 +747,86 @@ TEST(SharedMergeTreeRecords, FullPartHasManifestAndNoProjections)
     expectInvalidRecord(part);
 }
 
-TEST(SharedMergeTreeRecords, TTLHash)
+TEST(SharedMergeTreeRecords, TTLHashes)
 {
-    auto part = checkFixture<PartRecord>(packed_record);
+    const auto part = checkFixture<PartRecord>(packed_record);
     EXPECT_FALSE(part.ttl_hash);
-    part.ttl_hash = "0123456789abcdef0123456789abcdef";
-    const auto text = serializeRecord(part);
-    EXPECT_TRUE(text.contains("\nttl hash: 0123456789abcdef0123456789abcdef\n"));
-    EXPECT_EQ(parseRecord<PartRecord>(text).ttl_hash, part.ttl_hash);
+    EXPECT_FALSE(part.column_ttl_hash);
+
+    auto both = part;
+    both.ttl_hash = "0123456789abcdef0123456789abcdef";
+    both.column_ttl_hash = "fedcba9876543210fedcba9876543210";
+    const auto text = serializeRecord(both);
+    EXPECT_TRUE(text.contains(
+        "\nttl hash: 0123456789abcdef0123456789abcdef\ncolumn ttl hash: fedcba9876543210fedcba9876543210\n"));
     EXPECT_EQ(serializeRecord(parseRecord<PartRecord>(text)), text);
-    for (const auto * wrong : {"", "0123456789abcdef0123456789abcde", "0123456789ABCDEF0123456789ABCDEF"})
+
+    /// Each one can be there without the other.
+    for (auto key : {&PartRecord::ttl_hash, &PartRecord::column_ttl_hash})
     {
-        part.ttl_hash = wrong;
-        expectInvalidRecord(part);
+        auto one = part;
+        one.*key = "0123456789abcdef0123456789abcdef";
+        const auto parsed = parseRecord<PartRecord>(serializeRecord(one));
+        EXPECT_EQ(parsed.ttl_hash, one.ttl_hash);
+        EXPECT_EQ(parsed.column_ttl_hash, one.column_ttl_hash);
+        for (const auto * wrong : {"", "0123456789abcdef0123456789abcde", "0123456789ABCDEF0123456789ABCDEF"})
+        {
+            one.*key = wrong;
+            expectInvalidRecord(one);
+        }
     }
+}
+
+/// The hashes are stored in the parts, but common code writes the text that is hashed. If this test fails because it writes something else now,
+/// the bounds in all old parts do not count any more. Then both texts have to be accepted. See `ttl hash` in section 20 of `ARCHITECTURE.md`.
+TEST(SharedMergeTreeRecords, TextOfTTLHashes)
+{
+    tryRegisterFunctions();
+    tryRegisterAggregateFunctions();
+
+    ParserCreateQuery parser;
+    const auto ast = parseQuery(parser, R"(
+        CREATE TABLE t
+        (
+            time DateTime64(3, 'Asia/Tokyo'),
+            kind Enum8('a' = 1, 'b' = 2),
+            k UInt64,
+            s UInt64 TTL DATE(time) + INTERVAL 1 MONTH,
+            day Date DEFAULT toDate(time + 1),
+            `a b` Nullable(String) TTL toDateTime(time) + INTERVAL 2 HOUR,
+            unused String DEFAULT toString(k)
+        )
+        ENGINE = SharedMergeTree ORDER BY k
+        TTL toDateTime(time) + INTERVAL 1 DAY DELETE WHERE (kind = 'b') AND (k IN (1, 2)),
+            DATE(time) + toIntervalYear(3) GROUP BY k SET s = sum(s),
+            day + INTERVAL 1 WEEK TO DISK 'cold',
+            day + INTERVAL 10 YEAR DELETE
+        )", /*max_query_size=*/ 0, /*max_parser_depth=*/ 1000, /*max_parser_backtracks=*/ 1000000);
+    const auto & create = ast->as<const ASTCreateQuery &>();
+
+    StorageInMemoryMetadata metadata;
+    metadata.setColumns(InterpreterCreateQuery::getColumnsDescription(
+        *create.columns_list, getContext().context, LoadingStrictnessLevel::ATTACH));
+    TTLTableDescription ttl;
+    ttl.definition_ast = create.storage->ttl_table->clone();
+    metadata.setTableTTLs(ttl);
+
+    const auto hashes = SharedMergeTree::getTTLHashes(metadata);
+    EXPECT_EQ(hashes.rows, sipHash128String(String(
+        "toDateTime(time) + toIntervalDay(1) WHERE (kind = 'b') AND (k IN (1, 2))\n"
+        "DATE(time) + toIntervalYear(3) GROUP BY k SET s = sum(s)\n"
+        "day + toIntervalYear(10)\n"
+        "\n"
+        "`day` Date DEFAULT toDate(time + 1)\n"
+        "`k` UInt64\n"
+        "`kind` Enum8('a' = 1, 'b' = 2)\n"
+        "`s` UInt64\n"
+        "`time` DateTime64(3, 'Asia/Tokyo')\n")));
+    EXPECT_EQ(hashes.columns, sipHash128String(String(
+        "`a b` toDateTime(time) + toIntervalHour(2)\n"
+        "`s` DATE(time) + toIntervalMonth(1)\n"
+        "\n"
+        "`time` DateTime64(3, 'Asia/Tokyo')\n")));
 }
 
 TEST(SharedMergeTreeRecords, InvalidatedColumns)
