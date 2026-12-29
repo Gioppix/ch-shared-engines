@@ -15,7 +15,7 @@ after ALTER TABLE ... MATERIALIZE PROJECTION
 is not sorted by the present ORDER BY (a, z)
 10	1	10
 [1,2,3]
--- same_order, packed
+-- sorted, packed
 10	1	10
 [1,2,3]
 -- index, full
@@ -35,6 +35,6 @@ after ALTER TABLE ... MATERIALIZE PROJECTION
 is not sorted by the present ORDER BY (a, z)
 10	1	10
 [1,2,3]
--- same_order, full
+-- sorted, full
 10	1	10
 [1,2,3]

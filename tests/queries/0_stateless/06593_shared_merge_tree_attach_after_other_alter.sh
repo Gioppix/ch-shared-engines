@@ -28,7 +28,7 @@ function attach()
 
 for kind in packed full; do
     [[ $kind == full ]] && max_bytes=0 || max_bytes=1000000000
-    for change in index later_index projection order same_order; do
+    for change in index later_index projection order sorted; do
         echo "-- $change, $kind"
         t="${change}_$kind"
         key="tuple()"
@@ -46,18 +46,16 @@ for kind in packed full; do
                 lost="ADD PROJECTION x (SELECT a, b ORDER BY b)"
                 repeated="ADD PROJECTION x (SELECT a, b ORDER BY a)"
                 ;;
-            order)
+            order|sorted)
                 lost="ADD COLUMN z UInt64"
                 repeated="ADD COLUMN z UInt64, MODIFY ORDER BY (a, z)"
-                ;;
-            same_order)
-                lost="ADD COLUMN z UInt64, MODIFY ORDER BY (a, z)"
-                repeated=$lost
+                key="a"
+                [[ $change == order ]] && rows="1, number, 10 - number" || rows="1, number, number + 1"
                 ;;
         esac
-        [[ $change == *order ]] && key="a" && rows="1, number, 10 - number"
         sql "CREATE TABLE $t (a UInt64, b UInt64) ENGINE = SharedMergeTree('$path/$t', '1') ORDER BY $key
-            SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000, min_bytes_for_full_part_storage = $max_bytes"
+            SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000, min_bytes_for_full_part_storage = $max_bytes,
+                auto_statistics_types = ''"
         sql "ALTER TABLE $t $lost"
         sql "INSERT INTO $t SELECT $rows FROM numbers(10)"
         # The `ALTER` has returned when the object storage had the log up to it. Without that object, it is lost like one that has not
@@ -75,7 +73,7 @@ for kind in packed full; do
         sql "ALTER TABLE $t $repeated"
         name=$(sql "SELECT name FROM system.detached_parts WHERE database = currentDatabase() AND table = '$t'")
         attach
-        if [[ $change == *order ]]; then
+        if [[ $key == a ]]; then
             if [[ $change == order ]]; then
                 # The way out that the message names.
                 sql "ALTER TABLE $t MODIFY ORDER BY a"
