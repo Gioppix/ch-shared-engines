@@ -331,8 +331,9 @@ bool StorageSharedMergeTree::isTTLHeldBack(const MergeTreePartInfo & info, const
         {
             for (const auto & patch : updater->getSnapshot().patches)
             {
-                /// As long as it is not open, nobody knows its columns. They have the names of today, because every `ALTER` that changes the TTLs
-                /// waits for the mutation of a `RENAME COLUMN` to be done, and that one has applied all patches from before it.
+                /// As long as it is not open, nobody knows its columns. A patch can have the old name of a column, but not of one that a TTL
+                /// reads: an update of such a column is refused, a `RENAME COLUMN` of it too, and a `MODIFY TTL` waits for the mutation of an
+                /// earlier `RENAME COLUMN`, which has applied all patches from before it.
                 if (!changes_rows && patch.part
                     && std::ranges::none_of(patch.part->getColumns(), [&](const auto & column) { return inputs.get().contains(column.name); }))
                     continue;

@@ -2055,6 +2055,11 @@ std::optional<std::map<String, Int64>> SharedMergeTreeKeeper::allocateNumbers(
     return numbers;
 }
 
+bool SharedMergeTreeKeeper::hasLightweightUpdates(zkutil::ZooKeeper & keeper) const
+{
+    return parseRecord<Format>(keeper.get(tablePath() + "/format")).has(Format::lightweight_updates);
+}
+
 void SharedMergeTreeKeeper::enableLightweightUpdates(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
 {
     const auto format_path = tablePath() + "/format";

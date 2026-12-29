@@ -1112,6 +1112,8 @@ public:
         BlockNumbers numbers;
     };
 
+    bool hasLightweightUpdates(zkutil::ZooKeeper & keeper) const;
+
     /// Adds the feature `Format::lightweight_updates` if the table does not have it, and creates the nodes for the locks of updates.
     /// Throws `SUPPORT_IS_DISABLED` as long as a replica of an older version is in the table: it would take a patch part for an ordinary
     /// one. After that, no such replica can join any more.
