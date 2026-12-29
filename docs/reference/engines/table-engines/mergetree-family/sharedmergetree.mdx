@@ -86,7 +86,7 @@ The [lightweight `UPDATE`](/reference/statements/update) needs a table that was 
 - An `UPDATE` that meets a `DROP PARTITION` or loses its session with Keeper begins again by itself. If an `ALTER` that rewrites parts comes in between, it fails with `METADATA_MISMATCH` and changes nothing. Repeat it.
 - `DETACH`, `BACKUP` and the statements that copy or move a partition are refused while an `UPDATE` is not applied to all of their parts, because its changes would be lost. `ALTER TABLE ... APPLY PATCHES SETTINGS mutations_sync = 2` applies it.
 - An `UPDATE` of a column that a TTL reads, or of which it reads a subcolumn, is refused. Use `ALTER TABLE ... UPDATE` with `alter_update_mode = 'heavy'`.
-- An `UPDATE` applies all earlier mutations to the rows that it reads, also if they still wait. If that is not possible, it is refused until the mutation is finished: for a mutation with a subquery or a non-deterministic function, `MATERIALIZE COLUMN`, and `MATERIALIZE TTL` with a TTL that changes values.
+- An `UPDATE` applies all earlier mutations to the rows that it reads, also if they still wait. If that is not possible, it is refused until the mutation is finished: for a mutation with a subquery or a non-deterministic function, `MATERIALIZE COLUMN`, `MATERIALIZE TTL` with a TTL that changes values, and `CLEAR COLUMN` of a column from which a `MATERIALIZED` column is calculated.
 - `ALTER TABLE ... DROP PART` with the name of a patch part undoes the changes in this part.
 
 ## Change the structure of a table {#change-the-structure-of-a-table}

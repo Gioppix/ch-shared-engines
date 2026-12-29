@@ -2,6 +2,7 @@
 
 #include <Core/Settings.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/MaterializedColumnDependencies.h>
 #include <Interpreters/MutationsNonDeterministicHelpers.h>
 #include <Interpreters/ProcessList.h>
 #include <Processors/Executors/CompletedPipelineExecutor.h>
@@ -98,6 +99,16 @@ std::optional<std::string_view> getObstacle(const MutationCommand & command, con
             /// The patch stores the values that the rows have now. After such a mutation, they have others.
             if (command.isClearOfBlockColumns(metadata))
                 return "clears the columns `_block_number` and `_block_offset`";
+            /// The mutation calculates such columns again, but a reader still gets their old values.
+            if (command.clear)
+            {
+                const auto & columns = metadata.getColumns();
+                const MaterializedColumnDependencies dependencies(columns, context);
+                if (!columns.hasPhysical(command.column_name)
+                    || std::ranges::any_of(columns.getMaterialized(), [&](const auto & column)
+                        { return !dependencies.findColumnsToRecalculate(column.name, {command.column_name}).empty(); }))
+                    return "clears a column from which a `MATERIALIZED` column is calculated";
+            }
             return {};
         case MutationCommand::MATERIALIZE_COLUMN:
             return "calculates the values of a column again";

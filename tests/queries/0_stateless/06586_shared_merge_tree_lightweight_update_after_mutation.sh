@@ -86,6 +86,13 @@ sql "SYSTEM STOP MERGES refused"
 sql "ALTER TABLE refused MODIFY COLUMN n UInt64 TTL d + INTERVAL 1 DAY"
 get_error "UPDATE refused SET d = d + n WHERE 1"
 
+create cleared
+sql "ALTER TABLE cleared CLEAR COLUMN n"
+get_error "UPDATE cleared SET d = d + m WHERE 1"
+run_mutations cleared
+sql "UPDATE cleared SET d = d + m WHERE 1"
+sql "SELECT DISTINCT n, m, d FROM cleared"
+
 echo "-- a mutation that has the lower number and is committed later"
 create late
 sql "SYSTEM ENABLE FAILPOINT smt_mutation_pause_before_commit"
@@ -103,4 +110,4 @@ wait
 run_mutations late
 show late
 
-for table in chain deleted settings refused late; do sql "SYSTEM STOP MERGES $table"; done
+for table in chain deleted settings refused cleared late; do sql "SYSTEM STOP MERGES $table"; done

@@ -10,6 +10,8 @@ SUPPORT_IS_DISABLED
 SUPPORT_IS_DISABLED
 [(0,2,4),(1,2,4),(2,2,4),(3,2,4)]
 SUPPORT_IS_DISABLED
+SUPPORT_IS_DISABLED
+0	0	2020-01-01 00:00:00
 -- a mutation that has the lower number and is committed later
 the update waits
 [(0,20,40),(1,20,40),(2,20,40),(3,20,40)]
