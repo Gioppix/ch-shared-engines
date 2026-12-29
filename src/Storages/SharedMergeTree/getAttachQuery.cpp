@@ -26,16 +26,10 @@ String getDefinition(const ASTCreateQuery & query)
 {
     const auto copy = query.clone();
     auto & create = copy->as<ASTCreateQuery &>();
+    cleanupObjectDefinitionFromTemporaryFlags(create);
     create.attach = false;
     create.attach_short_syntax = false;
-    create.if_not_exists = false;
-    create.is_create_empty = false;
-    create.replace_table = false;
-    create.create_or_replace = false;
-    create.as_database.clear();
-    create.as_table.clear();
     create.cluster.clear();
-    create.reset(create.select);
     return create.formatForLogging();
 }
 
@@ -65,8 +59,11 @@ String getAttachQuery(const TableState & state, ContextPtr context)
     const bool has_primary_key = !shared.sorting_key.empty();
     metadata.sorting_key = KeyDescription::parse(
         has_primary_key ? shared.sorting_key : shared.primary_key, metadata.columns, virtuals, context, /*allow_order=*/ true);
+    /// An empty key is `tuple()`, for example after a `MODIFY ORDER BY` of a table with `ORDER BY tuple()`. Without it in the statement, the
+    /// primary key would be the sorting key.
     if (has_primary_key)
-        metadata.primary_key = KeyDescription::parse(shared.primary_key, metadata.columns, virtuals, context, /*allow_order=*/ false);
+        metadata.primary_key = KeyDescription::parse(
+            shared.primary_key.empty() ? "tuple()" : shared.primary_key, metadata.columns, virtuals, context, /*allow_order=*/ false);
     metadata.sampling_key = KeyDescription::parse(shared.sampling_expression, metadata.columns, virtuals, context, /*allow_order=*/ false);
 
     ReplicatedMergeTreeTableMetadata::Diff rest;

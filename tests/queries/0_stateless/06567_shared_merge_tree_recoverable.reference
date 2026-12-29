@@ -7,3 +7,7 @@ the same
 -- it hides the key of the encryption
 1
 0
+-- the primary key stays empty when the table gets a sorting key
+the same
+PRIMARY KEY tuple()
+ORDER BY s
