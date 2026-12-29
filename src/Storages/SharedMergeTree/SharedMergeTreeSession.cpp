@@ -467,8 +467,9 @@ void SharedMergeTreeSession::createOrJoin(
                         continue;
                     throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
                         "Cannot create a table at {}, because the object storage still has the data of the table {} with this path, and "
-                        "Keeper does not know it. Check the Keeper configuration. If Keeper was lost, this version cannot get the table back "
-                        "yet (SYSTEM RESTORE REPLICA), and a new table needs another path",
+                        "Keeper does not know it. Check the Keeper configuration. If Keeper was lost, use `SYSTEM RESTORE REPLICA`, after "
+                        "`ATTACH TABLE` with the statement in `system.shared_merge_tree_recoverable` if no server has the definition any more. "
+                        "A new table needs another path",
                         identity.table_path, lost->first);
                 }
                 createTable(*keeper, definition, unfinished);

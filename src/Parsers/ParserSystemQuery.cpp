@@ -2365,7 +2365,17 @@ The [query cache](#drop-query-cache), the [filesystem cache](#drop-filesystem-ca
 
 **`SharedMergeTree`**
 
-For a `SharedMergeTree` table, the statement joins the table again after the name of the replica was removed, for example by `SYSTEM DROP REPLICA`. No data is copied, and the caches are kept. It does nothing else: it fails if the table is not readonly, or if it is readonly for another reason, and says why. In particular, it cannot bring back a table that ClickHouse Keeper has lost.
+For a `SharedMergeTree` table, the statement does one of two things. In both, no data is copied, and the caches are kept. It fails if the table is not readonly, or if it is readonly for another reason, and says why.
+
+*The name of the replica was removed*, for example by `SYSTEM DROP REPLICA`: the statement joins the table again.
+
+*ClickHouse Keeper has lost the table*, and it was created with `shared_merge_tree_recovery_period_seconds` > 0: the statement creates it again in Keeper, from the description in the object storage. Parts, detached parts, the schema, unfinished mutations and the tokens for deduplication come back. The new table uses the objects of the old one, but it is another table. **There is no way back:** wherever the old table is still in use, under another Keeper, it is readonly from then on. The statement can be stopped and repeated at any time, on any server, also on several at once. Inserts that were confirmed in about the last 30 seconds before the loss are not in that description.
+
+If the old table was in use less than five minutes ago, the statement refuses, because the server probably has the wrong Keeper configuration. After a real loss, wait until five minutes have passed since the last server has stopped. `FORCE` leaves out this check, and nothing else:
+
+```sql
+SYSTEM RESTORE REPLICA [db.]table_name FORCE
+```
 
 If the path in ClickHouse Keeper was written by hand, another table with the same definition can have been created there after the old one was dropped. After a restart, or after `DETACH TABLE` and `ATTACH TABLE`, the server cannot tell the two apart, and the statement joins the new one. Compare the number of rows afterwards. The server log shows which table the replica has joined, when it was created, and its number of parts and rows.
 

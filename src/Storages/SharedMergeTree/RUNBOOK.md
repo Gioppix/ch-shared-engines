@@ -2,7 +2,7 @@
 
 For the person who operates servers with `SharedMergeTree` tables. Each part says what you see, what it means, and what to do. The statements themselves are explained on the page for users, `docs/reference/engines/table-engines/mergetree-family/sharedmergetree.mdx`. The reasons are in `ARCHITECTURE.md`.
 
-**State on 2026-12-27.** The engine is not finished. The formats are not frozen, so an update of the server can make existing tables unreadable. A table cannot be restored yet if ClickHouse Keeper has lost its data. The parts of this text about recovery and backup follow when they work. Numbers without a source are defaults of settings. Measured ones say when and how.
+**State on 2026-12-27.** The engine is not finished. The formats are not frozen, so an update of the server can make existing tables unreadable. If ClickHouse Keeper has lost its data, only a table that was created with `shared_merge_tree_recovery_period_seconds` > 0 can be restored, and this is off by default. The part of this text about backup follows when it works. Numbers without a source are defaults of settings. Measured ones say when and how.
 
 ## Never do this
 
@@ -118,8 +118,12 @@ This means: all nodes lost their disks, or Keeper was restored from an older sna
 1. **Deny `DeleteObject`** for the prefix in the policy of the bucket. Do this first.
 2. **Stop all servers** with these tables. Do not drop anything, also not later.
 3. Keep everything as it is: the bucket, the disks of the servers, and what is left of Keeper.
-4. **There is no tool yet that restores the tables.** The objects are still there, but the list of the parts is not. Ask somebody who knows the engine before you go on.
-5. If you need a new, empty table in the meantime, give it another path. `CREATE TABLE` refuses the old path if the lost table was created with recovery. Without recovery, it accepts the path, and then the old table is hard to find.
+4. **Tables without recovery cannot be restored.** Their objects are still there, but the list of the parts is not. Ask somebody who knows the engine before you go on.
+5. **Tables with recovery** (created with `shared_merge_tree_recovery_period_seconds` > 0): wait five minutes after the last server has stopped. Start a new, empty Keeper, then the servers. `SELECT * FROM system.shared_merge_tree_recoverable` shows what can be restored, and up to which moment.
+6. On one server, for each of these tables: `SYSTEM RESTORE REPLICA db.table`. If no server has the definition of the table any more, look at the statement in `attach_query` and run it first. The statement refuses if the table seems to be in use under another Keeper. Then find out why, because this server may have the wrong configuration. Do not add `FORCE` to save time: afterwards the table is readonly for good wherever it was in use.
+7. Then run the statement on the other servers, or `DETACH TABLE` and `ATTACH TABLE`. Compare the number of rows with what you expect. **Inserts of about the last 30 seconds before the loss are missing**, and this version does not show them yet. Their objects stay in the bucket. Mutations that were running go on.
+8. Allow `DeleteObject` again after all tables are compared.
+9. If you need a new, empty table in the meantime, give it another path. `CREATE TABLE` refuses the old path if the lost table was created with recovery. Without recovery, it accepts the path, and then the old table is hard to find.
 
 An older snapshot is no help on its own: it does not know the newest parts, and it names parts whose objects are deleted already.
 
@@ -226,7 +230,7 @@ After that:
 
 ## What is still missing here
 
-- Recovery after Keeper has lost data (R5 and R6 of the plan), with the order in which servers and Keeper are started again.
+- After a recovery: inserts that the state does not have yet, and the release of the objects that the new table does not use (R5 and R6 of the plan).
 - `BACKUP` and `RESTORE`.
 - Update and downgrade, after the formats are frozen.
 - Numbers for memory, disk and Keeper, from the runs of perf and verify.
