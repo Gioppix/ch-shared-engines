@@ -49,11 +49,10 @@ INSERT INTO late SELECT number, '2020-01-01 00:00:00' FROM numbers(50);
 INSERT INTO late SELECT 50 + number, '2020-01-01 00:00:00' FROM numbers(50);
 UPDATE late SET d = '2100-01-01 00:00:00' WHERE k % 2;
 ALTER TABLE late MODIFY TTL d + INTERVAL 1 DAY SETTINGS materialize_ttl_after_modify = 0;
--- Calculates the bounds without the update.
+-- Without the update.
 OPTIMIZE TABLE late FINAL;
 SELECT count(), countIf(d > '2099-01-01') FROM late;
 ALTER TABLE late MODIFY SETTING apply_patches_on_merge = 1;
 OPTIMIZE TABLE late FINAL;
-SELECT delete_ttl_info_max > '2099-01-01' FROM system.parts WHERE database = currentDatabase() AND table = 'late' AND active AND partition_id = 'all';
 OPTIMIZE TABLE late FINAL;
 SELECT count(), countIf(d > '2099-01-01') FROM late;

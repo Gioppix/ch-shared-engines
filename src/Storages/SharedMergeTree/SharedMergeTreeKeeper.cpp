@@ -2425,7 +2425,8 @@ void SharedMergeTreeKeeper::Commit::check(const LogEntry & entry, const Floor & 
         for (const auto & part : entry.removed)
         {
             auto info = MergeTreePartInfo::fromPartName(part.name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
-            if (info.getPartitionId() != partition || info.max_block >= block)
+            /// The blocks of a patch part are numbers of its own partition. Its version is the block number of the update.
+            if (info.getOriginalPartitionId() != partition || (info.isPatch() ? info.getDataVersion() : info.max_block) >= block)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Part {} is not below the drop fence {}", part.name, fence);
         }
     }

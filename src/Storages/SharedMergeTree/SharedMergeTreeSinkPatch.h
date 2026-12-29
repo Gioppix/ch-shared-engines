@@ -44,6 +44,8 @@ public:
         StorageSharedMergeTree & storage_, PatchPartMetadata patch_metadata_, SharedMergeTreeUpdateHolder holder_, ContextPtr context_,
         std::function<void()> begin_again_);
 
+    ~SharedMergeTreeSinkPatch() override;
+
     String getName() const override { return "SharedMergeTreeSinkPatch"; }
 
 private:

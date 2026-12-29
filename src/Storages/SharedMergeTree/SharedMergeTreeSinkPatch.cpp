@@ -67,6 +67,13 @@ SharedMergeTreeSinkPatch::SharedMergeTreeSinkPatch(
 {
 }
 
+SharedMergeTreeSinkPatch::~SharedMergeTreeSinkPatch()
+{
+    /// After an exception, or if the query was cancelled. The lock is removed with a request to Keeper.
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSinkPatch::~SharedMergeTreeSinkPatch");
+    holder.release();
+}
+
 void SharedMergeTreeSinkPatch::checkCancelled() const
 {
     if (const auto query_status = context->getProcessListElement())

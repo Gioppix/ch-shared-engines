@@ -3694,6 +3694,31 @@ TEST_F(SharedMergeTreeKeeperTest, DropPartitionRemovesPartsAndVoidsTokens)
     EXPECT_EQ(readPartition().at("all").version, 1);
 }
 
+TEST_F(SharedMergeTreeKeeperTest, DropPartitionTakesItsPatchesAway)
+{
+    auto parts = insertParts(2);
+    auto update = allocateUpdate({"all"});
+    const Strings patches{patchPartition("all")};
+    table.allocatePatches(*update, patches);
+    const auto change = updateEntry(*update, patches);
+    ASSERT_TRUE(std::holds_alternative<Committed>(update->send(change, pin(0), readPartition(), 0)));
+
+    const auto view = readPartition();
+    auto drop = table.allocateDrop(client, joined, "all", view.at("all"));
+    ASSERT_TRUE(drop);
+    const auto last_block = drop->blockNumber() - 1;
+    table.removeEarlierFences(*drop, view.at("all"));
+    auto & patch = parts.emplace_back(change.added.front().part);
+
+    /// An update that is newer than the drop.
+    const auto name = patch.name;
+    patch.name = fmt::format("{}_0_0_0_{}", patches.front(), drop->blockNumber());
+    EXPECT_THROW(std::ignore = drop->send(dropEntry(parts, {0, last_block}), pin(0), {}, nullptr, &view), Exception);
+    patch.name = name;
+    EXPECT_TRUE(std::holds_alternative<Committed>(drop->send(dropEntry(parts, {0, last_block}), pin(0), {}, nullptr, &view)));
+    EXPECT_TRUE(zk->getChildren(table.partsPath()).empty());
+}
+
 TEST_F(SharedMergeTreeKeeperTest, DropPartitionWithNothingBelowIt)
 {
     EXPECT_TRUE(readPartition().empty());
