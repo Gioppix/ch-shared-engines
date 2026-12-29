@@ -90,6 +90,7 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_attach_pause_before_commit[];
+    extern const char smt_too_high_metadata_version[];
     extern const char smt_drop_partition_pause_before_commit[];
     extern const char smt_drop_partition_in_small_chunks[];
     extern const char smt_move_partition_pause_after_copy[];
@@ -713,6 +714,8 @@ bool StorageSharedMergeTree::tryDropPartition(
             {
                 clones.push_back({statement.startClone(joined), nullptr});
                 entry.detached.push_back(clones.back().attempt->makeClone(*part.record));
+                /// As in the versions that had this fault, see `SharedMergeTreePartsUpdater::repairMetadataVersion`.
+                fiu_do_on(FailPoints::smt_too_high_metadata_version, { entry.detached.back().metadata_version += 100; });
             }
         }
         entry.void_ranges.push_back({{0, is_last ? drop->blockNumber() - 1 : parts.back().info.max_block}, partition_id});
@@ -2173,6 +2176,7 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
             throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
                 "{} is the inner table of a view that existed before the RESTORE, and the view was not compared with the one in the backup, so nobody "
                 "knows whether the parts have the same keys. Do not use the setting `allow_different_table_def` for it", getStorageID().getNameForLogs());
+        /// The stored definition of a view always names `index_granularity` of its table, and nobody can alter that.
         return {.keep_level = merging_params.mode == MergingParams::Ordinary, .has_same_granularity = true, .calculated_differently = {}};
     }
     const auto * definition = query->as<ASTCreateQuery>() ? query->as<ASTCreateQuery>()->storage : nullptr;
