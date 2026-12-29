@@ -26,8 +26,13 @@ NO_SUCH_COLUMN_IN_TABLE
 SUPPORT_IS_DISABLED
 1	1000	newer
 2	1000	newer
+-- and so does MOVE PARTITION
+SUPPORT_IS_DISABLED
+0
+1	1000	newest
+2	1000	newest
 -- the reply of Keeper is lost
-1	1001	newer
-2	1001	newer
-1	1002	newer
-2	1002	newer
+1	1001	newest
+2	1001	newest
+1	1002	newest
+2	1002	newest

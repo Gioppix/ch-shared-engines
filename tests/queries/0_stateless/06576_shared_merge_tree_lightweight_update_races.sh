@@ -18,6 +18,7 @@ function disable_failpoints()
         SYSTEM DISABLE FAILPOINT smt_update_pause_before_commit;
         SYSTEM DISABLE FAILPOINT smt_mutation_pause_before_commit;
         SYSTEM DISABLE FAILPOINT smt_drop_partition_pause_before_commit;
+        SYSTEM DISABLE FAILPOINT smt_move_partition_pause_before_commit;
         SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_before_op;
         SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_after_op;
     "
@@ -147,6 +148,16 @@ echo "-- DETACH PARTITION finds an update that was committed after its look"
 start smt_drop_partition_pause_before_commit "ALTER TABLE r2 DETACH PARTITION 4"
 sql "UPDATE r1 SET s = 'newer' WHERE p = 4"
 finish smt_drop_partition_pause_before_commit
+show 4
+
+echo "-- and so does MOVE PARTITION"
+sql "CREATE TABLE moved AS r1 ENGINE = SharedMergeTree('${path}_moved', '1') PARTITION BY p ORDER BY k
+    SETTINGS storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1"
+sql "OPTIMIZE TABLE r2 PARTITION 4 FINAL"
+start smt_move_partition_pause_before_commit "ALTER TABLE r2 MOVE PARTITION 4 TO TABLE moved"
+sql "UPDATE r1 SET s = 'newest' WHERE p = 4"
+finish smt_move_partition_pause_before_commit
+sql "SELECT count() FROM moved"
 show 4
 
 echo "-- the reply of Keeper is lost"
