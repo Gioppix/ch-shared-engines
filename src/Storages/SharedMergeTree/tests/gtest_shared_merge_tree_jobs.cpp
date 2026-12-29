@@ -139,7 +139,7 @@ protected:
     zkutil::ZooKeeper::Ptr zk = makeKeeper();
     RootID root = SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", String(32, 'b'));
     SharedMergeTreeKeeper::Creation creation = SharedMergeTreeKeeper::reserveIncarnation(*zk, "/smt", root.root_id);
-    TableMarker marker{creation.incarnation(), "/smt", root.root_id, 16, {}};
+    TableMarker marker{creation.incarnation(), "/smt", root.root_id, 16, {}, {}};
     RegistryEntry registry{"/t", marker.incarnation, marker.root_id, "s3", "https://example.com", "test", "data/", 16, {}};
     std::shared_ptr<const SharedMergeTreeKeeper> table = std::make_shared<SharedMergeTreeKeeper>(marker, registry, /*has_recovery_=*/ false);
     SharedMergeTreeJobs jobs{table};

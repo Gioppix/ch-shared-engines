@@ -46,6 +46,7 @@ namespace DB
 class ASTAlterQuery;
 struct DDLLogEntry;
 struct DDLTaskBase;
+class ZooKeeperMetadataTransaction;
 using DDLTaskPtr = std::unique_ptr<DDLTaskBase>;
 using ZooKeeperPtr = std::shared_ptr<zkutil::ZooKeeper>;
 class AccessRightsElements;
@@ -173,7 +174,9 @@ protected:
     /// For a task of a `Replicated` database that was executed, but is not reported yet, see `IStorage::waitForDurability`. A table that
     /// cannot get there must not block the queue of the database for ever, because `DROP TABLE` has to get through it, too. So after some
     /// time the worker goes on without a report, and the initiator of the query does not count this host as finished.
-    void waitForDurability(DDLTaskBase & task, const StorageID & table_id);
+    void waitForDurability(DDLTaskBase & task);
+    /// See `ZooKeeperMetadataTransaction::reportBeforeEnd`.
+    void reportBeforeEnd(DDLTaskBase & task, ZooKeeperMetadataTransaction & transaction, const ZooKeeperPtr & zookeeper);
 
     /// Checks and cleanups queue's nodes
     void cleanupQueue(Int64 current_time_seconds, const ZooKeeperPtr & zookeeper);
@@ -245,6 +248,8 @@ protected:
 
     std::atomic_uint64_t subsequent_errors_count = 0;
     String last_unexpected_error;
+    /// Of the last query that has failed and that is repeated.
+    std::atomic_int last_execution_error_code = 0;
 
     /// Failed attempts of the entries being retried after a retriable error; kept when the main thread restarts.
     std::mutex failed_attempts_mutex;
