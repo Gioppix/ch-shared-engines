@@ -13,6 +13,7 @@
 #include <Interpreters/Cluster.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLWorker.h>
+#include <Interpreters/InterpreterDropQuery.h>
 #include <Interpreters/executeDDLQueryOnCluster.h>
 #include <Interpreters/getNamedCollectionsOfQuery.h>
 #include <Interpreters/DatabaseCatalog.h>
@@ -1036,7 +1037,9 @@ bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const Stora
     {
         if (auto view = castStorage<StorageMaterializedView>(storage, DeferredTable::Load); view && view->hasInnerTable())
         {
-            auto target = view->tryGetTargetTable();
+            /// `SYSTEM RESTART REPLICA` of a `SharedMergeTree` takes it out of the catalog for some time, and the statement waits for it too.
+            /// Without it, the entry would not say that this shard has executed the task, and another server would truncate the table again later.
+            auto target = InterpreterDropQuery::tryGetOwnedTableToDrop(view->getTargetTableId(), view->getContext());
             return target && target->supportsReplication();
         }
     }

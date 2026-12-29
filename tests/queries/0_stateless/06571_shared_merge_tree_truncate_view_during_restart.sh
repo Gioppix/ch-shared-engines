@@ -23,9 +23,12 @@ function http()
 }
 trap 'http "SYSTEM DISABLE FAILPOINT restart_replica_fail_after_detach"' EXIT
 
+# Of the views.
+database="$CLICKHOUSE_DATABASE"
+
 function count_inner()
 {
-    http "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name = '$inner'"
+    http "SELECT count() FROM system.tables WHERE database = '$database' AND name = '$inner'"
 }
 
 # Sets inner and restart. When this returns, the inner table is not in the catalog, and it comes back when the failpoint is disabled.
@@ -33,11 +36,12 @@ function count_inner()
 # a table that was dropped with rows are still there then. So a view that is dropped has none.
 function create_and_restart()
 {
-    sql "CREATE MATERIALIZED VIEW $1 ENGINE = SharedMergeTree ORDER BY n SETTINGS storage_policy = 's3_cache' AS SELECT n FROM source"
-    inner=".inner_id.$(sql "SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = '$1'")"
+    sql "SET distributed_ddl_output_mode = 'none'; CREATE MATERIALIZED VIEW $database.$1 ENGINE = SharedMergeTree ORDER BY n SETTINGS storage_policy = 's3_cache'
+        AS SELECT n FROM source"
+    inner=".inner_id.$(sql "SELECT uuid FROM system.tables WHERE database = '$database' AND name = '$1'")"
     sql "INSERT INTO source SELECT number FROM numbers(${2:-10})"
     http "SYSTEM ENABLE FAILPOINT restart_replica_fail_after_detach"
-    http "SYSTEM RESTART REPLICA \`$inner\`" | grep -oE "\([A-Z_]+\)" &
+    http "SYSTEM RESTART REPLICA $database.\`$inner\`" | grep -oE "\([A-Z_]+\)" &
     restart=$!
     while kill -0 "$restart" 2> /dev/null && [[ $(count_inner) == 1 ]]; do sleep 0.1; done
 }
@@ -108,3 +112,20 @@ run_during_restart "CREATE OR REPLACE MATERIALIZED VIEW z ENGINE = SharedMergeTr
     AS SELECT n FROM source" "&max_table_size_to_drop=1"
 count_inner
 sql "SELECT count() FROM z"
+
+echo "-- in a Replicated database, a TRUNCATE during a restart counts for all servers of the shard"
+# Otherwise a server that executes the entry later would remove the rows that were inserted since.
+database="${CLICKHOUSE_DATABASE}_replicated"
+database_path="/test/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/db"
+sql "CREATE DATABASE $database ENGINE = Replicated('$database_path', 's1', 'r1')"
+create_and_restart r
+count_inner
+run_during_restart "TRUNCATE TABLE $database.r" "&distributed_ddl_output_mode=none"
+sql "SELECT count() FROM $database.r"
+entry=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$database_path/log'")
+sql "SELECT name FROM system.zookeeper WHERE path = '$database_path/log/$entry/shards/s1' AND name = 'executed'"
+# Another replica stays for the merge gate.
+path=$(sql "SELECT zookeeper_path FROM system.replicas WHERE database = '$database'")
+[[ $path == /clickhouse/tables/* ]] || exit 1
+sql "CREATE TABLE kept (n UInt64) ENGINE = SharedMergeTree('$path', 'kept') ORDER BY n SETTINGS storage_policy = 's3_cache'"
+sql "DROP DATABASE $database SYNC"

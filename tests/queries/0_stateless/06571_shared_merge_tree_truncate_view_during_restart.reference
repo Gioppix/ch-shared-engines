@@ -24,3 +24,7 @@ was not dropped together
 (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT)
 1
 10
+-- in a Replicated database, a TRUNCATE during a restart counts for all servers of the shard
+0
+0
+executed
