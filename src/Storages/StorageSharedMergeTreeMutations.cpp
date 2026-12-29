@@ -457,6 +457,7 @@ void StorageSharedMergeTree::waitForDoneMutation(const String & id, UInt64 mutat
     Int64 done_position = -1;
     {
         std::unique_lock lock(mutation_statuses_mutex);
+        const auto failures_before = mutation_failures;
         while (true)
         {
             check_cancelled();
@@ -478,7 +479,7 @@ void StorageSharedMergeTree::waitForDoneMutation(const String & id, UInt64 mutat
                 break;
             /// It reads the parts, and their lock is never taken after this one.
             lock.unlock();
-            throwIfHeldBack(id);
+            throwIfHeldBack(id, failures_before);
             lock.lock();
             /// It can have been done meanwhile, and nobody notifies again.
             if (const auto own = mutation_statuses.find(id); own == mutation_statuses.end() || !own->second.is_done)
@@ -491,7 +492,7 @@ void StorageSharedMergeTree::waitForDoneMutation(const String & id, UInt64 mutat
         waitForActiveReplicas(done_position, check_cancelled);
 }
 
-void StorageSharedMergeTree::throwIfHeldBack(const String & id) const
+void StorageSharedMergeTree::throwIfHeldBack(const String & id, UInt64 failures_before) const
 {
     const auto mutations = updater->getMutations();
     const auto & entries = mutations->getEntries();
@@ -513,7 +514,8 @@ void StorageSharedMergeTree::throwIfHeldBack(const String & id) const
         for (const auto & [earlier_id, earlier] : entries)
         {
             const auto it = mutation_statuses.find(earlier_id);
-            if (it == mutation_statuses.end() || it->second.is_done || it->second.latest_fail_reason.empty())
+            if (it == mutation_statuses.end() || it->second.is_done || it->second.latest_fail_reason.empty()
+                || it->second.latest_failure <= failures_before)
                 continue;
             const auto & part = it->second.latest_failed_part;
             const auto partition = MergeTreePartInfo::fromPartName(part, format_version).getPartitionId();
@@ -849,6 +851,7 @@ void StorageSharedMergeTree::onPartMutationFailed(const Strings & ids, const Str
         const auto code = getCurrentExceptionCode();
         const auto mutations = updater->getMutations();
         std::lock_guard lock(mutation_statuses_mutex);
+        ++mutation_failures;
         for (const auto & id : ids)
         {
             /// It was killed in the meantime.
@@ -859,6 +862,7 @@ void StorageSharedMergeTree::onPartMutationFailed(const Strings & ids, const Str
             status.latest_fail_time = time(nullptr);
             status.latest_fail_reason = reason;
             status.latest_fail_error_code_name = ErrorCodes::getName(code);
+            status.latest_failure = mutation_failures;
         }
     }
     catch (...)
