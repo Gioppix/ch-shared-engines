@@ -633,11 +633,17 @@ bool DDLWorker::tryExecuteQuery(DDLTaskBase & task, const ZooKeeperPtr & zookeep
             rejectPartitionValuesWithoutInitiatorUser(*task.query);
         }
 
-        if (const auto metadata_transaction = query_context->getZooKeeperMetadataTransaction())
+        const auto metadata_transaction = query_context->getZooKeeperMetadataTransaction();
+        if (metadata_transaction)
             metadata_transaction->setReporter([this, &task, &transaction = *metadata_transaction, &zookeeper]
             {
                 reportBeforeEnd(task, transaction, zookeeper);
             });
+        /// The context can live longer than the task.
+        SCOPE_EXIT({
+            if (metadata_transaction)
+                metadata_transaction->setReporter({});
+        });
 
         chassert(!query_context->getCurrentTransaction());
         if (query_context->getSettingsRef()[Setting::implicit_transaction])

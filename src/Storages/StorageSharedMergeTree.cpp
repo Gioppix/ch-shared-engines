@@ -1117,6 +1117,16 @@ void StorageSharedMergeTree::commitBeforeReport(const ZooKeeperMetadataTransacti
         transaction->getZooKeeper()->multi(ops, /*check_session_valid=*/ true);
 }
 
+bool StorageSharedMergeTree::needsReplicatedQuery(Int64 query_time_ms, bool is_new) const
+{
+    if (!is_new)
+        return true;
+    /// This replica is new, but it can be the successor of others. Their table has missed the query if it was there already. Without a session,
+    /// nobody knows it.
+    const auto joined = session->tryGetJoined();
+    return !joined || joined->table->getCreationTime(*joined->keeper) <= query_time_ms;
+}
+
 void StorageSharedMergeTree::waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped)
 {
     const Stopwatch watch;

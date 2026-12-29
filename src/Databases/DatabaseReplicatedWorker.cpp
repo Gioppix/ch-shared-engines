@@ -156,7 +156,7 @@ bool DatabaseReplicatedDDLWorker::initializeMainThread()
                 }
                 /// A recovery skips the entry. A `TRUNCATE` that is refused because the table is too large is no loss: its rows stay.
                 const auto missing = last_execution_error_code == ErrorCodes::TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT
-                    ? std::nullopt : tryGetQueryMissingInShard(*database, zookeeper, current_task_name);
+                    ? std::nullopt : tryGetQueryMissingInShard(*database, zookeeper, current_task_name, /*new_tables=*/ {});
                 if (missing)
                 {
                     LOG_ERROR(log, "The queue of the database stands still at the entry {}, which has failed {} times in a row. No replica of the "
@@ -206,7 +206,7 @@ bool DatabaseReplicatedDDLWorker::initializeMainThread()
 }
 
 std::optional<DatabaseReplicatedDDLWorker::MissingQuery> DatabaseReplicatedDDLWorker::tryGetQueryMissingInShard(
-    DatabaseReplicated & database, const ZooKeeperPtr & zookeeper, const String & entry_name)
+    DatabaseReplicated & database, const ZooKeeperPtr & zookeeper, const String & entry_name, const NameSet & new_tables)
 {
     DatabaseReplicatedTask task(entry_name, zkutil::joinZooKeeperPath(database.zookeeper_path, "log", entry_name), &database);
     auto nodes = zookeeper->tryGet(Strings{
@@ -235,7 +235,7 @@ std::optional<DatabaseReplicatedDDLWorker::MissingQuery> DatabaseReplicatedDDLWo
     if (!query || !query->table || !canBeExecutedOnLeader(task.query))
         return {};
     const auto table = database.tryGetTable(query->getTable(), database.getContext());
-    if (!table || !table->needsEveryReplicatedQuery())
+    if (!table || !table->needsReplicatedQuery(nodes[0].stat.ctime, new_tables.contains(query->getTable())))
         return {};
     return MissingQuery{.query = task.query_for_logging, .table_id = table->getStorageID()};
 }
@@ -775,6 +775,8 @@ DDLTaskPtr DatabaseReplicatedDDLWorker::initAndCheckTask(const String & entry_na
 {
     if (!dry_run)
     {
+        /// So it is never the one of another entry.
+        last_execution_error_code = 0;
         std::lock_guard lock{mutex};
         if (current_task < entry_name)
         {

@@ -140,7 +140,11 @@ public:
     {
         getTargetTable()->waitForDurability(timeout_ms, check_stopped);
     }
-    bool needsEveryReplicatedQuery() const override { return hasInnerTable() && getTargetTable()->needsEveryReplicatedQuery(); }
+    bool needsReplicatedQuery(Int64 query_time_ms, bool is_new) const override
+    {
+        auto target = hasInnerTable() ? tryGetTargetTable() : nullptr;
+        return target && target->needsReplicatedQuery(query_time_ms, is_new);
+    }
 
     StorageMetadataHandle getInMemoryMetadataPtr(ContextPtr context, bool bypass_metadata_cache) const override;
 

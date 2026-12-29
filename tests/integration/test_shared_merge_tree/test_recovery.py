@@ -239,6 +239,31 @@ def test_shard_cannot_execute_an_alter_yet():
     for node in (node1, node2):
         wait_for(node, "SELECT *, toTypeName(v) FROM obstacle.t", "1\t1\t7\tString\n")
 
+    # The only server of the shard is lost, together with an `ALTER` that it has not executed.
+    data_path = node2.query("SELECT 'store/' || substring(toString(uuid), 1, 3) || '/' || toString(uuid) FROM system.tables WHERE database = 'obstacle'").strip()
+    node2.stop_clickhouse()
+    node1.query("ALTER TABLE obstacle.t ADD COLUMN d UInt64 DEFAULT 8", settings=settings)
+    entry = node1.query(f"SELECT max(name) FROM system.zookeeper WHERE path = '{path}/log'").strip()
+    node1.query_with_retry("SYSTEM DROP DATABASE REPLICA 's2|2' FROM DATABASE obstacle", retry_count=60, sleep_time=1)
+    node2.exec_in_container(["bash", "-c", f"cd /var/lib/clickhouse && rm -rf metadata/obstacle.sql metadata/obstacle {data_path}"], user="root")
+    node2.start_clickhouse()
+
+    # A new shard has missed nothing, because its tables are made from the newest definition.
+    node2.query(f"CREATE DATABASE new_shard ENGINE = Replicated('{path}', 's3', '1')")
+    sync_database(node2, "new_shard")
+    assert node2.query("SELECT groupArray(name) FROM system.columns WHERE database = 'new_shard'") == "['k','v','c','d']\n"
+    assert not node2.contains_in_log("no replica of the shard s3 has executed this query")
+    node2.query("DROP DATABASE new_shard SYNC")
+
+    # A new server in the old shard finds the old table there.
+    node2.query(f"CREATE DATABASE obstacle ENGINE = Replicated('{path}', 's2', 'successor')")
+    sync_database(node2, "obstacle")
+    assert node2.contains_in_log(f"This replica skips the entry {entry}, but no replica of the shard s2 has executed this query")
+    assert node2.query("SELECT * FROM obstacle.t") == "1\t1\t7\n"
+    node1.query("ALTER TABLE obstacle.t ADD COLUMN IF NOT EXISTS d UInt64 DEFAULT 8")
+    for node in (node1, node2):
+        wait_for(node, "SELECT * FROM obstacle.t", "1\t1\t7\t8\n")
+
 
 def test_replica_executes_the_create_after_an_alter():
     """The database repeats the `CREATE` on a replica that was down, when the others have altered the table already."""

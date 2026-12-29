@@ -241,7 +241,11 @@ public:
     {
         getTargetTable()->waitForDurability(timeout_ms, check_stopped);
     }
-    bool needsEveryReplicatedQuery() const override { return getTargetTable()->needsEveryReplicatedQuery(); }
+    bool needsReplicatedQuery(Int64 query_time_ms, bool is_new) const override
+    {
+        auto target = tryGetTargetTable();
+        return target && target->needsReplicatedQuery(query_time_ms, is_new);
+    }
     bool supportsReplication() const override
     {
         auto target = tryGetTargetTable();

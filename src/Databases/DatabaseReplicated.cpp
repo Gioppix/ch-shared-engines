@@ -2177,14 +2177,10 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
     auto allow_concurrent_table_creation = getContext()->getServerSettings()[ServerSetting::max_database_replicated_create_table_thread_pool_size] != 1;
     auto tables_to_create_by_level = tables_dependencies.getTablesSplitByDependencyLevel();
 
-    /// The only replica of a new shard creates its tables from the newest definitions, so it needs no entry from before that.
     NameSet created_tables;
     for (const auto & [table_name, _] : table_name_to_metadata)
         if (!isTableExist(table_name, getContext()))
             created_tables.insert(table_name);
-    const auto all_replicas = current_zookeeper->getChildren(zkutil::joinZooKeeperPath(zookeeper_path, "replicas"));
-    const bool is_only_replica_of_shard = std::ranges::none_of(all_replicas, [this](const String & name)
-        { return name != getFullReplicaName() && name.starts_with(getFullReplicaName(shard_name, "")); });
 
     ThreadPoolCallbackRunnerLocal<void> runner(getDatabaseReplicatedCreateTablesThreadPool().get(), ThreadName::CREATE_TABLES);
 
@@ -2275,8 +2271,7 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
         {
             auto entry_name = DDLTaskBase::getLogEntryName(ptr);
 
-            if (const auto missing = DatabaseReplicatedDDLWorker::tryGetQueryMissingInShard(*this, current_zookeeper, entry_name);
-                missing && !(is_only_replica_of_shard && created_tables.contains(missing->table_id.table_name)))
+            if (const auto missing = DatabaseReplicatedDDLWorker::tryGetQueryMissingInShard(*this, current_zookeeper, entry_name, created_tables))
             {
                 LOG_ERROR(log, "This replica skips the entry {}, but no replica of the shard {} has executed this query for the table {}. If no "
                                "other one does it later, the shard never gets the change. The entry is not marked as finished. The query: {}",
