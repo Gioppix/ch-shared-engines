@@ -89,8 +89,9 @@ public:
                 tryRead(row, [&](Row &)
                 {
                     const auto entry = index.tryRead<RecoveryIndexEntry>(name);
+                    /// The table was dropped, and the entry was deleted since the listing.
                     if (!entry)
-                        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object is gone");
+                        return;
                     row.path = entry->table_path;
                     if (!name.starts_with(getRecoveryIndexName(entry->table_path) + "/"))
                         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object belongs to another path");
