@@ -21,7 +21,12 @@ namespace DB
   *
   * An error of `CREATE TABLE ... AS SELECT` after an insert is not repeated either, if the query runs in this thread. The table exists already then.
   *
-  * Not covered: a server that dies between the commit and the report to `DDLWorker`. Another replica executes the statement again then.
+  * `KILL MUTATION` counts too, although it could be repeated: after the first mutation is killed, an error ends it.
+  *
+  * Not covered:
+  * - A server that dies between the commit and the report to `DDLWorker`. Another replica executes the statement again then.
+  * - `TRUNCATE ALL TABLES`. It truncates each table in a thread of its own, so nobody sees these commits here. After an error of one table, all
+  *   of them are truncated again, also what was inserted since then (found by judge-opus-2).
   */
 class SharedMergeTreeOnClusterStatement
 {
