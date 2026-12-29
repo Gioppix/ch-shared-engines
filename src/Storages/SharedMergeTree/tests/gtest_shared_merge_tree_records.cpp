@@ -739,19 +739,33 @@ TEST(SharedMergeTreeRecords, FullPartHasManifestAndNoProjections)
     expectInvalidRecord(part);
 }
 
-TEST(SharedMergeTreeRecords, TTLHash)
+TEST(SharedMergeTreeRecords, TTLHashes)
 {
-    auto part = checkFixture<PartRecord>(packed_record);
+    const auto part = checkFixture<PartRecord>(packed_record);
     EXPECT_FALSE(part.ttl_hash);
-    part.ttl_hash = "0123456789abcdef0123456789abcdef";
-    const auto text = serializeRecord(part);
-    EXPECT_TRUE(text.contains("\nttl hash: 0123456789abcdef0123456789abcdef\n"));
-    EXPECT_EQ(parseRecord<PartRecord>(text).ttl_hash, part.ttl_hash);
+    EXPECT_FALSE(part.column_ttl_hash);
+
+    auto both = part;
+    both.ttl_hash = "0123456789abcdef0123456789abcdef";
+    both.column_ttl_hash = "fedcba9876543210fedcba9876543210";
+    const auto text = serializeRecord(both);
+    EXPECT_TRUE(text.contains(
+        "\nttl hash: 0123456789abcdef0123456789abcdef\ncolumn ttl hash: fedcba9876543210fedcba9876543210\n"));
     EXPECT_EQ(serializeRecord(parseRecord<PartRecord>(text)), text);
-    for (const auto * wrong : {"", "0123456789abcdef0123456789abcde", "0123456789ABCDEF0123456789ABCDEF"})
+
+    /// Each one can be there without the other.
+    for (auto key : {&PartRecord::ttl_hash, &PartRecord::column_ttl_hash})
     {
-        part.ttl_hash = wrong;
-        expectInvalidRecord(part);
+        auto one = part;
+        one.*key = "0123456789abcdef0123456789abcdef";
+        const auto parsed = parseRecord<PartRecord>(serializeRecord(one));
+        EXPECT_EQ(parsed.ttl_hash, one.ttl_hash);
+        EXPECT_EQ(parsed.column_ttl_hash, one.column_ttl_hash);
+        for (const auto * wrong : {"", "0123456789abcdef0123456789abcde", "0123456789ABCDEF0123456789ABCDEF"})
+        {
+            one.*key = wrong;
+            expectInvalidRecord(one);
+        }
     }
 }
 

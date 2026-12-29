@@ -1,0 +1,27 @@
+BACKUP_CREATED
+-- the table is altered before the commit
+(METADATA_MISMATCH)
+altered	0	0	0
+RESTORED
+altered	10	45	2
+-- the table is altered after the comparison of the definitions
+BACKUP_CREATED
+(METADATA_MISMATCH)
+dropped	0	0	0
+RESTORED
+1	1
+-- the query is killed before the commit
+(QUERY_WAS_CANCELLED)
+killed	0	0	0
+RESTORED
+killed	10	45	2
+-- another replica restores the same backup
+RESTORED
+(CANNOT_RESTORE_TABLE)
+twice1	10	45	2
+-- another replica inserts
+(CANNOT_RESTORE_TABLE)
+inserted1	1	100	1
+-- the same, and it is allowed
+RESTORED
+allowed1	11	145	3

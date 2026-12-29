@@ -2080,6 +2080,7 @@ public:
     BackgroundSchedulePoolPtr getDistributedSchedulePool() const;
     BackgroundSchedulePoolPtr getIcebergSchedulePool() const;
     BackgroundSchedulePoolPtr getStreamingSchedulePool() const;
+    BackgroundSchedulePoolPtr getSharedMergeTreeSchedulePool() const;
 
 #if defined(OS_LINUX) || defined(OS_DARWIN)
     /// The one thread that watches the directories of all `FileLog` tables, created on the first call. Returns a
@@ -2095,6 +2096,7 @@ public:
     BackgroundSchedulePoolPtr getDistributedSchedulePoolIfExists() const;
     BackgroundSchedulePoolPtr getIcebergSchedulePoolIfExists() const;
     BackgroundSchedulePoolPtr getStreamingSchedulePoolIfExists() const;
+    BackgroundSchedulePoolPtr getSharedMergeTreeSchedulePoolIfExists() const;
 
     /// Has distributed_ddl configuration or not.
     bool hasDistributedDDL() const;

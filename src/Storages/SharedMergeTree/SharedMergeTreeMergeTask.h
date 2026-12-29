@@ -111,7 +111,7 @@ private:
     /// Takes the finished part from the merge. If it has no rows, there is no new part.
     void finishPart();
     /// The TTLs with which the bounds in the new part were calculated.
-    String getTTLHashOfNewPart() const;
+    DataTTLHashes getTTLHashesOfNewPart() const;
     /// A merge that has lost rows because of a mistake must not look like one that was allowed to remove them.
     void checkRows() const;
     void commit();

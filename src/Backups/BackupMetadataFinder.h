@@ -110,6 +110,8 @@ protected:
         StoragePtr storage;
         TableLockHolder table_lock;
         String metadata_path_in_backup;
+        /// Whether this server had the table before the RESTORE.
+        bool existed_before = false;
     };
 
     const RestoreSettings restore_settings;

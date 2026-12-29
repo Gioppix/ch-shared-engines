@@ -2417,7 +2417,7 @@ For `SharedMergeTree` only. How many seconds a `BACKUP` waits for mutations that
 reached all parts yet. A backup does not contain mutations, so without the wait the restored
 table would have rows that were deleted, or values from before an `UPDATE`. After that time
 the `BACKUP` fails with the name of the mutation. Mutations that only calculate indexes,
-projections, statistics or TTLs do not matter.
+projections or statistics do not matter.
 )", 0, \
         {"27.1", 10 * 60, 10 * 60, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_log_entries, 100000, R"(
