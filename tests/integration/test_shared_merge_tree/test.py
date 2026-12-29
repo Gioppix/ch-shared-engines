@@ -14,10 +14,13 @@ RETAINED = {
     "test_server_dies_during_restore": (2, 11),
     "test_backup_of_replicas_at_different_positions": (4, 19),
     "test_replicated_database": (5, 22),
-    "test_drop_replica_of_a_database": (10, 31),
-    "test_deletion_is_switched_off": (11, 33),
-    "test_sweep_deletes_only_what_nobody_can_own": (12, 35),
-    "test_objects_of_dropped_tables_are_deleted": (14, 15),
+    "test_size_limits_in_a_database_with_shards": (9, 34),
+    "test_drop_replica_of_a_database": (14, 43),
+    "test_deletion_is_switched_off": (15, 45),
+    "test_sweep_deletes_only_what_nobody_can_own": (16, 47),
+    "test_truncate_of_a_view_while_its_inner_table_restarts": (17, 50),
+    "test_partition_commands_of_a_view": (19, 63),
+    "test_objects_of_dropped_tables_are_deleted": (21, 22),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -206,14 +209,92 @@ def test_replicated_database():
     assert node1.query(members) == "1\n2\n"
     assert node2.query("SELECT k FROM r.t ORDER BY k") == "1\n2\n"
 
+    # The initiator checks the size of the table, also if its own name was removed, because the others rely on it.
+    drop_with_limit = "DROP TABLE r.t SETTINGS max_table_size_to_drop = 1"
+    assert "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT" in node1.query_and_get_error(drop_with_limit)
+    node2.stop_clickhouse(kill=True)
+    node1.query_with_retry("SYSTEM DROP REPLICA '2' FROM TABLE r.t", retry_count=60, sleep_time=1)
+    assert node1.query(members) == "1\n"
+    node2.start_clickhouse()
+    assert "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT" in node2.query_and_get_error(drop_with_limit)
+    assert node1.query("SELECT k FROM r.t ORDER BY k") == "1\n2\n"
+    node2.query("DROP DATABASE r SYNC")
+    node2.query(create_database)
+    node2.query("SYSTEM SYNC DATABASE REPLICA r")
+    assert node1.query(members) == "1\n2\n"
+
+    # node2 cannot read the table, so it does not know the size, but it must not refuse the entry: its database would stop there.
+    node2.query("SYSTEM ENABLE FAILPOINT smt_join_throw_before_request")
+    node2.query("SYSTEM RESTART REPLICA r.t")
     # Each replica drops its own table, and the last one the data. The statement does not wait for the end of this on node2.
     node1.query("DROP TABLE r.t SYNC")
+    node1.query("CREATE TABLE r.next (k UInt64) ENGINE = MergeTree ORDER BY k")
+    node2.query("SYSTEM SYNC DATABASE REPLICA r")
+    assert node2.query("SHOW TABLES FROM r") == "next\n"
+    node2.query("SYSTEM DISABLE FAILPOINT smt_join_throw_before_request")
     nodes = f"SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = '{uuid}'"
     node1.query_with_retry(nodes, retry_count=60, sleep_time=1, check_callback=lambda result: result == "0\n")
     assert node1.query(nodes) == "0\n"
 
     for node in (node1, node2):
         node.query("DROP DATABASE r SYNC")
+
+
+def test_size_limits_in_a_database_with_shards():
+    """The initiator knows only the size of its own shard, so another shard refuses to drop a big table by itself. Its database gives up
+    the entry after some attempts and goes on, although the table has another size at each of them."""
+    for node, shard in ((node1, "s1"), (node2, "s2")):
+        node.query(
+            f"CREATE DATABASE shards ENGINE = Replicated('/clickhouse/databases/shards', '{shard}', '1') "
+            "SETTINGS max_retries_before_automatic_recovery = 3"
+        )
+
+    def create(table):
+        node1.query(
+            f"CREATE TABLE shards.{table} (k UInt64, s String) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3', "
+            "cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        )
+        node1.query(f"INSERT INTO shards.{table} VALUES (0, '')")
+        node2.query(f"INSERT INTO shards.{table} SELECT number, randomString(1000) FROM numbers(1000)")
+
+    def count_attempts():
+        """Without the third equal error in a row, because the table can be gone right after it."""
+        return sum(int(node2.count_in_log(f"Unexpected error ({number} times in a row)")) for number in (1, 2))
+
+    def refuse(statement, next_table):
+        """node1 executes the statement and creates a table. node2 gets there without executing the statement."""
+        attempts = count_attempts()
+        settings = {"distributed_ddl_task_timeout": 0}
+        node1.query(f"{statement} SETTINGS max_table_size_to_drop = 100000", settings=settings)
+        node1.query(f"CREATE TABLE shards.{next_table} (k UInt64) ENGINE = MergeTree ORDER BY k", settings=settings)
+        end = time.monotonic() + 180
+        while node2.query(f"EXISTS TABLE shards.{next_table}") != "1\n":
+            assert time.monotonic() < end
+            # If the size was in the error, no two errors in a row would be equal, and the database would never give up.
+            if count_attempts() > attempts:
+                attempts += 1
+                node2.query("INSERT INTO shards.t SELECT number, randomString(1000) FROM numbers(100)")
+            time.sleep(0.1)
+
+    create("t")
+    refuse("TRUNCATE TABLE shards.t", "after_truncate")
+    assert node1.query("SELECT count() FROM shards.t") == "0\n"
+    assert node2.query("SELECT count() FROM shards.t") == "1200\n"
+
+    refuse("DROP TABLE shards.t SYNC", "after_drop")
+    assert node1.query("EXISTS TABLE shards.t") == "0\n"
+    assert node2.query("EXISTS TABLE shards.t") == "0\n"
+    kept = node2.query("SHOW TABLES FROM shards_broken_replicated_tables").strip()
+    assert node2.query(f"SELECT count() FROM shards_broken_replicated_tables.{kept}") == "1400\n"
+    node2.query(f"DROP TABLE shards_broken_replicated_tables.{kept} SYNC SETTINGS max_table_size_to_drop = 0")
+
+    create("t2")
+    node1.query("DROP TABLE shards.t2 SYNC SETTINGS max_table_size_to_drop = 0")
+    assert node2.query("EXISTS TABLE shards.t2") == "0\n"
+
+    node2.query("DROP DATABASE shards_broken_replicated_tables SYNC")
+    for node in (node1, node2):
+        node.query("DROP DATABASE shards SYNC")
 
 
 def test_drop_replica_of_a_database():
@@ -487,6 +568,102 @@ def test_sweep_deletes_only_what_nobody_can_own():
         node.query("DROP TABLE s SYNC")
 
 
+def execute_while_table_restarts(table, statement, content, expected, insert):
+    """node2 executes the statement while `SYSTEM RESTART REPLICA` has taken the table out of the catalog of node1. It inserts rows after the
+    statement, when the content is as expected. Then the table is back on node1."""
+
+    def wait_for(node, query, expected):
+        end = time.monotonic() + 60
+        while node.http_query(query) != expected:
+            assert time.monotonic() < end
+            time.sleep(0.05)
+
+    # The restart gives up after ten seconds, so there is no start of a client until its end.
+    failpoint = "FAILPOINT restart_replica_fail_after_detach"
+    node1.query(f"SYSTEM ENABLE {failpoint}")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        restart = pool.submit(node1.http_query, f"SYSTEM RESTART REPLICA `{table}`", method="POST")
+        wait_for(node1, f"SELECT count() FROM system.tables WHERE database = 'default' AND name = '{table}'", "0\n")
+        running = pool.submit(node2.http_query, statement, method="POST")
+        wait_for(node2, content, expected)
+        node2.http_query(insert, method="POST")
+        node1.http_query(f"SYSTEM DISABLE {failpoint}", method="POST")
+        restart.result()
+        running.result()
+
+
+def test_truncate_of_a_view_while_its_inner_table_restarts():
+    """One of the two servers executes a TRUNCATE with ON CLUSTER. `SYSTEM RESTART REPLICA` has taken the inner table out of the catalog of the
+    other one, which must not truncate it once more when the table is back."""
+    node1.query("CREATE TABLE source ON CLUSTER both (k UInt64) ENGINE = MergeTree ORDER BY k")
+    node1.query(
+        "CREATE MATERIALIZED VIEW v ON CLUSTER both ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') ORDER BY k "
+        "SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, "
+        "shared_merge_tree_disable_merges_and_mutations_assignment = 1 AS SELECT k FROM source"
+    )
+    inner = ".inner_id." + node1.query("SELECT uuid FROM system.tables WHERE database = 'default' AND name = 'v'").strip()
+    node2.query("INSERT INTO source VALUES (1)")
+    execute_while_table_restarts(
+        inner, "TRUNCATE TABLE v ON CLUSTER both", "SELECT count() FROM v", "0\n", "INSERT INTO source VALUES (2), (3)"
+    )
+    for node in (node1, node2):
+        node.query(f"SYSTEM SYNC REPLICA `{inner}`")
+        assert node.query("SELECT k FROM v ORDER BY k") == "2\n3\n"
+    for table in ("v", "source"):
+        node1.query(f"DROP TABLE {table} ON CLUSTER both SYNC")
+
+
+def test_partition_commands_of_a_view():
+    """A materialized view hands commands for partitions to its inner table, which both servers share. So only one of them may execute such a
+    statement with ON CLUSTER. The second one would add all rows once more, or take away what was inserted since."""
+    engine = "ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') PARTITION BY p ORDER BY k"
+    settings = (
+        "SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, "
+        "shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    )
+    node1.query("CREATE TABLE source ON CLUSTER both (p UInt8, k UInt64) ENGINE = Null")
+    node1.query(f"CREATE TABLE other ON CLUSTER both (p UInt8, k UInt64) {engine} {settings}")
+    node1.query(f"CREATE MATERIALIZED VIEW v ON CLUSTER both {engine} {settings} AS SELECT p, k FROM source")
+    node1.query("CREATE TABLE alias ON CLUSTER both ENGINE = Alias('default', 'v')")
+    inner = ".inner_id." + node1.query("SELECT uuid FROM system.tables WHERE database = 'default' AND name = 'v'").strip()
+    content = "SELECT p, groupArray(k) FROM (SELECT * FROM v ORDER BY ALL) GROUP BY p ORDER BY p"
+    node1.query("INSERT INTO other SELECT number, number FROM numbers(6)")
+
+    # Without any fault.
+    for partition in range(6):
+        node1.query(f"ALTER TABLE v ON CLUSTER both ATTACH PARTITION {partition} FROM other")
+    assert node1.query(content) == "0\t[0]\n1\t[1]\n2\t[2]\n3\t[3]\n4\t[4]\n5\t[5]\n"
+    part = node1.query(f"SELECT name FROM system.parts WHERE table = '{inner}' AND active AND partition = '5'").strip()
+    node1.query(f"ALTER TABLE v ON CLUSTER both DETACH PART '{part}'")
+
+    # One server is late. The queue executes one entry after the other, so the last one shows that all of them are done.
+    node2.stop_clickhouse()
+    for command in ("DROP PARTITION 0", "DETACH PARTITION 1", "REPLACE PARTITION 2 FROM other", "MOVE PARTITION 3 TO TABLE other"):
+        node1.query(f"ALTER TABLE v ON CLUSTER both {command}", settings={"distributed_ddl_task_timeout": 0})
+    assert node1.query_with_retry(content, retry_count=300, sleep_time=0.2, check_callback=lambda rows: rows == "2\t[2]\n4\t[4]\n")
+    assert node1.query(content) == "2\t[2]\n4\t[4]\n"
+    node1.query("INSERT INTO source SELECT number, 100 FROM numbers(4)")
+    node2.start_clickhouse()
+    node2.query("DROP TABLE IF EXISTS nothing ON CLUSTER both")
+    node2.query(f"SYSTEM SYNC REPLICA `{inner}`")
+    for node in (node1, node2):
+        assert node.query(content) == "0\t[100]\n1\t[100]\n2\t[2,100]\n3\t[100]\n4\t[4]\n"
+
+    # Through an alias of the view, while the inner table is not in the catalog of one server.
+    execute_while_table_restarts(
+        inner,
+        "ALTER TABLE alias ON CLUSTER both DROP PARTITION 4",
+        "SELECT count() FROM v WHERE p = 4",
+        "0\n",
+        "INSERT INTO source VALUES (4, 100)",
+    )
+    for node in (node1, node2):
+        node.query(f"SYSTEM SYNC REPLICA `{inner}`")
+        assert node.query(content) == "0\t[100]\n1\t[100]\n2\t[2,100]\n3\t[100]\n4\t[100]\n"
+    for table in ("alias", "v", "other", "source"):
+        node1.query(f"DROP TABLE {table} ON CLUSTER both SYNC")
+
+
 def test_objects_of_dropped_tables_are_deleted():
     """The server that drops the last replica is killed in the middle, and the one that goes on is killed before it deletes the first
     objects. Tables that the tests above have dropped go, too. The table `t` stays, the audit after the test reads all of it."""
@@ -516,7 +693,7 @@ def test_objects_of_dropped_tables_are_deleted():
     def wait_for_deletion(node, expected):
         """Until only these dropped tables have objects of parts."""
         incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
-        assert len(incarnations) == 13
+        assert len(incarnations) == 18
         end = time.monotonic() + timeout
         while True:
             objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)

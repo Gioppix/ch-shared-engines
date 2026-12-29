@@ -41,6 +41,7 @@ namespace SharedMergeTree
 struct DataLocation;
 struct Recovering;
 struct TableState;
+struct FoldedState;
 struct UncertainInsert;
 }
 
@@ -168,7 +169,8 @@ public:
     void onActionLockRemove(StorageActionBlockType action_type) override;
     /// Also waits until this replica has applied the entries of the statement, so that the next query of the database finds the new structure.
     void waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped) override;
-    ReplicatedQueryState getReplicatedQueryState(const ReplicatedDatabaseEntry & query) const override;
+    ReplicatedQueryState getReplicatedQueryState(const DistributedQueryEntry & query) const override;
+    void checkSeveralAlterCommandsArePossible(const ContextPtr & query_context) const override;
 
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;
@@ -422,6 +424,10 @@ private:
     /// For a statement of a `Replicated` database that has found nothing to do, maybe because an earlier one was not confirmed. The worker of
     /// the database waits before it reports the statement. Does nothing if there is no transaction, or if it was committed.
     void commitBeforeReport(const ZooKeeperMetadataTransactionPtr & transaction) const;
+    /// Before the first commit of a statement that one replica of each shard executes, see `SharedMergeTreeDatabaseEntry::begin`. Returns false if
+    /// the table contains it already, and then the statement is over. `DDLWorker` asks for that too, but there are ways around it, for example a
+    /// view whose inner table is just restarting.
+    bool beginStatement(const SharedMergeTreeSession::JoinedPtr & joined, const ContextPtr & query_context, const CheckCancelled & check_cancelled) const;
     /// After the commit of an `ALTER` or a mutation, when this replica has applied its entry. Returns when the object storage has it, and the
     /// database knows that the statement is executed. Returns false if nobody waits for the rest of the statement, see
     /// `SharedMergeTreeDatabaseEntry::finish`.
@@ -462,8 +468,10 @@ private:
     void takeSchemaOfLostTable(const SharedMergeTree::TableState & lost);
     /// See `SharedMergeTreeRestore::Callbacks`.
     VectorWithMemoryTracking<SharedMergeTree::PartRecord> copyUncertainInserts(
-        const SharedMergeTree::TableState & lost, const SharedMergeTree::Recovering & reservation, const String & epoch,
+        SharedMergeTree::FoldedState & folded, const SharedMergeTree::Recovering & reservation, const String & epoch,
         const CheckCancelled & check_cancelled);
+    /// For an insert that an earlier recovery has found.
+    void markIfRepeated(SharedMergeTree::PartRecord & record, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens) const;
     /// Returns nothing if there is nothing to offer, and says why in the log. The name in the record has no block number yet.
     std::optional<SharedMergeTree::PartRecord> copyUncertainInsert(
         const SharedMergeTree::DataLocation & source, const SharedMergeTree::UncertainInsert & insert, const SharedMergeTree::DataLocation & target,
@@ -574,6 +582,13 @@ private:
     std::unique_ptr<MergeTreeSettings> getDefaultSettings() const override;
     CursorPromotersMap buildPromoters() override;
 
+    /// The ones of `MergeTreeData` add up the open parts. Here not all parts are open, and right after the start none is.
+    void checkTableSizeBelowDropLimit(ContextPtr query_context) const override;
+    void checkPartitionCanBeDropped(const ASTPtr & partition, ContextPtr query_context) override;
+    void checkPartCanBeDropped(const String & part_name, ContextPtr query_context) override;
+    /// Throws if this replica has not read the parts of the table since it was loaded.
+    void checkHasReadParts() const;
+
     void dropPartsNoWaitNoThrow(const Strings & part_names) override;
     void dropPart(const String & part_name, bool detach, ContextPtr query_context) override;
     /// The patch parts that all live parts have applied. Once a patch is one of them, it stays so.
@@ -587,11 +602,18 @@ private:
     /// Both return false if they have to begin again with a new block number.
     bool tryDropPartition(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool detach, PartitionStatement & statement);
-    /// Throws if the detached part has missed a mutation that changed the structure of all others.
+    /// Throws if the detached part has missed a mutation that changed the structure of all others, or if it is from before a recovery that
+    /// has lost the `ALTER` with the structure of the part.
     void checkHasMutationsOfAlters(const SharedMergeTree::PartRecord & detached) const;
+    /// The `ALTER` that was repeated after a recovery can be another one than the lost one.
+    static void checkHasColumnsOfPart(const DataPartPtr & part, const StorageInMemoryMetadata & metadata);
+    /// Reads all of its rows, but only the columns of the sorting key.
+    void checkIsSorted(
+        const DataPartPtr & part, const String & detached_name, const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context) const;
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
-        const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement,
+        const ContextPtr & query_context);
     /// `IDataType::equals` is true for types that store the same values, also if functions give other results for them: `DateTime` with another
     /// time zone, or `Bool` and `UInt8`. So the names are compared, and of all stored columns: a key, an index, a projection, a TTL or the
     /// default of another column can read each of them.
@@ -673,8 +695,8 @@ private:
     /// The detached parts that a statement names, in the order of their blocks. Throws if one is named that does not exist.
     using DetachedRecords = VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>>;
     DetachedRecords selectDetachedParts(const ASTPtr & partition, bool part, bool part_like, const ContextPtr & query_context) const;
-    /// Removes the unconfirmed ones from the parts to attach. Throws if they were named, or if there are no others.
-    void checkUnconfirmedParts(DetachedRecords & records, bool is_part) const;
+    /// Removes the unconfirmed ones from the parts to attach. Throws if there are no others.
+    void leaveOutUnconfirmedParts(DetachedRecords & records) const;
     DetachedPartsInfo getDetachedParts() const override;
     void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr query_context) override;
     PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;

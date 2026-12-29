@@ -83,6 +83,8 @@ namespace DB
     ONCE(smt_commit_write_zk_fail_before_op) \
     ONCE(smt_restore_attach_retry) \
     REGULAR(ddl_worker_short_wait_for_durability) \
+    REGULAR(ddl_worker_does_not_ask_the_table) \
+    ONCE(ddl_worker_forgets_on_cluster_query) \
     PAUSEABLE_ONCE(smt_commit_tweaks_gate_open) \
     PAUSEABLE_ONCE(smt_commit_tweaks_gate_close) \
     PAUSEABLE_ONCE(smt_get_status_pause_before_keeper_read) \
@@ -102,6 +104,8 @@ namespace DB
     ONCE(smt_join_lose_reply) \
     REGULAR(smt_open_part_fail) \
     PAUSEABLE_ONCE(smt_open_part_pause) \
+    REGULAR(smt_load_new_part_fail) \
+    PAUSEABLE_ONCE(smt_load_new_part_pause) \
     REGULAR(smt_epoch_status_fail) \
     REGULAR(smt_explain_missing_object_fail) \
     PAUSEABLE_ONCE(smt_select_pause_before_read) \

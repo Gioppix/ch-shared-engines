@@ -18,4 +18,8 @@ Then repeat this ALTER
 (INCOMPATIBLE_COLUMNS)
 -- the table was dropped, not lost, after this replica had lost its name
 was dropped, so there is nothing to restore
+-- the insert after the lost ALTER waits until somebody has repeated the ALTER
+because an ALTER was lost
+because an ALTER was lost
 3	3	1
+4	4	4

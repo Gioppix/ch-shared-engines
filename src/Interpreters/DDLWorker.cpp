@@ -13,6 +13,7 @@
 #include <Interpreters/Cluster.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLWorker.h>
+#include <Interpreters/InterpreterDropQuery.h>
 #include <Interpreters/executeDDLQueryOnCluster.h>
 #include <Interpreters/getNamedCollectionsOfQuery.h>
 #include <Interpreters/DatabaseCatalog.h>
@@ -31,8 +32,10 @@
 #include <Storages/AlterCommands.h>
 #include <Storages/IStorage.h>
 #include <Storages/PartitionCommands.h>
+#include <Storages/StorageAlias.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageProxy.h>
+#include <Storages/StorageSharedMergeTree.h>
 
 #include <Poco/Timestamp.h>
 #include <Common/FailPoint.h>
@@ -99,6 +102,8 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char ddl_worker_does_not_ask_the_table[];
+    extern const char ddl_worker_forgets_on_cluster_query[];
     extern const char ddl_worker_short_wait_for_durability[];
 }
 
@@ -644,6 +649,10 @@ bool DDLWorker::tryExecuteQuery(DDLTaskBase & task, const ZooKeeperPtr & zookeep
             if (metadata_transaction)
                 metadata_transaction->setReporter({});
         });
+        /// Also if this server takes the table for one that is not replicated, for example because the inner table of a view is just away.
+        if (!metadata_transaction && task.query && canBeExecutedOnLeader(task.query))
+            query_context->setOnClusterEntry(
+                std::make_shared<const OnClusterEntry>(OnClusterEntry{zookeeper->getArgs().zookeeper_name, task.entry_path}));
 
         chassert(!query_context->getCurrentTransaction());
         if (query_context->getSettingsRef()[Setting::implicit_transaction])
@@ -847,7 +856,7 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
                     }
                 }
 
-                task.execute_on_single_replica = storage && taskShouldBeExecutedOnLeader(task.query, storage) && !task.is_circular_replicated;
+                task.execute_on_single_replica = storage && taskShouldBeExecutedOnLeader(task.query, storage, context) && !task.is_circular_replicated;
             }
 
             if (isAlreadyExecuted(task, *zookeeper))
@@ -912,6 +921,10 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
             std::lock_guard lock(failed_attempts_mutex);
             failed_attempts.erase(task.entry_name);
         }
+
+        /// As if the server died before it could say that the query is executed.
+        if (!dynamic_cast<DatabaseReplicatedTask *>(&task))
+            fiu_do_on(FailPoints::ddl_worker_forgets_on_cluster_query, { throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED); });
 
         /// We need to distinguish ZK errors occurred before and after query executing
         task.was_executed = true;
@@ -1042,10 +1055,47 @@ bool DDLWorker::canBeExecutedOnLeader(const ASTPtr & ast_ddl)
     return true;
 }
 
-bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage)
+/// Whether a materialized view hands the statement to its inner table. The other commands of an `ALTER` change the view itself on each server.
+static bool isHandedToInnerTable(const ASTPtr & ast_ddl)
+{
+    const auto * alter = ast_ddl->as<ASTAlterQuery>();
+    if (!alter)
+        return true;
+    return alter->command_list && std::ranges::all_of(alter->command_list->children, [](const ASTPtr & child)
+    {
+        const auto * command = child->as<ASTAlterCommand>();
+        return command->type != ASTAlterCommand::EXECUTE_COMMAND && !AlterCommand::parse(command);
+    });
+}
+
+/// Whether the statement reaches a `SharedMergeTree` through an alias or a materialized view. Then one server of the shard has to execute it: with
+/// each of them, an `ATTACH PARTITION ... FROM` would add all rows several times. `SYSTEM RESTART REPLICA` takes the table out of the catalog for
+/// some time, and this waits for it, like the statement.
+static bool isForSharedMergeTree(const ASTPtr & ast_ddl, const StoragePtr & storage, const ContextPtr & context)
+{
+    auto table = storage;
+    if (const auto alias = castStorage<StorageAlias>(table, DeferredTable::Load))
+    {
+        const auto [database, name] = alias->getTargetChain().back();
+        table = InterpreterDropQuery::tryGetOwnedTableToDrop(StorageID(database, name), context);
+        if (!table)
+            return false;
+    }
+    if (const auto view = castStorage<StorageMaterializedView>(table, DeferredTable::Load))
+    {
+        if (!view->hasInnerTable() || !isHandedToInnerTable(ast_ddl))
+            return false;
+        table = InterpreterDropQuery::tryGetOwnedTableToDrop(view->getTargetTableId(), context);
+    }
+    return table && castStorage<StorageSharedMergeTree>(table, DeferredTable::Load);
+}
+
+bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage, const ContextPtr & context)
 {
     if (!canBeExecutedOnLeader(ast_ddl))
         return false;
+    if (isForSharedMergeTree(ast_ddl, storage, context))
+        return true;
 
     /// A materialized view hands a `TRUNCATE` and the mutations of an `ALTER` to its inner table, so for a `TRUNCATE` and for an `ALTER`
     /// made of mutations only, the inner table's replication decides where it runs.
@@ -1153,16 +1203,28 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
             }
 
             /// The initial query is newer than all definitions.
-            const auto database_entry = task.is_initial_query ? std::nullopt : task.getDatabaseEntry(zookeeper);
-            const auto state = database_entry ? storage->getReplicatedQueryState(*database_entry) : ReplicatedQueryState::NotTracked;
-            if (state == ReplicatedQueryState::Unknown)
+            auto state = ReplicatedQueryState::NotTracked;
+            if (!is_replicated_database_task)
+                state = storage->getReplicatedQueryState(OnClusterEntry{zookeeper->getArgs().zookeeper_name, task.entry_path});
+            else if (!task.is_initial_query)
+                state = storage->getReplicatedQueryState(*task.getDatabaseEntry(zookeeper));
+            fiu_do_on(FailPoints::ddl_worker_does_not_ask_the_table, { state = ReplicatedQueryState::NotTracked; });
+            /// Without a `Replicated` database, the query itself fails with such an error, and that one is tried again.
+            if (state == ReplicatedQueryState::Unknown && is_replicated_database_task)
                 throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
                     "The table {} has no session with Keeper, so it is not known whether it contains the query already",
                     storage->getStorageID().getNameForLogs());
             if (state == ReplicatedQueryState::Contained)
             {
                 LOG_INFO(log, "Task {} is not executed, because the table {} contains it already. The table was created from a newer definition, or "
-                              "another shard with the same table was faster", task.entry_name, storage->getStorageID().getNameForLogs());
+                              "another server has executed it", task.entry_name, storage->getStorageID().getNameForLogs());
+                /// Whoever has executed it can have died before the change was safe. `processTask` waits only for a `Replicated` database.
+                if (!is_replicated_database_task)
+                    storage->waitForDurability(180'000, [this]
+                    {
+                        if (stop_flag)
+                            throw Exception(ErrorCodes::UNFINISHED, "The server is shutting down");
+                    });
                 task.execution_status = ExecutionStatus(0);
                 task.ops.push_back(create_shard_flag);
                 if (auto op = task.getOpToUpdateLogPointer())

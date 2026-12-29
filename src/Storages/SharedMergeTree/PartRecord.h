@@ -76,6 +76,8 @@ struct Unconfirmed
     String status;
     /// When its newest object was written.
     Int64 written = 0;
+    /// The metadata version with which the table was recovered, if the part has a newer one: it was written after an `ALTER` that was lost.
+    std::optional<Int32> recovered_version = {};
 };
 
 struct PartRecord : RemovedPart

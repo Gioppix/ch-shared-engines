@@ -197,7 +197,8 @@ void checkEntry(const LogEntry & entry)
     for (const auto & part : entry.detached)
         require(!part.unconfirmed, "unconfirmed part");
 
-    require(entry.tokens.empty() || type == "insert", "token");
+    /// With `attach` for an insert from before a recovery that nobody knew to be confirmed.
+    require(entry.tokens.empty() || type == "insert" || type == "attach", "token");
     for (const auto & token : entry.tokens)
         checkName(token);
     require(entry.void_ranges.empty() || type == "drop" || type == "detach" || type == "replace" || type == "move out", "void");

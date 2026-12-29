@@ -668,9 +668,15 @@ TEST(SharedMergeTreeRecoveryState, Parts)
     auto & attach = log.append("attach", epoch_a + "-c1");
     attach.removed = {Log::removed("all_2_2_0", epoch_a + "-c0")};
     attach.added.emplace_back(Log::makePart("all_6_6_0", epoch_a + "-c1"), std::nullopt);
+    /// As for an insert that an earlier recovery has found.
+    attach.tokens = {"all_1"};
     folded = log.fold();
     EXPECT_EQ(partNames(folded.state.parts), (Names{"all_0_1_1", "all_6_6_0"}));
     EXPECT_TRUE(folded.state.detached.empty());
+    ASSERT_EQ(folded.state.tokens.size(), 1);
+    EXPECT_EQ(folded.state.tokens.front().uid, epoch_a + "-c1");
+    EXPECT_EQ(folded.state.tokens.front().block, 6);
+    EXPECT_NO_THROW(parseRecord<TableState>(serializeRecord(withSegment(FoldedState(folded)))));
 }
 
 TEST(SharedMergeTreeRecoveryState, Tokens)

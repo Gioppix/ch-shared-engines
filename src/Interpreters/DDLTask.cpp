@@ -967,9 +967,16 @@ void ZooKeeperMetadataTransaction::markAsExecutedInTable(const String & table)
     if (executed_table_path == path)
         return;
     executed_table_path = std::move(path);
-    addOp(zkutil::makeCreateRequest(
-        zkutil::joinZooKeeperPath(task_path, "executed_tables"), "", zkutil::CreateMode::Persistent, /*ignore_if_exists=*/ true));
-    addOp(zkutil::makeCreateRequest(executed_table_path, "", zkutil::CreateMode::Persistent));
+    for (auto & op : makeExecutedTableRequests(task_path, table))
+        addOp(std::move(op));
+}
+
+Coordination::Requests ZooKeeperMetadataTransaction::makeExecutedTableRequests(const String & task_path, const String & table)
+{
+    return {
+        zkutil::makeCreateRequest(
+            zkutil::joinZooKeeperPath(task_path, "executed_tables"), "", zkutil::CreateMode::Persistent, /*ignore_if_exists=*/ true),
+        zkutil::makeCreateRequest(getExecutedTablePath(task_path, table), "", zkutil::CreateMode::Persistent)};
 }
 
 void ZooKeeperMetadataTransaction::moveOpsBeforeReportTo(Coordination::Requests & other_ops)

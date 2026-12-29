@@ -4561,6 +4561,63 @@ TEST_F(SharedMergeTreeRecoverableKeeperTest, TurnOnOnce)
     EXPECT_EQ(open().state, OpenState::Damaged);
 }
 
+/// An insert from before a recovery that nobody knew to be confirmed.
+TEST_F(SharedMergeTreeRecoverableKeeperTest, AttachCreatesTokens)
+{
+    const auto source = parseRecord<PartRecord>(zk->get(table.partsPath() + "/" + insertParts(1).front().name));
+    const auto add_detached = [&](UInt64 counter)
+    {
+        auto part = source;
+        part.uid = AttemptID{owner.epoch, 'c', counter}.toString();
+        part.deps.push_back({source.uid, marker.incarnation, source.own_blobs, source.own_bytes});
+        part.own_blobs = 0;
+        part.own_bytes = 0;
+        zk->create(table.detachedPath() + "/" + part.uid, serializeRecord(part), zkutil::CreateMode::Persistent);
+        return part;
+    };
+    const auto make_attach = [&](const PartRecord & detached, const auto & commit, UInt64 counter, const TokenHashes & hashes)
+    {
+        auto attach = entry("attach", 'c', counter);
+        attach.removed.push_back(detached);
+        auto & part = attach.added.emplace_back().part;
+        part = detached;
+        part.uid = attach.id;
+        part.name = fmt::format("all_{0}_{0}_0", commit.blockNumber());
+        attach.tokens = hashes;
+        return attach;
+    };
+
+    const auto first = add_detached(1);
+    const auto second = add_detached(2);
+    auto commit = table.allocateAttach(client, joined, "all");
+    const auto attach = make_attach(first, *commit, 3, {"all_x", "all_y"});
+    ASSERT_TRUE(std::holds_alternative<Committed>(commit->send(attach, pin(0))));
+    EXPECT_EQ(readToken("all_x").uid, attach.id);
+    EXPECT_EQ(readToken("all_y").block, commit->blockNumber());
+    EXPECT_EQ(readTokens({"all_x"}).tokens.at(0).state, TokenState::Duplicate);
+
+    /// Another attempt of the same insert.
+    auto other = table.allocateAttach(client, joined, "all");
+    const auto refused = other->send(make_attach(second, *other, 4, {"all_y"}), pin(0));
+    ASSERT_TRUE(std::holds_alternative<Refused>(refused));
+    EXPECT_EQ(std::get<Refused>(refused).reason, Refused::Reason::Token);
+    EXPECT_TRUE(zk->exists(table.detachedPath() + "/" + second.uid));
+
+    /// The rows of the first one were dropped.
+    voidBlocks({{0, commit->blockNumber()}});
+    const auto view = readTokens({"all_y"});
+    auto next = table.allocateAttach(client, joined, "all");
+    ASSERT_TRUE(std::holds_alternative<Committed>(next->send(make_attach(second, *next, 5, {"all_y"}), pin(0), {}, &view)));
+    EXPECT_EQ(readToken("all_y").block, next->blockNumber());
+    EXPECT_EQ(readToken("all_x").block, commit->blockNumber());
+
+    /// A server without the feature could not read such a token.
+    const SharedMergeTreeKeeper without_recovery(marker, registry, /*has_recovery_=*/ false);
+    const auto third = add_detached(6);
+    auto last = without_recovery.allocateAttach(client, joined, "all");
+    EXPECT_THROW(last->send(make_attach(third, *last, 7, {"all_z"}), pin(0)), Exception);
+}
+
 TEST_F(SharedMergeTreeRecoverableKeeperTest, NothingIsCommittedAfterReplacement)
 {
     auto expect_refused = [&](const SharedMergeTreeKeeper::CommitResult & result)
