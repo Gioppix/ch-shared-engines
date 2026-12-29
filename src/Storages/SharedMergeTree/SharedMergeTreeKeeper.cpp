@@ -2358,12 +2358,13 @@ SharedMergeTreeKeeper::Commit::Layout SharedMergeTreeKeeper::Commit::append(
     }
     /// The owners whose objects cannot be deleted before this commit. As long as a record that uses them is in the table, the cleaner
     /// does not look at them, and the reference is there as soon as it is gone. The codec compares the numbers of their objects.
-    UnorderedSetWithMemoryTracking<std::string_view> protected_owners;
+    /// Each with its incarnation: a recovered table also has parts with objects of the table before it.
+    UnorderedMapWithMemoryTracking<std::string_view, std::string_view> protected_owners;
     for (const auto & part : entry.removed)
     {
-        protected_owners.insert(part.uid);
+        protected_owners.emplace(part.uid, incarnation);
         for (const auto & dep : part.deps)
-            protected_owners.insert(dep.uid);
+            protected_owners.emplace(dep.uid, dep.incarnation);
     }
     layout.first_output = ops.size();
     auto add = [&](const PartRecord & part, const String & path)
@@ -2372,9 +2373,10 @@ SharedMergeTreeKeeper::Commit::Layout SharedMergeTreeKeeper::Commit::append(
         persistent(ops, path, serializeRecord(part));
         for (const auto & dep : part.deps)
         {
-            if (dep.incarnation != incarnation)
+            const auto it = protected_owners.find(dep.uid);
+            if (dep.incarnation != (it == protected_owners.end() ? incarnation : it->second))
                 throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "The part {} uses objects of another SharedMergeTree table", part.name);
-            if (!protected_owners.contains(dep.uid))
+            if (it == protected_owners.end())
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
                     "The part {} uses objects of {}, but this commit removes no part that has them", part.name, dep.uid);
             const auto references = joinZooKeeperPath(root, "refs", dep.uid);

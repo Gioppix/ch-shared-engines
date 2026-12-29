@@ -220,7 +220,8 @@ SharedMergeTreeKeeper::BuildResult SharedMergeTreeKeeper::buildRecoveredTree(
         Strings paths{recoveringPath()};
         size_t end = start;
         size_t bytes = 0;
-        while (end < tree.nodes.size() && paths.size() < zkutil::MULTI_BATCH_SIZE && bytes < max_bytes_in_multi)
+        while (end < tree.nodes.size()
+            && (tree.nodes[end].is_with_previous || (paths.size() < zkutil::MULTI_BATCH_SIZE && bytes < max_bytes_in_multi)))
         {
             const auto & node = tree.nodes[end++];
             paths.push_back(joinZooKeeperPath(tablePath(), node.path));
@@ -365,6 +366,9 @@ bool SharedMergeTreeKeeper::publishRecoveredTable(zkutil::ZooKeeper & keeper, co
         makeRemoveRequest(recoveringPath(), -1)};
     persistent(ops, markerPath(), serializeRecord(marker));
     persistent(ops, joinZooKeeperPath(marker.root, "tables", marker.incarnation), serializeRecord(registry));
+    /// If Keeper has lost only the nodes of the table, its root still says that the table is there.
+    if (const auto lost = joinZooKeeperPath(marker.root, "tables", reservation.record.source); keeper.exists(lost))
+        ops.push_back(makeRemoveRequest(lost, -1));
     Responses responses;
     const auto code = tryWrite(keeper, ops, responses);
     if (hasNoReservation(code, responses))

@@ -21,6 +21,12 @@ ROOT = "/root"
 INC = "a" * 32
 EPOCH = "b" * 32
 CREATOR = "c" * 32
+# A table that was recovered in another Keeper: its incarnation and its root, who has made its first state, and who has joined.
+NEXT = "e" * 32
+NEXT_ROOT = "1" * 32
+AUTHOR = "8" * 32
+WRITER = "9" * 32
+JOINED = "f" * 32
 CREATE = (
     f"type: create\nepoch: {CREATOR}\nid: {CREATOR}-f0\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\n"
     "metadata: schema\ncolumns: a UInt64\nmetadata version: 0\n"
@@ -216,7 +222,7 @@ class RecordTest(unittest.TestCase):
                 read_log(encode(CREATE.replace("created: 1", "created: " + value)), 0)
 
     def test_patch_kind(self):
-        for name, valid in (("p_1_1_0", "imc"), ("patch-a-p_1_1_0_2", "um")):
+        for name, valid in (("p_1_1_0", "imc"), ("patch-a-p_1_1_0_2", "umc")):
             for kind in "iumc":
                 uid = f"{EPOCH}-{kind}0"
                 data = encode(f"uid: {uid}\nname: {name}\nown blobs: 1\nown bytes: 4\n")
@@ -1071,6 +1077,15 @@ class AuditTest(unittest.TestCase):
             with self.subTest(text=text), patch.dict(self.nodes, {"/t/mutations": text}):
                 with self.assertRaisesRegex(ValueError, message):
                     self.audit()
+
+    def test_metadata_version_of_part(self):
+        """A part with a version above the one of the table, which is 2 here, would be read as if it had the next `ALTER`s already."""
+        for version, expected in (("2", ""), ("3", "metadata version 3 of /t/parts/p_1_1_1 above the one of the table, 2")):
+            part = PART.replace("metadata version: 0", f"metadata version: {version}")
+            nodes = {path: text.replace(PART, part) for path, text in self.nodes.items() if isinstance(text, str) and PART in text}
+            self.assertEqual(len(nodes), 2)
+            with self.subTest(version=version), patch.dict(self.nodes, nodes):
+                self.assertEqual(self.audit(), (int(bool(expected)), expected))
 
     def test_set_fields(self):
         for path, line in (
@@ -2801,6 +2816,225 @@ class AuditTest(unittest.TestCase):
         )
         return path
 
+    def recover(self):
+        """The Keeper of the table was lost, and the table was recovered as NEXT under another one, before anybody has written."""
+        self.turn_recovery_on()
+        self.put_delta(f"{CREATOR}-f0", {1: encode(self.nodes["/t/log/log-0000000001"])})
+        size = len(self.objects[BLOB])
+        clone = f"{WRITER}-c0"
+        part = self.nodes["/t/parts/p_1_1_1"].replace(f"uid: {UID}", f"uid: {clone}").replace("own blobs: 1", "own blobs: 0")
+        part = part.replace(f"own bytes: {size}", "own bytes: 0") + f"dep: {UID}\t{INC}\t1\t{size}\n"
+        name = f"first-0000000001-{0:020d}-{'6' * 32}"
+        schema = SCHEMA.decode().replace("\n", "\\n")
+        common = f"metadata: {schema}\ncolumns: a UInt64\nmetadata version: 0\ncreated: 5\nreplica: r9\n"
+        identity = IDENTITY.replace(INC, NEXT).replace(EPOCH, NEXT_ROOT)
+        lost, own = f"recovery/{INC}/", f"recovery/{NEXT}/"
+        self.objects |= {
+            f"{lost}generation-0000000001": encode("decision: closed\n"),
+            f"{lost}end": encode(f"decision: successor\nroot id: {NEXT_ROOT}\nsuccessor: {NEXT}\n"),
+            f"{lost}attempt-{NEXT}": encode(f"root id: {NEXT_ROOT}\n"),
+            f"recovery_cross/{EPOCH}/alive": b"",
+            f"recovery_cross/{NEXT_ROOT}/alive": b"",
+            f"recovery_index/{zlib.crc32(b'/t'):08x}/{NEXT}": encode("path: /t\nend\n"),
+            f"{own}table": encode(identity + "root: /root\nT: /t\ncreated: 5\n"),
+            f"{own}predecessors": encode(f"predecessor: {INC}\t{EPOCH}\t1\nend\n"),
+            f"{own}start-0000000001": encode(f"first: {name}\n"),
+            f"{own}segment-{name.removeprefix('first-')}-0": encode(f"part: {clone}\n{part}\nend\n"),
+            f"{own}{name}": encode(
+                f"incarnation: {NEXT}\ngeneration: 1\nposition: 0\nid: {AUTHOR}-f0\n{common}next: 0\ntoken window: 10000\n"
+                f"segments: 1\npartition: p\t2\npart: p_1_1_1\t{clone}\t0\ntoken: p_7\tp_1_1_1\t{UID}\t1\n"
+                f"epoch: {AUTHOR}\tclosed\t0\nepoch: {WRITER}\tclosed\t0\nend\n"
+            ),
+        }
+        member = self.nodes[f"/t/epochs/{EPOCH}"]
+        keep = "/t/format", "/t/columns", "/t/metadata", "/t/mutations", "/t/block_numbers/p", "/t/jobs/p", "/t/cleaning"
+        registry = self.nodes[f"/root/tables/{INC}"].replace(INC, NEXT).replace(EPOCH, NEXT_ROOT)
+        self.nodes = {path: self.nodes[path] for path in keep} | {
+            "/root/id": f"root id: {NEXT_ROOT}\n",
+            f"/root/tables/{NEXT}": registry,
+            f"/root/refs/{UID}": "",
+            f"/root/refs/{UID}/{clone}": f"T: /t\nincarnation: {NEXT}\nown blobs: 1\nown bytes: {size}\n",
+            f"/t/table-{NEXT}": identity + "root: /root\n",
+            "/t/recovery": f"generation: 1\nstate: on\nposition: 0\nid: {AUTHOR}-f0\n",
+            "/t/closed_epochs": "",
+            f"/t/closed_epochs/{AUTHOR}": "created: 5\n",
+            f"/t/closed_epochs/{WRITER}": "created: 5\n",
+            "/t/deduplication_hashes/p_7": f"name: p_1_1_1\nuid: {UID}\nblock: 1\n",
+            "/t/parts/p_1_1_1": part,
+            "/t/log/log-0000000000": (
+                f"type: recovered\nepoch: {AUTHOR}\nid: {AUTHOR}-f0\nresolved: 0\t0\t0\t0\n{common}first: {name}\n"
+            ),
+            "/t/members/r9": f"epoch: {JOINED}\nserver: {INC}\ntable uuid: {'d' * 32}\n",
+            f"/t/epochs/{JOINED}": member.replace("replica: r\n", "replica: r9\n"),
+            f"/t/epochs/{JOINED}/alive": b"",
+            f"/t/epochs/{JOINED}/position": "writes: 0\napplied: 0\nresolved: 0\t0\t0\t0\n",
+        }
+        return lost, own + name
+
+    def audit_recovered(self):
+        # The tokens are there before the table.
+        return self.audit(creation_ids={"/t/deduplication_hashes/p_7": 0})
+
+    def test_recovered_table(self):
+        lost, first = self.recover()
+        self.assertEqual(self.audit_recovered(), (0, ""))
+        self.assertNotIn("not compared", self.output.getvalue())
+        self.assertNotIn("sign of life", self.output.getvalue())
+        segment = first.replace("first-", "segment-") + "-0"
+        clone = f"{WRITER}-c0"
+
+        # Each object of the lost table that something still needs.
+        for key, message in (
+            (BLOB, f"{INC}/{UID} of a lost table has 0 of 1 blobs"),
+            (f"{lost}end", f"missing end of {INC}, which was recovered as {NEXT}"),
+            (f"{lost}generation-0000000001", f"{INC} was recovered, but its generation is not closed"),
+            (f"{lost}start-0000000001", f"missing start of the recovery of {INC}"),
+            (f"recovery_index/{zlib.crc32(b'/t'):08x}/{INC}", f"missing entry of {INC} in the index by path"),
+            (f"recovery_index/{zlib.crc32(b'/t'):08x}/{NEXT}", f"missing entry of {NEXT} in the index by path"),
+        ):
+            objects = {path: data for path, data in self.objects.items() if path != key}
+            with self.subTest(missing=key), patch.dict(self.objects, objects, clear=True):
+                self.assertIn(message, self.audit_recovered()[1])
+
+        for key, before, after, message in (
+            (f"{lost}end", f"successor: {NEXT}", f"successor: {EPOCH}", "says something else"),
+            (f"{lost}end", f"root id: {NEXT_ROOT}", f"root id: {EPOCH}", "says something else"),
+            (first, "created: 5", "created: 6", f"entry 0 of {NEXT} is not the one of"),
+            (first, "next: 0", "next: 1", f"other next in the first state of {NEXT}"),
+            (segment, "rows: 1", "rows: 2", f"p_1_1_1 was in parts of {INC}, but the first state of {NEXT} does not have it"),
+        ):
+            changed = self.objects[key].replace(before.encode(), after.encode())
+            self.assertNotEqual(changed, self.objects[key])
+            with self.subTest(key=key, after=after), patch.dict(self.objects, {key: changed}):
+                self.assertIn(message, self.audit_recovered()[1])
+
+        # The lost table had one more part, which the recovery has forgotten.
+        with patch.dict(self.objects):
+            uid = UID.replace("-i0", "-i1")
+            text = encode(
+                f"type: insert\nepoch: {EPOCH}\nid: {uid}\nresolved: 0\t0\t0\t0\nreplica: r\ncreated: 1\nadd: p_2_2_0\n"
+                + PART.replace(UID, uid).replace("p_1_1_1", "p_2_2_0").replace("/i0/", "/i1/")
+                + "\n"
+            )
+            self.put_delta(UID, {2: text})
+            self.assertIn(f"p_2_2_0 was in parts of {INC}, but the first state of {NEXT} does not have it", self.audit_recovered()[1])
+
+        # The token of an insert whose rows the lost table had deleted, and the one of a part that is in the first state.
+        token = f"name: p_0_0_0\nuid: {EPOCH}-i7\nblock: 0\n"
+        with patch.dict(self.nodes, {"/t/deduplication_hashes/p_8": token}):
+            tokens = {"/t/deduplication_hashes/p_7": 0, "/t/deduplication_hashes/p_8": 0}
+            known = self.objects[first].replace(b"epoch: ", f"token: p_8\tp_0_0_0\t{EPOCH}-i7\t0\nepoch: ".encode(), 1)
+            with patch.dict(self.objects, {first: known}):
+                self.assertEqual(self.audit(creation_ids=tokens), (0, ""))
+        nodes = {path: data for path, data in self.nodes.items() if path != "/t/parts/p_1_1_1"}
+        with patch.dict(self.nodes, nodes, clear=True):
+            self.assertIn("no part or void for token blocks [1] in /t/p", self.audit_recovered()[1])
+
+        # Only the nodes of the table were lost, so its root still has a reference of it.
+        with patch.dict(self.nodes, {f"/root/refs/{UID}/{EPOCH}-c9": f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"}):
+            self.assertEqual(self.audit_recovered(), (0, ""))
+            self.assertIn("pending reference", self.output.getvalue())
+        with patch.dict(self.nodes, {f"/root/refs/{UID}/{EPOCH}-c9": f"T: /t\nincarnation: {NEXT}\nown blobs: 1\nown bytes: 4\n"}):
+            self.assertIn("reference mismatch", self.audit_recovered()[1])
+
+        # Another recovery of the same table was slower. Nobody needs its objects.
+        other = "0" * 31 + "1"
+        with patch.dict(self.objects):
+            for key in (f"recovery/{NEXT}/table", f"recovery/{NEXT}/predecessors", first):
+                self.objects[key.replace(NEXT, other)] = self.objects[key].replace(NEXT.encode(), other.encode())
+            copy = f"00/{other}/{WRITER}/c1/0"
+            self.objects[copy] = self.objects[BLOB]
+            self.assertEqual(self.audit_recovered(), (0, ""))
+            self.assertIn(f"lost attempt {other}", self.output.getvalue())
+            self.assertIn(f"pending copy of a lost attempt {copy}", self.output.getvalue())
+            # A recovery writes nothing else.
+            insert = copy.replace("/c1/", "/i1/")
+            self.objects[insert] = self.objects[BLOB]
+            self.assertIn(f"orphan {insert}", self.audit_recovered()[1])
+        # Without the lost table as its predecessor, it is a table that nobody knows.
+        with patch.dict(self.objects):
+            for key in (f"recovery/{NEXT}/table", first):
+                self.objects[key.replace(NEXT, other)] = self.objects[key].replace(NEXT.encode(), other.encode())
+            self.assertIn(f"orphan {first.replace(NEXT, other)}", self.audit_recovered()[1])
+        with patch.dict(self.nodes, {f"/root/refs/{UID}/{clone}": f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"}):
+            self.assertIn("reference mismatch", self.audit_recovered()[1])
+
+    def test_unconfirmed_parts(self):
+        """An insert was newer than the state of the lost table."""
+        _, first = self.recover()
+        uid, copy = f"{WRITER}-c1", f"00/{NEXT}/{WRITER}/c1/0"
+        self.objects |= {copy: self.objects[BLOB], BLOB.replace("/i0/", "/i1/"): self.objects[BLOB]}
+        size = len(self.objects[BLOB])
+        part = self.nodes["/t/parts/p_1_1_1"].split("dep: ")[0].replace(f"{WRITER}-c0", uid).replace("p_1_1_1", "p_3_3_0")
+        part = part.replace("own blobs: 0", "own blobs: 1").replace("own bytes: 0", f"own bytes: {size}").replace(BLOB, copy)
+        part += "unconfirmed: open\t5\n"
+        self.nodes[f"/t/detached/{uid}"] = part
+        self.nodes["/t/block_numbers/p"] = self.nodes["/t/block_numbers/p"].replace("base: 3", "base: 4")
+        segment = first.replace("first-", "segment-") + "-0"
+
+        def add(text, name="p_3_3_0", kind="detached"):
+            row = f"part: {name}\t{uid}\t0\n" if kind == "part" else f"detached: {uid}\t{name}\t0\n"
+            return {
+                segment: self.objects[segment].replace(b"\nend\n", f"\npart: {uid}\n{text}\nend\n".encode()),
+                first: self.objects[first].replace(b"partition: p\t2", b"partition: p\t3").replace(b"token: ", row.encode() + b"token: "),
+            }
+
+        # Written after an `ALTER` that was lost.
+        newer = part.replace("metadata version: 0", "metadata version: 9")
+        self.assertNotEqual(newer, part)
+        with patch.dict(self.objects, add(newer)), patch.dict(self.nodes, {f"/t/detached/{uid}": newer}):
+            self.assertEqual(self.audit_recovered(), (0, ""))
+        with patch.dict(self.objects, add(part)):
+            self.assertEqual(self.audit_recovered(), (0, ""))
+            with patch.dict(self.objects):
+                del self.objects[copy]
+                self.assertIn(f"missing blob {NEXT}/{uid} index=0, found 0/1", self.audit_recovered()[1])
+            with patch.dict(self.nodes):
+                self.nodes["/t/parts/p_3_3_0"] = self.nodes.pop(f"/t/detached/{uid}")
+                with self.assertRaisesRegex(ValueError, "unconfirmed part /t/parts/p_3_3_0"):
+                    self.audit_recovered()
+
+            # Another server has recovered the table too, and was slower.
+            slower = "e" * 32
+            for epoch, kind, order, is_expected in (
+                (slower, "c", {"closed": 1, "published": 2}, True),
+                # A server that had joined the table has died while it detached a part.
+                (slower, "c", {"closed": 2, "published": 1}, False),
+                # No recovery writes such an object.
+                (slower, "i", {"closed": 1, "published": 2}, False),
+                # The one whose state counts has copied something that is not in this state.
+                (WRITER, "c", {"closed": 1, "published": 2}, False),
+            ):
+                left = f"00/{NEXT}/{epoch}/{kind}7/0"
+                closed = f"/t/closed_epochs/{epoch}"
+                ids = {"/t/deduplication_hashes/p_7": 0, closed: order["closed"], f"/t/table-{NEXT}": order["published"]}
+                with self.subTest(epoch=epoch, kind=kind, order=order), patch.dict(self.nodes, {closed: "created: 5\n"}):
+                    with patch.dict(self.objects, {left: self.objects[BLOB]}):
+                        status, found = self.audit(creation_ids=ids)
+                    self.assertEqual((status, f"orphan {left}" in found), (0, False) if is_expected else (1, True), found)
+                    self.assertEqual(f"pending copy of a slower recovery {left}" in self.output.getvalue(), is_expected)
+        old = part.replace("p_3_3_0", "p_1_1_0")
+        with patch.dict(self.objects, add(old, "p_1_1_0")), patch.dict(self.nodes, {f"/t/detached/{uid}": old}):
+            self.assertIn(f"unconfirmed p_1_1_0 is in detached of the first state of {NEXT}", self.audit_recovered()[1])
+        # Without the key, it is a part that the lost table did not have.
+        plain = part.replace("unconfirmed: open\t5\n", "")
+        with patch.dict(self.objects, add(plain)), patch.dict(self.nodes, {f"/t/detached/{uid}": plain}):
+            self.assertIn(f"p_3_3_0 is in detached of the first state of {NEXT}, but {INC} did not have it", self.audit_recovered()[1])
+
+        for status in ("closed", "duplicate"):
+            read_part(lines(encode(part.replace("unconfirmed: open", f"unconfirmed: {status}"))))
+        for before, after in (
+            ("unconfirmed: open", "unconfirmed: perhaps"),
+            ("p_3_3_0", "p_3_4_0"),
+            ("p_3_3_0", "p_3_3_1"),
+            ("-c1\n", "-m1\n"),
+            ("unconfirmed: ", f"dep: {UID}\t{INC}\t1\t4\nunconfirmed: "),
+        ):
+            changed = part.replace(before, after)
+            self.assertNotEqual(changed, part)
+            with self.subTest(after=after), self.assertRaises(ValueError):
+                read_part(lines(encode(changed)))
+
     def test_recovery_bases(self):
         texts = self.write_deltas()
         directory = f"recovery/{INC}/"
@@ -3173,7 +3407,13 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(), (0, ""))
         for path in (start, end):
             self.assertIn(f"permanent {path}", self.output.getvalue())
+        alive = f"recovery_cross/{EPOCH}/alive"
+        with patch.dict(self.objects, {alive: b""}):
+            self.assertEqual(self.audit(), (0, ""))
+            self.assertIn(f"sign of life {alive}", self.output.getvalue())
         for changes in (
+            {alive: b"x"},
+            {f"recovery_cross/{'9' * 32}/alive": b""},
             {start: None},
             {end: None},
             {end: encode(f"decision: successor\nroot id: {EPOCH}\nsuccessor: {'9' * 32}\n")},

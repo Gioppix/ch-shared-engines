@@ -965,6 +965,12 @@ public:
         auto [ranges, parts] = getPossiblySharedVisibleDataPartsRanges(local_context);
         return {std::move(ranges), std::move(parts), nullptr};
     }
+    /// The active parts for a table function that shows what is inside them, such as `mergeTreeIndex`. An engine that opens parts in the
+    /// background waits here for those that are missing.
+    virtual DataPartsVector getDataPartsVectorForIntrospection(DataPartsKinds kinds, ContextPtr /*local_context*/) const
+    {
+        return getDataPartsVectorForInternalUsage({DataPartState::Active}, kinds);
+    }
     /// Whereas if a unique lock is used, mutations could have happened, meaning shared part list *may* have been invalidated.
     DataPartsVector getVisibleDataPartsVectorUnlocked(ContextPtr local_context, const DataPartsLock & lock) const;
     DataPartsVector getVisibleDataPartsVector(const MergeTreeTransactionPtr & txn) const;

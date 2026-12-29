@@ -56,7 +56,6 @@ namespace ErrorCodes
     extern const int FAULT_INJECTED;
     extern const int KEEPER_EXCEPTION;
     extern const int LOGICAL_ERROR;
-    extern const int NOT_IMPLEMENTED;
     extern const int REPLICA_ALREADY_EXISTS;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TABLE_WAS_NOT_DROPPED;
@@ -157,13 +156,6 @@ String describeOtherMember(const SharedMergeTreeSession::Identity & identity, co
         "SYSTEM RESTORE REPLICA here. If it is not, all rows are there, and a new table with the same path and "
         "another replica name has them, too",
         identity.replica, identity.table_path, member.server, member.table_uuid);
-}
-
-String describeOtherTable(const String & table_path)
-{
-    return fmt::format(
-        "The table at {} was dropped, and another one was created at the same path. It does not have the rows of this one, so this replica does not join",
-        table_path);
 }
 
 LogEntry makeCloseEntry(const String & replica, const String & author, UInt64 fence, const String & closed)
@@ -475,8 +467,9 @@ void SharedMergeTreeSession::createOrJoin(
                         continue;
                     throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
                         "Cannot create a table at {}, because the object storage still has the data of the table {} with this path, and "
-                        "Keeper does not know it. Check the Keeper configuration. If Keeper was lost, this version cannot get the table back "
-                        "yet (SYSTEM RESTORE REPLICA), and a new table needs another path",
+                        "Keeper does not know it. Check the Keeper configuration. If Keeper was lost, use `SYSTEM RESTORE REPLICA`, after "
+                        "`ATTACH TABLE` with the statement in `system.shared_merge_tree_recoverable` if no server has the definition any more. "
+                        "A new table needs another path",
                         identity.table_path, lost->first);
                 }
                 createTable(*keeper, definition, unfinished);
@@ -500,14 +493,25 @@ void SharedMergeTreeSession::createOrJoin(
             case SharedMergeTreeKeeper::OpenState::Table:
                 break;
             case SharedMergeTreeKeeper::OpenState::Recovery:
-                throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The table at {} is being recovered, which this version does not support", identity.table_path);
+            {
+                /// The rest of an attempt that has lost belongs to nobody, and nobody else may know about it.
+                const auto reservation = SharedMergeTreeKeeper::readReservation(*keeper, identity.table_path, identity.root);
+                if (reservation && !reservation->is_abandoned)
+                    throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                        "The table {} is being recovered at {}. If that was interrupted, SYSTEM RESTORE REPLICA goes on with it, on any server that "
+                        "has the table. `system.shared_merge_tree_recoverable` has the query that attaches it",
+                        reservation->record.source, identity.table_path);
+                if (reservation)
+                    SharedMergeTreeKeeper::finishAbandoning(*keeper, identity.table_path, *reservation, check_cancelled);
+                continue;
+            }
             case SharedMergeTreeKeeper::OpenState::Foreign:
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "{}", describeForeignPath(*keeper, identity.table_path));
             case SharedMergeTreeKeeper::OpenState::Damaged:
                 std::rethrow_exception(opened.error);
         }
 
-        callbacks.check_table(opened, /*is_create=*/ true);
+        callbacks.check_table(opened, StructureCheck::Equal);
         if (opened.recovery.state == "starting")
         {
             /// Also if somebody else has created the table, whose server can be gone. What counts is what the next look finds.
@@ -864,6 +868,9 @@ std::optional<UInt64> SharedMergeTreeSession::join(
     callbacks.activate(result);
     is_held_loaded = true;
     last_joined_epoch = result->epoch;
+    last_recoverable_incarnation.reset();
+    if (result->table->hasRecovery())
+        last_recoverable_incarnation = result->table->getMarker().incarnation;
     /// The name never goes back to an earlier epoch.
     UnorderedSetWithMemoryTracking<String> only_this_epoch{epoch};
     own_epochs.swap(only_this_epoch);
@@ -1003,6 +1010,22 @@ bool SharedMergeTreeSession::isOtherTable(zkutil::ZooKeeper & keeper, const Shar
     return last_joined_epoch && table.getEpochStatus(keeper, *last_joined_epoch) == SharedMergeTreeKeeper::EpochStatus::OtherTable;
 }
 
+String SharedMergeTreeSession::describeOtherTable() const
+{
+    if (last_recoverable_incarnation)
+    {
+        const auto end = callbacks.get_recovery_objects(*last_recoverable_incarnation).tryRead<IncarnationEnd>(incarnation_end_name);
+        if (end && end->successor)
+            return fmt::format(
+                "The table {} at {} was lost and recovered as {}, but this server still has the state of the lost one. Restart the server, or use "
+                "DETACH TABLE and ATTACH TABLE. Then SYSTEM RESTORE REPLICA joins the recovered table",
+                *last_recoverable_incarnation, identity.table_path, *end->successor);
+    }
+    return fmt::format(
+        "The table at {} was dropped, and another one was created at the same path. It does not have the rows of this one, so this replica does not join",
+        identity.table_path);
+}
+
 SharedMergeTreeSession::RestoreMethod SharedMergeTreeSession::chooseRestoreMethod(zkutil::ZooKeeper & keeper, const OpenResult & opened) const
 {
     switch (opened.state)
@@ -1012,6 +1035,18 @@ SharedMergeTreeSession::RestoreMethod SharedMergeTreeSession::chooseRestoreMetho
         case SharedMergeTreeKeeper::OpenState::Missing:
         case SharedMergeTreeKeeper::OpenState::Empty:
         case SharedMergeTreeKeeper::OpenState::Recovery:
+            /// Otherwise it would recover the table and then not join it.
+            if (last_recoverable_incarnation)
+            {
+                const auto end = callbacks.get_recovery_objects(*last_recoverable_incarnation).tryRead<IncarnationEnd>(incarnation_end_name);
+                if (end && !end->successor)
+                    throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                        "The table {} at {} was dropped, so there is nothing to restore. Use DROP TABLE here, too",
+                        *last_recoverable_incarnation, identity.table_path);
+                throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                    "Keeper has lost the table {} at {}, but this server still has the state from before. Nothing was recovered. Restart the server, "
+                    "or use DETACH TABLE and ATTACH TABLE. Then repeat SYSTEM RESTORE REPLICA", *last_recoverable_incarnation, identity.table_path);
+            }
             return RestoreMethod::Recover;
         case SharedMergeTreeKeeper::OpenState::Dropping:
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table at {} is being dropped, so no replica can join it", identity.table_path);
@@ -1022,7 +1057,7 @@ SharedMergeTreeSession::RestoreMethod SharedMergeTreeSession::chooseRestoreMetho
     }
 
     if (isOtherTable(keeper, *opened.table))
-        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "{}", describeOtherTable(identity.table_path));
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "{}", describeOtherTable());
     if (!opened.member)
         return RestoreMethod::JoinAgain;
     if (!belongsTo(*opened.member, identity))
@@ -1041,8 +1076,8 @@ bool SharedMergeTreeSession::canJoinAgain(zkutil::ZooKeeper & keeper, const Rest
         const auto opened = open(keeper);
         /// The name was missing when this statement tried to join, and is there again with an epoch of this process. So the join has
         /// succeeded, only its reply was lost. The statement goes on with it.
-        if (request->table && opened.state == SharedMergeTreeKeeper::OpenState::Table && opened.member
-            && opened.table->getMarker().incarnation == request->table->incarnation && belongsTo(*opened.member, identity)
+        if (request->result.table && opened.state == SharedMergeTreeKeeper::OpenState::Table && opened.member
+            && opened.table->getMarker().incarnation == request->result.table->incarnation && belongsTo(*opened.member, identity)
             && own_epochs.contains(opened.member->epoch))
             return true;
         switch (chooseRestoreMethod(keeper, opened))
@@ -1051,8 +1086,9 @@ bool SharedMergeTreeSession::canJoinAgain(zkutil::ZooKeeper & keeper, const Rest
                 callbacks.check_database_replica();
                 return true;
             case RestoreMethod::Recover:
-                throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-                    "There is no table at {} in Keeper. To recover it from the object storage is not supported yet", identity.table_path);
+                request->result.needs_recovery = true;
+                answerRestore(request, nullptr);
+                return false;
         }
     }
     catch (const Coordination::Exception &)
@@ -1081,7 +1117,7 @@ void SharedMergeTreeSession::answerRestore(const RestoreRequestPtr & request, st
     restore_answered.notify_all();
 }
 
-std::optional<SharedMergeTreeSession::RestoredTable> SharedMergeTreeSession::restore(const std::function<void()> & check_cancelled)
+SharedMergeTreeSession::RestoreResult SharedMergeTreeSession::restore(const std::function<void()> & check_cancelled)
 {
     const auto request = std::make_shared<RestoreRequest>();
     {
@@ -1117,7 +1153,7 @@ std::optional<SharedMergeTreeSession::RestoredTable> SharedMergeTreeSession::res
     }
     if (request->error)
         std::rethrow_exception(request->error);
-    return request->table;
+    return request->result;
 }
 
 std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(const zkutil::ZooKeeperPtr & keeper, const RestoreRequestPtr & restore_for)
@@ -1130,11 +1166,13 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
         case SharedMergeTreeKeeper::OpenState::Missing:
         case SharedMergeTreeKeeper::OpenState::Empty:
             return Obstacle{fmt::format(
-                "There is no table at {} in Keeper. Nothing is created there, because Keeper can have lost its data", identity.table_path)};
+                "There is no table at {} in Keeper. Nothing is created there, because Keeper can have lost its data. Then SYSTEM RESTORE REPLICA "
+                "recovers the table, if it was created with recovery", identity.table_path)};
         case SharedMergeTreeKeeper::OpenState::Dropping:
             return Obstacle{fmt::format("The table at {} is being dropped. DROP TABLE finishes this", identity.table_path)};
         case SharedMergeTreeKeeper::OpenState::Recovery:
-            return Obstacle{fmt::format("The table at {} is being recovered, which this version does not support", identity.table_path)};
+            return Obstacle{fmt::format(
+                "The table at {} is being recovered from the object storage. If that was interrupted, SYSTEM RESTORE REPLICA goes on with it", identity.table_path)};
         case SharedMergeTreeKeeper::OpenState::Foreign:
             return Obstacle{describeForeignPath(*keeper, identity.table_path)};
         case SharedMergeTreeKeeper::OpenState::Damaged:
@@ -1150,19 +1188,19 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
     if (!opened.member)
     {
         if (isOtherTable(*keeper, *opened.table))
-            return Obstacle{describeOtherTable(identity.table_path)};
+            return Obstacle{describeOtherTable()};
         if (!restore_for)
             return Obstacle{fmt::format(
                 "The name {} was removed from the table at {}. To join again with this name, use SYSTEM RESTORE REPLICA. No data is copied",
                 identity.replica, identity.table_path)};
         /// The same as `CREATE` does when it finds the table without this name: after a restart nobody knows which table it was, but the
         /// definition has to fit. If the table was altered since it was created, the replica can have missed that.
-        callbacks.check_table(opened, /*is_create=*/ opened.metadata_version == 0);
+        callbacks.check_table(opened, opened.metadata_version == 0 ? StructureCheck::EqualUnlessRecovered : StructureCheck::Immutable);
         if (auto problem = findRecoveryProblem(*keeper, *opened.table, opened.marker_czxid))
             return problem;
         Coordination::Stat marker;
         keeper->get(opened.table->markerPath(), &marker);
-        restore_for->table = RestoredTable{opened.table->getMarker().incarnation, marker.ctime};
+        restore_for->result.table = RestoredTable{opened.table->getMarker().incarnation, marker.ctime};
         if (const auto pause_ms = join(keeper, std::move(opened), JoinMode::Create, {}))
             return describePause(*pause_ms);
         return {};
@@ -1206,7 +1244,7 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
                 .ends_by_itself = true};
     }
 
-    callbacks.check_table(opened, /*is_create=*/ false);
+    callbacks.check_table(opened, StructureCheck::Immutable);
     /// Before anything is written: if Keeper has lost entries, a closed epoch would hide which inserts are missing.
     bool is_replaced = false;
     auto problem = findRecoveryProblem(*keeper, *opened.table, opened.marker_czxid, &is_replaced);

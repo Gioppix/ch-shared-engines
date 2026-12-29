@@ -133,6 +133,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_block_numbers) \
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_commit) \
     PAUSEABLE_ONCE(smt_move_partition_pause_after_copy) \
+    PAUSEABLE_ONCE(smt_move_partition_pause_before_last_look) \
     PAUSEABLE_ONCE(smt_move_partition_pause_before_commit) \
     REGULAR(smt_drop_partition_in_small_chunks) \
     PAUSEABLE_ONCE(smt_backup_pause_before_open) \
@@ -624,6 +625,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_merge_commit_pause_after_state_swap) \
     PAUSEABLE(smt_apply_log_pause_before_entry) \
     PAUSEABLE_ONCE(smt_merge_pause_before_commit) \
+    REGULAR(smt_too_high_metadata_version) \
     PAUSEABLE_ONCE(smt_alter_pause_before_commit) \
     PAUSEABLE_ONCE(smt_mutation_pause_before_commit) \
     REGULAR(smt_forget_done_mutations_early) \

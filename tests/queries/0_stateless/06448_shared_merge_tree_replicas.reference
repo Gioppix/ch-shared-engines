@@ -16,7 +16,7 @@ r2	0
 r1	0	2	2	
 r2	0	2	2	
 -- the table was dropped while a replica was detached
-r2	1	0	0	There is no table at /clickhouse/tables/default/t in Keeper. Nothing is created there, because Keeper can have lost its data
+r2	1	0	0	There is no table at /clickhouse/tables/default/t in Keeper. Nothing is created there, because Keeper can have lost its data. Then SYSTEM RESTORE REPLICA recovers the table, if it was created with recovery
 -- another table at the same path
 r1	0	0
 r2	1	1

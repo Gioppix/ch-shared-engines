@@ -2,6 +2,7 @@
 
 #include <Core/BackgroundSchedulePool.h>
 #include <Interpreters/Context.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
@@ -11,12 +12,12 @@
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
 #include <Common/Stopwatch.h>
+#include <Common/ThreadGroupSwitcher.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
-#include <Common/setThreadName.h>
 #include <Common/thread_local_rng.h>
 
 #include <algorithm>
@@ -127,12 +128,21 @@ size_t getRetryDelay(size_t failures)
 SharedMergeTreePartsUpdater::SharedMergeTreePartsUpdater(StorageSharedMergeTree & storage_, const StorageID & table_id, ContextPtr context_)
     : storage(storage_)
     , log(getLogger(table_id.getNameForLogs() + " (SharedMergeTreePartsUpdater)"))
+    , opening_group(ThreadGroup::createWithoutQueryContext(context_->getGlobalContext()))
     , opening_pool(
         CurrentMetrics::MergeTreePartsLoaderThreads,
         CurrentMetrics::MergeTreePartsLoaderThreadsActive,
         CurrentMetrics::MergeTreePartsLoaderThreadsScheduled,
         max_opening_threads, /*max_free_threads=*/ 0, /*queue_size=*/ 0)
 {
+    opening_group->setQueryCancellationPredicates(
+        [this] { return opening_stopped.load(); },
+        [this]
+        {
+            if (opening_stopped)
+                throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table is shut down, so its parts are not opened any more");
+        });
+
     /// Tasks of the common pool wait for what these do, so they need threads that nobody else can take.
     auto own_pool = context_->getSharedMergeTreeSchedulePool();
     auto pool = context_->getSchedulePool();
@@ -199,6 +209,49 @@ SharedMergeTreePartsUpdater::TrackedPartPtr SharedMergeTreePartsUpdater::track(c
     res->info = MergeTreePartInfo::fromPartName(record.name, storage.format_version);
     res->record = std::make_shared<const PartRecord>(record);
     return res;
+}
+
+void SharedMergeTreePartsUpdater::repairMetadataVersion(
+    std::shared_ptr<const PartRecord> & record, bool is_detached, Int32 table_version, const SharedMergeTreeMutations & known_mutations) const
+{
+    if (record->metadata_version <= table_version)
+        return;
+    /// An insert from before a recovery can have the structure of an `ALTER` that was lost with Keeper. Then its version is right.
+    if (record->unconfirmed)
+        return;
+
+    /// Only mutations have given such a version to a part: first one that had nothing to do in it, and later ones have kept it. A merge writes
+    /// the right one. So the number of the last mutation tells what the part has. It has each `ALTER` with a mutation up to this number, because
+    /// no command is ever skipped because of the version: it only decides how a part is read, and if a renamed column would be lost, the mutation
+    /// fails. And it has none with a higher number, because such an `ALTER` is not committed before all earlier mutations are done. An `ALTER` is
+    /// not forgotten as long as a part does not have its mutation, except by `KILL MUTATION`. A part that was attached has a new number, but
+    /// `ATTACH` has always refused a version above the one of the table.
+    Int32 version = table_version;
+    const Int32 altered = known_mutations.getAltered();
+    bool has_last_alter = !altered;
+    const auto info = MergeTreePartInfo::fromPartName(record->name, storage.format_version);
+    if (const auto in_partition = known_mutations.getByPartition().find(info.getPartitionId());
+        in_partition != known_mutations.getByPartition().end())
+        for (const auto & [number, entry] : in_partition->second)
+        {
+            if (!entry->isAlterMutation())
+                continue;
+            if (number > info.getDataVersion())
+                version = std::min(version, entry->alter_version - 1);
+            else if (entry->alter_version == altered)
+                has_last_alter = true;
+        }
+    /// Nothing keeps a mutation for a detached part. If the last one of an `ALTER` is not known any more, the part may have been detached before
+    /// it. Then it must not be attached, see `checkHasMutationsOfAlters`.
+    if (is_detached && !has_last_alter)
+        version = std::min(version, altered - 1);
+
+    LOG_WARNING(log, "The {}part {} ({}) has the metadata version {}, but the table has only {}. An earlier version of the server has taken it from "
+        "another table. The part is used with the version {}",
+        is_detached ? "detached " : "", record->name, record->uid, record->metadata_version, table_version, version);
+    auto repaired = std::make_shared<PartRecord>(*record);
+    repaired->metadata_version = version;
+    record = std::move(repaired);
 }
 
 SharedMergeTreeMutations::EntryPtr SharedMergeTreePartsUpdater::parseMutation(const Mutation & mutation) const
@@ -474,6 +527,11 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
 
     /// If this server cannot read the structure, the table stays readonly with this reason.
     storage.checkSchema(state.schema);
+
+    for (const auto & [_, part] : state.parts)
+        repairMetadataVersion(part->record, /*is_detached=*/ false, state.schema.version, state.mutations);
+    for (auto & [_, record] : state.detached)
+        repairMetadataVersion(record, /*is_detached=*/ true, state.schema.version, state.mutations);
 
     std::lock_guard apply_lock(apply_mutex);
     loaded = std::move(state);
@@ -850,11 +908,16 @@ void SharedMergeTreePartsUpdater::applyLog()
 void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
 {
     TrackedParts added;
+    /// All earlier entries are applied, so this is the structure from the time of the entry.
+    const auto metadata_snapshot = storage.getInMemoryMetadataPtr(storage.getContext(), /*bypass_metadata_cache=*/ true);
+    const auto table_version = metadata_snapshot->getMetadataVersion();
     for (auto & record : entry.added)
     {
         auto part = track(record.part);
+        repairMetadataVersion(part->record, /*is_detached=*/ false, table_version, *getMutations());
         part->small_files = std::move(record.small_files);
         part->small_files_entry = number;
+        part->should_load = entry.type == "insert" && storage.new_parts_loader->shouldLoad(record.part);
         const auto info = part->info;
         added.emplace(info, std::move(part));
     }
@@ -862,7 +925,9 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
     VectorWithMemoryTracking<TrackedPartPtr> removed;
     DetachedChange detached;
     for (const auto & record : entry.detached)
-        detached.added.emplace(record.uid, std::make_shared<const PartRecord>(record));
+        repairMetadataVersion(
+            detached.added.emplace(record.uid, std::make_shared<const PartRecord>(record)).first->second, /*is_detached=*/ true, table_version,
+            *getMutations());
     {
         auto lock = storage.readLockParts();
         for (const auto & record : entry.removed)
@@ -886,6 +951,20 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
         for (const auto & [uid, record] : detached.added)
             if (detached_parts.contains(uid))
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} detaches the part {} ({}) again", number, record->name, uid);
+    }
+
+    if (entry.type == "merge")
+    {
+        std::lock_guard opening_lock(opening_mutex);
+        for (const auto & part : removed)
+        {
+            /// The storage forgets only parts that it knows, so those that are open.
+            if (!part->should_load || !part->part)
+                continue;
+            const auto archive = std::ranges::find(part->record->blobs, DataPartStorageOnDiskPacked::DATA_FILE_NAME, &Blob::path);
+            storage.new_parts_loader->onMerged(
+                StorageSharedMergeTree::getPartDirectory(part->record->name, part->record->uid), storage.getObjectPath(archive->key));
+        }
     }
 
     std::shared_ptr<SharedMergeTreeMutations> new_mutations;
@@ -1065,12 +1144,21 @@ void SharedMergeTreePartsUpdater::scheduleAllOpenings()
 
 void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
 {
-    setThreadName(ThreadName::MERGETREE_LOAD_ACTIVE_PARTS);
+    ThreadGroupSwitcher switcher(opening_group, ThreadName::MERGETREE_LOAD_ACTIVE_PARTS);
     FailPointInjection::pauseFailPoint(FailPoints::smt_open_part_pause);
+
+    /// `stop` waits for all jobs, also for those that were still in the queue. If the object storage hangs, each of them would take minutes.
+    if (opening_stopped)
+    {
+        std::lock_guard opening_lock(opening_mutex);
+        part->is_opening = false;
+        return;
+    }
 
     MergeTreeData::MutableDataPartPtr opened;
     std::exception_ptr error;
     bool is_added = false;
+    bool should_schedule_loading = false;
     try
     {
         /// This is only a copy, so the part does not need it. But it can come from a defect of the writer.
@@ -1080,7 +1168,10 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
                 part->record->name, part->record->uid, part->small_files_entry);
             part->small_files.reset();
         }
-        opened = storage.openPart(*part->record, part->small_files);
+        /// Without the small files, a request is needed now, so it can be the one for the whole archive.
+        const bool load_archive = part->should_load && !part->small_files;
+        opened = storage.openPart(*part->record, part->small_files, load_archive);
+        should_schedule_loading = part->should_load && !load_archive;
         chassert(opened->getNameForCacheKey() == StorageSharedMergeTree::getPartDirectory(part->record->name, part->record->uid));
         part->small_files.reset();
 
@@ -1125,6 +1216,8 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
 
     if (opened && !is_added)
         storage.forgetPart(std::move(opened));
+    else if (opened && should_schedule_loading)
+        storage.new_parts_loader->schedule(opened);
 
     if (error)
     {

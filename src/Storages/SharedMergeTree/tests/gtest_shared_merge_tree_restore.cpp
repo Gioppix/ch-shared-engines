@@ -1,15 +1,31 @@
+#include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
+#include <IO/SharedThreadPools.h>
 #include <Storages/SharedMergeTree/PartRecord.h>
 #include <Storages/SharedMergeTree/RecoveredTree.h>
+#include <Storages/SharedMergeTree/RecoveryIndex.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRestore.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeSignOfLife.h>
 #include <Common/Exception.h>
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/filesystemHelpers.h>
+#include <Common/logger_useful.h>
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <filesystem>
 #include <future>
 #include <set>
 
+
+namespace DB::ErrorCodes
+{
+    extern const int BAD_ARGUMENTS;
+    extern const int NOT_IMPLEMENTED;
+    extern const int TABLE_IS_READ_ONLY;
+}
 
 namespace DB::SharedMergeTree
 {
@@ -122,7 +138,7 @@ protected:
         auto reservation = read(path).value();
         auto epoch = table->registerRecoveryEpoch(*zk, reservation, 7).value();
         const RecoveryWriter writer{.epoch = epoch, .author = String(32, 'e'), .created = 1234, .replica = "r9"};
-        const auto state = makeRecoveredState(lost(parts), reservation.record, writer);
+        const auto state = makeRecoveredState(lost(parts), reservation.record, writer, {});
         const StateName first{.is_first = true, .generation = 1, .position = 0, .id = String(32, 'd')};
         auto tree = makeRecoveredTree(reservation.record, path, first, state);
         return {std::move(table), std::move(reservation), std::move(epoch), std::move(tree)};
@@ -646,6 +662,474 @@ TEST_F(SharedMergeTreeRestoreTest, NoAnswerToTheReservation)
     /// Now somebody else can take the path.
     EXPECT_NE(keeper->deliver().error, Coordination::Error::ZOK);
     EXPECT_FALSE(zk->exists("/other"));
+}
+
+TEST_F(SharedMergeTreeRestoreTest, SignOfLife)
+{
+    struct Server
+    {
+        SharedMergeTreeSignOfLife::Turn turn{"/smt", "place"};
+        size_t writes = 0;
+        bool fails = false;
+    };
+    Server a;
+    Server b;
+    auto look = [&](Server & server)
+    {
+        server.turn.look(*zk, [&]
+        {
+            if (server.fails)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "No object storage");
+            ++server.writes;
+        });
+    };
+
+    /// A server that has just started does not wait. Nobody else can know that the tables are in use again.
+    look(a);
+    EXPECT_EQ(a.writes, 1);
+    look(b);
+    EXPECT_EQ(b.writes, 1);
+    a.writes = 0;
+    b.writes = 0;
+
+    /// One of them writes in each period.
+    for (size_t period = 0; period < 10; ++period)
+    {
+        look(a);
+        look(b);
+    }
+    EXPECT_GE(a.writes + b.writes, 7);
+    EXPECT_TRUE(a.writes == 0 || b.writes == 0);
+    auto & writer = a.writes ? a : b;
+    auto & another = a.writes ? b : a;
+
+    /// It stops.
+    for (size_t period = 0; period < 2; ++period)
+        look(another);
+    EXPECT_GE(another.writes, 1);
+
+    /// It can still write to Keeper, but not to the object storage.
+    another.fails = true;
+    const auto before = writer.writes;
+    for (size_t period = 0; period < 5; ++period)
+    {
+        try
+        {
+            look(another);
+        }
+        catch (const Exception &) // Ok: the task logs it
+        {
+        }
+        look(writer);
+    }
+    EXPECT_GE(writer.writes, before + 3);
+}
+
+/// Keeper loses everything while the servers run.
+TEST_F(SharedMergeTreeRestoreTest, SignOfLifeWithoutRoot)
+{
+    size_t writes = 0;
+    SharedMergeTreeSignOfLife::Turn turn{"/smt", "place"};
+    turn.look(*zk, [&] { ++writes; });
+    EXPECT_EQ(writes, 1);
+
+    zk = makeKeeper();
+    for (size_t period = 0; period < 3; ++period)
+        turn.look(*zk, [&] { ++writes; });
+    EXPECT_EQ(writes, 1);
+    EXPECT_FALSE(zk->exists("/smt"));
+
+    /// The first table makes the root.
+    SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", root_id);
+    turn.look(*zk, [&] { ++writes; });
+    EXPECT_EQ(writes, 2);
+    EXPECT_TRUE(zk->exists("/smt/alive/place"));
+}
+
+/// The whole statement. The lost table was in another Keeper, and only the object storage still has it.
+class SharedMergeTreeRestoreStatementTest : public SharedMergeTreeRestoreTest
+{
+protected:
+    static constexpr size_t parts = 5;
+    const String lost_root_id = String(32, '6');
+    std::unique_ptr<Poco::TemporaryFile> directory;
+    ObjectStoragePtr storage;
+
+    void SetUp() override
+    {
+        getIOThreadPool().initializeWithDefaultSettingsIfNotInitialized();
+        loseTable();
+    }
+
+    /// Everything from the beginning, also Keeper.
+    void loseTable()
+    {
+        zk = makeEmptyKeeper();
+        directory = createTemporaryFile(std::filesystem::temp_directory_path());
+        std::filesystem::create_directories(directory->path());
+        storage = std::make_shared<LocalObjectStorage>(LocalObjectStorageSettings("test", directory->path(), /*read_only_=*/ false));
+        addTable(source);
+        objects(source).writeOnce(getGenerationStartName(3), GenerationStart{writeFirstState(objects(source), lost(parts)).toString(), {}});
+        waitUntilNotInUse();
+    }
+
+    /// Everything that the object storage has is older than the last sign of life may be.
+    void waitUntilNotInUse() const
+    {
+        const auto time = std::filesystem::file_time_type::clock::now() - std::chrono::minutes(6);
+        for (const auto & file : std::filesystem::recursive_directory_iterator(directory->path()))
+            if (file.is_regular_file())
+                std::filesystem::last_write_time(file.path(), time);
+    }
+
+    void addTable(const String & incarnation) const
+    {
+        objects(incarnation).write("table", TableObject{incarnation, "/t", "/old", lost_root_id, 16, 1, {}});
+        index().write(incarnation, RecoveryIndexEntry{"/t", {}});
+    }
+
+    zkutil::ZooKeeper::Ptr makeEmptyKeeper() { return makeKeeper(); }
+
+    SharedMergeTreeRecoveryObjects getDirectory(const String & name) const
+    {
+        return {storage, directory->path() + "/" + name + "/", ReadSettings{}, WriteSettings{}};
+    }
+
+    SharedMergeTreeRecoveryObjects objects(const String & incarnation) const { return getDirectory("recovery/" + incarnation); }
+    SharedMergeTreeRecoveryObjects index() const { return getDirectory("recovery_index/" + getRecoveryIndexName("/t")); }
+
+    void run(const zkutil::ZooKeeper::Ptr & session, const std::function<void()> & at_each_step = [] {}, bool is_forced = false) const
+    {
+        SharedMergeTreeRestore(
+            {.table_path = "/t", .root = "/smt", .replica = "r9",
+             .location = RegistryEntry{"", "", "", "local", "", "", directory->path(), 0, {}}, .is_forced = is_forced},
+            {.get_keeper = [&] { return session; },
+             .get_recovery_objects = [this](const String & incarnation) { return objects(incarnation); },
+             .get_recovery_index = [this](const String &) { return index(); },
+             .get_root_objects = [this](const String & root_id) { return getDirectory("recovery_cross/" + root_id); },
+             .copy_uncertain_inserts = [](const auto &, const auto &, const auto &) { return VectorWithMemoryTracking<PartRecord>{}; },
+             .check_cancelled = at_each_step},
+            getLogger("SharedMergeTreeRestoreStatementTest")).run({});
+    }
+
+    int getError(const zkutil::ZooKeeper::Ptr & session, bool is_forced = false) const
+    {
+        try
+        {
+            run(session, [] {}, is_forced);
+        }
+        catch (const Exception & e)
+        {
+            return e.code();
+        }
+        return 0;
+    }
+
+    /// All parts are there with references to the objects of the lost table, and the object storage agrees. Returns the new incarnation.
+    String expectRecovered(zkutil::ZooKeeper & session) const
+    {
+        const auto opened = SharedMergeTreeKeeper::tryOpen(session, "/t", "/smt");
+        if (opened.state != OpenState::Table)
+        {
+            ADD_FAILURE() << "The path has the state " << static_cast<int>(opened.state);
+            return {};
+        }
+        const auto incarnation = opened.table->getMarker().incarnation;
+        const auto names = session.getChildren("/t/parts");
+        EXPECT_EQ(names.size(), parts);
+        size_t references = 0;
+        for (const auto & name : names)
+        {
+            const auto record = parseRecord<PartRecord>(session.get("/t/parts/" + name));
+            EXPECT_EQ(record.own_blobs, 0);
+            EXPECT_TRUE(std::ranges::any_of(record.deps, [](const auto & dep) { return dep.incarnation == source; })) << name;
+            for (const auto & dep : record.deps)
+                EXPECT_TRUE(session.exists("/smt/refs/" + dep.uid + "/" + record.uid));
+            references += record.deps.size();
+        }
+        EXPECT_EQ(references, parts + 1);
+        size_t all_references = 0;
+        for (const auto & owner : session.getChildren("/smt/refs"))
+            all_references += session.getChildren("/smt/refs/" + owner).size();
+        EXPECT_EQ(all_references, references);
+        EXPECT_EQ(session.getChildren("/smt/tables").size(), 1);
+
+        const auto found = readRecoveryIndex("/t", index(), [this](const String & name) { return objects(name); }, [] {});
+        EXPECT_EQ(found.current.size(), 1);
+        EXPECT_TRUE(found.current.contains(incarnation));
+        /// What the replicas compare with Keeper before they join.
+        const auto chain = readRecoveryChainEnd(objects(incarnation), 1, 0);
+        EXPECT_TRUE(chain && chain->id == opened.recovery.id && chain->entries.empty());
+        return incarnation;
+    }
+
+    void expectFree(zkutil::ZooKeeper & session) const
+    {
+        EXPECT_FALSE(session.exists("/t"));
+        /// It can have found out before it needed a root.
+        if (!session.exists("/smt"))
+            return;
+        EXPECT_TRUE(session.getChildren("/smt/tables").empty());
+        for (const auto & owner : session.getChildren("/smt/refs"))
+            EXPECT_TRUE(session.getChildren("/smt/refs/" + owner).empty());
+    }
+};
+
+TEST_F(SharedMergeTreeRestoreStatementTest, Recover)
+{
+    run(zk);
+    const auto incarnation = expectRecovered(*zk);
+    EXPECT_EQ(objects(source).tryRead<IncarnationEnd>("end"), (IncarnationEnd{"successor", parseRecord<RootID>(zk->get("/smt/id")).root_id, incarnation, {}}));
+    EXPECT_EQ(objects(source).tryRead<GenerationEnd>(getGenerationEndName(3))->decision, "closed");
+    const auto predecessors = objects(incarnation).tryRead<Predecessors>("predecessors");
+    ASSERT_EQ(predecessors->predecessors.size(), 1);
+    EXPECT_EQ(predecessors->predecessors[0], (Predecessors::Predecessor{source, lost_root_id, 16}));
+
+    /// Another server is too late, which is no error.
+    run(zk);
+    EXPECT_EQ(expectRecovered(*zk), incarnation);
+}
+
+TEST_F(SharedMergeTreeRestoreStatementTest, StopAndRepeat)
+{
+    const auto moments = forEachMoment([&](const AtMoment & at_moment)
+    {
+        loseTable();
+        try
+        {
+            run(zk, [&] { at_moment([] { throw Stopped{}; }); });
+        }
+        catch (const Stopped &)
+        {
+            run(zk);
+        }
+        expectRecovered(*zk);
+    });
+    EXPECT_GE(moments, 15);
+}
+
+TEST_F(SharedMergeTreeRestoreStatementTest, TwoServersAtOnce)
+{
+    forEachMoment([&](const AtMoment & at_moment)
+    {
+        loseTable();
+        run(zk, [&] { at_moment([&] { run(zk); }); });
+        expectRecovered(*zk);
+    });
+}
+
+/// By mistake, both sides recover the same table. Only one of them may get it.
+TEST_F(SharedMergeTreeRestoreStatementTest, TwoKeepersAtOnce)
+{
+    size_t first_wins = 0;
+    size_t second_wins = 0;
+    forEachMoment([&](const AtMoment & at_moment)
+    {
+        loseTable();
+        const auto another = makeEmptyKeeper();
+        int second_error = -1;
+        int first_error = 0;
+        try
+        {
+            run(zk, [&] { at_moment([&] { second_error = getError(another); }); });
+        }
+        catch (const Exception & e)
+        {
+            first_error = e.code();
+        }
+        if (second_error == -1)
+            return;
+        EXPECT_NE(first_error == 0, second_error == 0) << first_error << " " << second_error;
+        ++(first_error ? second_wins : first_wins);
+        expectRecovered(first_error ? *another : *zk);
+        expectFree(first_error ? *zk : *another);
+    });
+    EXPECT_GT(first_wins, 0);
+    EXPECT_GT(second_wins, 0);
+}
+
+/// The new Keeper is lost too, at any moment of the first recovery or right after it.
+TEST_F(SharedMergeTreeRestoreStatementTest, NextKeeperIsLost)
+{
+    forEachMoment([&](const AtMoment & at_moment)
+    {
+        loseTable();
+        try
+        {
+            run(zk, [&] { at_moment([] { throw Stopped{}; }); });
+        }
+        catch (const Stopped &) // Ok: the server has stopped, too
+        {
+        }
+        zk = makeEmptyKeeper();
+        waitUntilNotInUse();
+        run(zk);
+        expectRecovered(*zk);
+    });
+}
+
+/// Otherwise a second Keeper takes the table from the first one, which has just recovered it.
+TEST_F(SharedMergeTreeRestoreStatementTest, RecoveredTableIsInUse)
+{
+    run(zk);
+    const auto another = makeEmptyKeeper();
+    EXPECT_EQ(getError(another), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_FALSE(another->exists("/t"));
+    expectRecovered(*zk);
+}
+
+TEST_F(SharedMergeTreeRestoreStatementTest, InUse)
+{
+    const auto cross = "recovery_cross/" + lost_root_id;
+    getDirectory(cross).touch("alive");
+    EXPECT_EQ(getError(zk), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_FALSE(zk->exists("/t"));
+    EXPECT_FALSE(objects(source).tryRead<GenerationEnd>(getGenerationEndName(3)));
+
+    waitUntilNotInUse();
+    Delta delta;
+    LogEntry entry;
+    entry.type = "empty";
+    entry.epoch = String(32, 'f');
+    entry.id = entry.epoch + "-f2";
+    entry.replica = "r1";
+    entry.created = 1;
+    delta.from_id = entry.epoch + "-f1";
+    delta.entries.push_back({1001, serializeRecord(entry)});
+    const auto name = getDeltaName(3, 1000);
+    objects(source).write(name, delta);
+    EXPECT_EQ(getError(zk), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_FALSE(zk->exists("/t"));
+
+    waitUntilNotInUse();
+    run(zk);
+    expectRecovered(*zk);
+}
+
+/// The attempt was interrupted, and then somebody has started the servers of the lost table again.
+TEST_F(SharedMergeTreeRestoreStatementTest, InUseAgain)
+{
+    size_t refused = 0;
+    forEachMoment([&](const AtMoment & at_moment)
+    {
+        loseTable();
+        try
+        {
+            run(zk, [&] { at_moment([] { throw Stopped{}; }); });
+        }
+        catch (const Stopped &) // Ok: the rest of the test goes on with the attempt
+        {
+        }
+        getDirectory("recovery_cross/" + lost_root_id).touch("alive");
+        /// After this, the table is readonly there anyway.
+        const bool is_closed = objects(source).tryRead<GenerationEnd>(getGenerationEndName(3)).has_value();
+        EXPECT_EQ(getError(zk), is_closed ? 0 : ErrorCodes::TABLE_IS_READ_ONLY);
+        if (!is_closed)
+        {
+            ++refused;
+            EXPECT_FALSE(objects(source).tryRead<GenerationEnd>(getGenerationEndName(3)));
+            EXPECT_EQ(getError(zk, /*is_forced=*/ true), 0);
+        }
+        expectRecovered(*zk);
+    });
+    EXPECT_GE(refused, 2);
+}
+
+/// Only the nodes of the table are gone. Its root is there, and still has it in the list of tables.
+TEST_F(SharedMergeTreeRestoreStatementTest, SameRoot)
+{
+    SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", lost_root_id);
+    zk->create("/smt/tables/" + source, "", zkutil::CreateMode::Persistent);
+    getDirectory("recovery_cross/" + lost_root_id).touch("alive");
+    EXPECT_EQ(getError(zk), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_TRUE(zk->exists("/smt/tables/" + source));
+    EXPECT_EQ(getError(zk, /*is_forced=*/ true), 0);
+    EXPECT_NE(expectRecovered(*zk), source);
+}
+
+/// Keeper has gone back to a snapshot from the middle of an attempt that had succeeded afterwards.
+TEST_F(SharedMergeTreeRestoreStatementTest, KeeperGoesBackToTheAttempt)
+{
+    /// Right after the decision, and before the publication.
+    EXPECT_THROW(run(zk, [&] { if (objects(source).tryRead<IncarnationEnd>("end")) throw Stopped{}; }), Stopped);
+    ASSERT_EQ(SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/smt").state, OpenState::Recovery);
+    zk->removeRecursive("/t/log");
+    zk->removeRecursive("/t/jobs");
+
+    run(zk);
+    expectRecovered(*zk);
+    EXPECT_TRUE(zk->exists("/t/jobs/all"));
+}
+
+/// A worker has stopped after the decision. The next one finds this attempt, but before it reads the first state, yet another one publishes the
+/// table, and a base replaces the first state.
+TEST_F(SharedMergeTreeRestoreStatementTest, PublishedMeanwhile)
+{
+    const auto remove_first_state = [&]
+    {
+        const auto incarnation = SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/smt").table->getMarker().incarnation;
+        size_t removed = 0;
+        for (const auto & file : std::filesystem::directory_iterator(directory->path() + "/recovery/" + incarnation))
+            if (file.path().filename().string().starts_with("first-"))
+                removed += std::filesystem::remove(file.path());
+        EXPECT_EQ(removed, 1);
+    };
+    forEachMoment([&](const AtMoment & at_moment)
+    {
+        loseTable();
+        EXPECT_THROW(run(zk, [&] { if (objects(source).tryRead<IncarnationEnd>("end")) throw Stopped{}; }), Stopped);
+        run(zk, [&]
+        {
+            at_moment([&]
+            {
+                run(zk);
+                remove_first_state();
+            });
+        });
+        EXPECT_EQ(SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/smt").state, OpenState::Table);
+    });
+}
+
+TEST_F(SharedMergeTreeRestoreStatementTest, Forced)
+{
+    getDirectory("recovery_cross/" + lost_root_id).touch("alive");
+    EXPECT_EQ(getError(zk, /*is_forced=*/ true), 0);
+    expectRecovered(*zk);
+}
+
+TEST_F(SharedMergeTreeRestoreStatementTest, OwnerDroppedInThisKeeper)
+{
+    SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", root_id);
+    zk->create("/smt/dropped_tables/" + other, "", zkutil::CreateMode::Persistent);
+    EXPECT_EQ(getError(zk), ErrorCodes::NOT_IMPLEMENTED);
+    expectFree(*zk);
+    /// After the cleanup, nothing can delete these objects any more.
+    zk->remove("/smt/dropped_tables/" + other);
+    run(zk);
+    expectRecovered(*zk);
+}
+
+TEST_F(SharedMergeTreeRestoreStatementTest, NothingToRecover)
+{
+    objects(source).writeOnce(getGenerationEndName(3), GenerationEnd{"disabled", {}});
+    EXPECT_EQ(getError(zk), ErrorCodes::BAD_ARGUMENTS);
+    EXPECT_FALSE(zk->exists("/t"));
+
+    loseTable();
+    objects(source).writeOnce("end", IncarnationEnd{"dropped", lost_root_id, {}, {}});
+    EXPECT_EQ(getError(zk), ErrorCodes::BAD_ARGUMENTS);
+
+    /// Two tables with the same path in two Keepers, and both are lost.
+    loseTable();
+    const String second(32, '7');
+    addTable(second);
+    auto state = lost(1);
+    state.state.incarnation = second;
+    state.state.parts.clear();
+    state.records.clear();
+    objects(second).writeOnce(getGenerationStartName(3), GenerationStart{writeFirstState(objects(second), std::move(state)).toString(), {}});
+    EXPECT_EQ(getError(zk), ErrorCodes::BAD_ARGUMENTS);
+    EXPECT_FALSE(zk->exists("/t"));
 }
 
 }
