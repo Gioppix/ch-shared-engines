@@ -185,6 +185,14 @@ sql "OPTIMIZE TABLE q_2 PARTITION 2 FINAL"
 show q_2 after
 finish
 
+start r "a later insert that is not delayed, because the setting was turned off meanwhile" "$(insert r_1 2)"
+show r_2 before
+sql "ALTER TABLE r_2 MODIFY SETTING shared_merge_tree_max_loading_delay_ms = 0"
+sql "$(insert r_1 3)"
+wait_for_parts r_2 3
+show r_2 after
+finish
+
 echo "-- the loading fails"
 sql "$(create l 600000) SELECT count() FROM l_2; SYSTEM ENABLE FAILPOINT smt_load_new_part_fail; $(insert l_1 1)"
 wait_for_rows l_2 1000

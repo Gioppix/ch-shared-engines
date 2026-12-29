@@ -40,6 +40,9 @@ after	1000	1000	[1]
 -- OPTIMIZE on the replica that waits
 before	1000	1000	[1]
 after	3000	3000	[1,2]
+-- a later insert that is not delayed, because the setting was turned off meanwhile
+before	1000	1000	[1]
+after	3000	3000	[1,2,3]
 -- the loading fails
 0
 after	1000	1000	[1]

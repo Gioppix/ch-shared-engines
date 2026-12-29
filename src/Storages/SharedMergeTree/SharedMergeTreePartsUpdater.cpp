@@ -1098,15 +1098,17 @@ void SharedMergeTreePartsUpdater::change(
         auto lock = storage.lockParts();
         std::lock_guard opening_lock(opening_mutex);
 
-        /// First the inserts that have to be visible before this entry. Nobody sees the state in between.
+        is_delayed = !new_delayed_insert.empty() && last_entry.number > shown_entry
+            && (!delayed_inserts.empty() || new_delayed_insert.front().isLoading());
+
+        /// First the inserts that have to be visible before this entry. Nobody sees the state in between. These are all of them if this entry
+        /// becomes visible now, for whatever reason, except for a merge: it changes no row, so it only needs the inserts whose parts it removes.
         Int64 last_to_show = -1;
-        if (kind == EntryKind::Other || (kind == EntryKind::Insert && !local.empty()))
+        if (kind != EntryKind::Merge && !is_delayed)
             last_to_show = std::numeric_limits<Int64>::max();
         for (const auto & part : removed)
             last_to_show = std::max(last_to_show, part->delayed_entry);
         showInserts(last_to_show, lock);
-        is_delayed = !new_delayed_insert.empty() && last_entry.number > shown_entry
-            && (!delayed_inserts.empty() || new_delayed_insert.front().isLoading());
 
         MergeTreeData::DataPartsVector removed_parts;
         for (const auto & part : removed)
