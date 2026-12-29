@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeNewPartsLoader.h>
 
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Disks/IDisk.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/SharedThreadPools.h>
@@ -111,14 +112,14 @@ void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & 
         {
             const auto path = std::filesystem::path(part->getDataPartStorage().getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
             is_scheduled = getSharedMergeTreeCacheHintsThreadPool().get().trySchedule(
-                [jobs_of_table = jobs, disk_of_table = disk, weak_part = std::weak_ptr(part), path = path.string(),
+                [jobs_of_table = jobs, disk_of_table = disk, weak_part = std::weak_ptr(part), archive_path = path.string(),
                     size = disk->getFileSize(path), settings = getSettingsToLoad(storage), table_log = log]
             {
                 SCOPE_EXIT({ --*jobs_of_table; });
                 setThreadName(ThreadName::MERGETREE_PREWARM_CACHE);
                 /// It can be merged by now, or the table is gone. The pointer is not locked, because the part must not outlive the table.
                 if (!weak_part.expired())
-                    loadFile(*disk_of_table, path, size, settings, table_log);
+                    loadFile(*disk_of_table, archive_path, size, settings, table_log);
             });
         }
         catch (...)
