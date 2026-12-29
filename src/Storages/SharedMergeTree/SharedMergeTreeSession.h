@@ -70,6 +70,8 @@ public:
         bool has_recovery = false;
         /// How many deduplication tokens a partition keeps. The recovery state contains it.
         UInt64 token_window = 0;
+        /// The `CREATE` statement without secrets. The recovery state contains it as a proposal for the operator.
+        String create_query;
         /// Object storage has no transaction with Keeper, so this is called before the table is created there.
         std::function<void(const SharedMergeTree::TableObject &)> write_table_object;
         /// Called only if Keeper has never created a table with this object, so nothing can refer to it.

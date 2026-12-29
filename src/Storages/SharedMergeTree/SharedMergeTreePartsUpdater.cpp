@@ -50,6 +50,7 @@ namespace FailPoints
     extern const char smt_keep_unknown_outcome[];
     extern const char smt_load_parts_fail[];
     extern const char smt_load_parts_out_of_memory[];
+    extern const char smt_open_part_pause[];
     extern const char smt_log_limit_for_small_files_is_three[];
     extern const char smt_position_write_lose_reply[];
     extern const char smt_remove_parts_pause[];
@@ -79,7 +80,7 @@ constexpr size_t pinned_position_period_ms = 100;
 /// How often a waiting query looks whether it was cancelled.
 constexpr auto cancellation_period = std::chrono::milliseconds(100);
 /// How long a task of the background schedule pool waits for another thread that applies the log.
-constexpr auto max_background_wait = std::chrono::seconds(5);
+constexpr UInt64 max_background_wait_ms = 5000;
 
 size_t getRetryDelay(size_t failures)
 {
@@ -761,10 +762,15 @@ void SharedMergeTreePartsUpdater::applyLog()
             }
             oldest_unapplied_time = 0;
 
-            if (read->entries.size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))
+            if (read->entries.size() < max_entries)
             {
+                /// The end of the log, so everything that was there when this run began is applied.
                 if (!std::exchange(has_reached_head, true))
                     storage.session->onLogApplied();
+                /// Under steady inserts there is always a newer entry by now. The next run applies it. Otherwise a run would never end, and
+                /// until then nobody else gets the lock, nobody who waits for the head gets an answer, and no position is written.
+                if (!isWatchingNextEntry() && watchNextEntry(*current))
+                    task->schedule();
                 break;
             }
             max_entries = getNextReadSize(max_entries, *read);
@@ -1028,6 +1034,7 @@ void SharedMergeTreePartsUpdater::scheduleAllOpenings()
 void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
 {
     setThreadName(ThreadName::MERGETREE_LOAD_ACTIVE_PARTS);
+    FailPointInjection::pauseFailPoint(FailPoints::smt_open_part_pause);
 
     MergeTreeData::MutableDataPartPtr opened;
     std::exception_ptr error;
@@ -1261,11 +1268,22 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::applyToHeadIn
 
     {
         FailPointInjection::pauseFailPoint(FailPoints::smt_updater_pause);
-        std::unique_lock apply_lock(apply_mutex, max_background_wait);
-        if (!apply_lock)
-            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
-                "Another thread has been applying the log of the table for more than {} seconds", max_background_wait.count());
-        applyLog();
+        /// Under steady inserts the task of the updater runs again and again, and could take the lock before this thread every time. But
+        /// each run that begins after the request answers it.
+        std::unique_lock apply_lock(apply_mutex, std::defer_lock);
+        auto is_answered = [&] { return completed >= request || failed >= request || joined != joined_; };
+        Stopwatch watch;
+        while (!apply_lock.try_lock())
+        {
+            std::unique_lock lock(state_mutex);
+            if (state_changed.wait_for(lock, cancellation_period, is_answered))
+                break;
+            if (watch.elapsedMilliseconds() >= max_background_wait_ms)
+                throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
+                    "Another thread has been applying the log of the table for more than {} ms", max_background_wait_ms);
+        }
+        if (apply_lock)
+            applyLog();
     }
 
     {
@@ -1400,13 +1418,15 @@ MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(
         while (res.size() < snapshot.size())
         {
             const auto & part = *snapshot[res.size()];
+            /// Before `part`, because a backup can have opened it since. Only the pointers of the backup keep the objects of such a part. It cannot
+            /// be added to `RemovedParts::parts`: `open` would have to wait for `apply_mutex`, which is held during requests to Keeper.
+            if (part.is_removed)
+                break;
             if (part.part)
             {
                 res.push_back(part.part);
                 continue;
             }
-            if (part.is_removed)
-                break;
             if (opening_stopped)
                 throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table is shut down");
             if (part.failures > failures_before[res.size()])

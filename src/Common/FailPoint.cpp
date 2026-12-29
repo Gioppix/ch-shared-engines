@@ -98,6 +98,7 @@ namespace DB
     ONCE(smt_join_throw_before_confirmation) \
     ONCE(smt_join_lose_reply) \
     REGULAR(smt_open_part_fail) \
+    PAUSEABLE_ONCE(smt_open_part_pause) \
     REGULAR(smt_epoch_status_fail) \
     REGULAR(smt_explain_missing_object_fail) \
     PAUSEABLE_ONCE(smt_select_pause_before_read) \
@@ -615,7 +616,7 @@ namespace DB
     PAUSEABLE(transaction_commit_pause_before_csn_cas) \
     PAUSEABLE(kill_mutation_pause_after_transaction_resolve) \
     PAUSEABLE_ONCE(smt_merge_commit_pause_after_state_swap) \
-    PAUSEABLE_ONCE(smt_apply_log_pause_before_entry) \
+    PAUSEABLE(smt_apply_log_pause_before_entry) \
     PAUSEABLE_ONCE(smt_merge_pause_before_commit) \
     PAUSEABLE_ONCE(smt_alter_pause_before_commit) \
     PAUSEABLE_ONCE(smt_mutation_pause_before_commit) \

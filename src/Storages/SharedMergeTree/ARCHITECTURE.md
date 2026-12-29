@@ -888,7 +888,7 @@ So there are three levels, and waiting goes only downwards:
 
 | Who waits | For what | Level | Limit |
 |---|---|---|---|
-| selection of merges and mutations, finished mutations | the head of the log | 2 for 1 | it applies the log in its own thread, and gives up after some seconds if somebody else holds the lock |
+| selection of merges and mutations, finished mutations | the head of the log | 2 for 1 | it applies the log in its own thread. If somebody else does that already, it waits for the end of a run that has begun after its request, and gives up after some seconds. Each run ends at the end of the log that it has read, even if a newer entry is there by then, so this is also short under steady inserts |
 | the task that deletes the directories of old parts | the threads that delete them | 2 for 2, other pool | none, and nobody waits for it on a thread |
 | sweep of orphans | the head of the log | 2 for 1 | as for the selection of merges, then the sweep begins again later |
 | a merge or mutation that has lost its session | the session | 2 for 1 | as long as it ran itself, at most the cutoff, and at most half of the threads (section 9) |

@@ -1515,7 +1515,8 @@ static StoragePtr create(const StorageFactory::Arguments & args)
                 context,
                 merging_params,
                 std::move(storage_settings),
-                create_query_zk_retries_info);
+                create_query_zk_retries_info,
+                args.query.formatForLogging());
 
         bool need_check_table_structure = true;
         if (auto txn = args.getLocalContext()->getZooKeeperMetadataTransaction())

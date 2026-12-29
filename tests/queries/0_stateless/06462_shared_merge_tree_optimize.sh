@@ -101,7 +101,7 @@ sql "SYSTEM WAIT FAILPOINT smt_apply_log_pause_before_entry PAUSE"
 for _ in {1..10}; do
     [[ $(sql "SELECT count() FROM system.processes WHERE query_id = '$CLICKHOUSE_DATABASE-7'") == 1 ]] || { echo "returned too early"; break; }
 done
-sql "SYSTEM NOTIFY FAILPOINT smt_apply_log_pause_before_entry"
+sql "SYSTEM DISABLE FAILPOINT smt_apply_log_pause_before_entry"
 wait
 cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
 rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
@@ -115,9 +115,8 @@ sql "KILL QUERY WHERE query_id = '$CLICKHOUSE_DATABASE-5' ASYNC FORMAT Null"
 wait
 cat "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
 rm "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE-merge"
-sql "SYSTEM NOTIFY FAILPOINT smt_apply_log_pause_before_entry"
-parts 5
 sql "SYSTEM DISABLE FAILPOINT smt_apply_log_pause_before_entry"
+parts 5
 sql "ATTACH TABLE r2"
 
 echo "-- a part that cannot be read matters only for the merges of its partition"

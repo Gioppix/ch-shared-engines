@@ -9,6 +9,8 @@
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/threadPoolCallbackRunner.h>
 
+#include <utility>
+
 
 namespace DB::ErrorCodes
 {
@@ -270,11 +272,100 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
     }
 }
 
+namespace
+{
+
+/// A record of a part in the state comes from exactly one place. A segment of the base can also have parts that
+/// a later entry removed. Keep reading the segments one at a time, so that writing a new base needs only two in memory.
+/// Returns false if a newer base has replaced this one.
+bool visitRecords(
+    const SharedMergeTreeRecoveryObjects & objects, const StateName & beginning, FoldedState & folded,
+    const auto & check_cancelled, const auto & visit)
+{
+    auto & state = folded.state;
+    const auto old_segments = std::exchange(state.segments, 0);
+    UnorderedMapWithMemoryTracking<std::string_view, TableState::Part *> expected;
+    for (auto * parts : {&state.parts, &state.detached})
+        for (auto & part : *parts)
+            expected.emplace(part.uid, &part);
+
+    auto add = [&](PartRecord && record, UInt64 number)
+    {
+        const auto it = expected.find(record.uid);
+        if (it == expected.end())
+            return;
+        auto * part = it->second;
+        if (!part || part->name != record.name || part->segment != number)
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "Unexpected record of the part {} with uid {} at position {} of the recovery log of {}",
+                record.name, record.uid, state.position, state.incarnation);
+        it->second = nullptr;
+        visit(*part, std::move(record));
+    };
+
+    for (UInt64 number = 0; number < old_segments; ++number)
+    {
+        check_cancelled();
+        const auto name = getSegmentName(beginning, number);
+        auto segment = objects.tryRead<Segment>(name);
+        if (!segment)
+        {
+            const auto first = tryReadFirst(objects, beginning.generation);
+            if (first && findBeginning(objects.list(), *first) != beginning)
+                return false;
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "{} is missing, but the recovery chain begins with {}", name, beginning.toString());
+        }
+        for (auto & added : segment->parts)
+            add(std::move(added.part), number);
+    }
+    for (auto & record : folded.records)
+        add(std::move(record), TableState::no_segment);
+    for (const auto & [uid, part] : expected)
+        if (part)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "No record of the part {} with uid {} at position {} of the recovery log of {}",
+                part->name, uid, state.position, state.incarnation);
+    return true;
+}
+
+}
+
+FoldedState readRecoveryState(
+    const SharedMergeTreeRecoveryObjects & objects, const TableObject & table, UInt64 generation, const std::function<void()> & check_cancelled)
+{
+    while (true)
+    {
+        check_cancelled();
+        auto chain = readRecoveryChain(objects, generation);
+        if (!chain)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing start of generation {} of {}", generation, table.incarnation);
+        if (chain->state.incarnation != table.incarnation)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The state {} of {} belongs to {}",
+                chain->beginning, table.incarnation, chain->state.incarnation);
+
+        const auto beginning = StateName::parse(chain->beginning);
+        const auto token_window = chain->state.token_window;
+        auto folded = std::move(*chain).fold(token_window);
+        VectorWithMemoryTracking<PartRecord> records;
+        records.reserve(folded.state.parts.size() + folded.state.detached.size());
+        auto add = [&](TableState::Part & part, PartRecord && record)
+        {
+            record.checkOwnKeys(table.incarnation, table.shards);
+            part.segment = TableState::no_segment;
+            records.emplace_back(std::move(record));
+        };
+        if (visitRecords(objects, beginning, folded, check_cancelled, add))
+        {
+            folded.records = std::move(records);
+            return folded;
+        }
+    }
+}
+
 std::optional<StateName> writeRecoveryBase(
-    const SharedMergeTreeRecoveryObjects & objects, RecoveryChain && chain, const Recovery & recovery, UInt64 token_window)
+    const SharedMergeTreeRecoveryObjects & objects, RecoveryChain && chain, const Recovery & recovery, UInt64 token_window,
+    const String & definition)
 {
     const auto beginning = StateName::parse(chain.beginning);
-    const auto old_segments = chain.state.segments;
     const StateName name{.is_first = false, .generation = beginning.generation, .position = chain.position, .id = randomID()};
     /// Others go on only from the end of a delta.
     if (chain.deltas.empty() || chain.deltas.back().entries.back().number != name.position)
@@ -286,15 +377,7 @@ std::optional<StateName> writeRecoveryBase(
 
     auto folded = std::move(chain).fold(token_window);
     auto & state = folded.state;
-
-    UnorderedMapWithMemoryTracking<String, TableState::Part *> without_segment;
-    for (auto * parts : {&state.parts, &state.detached})
-        for (auto & part : *parts)
-        {
-            part.segment = TableState::no_segment;
-            without_segment.emplace(part.uid, &part);
-        }
-    state.segments = 0;
+    state.definition = definition;
 
     Segment segment;
     auto write_segment = [&]
@@ -305,39 +388,17 @@ std::optional<StateName> writeRecoveryBase(
         ++state.segments;
         segment = {};
     };
-    auto add = [&](PartRecord && record)
+    auto add = [&](TableState::Part & part, PartRecord && record)
     {
-        const auto it = without_segment.find(record.uid);
-        if (it == without_segment.end())
-            return;
-        it->second->segment = state.segments;
-        without_segment.erase(it);
+        part.segment = state.segments;
         segment.parts.push_back({.part = std::move(record), .small_files = {}});
         if (segment.parts.size() == max_parts_in_segment)
             write_segment();
     };
 
-    /// One old segment after the other, because all records together can be large.
-    for (UInt64 number = 0; number < old_segments; ++number)
-    {
-        const auto old_name = getSegmentName(beginning, number);
-        auto old = objects.tryRead<Segment>(old_name);
-        if (!old)
-        {
-            const auto first = tryReadFirst(objects, beginning.generation);
-            if (first && findBeginning(objects.list(), *first) != beginning)
-                return {};
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "{} is missing, but the recovery chain begins with {}", old_name, beginning.toString());
-        }
-        for (auto & added : old->parts)
-            add(std::move(added.part));
-    }
-    for (auto & record : folded.records)
-        add(std::move(record));
+    if (!visitRecords(objects, beginning, folded, [] {}, add))
+        return {};
     write_segment();
-    if (!without_segment.empty())
-        throw Exception(ErrorCodes::CORRUPTED_DATA, "No segment has the records of {} parts at position {}, for example of {}",
-            without_segment.size(), name.position, without_segment.begin()->first);
 
     /// Everything that it names is there.
     objects.write(name.toString(), state);
