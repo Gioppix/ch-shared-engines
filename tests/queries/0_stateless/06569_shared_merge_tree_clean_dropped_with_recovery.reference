@@ -22,8 +22,12 @@ unknown 0	0	end start
 0	0	end start
 1
 0	0	end start
--- the drop was interrupted: another server goes on only if the object storage has the whole log
+-- the drop was interrupted: the cleaner writes the rest of the log and the end, unless the table was recovered
 1	1	first start table
-1
+1	1	end first start table
+1	1	delta end first start table
+log	1
+log	1
+0	0	end start
 0	0	end start
 0
