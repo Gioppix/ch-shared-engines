@@ -698,6 +698,9 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
             source->record->name, source->record->metadata_version, *version, metadata_version, passed_over_alter->znode_name);
 
     const bool count_affected_rows = (*settings)[MergeTreeSetting::count_affected_rows_in_mutations];
+    /// `REMOVE TTL` does not wait for a mutation. Without any TTL there is nothing to calculate, and the interpreter would refuse the command, so
+    /// the part could never pass this mutation.
+    const bool has_ttl = res.metadata_snapshot->hasAnyTTL();
     auto commands = std::make_shared<MutationCommands>();
     res.mutation.emplace();
     for (const auto & entry : mutations.getEntriesFor(source->info, *version))
@@ -705,6 +708,8 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
         res.mutation->ids.push_back(entry->znode_name);
         for (size_t i = 0; i < entry->commands.size(); ++i)
         {
+            if (!has_ttl && entry->commands[i].type == MutationCommand::MATERIALIZE_TTL)
+                continue;
             auto & command = commands->emplace_back(entry->commands[i]);
             if (count_affected_rows)
                 command.command_identifier = MutationCommandIdentifier{parse<UInt64>(entry->znode_name), i};
