@@ -28,7 +28,9 @@
 2	[200]
 3	[300]
 4	[400]
--- without deduplication
+-- without deduplication, which can be off in a profile, the confirmation is needed, too
+(SUPPORT_IS_DISABLED)
+(SUPPORT_IS_DISABLED)
 1	[100,100]
 2	[200]
 3	[300]
@@ -82,7 +84,9 @@ so do not drop it
 2	[200]
 3	[300]
 4	[400]
--- without deduplication
+-- without deduplication, which can be off in a profile, the confirmation is needed, too
+(SUPPORT_IS_DISABLED)
+(SUPPORT_IS_DISABLED)
 1	[100,100]
 2	[200]
 3	[300]

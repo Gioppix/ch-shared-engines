@@ -550,6 +550,9 @@ private:
     void checkHasMutationsOfAlters(const SharedMergeTree::PartRecord & detached) const;
     /// The `ALTER` that was repeated after a recovery can be another one than the lost one.
     static void checkHasColumnsOfPart(const DataPartPtr & part, const StorageInMemoryMetadata & metadata);
+    /// Reads all of its rows, but only the columns of the sorting key.
+    void checkIsSorted(
+        const DataPartPtr & part, const String & detached_name, const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context) const;
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement,
