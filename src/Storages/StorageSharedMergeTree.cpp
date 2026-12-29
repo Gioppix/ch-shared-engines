@@ -249,7 +249,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         getContext(), table_id_, getIdentity(zookeeper_info, table_id_, getContext()),
         SharedMergeTreeSession::Callbacks
         {
-            .check_table = [this](const auto & table, bool is_create) { checkTable(table, is_create); },
+            .check_table = [this](const auto & table, auto check) { checkTable(table, check); },
             .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
             .get_recovery_index = [this](const auto & path) { return getRecoveryIndex(path); },
             .check_recovery = [this](auto & keeper, const auto & table, Int64 marker_czxid)
@@ -495,7 +495,7 @@ void StorageSharedMergeTree::checkObjectStorage(const SharedMergeTreeKeeper & ta
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} describes another table than the one at {}", path, zookeeper_info.path);
 }
 
-void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult & table, bool is_create) const
+void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult & table, SharedMergeTreeSession::StructureCheck check) const
 {
     checkObjectStorage(*table.table);
 
@@ -510,7 +510,7 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
             zookeeper_info.path, table.table->hasRecovery() ? "with" : "without", recovery_setting_name, recovery_period);
 
     /// An older replica can have missed an `ALTER`. It takes the structure from Keeper, see `applySchema`.
-    if (!is_create)
+    if (check == SharedMergeTreeSession::StructureCheck::Immutable)
         return;
 
     const auto columns = ColumnsDescription::parse(table.columns);
@@ -520,19 +520,34 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
             "The structure of the table at {} is different from the local one. Local columns:\n{}\nColumns in Keeper:\n{}",
             zookeeper_info.path, metadata_snapshot->getColumns().toString(/*include_comments=*/ true), table.columns);
     };
-    /// First, because the keys in Keeper can have columns that are not in the local table. Comparing them would only say that these are unknown.
-    if (columns != metadata_snapshot->getColumns())
-        throw_different();
-
     const auto metadata = ReplicatedMergeTreeTableMetadata::parseAndNormalize(
         table.metadata, columns,
         metadata_snapshot->add_minmax_index_for_numeric_columns,
         metadata_snapshot->add_minmax_index_for_string_columns,
         getContext());
-    const bool is_metadata_equal = ReplicatedMergeTreeTableMetadata(*this, metadata_snapshot).checkEquals(
-        metadata, metadata_snapshot->columns, metadata_snapshot->virtuals, getStorageID().getNameForLogs(), getContext());
-
-    if (!is_metadata_equal)
+    /// First the columns, because the keys in Keeper can have some that are not in the local table. Comparing the keys would only say that these
+    /// are unknown.
+    const bool has_same_columns = columns == metadata_snapshot->getColumns();
+    const auto has_same_metadata = [&](bool strict_check)
+    {
+        return ReplicatedMergeTreeTableMetadata(*this, metadata_snapshot).checkEquals(
+            metadata, metadata_snapshot->columns, metadata_snapshot->virtuals, getStorageID().getNameForLogs(), getContext(),
+            /*check_index_granularity=*/ true, strict_check);
+    };
+    if (check == SharedMergeTreeSession::StructureCheck::EqualUnlessRecovered)
+    {
+        if (has_same_columns && has_same_metadata(/*strict_check=*/ false))
+            return;
+        /// An `ALTER` that was lost together with Keeper was never confirmed, but this server can have applied it. The join takes the structure
+        /// of the recovered table, as from a table that was altered before.
+        if (table.table->hasRecovery()
+            && getRecoveryObjects(table.table->getMarker().incarnation).tryRead<SharedMergeTree::Predecessors>("predecessors"))
+        {
+            checkSchema({table.metadata, table.columns, table.metadata_version});
+            return;
+        }
+    }
+    if (!has_same_columns || !has_same_metadata(/*strict_check=*/ true))
         throw_different();
 }
 
@@ -662,6 +677,13 @@ void StorageSharedMergeTree::drop()
 void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetriesInfo & retries_info)
 {
     const auto check_cancelled = getCheckCancelled();
+    const auto describe_structure = [&]
+    {
+        const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+        return ReplicatedMergeTreeTableMetadata(*this, metadata_snapshot).toString()
+            + metadata_snapshot->getColumns().toString(/*include_comments=*/ true);
+    };
+    const auto old_structure = describe_structure();
     auto result = session->restore(check_cancelled);
     while (result.needs_recovery)
     {
@@ -690,6 +712,12 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
             table->incarnation, zookeeper_info.path, DateLUT::serverTimezoneInstance().timeToString(table->created_ms / 1000),
             /// Also the ones that are not opened yet, which is all of them now.
             updater->getSnapshot().parts.size(), updater->getTotals().rows);
+
+    /// The client gets this message too. Nobody reads the log of a server that works again.
+    if (const auto structure = describe_structure(); structure != old_structure)
+        LOG_WARNING(log, "The definition of the table on this server was not the one of the table in Keeper, which counts from now on. If Keeper has "
+            "lost its data, probably an ALTER was lost with it. Then repeat this ALTER. Detached parts that were written after it can only be "
+            "attached then. Before:\n{}\nNow:\n{}", old_structure, structure);
 }
 
 void StorageSharedMergeTree::checkTableCanBeRenamed(const StorageID & new_name) const
@@ -1349,12 +1377,27 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
     return part;
 }
 
+void StorageSharedMergeTree::takeSchemaOfLostTable(const TableState & lost)
+{
+    try
+    {
+        applySchema({lost.metadata, lost.columns, lost.metadata_version}, /*is_new=*/ false);
+    }
+    catch (Exception & e)
+    {
+        e.addMessage("The definition of {} is not the one of the lost table. Nothing was recovered yet. Attach the table with the statement in "
+            "`attach_query` of `system.shared_merge_tree_recoverable`, and repeat SYSTEM RESTORE REPLICA", getStorageID().getNameForLogs());
+        throw;
+    }
+}
+
 VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInserts(
     const TableState & lost, const Recovering & reservation, const String & epoch, const CheckCancelled & check_cancelled)
 {
     const auto storage = overlay_disk->getObjectStorage();
     const DataLocation source{storage, getObjectPath(""), reservation.source, reservation.shards};
     const DataLocation target{storage, getObjectPath(""), reservation.incarnation, reservation.shards};
+    takeSchemaOfLostTable(lost);
     const auto inserts = findUncertainInserts(source, lost, check_cancelled);
 
     /// Without those whose rows were dropped, because the state forgets them together with the rows.

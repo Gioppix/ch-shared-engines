@@ -3234,8 +3234,8 @@ wait. If Keeper has lost entries that the object storage has, the table is reado
 The rows of inserts of about the last period before the loss are not in the recovered table, because nobody knows whether these inserts were
 confirmed. They become detached parts with the reason `unconfirmed` or `unconfirmed-closed` in `system.detached_parts`.
 
-This is not finished. These detached parts cannot be attached yet, and nothing deletes the objects that a recovered table does not use. A table that is created with it can only be used by this version: later ones refuse it. Drop it before you update the
-server.
+This is not finished. These detached parts cannot be attached yet, and nothing deletes the objects that a recovered table does not use. A
+table that is created with it can only be used by this version: later ones refuse it. Drop it before you update the server.
 )", 0, \
         {"27.1", 0, 0, "New setting"}) \
     \
