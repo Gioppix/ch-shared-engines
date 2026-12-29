@@ -4,6 +4,7 @@
 #include <Common/Logger_fwd.h>
 #include <Common/MapWithMemoryTracking.h>
 
+#include <atomic>
 #include <ctime>
 #include <functional>
 #include <memory>
@@ -51,8 +52,10 @@ VectorWithMemoryTracking<UncertainInsert> findUncertainInserts(
     const DataLocation & lost, const TableState & state, const std::function<void()> & check_cancelled);
 
 /// Which object of the insert is which file. Returns nothing if the insert was not finished, and says so in the log. Then nobody has got an
-/// answer to it. For an insert with one object, the archive of a packed part, only `blobs` is there.
-std::optional<Manifest> readUncertainInsert(const DataLocation & lost, const UncertainInsert & insert, const LoggerPtr & log);
+/// answer to it. For an insert with one object, the archive of a packed part, only `blobs` is there. Also returns nothing if it was finished,
+/// but something is missing or damaged. Only these are added to `damaged`.
+std::optional<Manifest> readUncertainInsert(
+    const DataLocation & lost, const UncertainInsert & insert, const LoggerPtr & log, std::atomic<size_t> & damaged);
 
 /// The deduplication tokens of an insert that an earlier recovery has made a detached part of. `key_prefix` is the one of the disk.
 VectorWithMemoryTracking<String> readInsertTokens(const IObjectStorage & storage, const String & key_prefix, const PartRecord & record);
