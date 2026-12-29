@@ -17,7 +17,7 @@ For the person who operates servers with `SharedMergeTree` tables. Each part say
 
 - **ClickHouse Keeper** 26.8 or newer on all nodes. With older ones, the others can take a server that is alive for a dead one while Keeper is short of memory. The feature flags `multi_read`, `check_not_exists`, `create_if_not_exists` and `check_stat` have to be on. `CREATE TABLE` checks them.
 - **The clocks of the Keeper nodes** have to be synchronized. The time for which removed data stays is measured with them.
-- **The bucket:** all servers use the same bucket and prefix, and nothing else writes there. Prepare a policy that denies `DeleteObject` for this prefix, so that you can switch it on within a minute. Versioning of the bucket is the only way back for an object that was deleted.
+- **The bucket:** all servers use the same bucket and prefix, and nothing else writes there. Prepare a policy that denies `DeleteObject` for this prefix, so that you can switch it on within a minute. Try it once, and restart a server while it is on. Versioning of the bucket is the only way back for an object that was deleted.
 - **`background_schedule_pool_size`** stays at its default of 512 or above. With 16 threads and 1,000 tables, merges of all engines on the server fall behind (measured 2026-12-27).
 - **Many tables on a server:** with about 1,000 tables, set `tables_loader_foreground_pool_size`, `tables_loader_background_pool_size` and `database_catalog_shutdown_table_concurrency` to 32. A server starts and stops only as many tables at once as these pools have threads, by default one for each CPU, and a table of this engine spends this time waiting for Keeper. The numbers are in "Start, stop and update". Fewer tables were not measured.
 - **No `compatibility` below 26.9 in the profile of the users.** It turns off `load_marks_asynchronously`, and below 27.1 also `load_primary_index_asynchronously`. Then queries that are not in the cache wait for one request after the other. Measured on 2026-12-27 with 26 ms for each request: 4.4 s instead of 0.4 s for a query over many columns. If an older `compatibility` is needed, set both to `1` explicitly.
@@ -139,7 +139,7 @@ Read this part once to the end before you begin. After step 2 nothing is urgent 
 
 ### Stop everything
 
-1. **Deny `DeleteObject`** for the prefix in the policy of the bucket. Do this first. If you cannot do it, set `shared_merge_tree_delete_objects` to `0` in the config of every server after step 2, and start none without it.
+1. **Deny `DeleteObject`** in the policy of the bucket, for the prefix of the disk of these tables **and for nothing else**. Do this first. When a server starts, ClickHouse tests its disks: it writes a small object and deletes it. For some disks, such as those with `plain_rewritable` metadata, the start waits for that. If the policy covers such a disk too, the server does not answer on its ports, and its log shows "removing object" again and again (seen on 2026-12-29). Then make the policy narrower, or set `skip_access_check` to `1` for this disk in the config until the policy is gone. If you cannot deny it at all, set `shared_merge_tree_delete_objects` to `0` in the config of every server after step 2, and start none without it.
 2. **Stop all servers** with these tables, and write down when the last one has stopped. A server that goes on alone with an old state accepts rows that the recovered table does not get.
 3. **Keep everything as it is:** the bucket, the disks of the servers, and what is left of Keeper. Move its old directories away, do not delete them. From now on, do not drop any table, and do not create one at the path of a lost one.
 4. **Tables without recovery cannot be restored from the bucket.** Their objects are still there, but the list of the parts is not. Load their rows again, or restore a backup into a table with another path. If you have neither, ask somebody who knows the engine before you go on. Tables with recovery were created with `shared_merge_tree_recovery_period_seconds` above 0.
@@ -312,7 +312,7 @@ WHERE database = 'db' AND table = 'events' GROUP BY ALL;
 
 If data was dropped by mistake, or if you do not know why objects disappear. **First stop, then think.** Do all three steps, on all servers:
 
-1. Switch on the policy of the bucket that denies `DeleteObject` for the prefix. It works at once, also for a server that you have forgotten.
+1. Switch on the policy of the bucket that denies `DeleteObject` for the prefix, and only for it: if it covers other disks too, a server may not start any more, see step 1 of "Keeper has lost data". It works at once, also for a server that you have forgotten.
 2. `SYSTEM STOP CLEANUP ON CLUSTER my_cluster`. It ends with a restart of the server.
 3. Set `shared_merge_tree_delete_objects` to `0` in the config of every server. It needs no restart. Use a file that is still there after a restart: some tools write the configuration again each time the server starts. Check it:
 
