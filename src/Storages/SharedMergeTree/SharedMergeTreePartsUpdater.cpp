@@ -201,6 +201,32 @@ SharedMergeTreePartsUpdater::TrackedPartPtr SharedMergeTreePartsUpdater::track(c
     return res;
 }
 
+void SharedMergeTreePartsUpdater::repairMetadataVersion(
+    std::shared_ptr<const PartRecord> & record, Int32 table_version, const SharedMergeTreeMutations & known_mutations) const
+{
+    if (record->metadata_version <= table_version)
+        return;
+
+    /// Only a mutation that had nothing to do in the part has made this mistake, and only as long as nothing has written the files of the part
+    /// again since it was copied. So the part does not have any `ALTER` whose mutation has a higher number than the last one of the part. It has
+    /// all others: it was copied with the structure of its time, and the numbers of their mutations are below its own. An `ALTER` is not
+    /// forgotten as long as such a part is there.
+    Int32 version = table_version;
+    const auto info = MergeTreePartInfo::fromPartName(record->name, storage.format_version);
+    if (const auto in_partition = known_mutations.getByPartition().find(info.getPartitionId());
+        in_partition != known_mutations.getByPartition().end())
+        for (auto it = in_partition->second.upper_bound(info.getDataVersion()); it != in_partition->second.end(); ++it)
+            if (it->second->isAlterMutation())
+                version = std::min(version, it->second->alter_version - 1);
+
+    LOG_WARNING(log, "The part {} ({}) has the metadata version {}, but the table has only {}. An earlier version of the server has taken it from "
+        "another table. The right one is {}, and the next merge or mutation of the part writes it",
+        record->name, record->uid, record->metadata_version, table_version, version);
+    auto repaired = std::make_shared<PartRecord>(*record);
+    repaired->metadata_version = version;
+    record = std::move(repaired);
+}
+
 SharedMergeTreeMutations::EntryPtr SharedMergeTreePartsUpdater::parseMutation(const Mutation & mutation) const
 {
     auto entry = SharedMergeTreeMutations::parse(mutation);
@@ -474,6 +500,11 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
 
     /// If this server cannot read the structure, the table stays readonly with this reason.
     storage.checkSchema(state.schema);
+
+    for (const auto & [_, part] : state.parts)
+        repairMetadataVersion(part->record, state.schema.version, state.mutations);
+    for (auto & [_, record] : state.detached)
+        repairMetadataVersion(record, state.schema.version, state.mutations);
 
     std::lock_guard apply_lock(apply_mutex);
     loaded = std::move(state);
@@ -850,9 +881,12 @@ void SharedMergeTreePartsUpdater::applyLog()
 void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
 {
     TrackedParts added;
+    /// All earlier entries are applied, so this is the structure from the time of the entry.
+    const auto table_version = storage.getInMemoryMetadataPtr(storage.getContext(), /*bypass_metadata_cache=*/ true)->getMetadataVersion();
     for (auto & record : entry.added)
     {
         auto part = track(record.part);
+        repairMetadataVersion(part->record, table_version, *getMutations());
         part->small_files = std::move(record.small_files);
         part->small_files_entry = number;
         const auto info = part->info;
@@ -862,7 +896,8 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
     VectorWithMemoryTracking<TrackedPartPtr> removed;
     DetachedChange detached;
     for (const auto & record : entry.detached)
-        detached.added.emplace(record.uid, std::make_shared<const PartRecord>(record));
+        repairMetadataVersion(
+            detached.added.emplace(record.uid, std::make_shared<const PartRecord>(record)).first->second, table_version, *getMutations());
     {
         auto lock = storage.readLockParts();
         for (const auto & record : entry.removed)

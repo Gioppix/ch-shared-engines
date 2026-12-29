@@ -46,6 +46,7 @@ namespace FailPoints
     extern const char smt_merge_pause_before_commit[];
     extern const char smt_merge_memory_limit[];
     extern const char smt_merge_lose_rows[];
+    extern const char smt_merge_too_high_metadata_version[];
     extern const char smt_merge_resolve_fail[];
 }
 
@@ -256,6 +257,8 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
         if (added.part.metadata_version > selected.metadata_snapshot->getMetadataVersion())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The {} has the metadata version {}, but it was made with the version {}",
                 describe(), added.part.metadata_version, selected.metadata_snapshot->getMetadataVersion());
+        /// As in the versions that had this fault.
+        fiu_do_on(FailPoints::smt_merge_too_high_metadata_version, { added.part.metadata_version += 100; });
         added.small_files = selected.attempt->takeSmallFiles();
     }
     entry.resolved = joined.attempts->getResolved();

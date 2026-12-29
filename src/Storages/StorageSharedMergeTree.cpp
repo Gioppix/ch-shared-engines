@@ -1283,12 +1283,6 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         /// The file in the part can have an older one, see `SharedMergeTreePartAttempt::makeRecord`, or the one of the table from which the
         /// part was copied, which means nothing here.
         part->setMetadataVersion(record.metadata_version);
-        /// The structure is always applied before the parts that were written with it. A part with such a version would be read as if it had all
-        /// changes of the next `ALTER`s already, so a renamed column would have defaults.
-        if (const auto version = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true)->getMetadataVersion();
-            record.metadata_version > version)
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "The part {} ({}) has the metadata version {}, but the table has only {}",
-                record.name, record.uid, record.metadata_version, version);
         part->modification_time = record.created;
         part->setTTLHashes({.rows = record.ttl_hash.value_or(""), .columns = record.column_ttl_hash.value_or("")});
         part->version->loadAndUpdateMetadata();
