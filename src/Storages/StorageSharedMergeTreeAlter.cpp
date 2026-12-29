@@ -122,6 +122,8 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands
 
     auto new_settings = getDefaultSettings();
     StorageInMemoryMetadata new_metadata = *old_metadata;
+    /// Otherwise `ADD STATISTICS` would be refused if the column has the same type already by `auto_statistics_types`.
+    removeImplicitStatistics(new_metadata.columns);
     commands.apply(new_metadata, query_context, (*old_settings)[MergeTreeSetting::share_nested_offsets], new_settings.get());
     if (const auto changes = new_metadata.getSettingsChanges())
         new_settings->applyChanges(changes->as<const ASTSetQuery &>().changes, query_context, /*is_loading_from_existing_metadata=*/ true);
