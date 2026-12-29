@@ -575,7 +575,7 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
         updater->stop();
     /// Afterwards, because the updater gives it new parts until it stops.
     if (new_parts_loader)
-        new_parts_loader->wait();
+        new_parts_loader->stop();
     /// Leaving the table closes the epoch too, and while it is open, nobody can take the name in between.
     if (session)
         session->disconnect(/*close_epoch=*/ !is_drop && updater && !updater->isAnyPartInUse());
@@ -1307,7 +1307,18 @@ void StorageSharedMergeTree::forgetPart(MutableDataPartPtr part)
 bool StorageSharedMergeTree::removeUnusedParts()
 {
     if (const auto unused_parts = grabOldParts(/*force=*/ true); !unused_parts.empty())
+    {
+        /// The server that deletes the objects also removes them from its cache. The others would keep the archives that they have loaded in
+        /// advance, with all columns, until the cache is full.
+        for (const auto & part : unused_parts)
+        {
+            const auto path = std::filesystem::path(part->getDataPartStorage().getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
+            if (const auto objects = overlay_disk->getStorageObjectsIfExist(path))
+                for (const auto & object : *objects)
+                    overlay_disk->getObjectStorage()->removeCacheIfExists(object.remote_path);
+        }
         clearPartsFromFilesystemAndRollbackIfError(unused_parts, "unused");
+    }
 
     auto lock = readLockParts();
     return !getDataPartsStateRange(DataPartState::Outdated).empty();
@@ -1316,13 +1327,14 @@ bool StorageSharedMergeTree::removeUnusedParts()
 std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr, SharedMergeTreeMutationsPtr>
 StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) const
 {
-    new_parts_loader->onQuery();
-
     auto check_cancelled = [query_status = local_context->getProcessListElementSafe()]
     {
         if (query_status)
             query_status->checkTimeLimit(OverflowMode::THROW);
     };
+    /// A mutation in the background takes its parts here too, also on a server that nobody queries.
+    if (local_context->getProcessListElementSafe())
+        new_parts_loader->onQuery();
 
     const bool is_sequential = local_context->getSettingsRef()[Setting::select_sequential_consistency];
     /// With the reason, if there is no state to read or if only the newest one is allowed.

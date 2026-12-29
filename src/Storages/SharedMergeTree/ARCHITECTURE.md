@@ -1144,6 +1144,8 @@ A sweep begins once in `shared_merge_tree_sweep_period` (1 day by default, 0 for
 - It costs that one `GET` also if no query ever needs the part. So it is only done if a query has read the table on this server in the last five minutes.
 - It has a pool of its own, because queries wait for the pool that opens parts. If too many parts wait, new ones are left out.
 - Not for the parts of a join, and not for merged parts, see "After a merge" below.
+- When nobody on this server uses a removed part any more, its archive is dropped from the filesystem cache. Only the server that deletes the object does this otherwise, and the others would fill their caches with merged parts.
+- `DROP` and shutdown wait only for the parts that are being loaded at the moment, not for those that are still in the queue.
 
 **Every cache of the content of a part is keyed by its uid, never by its name alone.** The caches of the disk are, because they use the key of the object. The ones in memory are not: marks, marks of indexes, primary index, statistics and vector indexes take the path with the **name** of the part (`getRelativePathOfActivePart`), the columns cache and the query condition cache the table UUID and the name. In this engine a name can stand for two contents on one server:
 

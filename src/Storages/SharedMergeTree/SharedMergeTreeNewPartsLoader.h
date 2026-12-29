@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 
 
@@ -39,8 +40,9 @@ public:
     /// The same in this thread, for a part that is not open yet. `path` is on the disk of the table.
     void load(const String & path, size_t size) const noexcept;
 
-    /// The jobs use the table, so it must not go before them.
-    void wait();
+    /// No job uses the table after that, and no new one begins. Waits only for those that are loading a part at the moment. The others can
+    /// stand behind those of all other tables, and end without a request when it is their turn.
+    void stop();
 
 private:
     const MergeTreeData & storage;
@@ -50,9 +52,16 @@ private:
     /// Milliseconds of a monotonic clock. Zero if there was none.
     std::atomic<UInt64> last_query_time = 0;
 
-    std::mutex mutex;
-    std::condition_variable job_ended;
-    size_t jobs = 0;
+    /// Shared with the jobs, because those that have not begun can outlive the table.
+    struct Jobs
+    {
+        std::mutex mutex;
+        std::condition_variable job_ended;
+        size_t waiting = 0;
+        size_t running = 0;
+        bool stopped = false;
+    };
+    const std::shared_ptr<Jobs> jobs = std::make_shared<Jobs>();
 };
 
 }
