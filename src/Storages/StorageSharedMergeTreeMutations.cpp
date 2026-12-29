@@ -25,6 +25,8 @@
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/logger_useful.h>
 
+#include <fmt/ranges.h>
+
 
 /// `ALTER ... UPDATE`, `DELETE` and similar for `SharedMergeTree`.
 
@@ -36,6 +38,7 @@ namespace ErrorCodes
     extern const int ABORTED;
     extern const int CANNOT_ASSIGN_ALTER;
     extern const int CANNOT_KILL;
+    extern const int CANNOT_UPDATE_COLUMN;
     extern const int KEEPER_EXCEPTION;
     extern const int LOGICAL_ERROR;
     extern const int TABLE_IS_READ_ONLY;
@@ -192,51 +195,75 @@ IdentifierNameSet getNamesInTTLs(const StorageInMemoryMetadata & metadata)
     return res;
 }
 
+/// Columns that get new values.
+struct ChangedColumns
+{
+    const ColumnsDescription & columns;
+    NameSet names;
+
+    /// Also if the column is calculated from a changed one.
+    bool contains(const String & column) const
+    {
+        SharedMergeTree::ReadColumns read(columns);
+        read.add(column);
+        return std::ranges::any_of(read.get(), [&](const auto & entry) { return names.contains(entry.first); });
+    }
+
+    bool containsColumnOfSubcolumnIn(const auto & read_names) const
+    {
+        return std::ranges::any_of(read_names, [&](const String & name)
+        {
+            const auto column = columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, name);
+            return column && column->isSubcolumn() && contains(column->getNameInStorage());
+        });
+    }
+};
+
 /// `MutateTask` compares names to find out what depends on a column that it writes, so it misses an index or a TTL that reads only a subcolumn,
 /// such as `a.x` of a `Tuple` or `a.size0` of an `Array`. The index is left out of the new part, and a merge or `MATERIALIZE INDEX` builds it
 /// again. The times of all TTLs are calculated from the new values.
 /// A TTL that has cleared a column is finished for the whole part, so it is also calculated if the column gets new values.
-void addCommandsForDependentData(const StorageInMemoryMetadata & metadata, MutationCommands & commands)
+/// `patched_columns` are those of the patch parts that the mutation applies. No command names them.
+void addCommandsForDependentData(const StorageInMemoryMetadata & metadata, NameSet patched_columns, MutationCommands & commands)
 {
     const auto & columns = metadata.getColumns();
-    NameSet changed = getWrittenColumns(commands);
-
-    /// Also if the column is calculated from a changed one.
-    auto is_changed = [&](const String & column)
-    {
-        SharedMergeTree::ReadColumns read(columns);
-        read.add(column);
-        return std::ranges::any_of(read.get(), [&](const auto & entry) { return changed.contains(entry.first); });
-    };
-    auto reads_changed_subcolumn = [&](const auto & names)
-    {
-        return std::ranges::any_of(names, [&](const String & name)
-        {
-            const auto column = columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, name);
-            return column && column->isSubcolumn() && is_changed(column->getNameInStorage());
-        });
-    };
+    /// A patch part from before a `RENAME COLUMN` has the old name.
+    for (const auto & command : commands)
+        if (command.type == MutationCommand::RENAME_COLUMN && patched_columns.contains(command.column_name))
+            patched_columns.insert(command.rename_to);
+    ChangedColumns changed{columns, getWrittenColumns(commands)};
+    changed.names.merge(patched_columns);
 
     bool executes_ttl = std::ranges::contains(commands, MutationCommand::MATERIALIZE_TTL, &MutationCommand::type);
     const auto ttl_names = getNamesInTTLs(metadata);
     if (!executes_ttl
-        && (reads_changed_subcolumn(ttl_names)
-            || std::ranges::any_of(columns, [&](const auto & column) { return column.ttl && is_changed(column.name); })))
+        && (changed.containsColumnOfSubcolumnIn(ttl_names)
+            || std::ranges::any_of(columns, [&](const auto & column) { return column.ttl && changed.contains(column.name); })))
     {
         commands.push_back({.type = MutationCommand::MATERIALIZE_TTL});
         executes_ttl = true;
     }
     /// The TTL of a column clears its values.
-    if (executes_ttl || std::ranges::any_of(ttl_names, [&](const auto & name) { return changed.contains(name); }))
+    if (executes_ttl || std::ranges::any_of(ttl_names, [&](const auto & name) { return changed.names.contains(name); }))
         for (const auto & column : columns)
             if (column.ttl)
-                changed.insert(column.name);
+                changed.names.insert(column.name);
 
     for (const auto & index : metadata.getSecondaryIndices())
-        if (reads_changed_subcolumn(index.expression->getRequiredColumns()))
+        if (changed.containsColumnOfSubcolumnIn(index.expression->getRequiredColumns()))
             commands.push_back({.type = MutationCommand::DROP_INDEX, .index_name = index.name, .column_name = index.name});
 }
 
+}
+
+/// The parts keep the bounds of a TTL from before the update, also after a merge has applied the patch. So rows would be deleted too early or never.
+void StorageSharedMergeTree::checkTTLsReadNoUpdatedColumn(const StorageInMemoryMetadata & metadata, const NameSet & updated_columns)
+{
+    if (ChangedColumns{metadata.getColumns(), updated_columns}.containsColumnOfSubcolumnIn(getNamesInTTLs(metadata)))
+        throw Exception(ErrorCodes::CANNOT_UPDATE_COLUMN,
+            "Cannot execute a lightweight update of columns {}, because a TTL expression depends on a subcolumn of them "
+            "and a lightweight update does not recalculate TTL. Use ALTER TABLE ... UPDATE with alter_update_mode = 'heavy' instead",
+            fmt::join(updated_columns, ", "));
 }
 
 /// The order of a TTL and a mutation matters if one of them reads what the other one writes. A TTL that deletes rows writes nothing that stays,
@@ -708,6 +735,21 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
     if (!source)
         return {};
 
+    /// The mutation applies these patches, too.
+    NameSet patched_columns;
+    for (const auto & patch : candidates.snapshot->patches)
+    {
+        if (patch.info.getDataVersion() <= source->info.getDataVersion() || patch.info.getDataVersion() > *version)
+            continue;
+        if (!patch.part)
+        {
+            LOG_DEBUG(log, "The part {} is not mutated now, because the patch part {} is not open yet", source->record->name, patch.record->name);
+            return {};
+        }
+        for (const auto & column : patch.part->getColumns())
+            patched_columns.insert(column.name);
+    }
+
     const auto & mutations = candidates.predicate->getMutations();
     const auto metadata_version = res.metadata_snapshot->getMetadataVersion();
     auto passed_over_alter = mutations.findPassedOverAlter(source->info, source->record->metadata_version, *version, metadata_version);
@@ -734,7 +776,7 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
         if (entry->isAlterMutation())
             res.mutation->alter_version = entry->alter_version;
     }
-    addCommandsForDependentData(*res.metadata_snapshot, *commands);
+    addCommandsForDependentData(*res.metadata_snapshot, std::move(patched_columns), *commands);
     res.mutation->commands = std::move(commands);
     res.mutation->source = source->record;
 

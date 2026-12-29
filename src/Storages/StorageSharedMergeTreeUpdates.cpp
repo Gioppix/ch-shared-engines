@@ -158,6 +158,7 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
     updater->waitForHead(joined, check_cancelled);
     const auto metadata_handle = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
     holder.metadata_snapshot = metadata_handle;
+    checkTTLsReadNoUpdatedColumn(*holder.metadata_snapshot, commands.getAllUpdatedColumns());
     /// Before the block numbers, see below.
     const auto view = table.readMutations(*joined->keeper);
     const auto partitions = getPartitionsToMutate(view, commands, query_context, /*commands_run_in_background=*/ false);
