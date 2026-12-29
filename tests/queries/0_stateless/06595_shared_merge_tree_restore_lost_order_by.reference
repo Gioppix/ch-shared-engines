@@ -1,6 +1,11 @@
-a	a, z	1
-a	a	0
-a	a	0
-0
-a	a, z	1
+t1	a	a, z	1
+t2	a	a, z	1
+t1	a	a	0
+t2	a	a	0
+t1	a	a	0
+t2	a	a	0
+t1	0
+t2	0
+t1	a	a, z	1
+t2	a	a, z	1
 10	[1,2,3,4,5,6,7,8,9,10]

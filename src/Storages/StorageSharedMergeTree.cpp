@@ -1437,8 +1437,9 @@ void StorageSharedMergeTree::takeSchemaOfLostTable(const TableState & lost)
     }
     catch (Exception & e)
     {
-        e.addMessage("The definition of {} is not the one of the lost table. Nothing was recovered yet. Attach the table with the statement in "
-            "`attach_query` of `system.shared_merge_tree_recoverable`, and repeat SYSTEM RESTORE REPLICA", getStorageID().getNameForLogs());
+        e.addMessage("The definition of {} is not the one of the lost table. Nothing was recovered yet, so DROP TABLE removes only this "
+            "definition, unless the database is `Replicated`. After that, run the statement in `attach_query` of "
+            "`system.shared_merge_tree_recoverable` and repeat SYSTEM RESTORE REPLICA", getStorageID().getNameForLogs());
         throw;
     }
 }
