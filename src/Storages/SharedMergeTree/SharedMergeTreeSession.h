@@ -327,8 +327,16 @@ private:
     std::optional<String> findLostWrites(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table) const;
     std::optional<Obstacle> findRecoveryProblem(
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, bool * is_replaced = nullptr) const;
-    /// Whether nobody has begun to recover the table in another Keeper. Sets a watch for that.
-    bool isRecoveryGood(const Joined & current);
+    /// Whether somebody has begun to recover the table in another Keeper. If not, the task runs when somebody does.
+    bool watchReplaced(const Joined & current);
+    enum class Look
+    {
+        Good,
+        Closed,
+        HasRecoveryProblem,
+    };
+    /// One request, and no watch: these were set after the join.
+    Look look(const Joined & current) const;
     /// Whether `active` of the epoch `held` belongs to this session. Then others see that the process is there, and nothing has to be
     /// written for that.
     bool isActiveInSession(zkutil::ZooKeeper & keeper) const;

@@ -84,8 +84,11 @@ using Coordination::Error;
 namespace
 {
 
-/// How often the task looks at the session. A closed epoch and the end of the session wake it up at once.
-constexpr size_t check_period_ms = 60'000;
+/// How often the task looks at the session, in case a watch was lost. A closed epoch, the end of the session and `T/replaced` wake it up at
+/// once. With many tables, most of the requests of an idle server come from this.
+constexpr size_t check_period_ms = 300'000;
+/// How often it looks whether another process still uses the epoch of this replica.
+constexpr size_t check_owner_period_ms = 60'000;
 constexpr size_t min_retry_ms = 100;
 /// How often a statement that waits for the task looks whether it was cancelled.
 constexpr size_t check_cancelled_period_ms = 100;
@@ -1178,7 +1181,7 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
             if (epoch == found_epoch)
             {
                 keeper->existsWatch(opened.table->activePath(epoch), nullptr, task->getWatchCallback());
-                obstacle.retry_ms = check_period_ms;
+                obstacle.retry_ms = check_owner_period_ms;
             }
             return obstacle;
         }
@@ -1216,12 +1219,22 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::findReco
         .reason = std::move(problem->reason), .retry_ms = max_retry_ms, .can_read = true, .ends_by_itself = problem->ends_by_itself};
 }
 
-bool SharedMergeTreeSession::isRecoveryGood(const Joined & current)
+bool SharedMergeTreeSession::watchReplaced(const Joined & current)
 {
-    if (!current.table->hasRecovery())
-        return true;
-    return !callbacks.has_recovery_problem()
-        && !current.keeper->existsWatch(current.table->replacedPath(), nullptr, task->getWatchCallback());
+    return current.table->hasRecovery()
+        && current.keeper->existsWatch(current.table->replacedPath(), nullptr, task->getWatchCallback());
+}
+
+SharedMergeTreeSession::Look SharedMergeTreeSession::look(const Joined & current) const
+{
+    Strings paths{current.table->epochPath(current.epoch.epoch)};
+    if (current.table->hasRecovery())
+        paths.push_back(current.table->replacedPath());
+    const auto found = current.keeper->exists(paths);
+    if (found[0].error != Error::ZOK)
+        return Look::Closed;
+    const bool is_replaced = paths.size() > 1 && found[1].error == Error::ZOK;
+    return is_replaced || (current.table->hasRecovery() && callbacks.has_recovery_problem()) ? Look::HasRecoveryProblem : Look::Good;
 }
 
 void SharedMergeTreeSession::holdFoundEpoch(const zkutil::ZooKeeperPtr & keeper, const OpenResult & opened)
@@ -1372,9 +1385,8 @@ void SharedMergeTreeSession::run()
     try
     {
         auto current = tryGetJoined();
-        const bool is_joined
-            = current && !current->keeper->expired() && current->keeper->exists(current->table->epochPath(current->epoch.epoch));
-        if (is_joined && isRecoveryGood(*current))
+        const auto found = current && !current->keeper->expired() ? look(*current) : Look::Closed;
+        if (found == Look::Good)
         {
             failures = 0;
             answerRestore(request, {});
@@ -1391,7 +1403,7 @@ void SharedMergeTreeSession::run()
             setReadonly("The session in Keeper has expired", /*can_read=*/ true, /*ends_by_itself=*/ true);
             since_last_sign.emplace();
         }
-        else if (is_joined)
+        else if (found == Look::HasRecoveryProblem)
         {
             setReadonly("The recovery of the table has to be checked", /*can_read=*/ true, /*ends_by_itself=*/ true);
             since_last_sign.emplace();
@@ -1447,6 +1459,9 @@ void SharedMergeTreeSession::run()
         {
             failures = 0;
             next_run_ms = check_period_ms;
+            /// Now, because nobody would see it until the next look. The join has set the watch of the epoch.
+            if (const auto joined = tryGetJoined(); joined && watchReplaced(*joined))
+                next_run_ms = min_retry_ms;
         }
     }
     catch (...)
