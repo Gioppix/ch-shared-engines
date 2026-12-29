@@ -1,0 +1,18 @@
+-- compact: MATERIALIZE TTL
+rows	0	parts	0	mutations	(1,0)
+after an insert	1	10
+-- compact: MODIFY TTL
+rows	0	parts	0	mutations	(1,0)
+after an insert	1	10
+-- compact: DELETE
+rows	0	parts	0	mutations	(1,0)
+after an insert	1	10
+-- wide: MATERIALIZE TTL
+rows	0	parts	0	mutations	(1,0)
+after an insert	1	10
+-- wide: MODIFY TTL
+rows	0	parts	0	mutations	(1,0)
+after an insert	1	10
+-- wide: DELETE
+rows	0	parts	0	mutations	(1,0)
+after an insert	1	10
