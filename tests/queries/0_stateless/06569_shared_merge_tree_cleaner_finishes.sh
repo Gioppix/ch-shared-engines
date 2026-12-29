@@ -25,6 +25,7 @@ function clean_up()
     for name in smt_cleaner_pause_after_entry smt_backup_pause_before_open smt_disconnect_like_crash smt_join_out_of_memory; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
+    sql "SYSTEM START CLEANUP"
 }
 trap clean_up EXIT
 
@@ -85,6 +86,10 @@ function release()
     sql "SYSTEM WAIT FAILPOINT smt_cleaner_pause_after_entry PAUSE"
     count_retired
 }
+
+# The failpoint stops the first cleaner that comes there, also the one of a table that another test has left. Tables that are created later are
+# not stopped by this.
+sql "SYSTEM STOP CLEANUP"
 
 echo "-- a round loses its lease"
 release lease

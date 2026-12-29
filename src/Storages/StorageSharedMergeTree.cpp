@@ -711,7 +711,7 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
     {
         if (const auto structure = describe_structure(); structure != old_structure)
             LOG_WARNING(log, "The definition of the table on this server was not the one of the table in Keeper, which counts from now on. If "
-                "Keeper has lost its data, probably an ALTER was lost with it. Then repeat this ALTER. Detached parts that were written after it "
+                "Keeper has lost its data, probably an ALTER was lost with it. Then repeat this ALTER exactly as it was. Detached parts that were written after it "
                 "can only be attached then. Before:\n{}\nNow:\n{}", old_structure, structure);
     };
     /// A statement that fails can have changed it already, and the next one would not see that.
@@ -727,7 +727,7 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
              .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
              .get_recovery_index = [this](const auto & path) { return getRecoveryIndex(path); },
              .get_root_objects = [this](const auto & root_id) { return getRootObjects(root_id); },
-             .copy_uncertain_inserts = [&](const auto & lost, const auto & reservation, const auto & epoch)
+             .copy_uncertain_inserts = [&](auto & lost, const auto & reservation, const auto & epoch)
              {
                  return copyUncertainInserts(lost, reservation, epoch, check_cancelled);
              },
@@ -1237,6 +1237,16 @@ static void mountDirectory(
     assert_cast<MetadataStorageFromMemory &>(*disk.getMetadataStorage()).mountDirectory(directory, std::move(files));
 }
 
+static ReadSettings disableCaches(ReadSettings settings)
+{
+    settings.enable_filesystem_cache = false;
+    settings.use_page_cache_for_disks_without_file_cache = false;
+    settings.use_page_cache_with_distributed_cache = false;
+    settings.use_page_cache_for_object_storage = false;
+    settings.use_page_cache_for_local_disks = false;
+    return settings;
+}
+
 PackedFilesHeadPtr StorageSharedMergeTree::readMetadata(const PartRecord & record, const std::string & path, size_t size, const String & hash) const
 {
     auto try_read = [&](const ReadSettings & settings)
@@ -1252,12 +1262,7 @@ PackedFilesHeadPtr StorageSharedMergeTree::readMetadata(const PartRecord & recor
     /// The bytes can come from a cache of this server. If its copy stayed there, each later attempt would find it again.
     const auto object = overlay_disk->getStorageObjects(path).front().remote_path;
     overlay_disk->getObjectStorage()->removeCacheIfExists(object);
-    settings.enable_filesystem_cache = false;
-    settings.use_page_cache_for_disks_without_file_cache = false;
-    settings.use_page_cache_with_distributed_cache = false;
-    settings.use_page_cache_for_object_storage = false;
-    settings.use_page_cache_for_local_disks = false;
-    auto res = try_read(settings);
+    auto res = try_read(disableCaches(settings));
     if (!res)
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "The object {} of the part {} ({}) is damaged: the hash of its first {} bytes is not {}, as its record in Keeper says",
@@ -1425,8 +1430,9 @@ void StorageSharedMergeTree::takeSchemaOfLostTable(const TableState & lost)
 }
 
 VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInserts(
-    const TableState & lost, const Recovering & reservation, const String & epoch, const CheckCancelled & check_cancelled)
+    FoldedState & folded, const Recovering & reservation, const String & epoch, const CheckCancelled & check_cancelled)
 {
+    const auto & lost = folded.state;
     const auto storage = overlay_disk->getObjectStorage();
     const DataLocation source{storage, getObjectPath(""), reservation.source, reservation.shards};
     const DataLocation target{storage, getObjectPath(""), reservation.incarnation, reservation.shards};
@@ -1449,15 +1455,46 @@ VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInsert
             const auto uid = AttemptID{epoch, 'c', first_counter + i}.toString();
             records[i] = copyUncertainInsert(source, inserts[i], target, uid, known_tokens);
         });
+    for (auto & record : folded.records)
+        if (record.unconfirmed && record.unconfirmed->status != "duplicate")
+            runner.enqueueAndKeepTrack([&]
+            {
+                check_cancelled();
+                markIfRepeated(record, known_tokens);
+            });
     runner.waitForAllToFinishAndRethrowFirstError();
 
     VectorWithMemoryTracking<PartRecord> result;
     for (auto & record : records)
-        if (record)
-            result.push_back(std::move(*record));
+    {
+        if (!record)
+            continue;
+        /// A later recovery keeps it, and the ones that it finds without it need none: the table never goes back to an older version than this.
+        if (record->metadata_version > lost.metadata_version)
+            record->unconfirmed->recovered_version = lost.metadata_version;
+        result.push_back(std::move(*record));
+    }
     LOG_INFO(log, "The table {} has {} inserts that are newer than its last state. Offering {} of them as detached parts",
         reservation.source, inserts.size(), result.size());
     return result;
+}
+
+void StorageSharedMergeTree::markIfRepeated(PartRecord & record, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens) const
+{
+    try
+    {
+        const auto tokens = readInsertTokens(*overlay_disk->getObjectStorage(), getObjectPath(""), record);
+        if (!tokens.empty() && std::ranges::all_of(tokens, [&](const auto & token) { return known_tokens.contains(token); }))
+            record.unconfirmed->status = "duplicate";
+    }
+    catch (...)
+    {
+        if (isQueryCancellation(std::current_exception()))
+            throw;
+        /// The other parts are not read here, either. Without the mark, somebody still has to look for double rows after attaching this one.
+        LOG_WARNING(log, "Cannot find out whether the insert in the detached part {} was repeated: {}",
+            record.name, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+    }
 }
 
 std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
@@ -1576,6 +1613,19 @@ bool StorageSharedMergeTree::removeUnusedParts()
     return !getDataPartsStateRange(DataPartState::Outdated).empty();
 }
 
+namespace
+{
+
+/// Only a plain `SELECT` may leave out inserts that are still being loaded, as if it had come a moment earlier. A statement like
+/// `INSERT SELECT` writes down what it has read. A replica that reads for another one has to know the parts that the other one names.
+bool needsAllInserts(const Context & context)
+{
+    const auto query_status = context.getProcessListElementSafe();
+    return !query_status || query_status->getQueryKind() != IAST::QueryKind::Select || context.canUseParallelReplicasOnFollower();
+}
+
+}
+
 static std::function<void()> getCheckOfTimeLimit(const ContextPtr & local_context)
 {
     return [query_status = local_context->getProcessListElementSafe()]
@@ -1590,7 +1640,7 @@ void StorageSharedMergeTree::waitForStateOfQuery(const ContextPtr & local_contex
     const bool is_sequential = local_context->getSettingsRef()[Setting::select_sequential_consistency];
     /// With the reason, if there is no state to read or if only the newest one is allowed.
     const auto joined = is_sequential || !updater->isReadable() ? session->getJoined() : nullptr;
-    updater->waitForQuery(is_sequential, joined, check_cancelled);
+    updater->waitForQuery(is_sequential, needsAllInserts(*local_context), joined, check_cancelled);
 }
 
 MergeTreeData::DataPartsVector StorageSharedMergeTree::getDataPartsVectorForIntrospection(DataPartsKinds kinds, ContextPtr local_context) const
@@ -1628,7 +1678,7 @@ StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) con
         }
     }
 
-    auto parts = updater->getOpenedParts(check_cancelled);
+    auto parts = updater->getVisibleParts(check_cancelled);
     updater->checkReadable();
     auto ranges = std::make_shared<const RangesInDataParts>(parts);
     return {std::move(ranges), std::make_shared<const DataPartsVector>(std::move(parts)), std::move(mutations)};
@@ -1688,6 +1738,19 @@ std::exception_ptr StorageSharedMergeTree::explainMissingObject(const IMergeTree
         fmt::format("{} of the table {}", part.name, getStorageID().getNameForLogs()), updater->tryGetProtector(part));
 }
 
+void StorageSharedMergeTree::checkArchiveInMemory(const IMergeTreeDataPart & part) const
+{
+    const auto * packed = dynamic_cast<const DataPartStorageOnDiskPacked *>(&part.getDataPartStorage());
+    const auto archive = packed ? packed->getArchiveInMemory() : nullptr;
+    if (!archive)
+        return;
+
+    const auto path = std::filesystem::path(packed->getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
+    const auto object = PackedFilesHead::tryRead(overlay_disk, path, disableCaches(getReadSettings()), archive->getData().size());
+    if (!object || object->getData() != archive->getData())
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object of the part {} is not the same as the copy in the memory of this server", part.name);
+}
+
 std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationTasksPtr & check_task_list)
 {
     auto & tasks = assert_cast<PartValidationTasks &>(*check_task_list);
@@ -1699,6 +1762,10 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
     const auto & part = tasks.parts[index];
     try
     {
+        /// Everything else is read from memory for a tiny part, but only its object lasts.
+        checkArchiveInMemory(*part);
+        for (const auto & [_, projection] : part->getProjectionParts())
+            checkArchiveInMemory(*projection);
         bool is_broken_projection = false;
         checkDataPart(part, /*require_checksums=*/ true, is_broken_projection, /*is_cancelled=*/ [] { return false; }, /*throw_on_broken_projection=*/ true);
         return CheckResult(part->name, true, "");
@@ -1735,7 +1802,10 @@ bool StorageSharedMergeTree::waitForProcessingQueue(UInt64 max_wait_milliseconds
 {
     /// All modes are the same here: there is no queue between the log and the parts, and which replica has written an entry
     /// makes no difference.
-    return updater->waitForHead(session->getJoined(), getCheckCancelled(), max_wait_milliseconds);
+    if (!updater->waitForHead(session->getJoined(), getCheckCancelled(), max_wait_milliseconds))
+        return false;
+    updater->show(updater->getPosition());
+    return true;
 }
 
 PartitionIdToMaxBlock StorageSharedMergeTree::getMaxAddedBlocks() const

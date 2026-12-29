@@ -17,6 +17,7 @@
 namespace CurrentMetrics
 {
     extern const Metric PackedPartHeadBytes;
+    extern const Metric PackedPartArchiveBytes;
 }
 
 namespace DB::ErrorCodes
@@ -368,13 +369,18 @@ TEST(PackedFilesHead, AnyLength)
         };
         check_files();
 
-        /// The reader is the last owner of the bytes, and it gives them up.
+        /// The reader is the last owner of the bytes, and it gives them up. But it keeps an archive that the caller knows to be complete.
+        const bool is_kept = is_exact && size == archive_size;
         std::weak_ptr<const PackedFilesHead> weak_head = head;
         head.reset();
         EXPECT_FALSE(weak_head.expired());
-        reader.releaseHead();
-        EXPECT_TRUE(weak_head.expired());
-        EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartHeadBytes), 0);
+        for (size_t i = 0; i < 2; ++i)
+        {
+            reader.releaseHead();
+            EXPECT_EQ(weak_head.expired(), !is_kept);
+            EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartHeadBytes), 0);
+            EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartArchiveBytes), is_kept ? size : 0);
+        }
         check_files();
     };
 
@@ -399,6 +405,17 @@ TEST(PackedFilesHead, AnyLength)
         accepted += is_valid;
     }
     EXPECT_EQ(accepted, 4);
+    EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartArchiveBytes), 0);
+
+    /// There is no room for another archive.
+    {
+        CurrentMetrics::Increment others(CurrentMetrics::PackedPartArchiveBytes, 128 * 1024 * 1024 - archive_size + 1);
+        PackedFilesReader reader(disk, data_filename, archive_size, getReadSettings(),
+            PackedFilesHead::read(disk, data_filename, getReadSettings(), archive_size), /*is_exact=*/ true);
+        reader.releaseHead();
+        EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartHeadBytes), 0);
+        EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::PackedPartArchiveBytes), 128 * 1024 * 1024 - archive_size + 1);
+    }
 
     /// The archive is shorter than the caller says.
     EXPECT_THROW(PackedFilesHead::read(disk, data_filename, getReadSettings(), archive_size + 1), Exception);
