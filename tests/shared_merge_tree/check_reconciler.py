@@ -2909,6 +2909,13 @@ class AuditTest(unittest.TestCase):
             self.put_delta(UID, {2: text})
             self.assertIn(f"p_2_2_0 was in parts of {INC}, but the first state of {NEXT} does not have it", self.audit_recovered()[1])
 
+        # Only the nodes of the table were lost, so its root still has a reference of it.
+        with patch.dict(self.nodes, {f"/root/refs/{UID}/{EPOCH}-c9": f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"}):
+            self.assertEqual(self.audit_recovered(), (0, ""))
+            self.assertIn("pending reference", self.output.getvalue())
+        with patch.dict(self.nodes, {f"/root/refs/{UID}/{EPOCH}-c9": f"T: /t\nincarnation: {NEXT}\nown blobs: 1\nown bytes: 4\n"}):
+            self.assertIn("reference mismatch", self.audit_recovered()[1])
+
         # Another recovery of the same table was slower. Nobody needs its objects.
         other = "0" * 31 + "1"
         with patch.dict(self.objects):
