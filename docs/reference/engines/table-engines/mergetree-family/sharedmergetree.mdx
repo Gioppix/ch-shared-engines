@@ -211,7 +211,7 @@ The objects of a part are deleted some time after the part was removed from the 
 
 | The part was removed by | Its objects stay for |
 |---|---|
-| a merge, `DROP DETACHED` | `old_parts_lifetime`, 8 minutes by default |
+| a merge, `DROP DETACHED` | `old_parts_lifetime`, 8 minutes by default, and up to 15 minutes more until the next round of the cleaning |
 | `DROP PARTITION`, `DROP PART`, `TRUNCATE` | `shared_merge_tree_dropped_parts_lifetime`, 1 day by default |
 | `DROP TABLE` of the last replica | `shared_merge_tree_dropped_tables_lifetime`, 1 day by default |
 
