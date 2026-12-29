@@ -368,6 +368,8 @@ public:
         bool report_index_usage = true;
         bool use_primary_key = true;
         bool stop_at_first_match = false;
+        /// If the parts are read right after the analysis: the columns, so that their marks can be loaded together with the primary index.
+        const Names * columns_to_read = nullptr;
         ReadFromMergeTree::AnalysisResult & result;
     };
 

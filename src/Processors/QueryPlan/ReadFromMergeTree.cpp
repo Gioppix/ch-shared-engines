@@ -4783,6 +4783,7 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
         .check_row_limits = check_row_limits,
         .report_index_usage = report_index_usage,
         .stop_at_first_match = stop_at_first_match,
+        .columns_to_read = report_index_usage ? &all_column_names : nullptr,
         .result = result,
     };
 

@@ -18,6 +18,8 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/GenericExclusionSearch.h>
 #include <Storages/MergeTree/KeyCondition.h>
+#include <Storages/MergeTree/MergeTreeDataPartWide.h>
+#include <Storages/MergeTree/MergeTreeMarksLoader.h>
 #include <Storages/MergeTree/PartsReadAhead.h>
 #include <Storages/MergeTree/StorageFromMergeTreeDataPart.h>
 #include <Storages/MergeTree/MergeTreeSelectProcessor.h>
@@ -416,6 +418,42 @@ static std::unique_ptr<PartsReadAhead> loadPrimaryIndexesAhead(
         std::move(to_load),
         PartsReadAhead::Window{.max_parts = pool.getMaxThreads(), .max_bytes = max_bytes_ahead},
         [&parts](size_t part_index) -> std::shared_ptr<const void> { return parts[part_index].data_part->getIndex(); });
+}
+
+
+/// The first row of a part that is read for the first time needs three requests to object storage, one after the other: the primary index,
+/// the marks and the data. While the analysis waits for the primary index, this already loads the marks into the mark cache, where the
+/// readers find them. It is in vain for a part that the primary index excludes, so there are never more files than are loaded at once.
+/// The loaders have to live until the end of the analysis. Their destructors wait, but the readers would wait for the same requests.
+static VectorWithMemoryTracking<std::unique_ptr<MergeTreeMarksLoader>> loadMarksAhead(
+    const RangesInDataParts & parts, const Names * columns, const MergeTreeReaderSettings & reader_settings, const ContextPtr & context)
+{
+    VectorWithMemoryTracking<std::unique_ptr<MergeTreeMarksLoader>> res;
+    if (!columns || parts.empty() || !parts.front().data_part->storage.isSharedStorage()
+        || !context->getSettingsRef()[Setting::load_primary_index_asynchronously]
+        || !reader_settings.load_marks_asynchronously || !reader_settings.save_marks_in_cache)
+        return res;
+
+    const auto mark_cache = context->getMarkCache();
+    if (!mark_cache || !mark_cache->maxSizeInBytes())
+        return res;
+
+    auto & pool = context->getLoadMarksThreadpool();
+    const size_t max_files = pool.getMaxThreads();
+    for (const auto & part : parts)
+    {
+        if (res.size() >= max_files)
+            break;
+
+        /// The archive of a packed part begins with the primary index and the marks, so they come with one request anyway.
+        const auto * wide_part = typeid_cast<const MergeTreeDataPartWide *>(part.data_part.get());
+        if (!wide_part || wide_part->getDataPartStorage().getType() != MergeTreeDataPartStorageType::Full
+            || !wide_part->isStoredOnRemoteDisk() || wide_part->isIndexInMemory() || !wide_part->getIndexSizeFromFile().data_uncompressed)
+            continue;
+
+        wide_part->startLoadingMarks(*columns, mark_cache.get(), reader_settings, pool, max_files, res);
+    }
+    return res;
 }
 
 
@@ -2004,6 +2042,9 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
         const auto read_ahead = uses_primary_index
             ? loadPrimaryIndexesAhead(parts_with_ranges, settings, [](const RangesInDataPart &) { return true; })
             : nullptr;
+        const auto marks_ahead = uses_primary_index
+            ? loadMarksAhead(parts_with_ranges, filter_context.columns_to_read, reader_settings, context)
+            : VectorWithMemoryTracking<std::unique_ptr<MergeTreeMarksLoader>>{};
 
         auto process_part = [&](size_t part_index)
         {
