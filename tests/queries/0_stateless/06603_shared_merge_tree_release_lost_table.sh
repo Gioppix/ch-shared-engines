@@ -109,7 +109,21 @@ read_object "$first/table" | sed "s/$first/$other/" | write_object "$other/table
 read_object "$second/predecessors" | write_object "$other/predecessors"
 printf 'format version: 1\nroot id: %s\n' "$other" | write_object "$first/attempt-$other"
 
-for _ in 1 2; do sql "SYSTEM RELEASE LOST TABLE t"; done
+# One of the two rights is not enough.
+user="user_$CLICKHOUSE_DATABASE"
+function release_as_user()
+{
+    $CLICKHOUSE_CLIENT --user "$user" --password "secret" -q "SYSTEM RELEASE LOST TABLE t" 2>&1 | grep -oE "have the grant [A-Z ]+ ON|needs both SYSTEM RESTORE REPLICA and DROP TABLE" | uniq
+}
+for right in "SYSTEM RESTORE REPLICA" "DROP TABLE"; do
+    sql "CREATE USER OR REPLACE $user IDENTIFIED WITH plaintext_password BY 'secret'"
+    sql "GRANT $right ON $CLICKHOUSE_DATABASE.t TO $user"
+    release_as_user
+done
+is_registered "$first"
+sql "GRANT SYSTEM RESTORE REPLICA ON $CLICKHOUSE_DATABASE.t TO $user"
+for _ in 1 2; do release_as_user; done
+sql "DROP USER $user"
 wait_for "SELECT count() = 3 FROM $(objects "*/$first/*/*/*")"
 wait_for "SELECT count() = 0 FROM $(objects "recovery/$other/tabl*")"
 wait_for "SELECT count() = 0 FROM system.shared_merge_tree_dropped WHERE incarnation = '$other'"

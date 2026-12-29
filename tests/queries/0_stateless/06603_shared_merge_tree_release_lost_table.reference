@@ -4,6 +4,11 @@ was not recovered, so it has not replaced a lost table
 3	6
 4
 0
+have the grant DROP TABLE ON
+needs both SYSTEM RESTORE REPLICA and DROP TABLE
+have the grant SYSTEM RESTORE REPLICA ON
+needs both SYSTEM RESTORE REPLICA and DROP TABLE
+0
 3	6
 3 1
 attempt delta end first start table

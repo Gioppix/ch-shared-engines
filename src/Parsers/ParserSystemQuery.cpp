@@ -2397,6 +2397,8 @@ SYSTEM RELEASE LOST TABLE [db.]table_name [ON CLUSTER cluster_name]
 
 The statement names the recovered table. It releases every table that this one has replaced, one after the other. They appear in `system.shared_merge_tree_dropped`, and after the same time as the objects of a dropped table, the servers delete all objects of theirs that no other table uses. The statement returns at once and can be repeated.
 
+It needs two privileges on the recovered table, because it deletes data for good: `SYSTEM RESTORE REPLICA` and `DROP TABLE`.
+
 **What is lost for good:** data that is only in the lost table. That is what was inserted there in the last seconds before the loss and is not in the recovered table, and what servers have written that still use the old ClickHouse Keeper. Check the recovered table before you release the lost one. If the recovered table itself is dropped, its lost tables are released after the lifetime of the dropped table.
 
 ### SYSTEM RESTORE DATABASE REPLICA {#restore-database-replica}
