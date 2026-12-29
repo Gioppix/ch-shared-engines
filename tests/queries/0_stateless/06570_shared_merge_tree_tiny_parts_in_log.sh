@@ -87,3 +87,30 @@ sql "
 
     SELECT '-- requests of the merge';
     SELECT length(merged_from), ProfileEvents['S3GetObject'] FROM system.part_log WHERE database = currentDatabase() AND table = 'compact_2' AND event_type = 'MergeParts'"
+
+# A replica with the part in memory answers queries without the object, but only the object lasts. So `CHECK TABLE` has to look at it.
+sql "$(create gone "$two" "$compact") $(insert gone 0 1) SYSTEM SYNC REPLICA gone_2; SELECT count() FROM gone_2 FORMAT Null"
+root=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)')), extract(value, 'prefix: ([^\\n]*)')
+    FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables'
+        AND name = (SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/gone' AND name LIKE 'table-%') FORMAT TSV")
+bucket=$(cut -f 1 <<< "$root" | sed -E 's|([^:])/+|\1/|g; s|/$||')
+prefix=$(cut -f 2 <<< "$root" | sed -E 's|^/+||; s|/+$||')
+key=$(sql "SELECT extract(value, 'blob: ([^\\t]*)') FROM system.zookeeper WHERE path = '$path/gone/parts'")
+object="s3('$bucket/$prefix/$key', 'clickhouse', 'clickhouse', 'RawBLOB', 'data String')"
+content=$(sql "SELECT base64Encode(data) FROM $object")
+
+function check_table()
+{
+    sql "CHECK TABLE gone_2 SETTINGS check_query_single_value_result = 0" 2>&1 | cut -f 1,2
+}
+
+echo "-- CHECK TABLE with and without the object"
+check_table
+curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$bucket/$prefix/$key"
+check_table
+sql "SELECT count(), sum(length(s)) FROM gone_2"
+# With other bytes of the same length
+sql "INSERT INTO FUNCTION $object SELECT concat(substring(base64Decode('$content'), 1, length(base64Decode('$content')) - 1), 'x') SETTINGS s3_truncate_on_insert = 1"
+check_table
+sql "INSERT INTO FUNCTION $object SELECT base64Decode('$content') SETTINGS s3_truncate_on_insert = 1"
+check_table

@@ -116,6 +116,12 @@ PackedFilesReader::PackedFilesReader(
 {
 }
 
+PackedFilesHeadPtr PackedFilesReader::getArchiveInMemory() const
+{
+    std::lock_guard lock(head_mutex);
+    return is_released ? head : nullptr;
+}
+
 void PackedFilesReader::releaseHead() const
 {
     /// Freed without the lock.

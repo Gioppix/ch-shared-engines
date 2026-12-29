@@ -41,6 +41,8 @@ public:
     /// For a tiny archive that is in memory as a whole: it can stay there as long as the part, and from now on it counts as
     /// `PackedPartArchiveBytes`. Returns false if all of them together would take more than 128 MiB. Only its reader may call this.
     bool tryKeepWholeArchive() const noexcept;
+    /// Whether an archive of this size could stay in memory now.
+    static bool hasRoomForWholeArchive(size_t size) noexcept;
 
     /// Whether the whole file is in memory.
     bool contains(const PackedFilesIO::FileOffset & location) const;

@@ -412,6 +412,8 @@ private:
     /// Reads the beginning of a mounted file and compares it with its hash. The files that it has are not compressed and have no
     /// checksums of their own, so nothing may parse them before that.
     PackedFilesHeadPtr readMetadata(const SharedMergeTree::PartRecord & record, const std::string & path, size_t size, const String & hash) const;
+    /// Compares the object of a tiny part with its archive in the memory of this server. Does nothing for other parts.
+    void checkArchiveInMemory(const IMergeTreeDataPart & part) const;
     SharedMergeTree::Manifest readManifest(const SharedMergeTree::PartRecord & record) const;
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
     static void forgetPart(MutableDataPartPtr part);

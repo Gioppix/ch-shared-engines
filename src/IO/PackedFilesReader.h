@@ -70,6 +70,8 @@ public:
     /// But if the head is exact and has the whole archive, it stays in memory if there is room for it, see
     /// `PackedFilesHead::tryKeepWholeArchive`. Then no file is ever read from the disk.
     void releaseHead() const;
+    /// The whole archive, if it has stayed in memory. Null before `releaseHead`, too.
+    PackedFilesHeadPtr getArchiveInMemory() const;
 
     [[nodiscard]] const PackedFilesIO::Index & getIndex() const { return index; }
 

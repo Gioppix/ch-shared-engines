@@ -1177,6 +1177,16 @@ static void mountDirectory(
     assert_cast<MetadataStorageFromMemory &>(*disk.getMetadataStorage()).mountDirectory(directory, std::move(files));
 }
 
+static ReadSettings disableCaches(ReadSettings settings)
+{
+    settings.enable_filesystem_cache = false;
+    settings.use_page_cache_for_disks_without_file_cache = false;
+    settings.use_page_cache_with_distributed_cache = false;
+    settings.use_page_cache_for_object_storage = false;
+    settings.use_page_cache_for_local_disks = false;
+    return settings;
+}
+
 PackedFilesHeadPtr StorageSharedMergeTree::readMetadata(const PartRecord & record, const std::string & path, size_t size, const String & hash) const
 {
     auto try_read = [&](const ReadSettings & settings)
@@ -1192,12 +1202,7 @@ PackedFilesHeadPtr StorageSharedMergeTree::readMetadata(const PartRecord & recor
     /// The bytes can come from a cache of this server. If its copy stayed there, each later attempt would find it again.
     const auto object = overlay_disk->getStorageObjects(path).front().remote_path;
     overlay_disk->getObjectStorage()->removeCacheIfExists(object);
-    settings.enable_filesystem_cache = false;
-    settings.use_page_cache_for_disks_without_file_cache = false;
-    settings.use_page_cache_with_distributed_cache = false;
-    settings.use_page_cache_for_object_storage = false;
-    settings.use_page_cache_for_local_disks = false;
-    auto res = try_read(settings);
+    auto res = try_read(disableCaches(settings));
     if (!res)
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "The object {} of the part {} ({}) is damaged: the hash of its first {} bytes is not {}, as its record in Keeper says",
@@ -1461,6 +1466,19 @@ std::exception_ptr StorageSharedMergeTree::explainMissingObject(const IMergeTree
         fmt::format("{} of the table {}", part.name, getStorageID().getNameForLogs()), updater->tryGetProtector(part));
 }
 
+void StorageSharedMergeTree::checkArchiveInMemory(const IMergeTreeDataPart & part) const
+{
+    const auto * packed = dynamic_cast<const DataPartStorageOnDiskPacked *>(&part.getDataPartStorage());
+    const auto archive = packed ? packed->getArchiveInMemory() : nullptr;
+    if (!archive)
+        return;
+
+    const auto path = std::filesystem::path(packed->getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
+    const auto object = PackedFilesHead::tryRead(overlay_disk, path, disableCaches(getReadSettings()), archive->getData().size());
+    if (!object || object->getData() != archive->getData())
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object of the part {} is not the same as the copy in the memory of this server", part.name);
+}
+
 std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationTasksPtr & check_task_list)
 {
     auto & tasks = assert_cast<PartValidationTasks &>(*check_task_list);
@@ -1472,6 +1490,8 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
     const auto & part = tasks.parts[index];
     try
     {
+        /// Everything else is read from memory for a tiny part, but only its object lasts.
+        checkArchiveInMemory(*part);
         bool is_broken_projection = false;
         checkDataPart(part, /*require_checksums=*/ true, is_broken_projection, /*is_cancelled=*/ [] { return false; }, /*throw_on_broken_projection=*/ true);
         return CheckResult(part->name, true, "");

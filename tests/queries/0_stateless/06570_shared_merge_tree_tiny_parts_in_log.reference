@@ -25,3 +25,9 @@ ten_columns	0
 wide	0
 -- requests of the merge
 2	0
+-- CHECK TABLE with and without the object
+all_0_0_0	1
+all_0_0_0	0
+1	32
+all_0_0_0	0
+all_0_0_0	1

@@ -64,15 +64,18 @@ PackedFilesHeadPtr PackedFilesHead::create(std::string_view data)
     return makeServerOwned<PackedFilesHead>(data);
 }
 
-bool PackedFilesHead::tryKeepWholeArchive() const noexcept
+bool PackedFilesHead::hasRoomForWholeArchive(size_t size) noexcept
 {
     static constexpr CurrentMetrics::Value max_bytes_of_archives = 128 * 1024 * 1024;
-    const auto size = static_cast<CurrentMetrics::Value>(data.size());
+    return CurrentMetrics::get(CurrentMetrics::PackedPartArchiveBytes) + static_cast<CurrentMetrics::Value>(size) <= max_bytes_of_archives;
+}
 
+bool PackedFilesHead::tryKeepWholeArchive() const noexcept
+{
     /// Several threads can pass this at the same time, and then it is a bit more.
-    if (CurrentMetrics::get(CurrentMetrics::PackedPartArchiveBytes) + size > max_bytes_of_archives)
+    if (!hasRoomForWholeArchive(data.size()))
         return false;
-    metric_increment = CurrentMetrics::Increment(CurrentMetrics::PackedPartArchiveBytes, size);
+    metric_increment = CurrentMetrics::Increment(CurrentMetrics::PackedPartArchiveBytes, static_cast<CurrentMetrics::Value>(data.size()));
     return true;
 }
 
