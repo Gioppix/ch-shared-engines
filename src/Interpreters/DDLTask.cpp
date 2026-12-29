@@ -866,6 +866,7 @@ ContextMutablePtr DatabaseReplicatedTask::makeQueryContext(ContextPtr from_conte
 
     auto txn = std::make_shared<ZooKeeperMetadataTransaction>(
         zookeeper, database->zookeeper_path, is_initial_query, entry_path, getActiveNodePath());
+    txn->setReportPaths({getActiveNodePath(), getFinishedNodePath(), getOpToUpdateLogPointer()->getPath()});
     query_context->initZooKeeperMetadataTransaction(txn);
 
     if (is_initial_query)
@@ -937,6 +938,23 @@ UInt32 DDLTaskBase::getLogEntryNumber(const String & log_entry_name)
     UInt32 num = parse<UInt32>(log_entry_name.substr(strlen(name)));
     chassert(num < std::numeric_limits<Int32>::max());
     return num;
+}
+
+void ZooKeeperMetadataTransaction::moveOpsBeforeReportTo(Coordination::Requests & other_ops)
+{
+    chassert(!report_paths.empty());
+    Coordination::Requests all_ops;
+    moveOpsTo(all_ops);
+    for (auto & op : all_ops)
+        (std::ranges::contains(report_paths, op->getPath()) ? ops : other_ops).push_back(std::move(op));
+    is_report_deferred = true;
+}
+
+Coordination::Requests ZooKeeperMetadataTransaction::takeDeferredReport()
+{
+    if (!std::exchange(is_report_deferred, false))
+        return {};
+    return std::exchange(ops, {});
 }
 
 void ZooKeeperMetadataTransaction::commit()

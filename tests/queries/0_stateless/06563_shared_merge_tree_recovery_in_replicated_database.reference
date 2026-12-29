@@ -1,0 +1,57 @@
+-- the report waits
+reported by	0
+reported by	1
+2
+-- the statement names another table: alias
+reported by	0
+reported by	1
+0
+reported by	0
+reported by	1
+8
+-- the statement names another table: view
+reported by	0
+reported by	1
+0
+reported by	0
+reported by	1
+8
+-- the statement is killed before that. The worker of the database reports it
+(QUERY_WAS_CANCELLED)
+reported by	0
+reported by	1
+3
+-- the same, and the worker cannot read the log of the table at first
+reported by	0
+reported by	1
+6
+-- the table is restarted: kill
+reported by	0
+reported by	1
+7
+-- the table is restarted: restart
+reported by	0
+reported by	1
+7
+-- another statement was reported and still waits for its mutation. It does not stop the queue
+reported by	0
+reported by	1
+1
+1
+1	1
+-- the database is stopped before that
+reported by	0
+reported by	1
+4
+-- it takes too long, so the entry is never reported, and the next ones get through
+(TIMEOUT_EXCEEDED)
+The query was committed nevertheless
+k
+v
+other
+reported by	0
+reported by	0
+0
+1
+0
+5

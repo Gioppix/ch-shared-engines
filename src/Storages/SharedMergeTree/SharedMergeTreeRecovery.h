@@ -15,7 +15,7 @@ namespace DB
 
 class StorageSharedMergeTree;
 
-/** Everything that a table with the feature `recovery` does while it is in use, see `RECOVERY.md`:
+/** Everything that a table with the feature `Format::recovery` does while it is in use, see `RECOVERY.md`:
   * - It writes the entries of the log into the object storage as deltas, in each period, and at once if a statement waits for them.
   * - From time to time it folds them into a new state, a base, and deletes what is older. Otherwise a recovery would take longer and longer.
   * - It looks whether somebody has begun to recover the table in another Keeper. Then nothing may be committed or deleted here any more.
@@ -40,6 +40,8 @@ public:
     std::optional<Problem> check(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid);
     /// Something was found in the current session that `check` has to look at.
     bool hasProblem() const { return has_problem; }
+    /// Of the table that was checked last.
+    bool isOn() const { return generation != 0; }
 
     /// Before each commit. A recovery waits for ten periods before it looks for the last inserts, so nobody commits for longer than that
     /// without a look. Usually it is not longer ago, and then this costs nothing.

@@ -1774,6 +1774,30 @@ bool SharedMergeTreeSession::removeMember(
     }
 }
 
+bool SharedMergeTreeSession::isOnlyLocal() const
+{
+    using OpenState = SharedMergeTreeKeeper::OpenState;
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::isOnlyLocal");
+    if (!has_uuid)
+        return true;
+    const auto opened = open(*getKeeper());
+    switch (opened.state)
+    {
+        case OpenState::Missing:
+        case OpenState::Empty:
+        case OpenState::Foreign:
+        /// Another statement has dropped it.
+        case OpenState::Dropping:
+            return true;
+        case OpenState::Recovery:
+        case OpenState::Damaged:
+            return false;
+        /// The name can also belong to a copy of this server, but only an observation would tell.
+        case OpenState::Table:
+            return !opened.member || !belongsTo(*opened.member, identity);
+    }
+}
+
 void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled, bool wait_for_owner)
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::leave");

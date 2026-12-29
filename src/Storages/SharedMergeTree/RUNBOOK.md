@@ -18,6 +18,7 @@ For the person who operates servers with `SharedMergeTree` tables. Each part say
 - **The clocks of the Keeper nodes** have to be synchronized. The time for which removed data stays is measured with them.
 - **The bucket:** all servers use the same bucket and prefix, and nothing else writes there. Prepare a policy that denies `DeleteObject` for this prefix, so that you can switch it on within a minute. Versioning of the bucket is the only way back for an object that was deleted.
 - **`background_schedule_pool_size`** stays at its default of 512 or above. With 16 threads and 1,000 tables, merges of all engines on the server fall behind (measured 2026-12-27).
+- **Many tables on a server:** with about 1,000 tables, set `tables_loader_foreground_pool_size`, `tables_loader_background_pool_size` and `database_catalog_shutdown_table_concurrency` to 32. A server starts and stops only as many tables at once as these pools have threads, by default one for each CPU, and a table of this engine spends this time waiting for Keeper. The numbers are in "Start, stop and update". Fewer tables were not measured.
 - **No `compatibility` below 26.9 in the profile of the users.** It turns off `load_marks_asynchronously`, and below 27.1 also `load_primary_index_asynchronously`. Then queries that are not in the cache wait for one request after the other. Measured on 2026-12-27 with 26 ms for each request: 4.4 s instead of 0.4 s for a query over many columns. If an older `compatibility` is needed, set both to `1` explicitly.
 - **Monitoring:** the alerts of the next part.
 
@@ -40,13 +41,13 @@ SELECT metric, toFloat64(value) FROM system.metrics WHERE metric = 'ReadonlyRepl
 | `SharedMergeTreeMaxTimeSinceCleaning` above 86,400 | at once | nothing was deleted for a day, the bucket grows | "The bucket grows" |
 | `SharedMergeTreeMaxObjectsDeletedInHour` far above the usual | at once | a large partition was dropped, or something deletes too much | "Too much is deleted" |
 | `SharedMergeTreeMaxUnresolvedAttempts` above 0 | 30 minutes | it is not known whether some inserts were committed | "Keeper is away" |
-| a row in `system.shared_merge_tree_dropped` that is older than 10 days, or has the state `removing records` for more than an hour | | the objects of a dropped table stay | `last_error` there, on all servers |
+| a row in `system.shared_merge_tree_dropped` that is older than 10 days, or has the state `removing records` for more than an hour | | the objects of a dropped table stay | `last_error` there, on all servers. If it says that no object `end` says that the table was dropped, and the server that has dropped it never comes back: create a table with this `path` and the same storage policy, and drop it. `CREATE` finishes the old drop first |
 
 The times and the 300 seconds are a proposal and have not been tried in operation.
 
 ## Start, stop and update
 
-- **Stop a server** with `SIGTERM` (`systemctl stop`), not with `SIGKILL`. Then it leaves all tables properly, and the next start has nothing to wait for.
+- **Stop a server** with `SIGTERM` (`systemctl stop`), not with `SIGKILL`. Then it leaves all tables properly, and the next start has nothing to wait for. Give it 120 seconds before anything kills it, for example with `terminationGracePeriodSeconds` in Kubernetes, where the default is 30. With 1,000 tables on one server with 8 CPUs, 35 stops took 1.1 to 7.6 s (measured 2026-12-29, release build, two shared machines). On one of the machines the median was 3.1 s with the default of `database_catalog_shutdown_table_concurrency` (7 stops) and 1.3 s with 32 (8 stops). A stop writes to Keeper for each table, so a slow Keeper makes it longer. Several servers were not measured.
 - **After a crash or `SIGKILL`:** start it again on the same machine with the same data directory. It loses nothing and takes its tables back. If the machine was restarted, or the data directory is on another machine, each table first makes sure that the old process is gone, which takes up to 40 seconds with the default session timeout.
 - **It is ready** when this returns 0:
 
@@ -54,7 +55,15 @@ The times and the 300 seconds are a proposal and have not been tried in operatio
 SELECT count() FROM system.replicas WHERE engine LIKE 'Shared%' AND (is_readonly OR absolute_delay > 10);
 ```
 
-  With 1,000 tables it took about 2.5 minutes after a `kill -9` until all of them took inserts again (measured 2026-12-27 on a machine under high load).
+  With 1,000 tables it took about 2.5 minutes after a `kill -9` until all of them took inserts again (measured 2026-12-27 on a machine under high load). After an orderly stop it is much shorter. Seconds from the start of the process until all 1,000 tables could be written, median, smallest and largest value (measured 2026-12-29, one server with 8 CPUs, release build, Keeper on the same machine, two machines that others used too):
+
+| `tables_loader_*_pool_size` | merges are switched off | merges are on |
+|---|---|---|
+| default, here 8 | 11.5 (6.2 to 20.5, 14 starts) | 13.6 (10.3 to 32.2, 12 starts) |
+| 32 | 6.3 (3.9 to 10.4, 5 starts) | 12.6 (8.1 to 17.2, 3 starts) |
+
+  With merges on, 3 starts were not enough to show that 32 threads help. The tables look for merges at the same time and ask Keeper too.
+
 - **Several servers:** one after the other. Go on with the next one when the last one is ready.
 - **A server that is away for more than 10 minutes** (`shared_merge_tree_inactive_replica_cutoff_seconds`) does not hold up the others any more. When it comes back, it reads the whole list of parts again. Nothing is lost.
 - **Update and downgrade:** servers with an older and a newer version can use the same tables, so update one after the other. **You can go back** as long as nobody has used a new feature of the engine that needs another format. The first use adds it to `T/format`, and it needs a setting. After that an older server refuses the table with `UNKNOWN_FORMAT_VERSION` and the name of the feature, and changes nothing. So update all servers and wait some days before you use such a feature. **The files of the parts are not covered by that.** All replicas share them, and for them the rules of ClickHouse for an update and a downgrade apply, as for `MergeTree`. A newer version can write them in a way that the older one cannot read, only because the default of a setting has changed, for example of `serialization_info_version` or `string_serialization_version`, and nothing warns you before. So look for such changes in the release notes before the update, and keep the old values in the section `replicated_merge_tree` of the server configuration, which counts for this engine, until you do not need the way back any more. **Tables that were created with recovery** have to be dropped before the update, with the version that has made them. `SELECT value FROM system.zookeeper WHERE path = '<path of the table>' AND name = 'format'` shows `feature: recovery draft` for them.
@@ -63,6 +72,8 @@ SELECT count() FROM system.replicas WHERE engine LIKE 'Shared%' AND (is_readonly
 
 - **Add:** create the table on the new server with the same UUID, see "Create a table" on the page for users. No data is copied. Queries are slower until the cache is filled.
 - **Remove a server that still runs:** `DROP TABLE` on this server. **Not on the last replica:** that drops the table with its data. So look at `active_replicas` in `system.replicas` first, directly before each `DROP`: it has to be above 1. `total_replicas` is no help here, because the name of a dropped replica stays for 8 minutes (`database_atomic_delay_before_drop_table_sec`), so after the first of two servers it still shows 2. **Not in a `Replicated` database:** there, `DROP TABLE` drops the table on all servers. Stop the server instead, and treat it like one that is gone for good.
+- **`DROP TABLE` says that the size cannot be checked:** the replica has not read its parts since the server was started, and the error names the reason. Remove that first if you can. If the table has to go anyway, add `SETTINGS max_table_size_to_drop = 0`. If no other replica is left, this drops the data, too.
+- **`DROP TABLE` or `TRUNCATE` in a `Replicated` database with several shards ends with a timeout:** each shard checks its own data against `max_table_size_to_drop`. If another shard refuses, the client only sees the timeout, and the reason is in the log of the servers of that shard. After a while their database goes on without the statement. After `TRUNCATE`, the rows of that shard are still there: repeat it with `SETTINGS max_table_size_to_drop = 0`. After `DROP TABLE`, the table is in the database `<db>_broken_replicated_tables` on each server of that shard and keeps its storage until it is dropped there on each of them, with the same setting.
 - **A server that is gone for good:** on another server, first look, then remove it from all tables at once. Otherwise a `DROP TABLE` on the other servers never frees the storage:
 
 ```sql

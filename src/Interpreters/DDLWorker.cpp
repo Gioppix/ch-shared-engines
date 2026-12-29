@@ -35,6 +35,7 @@
 #include <Storages/StorageProxy.h>
 
 #include <Poco/Timestamp.h>
+#include <Common/FailPoint.h>
 #include <Common/OpenTelemetryTraceContext.h>
 #include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
@@ -94,6 +95,11 @@ namespace ErrorCodes
     extern const int TOO_MANY_SIMULTANEOUS_QUERIES;
     extern const int NO_ZOOKEEPER;
     extern const int UNKNOWN_FORMAT_VERSION;
+}
+
+namespace FailPoints
+{
+    extern const char ddl_worker_short_wait_for_durability[];
 }
 
 constexpr const char * TASK_PROCESSED_OUT_REASON = "Task has been already processed";
@@ -388,7 +394,8 @@ void DDLWorker::scheduleTasks(bool reinitialized)
                 chassert(task->was_executed);
                 /// Status must be written (but finished/ node may not exist if entry was deleted).
                 /// If someone is deleting entry concurrently, then /active status dir must not exist.
-                chassert(zookeeper->exists(task->getFinishedNodePath()) || !zookeeper->exists(zkutil::joinZooKeeperPath(task->entry_path, "active")));
+                chassert(!task->is_reported || zookeeper->exists(task->getFinishedNodePath())
+                    || !zookeeper->exists(zkutil::joinZooKeeperPath(task->entry_path, "active")));
                 ++task_it;
             }
             else if (task->was_executed)
@@ -663,6 +670,8 @@ bool DDLWorker::tryExecuteQuery(DDLTaskBase & task, const ZooKeeperPtr & zookeep
             /// but some queries does not support it, so we have to do it here.
             if (!txn->isExecuted())
                 txn->commit();
+            for (auto & op : txn->takeDeferredReport())
+                task.ops.push_back(std::move(op));
         }
     }
     catch (const DB::Exception & e)
@@ -809,19 +818,34 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
             LOG_DEBUG(log, "Executing query: {}", task.query_for_logging);
 
             StoragePtr storage;
+            auto table_id = StorageID::createEmpty();
             if (auto * query_with_table = dynamic_cast<ASTQueryWithTableAndOutput *>(task.query.get()); query_with_table)
             {
                 if (query_with_table->table)
                 {
                     /// It's not CREATE DATABASE
-                    auto table_id = context->tryResolveStorageID(*query_with_table, Context::ResolveOrdinary);
+                    table_id = context->tryResolveStorageID(*query_with_table, Context::ResolveOrdinary);
                     storage = DatabaseCatalog::instance().tryGetTable(table_id, context);
+                    /// `SYSTEM RESTART REPLICA` takes the table away and holds this guard until it is back. Without the table, nobody would
+                    /// see that only one replica of the shard may execute the task.
+                    if (!storage && !task.is_committed_by_this_host && !table_id.database_name.empty() && canBeExecutedOnLeader(task.query))
+                    {
+                        const auto guard = DatabaseCatalog::instance().getDDLGuard(table_id.database_name, table_id.table_name, nullptr);
+                        storage = DatabaseCatalog::instance().tryGetTable(table_id, context);
+                    }
                 }
 
                 task.execute_on_single_replica = storage && taskShouldBeExecutedOnLeader(task.query, storage) && !task.is_circular_replicated;
             }
 
-            if (task.execute_on_single_replica)
+            if (isAlreadyExecuted(task, *zookeeper))
+            {
+                LOG_DEBUG(log, "Task {} has already been executed, only its report is missing", task.entry_name);
+                task.execution_status = ExecutionStatus(0);
+                if (auto op = task.getOpToUpdateLogPointer())
+                    task.ops.push_back(op);
+            }
+            else if (task.execute_on_single_replica)
             {
                 retriable = !tryExecuteQueryOnSingleReplica(task, storage, task.entry_path, zookeeper, execute_on_single_replica_lock);
             }
@@ -830,6 +854,12 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
                 storage.reset();
                 retriable = !tryExecuteQuery(task, zookeeper, internal_query);
             }
+            storage.reset();
+
+            /// If this replica has committed the task together with its report, nothing is left. Otherwise the engine has deferred the report,
+            /// or another replica has executed the task.
+            if (task.execution_status.code == 0 && !task.ops.empty() && dynamic_cast<DatabaseReplicatedTask *>(&task))
+                waitForDurability(task, table_id);
         }
         catch (const Coordination::Exception &)
         {
@@ -889,14 +919,69 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
     /// Active node was removed in multi ops
     active_node->setAlreadyRemoved();
 
-    task.createSyncedNodeIfNeed(zookeeper);
+    if (task.is_reported)
+        task.createSyncedNodeIfNeed(zookeeper);
     updateMaxDDLEntryID(task.entry_name);
     task.completely_processed = true;
     subsequent_errors_count = 0;
 }
 
+void DDLWorker::waitForDurability(DDLTaskBase & task, const StorageID & table_id)
+{
+    /// The default of `distributed_ddl_task_timeout`: after that, the client has given up.
+    UInt64 max_wait_ms = 180'000;
+    UInt64 min_wait_ms = 10'000;
+    fiu_do_on(FailPoints::ddl_worker_short_wait_for_durability, { max_wait_ms = min_wait_ms = 3'000; });
+    const UInt64 timeout_ms = std::max(min_wait_ms, max_wait_ms - std::min(max_wait_ms, task.waited_for_initial_query_ms));
+    const auto check_stopped = [this]
+    {
+        if (stop_flag)
+            throw Exception(ErrorCodes::UNFINISHED, "Replication was stopped");
+    };
+    const Stopwatch watch;
+    for (size_t failures = 0;; ++failures)
+    {
+        try
+        {
+            check_stopped();
+            const UInt64 elapsed_ms = std::min(timeout_ms, watch.elapsedMilliseconds());
+            DatabaseCatalog::instance().getTable(table_id, context)->waitForDurability(timeout_ms - elapsed_ms, check_stopped);
+            return;
+        }
+        catch (Exception & e)
+        {
+            const bool is_too_late = watch.elapsedMilliseconds() >= timeout_ms;
+            e.addMessage("The query was committed nevertheless, as the entry {} of the database", task.entry_name);
+            /// The worker takes the entry over, see `DatabaseReplicatedDDLWorker::initAndCheckTask`.
+            if (task.is_initial_query || stop_flag)
+                throw;
+            tryLogCurrentException(log, fmt::format("The entry {} is not reported as finished{}, because the change of the table {} is not safe yet",
+                task.entry_name, is_too_late ? "" : " so far", table_id.getNameForLogs()));
+            if (is_too_late)
+            {
+                task.is_reported = false;
+                std::erase_if(task.ops, [&](const auto & op) { return op->getPath() == task.getFinishedNodePath(); });
+                return;
+            }
+        }
+        /// Nobody else would report the entry later, so no error ends this before the time is over. For example, `SYSTEM RESTART REPLICA`
+        /// ends the wait in the old table, and there is none until the new one is loaded. It cannot be dropped, because that is a later entry.
+        sleepForMilliseconds(std::min<UInt64>(1000, 100ULL << std::min<size_t>(failures, 4)));
+    }
+}
 
-bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage)
+
+bool DDLWorker::isAlreadyExecuted(const DDLTaskBase & task, zkutil::ZooKeeper & zookeeper) const
+{
+    if (task.is_committed_by_this_host)
+        return true;
+    /// Otherwise `tryExecuteQueryOnSingleReplica` looks. An `Alias` or a materialized view does not say that it is replicated as long as its
+    /// target is away.
+    return !task.is_initial_query && !task.execute_on_single_replica && dynamic_cast<const DatabaseReplicatedTask *>(&task)
+        && canBeExecutedOnLeader(task.query) && zookeeper.exists(zkutil::joinZooKeeperPath(task.getShardNodePath(), "executed"));
+}
+
+bool DDLWorker::canBeExecutedOnLeader(const ASTPtr & ast_ddl)
 {
     /// Pure DROP queries have to be executed on each node separately
     if (auto * query = ast_ddl->as<ASTDropQuery>(); query && query->kind != ASTDropQuery::Kind::Truncate)
@@ -928,16 +1013,28 @@ bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const Stora
             alter->isCommentAlter() ||
             alter->isSettingsOrCommentAlter())
             return false;
+    }
 
-        /// A materialized view hands the mutations of an `ALTER` to its inner table, so for an `ALTER` made of mutations
-        /// only, the inner table's replication decides where it runs.
-        auto is_mutation = [](const ASTPtr & child)
-        {
-            const auto * command = child->as<ASTAlterCommand>();
-            return command->type != ASTAlterCommand::EXECUTE_COMMAND && !AlterCommand::parse(command) && !PartitionCommand::parse(command);
-        };
-        if (auto view = castStorage<StorageMaterializedView>(storage, DeferredTable::Load); view && view->hasInnerTable()
-            && alter->command_list && std::ranges::all_of(alter->command_list->children, is_mutation))
+    return true;
+}
+
+bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage)
+{
+    if (!canBeExecutedOnLeader(ast_ddl))
+        return false;
+
+    /// A materialized view hands a `TRUNCATE` and the mutations of an `ALTER` to its inner table, so for a `TRUNCATE` and for an `ALTER`
+    /// made of mutations only, the inner table's replication decides where it runs.
+    auto is_mutation = [](const ASTPtr & child)
+    {
+        const auto * command = child->as<ASTAlterCommand>();
+        return command->type != ASTAlterCommand::EXECUTE_COMMAND && !AlterCommand::parse(command) && !PartitionCommand::parse(command);
+    };
+    const auto * alter = ast_ddl->as<ASTAlterQuery>();
+    if (ast_ddl->as<ASTDropQuery>()
+        || (alter && alter->command_list && std::ranges::all_of(alter->command_list->children, is_mutation)))
+    {
+        if (auto view = castStorage<StorageMaterializedView>(storage, DeferredTable::Load); view && view->hasInnerTable())
         {
             auto target = view->tryGetTargetTable();
             return target && target->supportsReplication();
