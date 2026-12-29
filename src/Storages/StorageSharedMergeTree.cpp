@@ -237,6 +237,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     mutations_task->deactivate();
     cleaner = std::make_unique<SharedMergeTreeCleaner>(*this, table_id_, getContext());
     recovery = std::make_unique<SharedMergeTreeRecovery>(*this, table_id_, getContext());
+    new_parts_loader = std::make_unique<SharedMergeTreeNewPartsLoader>(*this, overlay_disk, log.load());
     updater = std::make_unique<SharedMergeTreePartsUpdater>(*this, table_id_, getContext());
     session = std::make_unique<SharedMergeTreeSession>(
         getContext(), table_id_, getIdentity(zookeeper_info, table_id_, getContext()),
@@ -572,6 +573,9 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
         session->stop();
     if (updater)
         updater->stop();
+    /// Afterwards, because the updater gives it new parts until it stops.
+    if (new_parts_loader)
+        new_parts_loader->wait();
     /// Leaving the table closes the epoch too, and while it is open, nobody can take the name in between.
     if (session)
         session->disconnect(/*close_epoch=*/ !is_drop && updater && !updater->isAnyPartInUse());
@@ -1201,7 +1205,8 @@ void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, con
     part.renameTo(directory_name, /*remove_new_dir_if_exists=*/ false);
 }
 
-MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRecord & record, const std::optional<String> & small_files)
+MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(
+    const PartRecord & record, const std::optional<String> & small_files, bool load_archive)
 {
     Stopwatch watch;
     ProfileEvents::Counters counters;
@@ -1234,6 +1239,12 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         {
             throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while the part {} is opened", record.name);
         });
+
+        if (load_archive)
+        {
+            const auto path = directory / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
+            new_parts_loader->load(path, overlay_disk->getFileSize(path));
+        }
 
         const auto volume = std::make_shared<SingleDiskVolume>("volume_" + record.name, overlay_disk, 0);
         auto builder = [&]
@@ -1305,6 +1316,8 @@ bool StorageSharedMergeTree::removeUnusedParts()
 std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr, SharedMergeTreeMutationsPtr>
 StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) const
 {
+    new_parts_loader->onQuery();
+
     auto check_cancelled = [query_status = local_context->getProcessListElementSafe()]
     {
         if (query_status)

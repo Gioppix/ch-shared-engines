@@ -1130,13 +1130,20 @@ A sweep begins once in `shared_merge_tree_sweep_period` (1 day by default, 0 for
 | Open a part | packed: nothing if the log entry has the small files, otherwise one ranged `GET` of the head. Full: one `GET` for the marks file of the first column of the part and of each projection, and before them one for the manifest if the log entry does not have it |
 | Many parts at once | own pool for IO. Its size does not depend on CPU threads |
 | Prune before opening | the record holds rows, bytes, partition value and min/max of the partition key |
-| Primary index and marks | for a **new** part the replica loads the whole head in the background as soon as it learns about the part, on the same IO pool. A part that is still missing when a query arrives is loaded there too, for all parts of the query at once |
+| Primary index and marks | when a query needs them, for all parts of the query at once. `prewarm_primary_key_cache` and `prewarm_mark_cache` can load them earlier, and are off by default, as for every engine |
 | Data | the filesystem cache of the disk, prefetching and range reads as for any S3 disk |
+| New parts of other servers | loaded into the filesystem cache in the background, see below |
 | Restart | heads and manifests come from the filesystem cache on local disk, if it survived |
 
 **Waiting for object storage must not use up CPU limits.** Threads that load indexes only wait. Today three limits meant for CPU and memory hold them back: `max_threads`, the slots of `use_concurrency_control` and `max_threads_min_free_memory_per_thread`. Measured on 2026-12-26 on a busy machine with 4 CPUs: a cold point lookup over 1,000 packed parts, one `GET` of 26 ms for each, took 4.5 s with 8 threads, 2.2 s with 64 threads without concurrency control, and about 0.1 s hot. So index loading runs on the IO pool, outside these limits, and has its own limit for memory.
 
-Loading heads in the background costs one `GET` for each new part and replica. A join does not do it for the whole table, only for parts that queries need. `prewarm_primary_key_cache` and `prewarm_mark_cache` control it, and are on by default for this engine.
+**New parts of other servers are loaded in the background** (`SharedMergeTreeNewPartsLoader`). A part is visible as soon as its entry is applied, and then the first query that meets it waits for a request. While somebody inserts all the time, that is nearly every query (measured by perf on 2026-12-29: a scan of 7 ms took 33 to 37 ms when it met such a part). So a packed part of up to 4 MiB (`shared_merge_tree_max_bytes_of_new_part_to_load`) that comes with the entry of an insert is read into the filesystem cache with one `GET` for its whole archive. If the entry has no small files, this request replaces the one that opens the part.
+
+- It holds back nothing: neither the entry, nor the position, nor the visibility of the part. If it fails, the query reads the part itself.
+- A query that comes meanwhile waits in the filesystem cache for the same request. So there is still one `GET` for each new part and server.
+- It costs that one `GET` also if no query ever needs the part. So it is only done if a query has read the table on this server in the last five minutes.
+- It has a pool of its own, because queries wait for the pool that opens parts. If too many parts wait, new ones are left out.
+- Not for the parts of a join, and not for merged parts, see "After a merge" below.
 
 **Every cache of the content of a part is keyed by its uid, never by its name alone.** The caches of the disk are, because they use the key of the object. The ones in memory are not: marks, marks of indexes, primary index, statistics and vector indexes take the path with the **name** of the part (`getRelativePathOfActivePart`), the columns cache and the query condition cache the table UUID and the name. In this engine a name can stand for two contents on one server:
 

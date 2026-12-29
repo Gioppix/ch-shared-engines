@@ -245,6 +245,8 @@ public:
         /// The copy from this log entry, until the part is open. Only used by whoever opens the part.
         std::optional<String> small_files;
         Int64 small_files_entry = -1;
+        /// Another server has inserted it, and its data goes into the filesystem cache in the background.
+        bool should_load = false;
 
         /// Guarded by `opening_mutex`.
         MergeTreeData::DataPartPtr part;
