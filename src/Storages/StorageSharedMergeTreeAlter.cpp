@@ -21,7 +21,6 @@
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
-#include <Storages/SharedMergeTree/SharedMergeTreeOnClusterStatement.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/checkAlterOfDerivedData.h>
 #include <Storages/Statistics/Statistics.h>
@@ -161,7 +160,7 @@ void StorageSharedMergeTree::alter(
     if (commands.areNonReplicatedAlterCommands())
         alterLocally(commands, query_context, table_lock_holder);
     else
-        SharedMergeTreeOnClusterStatement::run(query_context, [&] { alterSchema(commands, query_context, table_lock_holder, ddl_guard); });
+        alterSchema(commands, query_context, table_lock_holder, ddl_guard);
 }
 
 bool StorageSharedMergeTree::changesDefinitionInDatabase(const ContextPtr & query_context) const

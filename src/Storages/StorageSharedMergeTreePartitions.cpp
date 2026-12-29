@@ -43,7 +43,6 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
-#include <Storages/SharedMergeTree/SharedMergeTreeOnClusterStatement.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
@@ -1064,15 +1063,7 @@ void StorageSharedMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &
 {
     /// The other replicas do not have it anyway.
     table_lock.release();
-    SharedMergeTreeOnClusterStatement::run(query_context, [&] { dropPartitions({}, /*detach=*/ false, query_context); });
-}
-
-Pipe StorageSharedMergeTree::alterPartition(
-    const StorageMetadataPtr & metadata_snapshot, const PartitionCommands & commands, ContextPtr query_context)
-{
-    Pipe res;
-    SharedMergeTreeOnClusterStatement::run(query_context, [&] { res = MergeTreeData::alterPartition(metadata_snapshot, commands, query_context); });
-    return res;
+    dropPartitions({}, /*detach=*/ false, query_context);
 }
 
 void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, ContextPtr query_context)

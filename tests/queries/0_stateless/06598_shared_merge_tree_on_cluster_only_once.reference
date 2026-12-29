@@ -19,5 +19,8 @@ so it is not executed again
 k
 v
 added
+-- an error in a later command of the same statement
+so it is not executed again
+1
 -- an error before the commit
 2

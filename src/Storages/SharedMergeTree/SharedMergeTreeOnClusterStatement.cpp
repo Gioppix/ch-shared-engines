@@ -25,9 +25,6 @@ namespace
 
 struct State
 {
-    /// Empty for all other statements. One `ALTER` can have several commands that reach the table one after the other, for example `UPDATE` and
-    /// `DROP PARTITION`, and is repeated as a whole. So the state stays until the next statement, which has another id, also if it is a repetition.
-    String query_id;
     bool is_sent = false;
     bool has_committed = false;
 };
@@ -61,15 +58,15 @@ void SharedMergeTreeOnClusterStatement::run(const ContextPtr & query_context, co
         return;
     }
 
-    if (auto query_id = query_context->getCurrentQueryId(); state.query_id != query_id)
-        state = {.query_id = std::move(query_id)};
+    state = {};
     try
     {
         execute();
-        fiu_do_on(FailPoints::smt_on_cluster_fail_after_commit,
-        {
-            throw Exception(ErrorCodes::MEMORY_LIMIT_EXCEEDED, "Injected failure after the statement was committed");
-        });
+        if (state.has_committed)
+            fiu_do_on(FailPoints::smt_on_cluster_fail_after_commit,
+            {
+                throw Exception(ErrorCodes::MEMORY_LIMIT_EXCEEDED, "Injected failure after the statement was committed");
+            });
     }
     catch (...)
     {

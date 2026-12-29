@@ -15,17 +15,19 @@ namespace DB
   *
   * Not in a `Replicated` database: there the commit finishes the entry of the database too, so its worker may repeat the statement, and has to.
   *
-  * Not covered: a server that dies between the commit and the report to `DDLWorker`. Another replica executes the statement again then. And an
-  * `ALTER` with several kinds of commands, such as `UPDATE` and `DROP PARTITION`, if the interpreter refuses a later one after the first was
-  * committed: this error does not come from the table.
+  * An `ALTER` can have several kinds of commands, such as `UPDATE` and `DROP PARTITION`, which the interpreter gives to the table one after the
+  * other. It is repeated as a whole. So this is around the whole statement, because an error between two of them does not come from the table.
+  *
+  * Not covered: a server that dies between the commit and the report to `DDLWorker`. Another replica executes the statement again then.
   */
 class SharedMergeTreeOnClusterStatement
 {
 public:
-    /// In the thread that commits the statement.
+    /// Only for `DDLWorker`. The statement has to be committed in this thread.
     static void run(const ContextPtr & query_context, const std::function<void()> & execute);
 
-    /// For `SharedMergeTreeKeeper::Commit`. They only matter in the thread of such a statement.
+    /// For `SharedMergeTreeKeeper::Commit`, except for the results of merges and mutations, which may be repeated. They only matter in the thread
+    /// of such a statement.
     static void setSent();
     static void setCommitted();
     /// It is proven that the last commit is not in the log and never will be.

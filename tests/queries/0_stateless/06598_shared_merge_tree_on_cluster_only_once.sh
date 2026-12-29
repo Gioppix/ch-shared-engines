@@ -103,6 +103,12 @@ sql "SYSTEM DISABLE FAILPOINT smt_on_cluster_fail_after_commit"
 sql "SELECT count() FROM target"
 sql "SELECT name FROM system.columns WHERE database = currentDatabase() AND table = 'target' ORDER BY position"
 
+echo "-- an error in a later command of the same statement"
+create several
+get_error "ALTER TABLE several $on_cluster UPDATE v = v + 1 WHERE 1, ADD COLUMN added UInt8, UPDATE added = (SELECT throwIf(1, 'like without memory', 241::Int16)) WHERE 1
+    SETTINGS allow_custom_error_code_in_throwif = 1"
+sql "SELECT v FROM several"
+
 echo "-- an error before the commit"
 get_error "ALTER TABLE target $on_cluster DROP COLUMN missing"
 sql "ALTER TABLE target $on_cluster DROP COLUMN added FORMAT Null"

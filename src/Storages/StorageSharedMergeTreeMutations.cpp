@@ -15,7 +15,6 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/ReadColumns.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
-#include <Storages/SharedMergeTree/SharedMergeTreeOnClusterStatement.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Common/Exception.h>
 #include <Common/ErrorCodes.h>
@@ -413,11 +412,6 @@ Int64 StorageSharedMergeTree::commitMutation(
 void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPtr query_context)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::mutate");
-    SharedMergeTreeOnClusterStatement::run(query_context, [&] { mutateOnce(commands, query_context); });
-}
-
-void StorageSharedMergeTree::mutateOnce(const MutationCommands & commands, const ContextPtr & query_context)
-{
     const auto query_status = query_context->getProcessListElementSafe();
     auto check_cancelled = [&]
     {
