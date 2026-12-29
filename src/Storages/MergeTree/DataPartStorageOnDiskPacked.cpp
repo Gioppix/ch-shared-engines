@@ -796,6 +796,12 @@ void DataPartStorageOnDiskPacked::releaseHead()
     projection_heads.clear();
 }
 
+PackedFilesHeadPtr DataPartStorageOnDiskPacked::getArchiveInMemory() const
+{
+    const auto current_reader = reader.get();
+    return current_reader ? current_reader->getArchiveInMemory() : nullptr;
+}
+
 std::shared_ptr<const PackedFilesReader> DataPartStorageOnDiskPacked::getSkipIndicesPackedReader() const
 {
     {

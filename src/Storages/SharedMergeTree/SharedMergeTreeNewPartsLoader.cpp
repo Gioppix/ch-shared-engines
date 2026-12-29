@@ -2,6 +2,7 @@
 
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Disks/IDisk.h>
+#include <IO/PackedFilesHead.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/SharedThreadPools.h>
 #include <Interpreters/Context.h>
@@ -83,8 +84,10 @@ bool SharedMergeTreeNewPartsLoader::shouldLoad(const PartRecord & record) const
         return false;
 
     const auto archive = std::ranges::find(record.blobs, DataPartStorageOnDiskPacked::DATA_FILE_NAME, &SharedMergeTree::Blob::path);
-    /// If the first bytes are the whole archive, nothing is left to load after the part is open.
-    return archive != record.blobs.end() && archive->size <= max_bytes && record.metadata_end < archive->size;
+    if (archive == record.blobs.end() || archive->size > max_bytes)
+        return false;
+    /// The whole archive of a tiny part stays in memory after the part was opened, as long as there is room for it.
+    return record.metadata_end < archive->size || !PackedFilesHead::hasRoomForWholeArchive(archive->size);
 }
 
 static ReadSettings getSettingsToLoad(const MergeTreeData & storage)
