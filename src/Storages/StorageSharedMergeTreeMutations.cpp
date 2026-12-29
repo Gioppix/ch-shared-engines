@@ -76,6 +76,8 @@ constexpr size_t max_forgotten_mutations_in_entry = 100;
 /// A query takes the parts first and the mutations a moment later. If a mutation is forgotten in between, a part that is still old would be
 /// read as if there was nothing to change in it. And a client can still wait for the mutation.
 constexpr time_t min_age_of_forgotten_mutation = 300;
+/// Every replica finds out for itself that a mutation is done, and all of them do so at about the same time.
+constexpr time_t max_wait_for_positions_after_mutation = 60;
 
 /// The lowest versions of the parts of each partition. A patch part changes no other part by itself, so it is left out.
 struct FirstVersions
@@ -649,6 +651,18 @@ bool StorageSharedMergeTree::findDoneMutations(const SharedMergeTreeSession::Joi
     if (has_done)
         updater->publishPosition(snapshot.last_removal);
     return waits_for_block;
+}
+
+bool StorageSharedMergeTree::canStatementsWaitForPosition() const
+{
+    const auto mutations = updater->getMutations();
+    const auto now = time(nullptr);
+    std::lock_guard lock(mutation_statuses_mutex);
+    return std::ranges::any_of(mutations->getEntries(), [&](const auto & entry)
+    {
+        const auto it = mutation_statuses.find(entry.first);
+        return it == mutation_statuses.end() || !it->second.is_done || now < it->second.finish_time + max_wait_for_positions_after_mutation;
+    });
 }
 
 Strings StorageSharedMergeTree::getPartitionsWithMutations(UInt64 max_bytes)

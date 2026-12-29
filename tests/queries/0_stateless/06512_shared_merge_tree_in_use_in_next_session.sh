@@ -2,7 +2,7 @@
 # Tags: zookeeper, no-fasttest, no-parallel, long
 # no-fasttest: needs S3
 # no-parallel: SYSTEM RECONNECT ZOOKEEPER
-# long: a replica writes its position every 10 to 20 seconds
+# long: with `old_parts_lifetime = 160`, a replica writes its position every 10 to 20 seconds
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -60,7 +60,7 @@ function show_in_use()
 
 for i in 1 2; do
     # The cleaner must not remove entries of the log that the test looks at.
-    sql "CREATE TABLE r$i (k UInt64) ENGINE = SharedMergeTree('$path', '$i') ORDER BY k SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    sql "CREATE TABLE r$i (k UInt64) ENGINE = SharedMergeTree('$path', '$i') ORDER BY k SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1, old_parts_lifetime = 160"
 done
 epoch=$(get_epoch)
 sql "INSERT INTO r1 SELECT number FROM numbers(100)"

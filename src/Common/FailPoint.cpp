@@ -111,6 +111,7 @@ namespace DB
     ONCE(smt_lose_part_object) \
     REGULAR(smt_keep_unknown_outcome) \
     REGULAR(smt_log_limit_for_small_files_is_three) \
+    REGULAR(smt_unpublished_entries_limit_is_three) \
     REGULAR(smt_insert_memory_limit_after_commit) \
     REGULAR(smt_on_cluster_fail_after_commit) \
     PAUSEABLE(smt_session_pause) \
