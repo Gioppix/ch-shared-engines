@@ -39,14 +39,14 @@ for kind in packed full; do
         t="${change}_$kind"
         projection="PROJECTION s (SELECT v, sum(k) GROUP BY v)"
         [[ $change == drop ]] && columns="k UInt64, v String, $projection" || columns="k UInt64, v String"
-        sql "CREATE TABLE $t ($columns) ENGINE = SharedMergeTree('$path/$t', '1') ORDER BY k
+        sql "CREATE TABLE $t ($columns) ENGINE = SharedMergeTree('$path/$t', '1') PARTITION BY k ORDER BY k
             SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000, min_bytes_for_full_part_storage = $max_bytes"
-        sql "INSERT INTO $t VALUES (1, 'a')"
+        sql "INSERT INTO $t VALUES (1, 'a'), (9, 'x')"
         if [[ $change == add ]]; then
             sql "ALTER TABLE $t ADD $projection"
             sql "INSERT INTO $t VALUES (2, 'b')"
             # The `ALTER` has returned when the object storage had the log up to it. Without that object, it is lost like one that has not
-            # returned yet.
+            # returned yet, together with the insert before it.
             directory=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/recovery/', name)
                 FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND name = '$(get_id "$t")' FORMAT TSV" | sed -E 's|([^:])/+|\1/|g')
             curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" \
@@ -55,7 +55,10 @@ for kind in packed full; do
             # It is not committed, and its objects stay.
             sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_before_op"
             sql "INSERT INTO $t VALUES (2, 'b')" | grep -o -m1 "UNKNOWN_STATUS_OF_INSERT"
-            sql "ALTER TABLE $t DROP PROJECTION s SETTINGS mutations_sync = 2"
+            # The mutation waits for the insert, so nobody can wait for it.
+            sql "ALTER TABLE $t DROP PROJECTION s SETTINGS mutations_sync = 0, alter_sync = 0"
+            # It returns when the object storage has everything before it.
+            sql "ALTER TABLE $t DROP PARTITION 9"
         fi
 
         $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/$t' 1000"
@@ -63,7 +66,7 @@ for kind in packed full; do
         sql "ATTACH TABLE $t"
         sql "SYSTEM RESTORE REPLICA $t FORCE"
         sql "SELECT count() FROM system.projections WHERE database = currentDatabase() AND table = '$t'"
-        sql "SELECT name, reason FROM system.detached_parts WHERE database = currentDatabase() AND table = '$t'"
+        sql "SELECT partition_id, reason FROM system.detached_parts WHERE database = currentDatabase() AND table = '$t' ORDER BY partition_id"
         sql "SELECT * FROM $t"
     done
 done

@@ -81,7 +81,7 @@ def run(k, bucket, endpoint, proxy):
 
     def part(name, ident, count, extras):
         return (
-            f"uid: {ident}\nname: {name}\nrows: 1\nbytes: 10\nuncompressed bytes: 11\nmetadata version: 1\npartition: 00\nchecksum: 0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A\ncreated: 1\nstorage: full\nhead: 0\t0\nmetadata hash: {siphash128(manifest)}\nown blobs: {count}\nown bytes: {3 + len(manifest) if count else 0}\n"
+            f"uid: {ident}\nname: {name}\nrows: 1\nbytes: 10\nuncompressed bytes: 11\nmetadata version: 0\npartition: 00\nchecksum: 0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A\ncreated: 1\nstorage: full\nhead: 0\t0\nmetadata hash: {siphash128(manifest)}\nown blobs: {count}\nown bytes: {3 + len(manifest) if count else 0}\n"
             + extras
         )
 
