@@ -195,14 +195,19 @@ MapWithMemoryTracking<String, SharedMergeTreeKeeper::HeldReference> SharedMergeT
             for (const auto & uid : children[i].names)
                 references.push_back(referencePath(owners[start + i], uid));
         }
-        auto reads = keeper.tryGet(references);
+        zkutil::ZooKeeper::MultiTryGetResponse reads;
         for (size_t i = 0; i < references.size(); ++i)
         {
-            checkRead(reads[i], references[i]);
-            if (reads[i].error == Error::ZOK && parseRecord<Reference>(reads[i].data).incarnation == holder)
+            /// A part can be shared with many others.
+            const size_t in_batch = i % zkutil::MULTI_BATCH_SIZE;
+            if (in_batch == 0)
+                reads = keeper.tryGet(references.begin() + i, references.begin() + std::min(i + zkutil::MULTI_BATCH_SIZE, references.size()));
+            const auto & read = reads[in_batch];
+            checkRead(read, references[i]);
+            if (read.error == Error::ZOK && parseRecord<Reference>(read.data).incarnation == holder)
             {
                 const auto owner_path = references[i].substr(0, references[i].rfind('/'));
-                result.emplace(owner_path.substr(owner_path.rfind('/') + 1), HeldReference{references[i], reads[i].stat.czxid});
+                result.emplace(owner_path.substr(owner_path.rfind('/') + 1), HeldReference{references[i], read.stat.czxid});
             }
         }
     }
