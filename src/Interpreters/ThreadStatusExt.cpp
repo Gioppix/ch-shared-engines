@@ -140,7 +140,7 @@ ThreadGroup::ThreadGroup(const ContextWeakPtr & global_context_)
 {
 }
 
-// c-tor for methods createForMaterializedView, createForExplainAnalyze and createWithoutQueryMemoryTracker
+// c-tor for methods createForMaterializedView, createForExplainAnalyze, createNested and createWithoutQueryMemoryTracker
 ThreadGroup::ThreadGroup(ThreadGroupPtr parent_thread_group, bool charge_memory_to_parent)
     : parent(std::move(parent_thread_group))
     , master_thread_id(parent->master_thread_id)
@@ -322,6 +322,11 @@ ThreadGroupPtr ThreadGroup::createWithoutQueryContext(ContextPtr global_context_
 ThreadGroupPtr ThreadGroup::createForExplainAnalyze(ThreadGroupPtr parent_thread_group)
 {
     return ThreadGroupPtr(new ThreadGroup(parent_thread_group));
+}
+
+ThreadGroupPtr ThreadGroup::createNested(ThreadGroupPtr parent_thread_group)
+{
+    return ThreadGroupPtr(new ThreadGroup(std::move(parent_thread_group)));
 }
 
 ThreadGroupPtr ThreadGroup::createWithQueryContext(ContextPtr query_context_, ThreadGroupPtr parent_thread_group)

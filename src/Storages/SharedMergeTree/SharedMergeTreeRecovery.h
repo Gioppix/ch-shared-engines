@@ -40,6 +40,8 @@ public:
     std::optional<Problem> check(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid);
     /// Something was found in the current session that `check` has to look at.
     bool hasProblem() const { return has_problem; }
+    /// Of the table that was checked last.
+    bool isOn() const { return generation != 0; }
 
     /// Before each commit. A recovery waits for ten periods before it looks for the last inserts, so nobody commits for longer than that
     /// without a look. Usually it is not longer ago, and then this costs nothing.
