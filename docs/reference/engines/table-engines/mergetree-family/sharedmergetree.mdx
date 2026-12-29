@@ -10,7 +10,7 @@ The replicas of a `SharedMergeTree` table share one copy of the data. The data i
 There is one engine for each engine of the `MergeTree` family: `SharedMergeTree`, `SharedReplacingMergeTree`, `SharedSummingMergeTree`, `SharedAggregatingMergeTree`, `SharedCollapsingMergeTree`, `SharedVersionedCollapsingMergeTree`, `SharedCoalescingMergeTree` and `SharedGraphiteMergeTree`.
 
 <Note>
-The engine is not finished. Do not keep data in it that you cannot load again. These statements are refused for now: the lightweight `UPDATE`, mutations and every `ALTER` of the structure in a `Replicated` database, `FREEZE` and `FETCH` of partitions, `MOVE` of a partition to a disk or a volume, `CREATE TABLE ... CLONE AS` and `OPTIMIZE ... DRY RUN`.
+The engine is not finished. Do not keep data in it that you cannot load again. Some statements are refused, see [What is not supported](#what-is-not-supported).
 </Note>
 
 ## Create a table {#create-a-table}
@@ -359,3 +359,24 @@ So be quick, and do all three steps of the previous section. The first one alone
 3. Attach the parts to a `MergeTree` table, for example in `clickhouse-local`, and check the rows.
 4. Bring them back with [`ATTACH PARTITION ... FROM`](#copy-partitions-from-another-table) on a server that has both tables. Materialized views do not see the rows again.
 5. Allow the deletion again.
+
+## What is not supported {#what-is-not-supported}
+
+These statements end with an error and change nothing.
+
+| Not supported | Use instead |
+|---|---|
+| `ALTER` of the structure in a `Replicated` database. If the database has more than one shard, also `UPDATE`, `DELETE` and all other mutations. Both are planned | an `Atomic` database |
+| The lightweight `UPDATE`. It is planned | `ALTER TABLE ... UPDATE` |
+| A storage policy with several disks, `TTL ... TO DISK` and `TO VOLUME`, `MOVE PARTITION ... TO DISK` and `TO VOLUME`, another `storage_policy` for an existing table | The table has exactly one disk. For another disk, create a new table and [copy the partitions](#copy-partitions-from-another-table) |
+| `FREEZE` and `UNFREEZE` | [`BACKUP`](#back-up-a-table) |
+| `FETCH PARTITION` | The replicas share all parts. For another table, use `ATTACH PARTITION ... FROM` |
+| `CREATE TABLE ... CLONE AS` | `CREATE TABLE ... AS` and `ATTACH PARTITION ALL FROM` |
+| `MOVE PARTITION ALL TO TABLE`, `REPLACE PARTITION ALL FROM`, and several commands for partitions in one `ALTER` in a `Replicated` database | One statement for each partition |
+| `MOVE PARTITION ... TO TABLE` if one of the tables was created with [recovery](#recover-tables), and to turn the recovery of a table on or off | `ATTACH PARTITION ... FROM`, for a move also `DROP PARTITION` |
+| `ATTACH PARTITION ... FROM` a `Shared*` table into a table of another engine | `INSERT ... SELECT`, or `BACKUP` and `RESTORE` |
+| `ATTACH PART ... FROM` a directory | Attach the part to a `MergeTree` table, and use `ATTACH PARTITION ... FROM` |
+| `RENAME` if the path of the table contains the macro `{database}` or `{table}` | A path with `{uuid}` |
+| `UNIQUE KEY`, streaming queries and `OPTIMIZE ... DRY RUN` | |
+| The settings `leader_election`, `table_disk`, `table_readonly`, `allow_remote_fs_zero_copy_replication` and `index_granularity_bytes = 0`, and a change of `index_granularity` | |
+| Replicas of one table in databases of different kinds, one `Atomic` and one `Replicated`, and a database with the engine `Ordinary` | |
