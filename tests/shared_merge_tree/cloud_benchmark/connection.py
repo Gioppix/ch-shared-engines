@@ -11,6 +11,10 @@ class ClickHouseError(RuntimeError):
     pass
 
 
+class CannotMeasure(Exception):
+    """Neither side has failed, but the scripts cannot measure what a class says. It ends the session, so that it never counts against one side."""
+
+
 # Text that must not get into the results, because they can be published, for example the address of a bucket: {text: what is shown}
 hidden = {}
 
@@ -64,6 +68,10 @@ class Client:
         return next(iter(self.rows(sql, settings)[0].values()))
 
 
+# Different for two servers on one machine, too.
+SERVER = "concat(hostName(), ':', toString(tcpPort()))"
+
+
 class Side:
     """One of the two systems. The configuration has the name of the environment variable with the password, never the password.
 
@@ -83,12 +91,29 @@ class Side:
         self.engine, self.expect_engine = config.get("engine", "MergeTree"), config["expect_engine"]
         self.table_settings, self.settings = config.get("table_settings", {}), config.get("settings", {})
         self.password = os.environ[config["password_env"]] if "password_env" in config else ""
+        self.numbers = {}
         self.client = self.connect()
         self.replicas = self.client.value(f"SELECT count() FROM clusterAllReplicas('{self.cluster}', system.one)")
 
     def connect(self, index=0):
         return Client(self.name, self.hosts[index % len(self.hosts)], self.config.get("secure", False), self.config.get("user", "default"),
                       self.password, self.config["database"])
+
+    def replica_of(self, client):
+        """The number of the replica that answers on this connection. Behind a balancer, each new connection can lead to another one."""
+        server = client.value(f"SELECT {SERVER}")
+        if server not in self.numbers:
+            self.numbers = {row["server"]: row["replica"] for row in self.everywhere(f"_shard_num AS replica, {SERVER} AS server", "system.one", "1")}
+        return self.numbers[server]
+
+    def connect_to(self, wanted, first=0):
+        """A connection to a replica for which wanted(number) is true, and this number. Whether there is one depends on the balancer."""
+        for index in range(first, first + 100):
+            client = self.connect(index)
+            replica = self.replica_of(client)
+            if wanted(replica):
+                return client, replica
+        raise CannotMeasure(f"{self.name}: none of 100 connections leads to the replica that is needed")
 
     @property
     def on_cluster(self):
