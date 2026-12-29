@@ -44,6 +44,23 @@ struct MergeTreeDataPartTTLInfo
 /// Order is important as it would be serialized and hashed for checksums
 using TTLInfoMap = std::map<String, MergeTreeDataPartTTLInfo>;
 
+/// The TTLs that delete or change data. Those of moves and recompression are of no kind.
+enum class DataTTLKind : uint8_t
+{
+    Rows, /// Deletes rows, or aggregates them by `GROUP BY`.
+    Columns, /// Clears the values of one column.
+};
+
+/// Only for `SharedMergeTree`: the hashes of the TTLs with which the bounds of a part were calculated. One is empty if nobody knows them, or
+/// if there is no TTL of this kind.
+struct DataTTLHashes
+{
+    String rows;
+    String columns;
+
+    [[nodiscard]] const String & get(DataTTLKind kind) const { return kind == DataTTLKind::Rows ? rows : columns; }
+};
+
 /// PartTTLInfo for all columns and table with minimal ttl for whole part
 struct MergeTreeDataPartTTLInfos
 {
@@ -71,6 +88,11 @@ struct MergeTreeDataPartTTLInfos
 
     /// Return the smallest max recompression TTL value
     [[nodiscard]] time_t getMinimalMaxRecompressionTTL() const;
+
+    /// Of the TTLs that delete or change data, which are all but those of moves and recompression.
+    void forgetBoundsOfDataTTLs();
+    void forgetBoundsOfDataTTLs(DataTTLKind kind);
+    [[nodiscard]] bool hasBoundsOfDataTTLs(DataTTLKind kind) const;
 
     void read(ReadBuffer & in);
     void write(WriteBuffer & out) const;

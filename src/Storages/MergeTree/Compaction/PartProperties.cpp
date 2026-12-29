@@ -1,6 +1,7 @@
 #include <Storages/MergeTree/Compaction/PartProperties.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
+#include <Storages/MergeTree/MergeTreeData.h>
 
 namespace DB
 {
@@ -26,16 +27,35 @@ std::optional<PartProperties::GeneralTTLInfo> buildGeneralTTLInfo(StorageMetadat
     if (!metadata_snapshot->hasAnyTTL())
         return std::nullopt;
 
+    const bool are_rows_current = part->storage.hasBoundsOfCurrentTTL(*part, *metadata_snapshot, DataTTLKind::Rows);
+    const bool are_columns_current = part->storage.hasBoundsOfCurrentTTL(*part, *metadata_snapshot, DataTTLKind::Columns);
+    if ((!are_rows_current && !are_columns_current) || part->storage.isTTLHeldBack(part->info, *metadata_snapshot))
+        return std::nullopt;
+
+    /// For example, a new TTL of a column must not keep the rows from expiring by the TTL of the table.
+    std::optional<MergeTreeDataPartTTLInfos> current_infos;
+    if (!are_rows_current || !are_columns_current)
+    {
+        current_infos = part->ttl_infos;
+        current_infos->forgetBoundsOfDataTTLs(are_rows_current ? DataTTLKind::Columns : DataTTLKind::Rows);
+    }
+    const auto & ttl_infos = current_infos ? *current_infos : part->ttl_infos;
+
+    /// A part is dropped as a whole, whatever its size, when everything in it has expired. The TTLs of the columns alone do not say that.
+    const bool has_rows_ttl
+        = metadata_snapshot->hasRowsTTL() || metadata_snapshot->hasAnyRowsWhereTTL() || metadata_snapshot->hasAnyGroupByTTL();
+    const bool knows_last_row = are_rows_current || !has_rows_ttl;
+
     return PartProperties::GeneralTTLInfo{
-        .has_any_non_finished_ttls = part->ttl_infos.hasAnyNonFinishedTTLs(),
-        .has_any_non_finished_row_delete_ttls = part->ttl_infos.hasAnyNonFinishedRowDeleteTTLs(),
-        .has_any_non_finished_group_by_ttls = part->ttl_infos.hasAnyNonFinishedGroupByTTLs(),
-        .has_any_non_finished_column_ttls = part->ttl_infos.hasAnyNonFinishedColumnTTLs(),
-        .part_max_ttl = part->ttl_infos.part_max_ttl,
-        .row_delete_min_ttl = part->ttl_infos.getMinimalNonFinishedRowDeleteTTL(),
-        .group_by_min_ttl = part->ttl_infos.getMinimalNonFinishedGroupByTTL(),
-        .group_by_min_of_max_ttl = part->ttl_infos.getMinimalNonFinishedGroupByMaxTTL(),
-        .column_min_ttl = part->ttl_infos.getMinimalNonFinishedColumnTTL(),
+        .has_any_non_finished_ttls = ttl_infos.hasAnyNonFinishedTTLs(),
+        .has_any_non_finished_row_delete_ttls = ttl_infos.hasAnyNonFinishedRowDeleteTTLs(),
+        .has_any_non_finished_group_by_ttls = ttl_infos.hasAnyNonFinishedGroupByTTLs(),
+        .has_any_non_finished_column_ttls = ttl_infos.hasAnyNonFinishedColumnTTLs(),
+        .part_max_ttl = knows_last_row ? ttl_infos.part_max_ttl : 0,
+        .row_delete_min_ttl = ttl_infos.getMinimalNonFinishedRowDeleteTTL(),
+        .group_by_min_ttl = ttl_infos.getMinimalNonFinishedGroupByTTL(),
+        .group_by_min_of_max_ttl = ttl_infos.getMinimalNonFinishedGroupByMaxTTL(),
+        .column_min_ttl = ttl_infos.getMinimalNonFinishedColumnTTL(),
     };
 }
 

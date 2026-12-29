@@ -22,7 +22,10 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int CANNOT_READ_ALL_DATA;
+    extern const int CANNOT_UNLINK;
     extern const int FILE_ALREADY_EXISTS;
+    extern const int LOGICAL_ERROR;
     extern const int S3_ERROR;
     extern const int SUPPORT_IS_DISABLED;
 }
@@ -30,7 +33,8 @@ namespace ErrorCodes
 namespace
 {
 
-constexpr size_t max_object_size = 1024 * 1024;
+/// The largest objects are bases with the names of all parts.
+constexpr size_t max_object_size = 1024 * 1024 * 1024;
 
 /// Whether the storage has refused the write because the object exists. Any other error proves nothing.
 bool isRefusedByCondition(std::exception_ptr error)
@@ -82,15 +86,80 @@ void SharedMergeTreeRecoveryObjects::writeIfAbsent(const String & name, const St
     out->finalize();
 }
 
+void SharedMergeTreeRecoveryObjects::writeContent(const String & name, const String & content) const
+{
+    auto settings = write_settings;
+    settings.enable_filesystem_cache_on_write_operations = false;
+
+    auto out = storage->writeObject(StoredObject(directory + name), WriteMode::Rewrite, /*attributes=*/ {}, DBMS_DEFAULT_BUFFER_SIZE, settings);
+    writeString(content, *out);
+    out->finalize();
+}
+
+VectorWithMemoryTracking<String> SharedMergeTreeRecoveryObjects::list() const
+{
+    RelativePathsWithMetadata children;
+    storage->listObjects(directory, children, /*max_keys=*/ 0);
+
+    VectorWithMemoryTracking<String> names;
+    names.reserve(children.size());
+    for (const auto & child : children)
+    {
+        if (!child->relative_path.starts_with(directory))
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The listing of {} contains {}", directory, child->relative_path);
+        names.emplace_back(child->relative_path.substr(directory.size()));
+    }
+    return names;
+}
+
+bool SharedMergeTreeRecoveryObjects::remove(const VectorWithMemoryTracking<String> & names) const
+{
+    if (!SharedMergeTree::isObjectDeletionEnabled())
+        return false;
+    StoredObjects objects;
+    for (const auto & name : names)
+        objects.emplace_back(directory + name);
+    const auto removed = SharedMergeTree::removeObjects(storage, objects);
+    if (removed.size() != objects.size())
+        throw Exception(ErrorCodes::CANNOT_UNLINK, "The object storage has deleted only {} of {} objects in {}. The first one of them is {}",
+            removed.size(), objects.size(), directory, names.front());
+    return true;
+}
+
 std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const String & name) const
 {
     auto settings = read_settings;
     settings.enable_filesystem_cache = false;
 
     const String path = directory + name;
-    if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
+    auto metadata = storage->tryGetObjectMetadata(path, /*with_tags=*/ false);
+    if (!metadata)
         return {};
-    return storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), settings, max_object_size).data;
+
+    String content;
+    try
+    {
+        content = storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), settings, max_object_size).data;
+    }
+    catch (...)
+    {
+        /// States and deltas are deleted when a newer state has replaced them, also between these two requests.
+        if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
+            return {};
+        throw;
+    }
+
+    /// A state without its last lines looks like the state of a smaller table, so a connection that ends early must not go unnoticed.
+    /// The size can also differ because the object was deleted and written again between the requests.
+    if (content.size() != metadata->size_bytes)
+    {
+        metadata = storage->tryGetObjectMetadata(path, /*with_tags=*/ false);
+        if (!metadata)
+            return {};
+        if (content.size() != metadata->size_bytes)
+            throw Exception(ErrorCodes::CANNOT_READ_ALL_DATA, "Read {} bytes of {}, which has {}", content.size(), path, metadata->size_bytes);
+    }
+    return content;
 }
 
 String SharedMergeTreeRecoveryObjects::writeContentOnce(const String & name, const String & content) const
@@ -131,7 +200,15 @@ void SharedMergeTreeRecoveryObjects::checkConditionalWrites() const
             throw;
     }
     const auto content = tryReadContent(name);
-    SharedMergeTree::removeObjects(storage, {StoredObject(directory + name)});
+    try
+    {
+        SharedMergeTree::removeObjects(storage, {StoredObject(directory + name)});
+    }
+    catch (...)
+    {
+        /// Deleting can be forbidden, for example while an operator looks for lost data. The object does no harm.
+        tryLogCurrentException(log, fmt::format("Cannot delete {}{}", directory, name));
+    }
 
     if (!error || content != first)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,

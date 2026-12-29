@@ -52,7 +52,7 @@ CANNOT_ASSIGN_ALTER
 race1	[(1,11)]	UInt64
 race2	[(1,11)]	UInt64
 -- an UPDATE that reads the column comes in between
-Cannot rename column a because it's affected by mutation with ID '0000000000'
+CANNOT_ASSIGN_ALTER
 Cannot drop column c because it's affected by mutation with ID '0000000001'
 upd1	1	10	13	1
 upd2	1	10	13	1

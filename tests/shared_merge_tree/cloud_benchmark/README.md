@@ -15,9 +15,30 @@ The claim needs all classes to be met. The sentence with the claim names what wa
 - **The same machines on paper.** The small rig has 2 replicas with 4 CPUs and 16 GiB, the full one 3 replicas with 7 CPUs and 28 GiB. We do not know the CPU model of Cloud. The queries in `control` use no storage and show how much of a difference comes from the CPU. If our CPU is more than 5 % faster, our servers get less of it before the measurement starts. That does not make a single core slower, so the ratio on one core is reported as well.
 - **One client.** The same machine sends the queries to both sides, in the same region, with TLS, over one connection for each client. The sides alternate for each run. Cloud is behind a balancer and our servers are not. So for the short queries and inserts the time in the server decides, and the time in the client is reported next to it.
 - **The same codec and compatibility version.** Open source and Cloud have different defaults for both.
-- **The same settings.** All settings that change the amount of work are set for both sides. `clickbench_hot` is measured once more with the defaults of each side, for information only.
+- **The same settings.** All settings that change the amount of work are set for both sides, see [below](#newer-defaults). `clickbench_hot`, `clickbench_cold` and `lookup_cold` are measured once more with the defaults of each side, for information only.
 - **The same data.** The number of rows and a hash of all rows must be equal after each load.
 - **Before the comparison** each session measures one side against itself. That shows how large a difference has to be to mean something.
+
+## Newer defaults
+
+`compatibility` is set to the older of the two versions, so that both sides calculate a query in the same way. Without it, one side would answer some queries from statistics and the other would read the data. But it also turns off newer defaults that have nothing to do with the calculation. With `compatibility = '26.8'` it changes more than 170 settings of version 27.1, and each of them is in one of three groups:
+
+| Group | Settings | Value |
+|---|---|---|
+| What is calculated and how: plans, algorithms, formats, inserts, number of threads, which granules are skipped | all that are not named here | the one of `compatibility` |
+| Only how the data of a table is loaded, and both sides have it | `load_marks_asynchronously` | the faster one on both sides |
+| Only how the data of a table is loaded, and only our version has it | `load_primary_index_asynchronously`, `merge_tree_read_end_tasks_per_stream`, `min_marks_per_part_to_load_statistics`, `read_in_order_max_bytes_to_prefetch` | our default, which our users get |
+
+Settings for things that no class uses stay in the first group, also if they are about loading: the userspace page cache, the columns cache, the distributed cache, the experimental `ReaderExecutor`, text indexes, files and data lakes.
+
+The groups were made from the whole list and not from results. This shows the list:
+
+```bash
+diff <(clickhouse local -q "SELECT name, value FROM system.settings WHERE NOT is_obsolete ORDER BY name") \
+     <(clickhouse local --compatibility 26.8 -q "SELECT name, value FROM system.settings WHERE NOT is_obsolete ORDER BY name")
+```
+
+If Cloud has a newer version by then, `compatibility` is higher and changes fewer settings. A setting that both sides have then moves to the second group before the series starts. Results of version 1 of `workloads.json` did not have these settings and cannot be combined with later ones.
 
 ## How many sessions
 
@@ -41,6 +62,22 @@ Reads with empty caches matter most when the storage is separate, so they are le
 
 - Which of the ways to empty the caches Cloud allows, and whether it has a cache that outlives a stop.
 - Whether merges can be stopped there. The documentation says no. Then neither side stops them, and the number of parts has to be stable for 10 minutes before the reads.
+
+## The scripts
+
+| File | What it does |
+|---|---|
+| `run.py` | runs the classes on both sides and writes every single result, can be interrupted and goes on where it was |
+| `report.py` | the decision by the rules of `workloads.json` |
+| `servers.py` | the configuration of our servers and Keepers, that is all that differs from the defaults |
+| `service.py` | opens the Cloud service for one client and a limited time, and closes it. After a restart of the machine that runs it, call `service.py close` |
+| `connection.py` | HTTP(S) to both sides, only the standard library |
+
+`run.py --rehearsal` uses a hundredth of the data and few runs. It works with any two servers, for example two databases on one test cluster, and `report.py` never makes a decision from it. Other than in a real session, TLS and a copy of the ClickBench files in the region are not needed.
+
+At the start of each run, `run.py` records the commit, compiler version, CPU target, optimization flags and enabled libraries of each of our replicas in `facts.ours.build_options`. It warns if the embedded compiler or Vectorscan is missing. For example, without the embedded compiler, enabling `compile_regular_expressions` has no effect on Q28. The runner does not query `system.build_options` on Cloud.
+
+`run.py` compares the rows after each load, the values of each lookup and the number of rows after inserts. The class `answers` compares the results of the 43 queries on both sides.
 
 ## Data
 

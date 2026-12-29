@@ -6,6 +6,7 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeIndexGranularity.h>
 #include <Common/Logger.h>
+#include <Common/VectorWithMemoryTracking.h>
 
 namespace DB
 {
@@ -31,6 +32,8 @@ public:
         MergeTreeData::DataPart::Checksums checksums;
         ColumnsSubstreams columns_substreams;
         ColumnsStatistics statistics;
+        /// The names and contents of small files that only the table engine knows.
+        VectorWithMemoryTracking<std::pair<String, String>> extra_files;
     };
 
     virtual void write(const Block & block) = 0;

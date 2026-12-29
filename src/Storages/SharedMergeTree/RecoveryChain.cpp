@@ -1,0 +1,451 @@
+#include <Storages/SharedMergeTree/RecoveryChain.h>
+
+#include <Storages/SharedMergeTree/RecoveryRecords.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
+#include <Core/UUID.h>
+#include <IO/SharedThreadPools.h>
+#include <Common/Exception.h>
+#include <Common/Hex.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
+#include <Common/threadPoolCallbackRunner.h>
+
+#include <utility>
+
+
+namespace DB::ErrorCodes
+{
+    extern const int BAD_ARGUMENTS;
+    extern const int CORRUPTED_DATA;
+}
+
+namespace DB::SharedMergeTree
+{
+
+namespace
+{
+
+using Names = VectorWithMemoryTracking<String>;
+
+constexpr size_t max_parts_in_segment = 1000;
+constexpr size_t min_deltas_to_read_in_parallel = 8;
+
+String randomID()
+{
+    return getHexUIntLowercase(UUIDHelpers::generateV4().toUnderType());
+}
+
+/// The newest base, or the first state if there is none. A base is only written at the end of a delta of this chain, after `T/recovery` has
+/// reached it. So nothing has to be compared with the deltas before it. They may be missing, or a delayed request may have written
+/// one of them again, with an earlier or a later end than the deleted one had.
+StateName findBeginning(const Names & names, const StateName & first)
+{
+    StateName result = first;
+    for (const auto & name : names)
+    {
+        if (!name.starts_with("base-"))
+            continue;
+        auto base = StateName::parse(name);
+        if (base.generation != first.generation || base.position <= first.position)
+            continue;
+        /// Two bases at one position have the same content.
+        if (result.is_first || base.position > result.position || (base.position == result.position && base.id < result.id))
+            result = std::move(base);
+    }
+    return result;
+}
+
+void append(RecoveryChain & chain, Delta && delta)
+{
+    if (delta.entries.front().number != chain.position + 1 || delta.from_id != chain.id)
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The recovery chain that begins with {} has the entry {} at position {}, but the next delta begins after the entry {} at position {}",
+            chain.beginning, chain.id, chain.position, delta.from_id, delta.entries.front().number - 1);
+    chain.position = delta.entries.back().number;
+    chain.id = parseRecord<LogEntry>(delta.entries.back().text).id;
+    chain.deltas.emplace_back(std::move(delta));
+}
+
+std::optional<StateName> tryReadFirst(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation)
+{
+    const auto start = objects.tryRead<GenerationStart>(getGenerationStartName(generation));
+    if (!start)
+        return {};
+    auto first = StateName::parse(start->first);
+    if (first.generation != generation)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Generation {} cannot start with {}", generation, start->first);
+    return first;
+}
+
+enum class Step
+{
+    /// The chain ends here.
+    End,
+    /// Another delta has been written meanwhile.
+    GoOn,
+    /// Meanwhile a new base has replaced the beginning. Then objects that were read can be too old, and others can be missing.
+    StartAgain,
+};
+
+/// After the last delta was read that begins where the one before ends. Replaces `names` by a new listing.
+Step findNextStep(
+    const SharedMergeTreeRecoveryObjects & objects, const StateName & first, const StateName & beginning, Int64 position, Names & names)
+{
+    names = objects.list();
+    if (findBeginning(names, first) != beginning)
+        return Step::StartAgain;
+
+    const auto next = getDeltaName(first.generation, position);
+    const auto prefix = next.substr(0, next.rfind('-') + 1);
+    if (std::ranges::contains(names, next))
+        return Step::GoOn;
+    const auto later = std::ranges::find_if(names, [&](const auto & name) { return name.starts_with(prefix) && name > next; });
+    if (later == names.end())
+        return Step::End;
+
+    /// A listing with several pages does not show one moment. If the delta was deleted meanwhile, there is a newer base now.
+    const auto existing = *later;
+    names = objects.list();
+    if (findBeginning(names, first) != beginning)
+        return Step::StartAgain;
+    throw Exception(ErrorCodes::CORRUPTED_DATA, "{} is missing, but {} exists", next, existing);
+}
+
+TableState checkState(TableState state, const StateName & name)
+{
+    if (state.generation != name.generation || state.position != name.position)
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "{} contains position {} of generation {}", name.toString(), state.position, state.generation);
+    return state;
+}
+
+/// The deltas from `beginning` on that the listing contains, if there are many. One after the other, they would take long.
+UnorderedMapWithMemoryTracking<String, Delta> readListedDeltas(
+    const SharedMergeTreeRecoveryObjects & objects, const Names & names, const StateName & beginning)
+{
+    const auto from = getDeltaName(beginning.generation, beginning.position);
+    const auto prefix = from.substr(0, from.rfind('-') + 1);
+    Names listed;
+    for (const auto & name : names)
+        if (name.starts_with(prefix) && name >= from)
+            listed.push_back(name);
+    if (listed.size() < min_deltas_to_read_in_parallel)
+        return {};
+
+    VectorWithMemoryTracking<std::optional<Delta>> deltas(listed.size());
+    ThreadPoolCallbackRunnerLocal<void> runner(getIOThreadPool().get(), ThreadName::REMOTE_FS_READ_THREAD_POOL);
+    for (size_t i = 0; i < listed.size(); ++i)
+        runner.enqueueAndKeepTrack([&objects, &name = listed[i], &delta = deltas[i]] { delta = objects.tryRead<Delta>(name); });
+    runner.waitForAllToFinishAndRethrowFirstError();
+
+    UnorderedMapWithMemoryTracking<String, Delta> result;
+    for (size_t i = 0; i < listed.size(); ++i)
+        if (deltas[i])
+            result.emplace(listed[i], std::move(*deltas[i]));
+    return result;
+}
+
+}
+
+std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation)
+{
+    const auto read_first = tryReadFirst(objects, generation);
+    if (!read_first)
+        return {};
+    const auto & first = *read_first;
+
+    auto names = objects.list();
+    while (true)
+    {
+        RecoveryChain chain;
+        const auto beginning = findBeginning(names, first);
+        chain.beginning = beginning.toString();
+        if (auto state = objects.tryRead<TableState>(chain.beginning))
+        {
+            chain.state = checkState(std::move(*state), beginning);
+            chain.position = chain.state.position;
+            chain.id = chain.state.id;
+        }
+        else
+        {
+            names = objects.list();
+            if (findBeginning(names, first) == beginning)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "{} is missing, but the recovery chain begins with it", chain.beginning);
+            continue;
+        }
+
+        auto listed = readListedDeltas(objects, names, beginning);
+        auto read_next = [&] -> std::optional<Delta>
+        {
+            const auto name = getDeltaName(generation, chain.position);
+            if (auto node = listed.extract(name))
+                return std::move(node.mapped());
+            return objects.tryRead<Delta>(name);
+        };
+
+        auto step = Step::GoOn;
+        while (step == Step::GoOn)
+        {
+            while (auto delta = read_next())
+                append(chain, std::move(*delta));
+            step = findNextStep(objects, first, beginning, chain.position, names);
+        }
+        if (step == Step::End)
+            return chain;
+    }
+}
+
+std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, Int64 position)
+{
+    const auto first = tryReadFirst(objects, generation);
+    if (!first)
+        return {};
+
+    auto names = objects.list();
+    while (true)
+    {
+        const auto beginning = findBeginning(names, *first);
+        if (beginning.position > position)
+            return RecoveryChainEnd{};
+
+        /// The positions in the names have a fixed length, so the order of the names is the one of the positions.
+        const auto next = getDeltaName(generation, position);
+        const auto from = getDeltaName(generation, beginning.position);
+        String last;
+        size_t deltas = 0;
+        for (const auto & name : names)
+        {
+            if (!name.starts_with(from.substr(0, from.rfind('-') + 1)) || name < from)
+                continue;
+            ++deltas;
+            if (name < next && name > last)
+                last = name;
+        }
+
+        std::optional<Int64> end;
+        RecoveryChainEnd result;
+        result.beginning = beginning.position;
+        result.deltas = deltas;
+        if (!last.empty())
+        {
+            if (const auto delta = objects.tryRead<Delta>(last))
+            {
+                end = delta->entries.back().number;
+                result.id = parseRecord<LogEntry>(delta->entries.back().text).id;
+            }
+        }
+        else if (const auto state = objects.tryRead<TableState>(beginning.toString()))
+        {
+            const auto checked = checkState(*state, beginning);
+            end = checked.position;
+            result.id = checked.id;
+        }
+        if (!end)
+        {
+            names = objects.list();
+            if (findBeginning(names, *first) == beginning)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "{} is missing, but no base has replaced it",
+                    last.empty() ? beginning.toString() : last);
+            continue;
+        }
+        if (*end != position)
+            return RecoveryChainEnd{};
+
+        String last_id = result.id;
+        Int64 last_position = position;
+        auto step = Step::GoOn;
+        while (step == Step::GoOn)
+        {
+            while (auto delta = objects.tryRead<Delta>(getDeltaName(generation, last_position)))
+            {
+                if (delta->entries.front().number != last_position + 1 || delta->from_id != last_id)
+                    throw Exception(ErrorCodes::CORRUPTED_DATA, "{} does not begin after the entry {}",
+                        getDeltaName(generation, last_position), last_id);
+                last_position = delta->entries.back().number;
+                last_id = parseRecord<LogEntry>(delta->entries.back().text).id;
+                for (auto & entry : delta->entries)
+                    result.entries.push_back(std::move(entry));
+            }
+            step = findNextStep(objects, *first, beginning, last_position, names);
+        }
+        if (step == Step::End)
+            return result;
+    }
+}
+
+namespace
+{
+
+/// A record of a part in the state comes from exactly one place. A segment of the base can also have parts that
+/// a later entry removed. Keep reading the segments one at a time, so that writing a new base needs only two in memory.
+/// Returns false if a newer base has replaced this one.
+bool visitRecords(
+    const SharedMergeTreeRecoveryObjects & objects, const StateName & beginning, FoldedState & folded,
+    const auto & check_cancelled, const auto & visit)
+{
+    auto & state = folded.state;
+    const auto old_segments = std::exchange(state.segments, 0);
+    UnorderedMapWithMemoryTracking<std::string_view, TableState::Part *> expected;
+    for (auto * parts : {&state.parts, &state.detached})
+        for (auto & part : *parts)
+            expected.emplace(part.uid, &part);
+
+    auto add = [&](PartRecord && record, UInt64 number)
+    {
+        const auto it = expected.find(record.uid);
+        if (it == expected.end())
+            return;
+        auto * part = it->second;
+        if (!part || part->name != record.name || part->segment != number)
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "Unexpected record of the part {} with uid {} at position {} of the recovery log of {}",
+                record.name, record.uid, state.position, state.incarnation);
+        it->second = nullptr;
+        visit(*part, std::move(record));
+    };
+
+    for (UInt64 number = 0; number < old_segments; ++number)
+    {
+        check_cancelled();
+        const auto name = getSegmentName(beginning, number);
+        auto segment = objects.tryRead<Segment>(name);
+        if (!segment)
+        {
+            const auto first = tryReadFirst(objects, beginning.generation);
+            if (first && findBeginning(objects.list(), *first) != beginning)
+                return false;
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "{} is missing, but the recovery chain begins with {}", name, beginning.toString());
+        }
+        for (auto & added : segment->parts)
+            add(std::move(added.part), number);
+    }
+    for (auto & record : folded.records)
+        add(std::move(record), TableState::no_segment);
+    for (const auto & [uid, part] : expected)
+        if (part)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "No record of the part {} with uid {} at position {} of the recovery log of {}",
+                part->name, uid, state.position, state.incarnation);
+    return true;
+}
+
+}
+
+FoldedState readRecoveryState(
+    const SharedMergeTreeRecoveryObjects & objects, const TableObject & table, UInt64 generation, const std::function<void()> & check_cancelled)
+{
+    while (true)
+    {
+        check_cancelled();
+        auto chain = readRecoveryChain(objects, generation);
+        if (!chain)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing start of generation {} of {}", generation, table.incarnation);
+        if (chain->state.incarnation != table.incarnation)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The state {} of {} belongs to {}",
+                chain->beginning, table.incarnation, chain->state.incarnation);
+
+        const auto beginning = StateName::parse(chain->beginning);
+        const auto token_window = chain->state.token_window;
+        auto folded = std::move(*chain).fold(token_window);
+        VectorWithMemoryTracking<PartRecord> records;
+        records.reserve(folded.state.parts.size() + folded.state.detached.size());
+        auto add = [&](TableState::Part & part, PartRecord && record)
+        {
+            record.checkOwnKeys(table.incarnation, table.shards);
+            part.segment = TableState::no_segment;
+            records.emplace_back(std::move(record));
+        };
+        if (visitRecords(objects, beginning, folded, check_cancelled, add))
+        {
+            folded.records = std::move(records);
+            return folded;
+        }
+    }
+}
+
+std::optional<StateName> writeRecoveryBase(
+    const SharedMergeTreeRecoveryObjects & objects, RecoveryChain && chain, const Recovery & recovery, UInt64 token_window,
+    const String & definition)
+{
+    const auto beginning = StateName::parse(chain.beginning);
+    const StateName name{.is_first = false, .generation = beginning.generation, .position = chain.position, .id = randomID()};
+    /// Others go on only from the end of a delta.
+    if (chain.deltas.empty() || chain.deltas.back().entries.back().number != name.position)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The position {} is not the end of a delta, so it cannot get a base", name.position);
+    /// Otherwise the next delta could begin below the base, and nobody would ever continue the chain from the base.
+    if (recovery.state != "on" || recovery.generation != name.generation || recovery.position < name.position)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "A base cannot be written at position {} of generation {}, because Keeper has only {} of {} ({})",
+            name.position, name.generation, recovery.position, recovery.generation, recovery.state);
+
+    auto folded = std::move(chain).fold(token_window);
+    auto & state = folded.state;
+    state.definition = definition;
+
+    Segment segment;
+    auto write_segment = [&]
+    {
+        if (segment.parts.empty())
+            return;
+        objects.write(getSegmentName(name, state.segments), segment);
+        ++state.segments;
+        segment = {};
+    };
+    auto add = [&](TableState::Part & part, PartRecord && record)
+    {
+        part.segment = state.segments;
+        segment.parts.push_back({.part = std::move(record), .small_files = {}});
+        if (segment.parts.size() == max_parts_in_segment)
+            write_segment();
+    };
+
+    if (!visitRecords(objects, beginning, folded, [] {}, add))
+        return {};
+    write_segment();
+
+    /// Everything that it names is there.
+    objects.write(name.toString(), state);
+    return name;
+}
+
+void removeReplacedRecoveryObjects(
+    const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, const std::function<void()> & look)
+{
+    const auto first = tryReadFirst(objects, generation);
+    if (!first)
+        return;
+    const auto names = objects.list();
+    const auto beginning = findBeginning(names, *first);
+    if (beginning.is_first)
+        return;
+
+    /// After the kind, all of these names go on with the generation and the position, both with a fixed length.
+    constexpr std::string_view delta_kind = "delta-";
+    const auto limit = getDeltaName(generation, beginning.position).substr(delta_kind.size());
+    const auto prefix = limit.substr(0, limit.rfind('-') + 1);
+    Names replaced;
+    for (const auto & name : names)
+        for (std::string_view kind : {delta_kind, std::string_view("base-"), std::string_view("first-"), std::string_view("segment-")})
+            if (name.starts_with(kind))
+            {
+                const auto place = std::string_view(name).substr(kind.size(), limit.size());
+                if (place.starts_with(prefix) && place < limit)
+                    replaced.push_back(name);
+            }
+    if (replaced.empty())
+        return;
+
+    /// The chain has to go on from a state that can be read.
+    if (!objects.tryRead<TableState>(beginning.toString()))
+        return;
+    look();
+    objects.remove(replaced);
+}
+
+FoldedState RecoveryChain::fold(UInt64 token_window) &&
+{
+    StateFold result(std::move(state), token_window);
+    for (const auto & delta : deltas)
+        for (const auto & entry : delta.entries)
+            result.apply(entry.number, parseRecord<LogEntry>(entry.text));
+    return std::move(result).finish();
+}
+
+}

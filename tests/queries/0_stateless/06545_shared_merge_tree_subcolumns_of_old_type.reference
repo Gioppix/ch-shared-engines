@@ -1,0 +1,38 @@
+UInt64 -> String, wide: 100 0 100 0 90
+UInt64 -> String, packed: 100 0 100 0 90
+UInt64 -> String, compact: 100 0 100 0 90
+DateTime('UTC') -> String, wide: 100 0 100 0 0
+DateTime('UTC') -> String, packed: 100 0 100 0 0
+DateTime('UTC') -> String, compact: 100 0 100 0 0
+FixedString(4) -> String, wide: 100 10 90 10 81
+FixedString(4) -> String, packed: 100 10 90 10 81
+FixedString(4) -> String, compact: 100 10 90 10 81
+LowCardinality(String) -> String, wide: 100 10 90 10 81
+LowCardinality(String) -> String, packed: 100 10 90 10 81
+LowCardinality(String) -> String, compact: 100 10 90 10 81
+Array(UInt64) -> String, wide: 100 0 100 0 0
+Array(UInt64) -> String, packed: 100 0 100 0 0
+Array(UInt64) -> String, compact: 100 0 100 0 0
+UInt64 -> Nullable(String), wide: 100 0 100 0 90 0 100
+UInt64 -> Nullable(String), packed: 100 0 100 0 90 0 100
+UInt64 -> Nullable(String), compact: 100 0 100 0 90 0 100
+Nullable(UInt64) -> Nullable(String), wide: 100 0 90 0 81 10
+Nullable(UInt64) -> Nullable(String), packed: 100 0 90 0 81 10
+Nullable(UInt64) -> Nullable(String), compact: 100 0 90 0 81 10
+Array(UInt64) -> Array(String), wide: 100 10 90 1
+Array(UInt64) -> Array(String), packed: 100 10 90 1
+Array(UInt64) -> Array(String), compact: 100 10 90 1
+Array(UInt64) -> Array(Nullable(String)), wide: 100 10 90 90
+Array(UInt64) -> Array(Nullable(String)), packed: 100 10 90 90
+Array(UInt64) -> Array(Nullable(String)), compact: 100 10 90 90
+Map(String, UInt64) -> Map(String, String), wide: 100 1 100 1
+Map(String, UInt64) -> Map(String, String), packed: 100 1 100 1
+Map(String, UInt64) -> Map(String, String), compact: 100 1 100 1
+Tuple(x UInt64, y UInt64) -> Tuple(x String, y UInt64), wide: 100 0 1 90 100
+Tuple(x UInt64, y UInt64) -> Tuple(x String, y UInt64), packed: 100 0 1 90 100
+Tuple(x UInt64, y UInt64) -> Tuple(x String, y UInt64), compact: 100 0 1 90 100
+-- a column of a Nested
+90	1	90	90	90	180
+90
+90	1	90	90	90	180
+90

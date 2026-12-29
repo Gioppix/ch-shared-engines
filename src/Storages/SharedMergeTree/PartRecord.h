@@ -72,6 +72,10 @@ struct PartRecord : RemovedPart
     UInt64 bytes = 0;
     UInt64 uncompressed_bytes = 0;
     Int32 metadata_version = 0;
+    /// The hashes of the TTLs of the table and of its columns by which the bounds in the part were calculated. Without one, nobody knows
+    /// whether these bounds are from the present TTLs.
+    std::optional<String> ttl_hash;
+    std::optional<String> column_ttl_hash;
     std::optional<String> partition;
     VectorWithMemoryTracking<File> minmax;
     String checksum;
@@ -95,6 +99,10 @@ struct PartRecord : RemovedPart
     /// Parsing a record with an external manifest only verifies the manifest location. So whoever writes a manifest calls this check
     /// for all owners and the location check below. After that the hash proves that the contents are still the same.
     void checkManifest(const Manifest & contents) const;
+
+    /// For a record that gets a new manifest: removes the owners from `deps` that have no object in `contents`. For example, the
+    /// only object of a part that was attached is its manifest.
+    void removeUnusedOwners(const Manifest & contents);
 
     /// Validate the location of our own objects against the table identity.
     /// Referenced objects can be in another incarnation with a different shard count.

@@ -87,8 +87,8 @@ struct MergeTreeReaderSettings
     bool use_query_condition_cache_for_time_conditions = false;
     /// Grid step for the above, as a fraction of the distance between the constant and the current time.
     double query_condition_cache_time_condition_grid_factor = 1.0;
-    /// Folded into every query condition cache key, see `queryConditionCacheSettingsSalt`.
-    UInt64 query_condition_cache_settings_salt = 0;
+    /// Folded into every query condition cache key, see `queryConditionCacheSettingsSalt` and `MergeTreeData::getQueryConditionCacheSalt`.
+    size_t query_condition_cache_salt = 0;
     bool enable_columns_cache_reads = false;
     bool enable_columns_cache_writes = false;
     /// See `ColumnsCache::claimFills`.

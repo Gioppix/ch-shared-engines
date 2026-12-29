@@ -1,0 +1,67 @@
+-- Tags: zookeeper, no-fasttest
+-- no-fasttest: needs S3
+
+-- An `ALTER` that has to rewrite parts, while other mutations are not done yet. No value may be lost, whatever comes first.
+-- The tables are not dropped at the end: the merge gate compares them with the object storage after the test.
+
+SET insert_keeper_fault_injection_probability = 0, async_insert = 0, select_sequential_consistency = 1, alter_sync = 2;
+
+{% for layout, settings in [
+    ('packed', 'min_bytes_for_full_part_storage = 1000000000'),
+    ('full', 'min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0')
+] -%}
+
+SELECT '-- {{ layout }}: an UPDATE is pending';
+DROP TABLE IF EXISTS {{ layout }} SYNC;
+CREATE TABLE {{ layout }} (k UInt64, a UInt64, b UInt64, c String, u UInt64, q UInt64 DEFAULT k + 200, PROJECTION p (SELECT k, q ORDER BY q))
+ENGINE = SharedMergeTree('/clickhouse/tables/{database}/{{ layout }}', '1') ORDER BY k
+SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, {{ settings }};
+INSERT INTO {{ layout }} (k, a, b, c, u) SELECT number, number + 100, number + 200, toString(number), 0 FROM numbers(3);
+INSERT INTO {{ layout }} (k, a, b, c, u) SELECT number, number + 100, number + 200, toString(number), 0 FROM numbers(3, 3);
+
+ALTER TABLE {{ layout }} UPDATE u = u + 1 WHERE 1 SETTINGS alter_sync = 0, mutations_sync = 0;
+{% for command in ['RENAME COLUMN a TO x', 'DROP COLUMN c', 'MODIFY COLUMN b String', 'MODIFY COLUMN b UInt32, RENAME COLUMN a TO x', 'CLEAR COLUMN c'] -%}
+ALTER TABLE {{ layout }} {{ command }} SETTINGS lock_acquire_timeout = 1, alter_sync = 0, mutations_sync = 0; -- { serverError CANNOT_ASSIGN_ALTER }
+{% endfor -%}
+-- It needs no mutation, so it does not wait for an UPDATE.
+ALTER TABLE {{ layout }} ADD COLUMN n UInt64 DEFAULT 7 SETTINGS lock_acquire_timeout = 1;
+SELECT * FROM {{ layout }} ORDER BY k;
+ALTER TABLE {{ layout }} MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0;
+ALTER TABLE {{ layout }} RENAME COLUMN a TO x SETTINGS mutations_sync = 2;
+SELECT * FROM {{ layout }} ORDER BY k;
+
+SELECT '-- {{ layout }}: the mutation of an ALTER is pending';
+ALTER TABLE {{ layout }} MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 1;
+ALTER TABLE {{ layout }} MODIFY COLUMN b Int64, RENAME COLUMN x TO y, DROP COLUMN c SETTINGS alter_sync = 0, mutations_sync = 0;
+ALTER TABLE {{ layout }} UPDATE u = u + 10, n = n + y WHERE 1 SETTINGS alter_sync = 0, mutations_sync = 0;
+INSERT INTO {{ layout }} (k, y, b, u) SELECT number, number + 100, number + 200, 0 FROM numbers(6, 2);
+-- With the old name it would be taken for the column that was renamed.
+ALTER TABLE {{ layout }} ADD COLUMN x UInt64 DEFAULT 1 SETTINGS lock_acquire_timeout = 1; -- { serverError CANNOT_ASSIGN_ALTER }
+-- Without it, nobody would find the values any more.
+KILL MUTATION WHERE database = currentDatabase() AND table = '{{ layout }}' AND command LIKE '%RENAME%' FORMAT Null; -- { serverError CANNOT_KILL }
+SELECT * FROM {{ layout }} ORDER BY k SETTINGS apply_mutations_on_fly = 0;
+SELECT k FROM {{ layout }} WHERE q = 203 SETTINGS apply_mutations_on_fly = 0;
+-- A merge of parts that have the old names.
+OPTIMIZE TABLE {{ layout }};
+SELECT 'after a merge', countIf(level > 0) > 0 FROM system.parts WHERE database = currentDatabase() AND table = '{{ layout }}' AND active;
+SELECT * FROM {{ layout }} ORDER BY k SETTINGS apply_mutations_on_fly = 0;
+ALTER TABLE {{ layout }} MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0;
+ALTER TABLE {{ layout }} ADD COLUMN x UInt64 DEFAULT 1;
+ALTER TABLE {{ layout }} UPDATE u = u + 100 WHERE 1 SETTINGS mutations_sync = 2;
+SELECT * FROM {{ layout }} ORDER BY k;
+SELECT k FROM {{ layout }} WHERE q = 203;
+
+SELECT '-- {{ layout }}: two columns change their names';
+ALTER TABLE {{ layout }} RENAME COLUMN y TO z SETTINGS alter_sync = 0, mutations_sync = 0;
+ALTER TABLE {{ layout }} RENAME COLUMN b TO y SETTINGS alter_sync = 0, mutations_sync = 0;
+ALTER TABLE {{ layout }} RENAME COLUMN z TO b SETTINGS alter_sync = 0, mutations_sync = 0;
+ALTER TABLE {{ layout }} UPDATE u = 0 WHERE 1 SETTINGS mutations_sync = 2;
+SELECT k, b, y, toTypeName(b), toTypeName(y) FROM {{ layout }} ORDER BY k;
+
+DETACH TABLE {{ layout }} SYNC;
+ATTACH TABLE {{ layout }};
+SELECT * FROM {{ layout }} ORDER BY k;
+CHECK TABLE {{ layout }} SETTINGS check_query_single_value_result = 1;
+SELECT count() FROM system.mutations WHERE database = currentDatabase() AND table = '{{ layout }}' AND NOT is_done;
+SYSTEM STOP MERGES {{ layout }};
+{% endfor -%}

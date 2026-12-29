@@ -264,6 +264,7 @@ void BackupCoordinationOnCluster::createRootNodes()
         zk->createIfNotExists(zookeeper_path + "/repl_sql_defined_handlers", "");
         zk->createIfNotExists(zookeeper_path + "/keeper_map_tables", "");
         zk->createIfNotExists(zookeeper_path + "/rocksdb_tables", "");
+        zk->createIfNotExists(zookeeper_path + "/shared_merge_tree_replicas", "");
         zk->createIfNotExists(zookeeper_path + "/file_infos", "");
         zk->createIfNotExists(zookeeper_path + "/writing_files", "");
     });
@@ -998,6 +999,55 @@ String BackupCoordinationOnCluster::getRocksDBDataOwnerElectionId(const String &
     std::lock_guard lock(rocksdb_tables_mutex);
     prepareRocksDBTables();
     return rocksdb_tables->getTableId(fmt::format("{}\n{}", current_host, rocksdb_dir));
+}
+
+void BackupCoordinationOnCluster::addSharedMergeTreeReplica(const String & table_zk_path, const SharedMergeTreeReplica & replica)
+{
+    auto component_guard = Coordination::setCurrentComponent("BackupCoordinationOnCluster::addSharedMergeTreeReplica");
+    const String table_path = zookeeper_path + "/shared_merge_tree_replicas/" + escapeForFileName(table_zk_path);
+    const String path = table_path + "/" + escapeForFileName(replica.replica_name);
+
+    WriteBufferFromOwnString out;
+    out << "position: " << replica.position << "\nmetadata version: " << replica.metadata_version
+        << "\nhost: " << escape << current_host << "\ndata path: " << escape << replica.data_path_in_backup
+        << "\npartitions: " << escape << replica.partitions << "\n";
+    const String value = out.str();
+
+    with_retries.retryLoop("addSharedMergeTreeReplica",
+    [&](const WithRetries::FaultyKeeper & zk)
+    {
+        zk->createIfNotExists(table_path, "");
+        const auto res = zk->tryCreate(path, value, zkutil::CreateMode::Persistent);
+        /// After a retry the node can be the own one.
+        if (res == Coordination::Error::ZNODEEXISTS && zk->get(path) != value)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Two hosts back up the replica {} of the table {}", replica.replica_name, table_zk_path);
+        if (res != Coordination::Error::ZOK && res != Coordination::Error::ZNODEEXISTS)
+            throw zkutil::KeeperException::fromPath(res, path);
+    });
+}
+
+std::vector<IBackupCoordination::SharedMergeTreeReplica> BackupCoordinationOnCluster::getSharedMergeTreeReplicas(const String & table_zk_path) const
+{
+    auto component_guard = Coordination::setCurrentComponent("BackupCoordinationOnCluster::getSharedMergeTreeReplicas");
+    const String table_path = zookeeper_path + "/shared_merge_tree_replicas/" + escapeForFileName(table_zk_path);
+
+    std::vector<SharedMergeTreeReplica> res;
+    with_retries.retryLoop("getSharedMergeTreeReplicas",
+    [&](const WithRetries::FaultyKeeper & zk)
+    {
+        res.clear();
+        for (const auto & escaped_replica_name : zk->getChildren(table_path))
+        {
+            auto & replica = res.emplace_back();
+            replica.replica_name = unescapeForFileName(escaped_replica_name);
+            String host;
+            ReadBufferFromOwnString in(zk->get(table_path + "/" + escaped_replica_name));
+            in >> "position: " >> replica.position >> "\nmetadata version: " >> replica.metadata_version
+                >> "\nhost: " >> escape >> host >> "\ndata path: " >> escape >> replica.data_path_in_backup
+                >> "\npartitions: " >> escape >> replica.partitions >> "\n";
+        }
+    });
+    return res;
 }
 
 

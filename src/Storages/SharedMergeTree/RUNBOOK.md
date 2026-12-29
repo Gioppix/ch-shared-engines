@@ -1,0 +1,231 @@
+# Runbook for `SharedMergeTree`
+
+For the person who operates servers with `SharedMergeTree` tables. Each part says what you see, what it means, and what to do. The statements themselves are explained on the page for users, `docs/reference/engines/table-engines/mergetree-family/sharedmergetree.mdx`. The reasons are in `ARCHITECTURE.md`.
+
+**State on 2026-12-27.** The engine is not finished. The formats are frozen, except for tables that were created with recovery (`shared_merge_tree_recovery_period_seconds` above 0, it is 0 by default): later versions refuse them. A table cannot be restored yet if ClickHouse Keeper has lost its data. The parts of this text about recovery and backup follow when they work. Numbers without a source are defaults of settings. Measured ones say when and how.
+
+## Never do this
+
+- **Never delete or change objects in the bucket by hand**, and set no lifecycle rule that expires objects. The names of the objects do not show which ones are needed. A rule that aborts incomplete multipart uploads is right and useful.
+- **Never change nodes in ClickHouse Keeper by hand.** For a replica that is gone there is `SYSTEM DROP REPLICA`.
+- **Never restore ClickHouse Keeper from a snapshot while servers with these tables run**, see "Keeper has lost data".
+- **Never start a copy of a server beside the original**, for example from a snapshot of its disk or of the whole virtual machine. The copy has the identity of the original.
+- **Never change `shared_merge_tree_root_path`** while there are tables.
+
+## Before the first table
+
+- **ClickHouse Keeper** 26.8 or newer on all nodes. With older ones, the others can take a server that is alive for a dead one while Keeper is short of memory. The feature flags `multi_read`, `check_not_exists`, `create_if_not_exists` and `check_stat` have to be on. `CREATE TABLE` checks them.
+- **The clocks of the Keeper nodes** have to be synchronized. The time for which removed data stays is measured with them.
+- **The bucket:** all servers use the same bucket and prefix, and nothing else writes there. Prepare a policy that denies `DeleteObject` for this prefix, so that you can switch it on within a minute. Versioning of the bucket is the only way back for an object that was deleted.
+- **`background_schedule_pool_size`** stays at its default of 512 or above. With 16 threads and 1,000 tables, merges of all engines on the server fall behind (measured 2026-12-27).
+- **No `compatibility` below 26.9 in the profile of the users.** It turns off `load_marks_asynchronously`, and below 27.1 also `load_primary_index_asynchronously`. Then queries that are not in the cache wait for one request after the other. Measured on 2026-12-27 with 26 ms for each request: 4.4 s instead of 0.4 s for a query over many columns. If an older `compatibility` is needed, set both to `1` explicitly.
+- **Monitoring:** the alerts of the next part.
+
+## Alerts
+
+The metrics are the maximum over all tables of a server. So take the maximum over the servers, not the sum.
+
+```sql
+SELECT metric, value FROM system.asynchronous_metrics WHERE metric LIKE 'SharedMergeTreeMax%' OR metric = 'ReplicasMaxAbsoluteDelay'
+UNION ALL
+SELECT metric, toFloat64(value) FROM system.metrics WHERE metric = 'ReadonlyReplica';
+```
+
+| Alert | For | What it means | Go to |
+|---|---|---|---|
+| `ReadonlyReplica` above 0 | 5 minutes | tables take no inserts on this server | "A table is readonly" |
+| `ReplicasMaxAbsoluteDelay` above 300 | 5 minutes | the server does not follow the others, its queries miss new rows | "A replica is behind" |
+| `SharedMergeTreeMaxUnopenedParts` above 0 | 15 minutes | parts cannot be read from the object storage | "Object storage is away or slow" |
+| `SharedMergeTreeMaxLogEntries` above 10,000 | 15 minutes | something holds back the cleaning. Inserts are delayed at 100,000 and refused at 200,000 | "The log grows" |
+| `SharedMergeTreeMaxTimeSinceCleaning` above 86,400 | at once | nothing was deleted for a day, the bucket grows | "The bucket grows" |
+| `SharedMergeTreeMaxObjectsDeletedInHour` far above the usual | at once | a large partition was dropped, or something deletes too much | "Too much is deleted" |
+| `SharedMergeTreeMaxUnresolvedAttempts` above 0 | 30 minutes | it is not known whether some inserts were committed | "Keeper is away" |
+| a row in `system.shared_merge_tree_dropped` that is older than 10 days, or has the state `removing records` for more than an hour | | the objects of a dropped table stay | `last_error` there, on all servers |
+
+The times and the 300 seconds are a proposal and have not been tried in operation.
+
+## Start, stop and update
+
+- **Stop a server** with `SIGTERM` (`systemctl stop`), not with `SIGKILL`. Then it leaves all tables properly, and the next start has nothing to wait for.
+- **After a crash or `SIGKILL`:** start it again on the same machine with the same data directory. It loses nothing and takes its tables back. If the machine was restarted, or the data directory is on another machine, each table first makes sure that the old process is gone, which takes up to 40 seconds with the default session timeout.
+- **It is ready** when this returns 0:
+
+```sql
+SELECT count() FROM system.replicas WHERE engine LIKE 'Shared%' AND (is_readonly OR absolute_delay > 10);
+```
+
+  With 1,000 tables it took about 2.5 minutes after a `kill -9` until all of them took inserts again (measured 2026-12-27 on a machine under high load).
+- **Several servers:** one after the other. Go on with the next one when the last one is ready.
+- **A server that is away for more than 10 minutes** (`shared_merge_tree_inactive_replica_cutoff_seconds`) does not hold up the others any more. When it comes back, it reads the whole list of parts again. Nothing is lost.
+- **Update and downgrade:** servers with an older and a newer version can use the same tables, so update one after the other. **You can go back** as long as nobody has used a new feature of the engine that needs another format. The first use adds it to `T/format`, and it needs a setting. After that an older server refuses the table with `UNKNOWN_FORMAT_VERSION` and the name of the feature, and changes nothing. So update all servers and wait some days before you use such a feature. **The files of the parts are not covered by that.** All replicas share them, and for them the rules of ClickHouse for an update and a downgrade apply, as for `MergeTree`. A newer version can write them in a way that the older one cannot read, only because the default of a setting has changed, for example of `serialization_info_version` or `string_serialization_version`, and nothing warns you before. So look for such changes in the release notes before the update, and keep the old values in the section `replicated_merge_tree` of the server configuration, which counts for this engine, until you do not need the way back any more. **Tables that were created with recovery** have to be dropped before the update, with the version that has made them. `SELECT value FROM system.zookeeper WHERE path = '<path of the table>' AND name = 'format'` shows `feature: recovery draft` for them.
+
+## Add, remove and replace a server
+
+- **Add:** create the table on the new server with the same UUID, see "Create a table" on the page for users. No data is copied. Queries are slower until the cache is filled.
+- **Remove a server that still runs:** `DROP TABLE` on this server. **Not on the last replica:** that drops the table with its data. So look at `active_replicas` in `system.replicas` first, directly before each `DROP`: it has to be above 1. `total_replicas` is no help here, because the name of a dropped replica stays for 8 minutes (`database_atomic_delay_before_drop_table_sec`), so after the first of two servers it still shows 2. **Not in a `Replicated` database:** there, `DROP TABLE` drops the table on all servers. Stop the server instead, and treat it like one that is gone for good.
+- **A server that is gone for good:** on another server, first look, then remove it from all tables at once. Otherwise a `DROP TABLE` on the other servers never frees the storage:
+
+```sql
+SELECT database, table, total_replicas, active_replicas FROM system.replicas WHERE engine LIKE 'Shared%' AND active_replicas < total_replicas;
+SYSTEM DROP REPLICA 'name_of_the_replica';
+```
+
+  In a `Replicated` database use `SYSTEM DROP DATABASE REPLICA ... WITH TABLES`. Both statements are refused as long as the server is alive.
+- **Replace a server** by a new one with the same name: remove the old name first as above, then create the tables. Otherwise each table waits up to 40 seconds for the old one.
+- **The name of a living server was removed by mistake:** `SYSTEM RESTORE REPLICA db.events` on that server, once for each table that is readonly there.
+- **The local disk is lost:** no data is lost. Treat it like a server that is gone for good, and replace it.
+
+## A table is readonly
+
+```sql
+SELECT database, table, readonly_start_time, zookeeper_exception FROM system.replicas WHERE is_readonly;
+```
+
+| `zookeeper_exception` says | What to do |
+|---|---|
+| that the session has expired, or that Keeper cannot be reached | see "Keeper is away". The table comes back by itself |
+| that the name of the replica was removed | `SYSTEM RESTORE REPLICA db.events`, once for each such table |
+| that the table was dropped, or that there is another one at the path | this replica is a leftover. Drop it here, after you have made sure that nobody needs it |
+| an unknown format or an unknown feature | the server is older than the table. Update the server. Do not drop the table |
+| damaged data (`CORRUPTED_DATA`) | stop the deletion ("Too much is deleted", step 1) and ask somebody who knows the engine. Do not drop anything |
+| another error, for example of the object storage | remove its cause. The table tries again by itself, with pauses that grow up to 15 minutes. `zookeeper_exception` shows when the next attempt is. `DETACH TABLE` and `ATTACH TABLE` try at once |
+
+## A replica is behind
+
+```sql
+SELECT database, table, absolute_delay, log_max_index + 1 - log_pointer AS entries, last_queue_update, last_queue_update_exception
+FROM system.replicas WHERE engine LIKE 'Shared%' ORDER BY absolute_delay DESC LIMIT 10;
+```
+
+- **`last_queue_update_exception` is not empty:** the server cannot apply an entry, for example because it does not know a function in the structure of the table. Update it, or bring its configuration in line with the others. It goes on by itself, no entry is skipped.
+- **It is empty, and all tables are behind:** the server or Keeper is overloaded. Look at the threads of the pool that applies the logs (metrics `BackgroundSharedMergeTreeSchedulePoolTask` and `BackgroundSharedMergeTreeSchedulePoolSize`) and at the latency of Keeper.
+- A query that has to see all acknowledged rows can ask for it with `select_sequential_consistency = 1`.
+
+## Keeper is away
+
+**What you see:** inserts wait and then fail, `is_readonly` is 1. Queries go on and show the state from before. Running merges finish and are committed later.
+
+1. Repair Keeper. **Do nothing with the tables:** no `DETACH`, no `DROP`, no restart. None of it helps, and a restarted server cannot read its tables until Keeper is back.
+2. When Keeper is back, the tables come back by themselves. Check it with the query of "Start, stop and update".
+3. An insert that ended with `UNKNOWN_STATUS_OF_INSERT` may have been committed or not. Repeat it with the same data: the deduplication drops it if it is there already. `SharedMergeTreeMaxUnresolvedAttempts` goes back to 0 when every such case is resolved.
+
+**Keeper is short of memory** (its log shows refused requests, `max_memory_usage_soft_limit`): it refuses inserts, but still accepts what frees memory. Raise the limit or the memory of the nodes. Then look for the reason: "The log grows".
+
+## Keeper has lost data
+
+This means: all nodes lost their disks, or Keeper was restored from an older snapshot, or somebody has removed nodes.
+
+1. **Deny `DeleteObject`** for the prefix in the policy of the bucket. Do this first.
+2. **Stop all servers** with these tables. Do not drop anything, also not later.
+3. Keep everything as it is: the bucket, the disks of the servers, and what is left of Keeper.
+4. **There is no tool yet that restores the tables.** The objects are still there, but the list of the parts is not. Ask somebody who knows the engine before you go on.
+5. If you need a new, empty table in the meantime, give it another path. `CREATE TABLE` refuses the old path if the lost table was created with recovery. Without recovery, it accepts the path, and then the old table is hard to find.
+
+An older snapshot is no help on its own: it does not know the newest parts, and it names parts whose objects are deleted already.
+
+## Object storage is away or slow
+
+**What you see:** inserts fail with an error of S3, before anything is in the table, so they can be repeated. Queries on data in the cache work, others fail and name the part. New parts are not opened (`SharedMergeTreeMaxUnopenedParts`).
+
+1. Look at the reason:
+
+```sql
+SELECT database, table, name, open_exception FROM system.virtual_parts WHERE NOT is_open LIMIT 10;
+```
+
+2. **Throttling** (`SlowDown`, 503): the servers wait and try again by themselves. Fewer and larger inserts help.
+3. **403:** the credentials or the policy of the bucket. If you have denied `DeleteObject` yourself, only the cleaning fails with 403, and that is intended.
+4. **A single part cannot be read, and all others can:** stop the deletion first, then look for the object in the bucket. `ALTER TABLE ... DETACH PART` takes the part out of the table, so that queries work again without its rows.
+5. When the storage is back, look for tables that are still readonly.
+
+## Merges fall behind
+
+The number of active parts keeps growing. Check the running merges on all replicas. Any of them can take a job for the table.
+
+```sql
+SELECT hostName(), result_part_name, num_parts, elapsed, progress
+FROM clusterAllReplicas('my_cluster', system.merges)
+WHERE database = 'db' AND table = 'events' AND NOT is_mutation
+ORDER BY elapsed DESC;
+```
+
+If the part log is enabled, look for the start and finish of each job on the same server. Allow for the time it takes to flush the log.
+
+```sql
+SELECT hostName(), event_time_microseconds, event_type, part_name,
+       length(merged_from) AS inputs, duration_ms, size_in_bytes,
+       ProfileEvents['DiskS3GetObject'] AS gets, error
+FROM clusterAllReplicas('my_cluster', system.part_log)
+WHERE database = 'db' AND table = 'events'
+  AND event_time >= now() - INTERVAL 15 MINUTE
+  AND event_type IN ('MergePartsStart', 'MergeParts')
+ORDER BY event_time_microseconds DESC
+LIMIT 100;
+```
+
+- **Long gaps before jobs start.** Check whether merges were stopped, whether parts are eligible to merge and whether other tables occupy the background pool.
+- **Long jobs.** Compare `duration_ms` and `gets` on the finish records for merges of similar size. A replica with cold inputs may fetch each part from object storage. Check for throttling before increasing concurrency.
+- **One job takes nearly all the parts and other cores are idle.** Try a smaller `max_parts_to_merge_at_once` on a test table. Several disjoint merges can then run together. Compare the time to drain the backlog, the parts left and the sum of `size_in_bytes` over successful merges, including later merges of their output. Smaller jobs can cost extra rewrites. This setting does not limit `OPTIMIZE FINAL`.
+
+## The log grows
+
+Every change of a table is an entry in Keeper. The cleaner removes an entry when every replica has applied it and the objects of its removed parts are deleted.
+
+```sql
+SELECT table, replica_name, state, applied, entries_behind, holds_cleaning, oldest_entry_in_use, last_cleaning_time, last_cleaning_error
+FROM system.shared_merge_tree_epochs WHERE database = 'db' AND table = 'events';
+```
+
+| You see | It means | What to do |
+|---|---|---|
+| `last_cleaning_error` is not empty | the cleaner cannot delete | remove the cause it names. If it is the brake or `SYSTEM STOP CLEANUP`, switch the deletion on again |
+| the same replica has `holds_cleaning = 1` and the same `applied` for more than a minute | it does not follow | "A replica is behind", on that server |
+| an old entry in `oldest_entry_in_use` | a long query or a backup uses old parts | wait, or end the query (`system.processes` on that server) |
+| nothing of this | more is written than the cleaner removes | `shared_merge_tree_max_deleted_objects_per_hour` (1,000,000) can be too low for this table |
+
+## The bucket grows
+
+```sql
+SELECT table, state, waits_for, count(), formatReadableSize(sum(own_bytes)) FROM system.shared_merge_tree_garbage
+WHERE database = 'db' AND table = 'events' GROUP BY ALL;
+```
+
+- **`waits for age`** is normal: 8 minutes for merged parts, one day for `DROP PARTITION` and `TRUNCATE`.
+- **`waits for replicas`:** `waits_for` names them. See "The log grows".
+- **`waits for references`:** another part still uses these objects, for example after a mutation. They go with that part.
+- **`last_sweep_error` in `system.shared_merge_tree_epochs`:** the daily search for objects that belong to nobody has found more than `shared_merge_tree_max_orphaned_parts_in_sweep` (1,000), and has deleted nothing. After a server was killed during many inserts this can be right. If you do not know the reason, do not raise the setting, and ask.
+- **Dropped tables:** `system.shared_merge_tree_dropped`. Their objects stay for one day (`shared_merge_tree_dropped_tables_lifetime`).
+- **Detached parts** stay until `DROP DETACHED`: `system.detached_parts`.
+
+## Too much is deleted
+
+If data was dropped by mistake, or if you do not know why objects disappear. **First stop, then think.** Do all three steps, on all servers:
+
+1. Switch on the policy of the bucket that denies `DeleteObject` for the prefix. It works at once, also for a server that you have forgotten.
+2. `SYSTEM STOP CLEANUP ON CLUSTER my_cluster`. It ends with a restart of the server.
+3. Set `shared_merge_tree_delete_objects` to `0` in the config of every server. It needs no restart. Check it:
+
+```sql
+SELECT hostName(), value FROM clusterAllReplicas('my_cluster', system.server_settings) WHERE name = 'shared_merge_tree_delete_objects';
+```
+
+   Every row has to show `0`, **and there have to be as many rows as servers**. A server that does not answer is missing, and one that still deletes is enough.
+
+After that:
+
+- **`DROP TABLE` by mistake:** `UNDROP TABLE db.events` on each server on which the table was dropped, within 8 minutes, in an `Atomic` database and only after a `DROP TABLE` without `SYNC`. Do this before the three steps. Later there is no way back.
+- **`DROP PARTITION` or `TRUNCATE` by mistake:** "Restore a dropped partition" on the page for users, within one day.
+- **`DROP DETACHED` by mistake:** the objects stay for 8 minutes, and after that as long as the deletion is stopped, but no tool brings the parts back yet. Ask somebody who knows the engine.
+- **Switch the deletion on again** in the order 3, 2, 1, and look at `last_cleaning_error` after some minutes. **While it is off, every merge leaves an entry in the log of its table.** Inserts are delayed at 100,000 entries and refused at 200,000. With one merge per second in a table, the first limit is reached after a bit more than one day. So watch `SharedMergeTreeMaxLogEntries` as long as the deletion is off.
+
+## Disk and memory of a server
+
+- **The local disk** has the cache, temporary files of queries and merges, and the definitions of the tables. None of it is needed to keep the data. If the disk is full, make the cache smaller (`max_size` of the cache disk).
+- **Memory:** each server keeps the list of all parts of its tables, and the primary index of the parts that are read. Measured on 2026-12-27: at most 1.9 GiB for a server with 1,000 small tables under inserts. For tables with many or wide parts there is no number yet.
+- **Memory of Keeper** grows with the number of live parts and with the length of the logs.
+
+## What is still missing here
+
+- Recovery after Keeper has lost data (R5 and R6 of the plan), with the order in which servers and Keeper are started again.
+- `BACKUP` and `RESTORE`.
+- Numbers for memory, disk and Keeper, from the runs of perf and verify.

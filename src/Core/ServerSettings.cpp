@@ -43,6 +43,8 @@
 #if USE_VORTEX
 #    include <Processors/Formats/Impl/Vortex/VortexMetadataCache.h>
 #endif
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
+#include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/System/ServerSettingColumnsParams.h>
 #if ENABLE_DISTRIBUTED_CACHE
 #    include <Core/DistributedCacheDefines.h>
@@ -100,6 +102,7 @@ extern const Metric BackgroundSchedulePoolSize;
 extern const Metric BackgroundBufferFlushSchedulePoolSize;
 extern const Metric BackgroundDistributedSchedulePoolSize;
 extern const Metric BackgroundMessageBrokerSchedulePoolSize;
+extern const Metric BackgroundSharedMergeTreeSchedulePoolSize;
 extern const Metric BackgroundStreamingSchedulePoolSize;
 extern const Metric PointInPolygonCacheSizeLimit;
 }
@@ -244,7 +247,7 @@ A value of `0` means unlimited.
 </Note>
 )", 0) \
     DECLARE(NonZeroUInt64, max_primary_index_loading_thread_pool_size, 128, R"(
-The maximum number of threads that load primary indexes of MergeTree parts from remote disks ahead of the index analysis, shared by all queries (see the setting `load_primary_index_asynchronously`). These threads mostly wait for the remote disk, so their number does not depend on the number of CPU cores.
+The maximum number of threads that load primary indexes of MergeTree parts from remote disks ahead of the index analysis, shared by all queries (see the setting `load_primary_index_asynchronously`). Merges of `SharedMergeTree` tables use these threads as well, to load the column statistics of their source parts. These threads mostly wait for the remote disk, so their number does not depend on the number of CPU cores.
 )", 0) \
     DECLARE(UInt64, max_primary_index_loading_thread_pool_free_size, 0, R"(
 If the number of **idle** threads that load primary indexes exceeds `max_primary_index_loading_thread_pool_free_size`, ClickHouse will release resources occupied by idling threads and decrease the pool size. Threads can be created again if necessary.
@@ -1296,6 +1299,7 @@ Possible values:
     DECLARE(Float, background_schedule_pool_max_parallel_tasks_per_type_ratio, 0.8f, R"(The maximum ratio of threads in the pool that can execute tasks of the same type simultaneously.)", 0) \
     DECLARE(UInt64, background_message_broker_schedule_pool_size, 16, R"(The maximum number of threads that will be used for executing background operations for message streaming.)", 0) \
     DECLARE(UInt64, background_distributed_schedule_pool_size, 16, R"(The maximum number of threads that will be used for executing distributed sends.)", 0) \
+    DECLARE(UInt64, background_shared_merge_tree_schedule_pool_size, 128, R"(The maximum number of threads in which tables with the engine `SharedMergeTree` keep their sessions in Keeper and learn about new parts. These tasks have a pool of their own, because inserts, queries and merges wait for them. They mostly wait for Keeper. Threads are created when they are needed.)", 0) \
     DECLARE(UInt64, background_streaming_schedule_pool_size, 16, R"(The maximum number of threads that will be used for executing streaming background operations.)", 0) \
     DECLARE(UInt64, tables_loader_foreground_pool_size, 0, R"(
 Sets the number of threads performing load jobs in foreground pool. The foreground pool is used for loading table synchronously before server start listening on a port and for loading tables that are waited for. Foreground pool has higher priority than background pool. It means that no job starts in background pool while there are jobs running in foreground pool.
@@ -1466,6 +1470,32 @@ The path in ClickHouse Keeper where all `SharedMergeTree` tables are registered.
 
 ```xml
 <shared_merge_tree_root_path>/clickhouse/shared_merge_tree</shared_merge_tree_root_path>
+```
+)", 0) \
+    DECLARE(Bool, shared_merge_tree_delete_objects, true, R"(
+An emergency brake. If it is `0`, this server deletes no object of any `SharedMergeTree` table from the object storage. A cleaning that is already running stops before its next request. Inserts and merges go on.
+
+The other servers with replicas of the same tables still delete objects, so the setting has to be changed on all of them. While it is `0`, the log of each table in ClickHouse Keeper grows with each merge, so do not leave it at `0` for more than a few days.
+
+**Example**
+
+```xml
+<shared_merge_tree_delete_objects>0</shared_merge_tree_delete_objects>
+```
+)", 0) \
+    DECLARE(UInt64, shared_merge_tree_dropped_tables_lifetime, 86400, R"(
+How many seconds the data of a `SharedMergeTree` table stays in the object storage after its last replica was dropped. Then any server with a table of this engine on the same disk deletes it, also if the server that has dropped the table is gone. If the servers have different values, the smallest one counts.
+
+The time is meant for an operator who has to stop the deletion, see `shared_merge_tree_delete_objects`. There is no statement that brings a dropped table back.
+
+Data that another table still uses stays until that table does not need it any more. The registration of the table in ClickHouse Keeper stays for seven more of these periods, and for at least one day, so that an upload that arrives late is deleted, too. `system.shared_merge_tree_dropped` shows the tables whose data is not completely deleted.
+
+With `0`, the data is deleted at once.
+
+**Example**
+
+```xml
+<shared_merge_tree_dropped_tables_lifetime>259200</shared_merge_tree_dropped_tables_lifetime>
 ```
 )", 0) \
     DECLARE(UInt64, disk_connections_soft_limit, 5000, R"(Connections above this limit have significantly shorter time to live. While the number of connections in the group, in use and idle together, is at or above this limit, reads from S3 disks stop keeping a connection open between buffer fills: each fill is a separate request whose connection returns to the pool as soon as the fill completes. This bounds the connections held by readers that keep many streams open at once, such as merges of parts with a `JSON` column, at the cost of one request per fill. The limit applies to the disks connections.)", 0) \
@@ -4207,6 +4237,8 @@ ChangeableSettingsMap collectChangeableServerSettings(ContextPtr context)
                 {std::to_string(CurrentMetrics::get(CurrentMetrics::BackgroundMessageBrokerSchedulePoolSize)), ChangeableWithoutRestart::IncreaseOnly}},
             {"background_distributed_schedule_pool_size",
                 {std::to_string(CurrentMetrics::get(CurrentMetrics::BackgroundDistributedSchedulePoolSize)), ChangeableWithoutRestart::IncreaseOnly}},
+            {"background_shared_merge_tree_schedule_pool_size",
+                {std::to_string(CurrentMetrics::get(CurrentMetrics::BackgroundSharedMergeTreeSchedulePoolSize)), ChangeableWithoutRestart::IncreaseOnly}},
             {"background_streaming_schedule_pool_size",
                 {std::to_string(CurrentMetrics::get(CurrentMetrics::BackgroundStreamingSchedulePoolSize)), ChangeableWithoutRestart::IncreaseOnly}},
 
@@ -4352,6 +4384,10 @@ ChangeableSettingsMap collectChangeableServerSettings(ContextPtr context)
              {getAIRequestThreadPool().isInitialized() ? std::to_string(getAIRequestThreadPool().get().getQueueSize()) : "0", ChangeableWithoutRestart::Yes}},
 
             {"abort_on_logical_error", {std::to_string(DB::abort_on_logical_error), ChangeableWithoutRestart::Yes}},
+            {"shared_merge_tree_delete_objects",
+             {std::to_string(SharedMergeTree::isObjectDeletionEnabled()), ChangeableWithoutRestart::Yes}},
+            {"shared_merge_tree_dropped_tables_lifetime",
+             {std::to_string(SharedMergeTreeDroppedTablesCleaner::getLifetime()), ChangeableWithoutRestart::Yes}},
 
             {"dns_allow_resolve_names_to_ipv4", {std::to_string(DNSResolver::instance().getFilterIPv4()), ChangeableWithoutRestart::Yes}},
             {"dns_allow_resolve_names_to_ipv6", {std::to_string(DNSResolver::instance().getFilterIPv6()), ChangeableWithoutRestart::Yes}},

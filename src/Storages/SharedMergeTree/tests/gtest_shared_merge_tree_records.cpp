@@ -1,8 +1,16 @@
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/PartRecord.h>
 #include <Storages/SharedMergeTree/Records.h>
+#include <Storages/SharedMergeTree/getTTLHashes.h>
+#include <Interpreters/InterpreterCreateQuery.h>
+#include <Parsers/ASTCreateQuery.h>
+#include <Parsers/ParserCreateQuery.h>
+#include <Parsers/parseQuery.h>
+#include <Storages/StorageInMemoryMetadata.h>
 #include <Common/Exception.h>
 #include <Common/SipHash.h>
+#include <Common/tests/gtest_global_context.h>
+#include <Common/tests/gtest_global_register.h>
 #include <Poco/AutoPtr.h>
 #include <Poco/ConsoleChannel.h>
 #include <Poco/Logger.h>
@@ -177,6 +185,38 @@ TEST(SharedMergeTreeRecords, AttemptIDs)
     EXPECT_THROW(AttemptID::parse("0123456789abcdef0123456789abcdeF-i0"), Exception);
 }
 
+TEST(SharedMergeTreeRecords, OwnerOfBlobKey)
+{
+    for (char kind : std::string_view("iumc"))
+    {
+        for (UInt64 counter : {UInt64(0), UInt64(17), std::numeric_limits<UInt64>::max()})
+        {
+            const AttemptID id{epoch, kind, counter};
+            const auto parsed = AttemptID::tryParseBlobKey(id.blobKey(incarnation, 16, 12), incarnation, 16);
+            ASSERT_TRUE(parsed);
+            EXPECT_EQ(parsed->toString(), id.toString());
+        }
+    }
+
+    const String directory = fmt::format("03/{}/{}/", incarnation, epoch);
+    EXPECT_TRUE(AttemptID::tryParseBlobKey(directory + "i0/1", incarnation, 16));
+    /// Whoever cannot say whose object it is must not delete it, so nothing is guessed and nothing is thrown.
+    for (const auto * suffix : {"", "i0", "i0/", "i0/01", "i00/1", "i0/1/", "i0/1/2", "i0/+1", "i0/-1", "i0/1 ", "i0/x", "i/1", "/1", "f0/1", "x0/1", "I0/1",
+        "i18446744073709551616/1", "i0/18446744073709551616", "i0//1"})
+        EXPECT_FALSE(AttemptID::tryParseBlobKey(directory + suffix, incarnation, 16)) << suffix;
+    for (const auto & key : {
+        String(),
+        String("recovery/") + incarnation + "/table",
+        "/" + directory + "i0/1",
+        /// Another shard, table, number of shards or epoch.
+        fmt::format("04/{}/{}/i0/1", incarnation, epoch),
+        fmt::format("3/{}/{}/i0/1", incarnation, epoch),
+        fmt::format("03/{}/{}/i0/1", epoch, epoch),
+        fmt::format("03/{}/{}/i0/1", incarnation, String(epoch).substr(1)),
+        fmt::format("03/{}/0123456789abcdef0123456789abcdeF/i0/1", incarnation)})
+        EXPECT_FALSE(AttemptID::tryParseBlobKey(key, incarnation, 16)) << key;
+}
+
 TEST(SharedMergeTreeRecords, LastOwnerOfReplicaName)
 {
     Replica owner{epoch, incarnation, String(32, 'a'), {}, {}};
@@ -344,6 +384,41 @@ TEST(SharedMergeTreeRecords, BoundedDiagnostics)
     check(Recovery{}, "format version: 1\ngeneration: 0\nstate: ", "\nposition: 0\n");
 }
 
+TEST(SharedMergeTreeRecords, RecoverableTable)
+{
+    Format format;
+    EXPECT_FALSE(format.has(Format::recovery));
+    format.features.emplace_back(Format::recovery);
+    const String format_text = "format version: 1\nlayout version: 1\nfeature: recovery draft\n";
+    EXPECT_EQ(serializeRecord(format), format_text);
+    EXPECT_TRUE(parseRecord<Format>(format_text).has(Format::recovery));
+    EXPECT_THROW(parseRecord<Format>(format_text + "feature: recovery draft\n"), Exception);
+
+    const auto id = AttemptID{epoch, 'f', 0}.toString();
+    auto text = [&](const String & generation, const String & state, const String & last, const String & id_line)
+    {
+        return "format version: 1\ngeneration: " + generation + "\nstate: " + state + "\nposition: " + last + "\n" + id_line;
+    };
+    const String id_line = "id: " + id + "\n";
+    for (const auto * state : {"starting", "on"})
+    {
+        const auto recovery = parseRecord<Recovery>(text("2", state, "7", id_line));
+        EXPECT_EQ(recovery.state, state);
+        EXPECT_EQ(recovery.id, id);
+        EXPECT_EQ(serializeRecord(recovery), text("2", state, "7", id_line));
+        EXPECT_THROW(parseRecord<Recovery>(text("0", state, "7", id_line)), Exception);
+        EXPECT_THROW(parseRecord<Recovery>(text("2", state, "7", "")), Exception);
+        EXPECT_THROW(parseRecord<Recovery>(text("2", state, "7", "id: x\n")), Exception);
+    }
+    EXPECT_THROW(parseRecord<Recovery>(text("0", "off", "0", id_line)), Exception);
+    EXPECT_THROW(parseRecord<Recovery>(text("0", "off", "1", "")), Exception);
+
+    const String tokens = "format version: 1\ntoken: all_1_2\ntoken: all_3_4\n";
+    EXPECT_EQ(parseRecord<InsertTokens>(tokens).tokens.size(), 2);
+    EXPECT_EQ(serializeRecord(parseRecord<InsertTokens>(tokens)), tokens);
+    EXPECT_THROW(parseRecord<InsertTokens>(tokens + "token: all_1_2\n"), Exception);
+}
+
 TEST(SharedMergeTreeRecords, CanonicalExtensions)
 {
     const String header = "format version: 1\nlayout version: 1\n";
@@ -430,6 +505,7 @@ TEST(SharedMergeTreeRecords, MembershipAndCleaning)
     ++mutations.next;
     EXPECT_EQ(serializeRecord(mutations), header + "next: 2\naltered: 2\n");
     check(Cleaning{}, "uid: " + id + "-i0\n", "uid: " + id + "-f0\n");
+    check(LastCleaning{}, "finished: 1\nreplica: r1\nerror: x\n", "finished: 1\nreplica: r1\nerror: \n");
     check(Attempt{}, "type: insert\ncreated: 1\n", "type: other\ncreated: 1\n");
     const auto job = header + "type: mutate\nuid: " + id;
     const String fields = "\ntarget: all_1_1_0_1\ninput: all_1_1_0\ncreated: 1\n";
@@ -668,6 +744,88 @@ TEST(SharedMergeTreeRecords, FullPartHasManifestAndNoProjections)
     part.own_blobs = 1;
     part.own_bytes = 100;
     expectInvalidRecord(part);
+}
+
+TEST(SharedMergeTreeRecords, TTLHashes)
+{
+    const auto part = checkFixture<PartRecord>(packed_record);
+    EXPECT_FALSE(part.ttl_hash);
+    EXPECT_FALSE(part.column_ttl_hash);
+
+    auto both = part;
+    both.ttl_hash = "0123456789abcdef0123456789abcdef";
+    both.column_ttl_hash = "fedcba9876543210fedcba9876543210";
+    const auto text = serializeRecord(both);
+    EXPECT_TRUE(text.contains(
+        "\nttl hash: 0123456789abcdef0123456789abcdef\ncolumn ttl hash: fedcba9876543210fedcba9876543210\n"));
+    EXPECT_EQ(serializeRecord(parseRecord<PartRecord>(text)), text);
+
+    /// Each one can be there without the other.
+    for (auto key : {&PartRecord::ttl_hash, &PartRecord::column_ttl_hash})
+    {
+        auto one = part;
+        one.*key = "0123456789abcdef0123456789abcdef";
+        const auto parsed = parseRecord<PartRecord>(serializeRecord(one));
+        EXPECT_EQ(parsed.ttl_hash, one.ttl_hash);
+        EXPECT_EQ(parsed.column_ttl_hash, one.column_ttl_hash);
+        for (const auto * wrong : {"", "0123456789abcdef0123456789abcde", "0123456789ABCDEF0123456789ABCDEF"})
+        {
+            one.*key = wrong;
+            expectInvalidRecord(one);
+        }
+    }
+}
+
+/// The hashes are stored in the parts, but common code writes the text that is hashed. If this test fails because it writes something else now,
+/// the bounds in all old parts do not count any more. Then both texts have to be accepted. See `ttl hash` in section 20 of `ARCHITECTURE.md`.
+TEST(SharedMergeTreeRecords, TextOfTTLHashes)
+{
+    tryRegisterFunctions();
+    tryRegisterAggregateFunctions();
+
+    ParserCreateQuery parser;
+    const auto ast = parseQuery(parser, R"(
+        CREATE TABLE t
+        (
+            time DateTime64(3, 'Asia/Tokyo'),
+            kind Enum8('a' = 1, 'b' = 2),
+            k UInt64,
+            s UInt64 TTL DATE(time) + INTERVAL 1 MONTH,
+            day Date DEFAULT toDate(time + 1),
+            `a b` Nullable(String) TTL toDateTime(time) + INTERVAL 2 HOUR,
+            unused String DEFAULT toString(k)
+        )
+        ENGINE = SharedMergeTree ORDER BY k
+        TTL toDateTime(time) + INTERVAL 1 DAY DELETE WHERE (kind = 'b') AND (k IN (1, 2)),
+            DATE(time) + toIntervalYear(3) GROUP BY k SET s = sum(s),
+            day + INTERVAL 1 WEEK TO DISK 'cold',
+            day + INTERVAL 10 YEAR DELETE
+        )", /*max_query_size=*/ 0, /*max_parser_depth=*/ 1000, /*max_parser_backtracks=*/ 1000000);
+    const auto & create = ast->as<const ASTCreateQuery &>();
+
+    StorageInMemoryMetadata metadata;
+    metadata.setColumns(InterpreterCreateQuery::getColumnsDescription(
+        *create.columns_list, getContext().context, LoadingStrictnessLevel::ATTACH));
+    TTLTableDescription ttl;
+    ttl.definition_ast = create.storage->ttl_table->clone();
+    metadata.setTableTTLs(ttl);
+
+    const auto hashes = SharedMergeTree::getTTLHashes(metadata);
+    EXPECT_EQ(hashes.rows, sipHash128String(String(
+        "toDateTime(time) + toIntervalDay(1) WHERE (kind = 'b') AND (k IN (1, 2))\n"
+        "DATE(time) + toIntervalYear(3) GROUP BY k SET s = sum(s)\n"
+        "day + toIntervalYear(10)\n"
+        "\n"
+        "`day` Date DEFAULT toDate(time + 1)\n"
+        "`k` UInt64\n"
+        "`kind` Enum8('a' = 1, 'b' = 2)\n"
+        "`s` UInt64\n"
+        "`time` DateTime64(3, 'Asia/Tokyo')\n")));
+    EXPECT_EQ(hashes.columns, sipHash128String(String(
+        "`a b` toDateTime(time) + toIntervalHour(2)\n"
+        "`s` DATE(time) + toIntervalMonth(1)\n"
+        "\n"
+        "`time` DateTime64(3, 'Asia/Tokyo')\n")));
 }
 
 TEST(SharedMergeTreeRecords, InvalidatedColumns)

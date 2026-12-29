@@ -47,6 +47,8 @@ private:
     Columns calculateSortingKey(const Block & block) const;
 
     const Block header;
+    /// The part has no bounds for this TTL yet. Otherwise its old ones are kept until all rows have expired.
+    const bool calculates_missing_bounds;
     /// The Array members of `Nested` columns that the new part stores: their sizes must match in every row.
     Names nested_array_columns;
     /// `header` plus the aggregate function arguments that `argument_expressions` calculate from its columns.

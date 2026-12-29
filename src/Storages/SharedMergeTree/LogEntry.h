@@ -63,6 +63,8 @@ struct LogEntry
     std::optional<String> metadata;
     std::optional<String> columns;
     std::optional<Int32> metadata_version;
+    /// Only in a `recovered` entry: the name of the state with which the table begins.
+    std::optional<String> first;
     std::optional<Mutation> mutation;
     VectorWithMemoryTracking<String> forget_mutations;
     std::optional<String> closed;
@@ -77,5 +79,15 @@ struct LogEntry
 };
 
 template <> LogEntry parseRecord<LogEntry>(std::string_view text);
+
+/// Whether a statement has dropped or replaced the parts that this entry removes, and nothing has taken over their rows. A person can
+/// have made a mistake then, so these parts are kept longer.
+bool hasDroppedParts(const LogEntry & entry);
+
+/// Whoever applies an entry or reads the live parts calls these. They throw `UNKNOWN_FORMAT_VERSION` for lightweight updates, which this
+/// version does not know: it would take the rows of a patch part for ordinary ones. The codec accepts them, because an audit and the writer
+/// of the recovery only copy or count them. Only a table with a feature that this version refuses should have any.
+void checkCanApply(const LogEntry & entry);
+void checkCanApplyPart(std::string_view part_name);
 
 }

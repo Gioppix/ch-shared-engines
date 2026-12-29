@@ -5,6 +5,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
+#include <Common/InlinedVectorWithMemoryTracking.h>
 #include <Common/ListWithMemoryTracking.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
@@ -69,12 +70,36 @@ public:
 
     using Floor = SharedMergeTreeKeeper::Floor;
 
+    struct TrackedPart;
+    /// The parts of the table after the entry `position`, for a backup. Each one stays readable after it was merged or dropped until
+    /// its pointer is gone: the entry that has removed it is in `in_use` for so long. They need not be open.
+    struct HeldParts
+    {
+        Int64 position = -1;
+        VectorWithMemoryTracking<std::shared_ptr<TrackedPart>> parts;
+        SharedMergeTreeMutationsPtr mutations;
+        /// How many log entries stay because of parts that somebody holds. Updated with the position of the replica.
+        std::shared_ptr<const std::atomic<size_t>> removing_entries;
+    };
+
     /// A commit whose reply was lost. Nothing of it can be deleted until `resolveCommits` has found out what has become of it.
     /// `commit` keeps the floor, so its evidence stays in the log until then.
     struct Unresolved
     {
-        std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, std::unique_ptr<SharedMergeTreeKeeper::Commit>> commit;
-        SharedMergeTreePartAttemptPtr attempt;
+        using Commit = std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, std::unique_ptr<SharedMergeTreeKeeper::Commit>>;
+        /// Most commits have one, which needs no allocation. All are of the same epoch.
+        using Attempts = InlinedVectorWithMemoryTracking<SharedMergeTreePartAttemptPtr, 1>;
+
+        Unresolved() = default;
+        Unresolved(Commit commit_, Attempts attempts_);
+        Unresolved(Commit commit_, SharedMergeTreePartAttemptPtr attempt);
+
+        const String & epoch() const { return attempts.front()->getJoined().epoch.epoch; }
+        /// For messages.
+        String describe() const;
+
+        Commit commit;
+        Attempts attempts;
     };
 
     SharedMergeTreePartsUpdater(StorageSharedMergeTree & storage_, const StorageID & table_id, ContextPtr context_);
@@ -103,14 +128,36 @@ public:
     Snapshot getSnapshot() const;
     Snapshot getSnapshot(const NameSet & partition_ids) const;
 
+    /// The records of the detached parts at the same position, by their uid. No query reads such a part, so none of them is open.
+    using DetachedParts = MapWithMemoryTracking<String, std::shared_ptr<const SharedMergeTree::PartRecord>>;
+    DetachedParts getDetachedParts() const;
+    /// Nothing if there is none with this uid.
+    std::shared_ptr<const SharedMergeTree::PartRecord> tryGetDetachedPart(const String & uid) const;
+
     /// Applies the log up to the head in the session of `joined_`, and returns the parts of these partitions. Throws if
     /// `joined_` is not the current one any more.
     Snapshot applyToHead(const JoinedPtr & joined_, const NameSet & partition_ids, const CheckCancelled & check_cancelled);
+    /// The same for a task of the background schedule pool. If nobody applies the log at the moment, this thread does it itself. Otherwise it
+    /// waits for the end of a run that has begun after this call, and throws if that takes too long. Not for queries, because the memory
+    /// limit of a query, or its end, could stop it in the middle.
+    Snapshot applyToHeadInBackground(const JoinedPtr & joined_, const NameSet & partition_ids);
     /// The same without the parts. Returns false after the timeout.
     bool waitForHead(const JoinedPtr & joined_, const CheckCancelled & check_cancelled, std::optional<UInt64> timeout_ms = {});
 
+    /// After something else than an entry of the log has let the position go on.
+    void schedule();
+
     /// After a proven commit, before the client gets the answer: queries that start later wait for this entry.
-    void acknowledge(Int64 entry, const String & id);
+    /// Returns only when a recovery without Keeper would not undo the change, too. Inserts and merges do not wait for that: a recovery
+    /// offers the parts of the inserts, and merges can run again.
+    /// This can throw after the commit, for example if the query is cancelled while it waits. So the caller has to note before that its
+    /// attempts are committed. Otherwise it would delete the objects of parts that are in the table.
+    enum class Durability
+    {
+        ObjectStorage,
+        Keeper,
+    };
+    void acknowledge(Int64 entry, const String & id, Durability durability = Durability::ObjectStorage);
     void waitForEntry(Int64 entry, const CheckCancelled & check_cancelled);
     /// Returns false after the timeout, or if the replica is readonly.
     bool tryWaitForEntry(Int64 entry, UInt64 timeout_ms);
@@ -120,15 +167,26 @@ public:
     /// Whoever has taken parts must call this before using them. Otherwise the epoch that protects their objects can have been
     /// closed just before: `isAnyPartInUse` sees either the parts that were taken, or this throws.
     void checkReadable() const;
-    /// After `stop`: whether a query or an insert of this server still holds a part.
+    /// Returns nothing if other replicas do not keep the objects of the part any more, because this one has joined again since.
+    std::optional<SharedMergeTreeSession::Protector> tryGetProtector(const IMergeTreeDataPart & part) const;
+    /// For a part that belongs to the current state of the table.
+    std::optional<SharedMergeTreeSession::Protector> getProtector() const;
+    /// After `stop`: whether a query, an insert or a backup of this server still holds a part.
     bool isAnyPartInUse() const;
     /// Before a query takes its snapshot. Throws if this replica has no state that it may show.
     void waitForQuery(bool sequential_consistency, const JoinedPtr & joined_, const CheckCancelled & check_cancelled);
     /// All parts at one position, opened. With a partition only its parts, so that an unreadable part of another one does not
     /// matter.
-    MergeTreeData::DataPartsVector getOpenedParts(const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {});
+    /// `mutations_of_state` gets the mutations at the same position.
+    MergeTreeData::DataPartsVector getOpenedParts(
+        const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {},
+        SharedMergeTreeMutationsPtr * mutations_of_state = nullptr);
     /// Never null.
     SharedMergeTreeMutationsPtr getMutations() const;
+    /// Without partitions all parts.
+    HeldParts holdParts(const std::optional<NameSet> & partition_ids);
+    /// Opens the part if necessary, also if it was removed in the meantime.
+    MergeTreeData::DataPartPtr openHeldPart(const std::shared_ptr<TrackedPart> & part, const CheckCancelled & check_cancelled);
     /// Changes with each part that is added without being opened.
     UInt64 getUnopenedGeneration() const { return unopened_generation; }
     size_t getUnopenedCount() const { return unopened_count; }
@@ -141,12 +199,22 @@ public:
     };
     /// Of all parts, opened or not.
     Totals getTotals() const;
+    size_t getPartsCount() const;
 
     /// As long as the pin exists, no entry after the position is trimmed from the log. Taken before a commit is sent.
     Floor pinFloor();
     Int64 getPosition() const { return position; }
     /// Whether a new entry has to do without small files.
     bool isLogTooLongForSmallFiles() const;
+    /// The newest entry that this server has applied or committed.
+    Int64 getNewestEntry() const { return std::max<Int64>(position, acknowledged); }
+    /// The number of entries in the log, if this server knows it without a request. Others can have made it shorter since.
+    /// Nothing if there is an entry that the updater has not read yet, no matter who has written it and whether its writer knows that.
+    /// The updater can be stuck, so nobody may take the last known length for the present one then.
+    std::optional<UInt64> tryGetLogLength() const;
+    UInt64 readLogLength(const Joined & current);
+    /// The number of entries when the log was read for the last time.
+    UInt64 getLogLength() const { return log_length; }
 
     /// The time of the oldest entry that was read and not applied, in milliseconds by the clock of Keeper. 0 if there is none.
     Int64 getOldestUnappliedTime() const { return oldest_unapplied_time; }
@@ -169,7 +237,7 @@ public:
     /// Does not wait for the end of the period, because a statement can wait until all replicas have applied the entry.
     void publishPosition(Int64 entry);
 
-private:
+    /// Only for this class. Others just keep pointers to it.
     struct TrackedPart
     {
         MergeTreePartInfo info;
@@ -182,9 +250,14 @@ private:
         MergeTreeData::DataPartPtr part;
         bool is_opening = false;
         bool is_removed = false;
+        /// A backup has asked for it. Then it keeps `part` after it was removed, and can still be opened: another object for the
+        /// same part would need the same directory. Never goes back, since without a holder nothing keeps a removed part.
+        bool is_held = false;
         size_t failures = 0;
         std::exception_ptr error;
     };
+
+private:
     using TrackedPartPtr = std::shared_ptr<TrackedPart>;
     using TrackedParts = MapWithMemoryTracking<MergeTreePartInfo, TrackedPartPtr>;
 
@@ -210,6 +283,8 @@ private:
         VectorWithMemoryTracking<std::weak_ptr<const IMergeTreeDataPart>> parts;
 
         bool isInUse() const;
+        /// Not by a query.
+        bool isHeld() const;
     };
 
     /// One state of the table that is not visible yet.
@@ -219,11 +294,20 @@ private:
         String last_entry_id;
         Schema schema;
         TrackedParts parts;
+        DetachedParts detached;
         SharedMergeTreeMutations mutations;
     };
 
+    struct DetachedChange
+    {
+        DetachedParts added;
+        VectorWithMemoryTracking<String> removed;
+    };
+
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
-    static void checkSupported(Int64 number, const SharedMergeTree::LogEntry & entry);
+    /// With the partitions of the commands that name some. A query that applies mutations while it reads leaves out a command
+    /// whose partitions are not known.
+    SharedMergeTreeMutations::EntryPtr parseMutation(const SharedMergeTree::Mutation & mutation) const;
     struct ReadEntry
     {
         Int64 number;
@@ -232,10 +316,18 @@ private:
         Int64 czxid;
         Int64 ctime;
     };
-    using LogEntries = VectorWithMemoryTracking<ReadEntry>;
+    struct LogRead
+    {
+        VectorWithMemoryTracking<ReadEntry> entries;
+        /// The size of the entries in Keeper.
+        size_t bytes = 0;
+        /// More than `max_lag` entries have not been applied. Then `entries` is empty.
+        bool is_too_far_behind = false;
+    };
     /// Reads the entries after `last` together with the own epoch. An incomplete batch means that this is the head.
     /// Returns nothing if the epoch was closed.
-    std::optional<LogEntries> readLog(const Joined & current, Int64 last, size_t max_entries);
+    std::optional<LogRead> readLog(const Joined & current, Int64 last, size_t max_entries, std::optional<UInt64> max_lag);
+    static size_t getNextReadSize(size_t max_entries, const LogRead & last);
 
     std::optional<String> findLostWrites(const Joined & current) const;
     /// Compares the log with the last entries that this process has applied and acknowledged. `last_trimmable` is the last one
@@ -243,24 +335,33 @@ private:
     std::optional<String> compareEntries(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 last_trimmable) const;
     /// False if its epoch is over. Then nobody can ask any more, and `activate` has read whether the part exists.
     bool keepUnresolved(Unresolved & commit);
+    /// The parts of a commit that this server has written. If they appear in the log after all, they are read from their objects.
+    void forgetLocalParts(const Unresolved & commit);
     /// The part of an own insert, if the log has not decided about it yet.
     MergeTreeData::MutableDataPartPtr takeLocalPart(const String & uid);
 
     void run();
+    /// Needs `apply_mutex`.
+    void applyLog();
     /// Takes the small files out of the entry.
     void applyEntry(Int64 number, SharedMergeTree::LogEntry & entry);
     /// Whether a watch on the next entry is set and has not fired. Then there is no newer entry that this server was told about.
     bool isWatchingNextEntry() const;
     /// Sets the watch and looks in one step, so no entry is missed in between. Returns true if the entry is already there.
     bool watchNextEntry(const Joined & current);
+    struct EntryWatch;
+    void setNextEntryWatch(EntryWatch watch);
     /// Everything that belongs to one position changes under one lock.
     /// `new_mutations` is null if they stay the same.
     void change(
-        TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, SharedMergeTreeMutationsPtr new_mutations,
-        EntryID last_entry);
+        TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, DetachedChange detached,
+        SharedMergeTreeMutationsPtr new_mutations, EntryID last_entry);
     void writePosition(const Joined & current);
     /// Without this, removed parts would stay in memory although nobody reads them, and all of them would count as used.
+    /// A task of its own, because it waits until their directories are deleted, and a slow disk must not hold back the log.
     void forgetRemovedParts() noexcept;
+    /// Returns false as long as the position should wait for `forgetRemovedParts`. Without that, each merge would need two writes.
+    bool tryForgetRemovedParts(time_t now);
 
     void scheduleOpening(const TrackedPartPtr & part);
     void scheduleAllOpenings();
@@ -279,11 +380,14 @@ private:
 
     /// The current state. Guarded by the lock of the parts of the storage, like the parts that are opened.
     TrackedParts parts;
+    DetachedParts detached_parts;
     std::atomic<Int64> position = -1;
     /// Changes together with the parts.
     Int64 last_removal = -1;
     std::atomic<UInt64> unopened_generation = 0;
     std::atomic<size_t> unopened_count = 0;
+    /// A backup can still use it when the table is gone.
+    const std::shared_ptr<std::atomic<size_t>> removing_entries = std::make_shared<std::atomic<size_t>>(0);
     std::atomic<Int64> oldest_unapplied_time = 0;
     std::atomic<time_t> last_update_time = 0;
     /// Replaced under the lock of the parts too, so with this lock it fits to them. Taken last.
@@ -296,7 +400,7 @@ private:
         std::shared_ptr<std::atomic<bool>> has_fired;
     };
 
-    /// Held while entries are applied, so by the task or by `activate`. Taken before the lock of the parts.
+    /// Held while entries are applied, so by the task, by `applyToHeadInBackground` or by `activate`. Taken before the lock of the parts.
     mutable std::mutex apply_mutex;
     LoadedState loaded;
     /// The `id` of the entry `position`. Both change together, because another pair looks as if Keeper had lost writes.
@@ -304,8 +408,16 @@ private:
     /// In the order of the entries.
     ListWithMemoryTracking<RemovedParts> removed_parts_in_use;
     /// The storage has outdated parts.
-    bool has_removed_parts = false;
-    /// The last watch that was set in this session.
+    std::atomic<bool> has_removed_parts = false;
+    enum class Forgetting : uint8_t
+    {
+        No,
+        Running,
+        Done, /// and the position was not written since.
+    };
+    std::atomic<Forgetting> forgetting = Forgetting::No;
+    time_t forgetting_since = 0;
+    /// The last watch that was set in this session. Changed only by `setNextEntryWatch`.
     EntryWatch next_entry_watch;
     /// The last content of the position node, and when it can be written again.
     SharedMergeTree::Position published;
@@ -318,6 +430,10 @@ private:
     mutable std::mutex state_mutex;
     std::condition_variable state_changed;
     JoinedPtr joined;
+    /// In contrast to `joined`, it stays after the epoch was closed.
+    std::optional<SharedMergeTreeSession::Protector> protector;
+    /// The parts that were gone when the replica joined again, and those that were removed before. Queries can still read them.
+    ListWithMemoryTracking<RemovedParts> parts_of_closed_epochs;
     bool stopped = false;
     bool readable = false;
     /// Whoever needs the head raises `requested`. A run that began later and has reached the head raises `completed`.
@@ -333,8 +449,12 @@ private:
     /// How many more `resolveCommits` has taken out for a moment.
     size_t resolving_commits = 0;
 
-    /// The number of entries in the log when it was read for the last time.
+    /// Of the last request that has read it.
     std::atomic<UInt64> log_length = 0;
+    /// `has_fired` of `next_entry_watch`, for those who must not wait for `apply_mutex`. Guarded by `state_mutex`.
+    std::shared_ptr<std::atomic<bool>> has_unread_entry;
+    /// Since the last join, there was a moment without an entry left to apply.
+    bool has_reached_head = false;
     std::atomic<Int64> acknowledged = -1;
     /// The same with the `id`. Guarded by `state_mutex`.
     EntryID last_acknowledged;
@@ -354,6 +474,7 @@ private:
 
     BackgroundSchedulePoolTaskHolder opening_task;
     BackgroundSchedulePoolTaskHolder resolving_task;
+    BackgroundSchedulePoolTaskHolder forgetting_task;
     BackgroundSchedulePoolTaskHolder task;
 };
 

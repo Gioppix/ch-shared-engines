@@ -18,6 +18,9 @@ class SharedMergeTreeAttempts
 public:
     using Resolved = SharedMergeTree::Resolved;
 
+    /// The place of the mark for this letter in a uid.
+    static size_t getIndex(char kind);
+
     /// `kind` is the letter in the uid. The attempt is unfinished from the moment it has its number.
     UInt64 open(char kind);
     void commit(char kind, UInt64 counter);
@@ -37,8 +40,6 @@ private:
 
         UInt64 getResolved() const { return unfinished.empty() ? next : *unfinished.begin(); }
     };
-
-    static size_t getIndex(char kind);
 
     mutable std::mutex mutex;
     std::array<Kind, std::tuple_size_v<Resolved>> kinds;

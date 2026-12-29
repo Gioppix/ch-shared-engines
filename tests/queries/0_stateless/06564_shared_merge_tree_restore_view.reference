@@ -1,0 +1,13 @@
+BACKUP_CREATED
+-- a new view, whose table has no files of the index
+RESTORED
+w	6	90
+w	3	90
+0
+-- into a view that exists
+already contains some data (CANNOT_RESTORE_TABLE)
+RESTORED
+w	9	180
+was not compared (CANNOT_RESTORE_TABLE)
+w	9	180
+v	6	90

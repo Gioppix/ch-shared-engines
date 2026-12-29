@@ -889,10 +889,11 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPart(
     bool may_have_leftover,
     bool defer_fsync,
     const MergeTreeTransactionPtr & txn,
-    const std::function<void(const String &)> & on_directory)
+    const std::function<void(const String &)> & on_directory,
+    VectorWithMemoryTracking<std::pair<String, String>> extra_files)
 {
     auto partition_id = block.partition.getID(metadata_snapshot->getPartitionKey().sample_block);
-    return writeTempPartImpl(block, std::move(metadata_snapshot), std::move(partition_id), /*patch_part_index=*/ {}, std::move(context), data.insert_increment.get(), may_have_leftover, defer_fsync, txn, on_directory);
+    return writeTempPartImpl(block, std::move(metadata_snapshot), std::move(partition_id), /*patch_part_index=*/ {}, std::move(context), data.insert_increment.get(), may_have_leftover, defer_fsync, txn, on_directory, std::move(extra_files));
 }
 
 MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPatchPart(
@@ -916,7 +917,8 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
     bool may_have_leftover,
     bool defer_fsync,
     const MergeTreeTransactionPtr & txn,
-    const std::function<void(const String &)> & on_directory)
+    const std::function<void(const String &)> & on_directory,
+    VectorWithMemoryTracking<std::pair<String, String>> extra_files)
 {
     auto temp_part = std::make_unique<MergeTreeTemporaryPart>();
     Block & block = *block_with_partition.block;
@@ -1287,6 +1289,7 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
 
     IMergedBlockOutputStream::GatheredData gathered_data;
     gathered_data.statistics = std::move(statistics);
+    gathered_data.extra_files = std::move(extra_files);
 
     const auto & creating_txn = txn ? txn : context->getCurrentTransaction();
     const auto creation_tid = (data.supportsTransactions() && creating_txn) ? creating_txn->tid : Tx::NonTransactionalTID;

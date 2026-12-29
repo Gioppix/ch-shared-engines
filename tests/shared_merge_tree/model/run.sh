@@ -95,6 +95,12 @@ if [[ ${3-} == --recovery-only ]]; then
     check None 0 'Model checking completed. No error has been found.'
     check OnlyObserver 12 'Invariant I34 is violated'
     check BeforeSend 12 'Invariant I34 is violated'
+    check JoinedInsert 12 'Invariant I34 is violated'
+    check DeltaAfter 12 'Invariant ChainEnds is violated'
+    check SkipClosed 12 'Invariant I27 is violated'
+    check DropCommitted 12 'Invariant I25 is violated'
+    check NoPosition 12 'Invariant I21 is violated'
+    check JoinProbe 12 'Invariant NoJoinWitness is violated'
 
     model=DeltaFloor
     check None 0 'Model checking completed. No error has been found.'
@@ -102,6 +108,15 @@ if [[ ${3-} == --recovery-only ]]; then
     check NoBaseId 12 'Invariant I33 is violated'
     check SkipCompare 12 'Invariant I33 is violated'
     check JoinOnly 12 'Invariant I33 is violated'
+
+    model=BaseFloor
+    check None 0 'Model checking completed. No error has been found.'
+    check SamePosition 12 'Invariant Recoverable is violated'
+    check SameBases 12 'Invariant Stable is violated'
+    check DeltaAtBase 12 'Invariant Recoverable is violated'
+    check NoBase 12 'Invariant Recoverable is violated'
+    check BaseFirst 12 'Invariant Recoverable is violated'
+    check TwoProbe 12 'Invariant NoTwoWitness is violated'
 
     model=DeltaWrite
     check None 0 'Model checking completed. No error has been found.'
@@ -224,6 +239,7 @@ model=VoidRange
 check None 0 'Model checking completed. No error has been found.'
 check LastBlock 12 'Invariant I14 is violated'
 check EarlyClean 12 'Invariant I19 is violated'
+check TokensFirst 12 'Invariant I19 is violated'
 
 model=OpenSweep
 check None 0 'Model checking completed. No error has been found.'
@@ -320,6 +336,7 @@ check None 0 'Model checking completed. No error has been found.'
 check OnlyOnTraffic 13 'Temporal property I18 was violated'
 check OneWrite 13 'Temporal property I18 was violated'
 check NoRestart 13 'Temporal property I18 was violated'
+check NoLifetime 13 'Temporal property I18 was violated'
 
 model=Drain
 check None 0 'Model checking completed. No error has been found.'
@@ -545,3 +562,12 @@ check NoPublishMarker 12 'Invariant Backed is violated'
 check NoFinishMarker 12 'Invariant NewTable is violated'
 check RetireProbe 12 'Invariant NoRetireWitness is violated'
 check RetryProbe 12 'Invariant NoRetryWitness is violated'
+
+model=AlterOrder
+check None 0 'Model checking completed. No error has been found.'
+check NoWait 12 'Invariant Kept is violated'
+check WaitForAlters 12 'Invariant Kept is violated'
+check OnlyJobs 13 'Temporal property Progress was violated'
+check OnlyWrites 13 'Temporal property Progress was violated'
+check FreeAdd 12 'Invariant Kept is violated'
+check MergeProbe 12 'Invariant NoMergeWitness is violated'

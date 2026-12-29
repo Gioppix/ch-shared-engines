@@ -31,6 +31,13 @@ public:
         return SharedMergeTree::parseRecord<T>(writeContentOnce(name, SharedMergeTree::serializeRecord(record)));
     }
 
+    /// For an object that decides nothing by itself, because nobody else can have its name.
+    template <typename T>
+    void write(const String & name, const T & record) const
+    {
+        writeContent(name, SharedMergeTree::serializeRecord(record));
+    }
+
     template <typename T>
     std::optional<T> tryRead(const String & name) const
     {
@@ -38,12 +45,20 @@ public:
         return content ? std::make_optional(SharedMergeTree::parseRecord<T>(*content)) : std::nullopt;
     }
 
+    /// The names of all objects, in no particular order. More than one request can be needed, and what changes meanwhile can be missing.
+    VectorWithMemoryTracking<String> list() const;
+
+    /// For objects that decide nothing any more. Throws if one of them can still be there. While the deletion of objects is switched off,
+    /// nothing happens, and it returns false.
+    bool remove(const VectorWithMemoryTracking<String> & names) const;
+
     /// Some services that are compatible with S3 ignore the condition of a write, and then two sides could both have decided. Throws if
-    /// this one does. Has to be called before the first object is written that decides something. After an error the object
-    /// `scratch-<id>` can stay behind.
+    /// this one does. It cannot find a service that checks the condition, but not atomically with the write. Has to be called before the
+    /// first object is written that decides something. The object `scratch-<id>` can stay behind.
     void checkConditionalWrites() const;
 
 private:
+    void writeContent(const String & name, const String & content) const;
     String writeContentOnce(const String & name, const String & content) const;
     std::optional<String> tryReadContent(const String & name) const;
     /// Throws if the object exists, but also after any other error.

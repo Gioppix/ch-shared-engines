@@ -1,0 +1,26 @@
+optimized_1	mutations	1
+optimized_1	after KILL	0
+optimized_1	1
+optimized_1	altered	1
+optimized_1	rows	10	parts	1
+optimized_1	rows	10
+optimized_3	mutations	1
+optimized_3	after KILL	0
+optimized_3	1
+optimized_3	altered	1
+optimized_3	rows	30	parts	1
+optimized_3	rows	30
+background	mutations	1
+background	after KILL	0
+background	rows	30
+background	1
+background	altered	1
+background	rows	30	parts	1
+detached	mutations	1
+detached	after KILL	0
+METADATA_MISMATCH
+OPTIMIZE TABLE ... PARTITION ... FINAL
+METADATA_MISMATCH
+OPTIMIZE TABLE ... PARTITION ... FINAL
+detached	rows	3
+optimized_1	attached	10

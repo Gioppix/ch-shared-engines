@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Backups/IBackupCoordination.h>
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <IO/PackedFilesHead.h>
 #include <Storages/MergeTree/IReplicatedMergeTree.h>
@@ -17,9 +18,12 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/TableZnodeInfo.h>
 #include <base/scope_guard.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
+#include <Common/thread_local_rng.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -29,7 +33,11 @@
 namespace DB
 {
 
+class SharedMergeTreeRecovery;
+
 class DiskObjectStorage;
+class IBackup;
+class SharedMergeTreeGarbageReader;
 using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
 struct ZooKeeperRetriesInfo;
 
@@ -56,11 +64,16 @@ public:
         ContextMutablePtr context_,
         const MergingParams & merging_params_,
         std::unique_ptr<MergeTreeSettings> settings_,
-        const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info);
+        const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info,
+        const String & create_query_without_secrets_);
 
     ~StorageSharedMergeTree() override;
 
     std::string getName() const override { return "Shared" + merging_params.getModeName() + "MergeTree"; }
+
+    /// For the asynchronous metrics.
+    UInt64 getObjectsDeletedInLastHour() const;
+    UInt64 getSecondsSinceCleaningIsDue() const;
 
     bool supportsReplication() const override { return true; }
     bool supportsDeduplication() const override { return true; }
@@ -69,6 +82,9 @@ public:
     void startup() override;
     void shutdown(bool is_drop) override;
     void drop() override;
+
+    /// `SYSTEM RESTORE REPLICA`: joins again after the name of this replica was removed.
+    void restoreReplica();
 
     void checkTableCanBeRenamed(const StorageID & new_name) const override;
     void rename(const String & new_path_to_table_data, const StorageID & new_table_id) override;
@@ -85,6 +101,21 @@ public:
         QueryProcessingStage::Enum processed_stage,
         size_t max_block_size,
         size_t num_streams) override;
+
+    /// Throws if the table was altered after the query has taken `metadata_snapshot`, and a part has the new structure already. After a
+    /// `RENAME COLUMN`, the query would read defaults from it.
+    StorageSnapshotPtr getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const override;
+
+    bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata, DataTTLKind kind) const override;
+    bool isTTLHeldBack(const MergeTreePartInfo & info, const StorageInMemoryMetadata & metadata) const override;
+    UInt64 getQueryConditionCacheSalt(const StorageInMemoryMetadata & metadata) const override;
+    bool keepsDerivedDataExact() const override { return true; }
+
+    /// Of a part that has bounds of the TTLs in `metadata`.
+    DataTTLHashes getTTLHashes(const StorageInMemoryMetadata & metadata) const;
+
+    /// The parts share objects in the object storage, and a record in Keeper says who uses them. No file system limits the number of links.
+    bool supportsCopyInsteadOfHardlinks() const override { return false; }
 
     /// Waits for the inserts that were acknowledged on this replica and for the parts that are not open yet.
     std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr, SharedMergeTreeMutationsPtr> getPartsForStorageSnapshot(ContextPtr local_context) const override;
@@ -138,6 +169,7 @@ public:
 
     void truncate(const ASTPtr & query, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context, TableExclusiveLockHolder & table_lock) override;
 
+    void applyMetadataChangesToCreateQueryForBackup(const ASTPtr & create_query) const override;
     void backupData(BackupEntriesCollector & backup_entries_collector, const String & data_path_in_backup, const std::optional<ASTs> & partitions) override;
     void restoreDataFromBackup(RestorerFromBackup & restorer, const String & data_path_in_backup, const std::optional<ASTs> & partitions) override;
 
@@ -148,6 +180,11 @@ public:
 
     void getStatus(ReplicatedTableStatus & res, bool with_zk_fields) override;
     bool isTableReadOnly() const override;
+    /// If an object is missing, the reason depends on the epoch under which this server has the part.
+    void explainReadError(const DataPartPtr & data_part) const override;
+    /// With the present exception. The code is `CORRUPTED_DATA` only if nobody was allowed to delete an object of the part.
+    std::exception_ptr explainMissingObject(const IMergeTreeDataPart & part) const;
+    void reportBrokenPart(DataPartPtr data_part) const override;
     time_t getAbsoluteDelay() const override;
     void getReplicaDelays(time_t & out_absolute_delay, time_t & out_relative_delay) override;
     bool waitForProcessingQueue(UInt64 max_wait_milliseconds, SyncReplicaMode sync_mode, std::unordered_set<String> source_replicas) override;
@@ -165,10 +202,14 @@ public:
         size_t unresolved = 0;
         /// Nothing if the epoch was closed in the meantime.
         std::optional<Int64> log_head;
+        std::optional<SharedMergeTree::LastCleaning> last_cleaning;
         /// Why there is nothing from Keeper. Then the only replica is the one of this server, without its state.
         String exception;
     };
     EpochsStatus getEpochsStatus() const;
+
+    /// For `system.shared_merge_tree_garbage`. Throws if the replica is readonly.
+    std::unique_ptr<SharedMergeTreeGarbageReader> getGarbageReader() const;
 
     /// For `system.virtual_parts`.
     using PartsSnapshot = SharedMergeTreePartsUpdater::Snapshot;
@@ -178,6 +219,7 @@ public:
     /// For `system.asynchronous_metrics`.
     size_t getUnopenedPartsCount() const { return updater->getUnopenedCount(); }
     size_t getUnresolvedAttemptsCount() const { return updater->getUnresolvedCount(); }
+    UInt64 getLogLength() const { return updater->getLogLength(); }
 
     struct RunningJobs
     {
@@ -201,9 +243,12 @@ public:
     bool dropReplica(const String & replica, SharedMergeTreeSession::MemberObservation & observed, const QueryStatusPtr & query_status);
 
 private:
+    static inline const String recovery_setting_name = "shared_merge_tree_recovery_period_seconds";
+
     friend class SharedMergeTreeCleaner;
     friend class SharedMergeTreeMergeTask;
     friend class SharedMergeTreePartsUpdater;
+    friend class SharedMergeTreeRecovery;
     friend class SharedMergeTreeSink;
 
     void initializeOverlay(const String & relative_data_path_);
@@ -212,6 +257,8 @@ private:
     SharedMergeTreeSession::Definition getDefinition() const;
     /// Throws if this server would read another place than the other replicas, or if a new replica has another structure.
     void checkTable(const SharedMergeTreeKeeper::OpenResult & table, bool is_create) const;
+    /// The first part of this: throws if the disk of this table is not the place where that table has its objects.
+    void checkObjectStorage(const SharedMergeTreeKeeper & table) const;
 
     using CheckCancelled = SharedMergeTreePartsUpdater::CheckCancelled;
     using Schema = SharedMergeTreePartsUpdater::Schema;
@@ -270,15 +317,21 @@ private:
     /// The partitions in which the commands can change something. The others of `view` get no block number.
     Strings getPartitionsToMutate(
         const SharedMergeTreeKeeper::MutationsView & view, const MutationCommands & commands, const ContextPtr & query_context) const;
+    /// Waits for the mutations that this replica knows, or throws because of them. Returns false if there was nothing to wait for.
+    using WaitForMutations = std::function<bool()>;
     /// Commits the mutation and returns the number of its log entry. With `schema`, it is the mutation of an `ALTER`, and the same entry
-    /// changes the structure. `check_mutations` is needed only then.
+    /// changes the structure. `wait_for_mutations` is for statements that cannot come after every unfinished mutation. It is called when the
+    /// replica knows all that the commit comes after.
+    /// With `only_version`, the commit is refused if the structure has another metadata version, otherwise the commands are checked again.
     Int64 commitMutation(
-        ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, const CheckMutations & check_mutations,
+        ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, std::optional<Int32> only_version, const WaitForMutations & wait_for_mutations,
         const ContextPtr & query_context, const CheckCancelled & check_cancelled);
     /// For `mutations_sync`. Throws if the mutation was killed, or if a part of it has failed on this server.
     void waitForDoneMutation(const String & id, UInt64 mutations_sync, const CheckCancelled & check_cancelled);
-    /// Until the parts have the current structure. Throws if that takes longer than `timeout`.
-    void waitForMutationsOfAlters(std::chrono::milliseconds timeout, const CheckCancelled & check_cancelled);
+    /// For an `ALTER`, until the mutations that this replica knows are done: all of them, or those of earlier `ALTER`s. Returns false if
+    /// there was nothing to wait for. Throws at the deadline.
+    bool waitForMutationsBeforeAlter(
+        bool only_of_alters, std::chrono::steady_clock::time_point deadline, const CheckCancelled & check_cancelled);
     /// A mutation is done if no part and no open block below its numbers is left. Returns true if it has to look again although
     /// nothing changes in the log, because an open block can disappear without an entry.
     bool findDoneMutations(const SharedMergeTreeSession::JoinedPtr & joined);
@@ -291,6 +344,9 @@ private:
     /// assignment if another job was assigned in the partition at the same moment.
     std::optional<SharedMergeTreeMergeTask::Selected> selectMutation(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, UInt64 max_bytes, const CheckCancelled & check_cancelled);
+    /// The same for a merge of one part alone, which gives it the structure of an `ALTER` whose mutation does not reach it.
+    std::optional<SharedMergeTreeMergeTask::Selected> selectMergeAfterMissedAlter(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, UInt64 max_bytes, const CheckCancelled & check_cancelled);
     /// The partitions with parts that this replica could mutate, according to what it knows without asking Keeper.
     Strings getPartitionsWithMutations(UInt64 max_bytes);
     /// For `system.mutations` and for the statements that wait. Called with an active exception.
@@ -302,11 +358,20 @@ private:
 
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
+    SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
+    /// One object for each table with recovery that has ever had this path in Keeper, and maybe for others.
+    SharedMergeTreeRecoveryObjects getRecoveryIndex(const String & table_path) const;
+    /// With 0, a replica could never have an entry that it has not applied yet.
+    UInt64 getMaxLogEntries() const;
+    /// After the commit of a statement: returns when the object storage has the entry, if the table can be recovered from it.
+    void waitForRecovery(Int64 entry) const;
 
     /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`. `tryStartPart` returns nothing if this
     /// server still writes another part to the directory.
     SharedMergeTreePartAttemptPtr tryStartPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const Strings & directories) const;
     SharedMergeTreePartAttemptPtr startPart(const SharedMergeTreeSession::JoinedPtr & joined, char kind, const String & directory) const;
+    /// Gives the directory an attempt of its own, which is never committed.
+    scope_guard claimTemporaryDataDirectory(const DiskPtr & disk, const String & directory) const override;
     /// For the log entry of a new part, see `SharedMergeTreePartAttempt::keepSmallFiles`. Counts the parts that get none, because the
     /// log is too long.
     UInt64 getMaxBytesOfSmallFiles() const;
@@ -315,6 +380,8 @@ private:
     /// replicas can merge the same parts, for example if the first one has lost its job. Then this server can have both results for
     /// a moment.
     static String getPartDirectory(const String & part_name, const String & uid);
+    /// Gives a part of a single block, whose commit is about to be sent, its number and its name.
+    static void setBlockNumber(IMergeTreeDataPart & part, Int64 block_number);
     /// Gives a part that this server has written its final directory.
     static void moveToFinalDirectory(IMergeTreeDataPart & part, const String & uid);
     /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
@@ -328,14 +395,18 @@ private:
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
     static void forgetPart(MutableDataPartPtr part);
     /// The same for all parts that were removed from the table and are not used any more. The setting `old_parts_lifetime` has no
-    /// meaning here, because a part never comes back. Returns whether there are removed parts that are still used.
+    /// meaning here, because a part never comes back. It only delays the deletion of the objects, see `SharedMergeTreeCleaner`.
+    /// Returns whether there are removed parts that are still used.
     bool removeUnusedParts();
 
 
     /// What a merge in one partition can be selected from. All of it was read in the session of `joined`, see section 9 of
-    /// `ARCHITECTURE.md` for the order.
+    /// `ARCHITECTURE.md` for the order. `in_schedule_pool` says that this is a task of the background schedule pool, which must not wait
+    /// for another task.
     struct MergeCandidates
     {
+        /// From before everything else was read, see `SharedMergeTreeMergeTask::Selected::read_time`.
+        time_t read_time = 0;
         SharedMergeTreeSession::JoinedPtr joined;
         std::shared_ptr<const SharedMergeTreePartsUpdater::Snapshot> snapshot;
         std::shared_ptr<const SharedMergeTreeMergePredicate> predicate;
@@ -343,7 +414,11 @@ private:
     };
     MergeCandidates readMergeCandidates(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
-        bool for_mutations = false) const;
+        bool in_schedule_pool, bool for_mutations = false) const;
+    /// The structure can be newer than the mutations of the predicate.
+    MergeCandidates tryReadMergeCandidates(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
+        bool in_schedule_pool, bool for_mutations) const;
     /// Returns nothing if the partition has changed after the candidates were read.
     std::unique_ptr<SharedMergeTreeJobs::Assignment> tryAssign(
         const MergeCandidates & candidates, const String & partition_id, const SharedMergeTree::Job & job) const;
@@ -353,7 +428,7 @@ private:
     /// partition at the same moment. Then the parts have to be selected again.
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectMerge(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
-        const CheckCancelled & check_cancelled);
+        const CheckCancelled & check_cancelled, bool in_schedule_pool);
     /// What `OPTIMIZE` asks for.
     struct OptimizeOptions
     {
@@ -400,6 +475,18 @@ private:
     /// applies the log.
     [[nodiscard]] scope_guard registerMerge(SharedMergeTreeMergeTask & merge);
 
+    /// For the BACKUP that these replicas take part in: whether this one writes the data, for all `data_paths`. Throws if the
+    /// definitions in the backup may not fit the data.
+    bool isWriterOfBackup(const std::vector<IBackupCoordination::SharedMergeTreeReplica> & replicas, const Strings & data_paths) const;
+    /// The parts of one position of the log and their structure. Waits until no accepted mutation is missing in them, because a backup does
+    /// not contain mutations. Throws after a while, or at once if there is nothing to wait for.
+    std::pair<SharedMergeTreePartsUpdater::HeldParts, StorageMetadataPtr> holdCompleteParts(
+        const std::optional<NameSet> & partition_ids, const CheckCancelled & check_cancelled);
+    /// Whether the definition stays the same when this structure is put into it. Settings do not count.
+    bool hasStructure(const ASTPtr & create_query, const StorageInMemoryMetadata & metadata_snapshot) const;
+    /// Throws if the definition that the backup has stored is not the one of the parts.
+    void checkDefinitionInBackup(const BackupEntriesCollector & backup_entries_collector, const StorageInMemoryMetadata & metadata_snapshot) const;
+
     [[noreturn]] void throwNotImplemented(std::string_view what) const;
 
     void startBackgroundMovesIfNeeded() override { }
@@ -411,10 +498,99 @@ private:
     void dropPart(const String & part_name, bool detach, ContextPtr query_context) override;
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context) override;
     /// These are in `StorageSharedMergeTreePartitions.cpp`. Without an id all partitions, one after the other.
-    void dropPartitions(const std::optional<String> & partition_id, const ContextPtr & query_context);
-    class PartsRemoval;
-    /// Returns false if it has to begin again with a new block number.
-    bool tryDropPartition(const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, PartsRemoval & removal);
+    void dropPartitions(const std::optional<String> & partition_id, bool detach, const ContextPtr & query_context);
+    class PartitionStatement;
+    /// Both return false if they have to begin again with a new block number.
+    bool tryDropPartition(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool detach, PartitionStatement & statement);
+    /// Throws if the detached part has missed a mutation that changed the structure of all others.
+    void checkHasMutationsOfAlters(const SharedMergeTree::PartRecord & detached) const;
+    /// `new_name` stays empty if another statement has taken the detached part.
+    bool tryAttachPart(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
+    /// `IDataType::equals` is true for types that store the same values, also if functions give other results for them: `DateTime` with another
+    /// time zone, or `Bool` and `UInt8`. So the names are compared, and of all stored columns: a key, an index, a projection, a TTL or the
+    /// default of another column can read each of them.
+    static void checkHasSameTypes(
+        const NamesAndTypesList & columns, const NamesAndTypesList & source_columns, const String & source_name, const String & command);
+    /// The bounds of the TTL come with a copied part, and merges delete rows by them. The columns that a TTL reads have the same types
+    /// already, see `checkHasSameTypes`. A copied part has the `ttl hash` of its source, and merges do not trust the bounds of a
+    /// part with another one, so no row would be lost without this check. It stays until that is tested with copied parts.
+    static void checkHasSameTTL(
+        const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
+        const String & command);
+    /// Indexes and projections are copied with the parts of another `SharedMergeTree` table. With one text they still differ if they are over
+    /// an `ALIAS` that differs. From other engines they are not copied (`copyPartWithoutCalculatedFiles`).
+    static void checkHasSameDerivedData(
+        const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
+        const String & command);
+    /// A part that is older than a column has no values for it. The table to which it is copied would calculate others if its default differs.
+    static void checkHasSameDefaults(
+        const StorageInMemoryMetadata & metadata, const MergeTreeData & source, const StorageInMemoryMetadata & source_metadata,
+        const DataPartsVector & parts, const String & command);
+    /// With every `ALTER` that was acknowledged on any replica.
+    StorageMetadataHandle getNewestMetadata(const CheckCancelled & check_cancelled) const;
+    /// For parts of this table that are copied to another one, with the structure that was compared. A copy gets the metadata version of the
+    /// other table, so nothing would ever convert it, and columns that the other table does not know could appear later.
+    void checkCanBeCopied(const DataPartsVector & parts, Int32 metadata_version, const String & command) const;
+    /// For parts of this table that leave it or are copied: throws if one of them does not have a mutation of `mutations` yet. Nothing would
+    /// execute it there any more, although it was accepted, and it would count as done. By partitions, the lowest data version of these parts.
+    /// The mutation of an `ALTER` does not count, the parts have a metadata version for that.
+    void checkHasAcceptedMutations(
+        const MapWithMemoryTracking<String, Int64> & lowest_versions, const SharedMergeTreeMutations & mutations, const String & command) const;
+    /// Copies of parts of another table, or of this one, that only wait for their block numbers.
+    struct CopiedPart;
+    using CopiedParts = VectorWithMemoryTracking<CopiedPart>;
+    CopiedPart copyPart(
+        const SharedMergeTreeSession::JoinedPtr & joined, const DataPartPtr & source, const MergeTreePartInfo & info, Int32 metadata_version,
+        bool keep_calculated_files, size_t max_threads, const PartitionStatement & statement, const ContextPtr & query_context);
+    struct PartToCopy;
+    using PartsToCopy = VectorWithMemoryTracking<PartToCopy>;
+    /// Copies those that are not in `copies` yet, several at once. After that, the first copies are the ones of `parts`, in the same order.
+    /// Returns false if there was nothing to copy. If it throws, `copies` has all that were finished.
+    bool copyParts(
+        const SharedMergeTreeSession::JoinedPtr & joined, const PartsToCopy & parts, const MergeTreeData & source,
+        const StorageMetadataPtr & metadata_snapshot, bool keep_calculated_files, CopiedParts & copies, const PartitionStatement & statement,
+        const ContextPtr & query_context);
+    void checkCanCopy(const DataPartsVector & parts, const String & command) const;
+    /// The parts that one RESTORE uploads.
+    class PartsOfRestore;
+    /// What the parts of a backup can keep in this table.
+    struct DefinitionInBackup
+    {
+        bool keep_level = false;
+        /// Skip indexes, projections and statistics.
+        bool keep_calculated_files = false;
+        /// Whether the backup and the table have the same `index_granularity`.
+        bool has_same_granularity = false;
+        /// Whether every column has the same type in both definitions. Then a part can have an older type that needed no mutation.
+        bool has_same_types = false;
+        /// Columns that the table calculates in another way than the one in the backup, with the reason. Each part needs values for them.
+        MapWithMemoryTracking<String, String> calculated_differently;
+    };
+    CopiedPart uploadPartFromBackup(
+        const SharedMergeTreeSession::JoinedPtr & joined, const IBackup & backup, const String & path_in_backup, const MergeTreePartInfo & info,
+        const StorageMetadataPtr & metadata_snapshot, const DefinitionInBackup & definition, const PartitionStatement & statement,
+        const ContextPtr & query_context);
+    /// Throws if the parts would not fit the table.
+    DefinitionInBackup checkDefinitionFromBackup(
+        const RestorerFromBackup & restorer, const String & data_path_in_backup, const StorageMetadataPtr & metadata_snapshot) const;
+    /// One commit adds all of these parts and, with `replace`, removes all others of the partition. Keeps `copies` if it returns false.
+    bool tryReplacePartition(
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool replace, CopiedParts & copies,
+        PartitionStatement & statement);
+    /// The same for the parts that leave `source` in this commit.
+    bool tryMovePartition(
+        const SharedMergeTreeSession::JoinedPtr & joined, StorageSharedMergeTree & source, const SharedMergeTreeSession::JoinedPtr & source_joined,
+        const String & partition_id, const StorageMetadataPtr & metadata_snapshot, const StorageMetadataPtr & source_metadata_snapshot,
+        const String & command, CopiedParts & copies, PartitionStatement & statement, const ContextPtr & query_context);
+    void movePartitionFrom(StorageSharedMergeTree & source, const ASTPtr & partition, ContextPtr query_context);
+    SharedMergeTreeKeeper::Floor pinFloorForMove();
+    /// The detached parts that a statement names, in the order of their blocks. Throws if one is named that does not exist.
+    using DetachedRecords = VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>>;
+    DetachedRecords selectDetachedParts(const ASTPtr & partition, bool part, bool part_like, const ContextPtr & query_context) const;
+    DetachedPartsInfo getDetachedParts() const override;
+    void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr query_context) override;
     PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;
     void replacePartitionFrom(const StoragePtr & source_table, const ASTPtr & partition, bool replace, ContextPtr query_context) override;
     void movePartitionToTable(const StoragePtr & dest_table, const ASTPtr & partition, ContextPtr query_context) override;
@@ -423,6 +599,9 @@ private:
     bool persistsTTLMergeTimes(const MergeTreeSettings &) const override { return true; }
 
     const TableZnodeInfo zookeeper_info;
+    /// The definition with which the table was created or loaded. Later changes of the settings or of the name are not in it. Only for
+    /// `SharedMergeTree::TableState::definition`.
+    const String create_query_without_secrets;
     MergeTreeDataWriter writer;
     MergeTreeDataMergerMutator merger_mutator;
 
@@ -452,11 +631,27 @@ private:
     MapWithMemoryTracking<String, MutationStatus> mutation_statuses;
     BackgroundSchedulePoolTaskHolder mutations_task;
 
+    /// If Keeper has lost an `ALTER`, the next one gets the same metadata version. The table has to be attached again before that, so a random
+    /// number of this object keeps the entries of the query condition cache apart.
+    const UInt64 query_condition_cache_nonce = thread_local_rng();
+
+    /// The last result of `getTTLHashes`.
+    mutable std::mutex ttl_hashes_mutex;
+    mutable Int32 ttl_hashes_version = -1;
+    mutable DataTTLHashes ttl_hashes;
+
+    /// The last mutation of each partition that holds back the TTLs of one metadata version, by its block number. See `isTTLHeldBack`.
+    mutable std::mutex ttl_holders_mutex;
+    mutable Int32 ttl_holders_version = -1;
+    mutable SharedMergeTreeMutationsPtr ttl_holders_mutations;
+    mutable UnorderedMapWithMemoryTracking<String, Int64> ttl_holders;
+
     std::mutex shutdown_mutex;
     std::atomic<bool> shutdown_called = false;
 
     /// Declared first: the updater tells it about new deduplication tokens.
     std::unique_ptr<SharedMergeTreeCleaner> cleaner;
+    std::unique_ptr<SharedMergeTreeRecovery> recovery;
     std::unique_ptr<SharedMergeTreePartsUpdater> updater;
     /// Declared last: its task calls the updater and `checkTable`.
     std::unique_ptr<SharedMergeTreeSession> session;

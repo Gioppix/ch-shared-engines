@@ -542,7 +542,16 @@ bool MergeTreeDataSelectExecutor::hasFewerMarksToReadThan(
     {
         try
         {
-            part_marks[part_index] = probe_part(parts[part_index]);
+            try
+            {
+                part_marks[part_index] = probe_part(parts[part_index]);
+            }
+            catch (...)
+            {
+                const auto & data_part = parts[part_index].data_part;
+                data_part->storage.explainReadError(data_part);
+                throw;
+            }
         }
         catch (...)
         {
@@ -2089,7 +2098,16 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
 
         processPartsInParallel(parts_with_ranges.size(), num_threads, settings[Setting::use_concurrency_control] && settings[Setting::use_concurrency_control_for_indexes], [&](size_t part_index)
         {
-            process_part(part_index);
+            try
+            {
+                process_part(part_index);
+            }
+            catch (...)
+            {
+                const auto & data_part = parts_with_ranges[part_index].data_part;
+                data_part->storage.explainReadError(data_part);
+                throw;
+            }
             return true;
         });
 
@@ -2390,6 +2408,7 @@ void MergeTreeDataSelectExecutor::filterPartsByQueryConditionCache(
     bool use_sampling,
     const MergeTreeData::MutationsSnapshotPtr & mutations_snapshot,
     const ReadFromMergeTree::Indexes & indexes,
+    UInt64 salt,
     const ContextPtr & context,
     LoggerPtr log)
 {
@@ -2466,8 +2485,6 @@ void MergeTreeDataSelectExecutor::filterPartsByQueryConditionCache(
         size_t granules_dropped = 0;
     };
 
-    const UInt64 settings_salt = queryConditionCacheSettingsSalt(context->getSettingsRef());
-
     auto drop_mark_ranges = [&](const ActionsDAG::Node * dag, bool apply_top_k_salt, bool prewhere_top_k_salt)
     {
         /// A condition involving the current time (e.g. `time >= now() - INTERVAL 10 DAY`) is
@@ -2499,7 +2516,7 @@ void MergeTreeDataSelectExecutor::filterPartsByQueryConditionCache(
 
         /// `size_t` (not `UInt64`) so `boost::hash_combine` binds on platforms where
         /// they differ (e.g. Apple, where `size_t` is `unsigned long` but `UInt64` is `unsigned long long`).
-        size_t condition_hash = queryConditionCacheHash(derived ? derived->hash : dag->getHash(), settings_salt);
+        size_t condition_hash = queryConditionCacheHash(derived ? derived->hash : dag->getHash(), salt);
         size_t topk_reuse_predicate_only_hash = 0;
         bool has_topk_reuse_predicate_only_hash = false;
         /// The same applies to a TopK-salted PREWHERE: `buildTopKDynamicFilterPrewhere` rewrites an explicit
@@ -2516,7 +2533,7 @@ void MergeTreeDataSelectExecutor::filterPartsByQueryConditionCache(
                 /// Key the stripped predicate the same way a plain `SELECT ... WHERE` would: through
                 /// the derived deterministic condition when it involves the current time.
                 auto stripped_derived = derive(stripped);
-                topk_reuse_predicate_only_hash = queryConditionCacheHash(stripped_derived ? stripped_derived->hash : stripped->getHash(), settings_salt);
+                topk_reuse_predicate_only_hash = queryConditionCacheHash(stripped_derived ? stripped_derived->hash : stripped->getHash(), salt);
                 has_topk_reuse_predicate_only_hash = true;
             }
         }

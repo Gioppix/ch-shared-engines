@@ -690,6 +690,16 @@ std::shared_ptr<QueryIdHolder> ReadFromMergeTree::AnalysisResult::checkLimits(
     return nullptr;
 }
 
+static MergeTreeReaderSettings createReaderSettings(
+    const ContextPtr & context, const MergeTreeSettings & data_settings, const SelectQueryInfo & query_info,
+    const MergeTreeData & data, const StorageInMemoryMetadata & metadata)
+{
+    auto result = MergeTreeReaderSettings::createForQuery(context, data_settings, query_info);
+    if (const auto salt = data.getQueryConditionCacheSalt(metadata))
+        boost::hash_combine(result.query_condition_cache_salt, salt);
+    return result;
+}
+
 ReadFromMergeTree::ReadFromMergeTree(
     RangesInDataPartsPtr parts_,
     MergeTreeData::MutationsSnapshotPtr mutations_,
@@ -713,7 +723,7 @@ ReadFromMergeTree::ReadFromMergeTree(
         query_info_.row_level_filter,
         query_info_.prewhere_info)), all_column_names_, query_info_, storage_snapshot_, context_)
     , data_settings(std::move(data_settings_))
-    , reader_settings(MergeTreeReaderSettings::createForQuery(context_, *data_settings, query_info_))
+    , reader_settings(createReaderSettings(context_, *data_settings, query_info_, data_, *storage_snapshot_->metadata))
     , prepared_parts(std::move(parts_))
     , mutations_snapshot(std::move(mutations_))
     , all_column_names(std::move(all_column_names_))
@@ -3934,17 +3944,23 @@ void ReadFromMergeTree::buildPartitionPruningIndexes(
     const ContextPtr & query_context,
     const StorageMetadataPtr & metadata_snapshot,
     bool skip_partition_pruning_,
+    bool is_final,
     bool require_ready_sets)
 {
     const auto & settings = query_context->getSettingsRef();
     const bool skip_constant_folding = skip_partition_pruning_ || !settings[Setting::use_constant_folding_in_index_analysis];
     const auto data_settings = data.getSettings();
 
-    if (auto minmax_columns = MergeTreeData::getMinMaxColumns(*metadata_snapshot, data_settings); !minmax_columns.empty())
+    /// The versions of a row that `FINAL` merges are in different parts and have different `_block_number` and
+    /// `_block_offset`, so pruning parts by them would drop versions the merge needs. With `FINAL` the parts are pruned
+    /// only by the columns of the partition key, which come first in the min-max index of a part.
+    const auto minmax_columns_up_to = is_final ? MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY
+                                               : MergeTreePartMinMaxIndexColumns::WITH_BLOCK_NUMBER_OFFSET;
+    if (auto minmax_columns = MergeTreeData::getMinMaxColumns(*metadata_snapshot, data_settings, minmax_columns_up_to); !minmax_columns.empty())
     {
-        auto key_condition_factory = [query_context, metadata_snapshot, skip_partition_pruning_, minmax_columns, data_settings, require_ready_sets](const ActionsDAG *, const ActionsDAG::Node * predicate)
+        auto key_condition_factory = [query_context, skip_partition_pruning_, minmax_columns, require_ready_sets](const ActionsDAG *, const ActionsDAG::Node * predicate)
         {
-            auto minmax_expression_actions = MergeTreeData::getMinMaxExpr(*metadata_snapshot, data_settings, ExpressionActionsSettings(query_context));
+            auto minmax_expression_actions = std::make_shared<ExpressionActions>(ActionsDAG(minmax_columns), ExpressionActionsSettings(query_context));
             ActionsDAGWithInversionPushDown wrapped(predicate, query_context, /* boolean_context */ false);
             KeyCondition condition{
                 wrapped, query_context, minmax_columns.getNames(), minmax_expression_actions,
@@ -3976,11 +3992,13 @@ RangesInDataParts ReadFromMergeTree::filterPartsForStatistics(
     const MergeTreeData & data,
     const StorageMetadataPtr & metadata_snapshot,
     const ContextPtr & query_context,
+    bool is_final,
     bool skip_partition_pruning_)
 {
     auto filter_dag = std::make_shared<ActionsDAGWithInversionPushDown>(predicate, query_context, /* boolean_context */ true);
     Indexes partition_indexes(nullptr);
-    buildPartitionPruningIndexes(partition_indexes, filter_dag, data, query_context, metadata_snapshot, skip_partition_pruning_, /* require_ready_sets */ true);
+    buildPartitionPruningIndexes(
+        partition_indexes, filter_dag, data, query_context, metadata_snapshot, skip_partition_pruning_, is_final, /* require_ready_sets */ true);
     IndexStats unused_stats;
     /// Execution checks forced index usage after it builds subquery sets.
     return MergeTreeDataSelectExecutor::filterPartsByPartition(
@@ -4245,7 +4263,7 @@ void ReadFromMergeTree::buildIndexes(
 
     buildKeyConditions(indexes, filter, metadata_snapshot, query_context);
 
-    buildPartitionPruningIndexes(*indexes, filter.dag, data, query_context, metadata_snapshot, skip_partition_pruning_);
+    buildPartitionPruningIndexes(*indexes, filter.dag, data, query_context, metadata_snapshot, skip_partition_pruning_, query_info_.isFinal());
 
     indexes->part_values
         = MergeTreeDataSelectExecutor::filterPartsByVirtualColumns(
@@ -4728,7 +4746,7 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
     bool has_projections = metadata_snapshot->hasProjections() || projection_parts_exist || find_exact_ranges;
     bool support_projection_optimization = settings[Setting::parallel_replicas_support_projection] && (has_projections || find_exact_ranges);
 
-    auto reader_settings = MergeTreeReaderSettings::createForQuery(context_, *data_settings_, query_info_);
+    auto reader_settings = createReaderSettings(context_, *data_settings_, query_info_, data, *metadata_snapshot);
     if (!allow_query_condition_cache_)
         reader_settings.use_query_condition_cache = false;
 
@@ -4798,6 +4816,7 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
                 result.sampling.use_sampling,
                 mutations_snapshot,
                 *indexes,
+                reader_settings.query_condition_cache_salt,
                 context_,
                 log);
         };
@@ -5014,7 +5033,7 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
 
                 if (hash)
                 {
-                    *hash = queryConditionCacheHash(*hash, reader_settings.query_condition_cache_settings_salt);
+                    *hash = queryConditionCacheHash(*hash, reader_settings.query_condition_cache_salt);
                     if (top_k_filter_info)
                         boost::hash_combine(*hash, top_k_filter_info->condition_hash);
                     condition_hash = hash;
@@ -6918,7 +6937,7 @@ void ReadFromMergeTree::initializePipeline(QueryPipelineBuilder & pipeline, [[ma
 
     if (reader_settings.use_query_condition_cache && !top_k_filter_info)
         reader_settings.query_condition_cache_key_for_runtime_filtered_prewhere
-            = getQueryConditionCacheKeyForRuntimeFilteredPrewhere(*this, reader_settings.query_condition_cache_settings_salt);
+            = getQueryConditionCacheKeyForRuntimeFilteredPrewhere(*this, reader_settings.query_condition_cache_salt);
 
     /// Push down substring search conditions from PREWHERE into the column scan: the readers check
     /// every value of the corresponding String columns and read non-matching values as empty strings.
@@ -8124,7 +8143,7 @@ ConditionSelectivityEstimatorPtr ReadFromMergeTree::getConditionSelectivityEstim
 
     /// Statistics-only plans have not built indexes yet. Analyze the scalar predicate
     /// without executing `IN` subqueries, which belong to the actual execution plan.
-    auto parts = filterPartsForStatistics(getParts(), predicate, data, getStorageMetadata(), getContext(), skip_partition_pruning);
+    auto parts = filterPartsForStatistics(getParts(), predicate, data, getStorageMetadata(), getContext(), isQueryWithFinal(), skip_partition_pruning);
 
     /// Without the primary key analysis, only the total number of marks bounds the read, see `min_marks_per_part_to_load_statistics`.
     /// Statistics that are already in memory cost nothing, so only the parts whose statistics would be loaded count.

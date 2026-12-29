@@ -1,0 +1,37 @@
+-- two replicas in one backup: each path has all rows once
+BACKUP_CREATED
+RESTORED
+m1	4	[1,2,4,6]
+m2	4	[1,2,4,6]
+13
+-- the writer has only its own partitions, so they have to be the same for both
+TABLE r1, TABLE r2 PARTITION '1': with different partitions (CANNOT_BACKUP_TABLE)
+TABLE r1 PARTITION '1', TABLE r2: with different partitions (CANNOT_BACKUP_TABLE)
+TABLE r1 PARTITION '0', TABLE r2 PARTITION '1': with different partitions (CANNOT_BACKUP_TABLE)
+TABLE r1 PARTITIONS '0', '1', TABLE r2 PARTITIONS '1', '0': BACKUP_CREATED
+RESTORED
+m6	4	[1,2,4,6]
+m7	4	[1,2,4,6]
+-- one partition
+BACKUP_CREATED
+RESTORED
+m3	1	[1]
+-- all parts of the backup are merged or dropped before it reads them
+merge: 1, drop: 1, other drop: 0
+BACKUP_CREATED
+RESTORED
+m4	4	[1,2,4,6]
+r1	4	[2,4,6,8]
+-- after the backup nothing holds them any more
+merge: 0, drop: 0
+-- the table is detached while its parts are copied
+epochs: 2
+epochs: 2
+BACKUP_CREATED
+RESTORED
+m5	4	[2,4,6,8]
+-- the definition does not lead back to the living table
+BACKUP_CREATED
+RESTORED
+d2	0	[]
+2	2

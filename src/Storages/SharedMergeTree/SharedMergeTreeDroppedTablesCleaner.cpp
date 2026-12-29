@@ -1,0 +1,476 @@
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
+
+#include <Core/BackgroundSchedulePool.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
+#include <Interpreters/Context.h>
+#include <Parsers/StorageID.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
+#include <Storages/SharedMergeTree/removeObjects.h>
+#include <Common/Exception.h>
+#include <Common/FailPoint.h>
+#include <Common/Stopwatch.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
+#include <Common/logger_useful.h>
+#include <base/scope_guard.h>
+
+#include <algorithm>
+#include <filesystem>
+
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int ABORTED;
+    extern const int CORRUPTED_DATA;
+    extern const int FAULT_INJECTED;
+    extern const int S3_ERROR;
+    extern const int SUPPORT_IS_DISABLED;
+}
+
+namespace FailPoints
+{
+    extern const char smt_drop_table_throw_before_cleanup[];
+    extern const char smt_dropped_table_pause_before_delete[];
+    extern const char smt_dropped_tables_have_no_lifetime[];
+}
+
+using namespace SharedMergeTree;
+
+namespace
+{
+
+std::atomic<UInt64> lifetime_seconds = 24 * 60 * 60;
+
+/// So that a time in milliseconds cannot overflow.
+constexpr UInt64 max_lifetime_seconds = 100ULL * 365 * 24 * 3600;
+/// An upload that was sent before the drop can arrive late. So the registration stays for so many further lifetimes, and for at least a
+/// day, because how late an upload can be does not depend on the setting.
+constexpr UInt64 quiet_lifetimes = 7;
+constexpr UInt64 min_quiet_ms = 24ULL * 3600 * 1000;
+/// Usually the server that has dropped the table removes its records itself.
+constexpr Int64 max_wait_for_records_ms = 60 * 1000;
+constexpr UInt64 min_period_ms = 10 * 1000;
+constexpr UInt64 max_period_ms = 3600 * 1000;
+/// Each look lists all shards.
+constexpr UInt64 min_wait_after_look_ms = 3600 * 1000;
+constexpr UInt64 renew_lease_ms = 60 * 1000;
+/// Not more than one request can delete.
+constexpr size_t objects_in_one_step = 1000;
+
+}
+
+class SharedMergeTreeDroppedTablesCleaner::Worker
+{
+public:
+    Worker(const ContextPtr & context_, const Location & location_, const ObjectStoragePtr & object_storage_)
+        : context(context_->getGlobalContext())
+        , location(location_)
+        , storage_with_caches(object_storage_)
+        , object_storage(object_storage_)
+        , prefix((std::filesystem::path(location.prefix) / "").string())
+        , holder(getRandomHolder())
+        , log(getLogger("SharedMergeTreeDroppedTablesCleaner"))
+    {
+        while (auto underlying = object_storage->getUnderlying())
+            object_storage = std::move(underlying);
+        task = context->getSchedulePool()->createTask(
+            StorageID::createEmpty(), "SharedMergeTreeDroppedTablesCleaner", [this] { run(); });
+        task->activateAndSchedule();
+    }
+
+    void wakeup() { task->schedule(); }
+
+    void stop()
+    {
+        stopped = true;
+        task->deactivate();
+    }
+
+    String getLastError(const String & incarnation) const
+    {
+        std::lock_guard lock(mutex);
+        const auto it = errors.find(incarnation);
+        return it == errors.end() ? String() : it->second;
+    }
+
+private:
+    using Lease = SharedMergeTreeDroppedTable::Lease;
+
+    struct HeldLease
+    {
+        Lease lease;
+        Stopwatch watch{};
+    };
+
+    struct Times
+    {
+        UInt64 lifetime_ms;
+        UInt64 quiet_ms;
+        UInt64 wait_after_look_ms;
+        UInt64 period_ms;
+
+        bool operator==(const Times &) const = default;
+    };
+
+    static Times getTimes()
+    {
+        constexpr Times without_waiting{.lifetime_ms = 0, .quiet_ms = 0, .wait_after_look_ms = 0, .period_ms = 1000};
+        fiu_do_on(FailPoints::smt_dropped_tables_have_no_lifetime, { return without_waiting; });
+        const UInt64 lifetime_ms = 1000 * SharedMergeTreeDroppedTablesCleaner::getLifetime();
+        return {
+            .lifetime_ms = lifetime_ms,
+            .quiet_ms = std::max(quiet_lifetimes * lifetime_ms, min_quiet_ms),
+            .wait_after_look_ms = std::max(lifetime_ms, min_wait_after_look_ms),
+            .period_ms = std::clamp(lifetime_ms / 24, min_period_ms, max_period_ms)};
+    }
+
+    struct Waiting
+    {
+        Times times;
+        UInt64 wait_ms;
+        Stopwatch watch{};
+
+        /// Another lifetime counts at once.
+        bool isTooEarly() const { return times == getTimes() && watch.elapsedMilliseconds() < wait_ms; }
+    };
+
+    static String getRandomHolder()
+    {
+        auto result = toString(UUIDHelpers::generateV4());
+        std::erase(result, '-');
+        return result;
+    }
+
+    void checkStopped() const
+    {
+        if (stopped)
+            throw Exception(ErrorCodes::ABORTED, "The server is shutting down");
+    }
+
+    void checkDeletionIsEnabled() const
+    {
+        if (!isObjectDeletionEnabled())
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                "The server setting `shared_merge_tree_delete_objects` has switched off the deletion of objects");
+    }
+
+    void run()
+    {
+        auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeDroppedTablesCleaner::run");
+        if (stopped)
+            return;
+        try
+        {
+            const auto keeper = context->getDefaultOrAuxiliaryZooKeeper(location.zookeeper_name);
+            const auto incarnations = SharedMergeTreeDroppedTable::list(*keeper, location.root);
+            auto is_gone = [&](const auto & entry) { return std::ranges::find(incarnations, entry.first) == incarnations.end(); };
+            std::erase_if(waiting, is_gone);
+            {
+                std::lock_guard lock(mutex);
+                std::erase_if(errors, is_gone);
+            }
+            for (const auto & incarnation : incarnations)
+            {
+                if (stopped)
+                    return;
+                if (const auto it = waiting.find(incarnation); it != waiting.end() && it->second.isTooEarly())
+                    continue;
+                waiting.erase(incarnation);
+                String error;
+                try
+                {
+                    process(*keeper, incarnation);
+                }
+                catch (...)
+                {
+                    if (stopped)
+                        return;
+                    error = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
+                    tryLogCurrentException(log, fmt::format("Cannot delete the objects of the dropped table {}, will try again", incarnation));
+                    /// The others would fail for the same reason.
+                    if (keeper->expired())
+                        break;
+                }
+                std::lock_guard lock(mutex);
+                if (error.empty())
+                    errors.erase(incarnation);
+                else
+                    errors[incarnation] = std::move(error);
+            }
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Cannot read the list of dropped tables, will try again");
+        }
+        task->scheduleAfter(getTimes().period_ms);
+    }
+
+    void process(zkutil::ZooKeeper & keeper, const String & incarnation)
+    {
+        String data;
+        Coordination::Stat stat;
+        if (!keeper.tryGet(SharedMergeTreeDroppedTable::listPath(location.root) + "/" + incarnation, data, &stat))
+            return;
+        const auto registry = parseRecord<RegistryEntry>(data);
+        /// Its objects are somewhere else, so this is the matter of the servers that have such a disk.
+        if (registry.endpoint != location.endpoint || registry.bucket != location.bucket || registry.prefix != location.prefix)
+            return;
+
+        const SharedMergeTreeDroppedTable table(location.root, incarnation, registry, stat);
+        const auto lease = table.takeLease(keeper, holder);
+        if (!lease || !lease->is_own)
+            return;
+        HeldLease held{*lease};
+        bool is_removed = false;
+        SCOPE_EXIT({
+            if (is_removed)
+                return;
+            try
+            {
+                table.removeLease(keeper, held.lease);
+            }
+            catch (...)
+            {
+                tryLogCurrentException(log, "Cannot give up the lease on a dropped table");
+            }
+        });
+
+        /// By the clock of Keeper alone. If it has gone back, the table is young.
+        const Int64 age_ms = lease->ctime - table.getDropTime();
+        const auto times = getTimes();
+        const Int64 lifetime_ms = static_cast<Int64>(times.lifetime_ms);
+        /// Nothing can happen before, so do not ask Keeper about each of many tables in every round.
+        auto wait = [&](UInt64 wait_ms) { waiting.insert_or_assign(incarnation, Waiting{times, wait_ms}); };
+        if (table.isRecordLeft(keeper))
+        {
+            /// The next round looks again.
+            if (age_ms < std::min(max_wait_for_records_ms, lifetime_ms))
+                return;
+            /// The records of such a table have to be in the object storage before they go from Keeper, and another table can use them.
+            /// Only whoever drops the table, or creates one at the same path, takes care of that.
+            checkHasNoRecovery(incarnation, /*has_objects=*/ false);
+            fiu_do_on(FailPoints::smt_drop_table_throw_before_cleanup,
+            {
+                throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the nodes of a dropped table are removed");
+            });
+            LOG_INFO(log, "Finishing the drop of the table {} at {}", incarnation, registry.table_path);
+            table.finishDrop(keeper, [this] { checkStopped(); });
+        }
+        if (age_ms < lifetime_ms)
+        {
+            wait(static_cast<UInt64>(std::min(lifetime_ms - age_ms, lifetime_ms)));
+            return;
+        }
+
+        /// What is left after that belongs to other tables, too, or is an upload that arrives late.
+        if (deleteObjects(keeper, table, held) || age_ms < lifetime_ms + static_cast<Int64>(times.quiet_ms))
+        {
+            wait(times.wait_after_look_ms);
+            return;
+        }
+        /// Nothing is left. The object `table` goes first: without the registration nobody would look for it any more.
+        checkDeletionIsEnabled();
+        /// A table without parts had no batch that has proven it, and a living one needs this object for each join.
+        table.checkIsDropped(keeper);
+        checkHasNoRecovery(incarnation, /*has_objects=*/ false);
+        remove({StoredObject(fmt::format("{}recovery/{}/table", prefix, incarnation))});
+        is_removed = table.remove(keeper, held.lease);
+        if (is_removed)
+            LOG_INFO(log, "All objects of the dropped table {} at {} are deleted", incarnation, registry.table_path);
+    }
+
+    /// Returns whether there were any.
+    bool deleteObjects(zkutil::ZooKeeper & keeper, const SharedMergeTreeDroppedTable & table, HeldLease & held)
+    {
+        const auto & registry = table.getRegistry();
+        size_t found = 0;
+        size_t deleted = 0;
+        String foreign;
+        MapWithMemoryTracking<String, StoredObjects> batch;
+        size_t batch_size = 0;
+        auto delete_batch = [&]
+        {
+            if (batch.empty())
+                return;
+            checkStopped();
+            checkDeletionIsEnabled();
+            if (held.watch.elapsedMilliseconds() >= renew_lease_ms)
+            {
+                const auto renewed = table.renewLease(keeper, holder, held.lease);
+                if (!renewed || !renewed->is_own)
+                    throw Exception(ErrorCodes::ABORTED, "Another server looks after the dropped table {} now", registry.incarnation);
+                held = HeldLease{*renewed};
+            }
+
+            SharedMergeTreeDroppedTable::UIDs uids;
+            for (const auto & [uid, _] : batch)
+                uids.insert(uid);
+            const auto unused = table.findUnused(keeper, uids);
+            /// After the last read from Keeper, because these objects decide who may delete.
+            checkHasNoRecovery(registry.incarnation, /*has_objects=*/ true);
+            FailPointInjection::pauseFailPoint(FailPoints::smt_dropped_table_pause_before_delete);
+            StoredObjects objects;
+            for (auto & [uid, listed] : batch)
+                if (unused.contains(uid))
+                    std::ranges::move(listed, std::back_inserter(objects));
+            remove(objects);
+            deleted += objects.size();
+            batch.clear();
+            batch_size = 0;
+        };
+
+        for (UInt64 shard = 0; shard < registry.shards; ++shard)
+        {
+            checkStopped();
+            for (auto it = object_storage->iterate(
+                     fmt::format("{}{:02x}/{}/", prefix, shard, registry.incarnation), /*max_keys=*/ 0, /*with_tags=*/ false, /*start_after=*/ {});
+                 it->isValid(); it->next())
+            {
+                const auto path = it->current()->relative_path;
+                ++found;
+                const auto id = path.starts_with(prefix)
+                    ? AttemptID::tryParseBlobKey(std::string_view(path).substr(prefix.size()), registry.incarnation, registry.shards)
+                    : std::nullopt;
+                if (!id)
+                {
+                    foreign = path;
+                    continue;
+                }
+                batch[id->toString()].emplace_back(path);
+                if (++batch_size == objects_in_one_step)
+                    delete_batch();
+            }
+        }
+        delete_batch();
+        if (deleted)
+            LOG_INFO(log, "Deleted {} of {} objects of the dropped table {} at {}", deleted, found, registry.incarnation, registry.table_path);
+        if (!foreign.empty())
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} has a name that no object of the dropped table can have, so it stays", foreign);
+        return found != 0;
+    }
+
+    /// A table with the feature `recovery` has more objects here from its creation on, and they are never deleted. Its data belongs to
+    /// whoever has recovered it, perhaps under another Keeper. Keeper itself cannot tell: `T/format` is gone.
+    void checkHasNoRecovery(const String & incarnation, bool has_objects) const
+    {
+        const auto directory = fmt::format("{}recovery/{}/", prefix, incarnation);
+        bool has_table = false;
+        for (auto it = object_storage->iterate(directory, /*max_keys=*/ 0, /*with_tags=*/ false, /*start_after=*/ {}); it->isValid(); it->next())
+        {
+            const auto path = it->current()->relative_path;
+            if (path != directory + "table")
+                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                    "The dropped table {} has the object {}, so it can be recovered, and its data stays", incarnation, path);
+            has_table = true;
+        }
+        /// Without objects, the last round can have ended between the two last steps.
+        if (!has_table && has_objects)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {}table of a dropped table is missing, so its data stays", directory);
+    }
+
+    void remove(const StoredObjects & objects) const
+    {
+        if (objects.empty())
+            return;
+        const auto removed = removeObjects(storage_with_caches, objects);
+        if (removed.size() == objects.size())
+            return;
+        /// It can have been switched off meanwhile.
+        checkDeletionIsEnabled();
+        throw Exception(ErrorCodes::S3_ERROR, "The object storage has deleted only {} of {} objects. The first one of them is {}",
+                removed.size(), objects.size(), objects.front().remote_path);
+    }
+
+    const ContextPtr context;
+    const Location location;
+    /// To delete, so that the entries of the caches go, too.
+    const ObjectStoragePtr storage_with_caches;
+    /// To list.
+    ObjectStoragePtr object_storage;
+    const String prefix;
+    const String holder;
+    const LoggerPtr log;
+
+    /// The tables with which there is nothing to do for now. Only for the task.
+    MapWithMemoryTracking<String, Waiting> waiting;
+
+    mutable std::mutex mutex;
+    MapWithMemoryTracking<String, String> errors;
+
+    std::atomic<bool> stopped = false;
+    BackgroundSchedulePoolTaskHolder task;
+};
+
+SharedMergeTreeDroppedTablesCleaner & SharedMergeTreeDroppedTablesCleaner::instance()
+{
+    static SharedMergeTreeDroppedTablesCleaner cleaner;
+    return cleaner;
+}
+
+SharedMergeTreeDroppedTablesCleaner::~SharedMergeTreeDroppedTablesCleaner() = default;
+
+void SharedMergeTreeDroppedTablesCleaner::add(
+    const ContextPtr & context, const Location & location, const ObjectStoragePtr & object_storage)
+{
+    std::lock_guard lock(mutex);
+    if (!is_shut_down && !workers.contains(location))
+        workers.emplace(location, std::make_shared<Worker>(context, location, object_storage));
+}
+
+void SharedMergeTreeDroppedTablesCleaner::wakeup()
+{
+    std::lock_guard lock(mutex);
+    for (const auto & [_, worker] : workers)
+        worker->wakeup();
+}
+
+void SharedMergeTreeDroppedTablesCleaner::shutdown()
+{
+    decltype(workers) stopping;
+    {
+        std::lock_guard lock(mutex);
+        is_shut_down = true;
+        stopping.swap(workers);
+    }
+    for (const auto & [_, worker] : stopping)
+        worker->stop();
+}
+
+void SharedMergeTreeDroppedTablesCleaner::setLifetime(UInt64 seconds)
+{
+    seconds = std::min(seconds, max_lifetime_seconds);
+    /// The task can sleep for an hour, and a shorter time has to count at once.
+    if (lifetime_seconds.exchange(seconds) != seconds)
+        instance().wakeup();
+}
+
+UInt64 SharedMergeTreeDroppedTablesCleaner::getLifetime()
+{
+    return lifetime_seconds;
+}
+
+Strings SharedMergeTreeDroppedTablesCleaner::getZooKeeperNames(const String & root) const
+{
+    Strings result;
+    std::lock_guard lock(mutex);
+    for (const auto & [location, _] : workers)
+        if (location.root == root && std::ranges::find(result, location.zookeeper_name) == result.end())
+            result.push_back(location.zookeeper_name);
+    return result;
+}
+
+String SharedMergeTreeDroppedTablesCleaner::getLastError(const String & zookeeper_name, const String & root, const String & incarnation) const
+{
+    std::lock_guard lock(mutex);
+    for (const auto & [location, worker] : workers)
+        if (location.zookeeper_name == zookeeper_name && location.root == root)
+            if (auto error = worker->getLastError(incarnation); !error.empty())
+                return error;
+    return {};
+}
+
+}

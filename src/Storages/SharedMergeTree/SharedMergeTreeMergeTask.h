@@ -41,6 +41,9 @@ public:
         VectorWithMemoryTracking<SharedMergeTree::RemovedPart> removed;
         FutureMergedMutatedPartPtr future_part;
         StorageMetadataPtr metadata_snapshot;
+        /// What had expired by a TTL at this time can be deleted. It is from before the log was read, so if a mutation of the values is not
+        /// known here, they had expired before it came.
+        time_t read_time = 0;
         ReservationSharedPtr reserved_space;
         TableLockHolder table_lock;
         /// From `OPTIMIZE`.
@@ -107,6 +110,8 @@ private:
     void keepSmallFiles();
     /// Takes the finished part from the merge. If it has no rows, there is no new part.
     void finishPart();
+    /// The TTLs with which the bounds in the new part were calculated.
+    DataTTLHashes getTTLHashesOfNewPart() const;
     /// A merge that has lost rows because of a mistake must not look like one that was allowed to remove them.
     void checkRows() const;
     void commit();

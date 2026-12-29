@@ -1,4 +1,5 @@
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
+#include <IO/Deflate/Checksums.h>
 #include <Storages/SharedMergeTree/RecordIO.h>
 
 
@@ -59,6 +60,12 @@ String StateName::toString() const
     return fmt::format("{}-{}-{:0{}}-{}", is_first ? "first" : "base", checkGeneration(generation), position, position_digits, id);
 }
 
+String getDeltaName(UInt64 generation, Int64 from)
+{
+    require(from >= 0, "position");
+    return fmt::format("delta-{}-{:0{}}", checkGeneration(generation), from, position_digits);
+}
+
 String getGenerationEndName(UInt64 generation)
 {
     return "generation-" + checkGeneration(generation);
@@ -67,6 +74,17 @@ String getGenerationEndName(UInt64 generation)
 String getGenerationStartName(UInt64 generation)
 {
     return "start-" + checkGeneration(generation);
+}
+
+String getRecoveryIndexName(const String & table_path)
+{
+    return fmt::format("{:08x}", Deflate::crc32(0, table_path.data(), table_path.size()));
+}
+
+String getSegmentName(const StateName & state, UInt64 number)
+{
+    const auto name = state.toString();
+    return fmt::format("segment{}-{}", name.substr(name.find('-')), number);
 }
 
 String getRecoveryAttemptName(const String & incarnation)
@@ -93,6 +111,13 @@ template <> struct Codec<GenerationStart>
     }
 };
 
+template <> struct Codec<RecoveryIndexEntry>
+{
+    static constexpr bool has_end_mark = true;
+
+    void operator()(auto & io, auto & r) const { io.field("path", r.table_path); }
+};
+
 template <> struct Codec<IncarnationEnd>
 {
     void operator()(auto & io, auto & r) const
@@ -110,6 +135,8 @@ template <> struct Codec<IncarnationEnd>
 
 template <> struct Codec<Predecessors>
 {
+    static constexpr bool has_end_mark = true;
+
     void operator()(auto & io, auto & r) const
     {
         io.each("predecessor", r.predecessors, [](auto & row, auto & predecessor)
@@ -130,5 +157,6 @@ INSTANTIATE_SHARED_MERGE_TREE_RECORD(GenerationEnd);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(GenerationStart);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(IncarnationEnd);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Predecessors);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(RecoveryIndexEntry);
 
 }

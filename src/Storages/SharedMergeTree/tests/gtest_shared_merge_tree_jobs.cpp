@@ -138,7 +138,7 @@ protected:
     SharedMergeTreeKeeper::Creation creation = SharedMergeTreeKeeper::reserveIncarnation(*zk, "/smt", root.root_id);
     TableMarker marker{creation.incarnation(), "/smt", root.root_id, 16, {}};
     RegistryEntry registry{"/t", marker.incarnation, marker.root_id, "s3", "https://example.com", "test", "data/", 16, {}};
-    std::shared_ptr<const SharedMergeTreeKeeper> table = std::make_shared<SharedMergeTreeKeeper>(marker, registry);
+    std::shared_ptr<const SharedMergeTreeKeeper> table = std::make_shared<SharedMergeTreeKeeper>(marker, registry, /*has_recovery_=*/ false);
     SharedMergeTreeJobs jobs{table};
     ZooKeeperWithFaultInjectionPtr client = std::make_shared<ZooKeeperWithFaultInjection>(zk);
     Member first = makeMember("r1", 'c');
@@ -321,6 +321,41 @@ protected:
 
     Strings listJobs() const { return zk->getChildren(table->jobsPath("all")); }
 };
+
+/// A job whose schema is newer than its version would take a renamed column for one that was dropped.
+TEST(SharedMergeTreeMutations, AlterThatAJobPassesOver)
+{
+    SharedMergeTreeMutations mutations;
+    auto add = [&](const String & id, Int64 version, int alter_version)
+    {
+        auto entry = std::make_shared<ReplicatedMergeTreeMutationEntry>();
+        entry->znode_name = id;
+        entry->block_numbers["all"] = version;
+        entry->alter_version = alter_version;
+        mutations.add(entry);
+    };
+    add("0000000000", 5, -1);
+    add("0000000001", 7, 3);
+    add("0000000002", 9, 4);
+
+    const auto part = MergeTreePartInfo::fromPartName("all_0_0_0", MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
+    auto find = [&](Int32 part_metadata_version, Int64 version, Int32 metadata_version)
+    {
+        const auto entry = mutations.findPassedOverAlter(part, part_metadata_version, version, metadata_version);
+        return entry ? entry->znode_name : "";
+    };
+    EXPECT_EQ(find(2, 5, 2), "");
+    EXPECT_EQ(find(2, 5, 3), "0000000001");
+    EXPECT_EQ(find(2, 5, 4), "0000000001");
+    EXPECT_EQ(find(2, 7, 3), "");
+    EXPECT_EQ(find(2, 7, 4), "0000000002");
+    EXPECT_EQ(find(2, 9, 4), "");
+    /// Written after the `ALTER`, before its mutation.
+    EXPECT_EQ(find(3, 5, 3), "");
+
+    const auto other = MergeTreePartInfo::fromPartName("other_0_0_0", MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
+    EXPECT_FALSE(mutations.findPassedOverAlter(other, 2, 5, 4));
+}
 
 TEST_F(SharedMergeTreeJobsTest, OnlyOneOfTwoOverlappingAssignments)
 {

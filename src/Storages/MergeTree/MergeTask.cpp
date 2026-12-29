@@ -10,6 +10,8 @@
 
 #include <memory>
 #include <fmt/format.h>
+#include <Common/ThreadPool.h>
+#include <IO/SharedThreadPools.h>
 
 #include <Core/Settings.h>
 #include <Core/ServerSettings.h>
@@ -54,6 +56,7 @@
 #include <Storages/MergeTree/MergeTreeIndexGranularity.h>
 #include <Storages/MergeTree/MergeTreeSequentialSource.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Storages/MergeTree/PartsReadAhead.h>
 #include <Storages/MergeTree/RowsSourcesTemporaryFile.h>
 #include <Storages/MergeTree/TextIndexUtils.h>
 #include <Storages/MergeTree/UniqueKey/DeleteBitmapSnapshot.h>
@@ -625,7 +628,49 @@ bool MergeTask::dropsAllRowsByTTL(const FutureMergedMutatedPart & future_part, c
         && !metadata.hasAnyGroupByTTL()
         && !metadata.hasAnyColumnTTL()
         && (metadata.hasOnlyRowsTTL() || !metadata.hasProjections())
-        && std::ranges::all_of(future_part.parts, [&](const auto & part) { return isRowsTTLExpired(*part, time); });
+        && std::ranges::all_of(future_part.parts, [&](const auto & part)
+            {
+                return isRowsTTLExpired(*part, time) && part->storage.hasBoundsOfCurrentTTL(*part, metadata, DataTTLKind::Rows)
+                    && !part->storage.isTTLHeldBack(part->info, metadata);
+            });
+}
+
+/// Loads the statistics of the source parts before the merge asks for them. Each part takes at least one request to object storage, so
+/// without this a merge of 100 parts waits for 100 requests, one after the other. Only for `SharedMergeTree`. Returns nullptr if it cannot
+/// help. The result refers to `parts` and `columns`.
+static std::unique_ptr<PartsReadAhead> loadStatisticsAhead(
+    const MergeTreeData & storage, const MergeTreeData::DataPartsVector & parts, const NameSet & columns)
+{
+    if (!storage.isSharedStorage() || columns.empty())
+        return nullptr;
+
+    VectorWithMemoryTracking<PartsReadAhead::Part> to_load(parts.size());
+    size_t num_to_load = 0;
+    for (size_t part_num = 0; part_num < parts.size(); ++part_num)
+    {
+        const auto & part = *parts[part_num];
+        /// The merge skips empty parts.
+        if (part.isEmpty() || !part.isStoredOnRemoteDisk())
+            continue;
+
+        if (const size_t bytes = part.getStatisticsSizeOnDisk(columns))
+        {
+            to_load[part_num] = {.needs_loading = true, .bytes = bytes};
+            ++num_to_load;
+        }
+    }
+
+    if (num_to_load <= 1)
+        return nullptr;
+
+    /// The pool is shared with the queries, and there can be many merges at the same time, so each of them uses only a small part of it.
+    static constexpr PartsReadAhead::Window window{.max_parts = 16, .max_bytes = 64 * 1024 * 1024};
+    return std::make_unique<PartsReadAhead>(
+        getMergeTreePrimaryIndexLoadingThreadPool().get(),
+        std::move(to_load),
+        window,
+        [&parts, &columns](size_t part_num) -> std::shared_ptr<const void>
+        { return std::make_shared<const ColumnsStatistics>(parts[part_num]->loadStatistics(columns)); });
 }
 
 bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
@@ -818,6 +863,20 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
             { return !part->isEmpty() && part->ttl_infos.table_ttl.min == 0; }))
         global_ctx->new_data_part->ttl_infos.table_ttl = {};
 
+    for (const auto kind : {DataTTLKind::Rows, DataTTLKind::Columns})
+    {
+        if (!global_ctx->metadata_snapshot->hasAnyTTL()
+            || std::ranges::all_of(global_ctx->future_part->parts, [&](const auto & part)
+                { return global_ctx->data->hasBoundsOfCurrentTTL(*part, *global_ctx->metadata_snapshot, kind); }))
+            continue;
+
+        LOG_INFO(ctx->log, "Some {} TTL values of the source parts belong to another TTL. Will calculate them forcefully during merge.",
+            kind == DataTTLKind::Rows ? "rows" : "column");
+        global_ctx->new_data_part->ttl_infos.forgetBoundsOfDataTTLs(kind);
+        ctx->need_remove_expired_values = true;
+        ctx->force_ttl = true;
+    }
+
     const auto & local_part_min_ttl = global_ctx->new_data_part->ttl_infos.part_min_ttl;
     if (global_ctx->metadata_snapshot->hasAnyTTL() && local_part_min_ttl && local_part_min_ttl <= global_ctx->time_of_merge)
         ctx->need_remove_expired_values = true;
@@ -827,6 +886,14 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
     if (ctx->need_remove_expired_values && global_ctx->ttl_merges_blocker->isCancelled())
     {
         LOG_INFO(ctx->log, "Part {} has values with expired TTL, but merges with TTL are cancelled.", global_ctx->new_data_part->name);
+        ctx->need_remove_expired_values = false;
+    }
+    else if (ctx->need_remove_expired_values
+        && std::ranges::any_of(global_ctx->future_part->parts, [&](const auto & part)
+            { return global_ctx->data->isTTLHeldBack(part->info, *global_ctx->metadata_snapshot); }))
+    {
+        LOG_INFO(ctx->log, "Part {} can have values with expired TTL, but the TTL has to wait for a mutation of the source parts.",
+            global_ctx->new_data_part->name);
         ctx->need_remove_expired_values = false;
     }
 
@@ -1150,6 +1217,8 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
         for (const auto & [column_name, _] : global_ctx->gathered_data.statistics)
             statistics_to_load.insert(column_name);
 
+        const auto statistics_ahead = loadStatisticsAhead(*global_ctx->data, global_ctx->future_part->parts, statistics_to_load);
+
         for (size_t part_num = 0; part_num < global_ctx->future_part->parts.size(); ++part_num)
         {
             const auto & part = global_ctx->future_part->parts[part_num];
@@ -1182,7 +1251,12 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
             if (result_statistics.empty())
                 continue;
 
-            auto part_statistics = part->loadStatistics(statistics_to_load);
+            std::shared_ptr<const ColumnsStatistics> part_statistics;
+            if (statistics_ahead)
+                part_statistics = std::static_pointer_cast<const ColumnsStatistics>(statistics_ahead->start(part_num));
+            if (!part_statistics)
+                part_statistics = std::make_shared<const ColumnsStatistics>(part->loadStatistics(statistics_to_load));
+
             /// A pending DROP or RENAME COLUMN can give a name of the part to another column.
             const auto & part_alter_conversions = global_ctx->alter_conversions[part_num];
             const auto columns_with_replaced_data = part_alter_conversions->getColumnsInvalidatingIndexes();
@@ -1190,9 +1264,9 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
 
             for (const auto & [column_name, column_stats] : result_statistics)
             {
-                auto it = part_statistics.find(column_name);
+                auto it = part_statistics->find(column_name);
 
-                if (it == part_statistics.end() || !column_stats->structureEquals(*it->second)
+                if (it == part_statistics->end() || !column_stats->structureEquals(*it->second)
                     || (column_stats->hasSum() && !it->second->hasSum())
                     || columns_with_replaced_data.contains(column_name)
                     || part_alter_conversions->isColumnDropped(column_name, share_nested))
@@ -1200,6 +1274,9 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
                 else
                     column_stats->merge(it->second);
             }
+
+            if (statistics_ahead)
+                statistics_ahead->finish(part_num);
         }
     }
 

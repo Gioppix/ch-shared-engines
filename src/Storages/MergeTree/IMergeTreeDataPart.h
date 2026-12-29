@@ -256,6 +256,9 @@ public:
     void setMetadataVersion(int32_t metadata_version_) noexcept { metadata_version = metadata_version_; }
     void writeMetadataVersion(ContextPtr local_context, int32_t metadata_version, bool sync);
 
+    const DataTTLHashes & getTTLHashes() const { return ttl_hashes; }
+    void setTTLHashes(DataTTLHashes ttl_hashes_) noexcept { ttl_hashes = std::move(ttl_hashes_); }
+
     const NamesAndTypesList & getColumns() const { return shared_part_columns->columns; }
 
     /// The hash (see `ReplicatedMergeTreePartHeader`) of the `columns.txt` of the part as stored, set only when the
@@ -301,6 +304,8 @@ public:
     /// With a cache, the statistics of a column are read from disk only when they are not cached, and the
     /// returned objects are shared with other callers, so they must not be modified.
     ColumnsStatistics loadStatistics(const NameSet & required_columns = {}, StatisticsCache * cache = nullptr) const;
+    /// About how much `loadStatistics(required_columns)` reads. Zero if the part has none for these columns. It never reads from disk.
+    size_t getStatisticsSizeOnDisk(const NameSet & required_columns) const;
     /// Loads the statistics of all columns into the cache (prewarming), unless the cache is already filled up to
     /// `statistics_cache_prewarm_ratio`. Best-effort: an error is logged, not thrown.
     void loadStatisticsToCache(StatisticsCache & cache) const;
@@ -573,6 +578,7 @@ public:
 
     /// Version of part metadata (columns, pk and so on). Managed properly only for replicated merge tree.
     int32_t metadata_version{};
+    DataTTLHashes ttl_hashes;
 
     /// The number of temporary projection block.
     /// It is set while rebuilding projections in merges or mutations.

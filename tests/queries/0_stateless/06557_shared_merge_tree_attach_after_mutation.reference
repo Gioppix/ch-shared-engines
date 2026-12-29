@@ -1,0 +1,20 @@
+RENAME COLUMN b TO c: METADATA_MISMATCH
+RENAME COLUMN b TO c: attached, 3,3 in the table
+DROP COLUMN b: METADATA_MISMATCH
+DROP COLUMN b: attached, 3,3 in the table
+MODIFY COLUMN b String: METADATA_MISMATCH
+MODIFY COLUMN b String: attached, 3,3 in the table
+MODIFY TTL d + INTERVAL 1 DAY DELETE WHERE b = 11: METADATA_MISMATCH
+MODIFY TTL d + INTERVAL 1 DAY DELETE WHERE b = 11: attached, 2,2 in the table
+-- a mutation that belongs to no ALTER, and rows that expire after ATTACH
+attached
+1	33
+2	0
+attached
+0
+-- one part of the partition is too old, so none is attached
+METADATA_MISMATCH
+2
+-- the ALTER comes while the part is attached
+METADATA_MISMATCH
+2	33

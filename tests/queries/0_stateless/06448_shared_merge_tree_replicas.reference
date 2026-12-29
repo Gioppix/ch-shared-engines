@@ -9,7 +9,7 @@ r1	0	1	1
 r3	0	2	2
 -- the dropped replica stays readonly, and can be created again
 r1	0	1	1	
-r2	1	0	0	The name 2 was removed from the table at /clickhouse/tables/default/t. To join again, drop this table and create it again. No data is copied
+r2	1	0	0	The name 2 was removed from the table at /clickhouse/tables/default/t. To join again with this name, use SYSTEM RESTORE REPLICA. No data is copied
 (TABLE_IS_READ_ONLY)
 r1	0
 r2	0

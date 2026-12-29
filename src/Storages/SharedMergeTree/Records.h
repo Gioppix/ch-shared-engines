@@ -46,6 +46,8 @@ struct AttemptID
 
     /// The key is relative to the disk prefix.
     String blobKey(std::string_view incarnation, UInt64 shards, UInt64 number) const;
+    /// The owner of an object. Nothing if `blobKey` never returns such a key, for example for an object of another table.
+    static std::optional<AttemptID> tryParseBlobKey(std::string_view key, std::string_view incarnation, UInt64 shards);
 };
 
 struct RootID
@@ -89,16 +91,39 @@ struct TableObject
 
 struct Format
 {
+    /// The table writes its state to the object storage, so that it can be recovered without Keeper, see `RECOVERY.md`.
+    /// The formats of a recovered table are not complete, and a server of this version would take the later ones for damage. So the name says
+    /// `draft`, and `recovery` stays free: the last change to these formats takes it, and every server from before refuses such a table.
+    static constexpr std::string_view recovery = "recovery draft";
+
+    /// All features that this version knows. Every epoch names them: a feature can be added to a table that exists only if all its open epochs
+    /// have it. An epoch without a feature, for example of an older version, does not support it.
+    static constexpr std::array<std::string_view, 1> known_features{recovery};
+
     UInt64 layout_version = 1;
+    /// A server that does not know one of them must not use the table.
     VectorWithMemoryTracking<String> features;
     Extensions extensions;
+
+    bool has(std::string_view feature) const { return std::ranges::contains(features, feature); }
 };
 
 struct Recovery
 {
     UInt64 generation = 0;
+    /// `off`, `starting` or `on`. While it is `starting`, nobody joins the table.
     String state = "off";
+    /// The object storage has the state of the table after this entry of the log.
     Int64 position = 0;
+    /// Of the entry at `position`. Only if the table has the feature.
+    std::optional<String> id;
+    Extensions extensions;
+};
+
+/// `T/replaced`: somebody has recovered this generation of the table in another Keeper.
+struct Replaced
+{
+    UInt64 generation = 0;
     Extensions extensions;
 };
 
@@ -211,6 +236,33 @@ struct Reference
 struct Cleaning
 {
     VectorWithMemoryTracking<String> uids;
+    Extensions extensions;
+};
+
+/// The file `insert_tokens.txt` in an inserted part of a table with the feature `recovery`. If Keeper is lost before the state of the table
+/// contains the insert, nothing else tells its deduplication tokens.
+struct InsertTokens
+{
+    static constexpr auto file_name = "insert_tokens.txt";
+
+    /// Empty if the insert was not deduplicated.
+    VectorWithMemoryTracking<String> tokens;
+    Extensions extensions;
+};
+
+/// The last round of cleaning. Only for people and metrics: no decision depends on it.
+struct LastCleaning
+{
+    static constexpr size_t max_error_size = 1000;
+
+    /// The end of the last round without an error. Nothing if there was none yet.
+    std::optional<Int64> finished;
+    String replica;
+    std::optional<String> error;
+    /// When the last sweep that has ended began, by the clock of Keeper in seconds, and why it has deleted nothing. Both are kept
+    /// until the next one ends. No deletion depends on them, only when the next sweep begins.
+    std::optional<Int64> swept;
+    std::optional<String> sweep_error;
     Extensions extensions;
 };
 
