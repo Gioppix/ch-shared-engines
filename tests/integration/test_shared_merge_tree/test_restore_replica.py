@@ -78,6 +78,12 @@ def test_keeper_is_lost_twice():
     node1.query("ALTER TABLE t MODIFY COLUMN extra UInt64 DEFAULT 6", settings={"alter_sync": 2})
     expected = node1.query(ROWS)
     assert expected.count("\n") == 28
+    # The object storage does not know yet that these were committed.
+    for node in (node1, node2):
+        node.query("SYSTEM ENABLE FAILPOINT smt_recovery_task_pause")
+        node.query("SYSTEM WAIT FAILPOINT smt_recovery_task_pause PAUSE", timeout=60)
+    node1.query("INSERT INTO t SELECT 1, number, 'h', 7 FROM numbers(10)")
+    node2.query("INSERT INTO t SELECT 4, number, 'i', 8 FROM numbers(10)")
 
     for attempt in range(2):
         lose_keeper()
@@ -85,7 +91,9 @@ def test_keeper_is_lost_twice():
         for node in (node1, node2):
             node.query_with_retry("SYSTEM SYNC REPLICA t", retry_count=60, sleep_time=1)
             assert node.query(ROWS) == expected
-            assert node.query("SELECT partition_id, count() FROM system.detached_parts WHERE table = 't' GROUP BY ALL") == "2\t1\n"
+            # Also after the second loss, although nothing knows their epochs any more. The copies of the slower server are not among them.
+            detached = "SELECT partition_id, reason, count() FROM system.detached_parts WHERE table = 't' GROUP BY ALL ORDER BY ALL"
+            assert node.query(detached) == "1\tunconfirmed\t1\n2\t\t1\n4\tunconfirmed\t1\n"
 
         # The tokens are still known, and everything that changes the table works.
         node2.query(insert, settings={"insert_deduplication_token": "first"})

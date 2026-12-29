@@ -224,6 +224,44 @@ void fillPartition(const IMergeTreeDataPart & part, PartRecord & record)
     }
 }
 
+/// Everything that does not depend on the objects of the part.
+PartRecord describePart(const IMergeTreeDataPart & part)
+{
+    PartRecord record;
+    record.name = part.name;
+    record.rows = part.rows_count;
+    record.bytes = part.getBytesOnDisk();
+    record.uncompressed_bytes = part.getBytesUncompressedOnDisk();
+    record.metadata_version = part.getMetadataVersion();
+    if (const auto & hash = part.getTTLHashes().rows; !hash.empty())
+        record.ttl_hash = hash;
+    if (const auto & hash = part.getTTLHashes().columns; !hash.empty())
+        record.column_ttl_hash = hash;
+    record.checksum = part.checksums.getTotalChecksumHex();
+    record.created = time(nullptr);
+    record.storage = part.getDataPartStorage().getType() == MergeTreeDataPartStorageType::Packed ? "packed" : "full";
+    fillPartition(part, record);
+    return record;
+}
+
+}
+
+PartRecord describeCopiedPart(IMergeTreeDataPart & part, const IDisk & disk)
+{
+    auto record = describePart(part);
+    if (record.storage != "packed")
+        return record;
+
+    const auto [metadata, index_end] = takeHead(part, disk, /*is_copy=*/ true);
+    record.metadata_end = metadata.size();
+    record.index_end = index_end;
+    record.metadata_hash = sipHash128String(metadata);
+    for (const auto & [name, projection] : part.getProjectionParts())
+    {
+        const auto [projection_metadata, _] = takeHead(*projection, disk, /*is_copy=*/ true);
+        record.projections.push_back({name, projection_metadata.size(), sipHash128String(projection_metadata)});
+    }
+    return record;
 }
 
 SharedMergeTreePartDirectories::SharedMergeTreePartDirectories(String table_directory_, String key_prefix_)
@@ -401,24 +439,12 @@ void SharedMergeTreePartAttempt::copySharedObjects(IMergeTreeDataPart & part)
 PartRecord SharedMergeTreePartAttempt::makeRecord(
     IMergeTreeDataPart & part, const PartRecord * source, Int32 min_metadata_version, bool is_copy)
 {
-    const bool is_packed = part.getDataPartStorage().getType() == MergeTreeDataPartStorageType::Packed;
-
-    PartRecord record;
+    auto record = describePart(part);
     record.uid = id_string;
-    record.name = part.name;
-    record.rows = part.rows_count;
-    record.bytes = part.getBytesOnDisk();
-    record.uncompressed_bytes = part.getBytesUncompressedOnDisk();
     /// A copy has the file of its source, and that can be older than what the record of the source says.
-    record.metadata_version = std::max({part.getMetadataVersion(), source ? source->metadata_version : 0, min_metadata_version});
+    record.metadata_version = std::max({record.metadata_version, source ? source->metadata_version : 0, min_metadata_version});
     part.setMetadataVersion(record.metadata_version);
-    if (const auto & hash = part.getTTLHashes().rows; !hash.empty())
-        record.ttl_hash = hash;
-    if (const auto & hash = part.getTTLHashes().columns; !hash.empty())
-        record.column_ttl_hash = hash;
-    record.checksum = part.checksums.getTotalChecksumHex();
-    record.created = time(nullptr);
-    record.storage = is_packed ? "packed" : "full";
+    const bool is_packed = record.storage == "packed";
     if (is_packed)
     {
         /// The archives of a part are written or copied as a whole. This server has not seen the beginning of a copied one.
@@ -452,7 +478,6 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(
             record.projections.push_back({name, metadata.size(), sipHash128String(metadata)});
         }
     }
-    fillPartition(part, record);
 
     Manifest manifest;
     manifest.uid = id_string;
@@ -584,6 +609,7 @@ PartRecord SharedMergeTreePartAttempt::makeAttached(const PartRecord & source, c
 {
     auto record = makeClone(source);
     record.name = name;
+    record.unconfirmed.reset();
 
     WriteBufferFromOwnString invalidated;
     IMergeTreeDataPart::writeInvalidatedSystemColumns(invalidated, IMergeTreeDataPart::getSystemColumnsToInvalidate(

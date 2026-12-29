@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/RecoveredTree.h>
 
+#include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/PartRecord.h>
 #include <Storages/SharedMergeTree/RecordValidation.h>
@@ -17,7 +18,8 @@ namespace DB::ErrorCodes
 namespace DB::SharedMergeTree
 {
 
-FoldedState makeRecoveredState(FoldedState && lost, const Recovering & reservation, const RecoveryWriter & writer)
+FoldedState makeRecoveredState(
+    FoldedState && lost, const Recovering & reservation, const RecoveryWriter & writer, VectorWithMemoryTracking<PartRecord> && unconfirmed)
 {
     if (lost.state.incarnation != reservation.source || lost.state.segments)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected the complete state of the table {}", reservation.source);
@@ -45,6 +47,19 @@ FoldedState makeRecoveredState(FoldedState && lost, const Recovering & reservati
             part.uid = record.uid;
         }
     }
+
+    for (auto & record : unconfirmed)
+    {
+        auto info = RecordIO::parsePartName(record.name);
+        auto partition = std::ranges::find(state.partitions, info.getPartitionId(), &TableState::Partition::id);
+        if (partition == state.partitions.end())
+            partition = state.partitions.insert(partition, {info.getPartitionId(), -1});
+        info.min_block = info.max_block = ++partition->last_block;
+        record.name = info.getPartNameV1();
+        state.detached.push_back({record.name, record.uid, TableState::no_segment});
+        result.records.push_back(std::move(record));
+    }
+    std::ranges::sort(state.partitions, {}, &TableState::Partition::id);
 
     state.incarnation = reservation.incarnation;
     state.generation = 1;

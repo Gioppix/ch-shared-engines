@@ -942,6 +942,8 @@ class Audit:
                 part = read_retired(data) if kind == "retired" else read_part(lines(data))
                 require(name == (part.name if kind == "parts" else part.uid), f"misnamed record {path}")
                 self.register(inc, kind, part)
+                if kind != "retired" and "unconfirmed" in part.metadata:
+                    require(kind == "detached" and inc in self.predecessors, f"unconfirmed part {path}")
                 if kind == "detached":
                     require(part.uid[33] == "c", f"invalid detached uid {part.uid}")
                     require(not part.info.patch, f"detached patch {part.uid}")
@@ -1231,7 +1233,15 @@ class Audit:
             own = {uid: (inc, part.count, part.size)} if part.count else {}
             expected.append(describe(kind, part, part.deps | own))
         found = []
+        newest = defaultdict(lambda: -1)
+        for _, part in lost.values():
+            newest[part.info.partition] = max(newest[part.info.partition], part.info.last)
         for uid, (kind, part) in clones.items():
+            if "unconfirmed" in part.metadata and part.count:
+                # The copy of an insert that the chain does not have.
+                if kind != "detached" or part.info.first <= newest[part.info.partition]:
+                    self.errors.append(f"unconfirmed {part.name} is in {kind} of the first state of {successor}, but {inc} had newer parts")
+                continue
             if uid[33] != "c" or part.count:
                 self.errors.append(f"{uid} in the first state of {successor} is no clone")
             found.append(describe(kind, part, part.deps))
@@ -1360,7 +1370,7 @@ class Audit:
         highest = {partition: number(block) for partition, block in state["partition"]}
         for kind, part in parts.values():
             info = part.info
-            if kind == "parts" and not info.patch and highest.get(info.partition, -1) < info.last:
+            if (kind == "parts" or "unconfirmed" in part.metadata) and not info.patch and highest.get(info.partition, -1) < info.last:
                 self.errors.append(f"{name} of {inc} has no block number for {part.name}")
         return state, parts
 

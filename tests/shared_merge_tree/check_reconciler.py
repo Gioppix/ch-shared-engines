@@ -2924,6 +2924,55 @@ class AuditTest(unittest.TestCase):
         with patch.dict(self.nodes, {f"/root/refs/{UID}/{clone}": f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"}):
             self.assertIn("reference mismatch", self.audit_recovered()[1])
 
+    def test_unconfirmed_parts(self):
+        """An insert was newer than the state of the lost table."""
+        _, first = self.recover()
+        uid, copy = f"{WRITER}-c1", f"00/{NEXT}/{WRITER}/c1/0"
+        self.objects |= {copy: self.objects[BLOB], BLOB.replace("/i0/", "/i1/"): self.objects[BLOB]}
+        size = len(self.objects[BLOB])
+        part = self.nodes["/t/parts/p_1_1_1"].split("dep: ")[0].replace(f"{WRITER}-c0", uid).replace("p_1_1_1", "p_3_3_0")
+        part = part.replace("own blobs: 0", "own blobs: 1").replace("own bytes: 0", f"own bytes: {size}").replace(BLOB, copy)
+        part += "unconfirmed: open\t5\n"
+        self.nodes[f"/t/detached/{uid}"] = part
+        self.nodes["/t/block_numbers/p"] = self.nodes["/t/block_numbers/p"].replace("base: 3", "base: 4")
+        segment = first.replace("first-", "segment-") + "-0"
+
+        def add(text, name="p_3_3_0", kind="detached"):
+            row = f"part: {name}\t{uid}\t0\n" if kind == "part" else f"detached: {uid}\t{name}\t0\n"
+            return {
+                segment: self.objects[segment].replace(b"\nend\n", f"\npart: {uid}\n{text}\nend\n".encode()),
+                first: self.objects[first].replace(b"partition: p\t2", b"partition: p\t3").replace(b"token: ", row.encode() + b"token: "),
+            }
+
+        with patch.dict(self.objects, add(part)):
+            self.assertEqual(self.audit_recovered(), (0, ""))
+            with patch.dict(self.objects):
+                del self.objects[copy]
+                self.assertIn(f"missing blob {NEXT}/{uid} index=0, found 0/1", self.audit_recovered()[1])
+            with patch.dict(self.nodes):
+                self.nodes["/t/parts/p_3_3_0"] = self.nodes.pop(f"/t/detached/{uid}")
+                with self.assertRaisesRegex(ValueError, "unconfirmed part /t/parts/p_3_3_0"):
+                    self.audit_recovered()
+        old = part.replace("p_3_3_0", "p_1_1_0")
+        with patch.dict(self.objects, add(old, "p_1_1_0")), patch.dict(self.nodes, {f"/t/detached/{uid}": old}):
+            self.assertIn(f"unconfirmed p_1_1_0 is in detached of the first state of {NEXT}", self.audit_recovered()[1])
+        # Without the key, it is a part that the lost table did not have.
+        plain = part.replace("unconfirmed: open\t5\n", "")
+        with patch.dict(self.objects, add(plain)), patch.dict(self.nodes, {f"/t/detached/{uid}": plain}):
+            self.assertIn(f"p_3_3_0 is in detached of the first state of {NEXT}, but {INC} did not have it", self.audit_recovered()[1])
+
+        for before, after in (
+            ("unconfirmed: open", "unconfirmed: perhaps"),
+            ("p_3_3_0", "p_3_4_0"),
+            ("p_3_3_0", "p_3_3_1"),
+            ("-c1\n", "-m1\n"),
+            ("unconfirmed: ", f"dep: {UID}\t{INC}\t1\t4\nunconfirmed: "),
+        ):
+            changed = part.replace(before, after)
+            self.assertNotEqual(changed, part)
+            with self.subTest(after=after), self.assertRaises(ValueError):
+                read_part(lines(encode(changed)))
+
     def test_recovery_bases(self):
         texts = self.write_deltas()
         directory = f"recovery/{INC}/"

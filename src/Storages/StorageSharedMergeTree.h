@@ -35,6 +35,13 @@ namespace DB
 {
 
 class SharedMergeTreeRecovery;
+namespace SharedMergeTree
+{
+struct DataLocation;
+struct Recovering;
+struct TableState;
+struct UncertainInsert;
+}
 
 class DiskObjectStorage;
 class IBackup;
@@ -410,6 +417,14 @@ private:
     /// checksums of their own, so nothing may parse them before that.
     PackedFilesHeadPtr readMetadata(const SharedMergeTree::PartRecord & record, const std::string & path, size_t size, const String & hash) const;
     SharedMergeTree::Manifest readManifest(const SharedMergeTree::PartRecord & record) const;
+    /// See `SharedMergeTreeRestore::Callbacks`.
+    VectorWithMemoryTracking<SharedMergeTree::PartRecord> copyUncertainInserts(
+        const SharedMergeTree::TableState & lost, const SharedMergeTree::Recovering & reservation, const String & epoch,
+        const CheckCancelled & check_cancelled);
+    /// Returns nothing if there is nothing to offer, and says why in the log. The name in the record has no block number yet.
+    std::optional<SharedMergeTree::PartRecord> copyUncertainInsert(
+        const SharedMergeTree::DataLocation & source, const SharedMergeTree::UncertainInsert & insert, const SharedMergeTree::DataLocation & target,
+        const String & uid, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens);
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
     static void forgetPart(MutableDataPartPtr part);
     /// The same for all parts that were removed from the table and are not used any more. The setting `old_parts_lifetime` has no
@@ -607,6 +622,8 @@ private:
     /// The detached parts that a statement names, in the order of their blocks. Throws if one is named that does not exist.
     using DetachedRecords = VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>>;
     DetachedRecords selectDetachedParts(const ASTPtr & partition, bool part, bool part_like, const ContextPtr & query_context) const;
+    /// Removes the unconfirmed ones from the parts to attach. Throws if they were named, or if there are no others.
+    void checkUnconfirmedParts(DetachedRecords & records, bool is_part) const;
     DetachedPartsInfo getDetachedParts() const override;
     void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr query_context) override;
     PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;

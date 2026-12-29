@@ -289,8 +289,18 @@ template <> struct Codec<PartRecord>
         io.optionalRow("manifest", r.manifest, [](auto & row, auto & location) { row(location.key, location.size); });
         io.field("own bytes", r.own_bytes);
         io.each("dep", r.deps, [](auto & row, auto & dep) { dependency(row, dep); });
+        io.optionalRow("unconfirmed", r.unconfirmed, [](auto & row, auto & value) { row(value.epoch, value.written); });
 
         checkRemovedPart(r);
+        if (r.unconfirmed)
+        {
+            const auto info = parsePartName(r.name);
+            require(r.unconfirmed->epoch == "open" || r.unconfirmed->epoch == "closed", "unconfirmed");
+            require(AttemptID::parse(r.uid).kind == 'c' && !info.isPatch() && info.min_block == info.max_block && !info.level && !info.mutation,
+                "unconfirmed part");
+            /// The recovery that has found it has copied its objects. Later ones refer to the copy.
+            require(r.own_blobs ? r.deps.empty() : r.deps.size() == 1, "objects of an unconfirmed part");
+        }
         require(r.partition || r.minmax.empty(), "partition");
         UnorderedSetWithMemoryTracking<std::string_view> minmax_paths;
         for (const auto & file : r.minmax)

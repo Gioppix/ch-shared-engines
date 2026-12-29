@@ -11,6 +11,8 @@
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 
+#include <algorithm>
+
 
 namespace DB
 {
@@ -163,8 +165,10 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
 
         /// This is the only step that decides.
         check_end(source_objects.writeOnce(incarnation_end_name, own_end));
-        LOG_INFO(log, "The table {} is the successor of {}, with {} parts and {} detached parts",
-            record.incarnation, record.source, first->folded.state.parts.size(), first->folded.state.detached.size());
+        LOG_INFO(log, "The table {} is the successor of {}, with {} parts and {} detached parts. {} of the detached ones are from inserts that "
+            "nobody knows to be confirmed, see the reason in `system.detached_parts`",
+            record.incarnation, record.source, first->folded.state.parts.size(), first->folded.state.detached.size(),
+            std::ranges::count_if(first->folded.records, [](const auto & part) { return part.unconfirmed.has_value(); }));
         callbacks.check_cancelled();
     }
     table.publishRecoveredTable(keeper, *reservation);
@@ -327,9 +331,12 @@ std::optional<FirstState> SharedMergeTreeRestore::fixState(
                 "The table {} uses objects of the table {}, which was dropped under the root {} and is not cleaned up yet. "
                 "To recover such a table is not supported yet", record.source, dropped.front(), record.root));
 
+        auto unconfirmed = callbacks.copy_uncertain_inserts(lost.state, record, *epoch);
+        callbacks.check_cancelled();
+
         const RecoveryWriter writer{
             .epoch = *epoch, .author = table.newEpoch(keeper), .created = created, .replica = target.replica};
-        const auto name = writeFirstState(objects, makeRecoveredState(std::move(lost), record, writer));
+        const auto name = writeFirstState(objects, makeRecoveredState(std::move(lost), record, writer, std::move(unconfirmed)));
         callbacks.check_cancelled();
         objects.writeOnce(getGenerationStartName(first_generation), GenerationStart{.first = name.toString(), .extensions = {}});
 

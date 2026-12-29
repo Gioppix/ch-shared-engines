@@ -138,7 +138,7 @@ protected:
         auto reservation = read(path).value();
         auto epoch = table->registerRecoveryEpoch(*zk, reservation, 7).value();
         const RecoveryWriter writer{.epoch = epoch, .author = String(32, 'e'), .created = 1234, .replica = "r9"};
-        const auto state = makeRecoveredState(lost(parts), reservation.record, writer);
+        const auto state = makeRecoveredState(lost(parts), reservation.record, writer, {});
         const StateName first{.is_first = true, .generation = 1, .position = 0, .id = String(32, 'd')};
         auto tree = makeRecoveredTree(reservation.record, path, first, state);
         return {std::move(table), std::move(reservation), std::move(epoch), std::move(tree)};
@@ -778,6 +778,7 @@ protected:
              .get_recovery_objects = [this](const String & incarnation) { return objects(incarnation); },
              .get_recovery_index = [this](const String &) { return index(); },
              .get_root_objects = [this](const String & root_id) { return getDirectory("recovery_cross/" + root_id); },
+             .copy_uncertain_inserts = [](const auto &, const auto &, const auto &) { return VectorWithMemoryTracking<PartRecord>{}; },
              .check_cancelled = at_each_step},
             getLogger("SharedMergeTreeRestoreStatementTest")).run({});
     }

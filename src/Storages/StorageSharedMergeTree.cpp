@@ -47,6 +47,7 @@
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
+#include <Storages/SharedMergeTree/UncertainInserts.h>
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -63,6 +64,7 @@
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
+#include <Common/threadPoolCallbackRunner.h>
 #include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
 
@@ -80,6 +82,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int ABORTED;
+    extern const int AZURE_BLOB_STORAGE_ERROR;
     extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
     extern const int FAULT_INJECTED;
@@ -89,6 +92,7 @@ namespace ErrorCodes
     extern const int METADATA_MISMATCH;
     extern const int NOT_IMPLEMENTED;
     extern const int NO_SUCH_DATA_PART;
+    extern const int S3_ERROR;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TABLE_WAS_NOT_DROPPED;
@@ -669,6 +673,10 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
              .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
              .get_recovery_index = [this](const auto & path) { return getRecoveryIndex(path); },
              .get_root_objects = [this](const auto & root_id) { return getRootObjects(root_id); },
+             .copy_uncertain_inserts = [&](const auto & lost, const auto & reservation, const auto & epoch)
+             {
+                 return copyUncertainInserts(lost, reservation, epoch, check_cancelled);
+             },
              .check_cancelled = check_cancelled},
             log.load());
         restore.run(retries_info);
@@ -1339,6 +1347,125 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
     writePartLog(PartLogElement::DOWNLOAD_PART, {}, watch.elapsed(), record.name, part, /*source_parts=*/ {}, /*merge_entry=*/ nullptr,
         std::make_shared<ProfileEvents::Counters::Snapshot>(counters.getPartiallyAtomicSnapshot()), /*mutation_ids=*/ {}, /*projections_duration_ms=*/ {});
     return part;
+}
+
+VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInserts(
+    const TableState & lost, const Recovering & reservation, const String & epoch, const CheckCancelled & check_cancelled)
+{
+    const auto storage = overlay_disk->getObjectStorage();
+    const DataLocation source{storage, getObjectPath(""), reservation.source, reservation.shards};
+    const DataLocation target{storage, getObjectPath(""), reservation.incarnation, reservation.shards};
+    const auto inserts = findUncertainInserts(source, lost, check_cancelled);
+
+    UnorderedSetWithMemoryTracking<std::string_view> known_tokens;
+    for (const auto & token : lost.tokens)
+        known_tokens.insert(token.hash);
+
+    /// The first numbers belong to the parts of the state.
+    const UInt64 first_counter = lost.parts.size() + lost.detached.size();
+    VectorWithMemoryTracking<std::optional<PartRecord>> records(inserts.size());
+    ThreadPoolCallbackRunnerLocal<void> runner(getIOThreadPool().get(), ThreadName::REMOTE_FS_READ_THREAD_POOL);
+    for (size_t i = 0; i < inserts.size(); ++i)
+        runner.enqueueAndKeepTrack([&, i]
+        {
+            check_cancelled();
+            const auto uid = AttemptID{epoch, 'c', first_counter + i}.toString();
+            records[i] = copyUncertainInsert(source, inserts[i], target, uid, known_tokens);
+        });
+    runner.waitForAllToFinishAndRethrowFirstError();
+
+    VectorWithMemoryTracking<PartRecord> result;
+    for (auto & record : records)
+        if (record)
+            result.push_back(std::move(*record));
+    LOG_INFO(log, "The table {} has {} inserts that are newer than its last state. Offering {} of them as detached parts",
+        reservation.source, inserts.size(), result.size());
+    return result;
+}
+
+std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
+    const DataLocation & source, const UncertainInsert & insert, const DataLocation & target, const String & uid,
+    const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens)
+{
+    const auto copied = SharedMergeTree::copyUncertainInsert(source, insert, target, uid, log.load());
+    if (!copied)
+        return {};
+
+    const auto directory_name = "unconfirmed_" + uid;
+    const auto directory = std::filesystem::path(relative_data_path) / directory_name;
+    VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> files;
+    for (const auto & blob : copied->manifest.blobs)
+        files.push_back({blob.path, {StoredObject(getObjectPath(blob.key), directory / blob.path, blob.size)}, {}});
+    for (const auto & small_file : copied->manifest.files)
+        files.push_back({small_file.path, {}, small_file.data});
+
+    MutableDataPartPtr part;
+    SCOPE_EXIT_MEMORY_SAFE({
+        part.reset();
+        overlay_disk->removeRecursive(directory);
+    });
+    mountDirectory(*overlay_disk, directory, std::move(files));
+    try
+    {
+        const auto volume = std::make_shared<SingleDiskVolume>("volume_" + directory_name, overlay_disk, 0);
+        part = getDataPartBuilder("all_0_0_0", volume, directory_name, getReadSettings(), PartDirIntent::OpenExisting)
+            .withPartInfo(MergeTreePartInfo("all", 0, 0, 0))
+            .withPartFormatFromDisk()
+            .build();
+        /// Only the part itself tells its partition. The first state of the new table gives it a block number.
+        part->partition.load(*part);
+        part->info.setPartitionId(part->partition.getID(part->getMetadataSnapshot()->getPartitionKey().sample_block));
+        part->setName(part->getNewName(part->info));
+        part->loadColumnsChecksumsIndexes(require_part_metadata, /*check_consistency=*/ true);
+        /// They are only logged there.
+        for (const auto & [name, projection] : part->getProjectionParts())
+            if (projection->is_broken)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "The projection {} is broken: {}", name, projection->getBrokenReason());
+
+        String text;
+        readStringUntilEOF(text, *part->getDataPartStorage().readFile(InsertTokens::file_name, getReadSettings(), std::nullopt));
+        const auto tokens = parseRecord<InsertTokens>(text).tokens;
+        if (!tokens.empty() && std::ranges::all_of(tokens, [&](const auto & token) { return known_tokens.contains(token); }))
+        {
+            LOG_INFO(log, "Leaving out the insert {}, because the table has its rows already: all of its {} deduplication tokens are known",
+                insert.uid, tokens.size());
+            return {};
+        }
+
+        auto record = describeCopiedPart(*part, *overlay_disk);
+        record.uid = uid;
+        record.own_blobs = copied->own_blobs;
+        record.own_bytes = copied->own_bytes;
+        record.unconfirmed = {.epoch = insert.is_epoch_closed ? "closed" : "open", .written = insert.written};
+        if (record.storage == "packed")
+        {
+            record.blobs = copied->manifest.blobs;
+            record.checkOwnKeys(target.incarnation, target.shards);
+        }
+        else
+        {
+            const auto key = target.getPath(uid, copied->own_blobs - 1).substr(target.key_prefix.size());
+            record.manifest = {key, copied->manifest_text.size()};
+            record.metadata_hash = sipHash128String(copied->manifest_text);
+            record.checkManifest(copied->manifest);
+            record.checkOwnKeys(target.incarnation, target.shards, &copied->manifest);
+        }
+        LOG_INFO(log, "The insert {} with {} rows has become the detached part {}", insert.uid, record.rows, uid);
+        return record;
+    }
+    catch (...)
+    {
+        /// An error of the server or of the object storage says nothing about the part, and the statement can be repeated.
+        const auto code = getCurrentExceptionCode();
+        const auto exception = std::current_exception();
+        if (isRetryableException(exception) || isQueryCancellation(exception) || code == ErrorCodes::S3_ERROR
+            || code == ErrorCodes::AZURE_BLOB_STORAGE_ERROR || code == ErrorCodes::LOGICAL_ERROR)
+            throw;
+        /// The table can be used without it, and nothing deletes its objects.
+        LOG_WARNING(log, "Leaving out the insert {}, although it has finished: its objects are not a part that can be opened: {}",
+            insert.uid, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+        return {};
+    }
 }
 
 void StorageSharedMergeTree::forgetPart(MutableDataPartPtr part)
