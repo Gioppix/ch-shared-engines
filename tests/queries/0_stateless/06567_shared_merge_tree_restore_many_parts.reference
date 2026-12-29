@@ -1,0 +1,11 @@
+BACKUP_CREATED
+-- the query is killed between the two commits
+1000 of them are there
+run TRUNCATE TABLE before the RESTORE is repeated
+(QUERY_WAS_CANCELLED)
+1000	1000
+1
+-- it is repeated
+RESTORED
+1001	1001
+3

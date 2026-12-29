@@ -11,12 +11,12 @@ from helpers.cluster import ClickHouseCluster
 # each dropped table, one object for each part that was written, nothing else. The audit after each test compares these numbers.
 # The last test deletes the objects of the parts, except the one of its last table.
 RETAINED = {
-    "test_backup_of_replicas_at_different_positions": (1, 5),
-    "test_replicated_database": (2, 8),
-    "test_drop_replica_of_a_database": (7, 17),
-    "test_deletion_is_switched_off": (8, 19),
-    "test_sweep_deletes_only_what_nobody_can_own": (9, 21),
-    "test_objects_of_dropped_tables_are_deleted": (11, 12),
+    "test_backup_of_replicas_at_different_positions": (2, 8),
+    "test_replicated_database": (3, 11),
+    "test_drop_replica_of_a_database": (8, 20),
+    "test_deletion_is_switched_off": (9, 22),
+    "test_sweep_deletes_only_what_nobody_can_own": (10, 24),
+    "test_objects_of_dropped_tables_are_deleted": (12, 13),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -90,13 +90,11 @@ def test_server_dies_before_the_commit_of_its_merge():
 def test_backup_of_replicas_at_different_positions():
     """Both replicas take part in the BACKUP, but one of them has applied less of the log. The backup has the parts of one position:
     the sources of a merge together with its result would be the same rows twice."""
-    # The default form of a path, which the audit expects of a dropped table.
-    path = "/clickhouse/tables/0d9c4b7e-6a15-4f3c-8b2d-1e7f5a9c3b20/s1"
-    for node in (node1, node2):
-        node.query(
-            f"CREATE TABLE b (k UInt64) ENGINE = SharedMergeTree('{path}', '{{replica}}') "
-            "ORDER BY k SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
-        )
+    # The restored table has another UUID, and so another path.
+    node1.query(
+        "CREATE TABLE b ON CLUSTER both (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') "
+        "ORDER BY k SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    )
     for k in (1, 2):
         node1.query(f"INSERT INTO b VALUES ({k})")
     node2.query("SYSTEM SYNC REPLICA b")
@@ -129,6 +127,15 @@ def test_backup_of_replicas_at_different_positions():
     node1.query(f"RESTORE TABLE b AS restored FROM {backup} SETTINGS allow_different_table_def = 1")
     assert node1.query("SELECT count(), sum(k), uniqExact(_part) FROM restored") == "3\t6\t2\n"
     node1.query("DROP TABLE restored SYNC")
+
+    # As after an accident: the table is gone on all replicas. One of them restores the data, the other one gets it from the log.
+    for node in (node1, node2):
+        node.query("DROP TABLE b SYNC")
+    assert "RESTORED" in node1.query(f"RESTORE TABLE b ON CLUSTER both FROM {backup}")
+    for node in (node1, node2):
+        node.query("SYSTEM SYNC REPLICA b")
+        assert node.query("SELECT count(), sum(k), uniqExact(_part) FROM b") == "3\t6\t2\n"
+    assert sum(node.contains_in_log("Restored 2 parts from the backup") for node in (node1, node2)) == 1
 
     # The audit knows only the objects of the tables.
     for item in list(cluster.minio_client.list_objects(cluster.minio_bucket, "backups/", recursive=True)):
@@ -474,7 +481,7 @@ def test_objects_of_dropped_tables_are_deleted():
     def wait_for_deletion(node, expected):
         """Until only these dropped tables have objects of parts."""
         incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
-        assert len(incarnations) == 10
+        assert len(incarnations) == 11
         end = time.monotonic() + timeout
         while True:
             objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
