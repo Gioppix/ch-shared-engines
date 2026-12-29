@@ -9,10 +9,10 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
-#include <future>
-#include <vector>
-#include <thread>
 #include <atomic>
+#include <future>
+#include <thread>
+#include <vector>
 #include <base/scope_guard.h>
 #include <gtest/gtest.h>
 
