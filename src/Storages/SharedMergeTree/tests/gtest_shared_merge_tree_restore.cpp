@@ -1061,6 +1061,35 @@ TEST_F(SharedMergeTreeRestoreStatementTest, KeeperGoesBackToTheAttempt)
     EXPECT_TRUE(zk->exists("/t/jobs/all"));
 }
 
+/// A worker has stopped after the decision. The next one finds this attempt, but before it reads the first state, yet another one publishes the
+/// table, and a base replaces the first state.
+TEST_F(SharedMergeTreeRestoreStatementTest, PublishedMeanwhile)
+{
+    const auto remove_first_state = [&]
+    {
+        const auto incarnation = SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/smt").table->getMarker().incarnation;
+        size_t removed = 0;
+        for (const auto & file : std::filesystem::directory_iterator(directory->path() + "/recovery/" + incarnation))
+            if (file.path().filename().string().starts_with("first-"))
+                removed += std::filesystem::remove(file.path());
+        EXPECT_EQ(removed, 1);
+    };
+    forEachMoment([&](const AtMoment & at_moment)
+    {
+        loseTable();
+        EXPECT_THROW(run(zk, [&] { if (objects(source).tryRead<IncarnationEnd>("end")) throw Stopped{}; }), Stopped);
+        run(zk, [&]
+        {
+            at_moment([&]
+            {
+                run(zk);
+                remove_first_state();
+            });
+        });
+        EXPECT_EQ(SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/smt").state, OpenState::Table);
+    });
+}
+
 TEST_F(SharedMergeTreeRestoreStatementTest, Forced)
 {
     getDirectory("recovery_cross/" + lost_root_id).touch("alive");

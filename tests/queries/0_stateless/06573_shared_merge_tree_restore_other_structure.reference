@@ -15,4 +15,6 @@ Then repeat this ALTER
 [('p','UInt8'),('k','UInt64')]
 -- whoever writes a CREATE wants what it says
 (INCOMPATIBLE_COLUMNS)
+-- the table was dropped, not lost, after this replica had lost its name
+was dropped, so there is nothing to restore
 3	3	1

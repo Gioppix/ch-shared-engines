@@ -135,9 +135,16 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
         const TableObject own{record.incarnation, target.table_path, record.root, record.root_id, record.shards, 0, {}};
         first = readFirstState(callbacks.get_recovery_objects(record.incarnation), own, first_generation, callbacks.check_cancelled);
         if (!first)
+        {
+            /// Another worker has published the table since this one has looked, and a base has replaced the first state.
+            const auto present = SharedMergeTreeKeeper::readReservation(keeper, target.table_path, target.root);
+            if (!present || present->czxid != reservation->czxid)
+                return false;
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-                "The table {} was already recovered as {} and has changed since, but Keeper has gone back to the middle of that recovery",
-                record.source, record.incarnation);
+                "The table {} was already recovered as {} and has changed since, but Keeper has gone back to the middle of that recovery. "
+                "Remove all nodes at {} from Keeper and repeat the statement, then it recovers {}",
+                record.source, record.incarnation, target.table_path, record.incarnation);
+        }
     }
     else
     {
