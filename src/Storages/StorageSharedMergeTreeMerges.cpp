@@ -432,7 +432,6 @@ void StorageSharedMergeTree::onApplied(const LogEntry & entry) noexcept
 void StorageSharedMergeTree::onJoined(const SharedMergeTreeSession::JoinedPtr & joined) noexcept
 {
     stopMerges([&](const auto & merge) { return !merge.isOf(*joined); });
-    mutations_task->schedule();
 }
 
 ActionLock StorageSharedMergeTree::getActionLock(StorageActionBlockType action_type)
