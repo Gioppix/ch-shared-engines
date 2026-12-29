@@ -754,10 +754,15 @@ void SharedMergeTreePartsUpdater::applyLog()
             }
             oldest_unapplied_time = 0;
 
-            if (read->entries.size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))
+            if (read->entries.size() < max_entries)
             {
+                /// The end of the log, so everything that was there when this run began is applied.
                 if (!std::exchange(has_reached_head, true))
                     storage.session->onLogApplied();
+                /// Under steady inserts there is always a newer entry by now. The next run applies it. Otherwise a run would never end, and
+                /// until then nobody else gets the lock, nobody who waits for the head gets an answer, and no position is written.
+                if (!isWatchingNextEntry() && watchNextEntry(*current))
+                    task->schedule();
                 break;
             }
             max_entries = getNextReadSize(max_entries, *read);
