@@ -2909,6 +2909,17 @@ class AuditTest(unittest.TestCase):
             self.put_delta(UID, {2: text})
             self.assertIn(f"p_2_2_0 was in parts of {INC}, but the first state of {NEXT} does not have it", self.audit_recovered()[1])
 
+        # The token of an insert whose rows the lost table had deleted, and the one of a part that is in the first state.
+        token = f"name: p_0_0_0\nuid: {EPOCH}-i7\nblock: 0\n"
+        with patch.dict(self.nodes, {"/t/deduplication_hashes/p_8": token}):
+            tokens = {"/t/deduplication_hashes/p_7": 0, "/t/deduplication_hashes/p_8": 0}
+            known = self.objects[first].replace(b"epoch: ", f"token: p_8\tp_0_0_0\t{EPOCH}-i7\t0\nepoch: ".encode(), 1)
+            with patch.dict(self.objects, {first: known}):
+                self.assertEqual(self.audit(creation_ids=tokens), (0, ""))
+        nodes = {path: data for path, data in self.nodes.items() if path != "/t/parts/p_1_1_1"}
+        with patch.dict(self.nodes, nodes, clear=True):
+            self.assertIn("no part or void for token blocks [1] in /t/p", self.audit_recovered()[1])
+
         # Only the nodes of the table were lost, so its root still has a reference of it.
         with patch.dict(self.nodes, {f"/root/refs/{UID}/{EPOCH}-c9": f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"}):
             self.assertEqual(self.audit_recovered(), (0, ""))
