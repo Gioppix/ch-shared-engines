@@ -48,6 +48,17 @@ function start_merge()
     timeout 120 $CLICKHOUSE_CLIENT --query_id "$CLICKHOUSE_DATABASE-$1" -q "OPTIMIZE TABLE r1 PARTITION $1 SETTINGS optimize_throw_if_noop = 1, max_execution_time = ${2:-0}" > "$result" 2>&1 &
 }
 
+# As soon as the job of the lost merge is gone, a merge in the background can be faster.
+function merge_on_r2()
+{
+    for _ in {1..600}; do
+        sql "OPTIMIZE TABLE r2 PARTITION $1" > /dev/null
+        [[ $(sql "SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = 'r2' AND active AND partition_id = '$1'") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: merge of the partition $1"
+}
+
 # A replica looks writable until it has noticed that its session is gone. Only an answer of Keeper proves that it has a new one.
 function wait_until_joined()
 {
@@ -122,7 +133,7 @@ sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
 start_merge 2
 sql "SYSTEM WAIT FAILPOINT smt_merge_pause_before_commit PAUSE"
 reconnect 2
-sql "OPTIMIZE TABLE r2 PARTITION 2 SETTINGS optimize_throw_if_noop = 1"
+merge_on_r2 2
 sql "SYSTEM SYNC REPLICA r1"
 sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
 wait
@@ -140,7 +151,7 @@ sql "KILL QUERY WHERE query_id = '$CLICKHOUSE_DATABASE-3' ASYNC FORMAT Null"
 wait
 grep -o -m1 'UNKNOWN_STATUS_OF_TRANSACTION' "$result" || cat "$result"
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/jobs/3'"
-sql "OPTIMIZE TABLE r2 PARTITION 3 SETTINGS optimize_throw_if_noop = 1"
+merge_on_r2 3
 show 3
 
 echo "-- the request is lost, and the table is detached before the merge knows that. The table still finds it out and deletes the objects"
@@ -157,7 +168,7 @@ sql "SELECT count() FROM system.text_log WHERE event_date >= yesterday() AND eve
     AND position(logger_name, '$CLICKHOUSE_DATABASE.r1') > 0 AND message LIKE 'The commit of the part % has failed, and this is final%'"
 sql "ATTACH TABLE r1"
 wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase()"
-sql "OPTIMIZE TABLE r2 PARTITION 4 SETTINGS optimize_throw_if_noop = 1"
+merge_on_r2 4
 show 4
 
 echo "-- the request is lost, and the query has no time left to find that out"
@@ -167,7 +178,7 @@ start_merge 5 10
 wait
 grep -o -m1 'UNKNOWN_STATUS_OF_TRANSACTION' "$result" || cat "$result"
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/jobs/5'"
-sql "OPTIMIZE TABLE r2 PARTITION 5 SETTINGS optimize_throw_if_noop = 1"
+merge_on_r2 5
 show 5
 
 echo "-- the reply is lost, and then the entry disappears from Keeper. Nobody can say what has happened, so the query does not go on asking"
