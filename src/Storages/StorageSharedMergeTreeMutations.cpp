@@ -14,6 +14,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/ReadColumns.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Common/Exception.h>
 #include <Common/ErrorCodes.h>
@@ -298,7 +299,7 @@ Strings StorageSharedMergeTree::getPartitionsToMutate(
 
 Int64 StorageSharedMergeTree::commitMutation(
     ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, std::optional<Int32> only_version, const WaitForMutations & wait_for_mutations,
-    const ContextPtr & query_context, const CheckCancelled & check_cancelled)
+    SharedMergeTreeDatabaseEntry & database_entry, const ContextPtr & query_context, const CheckCancelled & check_cancelled)
 {
     /// The interpreter has checked the commands against this one.
     const auto checked_metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ false);
@@ -358,7 +359,7 @@ Int64 StorageSharedMergeTree::commitMutation(
         entry.resolved = joined->attempts->getResolved();
 
         FailPointInjection::pauseFailPoint(FailPoints::smt_mutation_pause_before_commit);
-        const auto result = commit->send(entry, updater->pinFloor(), checked_version);
+        const auto result = commit->send(entry, updater->pinFloor(), checked_version, database_entry.getRequests(*joined));
 
         std::optional<Int64> sequence;
         if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
@@ -410,9 +411,6 @@ Int64 StorageSharedMergeTree::commitMutation(
 void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPtr query_context)
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::mutate");
-    if (query_context->getZooKeeperMetadataTransaction())
-        throwNotImplemented("mutations in a Replicated database");
-
     const auto query_status = query_context->getProcessListElementSafe();
     auto check_cancelled = [&]
     {
@@ -430,10 +428,21 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
     /// So every replica, and every retry here, understands the same partitions.
     resolvePartitionIdsOfScopedCommands(mutation.commands, query_context);
 
-    const auto entry = commitMutation(mutation, /*schema=*/ nullptr, /*only_version=*/ {}, /*wait_for_mutations=*/ {}, query_context, check_cancelled);
-    updater->waitForEntry(entry, check_cancelled);
-    waitForRecovery(entry);
-    waitForDoneMutation(mutation.znode_name, query_context->getSettingsRef()[Setting::mutations_sync], check_cancelled);
+    SharedMergeTreeDatabaseEntry database_entry(query_context, hasRecovery());
+    const auto entry = commitMutation(
+        mutation, /*schema=*/ nullptr, /*only_version=*/ {}, /*wait_for_mutations=*/ {}, database_entry, query_context, check_cancelled);
+    try
+    {
+        updater->waitForEntry(entry, check_cancelled);
+        if (finishStatement(database_entry, entry, query_context))
+            waitForDoneMutation(mutation.znode_name, query_context->getSettingsRef()[Setting::mutations_sync], check_cancelled);
+    }
+    catch (Exception & e)
+    {
+        /// With `UPDATE ... SET v = v + 1`, a client that repeats the statement would add 2.
+        e.addMessage("The mutation {} was created nevertheless, see system.mutations", mutation.znode_name);
+        throw;
+    }
 }
 
 void StorageSharedMergeTree::waitForDoneMutation(const String & id, UInt64 mutations_sync, const CheckCancelled & check_cancelled)

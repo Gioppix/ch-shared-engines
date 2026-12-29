@@ -75,7 +75,7 @@ void SharedMergeTreeDroppedTable::finishDrop(zkutil::ZooKeeper & keeper, const s
 {
     /// It proves again what it finds, and stops if the path belongs to another table by now.
     /// With recovery, the caller has seen that the object storage has the whole log and that nobody else needs the records.
-    SharedMergeTreeKeeper({registry.incarnation, root, registry.root_id, registry.shards, {}}, registry, /*has_recovery_=*/ false)
+    SharedMergeTreeKeeper({registry.incarnation, root, registry.root_id, registry.shards, {}, {}}, registry, /*has_recovery_=*/ false)
         .finishDrop(keeper, check_cancelled);
 }
 
