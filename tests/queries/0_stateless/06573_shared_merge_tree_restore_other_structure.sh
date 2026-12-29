@@ -105,5 +105,5 @@ sql "ALTER TABLE first ATTACH PART '$name'" | grep -o -m1 "because an ALTER was 
 sql "INSERT INTO second VALUES (3, 3)"
 sql "ALTER TABLE third ADD COLUMN late UInt8 DEFAULT 1"
 sql "SYSTEM SYNC REPLICA first"
-sql "ALTER TABLE first ATTACH PART '$name'"
+sql "ALTER TABLE first ATTACH PART '$name' SETTINGS allow_attach_unconfirmed_parts = 1"
 sql "SELECT * FROM first ORDER BY k"

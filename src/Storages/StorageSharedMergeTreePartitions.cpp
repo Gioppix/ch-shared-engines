@@ -106,6 +106,7 @@ namespace FailPoints
 
 namespace Setting
 {
+    extern const SettingsBool allow_attach_unconfirmed_parts;
     extern const SettingsBool allow_replace_partition_from_empty_source;
     extern const SettingsMaxThreads max_threads;
     extern const SettingsUInt64 keeper_max_retries;
@@ -434,14 +435,38 @@ public:
     }
 
     /// For an insert from before a recovery that nobody knew to be confirmed: puts its tokens into the entry, so that a client that repeats
-    /// it later does not double its rows. Throws if the table has one of them already, unless the statement has turned deduplication off.
-    SharedMergeTreeKeeper::TokenView addTokens(const SharedMergeTreeSession::Joined & joined, const IMergeTreeDataPart & part, LogEntry & entry) const
+    /// it later does not double its rows. Throws if the table has one of them already, or if nobody has confirmed that the client has not
+    /// repeated it before. A statement that has turned deduplication off does not ask.
+    SharedMergeTreeKeeper::TokenView addTokens(
+        const SharedMergeTreeSession::Joined & joined, const PartRecord & detached, const IMergeTreeDataPart & part, LogEntry & entry) const
     {
+        const bool is_deduplicated = isDeduplicationEnabledForInsert(/*is_async_insert=*/ false, settings);
+        /// The table knows a repeated insert only until its tokens are too old.
+        auto check_confirmed = [&]
+        {
+            if (!is_deduplicated)
+                return;
+            if (detached.unconfirmed->status == "duplicate")
+                throw Exception(ErrorCodes::INSERT_WAS_DEDUPLICATED,
+                    "The table probably has rows of the detached part {} already: when Keeper was lost, it knew all deduplication tokens of this "
+                    "insert. It can also be a second insert of the same data, if that came after `replicated_deduplication_window_seconds`. "
+                    "Compare the rows, and the time in system.detached_parts. Then drop the part, or attach it with SETTINGS "
+                    "deduplicate_insert = 'disable', which can double rows", detached.name);
+            if (!settings[Setting::allow_attach_unconfirmed_parts])
+                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                    "The detached part {} is an insert from before the table was recovered, and nobody knows whether the client has repeated it. "
+                    "The table does not know its deduplication tokens, but it forgets them after a time. Compare the rows. If they are missing, "
+                    "attach the part with SETTINGS allow_attach_unconfirmed_parts = 1", detached.name);
+        };
+
         String text;
         readStringUntilEOF(text, *part.getDataPartStorage().readFile(SharedMergeTree::InsertTokens::file_name, getReadSettings(), std::nullopt));
         const auto hashes = SharedMergeTree::parseRecord<SharedMergeTree::InsertTokens>(text).tokens;
         if (hashes.empty())
+        {
+            check_confirmed();
             return {};
+        }
 
         auto view = joined.table->readTokens(*joined.keeper, joined.epoch, part.info.getPartitionId(), hashes, /*uid=*/ {});
         if (!view.epoch_open)
@@ -458,11 +483,12 @@ public:
             else
                 entry.tokens.push_back(token.hash);
         }
-        if (known && isDeduplicationEnabledForInsert(/*is_async_insert=*/ false, settings))
+        if (known && is_deduplicated)
             throw Exception(ErrorCodes::INSERT_WAS_DEDUPLICATED,
                 "The table has rows of the detached part {} already, because it knows {} of its {} deduplication tokens. Probably the client "
                 "has repeated the insert. Drop the part, or attach it with SETTINGS deduplicate_insert = 'disable', which can double rows",
-                entry.removed.front().name, known, view.tokens.size());
+                detached.name, known, view.tokens.size());
+        check_confirmed();
         return view;
     }
 
@@ -1040,7 +1066,7 @@ bool StorageSharedMergeTree::tryAttachPart(
     if (detached.unconfirmed)
     {
         checkHasColumnsOfPart(part, *metadata_snapshot);
-        tokens = statement.addTokens(*joined, *part, entry);
+        tokens = statement.addTokens(*joined, detached, *part, entry);
     }
     FailPointInjection::pauseFailPoint(FailPoints::smt_attach_pause_before_commit);
     /// Refused if another statement has taken the detached part, if a drop of the partition has taken the block number away, after an
