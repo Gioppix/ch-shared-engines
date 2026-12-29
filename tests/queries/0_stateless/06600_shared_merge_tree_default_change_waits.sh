@@ -64,16 +64,18 @@ for kind in DEFAULT MATERIALIZED ALIAS; do
     sql "ALTER TABLE $table ADD COLUMN later UInt64 DEFAULT 1"
     sql "ALTER TABLE $table COMMENT COLUMN c 'a comment'"
     sql "ALTER TABLE $table MODIFY COLUMN a CODEC(ZSTD)"
+    sql "ALTER TABLE $table MODIFY COLUMN a MODIFY SETTING max_compress_block_size = 65536"
     sql "SYSTEM START MERGES $table"
     sql "ALTER TABLE $table MODIFY COLUMN a UInt64 DEFAULT 7"
     sql "SELECT k, x FROM $table"
 done
 
 echo "-- a type that changes without a mutation"
-create types "ADD COLUMN e Enum8('a' = 1, 'b' = 2), ADD COLUMN t DateTime('UTC')"
+create types "ADD COLUMN e Enum8('a' = 1, 'b' = 2), ADD COLUMN t DateTime('UTC'), ADD COLUMN n Nullable(DateTime('UTC'))"
 sql "ALTER TABLE types DELETE WHERE e = 'a' AND k = 1"
 sql "ALTER TABLE types UPDATE x = toHour(t) + 1 WHERE 1"
-for change in "e Enum8('z' = 0, 'a' = 1, 'b' = 2)" "t DateTime('Asia/Tokyo')" "t UInt32"; do
+for change in "e Enum8('z' = 0, 'a' = 1, 'b' = 2)" "t DateTime('Asia/Tokyo')" "t UInt32" \
+    "n Nullable(DateTime('Asia/Tokyo'))"; do
     get_error "ALTER TABLE types MODIFY COLUMN $change SETTINGS lock_acquire_timeout = 1"
 done
 sql "SYSTEM START MERGES types"

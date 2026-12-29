@@ -105,6 +105,23 @@ Strings getTTLs(const StorageInMemoryMetadata & metadata)
     return result;
 }
 
+/// Whether an `ALTER` of an existing column can change which values a mutation reads from it. Only what is listed here cannot, so that
+/// nothing is forgotten.
+bool canChangeValues(ColumnDescription before, ColumnDescription after)
+{
+    for (auto * column : {&before, &after})
+    {
+        column->comment.clear();
+        column->codec = nullptr;
+        column->subcolumn_codecs = {};
+        column->settings.clear();
+        column->statistics.clear();
+        column->ttl = nullptr;
+    }
+    /// Two types can be equal and have different names, for example with another time zone.
+    return before != after || before.type->getName() != after.type->getName();
+}
+
 /// In an `ALTER` that also changes the structure. The comments of columns are a part of what it commits.
 bool isLocal(const AlterCommand & command)
 {
@@ -396,13 +413,12 @@ void StorageSharedMergeTree::alterSchema(
         {
             /// A part that is older than a column has no values for it, and each job calculates them with the expression of its own time. So a
             /// `DELETE WHERE c = 5` would keep its rows if the default of `c` changed before it ran. This can also happen through another column
-            /// whose expression reads this one, so no mutation is left out.
-            /// The same with a type that changes without a mutation: the default of an `Enum` is its lowest value, and `toHour` depends on the
-            /// time zone. `equals` ignores both, so this compares the names.
+            /// whose expression reads this one, so no mutation is left out. The same with a type that changes without a mutation: the default of
+            /// an `Enum` is its lowest value, and `toHour` depends on the time zone.
             const bool changes_values = std::ranges::any_of(old_metadata->columns, [&](const auto & column)
             {
                 const auto * changed = change.metadata.columns.tryGet(column.name);
-                return changed && (!(column.default_desc == changed->default_desc) || column.type->getName() != changed->type->getName());
+                return changed && canChangeValues(column, *changed);
             });
             /// Again if there is a new mutation.
             auto wait_and_check = [&]
