@@ -131,7 +131,7 @@ def test_each_shard_executes_an_update_once():
 
     update = "ALTER TABLE updates.t UPDATE v = v + 1 WHERE 1"
     # A statement returns when its own shard has executed it.
-    settings = {"distributed_ddl_output_mode": "none"}
+    settings = {"distributed_ddl_task_timeout": 0}
 
     def check(updates):
         for node in (node1, node2):
@@ -203,7 +203,7 @@ def test_shard_cannot_execute_an_alter_yet():
     for node in (node1, node2):
         node.query("INSERT INTO obstacle.t VALUES (1, 0, 'a')")
 
-    settings = {"distributed_ddl_output_mode": "none", "lock_acquire_timeout": 1}
+    settings = {"distributed_ddl_task_timeout": 0, "lock_acquire_timeout": 1}
     columns = "SELECT groupArray(name) FROM system.columns WHERE database = 'obstacle' AND table = 't'"
     stands_still = "The queue of the database stands still at the entry"
 
@@ -242,12 +242,11 @@ def test_shard_cannot_execute_an_alter_yet():
 
 def test_replica_executes_the_create_after_an_alter():
     """The database repeats the `CREATE` on a replica that was down, when the others have altered the table already."""
-    node2.query("SELECT 1")
     path = "/clickhouse/databases/late"
     for node in (node1, node2):
         node.query(f"CREATE DATABASE late ENGINE = Replicated('{path}', 's1', '{{replica}}')")
     node2.stop_clickhouse(kill=True)
-    settings = {"distributed_ddl_output_mode": "none"}
+    settings = {"distributed_ddl_task_timeout": 0}
     node1.query(
         "CREATE TABLE late.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k "
         "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000",
