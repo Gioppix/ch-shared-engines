@@ -125,15 +125,26 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
         return end.has_value();
     };
 
-    /// If the decision was made already, only its answer or the last step got lost.
-    if (!check_end(source_objects.tryRead<IncarnationEnd>(incarnation_end_name)))
+    std::optional<FirstState> first;
+    const bool is_decided = check_end(source_objects.tryRead<IncarnationEnd>(incarnation_end_name));
+    if (is_decided)
+    {
+        /// Usually only the answer or the last step got lost. But Keeper can also have gone back to the middle of the attempt.
+        const TableObject own{record.incarnation, target.table_path, record.root, record.root_id, record.shards, 0, {}};
+        first = readFirstState(callbacks.get_recovery_objects(record.incarnation), own, first_generation, callbacks.check_cancelled);
+        if (!first)
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                "The table {} was already recovered as {} and has changed since, but Keeper has gone back to the middle of that recovery",
+                record.source, record.incarnation);
+    }
+    else
     {
         LOG_INFO(log, "Recovering the table {} at {} as {}", record.source, target.table_path, record.incarnation);
         const auto source = source_objects.tryRead<TableObject>("table");
         if (!source || source->incarnation != record.source || source->table_path != target.table_path || source->shards != record.shards)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The object storage has no matching description of the table {}", record.source);
 
-        const auto generation = closeGeneration(source_objects);
+        const auto generation = closeGeneration(keeper, *source);
         if (!generation)
             giveUp(keeper, *reservation, ErrorCodes::TABLE_IS_READ_ONLY,
                 fmt::format("The table {} has turned its recovery off, so the object storage does not have its state", record.source));
@@ -143,24 +154,32 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
         check_end(source_objects.tryRead<IncarnationEnd>(incarnation_end_name));
         callbacks.check_cancelled();
 
-        const auto first = fixState(keeper, table, *reservation, *source, *generation);
+        first = fixState(keeper, table, *reservation, *source, *generation);
         if (!first)
             return false;
-        callbacks.check_cancelled();
+    }
+    callbacks.check_cancelled();
 
-        const auto tree = makeRecoveredTree(record, target.table_path, first->name, first->folded);
-        switch (table.buildRecoveredTree(keeper, *reservation, tree, callbacks.check_cancelled))
-        {
-            case BuildResult::Complete:
-                break;
-            case BuildResult::NoReservation:
-                return false;
-            case BuildResult::OwnerDropped:
-                giveUp(keeper, *reservation, ErrorCodes::TABLE_IS_READ_ONLY, fmt::format(
-                    "The table {} uses objects of a table that was dropped meanwhile. Repeat the statement", record.source));
-        }
-        callbacks.check_cancelled();
+    const auto tree = makeRecoveredTree(record, target.table_path, first->name, first->folded);
+    switch (table.buildRecoveredTree(keeper, *reservation, tree, callbacks.check_cancelled))
+    {
+        case BuildResult::Complete:
+            break;
+        case BuildResult::NoReservation:
+            return false;
+        case BuildResult::OwnerDropped:
+            /// The lost table has this successor for good, so nobody may give it up.
+            if (is_decided)
+                throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                    "The table {} was recovered as {}, but its nodes are incomplete, and it uses objects of a table that was dropped since",
+                    record.source, record.incarnation);
+            giveUp(keeper, *reservation, ErrorCodes::TABLE_IS_READ_ONLY, fmt::format(
+                "The table {} uses objects of a table that was dropped meanwhile. Repeat the statement", record.source));
+    }
+    callbacks.check_cancelled();
 
+    if (!is_decided)
+    {
         /// This is the only step that decides.
         check_end(source_objects.writeOnce(incarnation_end_name, own_end));
         LOG_INFO(log, "The table {} is the successor of {}, with {} parts and {} detached parts",
@@ -183,7 +202,7 @@ void SharedMergeTreeRestore::reserve(zkutil::ZooKeeper & keeper)
     {
         source = findSource();
         if (!target.is_forced)
-            checkNotInUse(source);
+            checkNotInUse(keeper, source);
     }
     catch (...)
     {
@@ -239,18 +258,24 @@ TableObject SharedMergeTreeRestore::findSource() const
     return std::move(found.front());
 }
 
-void SharedMergeTreeRestore::checkNotInUse(const TableObject & source) const
+void SharedMergeTreeRestore::checkNotInUse(zkutil::ZooKeeper & keeper, const TableObject & source) const
 {
     const auto objects = callbacks.get_recovery_objects(source.incarnation);
     const auto now = objects.getStorageTime();
+    String root_id;
+    const bool is_same_root = keeper.tryGet(target.root + "/id", root_id) && parseRecord<RootID>(root_id).root_id == source.root_id;
+    const auto advice = is_same_root
+        ? fmt::format("This Keeper has the root {} of the table, so only the nodes of the table are gone, and any server with another table of this "
+            "root writes such signs. If nobody uses the table any more, and this Keeper is no copy of another one, use "
+            "`SYSTEM RESTORE REPLICA ... FORCE`", source.root_id)
+        : fmt::format("It seems to be there under another Keeper. Then this server has the wrong Keeper configuration, and a recovery would stop "
+            "the table there. If Keeper was really lost, repeat the statement {} seconds after the last server has stopped, or use "
+            "`SYSTEM RESTORE REPLICA ... FORCE`", seconds_until_not_in_use);
     auto check = [&](const SharedMergeTreeRecoveryObjects::ListedObject & object, const String & what)
     {
         if (now - object.last_modified < seconds_until_not_in_use)
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-                "The table {} seems to be in use under another Keeper: {} was written {} seconds ago. Then this server has the wrong Keeper "
-                "configuration, and a recovery would stop the table there. If Keeper was really lost, repeat the statement {} seconds after "
-                "the last server has stopped, or use `SYSTEM RESTORE REPLICA ... FORCE`",
-                source.incarnation, what, now - object.last_modified, seconds_until_not_in_use);
+                "The table {} seems to be in use: {} was written {} seconds ago. {}", source.incarnation, what, now - object.last_modified, advice);
     };
     for (const auto & object : callbacks.get_root_objects(source.root_id).listWithTimes())
         if (object.name == "alive")
@@ -263,11 +288,16 @@ void SharedMergeTreeRestore::checkNotInUse(const TableObject & source) const
                 check(object, object.name);
 }
 
-std::optional<UInt64> SharedMergeTreeRestore::closeGeneration(const SharedMergeTreeRecoveryObjects & source_objects) const
+std::optional<UInt64> SharedMergeTreeRestore::closeGeneration(zkutil::ZooKeeper & keeper, const TableObject & source) const
 {
+    const auto source_objects = callbacks.get_recovery_objects(source.incarnation);
     while (const auto generation = findRecoverableGeneration(source_objects))
     {
-        const auto end = source_objects.writeOnce(getGenerationEndName(*generation), GenerationEnd{.decision = "closed", .extensions = {}});
+        const auto name = getGenerationEndName(*generation);
+        /// The attempt can be old, and somebody can have started the servers of the table again since.
+        if (!target.is_forced && !source_objects.tryRead<GenerationEnd>(name))
+            checkNotInUse(keeper, source);
+        const auto end = source_objects.writeOnce(name, GenerationEnd{.decision = "closed", .extensions = {}});
         if (end.decision == "closed")
             return generation;
         /// The table was faster and has turned its recovery off. There can be a newer generation.

@@ -352,8 +352,10 @@ private:
         /// Keeper does not have the table any more.
         Recover,
     };
-    /// Looks only at what is in Keeper. Throws if the statement cannot help.
+    /// Throws if the statement cannot help.
     RestoreMethod chooseRestoreMethod(zkutil::ZooKeeper & keeper, const OpenResult & opened) const;
+    /// Why this replica does not join a table that is not the one of its last epoch.
+    String describeOtherTable() const;
     /// A statement that waits for `task` to join again.
     struct RestoreRequest
     {
@@ -466,6 +468,8 @@ private:
 
     /// The last epoch in which this process could write, also after it was closed.
     std::optional<SharedMergeTreeKeeper::JoinedEpoch> last_joined_epoch;
+    /// Its table, if that has recovery.
+    std::optional<String> last_recoverable_incarnation;
     /// The last epoch of this process, until it is known to be closed. In contrast to `joined`, it stays without a session.
     JoinedPtr held;
     /// The parts were loaded in this epoch. Otherwise the ones that the table still has are from an earlier epoch, and nobody

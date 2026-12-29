@@ -37,12 +37,14 @@ public:
     class Turn
     {
     public:
-        explicit Turn(String path_) : path(std::move(path_)) { }
+        Turn(String root_, const String & name) : root(std::move(root_)), path(root + "/alive/" + name) { }
 
-        /// Calls `write` if nobody has done that since the last look of this server. If it fails, others are first for some time.
+        /// Calls `write` if nobody has done that since the last look of this server, and at its first look. If it fails, others are first for
+        /// some time. Does nothing without a root: Keeper can have lost everything.
         void look(zkutil::ZooKeeper & keeper, const std::function<void()> & write);
 
     private:
+        const String root;
         /// Its version is raised before each write.
         const String path;
         std::optional<Int32> seen_version;

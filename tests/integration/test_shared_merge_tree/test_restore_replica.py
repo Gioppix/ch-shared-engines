@@ -34,24 +34,33 @@ def started_cluster():
         cluster.shutdown()
 
 
-def lose_keeper():
+def lose_keeper(are_servers_running):
     keepers = ["zoo1", "zoo2", "zoo3"]
-    for node in (node1, node2):
-        node.stop_clickhouse(kill=True)
+    if not are_servers_running:
+        for node in (node1, node2):
+            node.stop_clickhouse(kill=True)
     for keeper in keepers:
         cluster.exec_in_container(cluster.get_container_id(keeper), ["bash", "-c", "rm -rf /var/lib/clickhouse-keeper/*"], user="root")
     cluster.kill_zookeeper_nodes(keepers)
     cluster.start_zookeeper_nodes(keepers)
     cluster.wait_zookeeper_nodes_to_start(keepers)
     for node in (node1, node2):
-        node.start_clickhouse()
+        if not are_servers_running:
+            node.start_clickhouse()
+            continue
+        # The runbook says to stop them, but somebody will forget it.
+        readonly = "SELECT is_readonly AND zookeeper_exception LIKE '%There is no table%' FROM system.replicas WHERE table = 't'"
+        node.query_with_retry(readonly, check_callback=lambda result: result == "1\n", retry_count=300, sleep_time=0.5)
+        assert "Nothing was recovered" in node.query_and_get_error("SYSTEM RESTORE REPLICA t FORCE")
+        node.query("DETACH TABLE t")
+        node.query("ATTACH TABLE t")
 
 
 def restore():
     """The servers have stopped less than five minutes ago, and both restore the table at the same time."""
     for node in (node1, node2):
         assert "TABLE_IS_READ_ONLY" in node.query_and_get_error("INSERT INTO t VALUES (9, 9, '', 0)")
-    assert "seems to be in use under another Keeper" in node1.query_and_get_error("SYSTEM RESTORE REPLICA t")
+    assert "It seems to be there under another Keeper" in node1.query_and_get_error("SYSTEM RESTORE REPLICA t")
     assert node1.query("SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = 't'", ignore_error=True) in ("", "0\n")
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         for result in [pool.submit(node.query, "SYSTEM RESTORE REPLICA t FORCE") for node in (node1, node2)]:
@@ -80,7 +89,7 @@ def test_keeper_is_lost_twice():
     assert expected.count("\n") == 28
 
     for attempt in range(2):
-        lose_keeper()
+        lose_keeper(are_servers_running=attempt == 1)
         restore()
         for node in (node1, node2):
             node.query_with_retry("SYSTEM SYNC REPLICA t", retry_count=60, sleep_time=1)

@@ -154,13 +154,6 @@ String describeOtherMember(const SharedMergeTreeSession::Identity & identity, co
         identity.replica, identity.table_path, member.server, member.table_uuid);
 }
 
-String describeOtherTable(const String & table_path)
-{
-    return fmt::format(
-        "The table at {} was dropped, and another one was created at the same path. It does not have the rows of this one, so this replica does not join",
-        table_path);
-}
-
 LogEntry makeCloseEntry(const String & replica, const String & author, UInt64 fence, const String & closed)
 {
     LogEntry entry;
@@ -864,6 +857,9 @@ std::optional<UInt64> SharedMergeTreeSession::join(
     callbacks.activate(result);
     is_held_loaded = true;
     last_joined_epoch = result->epoch;
+    last_recoverable_incarnation.reset();
+    if (result->table->hasRecovery())
+        last_recoverable_incarnation = result->table->getMarker().incarnation;
     /// The name never goes back to an earlier epoch.
     UnorderedSetWithMemoryTracking<String> only_this_epoch{epoch};
     own_epochs.swap(only_this_epoch);
@@ -1001,6 +997,22 @@ bool SharedMergeTreeSession::isOtherTable(zkutil::ZooKeeper & keeper, const Shar
     return last_joined_epoch && table.getEpochStatus(keeper, *last_joined_epoch) == SharedMergeTreeKeeper::EpochStatus::OtherTable;
 }
 
+String SharedMergeTreeSession::describeOtherTable() const
+{
+    if (last_recoverable_incarnation)
+    {
+        const auto end = callbacks.get_recovery_objects(*last_recoverable_incarnation).tryRead<IncarnationEnd>(incarnation_end_name);
+        if (end && end->successor)
+            return fmt::format(
+                "The table {} at {} was lost and recovered as {}, but this server still has the state of the lost one. Restart the server, or use "
+                "DETACH TABLE and ATTACH TABLE. Then SYSTEM RESTORE REPLICA joins the recovered table",
+                *last_recoverable_incarnation, identity.table_path, *end->successor);
+    }
+    return fmt::format(
+        "The table at {} was dropped, and another one was created at the same path. It does not have the rows of this one, so this replica does not join",
+        identity.table_path);
+}
+
 SharedMergeTreeSession::RestoreMethod SharedMergeTreeSession::chooseRestoreMethod(zkutil::ZooKeeper & keeper, const OpenResult & opened) const
 {
     switch (opened.state)
@@ -1010,6 +1022,11 @@ SharedMergeTreeSession::RestoreMethod SharedMergeTreeSession::chooseRestoreMetho
         case SharedMergeTreeKeeper::OpenState::Missing:
         case SharedMergeTreeKeeper::OpenState::Empty:
         case SharedMergeTreeKeeper::OpenState::Recovery:
+            /// Otherwise it would recover the table and then not join it.
+            if (last_recoverable_incarnation)
+                throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                    "Keeper has lost the table {} at {}, but this server still has the state from before. Nothing was recovered. Restart the server, "
+                    "or use DETACH TABLE and ATTACH TABLE. Then repeat SYSTEM RESTORE REPLICA", *last_recoverable_incarnation, identity.table_path);
             return RestoreMethod::Recover;
         case SharedMergeTreeKeeper::OpenState::Dropping:
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table at {} is being dropped, so no replica can join it", identity.table_path);
@@ -1020,7 +1037,7 @@ SharedMergeTreeSession::RestoreMethod SharedMergeTreeSession::chooseRestoreMetho
     }
 
     if (isOtherTable(keeper, *opened.table))
-        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "{}", describeOtherTable(identity.table_path));
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "{}", describeOtherTable());
     if (!opened.member)
         return RestoreMethod::JoinAgain;
     if (!belongsTo(*opened.member, identity))
@@ -1151,7 +1168,7 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
     if (!opened.member)
     {
         if (isOtherTable(*keeper, *opened.table))
-            return Obstacle{describeOtherTable(identity.table_path)};
+            return Obstacle{describeOtherTable()};
         if (!restore_for)
             return Obstacle{fmt::format(
                 "The name {} was removed from the table at {}. To join again with this name, use SYSTEM RESTORE REPLICA. No data is copied",

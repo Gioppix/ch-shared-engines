@@ -61,10 +61,10 @@ private:
     SharedMergeTreeKeeper::OpenState look(zkutil::ZooKeeper & keeper) const;
     /// The only incarnation with this path that can be recovered.
     SharedMergeTree::TableObject findSource() const;
-    void checkNotInUse(const SharedMergeTree::TableObject & source) const;
+    void checkNotInUse(zkutil::ZooKeeper & keeper, const SharedMergeTree::TableObject & source) const;
 
     /// From here on, nothing can be committed or deleted in the lost table. Returns nothing if it has turned its recovery off.
-    std::optional<UInt64> closeGeneration(const SharedMergeTreeRecoveryObjects & source_objects) const;
+    std::optional<UInt64> closeGeneration(zkutil::ZooKeeper & keeper, const SharedMergeTree::TableObject & source) const;
     void announce(const Reservation & reservation, const SharedMergeTree::TableObject & source) const;
     /// The state with which the new table begins, whichever worker has written it. Returns nothing if the reservation has gone.
     std::optional<SharedMergeTree::FirstState> fixState(

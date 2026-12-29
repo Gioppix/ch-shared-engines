@@ -94,6 +94,7 @@ SELECT database, table, readonly_start_time, zookeeper_exception FROM system.rep
 |---|---|
 | that the session has expired, or that Keeper cannot be reached | see "Keeper is away". The table comes back by itself |
 | that the name of the replica was removed | `SYSTEM RESTORE REPLICA db.events`, once for each such table |
+| that the table was lost and recovered | the server has not been restarted since. Restart it, or use `DETACH TABLE` and `ATTACH TABLE`, and then `SYSTEM RESTORE REPLICA db.events`. Do not drop the table |
 | that the table was dropped, or that there is another one at the path | this replica is a leftover. Drop it here, after you have made sure that nobody needs it |
 | an unknown format or an unknown feature | the server is older than the table. Update the server. Do not drop the table |
 | damaged data (`CORRUPTED_DATA`) | stop the deletion ("Too much is deleted", step 1) and ask somebody who knows the engine. Do not drop anything |
@@ -122,7 +123,7 @@ FROM system.replicas WHERE engine LIKE 'Shared%' ORDER BY absolute_delay DESC LI
 
 ## Keeper has lost data
 
-This means: all nodes lost their disks, or Keeper was restored from an older snapshot, or somebody has removed nodes.
+This means: all nodes lost their disks, or Keeper was restored from an older snapshot. If only the nodes of some tables are gone, see the end of this section.
 
 1. **Deny `DeleteObject`** for the prefix in the policy of the bucket. Do this first.
 2. **Stop all servers** with these tables. Do not drop anything, also not later.
@@ -130,11 +131,17 @@ This means: all nodes lost their disks, or Keeper was restored from an older sna
 4. **Tables without recovery cannot be restored.** Their objects are still there, but the list of the parts is not. Ask somebody who knows the engine before you go on.
 5. **Tables with recovery** (created with `shared_merge_tree_recovery_period_seconds` > 0): wait five minutes after the last server has stopped. Start a new, empty Keeper, then the servers. `SELECT * FROM system.shared_merge_tree_recoverable` shows what can be restored, and up to which moment.
 6. On one server, for each of these tables: `SYSTEM RESTORE REPLICA db.table`. If no server has the definition of the table any more, look at the statement in `attach_query` and run it first. The statement refuses if the table seems to be in use under another Keeper. Then find out why, because this server may have the wrong configuration. Do not add `FORCE` to save time: afterwards the table is readonly for good wherever it was in use.
-7. Then run the statement on the other servers, or `DETACH TABLE` and `ATTACH TABLE`. Compare the number of rows with what you expect. **Inserts of about the last 30 seconds before the loss are missing**, and this version does not show them yet. Their objects stay in the bucket. Mutations that were running go on.
+7. Then run the same statement on the other servers. On a server that was not restarted since the loss, it refuses until you restart it or use `DETACH TABLE` and `ATTACH TABLE`. These alone are not enough: the table stays readonly without the statement. Compare the number of rows with what you expect. **Inserts of about the last 30 seconds before the loss are missing**, and this version does not show them yet. Their objects stay in the bucket. Mutations that were running go on.
 8. Allow `DeleteObject` again after all tables are compared.
 9. If you need a new, empty table in the meantime, give it another path. `CREATE TABLE` refuses the old path if the lost table was created with recovery. Without recovery, it accepts the path, and then the old table is hard to find.
 
 An older snapshot is no help on its own: it does not know the newest parts, and it names parts whose objects are deleted already.
+
+**Only the nodes of some tables are gone,** for example because somebody has removed them, and the other tables work. Do not start an empty Keeper, because then all tables lose their last inserts.
+
+1. Deny `DeleteObject` as above. Make sure that this is the Keeper that the tables have always used, and not a copy of it.
+2. On each server that has such a table: `DETACH TABLE db.table` and `ATTACH TABLE db.table`, or restart the server. In a `Replicated` database only a restart is possible.
+3. On one server: `SYSTEM RESTORE REPLICA db.table FORCE`. Here `FORCE` is right: without it, the statement refuses as long as any server uses another table of this Keeper. Then go on with step 7.
 
 ## Object storage is away or slow
 
