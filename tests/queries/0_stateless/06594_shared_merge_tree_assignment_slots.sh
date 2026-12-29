@@ -2,7 +2,7 @@
 # Tags: zookeeper, no-fasttest, no-parallel, long
 # no-fasttest: needs S3
 # no-parallel: uses failpoints, and stops the merges of all tables
-# long: more tables than the server has slots for merges
+# long: almost as many merges as the server has slots for
 
 # Otherwise the output of a statement has log lines of the server.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
@@ -31,9 +31,11 @@ function for_all()
 function finish()
 {
     sql "SYSTEM DISABLE FAILPOINT smt_assignment_pause_before_slot"
+    sql "SYSTEM DISABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
     sql "SYSTEM START MERGES"
     # A merge in the background would stop at the failpoint of a later test, and that one would wait for its own merge.
     for_all "SYSTEM STOP MERGES TABLE"
+    sql "SYSTEM STOP MERGES busy"
 }
 trap finish EXIT
 
@@ -56,7 +58,8 @@ function count_jobs()
 
 # Not from the settings, because a server with little memory makes the pool smaller than they say.
 slots=$(sql "SELECT value FROM system.metrics WHERE metric = 'BackgroundMergesAndMutationsPoolSize'")
-tables=$((slots + 5))
+# Fewer than the threads of the pool for background tasks, because an assignment holds one while it stops at the failpoint.
+tables=5
 
 # Each merge takes a slot, also one of an ordinary table. Tables that are created later are not stopped, so the tables of all system logs have to
 # exist before.
@@ -69,17 +72,27 @@ for_all "SYSTEM STOP MERGES TABLE"
 for_all "INSERT INTO TABLE SELECT number FROM numbers(10) SETTINGS max_block_size = 1, min_insert_block_size_rows = 1, max_insert_threads = 1"
 sql "SELECT 'parts for each table', min(c), max(c) FROM (SELECT count() AS c FROM system.parts WHERE database = currentDatabase() AND active GROUP BY table)"
 
-echo "-- there are as many jobs as slots"
+echo "-- the merges of another table leave two slots"
+sql "CREATE TABLE busy (p UInt16, k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/busy', '1') PARTITION BY p ORDER BY k
+    SETTINGS storage_policy = 's3_cache'"
+sql "SYSTEM STOP MERGES busy"
+for k in {1..10}; do sql "INSERT INTO busy SELECT number, $k FROM numbers($slots - 2)"; done
+sql "SYSTEM ENABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
+sql "SYSTEM START MERGES busy"
+wait_for "SELECT value = $slots - 2 FROM system.metrics WHERE metric = 'BackgroundMergesAndMutationsPoolTask'"
+
+echo "-- five tables have something to merge, and create two jobs"
 before=$(count_jobs)
 sql "SYSTEM ENABLE FAILPOINT smt_assignment_pause_before_slot"
 for_all "SYSTEM START MERGES TABLE"
 # Each commit lets its table look for a merge.
 for_all "INSERT INTO TABLE VALUES (10)"
-wait_for "SELECT sum(value) - $before >= $slots FROM system.events WHERE event = 'SharedMergeTreeMergeMutationAssignmentSuccessful'"
+wait_for "SELECT sum(value) - $before >= 2 FROM system.events WHERE event = 'SharedMergeTreeMergeMutationAssignmentSuccessful'"
 sleep 5
-sql "SELECT 'more jobs than slots', $(count_jobs) - $before - $slots"
+sql "SELECT 'jobs', $(count_jobs) - $before"
 
 echo "-- the places are given back, and all tables merge"
 sql "SYSTEM DISABLE FAILPOINT smt_assignment_pause_before_slot"
-wait_for "SELECT uniqExact(table) = $tables FROM system.parts WHERE database = currentDatabase() AND active AND level > 0"
+sql "SYSTEM DISABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
+wait_for "SELECT uniqExact(table) = $tables FROM system.parts WHERE database = currentDatabase() AND table LIKE 't%' AND active AND level > 0"
 sql "SELECT 'rows', count() = 11 * $tables FROM merge(currentDatabase(), '^t[0-9]+$')"
