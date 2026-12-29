@@ -20,7 +20,7 @@ cluster="ON CLUSTER test_shard_localhost"
 function sql()
 {
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --mutations_sync 1 --alter_sync 1 \
-        --select_sequential_consistency 1 --distributed_ddl_output_mode none "${@:2}" -q "$1" 2>&1 < /dev/null
+        --select_sequential_consistency 1 --allow_replace_partition_from_empty_source 1 --distributed_ddl_output_mode none "${@:2}" -q "$1" 2>&1 < /dev/null
 }
 
 function forget_and_run()
