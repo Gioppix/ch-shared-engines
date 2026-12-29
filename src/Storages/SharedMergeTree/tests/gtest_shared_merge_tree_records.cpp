@@ -515,6 +515,57 @@ TEST(SharedMergeTreeRecords, MembershipAndCleaning)
     EXPECT_THROW(parseRecord<Job>(job + "-m0\ntarget: all_1_1_0_1\ncreated: 1\n"), Exception);
 }
 
+TEST(SharedMergeTreeRecords, UnconfirmedPart)
+{
+    auto part = checkFixture<PartRecord>(packed_record);
+    auto rename = [&](String & text, const String & from, const String & to)
+    {
+        for (size_t i = 0; (i = text.find(from, i)) != String::npos; i += to.size())
+            text.replace(i, from.size(), to);
+    };
+    auto text = serializeRecord(part);
+    rename(text, "-i0", "-c0");
+    rename(text, "/i0/", "/c0/");
+    part = parseRecord<PartRecord>(text);
+    part.unconfirmed = {.status = "open", .written = 5};
+    text = serializeRecord(part);
+    EXPECT_NE(text.find("unconfirmed: open\t5\n"), String::npos);
+    EXPECT_EQ(serializeRecord(parseRecord<PartRecord>(text)), text);
+    part.unconfirmed->status = "duplicate";
+    EXPECT_EQ(parseRecord<PartRecord>(serializeRecord(part)).unconfirmed.value().status, "duplicate");
+
+    const String dep = String("dep: ") + epoch + "-i7\t01230123012301230123012301230123\t1\t20\n";
+    auto check = [&](const String & from, const String & to)
+    {
+        auto changed = text;
+        rename(changed, from, to);
+        ASSERT_NE(changed, text) << from;
+        EXPECT_THROW(parseRecord<PartRecord>(changed), Exception) << to;
+    };
+    check("unconfirmed: open", "unconfirmed: perhaps");
+    check("unconfirmed: open\t5", "unconfirmed: open");
+    check("name: 202601_0_0_0", "name: 202601_0_1_0");
+    check("name: 202601_0_0_0", "name: 202601_0_0_1");
+    check("name: 202601_0_0_0", "name: 202601_0_0_0_3");
+    /// It has either copied all of its objects, or none. Any other part can have some.
+    auto mixed = text;
+    rename(mixed, "/c0/1", "/i7/0");
+    rename(mixed, "own blobs: 2", "own blobs: 1");
+    rename(mixed, "own bytes: 100\n", "own bytes: 80\n" + dep);
+    EXPECT_THROW(parseRecord<PartRecord>(mixed), Exception);
+    rename(mixed, "unconfirmed: open\t5\n", "");
+    EXPECT_NO_THROW(parseRecord<PartRecord>(mixed));
+
+    /// Only an insert that this table has never committed is unconfirmed.
+    auto entry = checkFixture<LogEntry>(insert_record);
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+    auto inserted = serializeRecord(entry);
+    const auto own_bytes = inserted.find("own bytes: ");
+    ASSERT_NE(own_bytes, String::npos);
+    inserted.insert(inserted.find('\n', own_bytes) + 1, "unconfirmed: open\t5\n");
+    EXPECT_THROW(parseRecord<LogEntry>(inserted), Exception);
+}
+
 TEST(SharedMergeTreeRecords, PartNames)
 {
     const String header = "format version: 1\n";

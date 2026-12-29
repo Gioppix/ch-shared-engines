@@ -131,9 +131,8 @@ std::pair<UInt64, UInt64> getEndsOfHead(const PackedFilesIO::Index & index, bool
     return {metadata_end, index_end};
 }
 
-PackedFilesIO::Index getArchiveIndex(const IMergeTreeDataPart & part)
+PackedFilesIO::Index getArchiveIndex(const DataPartStorageOnDiskPacked & storage)
 {
-    const auto & storage = assert_cast<const DataPartStorageOnDiskPacked &>(part.getDataPartStorage());
     PackedFilesIO::Index res;
     for (auto it = storage.iterate(); it->isValid(); it->next())
         /// A projection is a directory with an archive of its own. Some files are next to the archive.
@@ -142,12 +141,22 @@ PackedFilesIO::Index getArchiveIndex(const IMergeTreeDataPart & part)
     return res;
 }
 
+String readHead(const DataPartStorageOnDiskPacked & storage, const IDisk & disk, UInt64 metadata_end)
+{
+    const auto path = std::filesystem::path(storage.getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
+    auto in = disk.readFile(path, getReadSettings().adjustBufferSize(metadata_end), metadata_end);
+    in->setReadUntilPosition(metadata_end);
+    String metadata(metadata_end, '\0');
+    in->readStrict(metadata.data(), metadata_end);
+    return metadata;
+}
+
 /// The bytes at the beginning of the archive that are read to open the part, and the end of its index. The bytes are those that were
 /// written. They are not read again, because then the hash would fit whatever has changed them on the way.
 std::pair<String, UInt64> takeHead(IMergeTreeDataPart & part, const IDisk & disk, bool is_copy)
 {
-    const auto [metadata_end, index_end] = getEndsOfHead(getArchiveIndex(part), is_copy);
     auto & storage = assert_cast<DataPartStorageOnDiskPacked &>(part.getDataPartStorage());
+    const auto [metadata_end, index_end] = getEndsOfHead(getArchiveIndex(storage), is_copy);
     String metadata;
     if (!is_copy)
         metadata = storage.takeWrittenHead();
@@ -155,13 +164,7 @@ std::pair<String, UInt64> takeHead(IMergeTreeDataPart & part, const IDisk & disk
     /// part itself. It gets an empty one that is finished already, so nobody could say before that its beginning is needed. Only here it
     /// is read, and there is no data that could be wrong.
     if (is_copy || (metadata.empty() && part.isEmpty()))
-    {
-        const auto path = std::filesystem::path(storage.getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
-        auto in = disk.readFile(path, getReadSettings().adjustBufferSize(metadata_end), metadata_end);
-        in->setReadUntilPosition(metadata_end);
-        metadata.resize(metadata_end);
-        in->readStrict(metadata.data(), metadata_end);
-    }
+        metadata = readHead(storage, disk, metadata_end);
     if (metadata.size() != metadata_end)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Kept {} bytes of the archive of the new part {} instead of {}",
             metadata.size(), part.name, metadata_end);
@@ -224,6 +227,52 @@ void fillPartition(const IMergeTreeDataPart & part, PartRecord & record)
     }
 }
 
+/// Everything that does not depend on the objects of the part.
+PartRecord describePart(const IMergeTreeDataPart & part)
+{
+    PartRecord record;
+    record.name = part.name;
+    record.rows = part.rows_count;
+    record.bytes = part.getBytesOnDisk();
+    record.uncompressed_bytes = part.getBytesUncompressedOnDisk();
+    record.metadata_version = part.getMetadataVersion();
+    if (const auto & hash = part.getTTLHashes().rows; !hash.empty())
+        record.ttl_hash = hash;
+    if (const auto & hash = part.getTTLHashes().columns; !hash.empty())
+        record.column_ttl_hash = hash;
+    record.checksum = part.checksums.getTotalChecksumHex();
+    record.created = time(nullptr);
+    record.storage = part.getDataPartStorage().getType() == MergeTreeDataPartStorageType::Packed ? "packed" : "full";
+    fillPartition(part, record);
+    return record;
+}
+
+}
+
+PartRecord describeCopiedPart(IMergeTreeDataPart & part, const IDisk & disk)
+{
+    auto record = describePart(part);
+    if (record.storage != "packed")
+        return record;
+
+    const auto [metadata, index_end] = takeHead(part, disk, /*is_copy=*/ true);
+    record.metadata_end = metadata.size();
+    record.index_end = index_end;
+    record.metadata_hash = sipHash128String(metadata);
+    /// All that it was written with. `getProjectionParts` has only those that the table knows, and it can have lost the `ALTER` that has added
+    /// one, or have dropped one since.
+    const auto & storage = part.getDataPartStorage();
+    for (auto it = storage.iterate(); it->isValid(); it->next())
+    {
+        const std::filesystem::path directory = it->name();
+        if (it->isFile() || directory.extension() != ".proj")
+            continue;
+        const auto projection = storage.getProjection(directory);
+        const auto & archive = assert_cast<const DataPartStorageOnDiskPacked &>(*projection);
+        const auto projection_metadata = readHead(archive, disk, getEndsOfHead(getArchiveIndex(archive), /*is_copy=*/ true).first);
+        record.projections.push_back({directory.stem(), projection_metadata.size(), sipHash128String(projection_metadata)});
+    }
+    return record;
 }
 
 SharedMergeTreePartDirectories::SharedMergeTreePartDirectories(String table_directory_, String key_prefix_)
@@ -263,7 +312,8 @@ String SharedMergeTreePartDirectories::createKeyUnlocked(Writer & writer)
 
 size_t SharedMergeTreePartDirectories::getMaxInlineBytes(const std::string & path)
 {
-    const auto name = std::string_view(path).substr(path.rfind('/') + 1);
+    const auto slash = path.rfind('/');
+    const auto name = std::string_view(path).substr(slash == std::string::npos ? 0 : slash + 1);
     /// An empty file has no object either. Without the 1 its key would be taken before anything is written.
     return isMetadataFile(name) || name == InsertTokens::file_name ? std::numeric_limits<size_t>::max() : 1;
 }
@@ -401,24 +451,12 @@ void SharedMergeTreePartAttempt::copySharedObjects(IMergeTreeDataPart & part)
 PartRecord SharedMergeTreePartAttempt::makeRecord(
     IMergeTreeDataPart & part, const PartRecord * source, Int32 min_metadata_version, bool is_copy)
 {
-    const bool is_packed = part.getDataPartStorage().getType() == MergeTreeDataPartStorageType::Packed;
-
-    PartRecord record;
+    auto record = describePart(part);
     record.uid = id_string;
-    record.name = part.name;
-    record.rows = part.rows_count;
-    record.bytes = part.getBytesOnDisk();
-    record.uncompressed_bytes = part.getBytesUncompressedOnDisk();
     /// If a mutation has only calculated a TTL, the part has the version of its source, although all parts have to get the one of an `ALTER`.
-    record.metadata_version = std::max({part.getMetadataVersion(), source ? source->metadata_version : 0, min_metadata_version});
+    record.metadata_version = std::max({record.metadata_version, source ? source->metadata_version : 0, min_metadata_version});
     part.setMetadataVersion(record.metadata_version);
-    if (const auto & hash = part.getTTLHashes().rows; !hash.empty())
-        record.ttl_hash = hash;
-    if (const auto & hash = part.getTTLHashes().columns; !hash.empty())
-        record.column_ttl_hash = hash;
-    record.checksum = part.checksums.getTotalChecksumHex();
-    record.created = time(nullptr);
-    record.storage = is_packed ? "packed" : "full";
+    const bool is_packed = record.storage == "packed";
     if (is_packed)
     {
         /// The archives of a part are written or copied as a whole. This server has not seen the beginning of a copied one.
@@ -452,7 +490,6 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(
             record.projections.push_back({name, metadata.size(), sipHash128String(metadata)});
         }
     }
-    fillPartition(part, record);
 
     Manifest manifest;
     manifest.uid = id_string;
@@ -532,7 +569,7 @@ void SharedMergeTreePartAttempt::checkPart(IMergeTreeDataPart & part) const
         /// The archive of the source was copied, and nothing was written.
         if (copied_files.contains(DataPartStorageOnDiskPacked::DATA_FILE_NAME))
             return;
-        for (const auto & [name, location] : getArchiveIndex(part))
+        for (const auto & [name, location] : getArchiveIndex(assert_cast<const DataPartStorageOnDiskPacked &>(part.getDataPartStorage())))
             if (location.offset + location.size <= small_files.size())
                 files.emplace(name, small_files.substr(location.offset, location.size));
     }
@@ -584,6 +621,7 @@ PartRecord SharedMergeTreePartAttempt::makeAttached(const PartRecord & source, c
 {
     auto record = makeClone(source);
     record.name = name;
+    record.unconfirmed.reset();
 
     WriteBufferFromOwnString invalidated;
     IMergeTreeDataPart::writeInvalidatedSystemColumns(invalidated, IMergeTreeDataPart::getSystemColumnsToInvalidate(

@@ -31,6 +31,10 @@ public:
         std::function<SharedMergeTreeRecoveryObjects(const String &)> get_recovery_objects;
         std::function<SharedMergeTreeRecoveryObjects(const String &)> get_recovery_index;
         std::function<SharedMergeTreeRecoveryObjects(const String &)> get_root_objects;
+        /// Copies the inserts of the lost table that are newer than its state into the new one, under uids of the epoch. Returns the records for
+        /// `makeRecoveredState`.
+        std::function<VectorWithMemoryTracking<SharedMergeTree::PartRecord>(
+            const SharedMergeTree::TableState & lost, const SharedMergeTree::Recovering & reservation, const String & epoch)> copy_uncertain_inserts;
         /// Called between all steps.
         std::function<void()> check_cancelled;
     };

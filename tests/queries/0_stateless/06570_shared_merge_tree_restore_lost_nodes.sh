@@ -61,7 +61,13 @@ show r1
 
 echo "-- the other one has not been attached again"
 restore r2 "was lost and recovered as"
-sql "SELECT zookeeper_exception LIKE '%was lost and recovered as%' FROM system.replicas WHERE database = currentDatabase() AND table = 'r2'"
+# The table itself finds out a bit later than the statement.
+for _ in {1..600}; do
+    has_reason=$(sql "SELECT zookeeper_exception LIKE '%was lost and recovered as%' FROM system.replicas WHERE database = currentDatabase() AND table = 'r2'")
+    [[ $has_reason == 1 ]] && break
+    sleep 0.1
+done
+echo "$has_reason"
 attach_again r2
 sql "SYSTEM RESTORE REPLICA r2"
 show r2
