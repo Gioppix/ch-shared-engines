@@ -364,6 +364,9 @@ private:
         SharedMergeTreeDatabaseEntry & database_entry, const ContextPtr & query_context, const CheckCancelled & check_cancelled);
     /// For `mutations_sync`. Throws if the mutation was killed, or if a part of it has failed on this server.
     void waitForDoneMutation(const String & id, UInt64 mutations_sync, const CheckCancelled & check_cancelled);
+    /// Throws if an earlier mutation fails for a part that this one has to change too. This one never gets its turn there, so it has no error
+    /// of its own, and whoever waits for it would wait without an end. Takes the locks of `mutation_statuses` and of the parts, one after the other.
+    void throwIfHeldBack(const String & id) const;
     /// For an `ALTER`, until the mutations that this replica knows are done: all of them, or those of earlier `ALTER`s. Returns false if
     /// there was nothing to wait for. Throws at the deadline.
     bool waitForMutationsBeforeAlter(
@@ -371,6 +374,9 @@ private:
     /// A mutation is done if no part and no open block below its numbers is left. Returns true if it has to look again although
     /// nothing changes in the log, because an open block can disappear without an entry.
     bool findDoneMutations(const SharedMergeTreeSession::JoinedPtr & joined);
+    /// Whether a statement with `mutations_sync = 2` on another replica can wait for the position of this one: a mutation is not done, or has
+    /// been done for less than a minute. The other replica may wait for a later entry than the one for which this one writes its position at once.
+    bool canStatementsWaitForPosition() const;
     void runMutationsTask();
     /// Removes them for all replicas, whether they are done or not. Returns false if one of them is gone already.
     bool forgetMutations(const Strings & ids, const CheckCancelled & check_cancelled);

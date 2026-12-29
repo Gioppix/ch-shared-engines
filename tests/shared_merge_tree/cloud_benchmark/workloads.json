@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "status": "Frozen when this file is merged. Every result stores the SHA-256 of this file. After a change, both sides are measured again.",
   "sides": {
     "ours": "SharedMergeTree of this repository on EC2 with S3",
@@ -21,7 +21,7 @@
     "single_item_at_most": 1.25,
     "single_item_above": "Lost, unless it is listed, explained and accepted by the project lead. Every item with a ratio above 1 is listed.",
     "failed_query": "Lost for the side on which it fails. If it fails on both, it is left out and listed.",
-    "invalid_run": "A run is invalid only if the harness did not measure what the label says: a cold run by `drop` with a cache that was not empty, or a query without an entry in the query log. It is kept, marked and measured again.",
+    "invalid_run": "A run is invalid only if the harness did not measure what the label says: a cold run by `drop` with a cache that was not empty, a query without an entry in the query log, or inserts on another replica than the class says. It is kept, marked and measured again.",
     "not_compared": "Only if Cloud refuses something that a class needs and the class has no other way in this file."
   },
   "sessions": {
@@ -323,6 +323,7 @@
         10000
       ],
       "items": "for each number of parts: the lookup of lookup_hot with 1 client, hot (p50) and cold (median of 15 runs)",
+      "value": "Hot: the time in the server decides, as in lookup_hot, because it is the same query. The time in the client is reported next to it. If the class is met only in the server, the claim says so. Cold: the time in the client.",
       "rounds_per_session": 1,
       "if_refused": "If merges cannot be stopped: the parts are inserted with the default settings of both sides, the reads start at once, and the number of parts before and after them is reported. How fast a side reduces the parts is then a part of the result."
     },
