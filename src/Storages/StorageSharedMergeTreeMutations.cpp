@@ -359,7 +359,7 @@ Int64 StorageSharedMergeTree::commitMutation(
         entry.resolved = joined->attempts->getResolved();
 
         FailPointInjection::pauseFailPoint(FailPoints::smt_mutation_pause_before_commit);
-        const auto result = commit->send(entry, updater->pinFloor(), checked_version, database_entry.getRequests(*joined->keeper));
+        const auto result = commit->send(entry, updater->pinFloor(), checked_version, database_entry.getRequests(*joined));
 
         std::optional<Int64> sequence;
         if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))

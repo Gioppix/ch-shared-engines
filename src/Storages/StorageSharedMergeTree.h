@@ -290,6 +290,9 @@ private:
     /// Writes the definition of the table on this server after it was changed in memory by `applySchema`.
     void writeDefinition();
 
+    /// For an `ALTER` that replaces the definition in the `Replicated` database by the one of this shard, which has the structure `metadata`.
+    /// Throws if they differ, because the shard has missed another `ALTER`: nobody would get that one from the definition any more.
+    void checkDefinitionInDatabase(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const;
     /// Settings and comments belong to this server only.
     void alterLocally(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder);
     void alterSchema(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard);
@@ -514,8 +517,9 @@ private:
     /// not contain mutations. Throws after a while, or at once if there is nothing to wait for.
     std::pair<SharedMergeTreePartsUpdater::HeldParts, StorageMetadataPtr> holdCompleteParts(
         const std::optional<NameSet> & partition_ids, const CheckCancelled & check_cancelled);
-    /// Whether the definition stays the same when this structure is put into it. Settings do not count.
+    /// Whether the definition stays the same when this structure is put into it. Settings and the comment of the table do not count.
     bool hasStructure(const ASTPtr & create_query, const StorageInMemoryMetadata & metadata_snapshot) const;
+    bool haveSameStructure(const ASTPtr & left, const ASTPtr & right) const;
     /// Throws if the definition that the backup has stored is not the one of the parts.
     void checkDefinitionInBackup(const BackupEntriesCollector & backup_entries_collector, const StorageInMemoryMetadata & metadata_snapshot) const;
 

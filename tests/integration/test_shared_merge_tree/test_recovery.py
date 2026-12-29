@@ -270,6 +270,70 @@ def test_shard_cannot_execute_an_alter_yet():
         wait_for(node, "SELECT * FROM obstacle.t", "1\t1\t7\t8\n")
 
 
+def test_shard_is_down_for_too_many_statements():
+    """The shard skips what it has missed. It must not take the changes away from the others then, and its log has to say what is lost."""
+    path = "/clickhouse/databases/missed"
+    for shard, node in enumerate((node1, node2), start=1):
+        node.query(f"CREATE DATABASE missed ENGINE = Replicated('{path}', 's{shard}', '{{replica}}') SETTINGS logs_to_keep = 1")
+    node1.query(
+        "CREATE TABLE missed.t (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000"
+    )
+    for node in (node1, node2):
+        node.query("INSERT INTO missed.t VALUES (1, 0)")
+    sync_database(node2, "missed")
+    node2.stop_clickhouse()
+    entries = []
+    for change in ("ADD COLUMN a UInt64 DEFAULT 5", "UPDATE v = v + 1 WHERE 1", "ADD COLUMN b UInt64 DEFAULT 6"):
+        node1.query(f"ALTER TABLE missed.t {change}", settings={"distributed_ddl_task_timeout": 0, "mutations_sync": 1})
+        entries.append(node1.query(f"SELECT max(name) FROM system.zookeeper WHERE path = '{path}/log'").strip())
+    # As the cleaner of the database does it after a while.
+    keeper = cluster.get_kazoo_client("zoo1")
+    keeper.delete(f"{path}/log/{entries[0]}", recursive=True)
+    keeper.stop()
+    node2.start_clickhouse()
+    sync_database(node2, "missed")
+
+    number = int(entries[0].removeprefix("query-"))
+    assert node2.contains_in_log(f"The entries {number} to {number} were removed from the log of the database before any replica of the shard s2")
+    for entry in entries[1:]:
+        assert node2.contains_in_log(f"This replica skips the entry {entry}, but no replica of the shard s2 has executed this query")
+    # Each of them would write the definition of this shard into the database.
+    for change in ("ADD COLUMN c UInt64", "MODIFY COMMENT 'a comment'"):
+        assert "so the shard has missed an ALTER" in node2.query_and_get_error(f"ALTER TABLE missed.t {change}"), change
+
+    node1.query("ALTER TABLE missed.t ADD COLUMN IF NOT EXISTS a UInt64 DEFAULT 5, ADD COLUMN IF NOT EXISTS b UInt64 DEFAULT 6")
+    node2.query("ALTER TABLE missed.t ADD COLUMN c UInt64 DEFAULT 7")
+    node2.query("ALTER TABLE missed.t MODIFY COMMENT 'a comment'")
+    wait_for(node1, "SELECT * FROM missed.t", "1\t1\t5\t6\t7\n")
+    wait_for(node2, "SELECT * FROM missed.t", "1\t0\t5\t6\t7\n")
+
+
+def test_shards_with_one_table():
+    """If the path of the table is the same in both shards, each of them would execute a statement, and `v + 1` would be added twice."""
+    for shard, node in enumerate((node1, node2), start=1):
+        node.query(f"CREATE DATABASE one_table ENGINE = Replicated('/clickhouse/databases/one_table', 's{shard}', '{{replica}}')")
+    node1.query(
+        "CREATE TABLE one_table.t (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/one_table', '{replica}') ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000",
+        settings={"database_replicated_allow_replicated_engine_arguments": 1},
+    )
+    node1.query("INSERT INTO one_table.t VALUES (1, 0)")
+    for statement in (
+        "ALTER TABLE one_table.t UPDATE v = v + 1 WHERE 1",
+        "DELETE FROM one_table.t WHERE 1",
+        "ALTER TABLE one_table.t ADD COLUMN c UInt64",
+        "TRUNCATE TABLE one_table.t",
+    ):
+        assert "belong to the shards 's1' and 's2'" in node1.query_and_get_error(statement), statement
+    # Nothing got into the log of the database, so the queue of the other shard goes on.
+    node1.query("ALTER TABLE one_table.t MODIFY COMMENT 'one table'")
+    for node in (node1, node2):
+        sync_database(node, "one_table")
+        wait_for(node, "SELECT * FROM one_table.t", "1\t0\n")
+        assert node.query("SELECT count() FROM system.mutations WHERE database = 'one_table'") == "0\n"
+
+
 def test_replica_executes_the_create_after_an_alter():
     """The database repeats the `CREATE` on a replica that was down, when the others have altered the table already."""
     path = "/clickhouse/databases/late"

@@ -1141,6 +1141,15 @@ SharedMergeTreeKeeper::RemoveResult SharedMergeTreeKeeper::removeMember(
 
 Strings SharedMergeTreeKeeper::findMembers(zkutil::ZooKeeper & keeper, const DatabaseReplica & database_replica) const
 {
+    Strings result;
+    for (const auto & [name, replica] : readDatabaseReplicas(keeper))
+        if (replica == database_replica)
+            result.push_back(name);
+    return result;
+}
+
+MapWithMemoryTracking<String, DatabaseReplica> SharedMergeTreeKeeper::readDatabaseReplicas(zkutil::ZooKeeper & keeper) const
+{
     const auto names = keeper.getChildren(tablePath() + "/members");
     Strings paths;
     for (const auto & name : names)
@@ -1148,7 +1157,7 @@ Strings SharedMergeTreeKeeper::findMembers(zkutil::ZooKeeper & keeper, const Dat
     if (paths.empty())
         return {};
 
-    Strings result;
+    MapWithMemoryTracking<String, DatabaseReplica> result;
     auto members = keeper.tryGet(paths);
     for (size_t i = 0; i < paths.size(); ++i)
     {
@@ -1159,8 +1168,8 @@ Strings SharedMergeTreeKeeper::findMembers(zkutil::ZooKeeper & keeper, const Dat
             throw Coordination::Exception::fromPath(members[i].error, paths[i]);
         try
         {
-            if (parseRecord<Replica>(members[i].data).database_replica == database_replica)
-                result.push_back(names[i]);
+            if (auto replica = parseRecord<Replica>(members[i].data).database_replica)
+                result.emplace(names[i], *std::move(replica));
         }
         catch (Exception & e)
         {
