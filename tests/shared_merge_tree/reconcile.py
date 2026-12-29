@@ -913,7 +913,8 @@ class Audit:
                 part = read_retired(data) if kind == "retired" else read_part(lines(data))
                 require(name == (part.name if kind == "parts" else part.uid), f"misnamed record {path}")
                 self.register(inc, kind, part)
-                if part.metadata is not None:
+                # Nobody reads the version of a retired part.
+                if kind != "retired" and part.metadata is not None:
                     part_versions.append((path, number(part.metadata["metadata version"])))
                 if kind == "detached":
                     require(part.uid[33] == "c", f"invalid detached uid {part.uid}")

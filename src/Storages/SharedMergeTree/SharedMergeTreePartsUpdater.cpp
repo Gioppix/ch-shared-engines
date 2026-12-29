@@ -202,7 +202,7 @@ SharedMergeTreePartsUpdater::TrackedPartPtr SharedMergeTreePartsUpdater::track(c
 }
 
 void SharedMergeTreePartsUpdater::repairMetadataVersion(
-    std::shared_ptr<const PartRecord> & record, Int32 table_version, const SharedMergeTreeMutations & known_mutations) const
+    std::shared_ptr<const PartRecord> & record, bool is_detached, Int32 table_version, const SharedMergeTreeMutations & known_mutations) const
 {
     if (record->metadata_version <= table_version)
         return;
@@ -211,18 +211,31 @@ void SharedMergeTreePartsUpdater::repairMetadataVersion(
     /// the right one. So the number of the last mutation tells what the part has. It has each `ALTER` with a mutation up to this number, because
     /// no command is ever skipped because of the version: it only decides how a part is read, and if a renamed column would be lost, the mutation
     /// fails. And it has none with a higher number, because such an `ALTER` is not committed before all earlier mutations are done. An `ALTER` is
-    /// not forgotten as long as a part does not have its mutation, except by `KILL MUTATION`.
+    /// not forgotten as long as a part does not have its mutation, except by `KILL MUTATION`. One case cannot be recognized: if the earlier version
+    /// has attached such a part after an `ALTER` that the part does not have, it has a new number.
     Int32 version = table_version;
+    const Int32 altered = known_mutations.getAltered();
+    bool has_last_alter = !altered;
     const auto info = MergeTreePartInfo::fromPartName(record->name, storage.format_version);
     if (const auto in_partition = known_mutations.getByPartition().find(info.getPartitionId());
         in_partition != known_mutations.getByPartition().end())
-        for (auto it = in_partition->second.upper_bound(info.getDataVersion()); it != in_partition->second.end(); ++it)
-            if (it->second->isAlterMutation())
-                version = std::min(version, it->second->alter_version - 1);
+        for (const auto & [number, entry] : in_partition->second)
+        {
+            if (!entry->isAlterMutation())
+                continue;
+            if (number > info.getDataVersion())
+                version = std::min(version, entry->alter_version - 1);
+            else if (entry->alter_version == altered)
+                has_last_alter = true;
+        }
+    /// Nothing keeps a mutation for a detached part. If the last one of an `ALTER` is not known any more, the part may have been detached before
+    /// it. Then it must not be attached, see `checkHasMutationsOfAlters`.
+    if (is_detached && !has_last_alter)
+        version = std::min(version, altered - 1);
 
-    LOG_WARNING(log, "The part {} ({}) has the metadata version {}, but the table has only {}. An earlier version of the server has taken it from "
-        "another table. The right one is {}, and the next merge or mutation of the part writes it",
-        record->name, record->uid, record->metadata_version, table_version, version);
+    LOG_WARNING(log, "The {}part {} ({}) has the metadata version {}, but the table has only {}. An earlier version of the server has taken it from "
+        "another table. The part is used with the version {}",
+        is_detached ? "detached " : "", record->name, record->uid, record->metadata_version, table_version, version);
     auto repaired = std::make_shared<PartRecord>(*record);
     repaired->metadata_version = version;
     record = std::move(repaired);
@@ -503,9 +516,9 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
     storage.checkSchema(state.schema);
 
     for (const auto & [_, part] : state.parts)
-        repairMetadataVersion(part->record, state.schema.version, state.mutations);
+        repairMetadataVersion(part->record, /*is_detached=*/ false, state.schema.version, state.mutations);
     for (auto & [_, record] : state.detached)
-        repairMetadataVersion(record, state.schema.version, state.mutations);
+        repairMetadataVersion(record, /*is_detached=*/ true, state.schema.version, state.mutations);
 
     std::lock_guard apply_lock(apply_mutex);
     loaded = std::move(state);
@@ -887,7 +900,7 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
     for (auto & record : entry.added)
     {
         auto part = track(record.part);
-        repairMetadataVersion(part->record, table_version, *getMutations());
+        repairMetadataVersion(part->record, /*is_detached=*/ false, table_version, *getMutations());
         part->small_files = std::move(record.small_files);
         part->small_files_entry = number;
         const auto info = part->info;
@@ -898,7 +911,8 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
     DetachedChange detached;
     for (const auto & record : entry.detached)
         repairMetadataVersion(
-            detached.added.emplace(record.uid, std::make_shared<const PartRecord>(record)).first->second, table_version, *getMutations());
+            detached.added.emplace(record.uid, std::make_shared<const PartRecord>(record)).first->second, /*is_detached=*/ true, table_version,
+            *getMutations());
     {
         auto lock = storage.readLockParts();
         for (const auto & record : entry.removed)

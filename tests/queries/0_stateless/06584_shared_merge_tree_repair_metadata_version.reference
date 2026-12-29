@@ -1,6 +1,13 @@
-damaged	1
+-- a part of the table
+version in Keeper	100
 read from the log	45
 read when the table was loaded	45
 after the mutations	55
-not done	0
-repaired	1
+version in Keeper	1
+-- a detached part that has all changes
+version in Keeper	100
+10	45
+version in Keeper	0
+-- a detached part from before an ALTER whose mutation is forgotten
+METADATA_MISMATCH
+5	10
