@@ -10,7 +10,6 @@
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Core/UUID.h>
 
-#include <atomic>
 #include <exception>
 #include <functional>
 #include <limits>
