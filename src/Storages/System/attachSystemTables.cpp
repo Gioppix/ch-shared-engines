@@ -3187,7 +3187,7 @@ WHERE drop_time < now() - INTERVAL 10 DAY OR last_error != '';
 .description
 Contains a row for each `SharedMergeTree` table whose state is in the object storage, so that it can be recovered if ClickHouse Keeper is lost. These are the tables that were created with a `shared_merge_tree_recovery_period_seconds` above 0 and were not dropped. A table that is in use has a row, too.
 
-This table does not need ClickHouse Keeper. It reads the objects of all disks of the server that store their data in object storage, with the states of all tables. This can take long, so use a condition on `path` if there are many tables. An error of one table, or of one disk, is in `last_error` and does not hide the others.
+This table does not need ClickHouse Keeper. It reads the states of all tables from all disks of the server that store their data in object storage and are not read-only. A disk that was defined only in the statement of a table (`disk = disk(...)`) is unknown to the server if that statement is lost, and then the tables on it are missing here. Define a disk with the same endpoint and prefix in the configuration of the server first. Reading can take long, so use a condition on `path` if there are many tables. An error of one table, or of one disk, is in `last_error` and does not hide the others.
 
 Reading this table needs the right `SHOW TABLES` for all databases. Otherwise it is empty.
 

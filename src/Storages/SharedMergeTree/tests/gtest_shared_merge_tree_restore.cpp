@@ -56,18 +56,24 @@ public:
     };
     Fault fault = Fault::None;
     Coordination::Requests late;
+    /// Called once, when the next one arrives and before it is applied.
+    std::function<void()> on_arrival;
 
     using TestKeeper::multi;
     void multi(std::span<const Coordination::RequestPtr> requests, Coordination::MultiCallback callback) override
     {
-        const bool is_read = !requests.empty() && dynamic_cast<const Coordination::GetRequest *>(requests.front().get());
+        const auto * first = requests.empty() ? nullptr : requests.front().get();
+        const bool is_read = dynamic_cast<const Coordination::GetRequest *>(first) || dynamic_cast<const Coordination::ListRequest *>(first);
+        if (!is_read)
+            if (const auto action = std::exchange(on_arrival, {}))
+                action();
         switch (is_read ? Fault::None : std::exchange(fault, Fault::None))
         {
             case Fault::None:
                 TestKeeper::multi(requests, std::move(callback));
                 return;
             case Fault::LostReply:
-                EXPECT_EQ(apply(requests), Coordination::Error::ZOK);
+                EXPECT_EQ(apply(requests).error, Coordination::Error::ZOK);
                 break;
             case Fault::Late:
                 late.assign(requests.begin(), requests.end());
@@ -76,17 +82,19 @@ public:
         throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS);
     }
 
-    Coordination::Error deliver() { return apply(late); }
+    Coordination::MultiResponse deliver() { return apply(late); }
 
 private:
-    Coordination::Error apply(std::span<const Coordination::RequestPtr> requests)
+    Coordination::MultiResponse apply(std::span<const Coordination::RequestPtr> requests)
     {
-        auto applied = std::make_shared<std::promise<Coordination::Error>>();
+        auto applied = std::make_shared<std::promise<Coordination::MultiResponse>>();
         auto future = applied->get_future();
-        TestKeeper::multi(requests, [applied](const Coordination::MultiResponse & response) { applied->set_value(response.error); });
+        TestKeeper::multi(requests, [applied](const Coordination::MultiResponse & response) { applied->set_value(response); });
         return future.get();
     }
 };
+
+struct Stopped {};
 
 class SharedMergeTreeRestoreTest : public ::testing::Test
 {
@@ -134,6 +142,14 @@ protected:
         const StateName first{.is_first = true, .generation = 1, .position = 0, .id = String(32, 'd')};
         auto tree = makeRecoveredTree(reservation.record, path, first, state);
         return {std::move(table), std::move(reservation), std::move(epoch), std::move(tree)};
+    }
+
+    /// The writer of the state has registered its epoch at another server of Keeper, or in a Keeper that was restored. So a build creates it.
+    Attempt startWithoutEpoch() const
+    {
+        auto attempt = start();
+        zk->remove("/t/closed_epochs/" + attempt.epoch);
+        return attempt;
     }
 
     /// The last part also uses objects of the table `other`.
@@ -230,9 +246,57 @@ protected:
         EXPECT_FALSE(zk->exists(attempt.table->tablePath()));
         EXPECT_EQ(countReferences(), 0);
     }
-};
 
-struct Stopped {};
+    /// `run` has to pass on its argument as the callback between two requests. The call with the number `moment` does `action`. Returns
+    /// false if there are fewer.
+    static bool stopAt(size_t moment, const std::function<void()> & action, const std::function<void(const std::function<void()> &)> & run)
+    {
+        size_t calls = 0;
+        try
+        {
+            run([&]
+            {
+                if (calls++ == moment)
+                    action();
+            });
+        }
+        catch (const Stopped &)
+        {
+            /// Thrown by `action`.
+        }
+        catch (const Coordination::Exception & e)
+        {
+            EXPECT_EQ(e.code, Coordination::Error::ZCONNECTIONLOSS) << e.message();
+        }
+        return calls > moment;
+    }
+
+    /// The next write after this moment is on its way when `run` ends. Returns false if there is none.
+    bool loseWriteAt(size_t moment, const std::function<void(const std::function<void()> &)> & run) const
+    {
+        const bool is_reached = stopAt(moment, [&] { keeper->fault = LossyKeeper::Fault::Late; }, run);
+        return std::exchange(keeper->fault, LossyKeeper::Fault::None) == LossyKeeper::Fault::None && is_reached;
+    }
+
+    /// The write arrives now, in what is at the path `/t` after its attempt has ended. The check of the reservation has to refuse it.
+    /// Returns whether everything else in it would be applied. Afterwards the path is free again.
+    bool isRefusedOnlyByReservation() const
+    {
+        const auto before = std::pair{list("/t"), list("/smt")};
+        const auto response = keeper->deliver();
+        if (response.error == Coordination::Error::ZNONODE || response.error == Coordination::Error::ZBADVERSION)
+            EXPECT_EQ(zkutil::getFailedOpIndex(response.error, response.responses), 0);
+        else
+            ADD_FAILURE() << "Not refused by a check: " << Coordination::errorMessage(response.error);
+        EXPECT_EQ(before, std::pair(list("/t"), list("/smt")));
+
+        keeper->late.erase(keeper->late.begin());
+        const bool result = keeper->deliver().error == Coordination::Error::ZOK;
+        zk->removeRecursive("/t");
+        zk->removeChildrenRecursive("/smt/refs");
+        return result;
+    }
+};
 
 using AtMoment = std::function<void(const std::function<void()> &)>;
 
@@ -291,6 +355,116 @@ TEST_F(SharedMergeTreeRestoreTest, TwoWorkersAtOnce)
         expectComplete(attempt, "recovering");
         removePath(attempt);
     });
+}
+
+/// The other worker is faster between the read and the write of the first one.
+TEST_F(SharedMergeTreeRestoreTest, OvertakenBeforeAWrite)
+{
+    size_t overtaken = 0;
+    forEachMoment([&](const AtMoment & at_moment)
+    {
+        const auto attempt = startWithoutEpoch();
+        const auto build = [&](const std::function<void()> & callback)
+        {
+            return attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree, callback);
+        };
+        const auto other_builds = [&]
+        {
+            ++overtaken;
+            EXPECT_EQ(build({}), BuildResult::Complete);
+        };
+        EXPECT_EQ(build([&] { at_moment([&] { keeper->on_arrival = other_builds; }); }), BuildResult::Complete);
+        keeper->on_arrival = {};
+        expectComplete(attempt, "recovering");
+        removePath(attempt);
+    });
+    EXPECT_GE(overtaken, 6);
+}
+
+/// A worker stops for so long that its request arrives after the attempt has ended. The next attempt at this path has the same nodes, so
+/// what the worker has read before proves nothing.
+TEST_F(SharedMergeTreeRestoreTest, LateWriteOfABuild)
+{
+    size_t writes = 0;
+    for (size_t moment = 0;; ++moment)
+    {
+        const auto build = [&](const Attempt & attempt)
+        {
+            return [&](const std::function<void()> & callback)
+            {
+                attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree, callback);
+            };
+        };
+        const auto slow = startWithoutEpoch();
+        if (!loseWriteAt(moment, build(slow)))
+            break;
+        ++writes;
+        removePath(slow);
+        const auto next = startWithoutEpoch();
+        ASSERT_TRUE(stopAt(moment, [] { throw Stopped{}; }, build(next)));
+        EXPECT_TRUE(isRefusedOnlyByReservation()) << moment;
+    }
+    EXPECT_GE(writes, 6);
+}
+
+/// The same, but another worker has finished the attempt, and the table is in use.
+TEST_F(SharedMergeTreeRestoreTest, LateWriteIntoAPublishedTable)
+{
+    size_t applicable = 0;
+    for (size_t moment = 0;; ++moment)
+    {
+        const auto attempt = startWithoutEpoch();
+        const auto build = [&](const std::function<void()> & callback)
+        {
+            return attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree, callback);
+        };
+        if (!loseWriteAt(moment, build))
+            break;
+        ASSERT_EQ(build({}), BuildResult::Complete);
+        ASSERT_TRUE(attempt.table->publishRecoveredTable(*zk, attempt.reservation));
+        /// As if the table did not need any of these nodes any more.
+        for (const auto & request : keeper->late)
+            if (dynamic_cast<const Coordination::CreateRequest *>(request.get()))
+                zk->tryRemoveRecursive(request->getPath());
+        applicable += isRefusedOnlyByReservation();
+    }
+    EXPECT_GE(applicable, 4);
+}
+
+/// The same for the other two that change the tree.
+TEST_F(SharedMergeTreeRestoreTest, LatePublishAndRemoval)
+{
+    const auto build = [&]
+    {
+        auto attempt = start();
+        EXPECT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::Complete);
+        return attempt;
+    };
+    const auto slow = build();
+    keeper->fault = LossyKeeper::Fault::Late;
+    EXPECT_THROW(slow.table->publishRecoveredTable(*zk, slow.reservation), Coordination::Exception);
+    removePath(slow);
+    build();
+    isRefusedOnlyByReservation();
+
+    size_t applicable = 0;
+    for (size_t moment = 0;; ++moment)
+    {
+        const auto attempt = build();
+        ASSERT_TRUE(SharedMergeTreeKeeper::abandonRecovery(*zk, "/t", attempt.reservation));
+        const auto reservation = read().value();
+        const bool is_lost = loseWriteAt(moment, [&](const std::function<void()> & callback)
+        {
+            SharedMergeTreeKeeper::finishAbandoning(*zk, "/t", reservation, callback);
+        });
+        if (!is_lost)
+            break;
+        SharedMergeTreeKeeper::finishAbandoning(*zk, "/t", reservation);
+        ASSERT_FALSE(zk->exists("/t"));
+        build();
+        applicable += isRefusedOnlyByReservation();
+    }
+    EXPECT_GE(applicable, 1);
 }
 
 TEST_F(SharedMergeTreeRestoreTest, GivenUpWhileAnotherBuilds)
@@ -486,7 +660,7 @@ TEST_F(SharedMergeTreeRestoreTest, NoAnswerToTheReservation)
     SharedMergeTreeKeeper::disarmReservation(*zk, late);
     EXPECT_FALSE(read("/other"));
     /// Now somebody else can take the path.
-    EXPECT_NE(keeper->deliver(), Coordination::Error::ZOK);
+    EXPECT_NE(keeper->deliver().error, Coordination::Error::ZOK);
     EXPECT_FALSE(zk->exists("/other"));
 }
 

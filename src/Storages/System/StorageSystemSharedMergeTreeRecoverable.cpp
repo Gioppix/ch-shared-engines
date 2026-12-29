@@ -85,17 +85,21 @@ public:
             for (const auto & name : index.list())
             {
                 check_cancelled();
-                tryRead(rows.emplace_back(), [&](Row & row)
+                auto & row = rows.emplace_back();
+                tryRead(row, [&](Row &)
                 {
                     const auto entry = index.tryRead<RecoveryIndexEntry>(name);
                     if (!entry)
-                        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object recovery_index/{} is gone", name);
+                        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object is gone");
                     row.path = entry->table_path;
                     if (!name.starts_with(getRecoveryIndexName(entry->table_path) + "/"))
-                        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object recovery_index/{} is misplaced", name);
+                        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object belongs to another path");
                     if (!path_filter || path_filter(entry->table_path))
                         paths.emplace(entry->table_path);
                 });
+                /// Without a path, only the name tells which table it is.
+                if (!row.last_error.empty())
+                    row.last_error = fmt::format("Cannot use the object recovery_index/{}: {}", name, row.last_error);
             }
         });
 
@@ -139,13 +143,16 @@ private:
         {
             f(row);
         }
-        catch (const Exception & e)
+        catch (...)
         {
+            /// A disk that cannot be reached can also throw an error of a library, for example the one of Azure.
+            const auto error = getCurrentExceptionCode();
             /// These are not about the table.
             for (const auto code : {ErrorCodes::QUERY_WAS_CANCELLED, ErrorCodes::TIMEOUT_EXCEEDED, ErrorCodes::MEMORY_LIMIT_EXCEEDED})
-                if (e.code() == code)
+                if (error == code)
                     throw;
-            row.last_error = e.message();
+            row.last_error = getCurrentExceptionMessage(
+                /*with_stacktrace=*/ false, /*check_embedded_stacktrace=*/ false, /*with_extra_info=*/ false, /*with_version=*/ false);
         }
     }
 
@@ -228,8 +235,8 @@ ColumnsDescription StorageSystemSharedMergeTreeRecoverable::getColumnsDescriptio
         {"uses_data_of", make_intrusive<DataTypeArray>(make_intrusive<DataTypeString>()),
             "The incarnations of other tables whose objects this table uses. After a recovery, it is the lost one."},
         {"attach_query", make_intrusive<DataTypeString>(),
-            "A proposal for the `ATTACH TABLE` statement if no server has a definition of the table any more. Secrets are hidden, and the "
-            "name and the settings are the ones of the replica that has written the state."},
+            "A proposal for the `ATTACH TABLE` statement if no server has a definition of the table any more. Secrets are hidden as in "
+            "`SHOW CREATE TABLE`, and the name and the settings are the ones of the replica that has written the state."},
         {"last_error", make_intrusive<DataTypeString>(), "Why the state or the statement cannot be read."},
     };
 }
