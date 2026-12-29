@@ -284,12 +284,15 @@ std::expected<MergeTreeData::DataPartsVector, PreformattedMessage> StorageShared
 
     auto get_version = [](const auto & part) { return part.info.getDataVersion(); };
     const Int64 lowest = std::ranges::min(range | std::views::transform(get_version));
-    Int64 version = std::ranges::max(range | std::views::transform(get_version));
+    /// Of the result. The block number of a source without a mutation does not raise it.
+    Int64 version = lowest;
+    for (const auto & part : range)
+        version = std::max(version, part.info.mutation);
 
     UnorderedSetWithMemoryTracking<String> chosen;
     for (const auto & patch : candidates.predicate->getPatchesToApplyOnMerge(range))
     {
-        /// The result has at least the version of its newest source, so the older sources need all patches up to it in any case.
+        /// The result has at least the version of its newest mutation, so the other sources need all patches up to it in any case.
         if (get_version(patch) > version && !(*getSettings())[MergeTreeSetting::apply_patches_on_merge])
             continue;
         chosen.insert(patch.name);

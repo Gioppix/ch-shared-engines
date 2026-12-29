@@ -9,6 +9,10 @@ entries	1
 -- a merge applies it
 0	5	220	2
 1	5	25	0
+-- a merge does not apply it if it must not
+1
+3
+102
 -- a mutation applies it before its own commands
 0	5	440	2
 1	5	450	2
