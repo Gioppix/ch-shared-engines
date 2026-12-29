@@ -22,7 +22,7 @@ function sql()
 
 function clean_up()
 {
-    for name in smt_cleaner_pause_after_entry smt_backup_pause_before_open smt_disconnect_like_crash; do
+    for name in smt_cleaner_pause_after_entry smt_backup_pause_before_open smt_disconnect_like_crash smt_session_pause; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -59,28 +59,45 @@ function clean()
     wait_for "SELECT mzxid > $before FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"
 }
 
-echo "-- a round loses its lease after it has released the last reference"
-path="/clickhouse/tables/$CLICKHOUSE_DATABASE/lease"
-create lease 1
-# The attached part uses the object of the old one, whose record stays in `retired`.
-sql "INSERT INTO lease_1 SELECT 1, number FROM numbers(10)"
-sql "ALTER TABLE lease_1 DETACH PARTITION 1"
-sql "ALTER TABLE lease_1 ATTACH PARTITION 1"
-# The replica has to write first that it has passed the entry.
-for _ in {1..30}; do
-    [[ $(count_retired) == 1 ]] && break
-    clean lease_1
-done
-count_retired
-sql "SYSTEM STOP CLEANUP lease_1"
-sql "ALTER TABLE lease_1 DROP PARTITION 1"
-sql "INSERT INTO lease_1 VALUES (2, 2)"
-sql "SYSTEM ENABLE FAILPOINT smt_cleaner_pause_after_entry"
-sql "SYSTEM START CLEANUP lease_1"
-sql "SYSTEM WAIT FAILPOINT smt_cleaner_pause_after_entry PAUSE"
-count_retired
+# A round of the only replica of the table $1 stops after it has released the last reference to a part, whose objects are still there.
+function release()
+{
+    path="/clickhouse/tables/$CLICKHOUSE_DATABASE/$1"
+    create "$1" 1
+    # The attached part uses the object of the old one, whose record stays in `retired`.
+    sql "INSERT INTO $1_1 SELECT 1, number FROM numbers(10)"
+    sql "ALTER TABLE $1_1 DETACH PARTITION 1"
+    sql "ALTER TABLE $1_1 ATTACH PARTITION 1"
+    # The replica has to write first that it has passed the entry.
+    for _ in {1..30}; do
+        [[ $(count_retired) == 1 ]] && break
+        clean "$1_1"
+    done
+    count_retired
+    sql "SYSTEM STOP CLEANUP $1_1"
+    sql "ALTER TABLE $1_1 DROP PARTITION 1"
+    sql "INSERT INTO $1_1 VALUES (2, 2)"
+    sql "SYSTEM ENABLE FAILPOINT smt_cleaner_pause_after_entry"
+    sql "SYSTEM START CLEANUP $1_1"
+    sql "SYSTEM WAIT FAILPOINT smt_cleaner_pause_after_entry PAUSE"
+    count_retired
+}
+
+echo "-- a round loses its lease"
+release lease
 $CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/cleaner'"
 sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"
+wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/retired'"
+count_retired
+
+echo "-- a round loses its session, and the next ones have none"
+release session
+sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+sql "SYSTEM RECONNECT ZOOKEEPER"
+sql "SYSTEM WAIT FAILPOINT smt_session_pause PAUSE"
+sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"
+sleep 4
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/retired'"
 count_retired
 

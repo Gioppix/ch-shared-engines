@@ -1,4 +1,8 @@
--- a round loses its lease after it has released the last reference
+-- a round loses its lease
+1
+1
+0
+-- a round loses its session, and the next ones have none
 1
 1
 0
