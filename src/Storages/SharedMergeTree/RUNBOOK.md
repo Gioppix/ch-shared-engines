@@ -173,8 +173,8 @@ SYSTEM RESTORE DATABASE REPLICA db;
 8. **For each table:** this query writes the statements.
 
 ```sql
-SELECT 'SYSTEM RESTORE REPLICA ' || backQuoteIfNeed(database) || '.' || backQuoteIfNeed(table) || ';'
-FROM system.replicas WHERE engine LIKE 'Shared%' AND is_readonly;
+SELECT 'SYSTEM RESTORE REPLICA `' || database || '`.`' || table || '`;'
+FROM system.replicas WHERE engine LIKE 'Shared%' AND is_readonly AND NOT endsWith(database, '_broken_replicated_tables');
 ```
 
    - **If no server has the table any more,** run the statement in `attach_query` first, after you have looked at it. Secrets are hidden there and have to be filled in. This was not tried in a `Replicated` database.
@@ -185,7 +185,7 @@ FROM system.replicas WHERE engine LIKE 'Shared%' AND is_readonly;
    - A server that was not restarted since the loss refuses until you restart it, or use `DETACH TABLE` and `ATTACH TABLE`.
    - A `Replicated` database creates the tables that this server did not know yet, and they join by themselves. For these, "is not readonly, so there is nothing to restore" is a good answer.
    - "Cannot create a table at ..., because the object storage still has the data" means that this table was not recovered on the first server yet. Do that. The database tries again every 5 seconds, and nothing is lost.
-   - **Look for the database `db_broken_replicated_tables` before you restart this server.** Tables that the first server did not know were moved there: newer ones, or some that were dropped in the meantime. They are readonly, and their data is still there. If `{shard}` or `{replica}` in their path is not defined in the config of the server, but only by the `Replicated` database, define it there first. Otherwise these tables cannot be loaded after the restart, and queries on `system.replicas` fail. If you need such a table, recover it there with `SYSTEM RESTORE REPLICA`, create it again in the right database with another path, and copy the rows with `ATTACH PARTITION ALL FROM`. *These last steps were not tried yet.*
+   - **Look for a database `<database>_broken_replicated_tables` before you restart this server.** Tables that the first server did not know were moved there, under a new name such as `events_1_205`: newer ones, or some that were dropped in the meantime. An empty database `<database>_broken_tables` beside it means nothing. They are readonly, and their data is still there. If `{shard}` or `{replica}` in their path is not defined in the config of the server, but only by the `Replicated` database, define it there first. Otherwise these tables cannot be loaded after the restart, and queries on `system.replicas` fail. If you need such a table, recover it there with `SYSTEM RESTORE REPLICA`, create it again in the right database with another path, and copy the rows with `ATTACH PARTITION ALL FROM`. *These last steps were not tried yet.*
 
 ### Compare, and decide about the last inserts
 
