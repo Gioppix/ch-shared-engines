@@ -331,8 +331,8 @@ bool StorageSharedMergeTree::isTTLHeldBack(const MergeTreePartInfo & info, const
         {
             for (const auto & patch : updater->getSnapshot().patches)
             {
-                /// As long as it is not open, nobody knows its columns.
-                if (!changes_rows && patch.part
+                /// As long as it is not open, nobody knows its columns. And they can have other names since then.
+                if (!changes_rows && patch.part && (patch.record->metadata_version >= version || !mutations->hasAlterMutations())
                     && std::ranges::none_of(patch.part->getColumns(), [&](const auto & column) { return inputs.get().contains(column.name); }))
                     continue;
                 auto & last = holders[patch.info.getOriginalPartitionId()];

@@ -14,6 +14,10 @@ NO_SUCH_COLUMN_IN_TABLE
 -- a TTL that is younger than the update, with bounds from a mutation that is older than the update
 1	1
 50	50
+-- a merge does not apply the update, and the column of the TTL has another name since then
+2
+20	10
+10	10
 -- a merge and a mutation: the update comes before the mutation
 1	20	
 2	30	
