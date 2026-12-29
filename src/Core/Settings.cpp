@@ -6151,8 +6151,9 @@ can have repeated the insert. The table recognizes that only for a time, by the 
 that are there twice yourself. A detached part cannot be read, so attach it first, and detach it again if the table had its rows already. Before that,
 stop the merges of the table on every replica, because a part that was merged cannot be taken out again.
 
-If the table still knows a token of the insert, the statement is refused with this setting, too, because the table has the rows already.
-`deduplicate_insert = 'disable'` attaches the part without any check, and then rows can appear twice.
+If the table still knows a token of the part, the statement is refused with this setting, too. If it knows all of them, it has the rows already.
+If it knows only some of them, do not drop the part: an asynchronous insert can have the rows of several clients, and those of the clients that have
+not repeated their insert are only there. `deduplicate_insert = 'disable'` attaches the part without any check, and then rows can appear twice.
 )", 0, \
         {"27.1", false, false, "New setting"}) \
     DECLARE(Bool, allow_replace_partition_from_empty_source, false, R"(
