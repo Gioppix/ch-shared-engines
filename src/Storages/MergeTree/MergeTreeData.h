@@ -696,6 +696,9 @@ public:
             /// Only for `SharedMergeTree`, where another replica can remove a finished mutation at any time: the mutations from before the parts
             /// of the snapshot were taken. Otherwise an old part could be read without a mutation that was finished and removed in between.
             SharedMergeTreeMutationsPtr mutations_before_parts = nullptr;
+            /// Also only there: the patch parts from the same moment as the parts. The next look could miss one that a merge has applied and
+            /// that was removed since, although the old parts still need it.
+            std::shared_ptr<const DataPartsVector> patches_of_parts = nullptr;
         };
 
         static Int64 getMinPartDataVersionForPartition(const Params & params, const String & partition_id);
@@ -958,12 +961,13 @@ public:
     DataPartsVector getVisibleDataPartsVector(ContextPtr local_context) const;
     /// If using a shared lock (it guarantees no mutation has happened) and there is no transactions, we can return a shared copy of parts ranges
     std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr> getPossiblySharedVisibleDataPartsRanges(ContextPtr local_context) const;
-    /// The parts of a new storage snapshot. An engine that opens parts in the background waits here for those that are missing. The third
-    /// value is for `IMutationsSnapshot::Params::mutations_before_parts`.
-    virtual std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr, SharedMergeTreeMutationsPtr> getPartsForStorageSnapshot(ContextPtr local_context) const
+    /// The parts of a new storage snapshot. An engine that opens parts in the background waits here for those that are missing. The last two
+    /// values are for `mutations_before_parts` and `patches_of_parts` of `IMutationsSnapshot::Params`.
+    virtual std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr, SharedMergeTreeMutationsPtr, DataPartsVectorPtr>
+    getPartsForStorageSnapshot(ContextPtr local_context) const
     {
         auto [ranges, parts] = getPossiblySharedVisibleDataPartsRanges(local_context);
-        return {std::move(ranges), std::move(parts), nullptr};
+        return {std::move(ranges), std::move(parts), nullptr, nullptr};
     }
     /// Whereas if a unique lock is used, mutations could have happened, meaning shared part list *may* have been invalidated.
     DataPartsVector getVisibleDataPartsVectorUnlocked(ContextPtr local_context, const DataPartsLock & lock) const;

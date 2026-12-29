@@ -47,6 +47,8 @@ public:
         /// The live parts of the partitions. Parts that are not opened yet have to be included, because they fill gaps.
         ActiveDataPartSet parts;
         SharedMergeTreeMutationsPtr mutations;
+        /// The patch parts for the rows of these partitions.
+        std::vector<MergeTreePartInfo> patches = {};
     };
 
     /// Applies the log up to its end, as this session sees it, and returns the state at that position.

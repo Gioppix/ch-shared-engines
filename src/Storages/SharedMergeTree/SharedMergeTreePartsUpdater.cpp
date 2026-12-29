@@ -944,12 +944,25 @@ void SharedMergeTreePartsUpdater::change(
             if (!part->is_held)
                 part->part.reset();
             parts.erase(part->info);
+            if (part->info.isPatch())
+            {
+                --patches_count;
+                ++patches_generation;
+            }
         }
         if (!removed_parts.empty())
             has_removed_parts = true;
         removed_parts_in_use.splice(removed_parts_in_use.end(), new_removed_parts);
         for (size_t i = 0; i < local.size(); ++i)
             local[i]->part = added_parts[i];
+        for (const auto & [info, _] : added)
+        {
+            if (info.isPatch())
+            {
+                ++patches_count;
+                ++patches_generation;
+            }
+        }
         parts.merge(added);
         for (const auto & uid : detached.removed)
             detached_parts.erase(uid);
@@ -1113,16 +1126,19 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::getSnapshot()
     res.position = position;
     res.last_removal = last_removal;
     res.mutations = getMutations();
-    res.parts.reserve(parts.size());
+    res.parts.reserve(parts.size() - patches_count);
+    res.patches.reserve(patches_count);
     for (const auto & [info, part] : parts)
-        res.parts.push_back({info, part->record, part->part, part->part ? nullptr : part->error});
+        (info.isPatch() ? res.patches : res.parts).push_back({info, part->record, part->part, part->part ? nullptr : part->error});
     return res;
 }
 
 SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::getSnapshot(const NameSet & partition_ids) const
 {
     auto res = getSnapshot();
-    std::erase_if(res.parts, [&](const auto & part) { return !partition_ids.contains(part.info.getPartitionId()); });
+    auto is_other = [&](const auto & part) { return !partition_ids.contains(part.info.getOriginalPartitionId()); };
+    std::erase_if(res.parts, is_other);
+    std::erase_if(res.patches, is_other);
     return res;
 }
 
@@ -1198,7 +1214,8 @@ SharedMergeTreePartsUpdater::Totals SharedMergeTreePartsUpdater::getTotals() con
     auto lock = storage.readLockParts();
     for (const auto & [_, part] : parts)
     {
-        res.rows += part->record->rows;
+        if (!part->info.isPatch())
+            res.rows += part->record->rows;
         res.bytes += part->record->bytes;
         res.uncompressed_bytes += part->record->uncompressed_bytes;
     }
@@ -1402,7 +1419,7 @@ MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(
                 *mutations_of_state = getMutations();
             for (const auto & [info, part] : parts)
             {
-                if (partition_id && info.getPartitionId() != *partition_id)
+                if (partition_id && info.getOriginalPartitionId() != *partition_id)
                     continue;
                 snapshot.push_back(part);
                 failures_before.push_back(part->failures);

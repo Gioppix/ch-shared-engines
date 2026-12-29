@@ -89,8 +89,7 @@ void StorageSystemVirtualParts::fillData(
             /// The parts come first: a merge that ends after this is only missing in the jobs, and its result is not shown twice.
             const auto snapshot = table->getPartsSnapshot();
             SetWithMemoryTracking<String> partitions;
-            for (const auto & part : snapshot.parts)
-                partitions.insert(part.info.getPartitionId());
+            snapshot.forEachPart([&](const auto & part) { partitions.insert(part.info.getPartitionId()); });
 
             auto database_column = ColumnString::create();
             auto table_column = ColumnString::create();
@@ -157,14 +156,14 @@ void StorageSystemVirtualParts::fillData(
             };
 
             UnorderedSetWithMemoryTracking<String> uids;
-            for (const auto & part : snapshot.parts)
+            snapshot.forEachPart([&](const auto & part)
             {
                 uids.insert(part.record->uid);
                 if (!is_selected.contains(part.info.getPartitionId()))
-                    continue;
+                    return;
                 const auto job = job_by_input.find(part.record->name);
                 add(part.info.getPartitionId(), part.record->name, part.record->uid, &part, job == job_by_input.end() ? nullptr : job->second);
-            }
+            });
             for (const auto & job : running.jobs)
                 if (!uids.contains(job.job.uid))
                     add(job.partition_id, job.job.target, job.job.uid, nullptr, &job);

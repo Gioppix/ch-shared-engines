@@ -40,6 +40,12 @@ SharedMergeTreeMergePredicate::SharedMergeTreeMergePredicate(
     , before_mutations(std::move(before_.mutations))
     , for_mutations(for_mutations_)
 {
+    UnorderedMapWithMemoryTracking<String, Int64> last_patches_before;
+    for (const auto & patch : before_.patches)
+    {
+        auto & last = last_patches_before[patch.getOriginalPartitionId()];
+        last = std::max(last, patch.getDataVersion());
+    }
     /// Patch parts need two more things that are not read here: the open blocks of their original partition, and the data
     /// versions of its parts. Without them, the base class silently skips its checks for patch parts.
     for (const auto & partition : partitions)
@@ -52,9 +58,9 @@ SharedMergeTreeMergePredicate::SharedMergeTreeMergePredicate(
     /// In the same way, a job that ended before its content was read has its result in `now`, or its inputs are free.
     /// The same holds for the block of a lightweight update that ended before its operation was read.
     states = jobs.read(keeper, partitions, for_mutations);
-    auto [parts, mutations] = apply_log(keeper, partitions);
-    now = SharedMergeTreeVirtualParts(std::move(parts));
-    now_mutations = std::move(mutations);
+    auto state_now = apply_log(keeper, partitions);
+    now = SharedMergeTreeVirtualParts(std::move(state_now.parts));
+    now_mutations = std::move(state_now.mutations);
 
     for (const auto & state : states)
     {
@@ -68,6 +74,17 @@ SharedMergeTreeMergePredicate::SharedMergeTreeMergePredicate(
     for (const auto & partition : partitions)
         if (!partition_ids_hint->contains(partition) && before.getLiveParts().hasPartitionId(partition))
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Partition {} has parts, but no block numbers", partition);
+
+    /// The result of a merge gets the version of the newest patch that it applies, and an older one that comes later would be skipped. So a merge
+    /// takes a patch only if no block below it is open. This is known up to the last patch of `before`: every `UPDATE` with a lower number
+    /// got it before the open blocks were read, so it was still open then, or its patches are in `now`, or they will never exist. After that,
+    /// two updates can both have begun later, and the second one can be committed first.
+    std::vector<MergeTreePartInfo> patches;
+    for (const auto & patch : state_now.patches)
+        if (const auto last = last_patches_before.find(patch.getOriginalPartitionId());
+            last != last_patches_before.end() && patch.getDataVersion() <= last->second)
+            patches.push_back(patch);
+    patches_by_partition = getPatchPartsByPartition(patches, committing_blocks);
 
     prev_virtual_parts_ptr = &before;
     virtual_parts_ptr = &now;

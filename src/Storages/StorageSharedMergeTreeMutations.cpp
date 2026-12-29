@@ -75,7 +75,7 @@ constexpr size_t max_forgotten_mutations_in_entry = 100;
 /// read as if there was nothing to change in it. And a client can still wait for the mutation.
 constexpr time_t min_age_of_forgotten_mutation = 300;
 
-/// The lowest versions of the parts of each partition. A patch part changes no other part by itself, so it is left out.
+/// The lowest versions of the parts of each partition.
 struct FirstVersions
 {
     UnorderedMapWithMemoryTracking<String, Int64> data;
@@ -94,13 +94,22 @@ FirstVersions getFirstVersions(const SharedMergeTreePartsUpdater::Snapshot & sna
     FirstVersions result;
     for (const auto & part : snapshot.parts)
     {
-        if (part.info.isPatch())
-            continue;
         const auto partition = part.info.getPartitionId();
         add(result.data, partition, part.info.getDataVersion());
         add(result.metadata, partition, part.record->metadata_version);
     }
     return result;
+}
+
+/// The name of a patch part from before this mutation of an `ALTER`. The mutation does not change it, but whoever applies the patch needs the
+/// mutation: it says which column the patch means after a `RENAME COLUMN`.
+std::optional<String> findPatchBefore(const SharedMergeTreePartsUpdater::Snapshot & snapshot, const ReplicatedMergeTreeMutationEntry & entry)
+{
+    if (entry.isAlterMutation())
+        for (const auto & patch : snapshot.patches)
+            if (patch.record->metadata_version < entry.alter_version)
+                return patch.record->name;
+    return {};
 }
 
 /// Whether nothing is lost if parts that the mutation of an `ALTER` has not reached stay as they are. A new kind of command has to be
@@ -656,11 +665,9 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
     for (const auto & listed : candidates.predicate->getPartition(partition_id).jobs)
         merge_hints.onListedJob(listed.job, now);
 
-    /// Not older than the candidates. A patch that is too new only makes the job smaller.
     SetWithMemoryTracking<Int64> patches;
-    for (const auto & part : updater->getSnapshot().parts)
-        if (part.info.isPatch() && part.info.getOriginalPartitionId() == partition_id)
-            patches.insert(part.info.getDataVersion());
+    for (const auto & patch : candidates.snapshot->patches)
+        patches.insert(patch.info.getDataVersion());
 
     /// All replicas see the same parts, so each of them begins with another one.
     VectorWithMemoryTracking<const SharedMergeTreePartsUpdater::PartState *> parts;
@@ -899,12 +906,18 @@ CancellationCode StorageSharedMergeTree::killMutation(const String & mutation_id
     const auto snapshot = updater->getSnapshot();
     const auto & entries = snapshot.mutations->getEntries();
     if (const auto it = entries.find(mutation_id); it != entries.end() && it->second->isAlterMutation() && !canForgetBeforeItIsDone(it->second->commands))
+    {
         for (const auto & part : snapshot.parts)
             if (part.record->metadata_version < it->second->alter_version)
                 throw Exception(ErrorCodes::CANNOT_KILL,
                     "The mutation {} belongs to an ALTER and has not reached the part {} yet. Without it, the values of dropped or renamed "
                     "columns of the part would be lost or come back. Wait until it is done, or detach the part with DETACH PART if the mutation fails each time",
                     mutation_id, part.record->name);
+        if (const auto patch = findPatchBefore(snapshot, *it->second))
+            throw Exception(ErrorCodes::CANNOT_KILL,
+                "The mutation {} belongs to an ALTER, and the lightweight UPDATE of the patch part {} was made before it. Without the mutation, "
+                "this UPDATE would be lost for a dropped or renamed column. Run ALTER TABLE ... APPLY PATCHES first", mutation_id, *patch);
+    }
     const bool was_there = forgetMutations({mutation_id}, check_cancelled);
     /// Also if it was gone, because an earlier statement can have removed it without being confirmed.
     waitForRecovery(updater->getPosition());
@@ -919,12 +932,14 @@ bool StorageSharedMergeTree::forgetDoneMutations()
 
     Strings ids;
     {
-        const auto mutations = updater->getMutations();
+        const auto snapshot = updater->getSnapshot();
+        const auto & mutations = snapshot.mutations;
         const auto now = time(nullptr);
         std::lock_guard lock(mutation_statuses_mutex);
         VectorWithMemoryTracking<std::pair<String, time_t>> done;
-        for (const auto & [id, _] : mutations->getEntries())
-            if (const auto it = mutation_statuses.find(id); it != mutation_statuses.end() && it->second.is_done)
+        for (const auto & [id, entry] : mutations->getEntries())
+            /// Readers and merges need it for the patches from before it, although it does not change them.
+            if (const auto it = mutation_statuses.find(id); it != mutation_statuses.end() && it->second.is_done && !findPatchBefore(snapshot, *entry))
                 done.emplace_back(id, it->second.finish_time);
         if (done.size() <= to_keep)
             return false;
@@ -980,7 +995,7 @@ std::vector<MergeTreeMutationStatus> StorageSharedMergeTree::getMutationsStatus(
                 if (const auto it = entry->block_numbers.find(part.info.getPartitionId());
                     it != entry->block_numbers.end()
                         && (part.info.getDataVersion() < it->second
-                            || (entry->isAlterMutation() && !part.info.isPatch() && part.record->metadata_version < entry->alter_version)))
+                            || (entry->isAlterMutation() && part.record->metadata_version < entry->alter_version)))
                     status.parts_to_do_names.push_back(part.record->name);
 
         for (size_t i = 0; i < entry->commands.size(); ++i)

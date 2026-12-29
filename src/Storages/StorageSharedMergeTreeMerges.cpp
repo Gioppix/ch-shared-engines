@@ -62,6 +62,7 @@ namespace ErrorCodes
 namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsBool allow_experimental_replacing_merge_with_cleanup;
+    extern const MergeTreeSettingsBool apply_patches_on_merge;
     extern const MergeTreeSettingsDeduplicateMergeProjectionMode deduplicate_merge_projection_mode;
     extern const MergeTreeSettingsSeconds empty_parts_lifetime;
     extern const MergeTreeSettingsBool enable_replacing_merge_with_cleanup_for_min_age_to_force_merge;
@@ -218,6 +219,8 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::tryReadMergeCand
         SharedMergeTreeMergePredicate::State res{{}, snapshot.mutations};
         for (const auto & part : snapshot.parts)
             res.parts.add(part.info, part.record->name);
+        for (const auto & patch : snapshot.patches)
+            res.patches.push_back(patch.info);
         return res;
     };
 
@@ -254,6 +257,46 @@ std::unique_ptr<SharedMergeTreeJobs::Assignment> StorageSharedMergeTree::tryAssi
     fiu_do_on(FailPoints::smt_assign_job_conflict, { joined.keeper->set(joined.table->jobsPath(partition_id), "", -1); });
     return SharedMergeTreeJobs(joined.table).tryAssign(
         joined.keeper, joined.epoch, candidates.predicate->getPartition(partition_id), session->makeFence(joined), job);
+}
+
+std::expected<MergeTreeData::DataPartsVector, PreformattedMessage> StorageSharedMergeTree::choosePatchesForMerge(
+    const MergeCandidates & candidates, const PartsRange & range) const
+{
+    const auto & patches = candidates.snapshot->patches;
+    if (patches.empty())
+        return DataPartsVector{};
+
+    auto get_version = [](const auto & part) { return part.info.getDataVersion(); };
+    const Int64 lowest = std::ranges::min(range | std::views::transform(get_version));
+    Int64 version = std::ranges::max(range | std::views::transform(get_version));
+
+    UnorderedSetWithMemoryTracking<String> chosen;
+    for (const auto & patch : candidates.predicate->getPatchesToApplyOnMerge(range))
+    {
+        /// The result has at least the version of its newest source, so the older sources need all patches up to it in any case.
+        if (get_version(patch) > version && !(*getSettings())[MergeTreeSetting::apply_patches_on_merge])
+            continue;
+        chosen.insert(patch.name);
+    }
+    for (const auto & patch : patches)
+        if (chosen.contains(patch.record->name))
+            version = std::max(version, get_version(patch));
+
+    DataPartsVector res;
+    for (const auto & patch : patches)
+    {
+        if (get_version(patch) <= lowest || get_version(patch) > version)
+            continue;
+        /// Whoever reads the result takes this patch for applied, because it has a lower version.
+        if (!chosen.contains(patch.record->name))
+            throw Exception(ErrorCodes::LOGICAL_ERROR,
+                "The merge of the parts from {} to {} would get the version {}, but it does not apply the patch part {}",
+                range.front().name, range.back().name, version, patch.record->name);
+        if (!patch.part)
+            return std::unexpected(PreformattedMessage::create("The patch part {} is not open yet", patch.record->name));
+        res.push_back(patch.part);
+    }
+    return res;
 }
 
 std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSharedMergeTree::selectMerge(
@@ -298,7 +341,10 @@ std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSha
         res.ttl_merge_time = [this, partition_id, type = res.future_part->merge_type] { merger_mutator.rollbackTTLMergeTime(partition_id, type); };
     }
     res.future_part->final = choices->front().merge_coverage == MergeCoverage::FullPartition;
-    res.future_part->assign(std::move(parts), /*patch_parts_=*/ {}, /*projection=*/ nullptr);
+    auto patches = choosePatchesForMerge(candidates, range);
+    if (!patches)
+        return std::unexpected(SelectMergeFailure{SelectMergeFailure::Reason::CANNOT_SELECT, std::move(patches.error())});
+    res.future_part->assign(std::move(parts), std::move(*patches), /*projection=*/ nullptr);
     res.reserved_space = reserveSpace(bytes);
     res.future_part->updatePath(*this, res.reserved_space.get());
 

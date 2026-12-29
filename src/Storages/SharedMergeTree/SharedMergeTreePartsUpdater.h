@@ -65,7 +65,16 @@ public:
         /// The last entry that has removed parts or changed the mutations. Whatever is mutated now was mutated after this entry already.
         Int64 last_removal = -1;
         VectorWithMemoryTracking<PartState> parts;
+        /// The patch parts, which nobody may take for ordinary ones. With a list of partitions, those for the parts of these partitions.
+        VectorWithMemoryTracking<PartState> patches;
         SharedMergeTreeMutationsPtr mutations;
+
+        /// For the few who treat them alike.
+        void forEachPart(auto && function) const
+        {
+            std::ranges::for_each(parts, function);
+            std::ranges::for_each(patches, function);
+        }
     };
 
     using Floor = SharedMergeTreeKeeper::Floor;
@@ -175,8 +184,8 @@ public:
     bool isAnyPartInUse() const;
     /// Before a query takes its snapshot. Throws if this replica has no state that it may show.
     void waitForQuery(bool sequential_consistency, const JoinedPtr & joined_, const CheckCancelled & check_cancelled);
-    /// All parts at one position, opened. With a partition only its parts, so that an unreadable part of another one does not
-    /// matter.
+    /// All parts at one position, opened, and the patch parts among them. With a partition only its parts and the patch parts for them, so
+    /// that an unreadable part of another one does not matter.
     /// `mutations_of_state` gets the mutations at the same position.
     MergeTreeData::DataPartsVector getOpenedParts(
         const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {},
@@ -190,9 +199,13 @@ public:
     /// Changes with each part that is added without being opened.
     UInt64 getUnopenedGeneration() const { return unopened_generation; }
     size_t getUnopenedCount() const { return unopened_count; }
+    /// Changes with each patch part that is added or removed.
+    UInt64 getPatchesGeneration() const { return patches_generation; }
+    size_t getPatchesCount() const { return patches_count; }
 
     struct Totals
     {
+        /// Without the rows of patch parts, which only have new values for rows of other parts.
         size_t rows = 0;
         size_t bytes = 0;
         size_t uncompressed_bytes = 0;
@@ -386,6 +399,8 @@ private:
     Int64 last_removal = -1;
     std::atomic<UInt64> unopened_generation = 0;
     std::atomic<size_t> unopened_count = 0;
+    std::atomic<UInt64> patches_generation = 0;
+    std::atomic<size_t> patches_count = 0;
     /// A backup can still use it when the table is gone.
     const std::shared_ptr<std::atomic<size_t>> removing_entries = std::make_shared<std::atomic<size_t>>(0);
     std::atomic<Int64> oldest_unapplied_time = 0;

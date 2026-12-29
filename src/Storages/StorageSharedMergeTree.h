@@ -118,7 +118,8 @@ public:
     bool supportsCopyInsteadOfHardlinks() const override { return false; }
 
     /// Waits for the inserts that were acknowledged on this replica and for the parts that are not open yet.
-    std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr, SharedMergeTreeMutationsPtr> getPartsForStorageSnapshot(ContextPtr local_context) const override;
+    std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr, SharedMergeTreeMutationsPtr, DataPartsVectorPtr>
+    getPartsForStorageSnapshot(ContextPtr local_context) const override;
 
     bool supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
     std::optional<UInt64> totalRows(ContextPtr query_context) const override;
@@ -415,6 +416,9 @@ private:
     MergeCandidates readMergeCandidates(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
         bool in_schedule_pool, bool for_mutations = false) const;
+    /// The patch parts that a merge of these parts applies. Not all that are there, but all up to the version that its result gets. Without a
+    /// value if one of them is not open yet.
+    std::expected<DataPartsVector, PreformattedMessage> choosePatchesForMerge(const MergeCandidates & candidates, const PartsRange & range) const;
     /// The structure can be newer than the mutations of the predicate.
     MergeCandidates tryReadMergeCandidates(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
