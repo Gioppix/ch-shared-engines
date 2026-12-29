@@ -86,6 +86,8 @@ public:
     {
         Int64 position = -1;
         VectorWithMemoryTracking<std::shared_ptr<TrackedPart>> parts;
+        /// The patch parts of the same partitions. Nothing holds them, a backup only has to know which parts still need them.
+        VectorWithMemoryTracking<MergeTreePartInfo> patches;
         SharedMergeTreeMutationsPtr mutations;
         /// How many log entries stay because of parts that somebody holds. Updated with the position of the replica.
         std::shared_ptr<const std::atomic<size_t>> removing_entries;

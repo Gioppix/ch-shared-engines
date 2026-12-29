@@ -1177,8 +1177,14 @@ SharedMergeTreePartsUpdater::HeldParts SharedMergeTreePartsUpdater::holdParts(co
     res.mutations = getMutations();
     for (const auto & [info, part] : parts)
     {
-        if (partition_ids && !partition_ids->contains(info.getPartitionId()))
+        /// The partition of a patch part has another name than the one that it belongs to.
+        if (partition_ids && !partition_ids->contains(info.getOriginalPartitionId()))
             continue;
+        if (info.isPatch())
+        {
+            res.patches.push_back(info);
+            continue;
+        }
         res.parts.push_back(part);
         part->is_held = true;
     }
