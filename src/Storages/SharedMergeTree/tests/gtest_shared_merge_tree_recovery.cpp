@@ -676,7 +676,7 @@ TEST(SharedMergeTreeRecoveryState, Parts)
     ASSERT_EQ(folded.state.tokens.size(), 1);
     EXPECT_EQ(folded.state.tokens.front().uid, epoch_a + "-c1");
     EXPECT_EQ(folded.state.tokens.front().block, 6);
-    EXPECT_NO_THROW(parseRecord<TableState>(serializeRecord(folded.state)));
+    EXPECT_NO_THROW(parseRecord<TableState>(serializeRecord(withSegment(FoldedState(folded)))));
 }
 
 TEST(SharedMergeTreeRecoveryState, Tokens)
