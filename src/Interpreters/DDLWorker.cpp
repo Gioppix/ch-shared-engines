@@ -828,7 +828,7 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
                     storage = DatabaseCatalog::instance().tryGetTable(table_id, context);
                     /// `SYSTEM RESTART REPLICA` takes the table away and holds this guard until it is back. Without the table, nobody would
                     /// see that only one replica of the shard may execute the task.
-                    if (!storage && !table_id.database_name.empty() && canBeExecutedOnLeader(task.query))
+                    if (!storage && !task.is_committed_by_this_host && !table_id.database_name.empty() && canBeExecutedOnLeader(task.query))
                     {
                         const auto guard = DatabaseCatalog::instance().getDDLGuard(table_id.database_name, table_id.table_name, nullptr);
                         storage = DatabaseCatalog::instance().tryGetTable(table_id, context);

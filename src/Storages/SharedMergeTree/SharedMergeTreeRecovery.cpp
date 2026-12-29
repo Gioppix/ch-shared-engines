@@ -9,8 +9,11 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <base/sleep.h>
+#include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/ThreadGroupSwitcher.h>
+#include <Common/ThreadStatus.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
@@ -34,6 +37,7 @@ namespace FailPoints
 {
     extern const char smt_drop_table_throw_before_end[];
     extern const char smt_recovery_task_pause[];
+    extern const char smt_recovery_client_repeats_write[];
     extern const char smt_recovery_throw_before_position[];
     extern const char smt_recovery_write_base_always[];
 }
@@ -71,6 +75,28 @@ bool startsWith(const VectorWithMemoryTracking<Delta::Entry> & entries, const Ve
     return entries.size() >= prefix.size()
         && std::equal(prefix.begin(), prefix.end(), entries.begin(),
             [](const auto & left, const auto & right) { return left.number == right.number && left.text == right.text; });
+}
+
+/// The S3 client repeats a request that fails for up to an hour, and only the group of its thread can tell it to stop. `check` throws if
+/// nobody waits for the request any more.
+ThreadGroupPtr makeStoppableGroup(const ContextPtr & context, std::function<void()> check)
+{
+    const auto parent = CurrentThread::getGroup();
+    auto group = parent ? ThreadGroup::createNested(parent) : ThreadGroup::createWithoutQueryContext(context);
+    auto is_stopped = [check]
+    {
+        try
+        {
+            check();
+            return false;
+        }
+        catch (...) // Ok: whoever has begun the request finds out by itself
+        {
+            return true;
+        }
+    };
+    group->setQueryCancellationPredicates(std::move(is_stopped), std::move(check));
+    return group;
 }
 
 String describeEntry(const VectorWithMemoryTracking<Delta::Entry> & entries, const VectorWithMemoryTracking<Delta::Entry> & found)
@@ -345,6 +371,17 @@ bool SharedMergeTreeRecovery::writeDelta(const Joined & current)
 
     const auto name = getDeltaName(read.recovery.generation, read.recovery.position);
     const Delta own{*read.recovery.id, std::move(read.entries), {}};
+    while (true)
+    {
+        /// What the S3 client does while the object storage refuses the request.
+        bool is_refused = false;
+        fiu_do_on(FailPoints::smt_recovery_client_repeats_write, { is_refused = true; });
+        if (!is_refused)
+            break;
+        if (CurrentThread::get().isQueryCanceled())
+            throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure to write {}", name);
+        sleepForMilliseconds(100);
+    }
     const auto delta = storage.getRecoveryObjects(table.getMarker().incarnation).writeOnce(name, own);
     if (delta.from_id != own.from_id || delta.entries.size() != own.entries.size() || !startsWith(delta.entries, own.entries))
     {
@@ -438,14 +475,18 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
         return;
 
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeRecovery::waitForEntry");
+    const auto check = [&]
+    {
+        check_cancelled();
+        if (stopped)
+            throw Exception(ErrorCodes::ABORTED, "The table is shut down");
+    };
     size_t failures = 0;
     try
     {
         while (true)
         {
-            check_cancelled();
-            if (stopped)
-                throw Exception(ErrorCodes::ABORTED, "The table is shut down");
+            check();
 
             std::unique_lock lock(write_mutex, std::chrono::milliseconds(100));
             if (position >= entry)
@@ -466,6 +507,8 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
             }
             try
             {
+                const ThreadGroupSwitcher switcher(
+                    makeStoppableGroup(storage.getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
                 if (current && writeDelta(*current))
                 {
                     failures = 0;
@@ -499,6 +542,14 @@ void SharedMergeTreeRecovery::run()
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeRecovery::run");
     const UInt64 period_ms = getPeriodMs();
     UInt64 next_run_ms = std::max<UInt64>(1, period_ms / 3);
+    /// Otherwise a `DROP TABLE` would wait for a request that the object storage refuses.
+    const auto check = [this]
+    {
+        if (stopped)
+            throw Exception(ErrorCodes::ABORTED, "The table is shut down");
+    };
+    const ThreadGroupSwitcher switcher(
+        makeStoppableGroup(storage.getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
     try
     {
         /// While the table is not used, this costs nothing.

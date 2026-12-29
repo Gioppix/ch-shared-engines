@@ -117,6 +117,7 @@ namespace DB
     REGULAR(smt_load_parts_out_of_memory) \
     REGULAR(smt_drop_table_throw_before_end) \
     REGULAR(smt_recovery_throw_before_position) \
+    REGULAR(smt_recovery_client_repeats_write) \
     REGULAR(smt_recovery_write_base_always) \
     PAUSEABLE(smt_insert_pause_before_commit) \
     PAUSEABLE_ONCE(smt_insert_pause_before_send) \

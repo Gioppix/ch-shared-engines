@@ -29,6 +29,7 @@ function disable_failpoints()
     sql "SYSTEM DISABLE FAILPOINT smt_updater_fail_at_request"
     sql "SYSTEM DISABLE FAILPOINT restart_replica_fail_after_detach"
     sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+    sql "SYSTEM DISABLE FAILPOINT smt_recovery_client_repeats_write"
     sql "SYSTEM DISABLE FAILPOINT ddl_worker_short_wait_for_durability"
 }
 trap disable_failpoints EXIT
@@ -149,13 +150,14 @@ for table in alias view; do
 done
 
 echo "-- the statement is killed before that. The worker of the database reports it"
-sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
+# The client of the object storage repeats the request, and only what waits for it can end that.
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_client_repeats_write"
 start_truncate "${CLICKHOUSE_DATABASE}_2"
 insert_later 3
 kill_truncate "${CLICKHOUSE_DATABASE}_2"
 get_error
 show_reports
-sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+sql "SYSTEM DISABLE FAILPOINT smt_recovery_client_repeats_write"
 wait
 wait_for_report
 show_reports
@@ -239,6 +241,7 @@ sql "SELECT k FROM $db.t"
 
 echo "-- it takes too long, so the entry is never reported, and the next ones get through"
 sql "SYSTEM ENABLE FAILPOINT ddl_worker_short_wait_for_durability"
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_client_repeats_write"
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
 start_truncate "${CLICKHOUSE_DATABASE}_4"
 wait
