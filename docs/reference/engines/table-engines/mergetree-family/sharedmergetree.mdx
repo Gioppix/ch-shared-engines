@@ -354,12 +354,12 @@ GROUP BY parts ORDER BY rows_twice DESC;
 
 If all rows of an attached part are there twice, take it out again with `ALTER TABLE events DETACH PART 'its new name'`, and drop it.
 
-- **A part is refused with `INSERT_WAS_DEDUPLICATED` if the table knows that it has rows of it.** If the message says that it knows *all* deduplication tokens of the part, drop the part. If it knows only some of them, do not: an asynchronous insert has rows of several clients in one part, and only some of them have repeated theirs. Attach it with `deduplicate_insert = 'disable'`, and delete the rows that are there twice.
+- **A part is refused with `INSERT_WAS_DEDUPLICATED` if the table knows that it has rows of it.** If the message says that it knows *all* deduplication tokens of the part, drop the part. If it knows only some of them, do not: an asynchronous insert has rows of several clients in one part, and only some of them have repeated theirs. Attach it with `deduplicate_insert = 'disable'` in addition to the setting above, and delete the rows that are there twice.
 - An insert that is repeated after its part was attached is recognized, as long as the table keeps its token (`replicated_deduplication_window` and `replicated_deduplication_window_seconds`).
 - **This needs deduplication.** If the insert was made without it, or if the client puts the rows into other blocks when it repeats them, the table cannot tell. The same holds for a repeated `INSERT ... SELECT` without `ORDER BY ALL` or an `insert_deduplication_token`.
 - An insert whose objects are missing or damaged is not offered. The server log names it ("Leaving out the insert").
 - `ATTACH PARTITION` leaves these parts out.
-- If an `ALTER` was lost too, repeat it first, exactly as it was. A part that was written after it is refused until then. An index, a projection or statistics with the same name but another definition would give wrong results for it.
+- If an `ALTER` was lost too, repeat it first, exactly as it was. A part that was written after it is refused until then, and is attached without its indexes, projections and statistics. If the table has projections, run `MATERIALIZE PROJECTION` afterwards.
 
 ## Restore a dropped partition {#restore-a-dropped-partition}
 
