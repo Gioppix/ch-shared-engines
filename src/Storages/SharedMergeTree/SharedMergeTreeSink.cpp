@@ -444,6 +444,8 @@ bool SharedMergeTreeSink::waitForDuplicates(const SharedMergeTreeSession::Joined
             if (query_status)
                 query_status->checkTimeLimit();
         });
+        /// The client hears that the rows are there already, so a query after this one has to see them.
+        storage.updater->show(storage.updater->getPosition());
     }
     catch (const Exception & e)
     {
@@ -718,6 +720,7 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
     may_be_committed = true;
     storage.updater->acknowledge(*sequence, uid, SharedMergeTreePartsUpdater::Durability::Keeper);
     attempt.setCommitted();
+    storage.updater->show(*sequence);
     LOG_DEBUG(storage.log, "Inserted the part {} ({}) with the log entry {}", part->name, uid, *sequence);
     return *sequence;
 }

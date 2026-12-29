@@ -28,7 +28,11 @@ function wait_for()
     echo "timeout: $1"
 }
 
-trap 'sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"' EXIT
+trap 'sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"; sql "SYSTEM START CLEANUP"' EXIT
+
+# The failpoint stops the first cleaner that comes there, also the one of a table that another test has left. Tables that are created later are
+# not stopped by this.
+sql "SYSTEM STOP CLEANUP"
 
 for i in 1 2; do
     sql "CREATE TABLE r$i (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '$i') PARTITION BY p ORDER BY k
