@@ -22,7 +22,7 @@ function sql()
 
 function clean_up()
 {
-    for name in smt_cleaner_pause_after_entry smt_backup_pause_before_open smt_disconnect_like_crash smt_session_pause; do
+    for name in smt_cleaner_pause_after_entry smt_backup_pause_before_open smt_disconnect_like_crash smt_join_out_of_memory; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -47,6 +47,7 @@ function create()
 }
 
 function count_retired() { sql "SELECT count() FROM system.zookeeper WHERE path = '$path/retired'"; }
+function get_epoch() { sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/members' AND name = '1'"; }
 # 0 if there was none yet.
 function get_round() { sql "SELECT max(mzxid) FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"; }
 
@@ -92,12 +93,16 @@ count_retired
 
 echo "-- a round loses its session, and the next ones have none"
 release session
-sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+epoch=$(get_epoch)
+sql "SYSTEM ENABLE FAILPOINT smt_join_out_of_memory"
 sql "SYSTEM RECONNECT ZOOKEEPER"
-sql "SYSTEM WAIT FAILPOINT smt_session_pause PAUSE"
+wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'session_1'"
 sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"
+# There is a run in each second.
 sleep 4
-sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+sql "SYSTEM DISABLE FAILPOINT smt_join_out_of_memory"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'session_1'"
+[[ $(get_epoch) == "$epoch" ]] || echo "the epoch has changed"
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/retired'"
 count_retired
 
