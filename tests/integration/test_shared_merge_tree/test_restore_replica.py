@@ -89,38 +89,7 @@ def restore():
             result.result()
 
 
-def test_replicated_database():
-    """A server that has missed a `CREATE TABLE` repeats it after `SYSTEM RESTORE DATABASE REPLICA`. Then the table must not begin again empty."""
-    for node in (node1, node2):
-        node.query("CREATE DATABASE db ENGINE = Replicated('/clickhouse/databases/db', 's', '{replica}')")
-    node2.stop_clickhouse(kill=True)
-    node1.query(
-        "CREATE TABLE db.t (k UInt64) ENGINE = SharedMergeTree PARTITION BY k ORDER BY k "
-        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000",
-        settings={"distributed_ddl_task_timeout": 0},
-    )
-    node1.query("INSERT INTO db.t VALUES (1), (2)")
-    # It returns when the object storage has everything before it, too.
-    node1.query("ALTER TABLE db.t DROP PARTITION 2")
-
-    lose_keeper()
-    assert "Then use SYSTEM RESTORE DATABASE REPLICA db first" in node1.query_and_get_error("SYSTEM RESTORE REPLICA db.t FORCE")
-    for node in (node1, node2):
-        node.query("SYSTEM RESTORE DATABASE REPLICA db")
-    node2.wait_for_log_line("Cannot create a table at .* because the object storage still has the data of the table")
-    node1.query("SYSTEM RESTORE REPLICA db.t FORCE")
-    node2.query("SYSTEM SYNC DATABASE REPLICA db")
-    for node in (node1, node2):
-        assert node.query("SELECT k FROM db.t") == "1\n"
-    node2.query("INSERT INTO db.t VALUES (3)")
-    node1.query("SYSTEM SYNC REPLICA db.t")
-    assert node1.query("SELECT k FROM db.t ORDER BY k") == "1\n3\n"
-
-
 def test_keeper_is_lost_twice():
-    for node in (node1, node2):
-        # The other test leaves its table for the audit, and it would be lost here.
-        node.query("DROP DATABASE IF EXISTS db SYNC")
     for node in (node1, node2):
         node.query(
             "CREATE TABLE t (p UInt8, k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/t', '{replica}') "
@@ -205,3 +174,36 @@ def test_keeper_is_lost_twice():
     node1.query(alter)
     node1.query(attach(5))
     assert node1.query("SELECT count(), sum(late) FROM t WHERE p = 5") == "10\t20\n"
+
+
+def test_replicated_database():
+    """A server that has missed a `CREATE TABLE` repeats it after `SYSTEM RESTORE DATABASE REPLICA`. Then the table must not begin again empty."""
+    for node in (node1, node2):
+        node.query("CREATE DATABASE db ENGINE = Replicated('/clickhouse/databases/db', 's', '{replica}')")
+    node2.stop_clickhouse(kill=True)
+    node1.query(
+        "CREATE TABLE db.t (k UInt64) ENGINE = SharedMergeTree PARTITION BY k ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000",
+        settings={"distributed_ddl_task_timeout": 0},
+    )
+    node1.query("INSERT INTO db.t VALUES (1), (2)")
+    # It returns when the object storage has everything before it, too.
+    node1.query("ALTER TABLE db.t DROP PARTITION 2")
+
+    lose_keeper()
+    assert "Then use SYSTEM RESTORE DATABASE REPLICA db first" in node1.query_and_get_error("SYSTEM RESTORE REPLICA db.t FORCE")
+    for node in (node1, node2):
+        node.query("SYSTEM RESTORE DATABASE REPLICA db")
+    node2.wait_for_log_line("Cannot create a table at .* because the object storage still has the data of the table")
+    node1.query("SYSTEM RESTORE REPLICA db.t FORCE")
+    node2.query("SYSTEM SYNC DATABASE REPLICA db")
+    for node in (node1, node2):
+        assert node.query("SELECT k FROM db.t") == "1\n"
+    node2.query("INSERT INTO db.t VALUES (3)")
+    node1.query("SYSTEM SYNC REPLICA db.t")
+    assert node1.query("SELECT k FROM db.t ORDER BY k") == "1\n3\n"
+
+    # The table of the other test was lost, too.
+    for node in (node1, node2):
+        for table in node.query("SELECT name FROM system.tables WHERE database = 'default' AND engine = 'SharedMergeTree'").split():
+            node.query(f"SYSTEM RESTORE REPLICA {table} FORCE")
