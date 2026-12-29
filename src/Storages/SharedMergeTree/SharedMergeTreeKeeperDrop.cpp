@@ -36,6 +36,7 @@ bool isDirectory(std::string_view name)
     static constexpr std::string_view directories[] =
     {
         "parts", "detached", "retired", "log", "block_numbers", "jobs", "attempts", "deduplication_hashes", "mutations", "closed_epochs",
+        "lightweight_updates",
     };
     return std::ranges::contains(directories, name);
 }
@@ -62,6 +63,10 @@ void checkChild(std::string_view parent, std::string_view name)
         SharedMergeTreeKeeper::parseLogName(name);
     else if (parent == "mutations")
         RecordIO::checkMutationID(name);
+    else if (parent == "lightweight_updates")
+        RecordIO::require(name == "lock" || name == "in_progress", "node of the locks of updates");
+    else if (parent == "lightweight_updates/in_progress")
+        RecordIO::require(name.starts_with("update-"), "lock of an update");
 }
 
 /// Only these records can hold references.
@@ -296,7 +301,7 @@ void SharedMergeTreeKeeper::removeTree(
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected node {}/{} under dropping table", table_path, name);
 
     /// A table has only two levels below its directories, with the extra
-    /// level used by partition fences. Never recurse into an unknown tree.
+    /// level used by partition fences and by the locks of updates. Never recurse into an unknown tree.
     Strings remaining;
     for (const auto & name : top)
     {
@@ -310,13 +315,13 @@ void SharedMergeTreeKeeper::removeTree(
         Strings records;
         if (!childrenOf(path, records))
             return;
-        if (name == "block_numbers" || name == "jobs")
-            for (const auto & partition : records)
+        if (name == "block_numbers" || name == "jobs" || name == "lightweight_updates")
+            for (const auto & parent : records)
             {
                 if (check_cancelled)
                     check_cancelled();
                 Strings fences;
-                if (!childrenOf(partition, fences) || !remove(fences))
+                if (!childrenOf(parent, fences) || !remove(fences))
                     return;
             }
         if (!remove(records))
