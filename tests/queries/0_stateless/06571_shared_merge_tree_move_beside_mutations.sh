@@ -38,7 +38,7 @@ function with_mutation()
     sql "ALTER TABLE source UPDATE v = 2 IN PARTITION $3 WHERE 1"
     sql "SYSTEM DISABLE FAILPOINT $1"
     wait
-    sql "SELECT _table, groupUniqArray(p) FROM (SELECT _table, p FROM merge(currentDatabase(), '^(source|destination)$') ORDER BY ALL) GROUP BY _table ORDER BY _table"
+    sql "SELECT _table, arraySort(groupUniqArray(p)) FROM merge(currentDatabase(), '^(source|destination)$') GROUP BY _table ORDER BY _table"
 }
 
 echo "-- a mutation of another partition: one commit is enough"

@@ -779,7 +779,9 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
                 e.addMessage("These partitions were {} before the error: {}", detach ? "detached" : "removed", fmt::join(finished, ", "));
             throw;
         }
-        finished.push_back(id);
+        /// Not one that was empty.
+        if (statement.hasCommitted())
+            finished.push_back(id);
     }
 }
 
