@@ -75,6 +75,7 @@ namespace FailPoints
     extern const char smt_join_out_of_memory[];
     extern const char smt_join_throw_before_request[];
     extern const char smt_session_pause[];
+    extern const char smt_session_pause_before_joined[];
     extern const char smt_drop_table_throw_before_cleanup[];
 }
 
@@ -349,10 +350,14 @@ time_t SharedMergeTreeSession::getReadonlyStartTime() const
 
 void SharedMergeTreeSession::setJoined(JoinedPtr joined_)
 {
-    std::lock_guard lock(mutex);
-    readonly_metric.reset();
-    joined = std::move(joined_);
-    readonly_reason.clear();
+    FailPointInjection::pauseFailPoint(FailPoints::smt_session_pause_before_joined);
+    {
+        std::lock_guard lock(mutex);
+        readonly_metric.reset();
+        joined = std::move(joined_);
+        readonly_reason.clear();
+    }
+    callbacks.wake();
 }
 
 void SharedMergeTreeSession::setReadonly(const String & reason, bool can_read, bool ends_by_itself)

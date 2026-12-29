@@ -1,0 +1,8 @@
+-- the same epoch goes on in a new session
+before	0	0
+done
+1	1
+-- a new epoch. Its parts are there a moment before the session
+before	0	0
+done
+1	1
