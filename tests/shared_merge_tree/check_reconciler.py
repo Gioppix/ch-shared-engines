@@ -3100,6 +3100,19 @@ class AuditTest(unittest.TestCase):
                 self.audit(expect_retained_drops=True)[1],
             )
 
+        # Without the option, the blobs may be deleted already. But if some are left, another table has to use them.
+        gone = f"{at_drop} 0 of 1 blobs"
+        with patch.dict(self.objects):
+            self.objects.pop(last)
+            self.assertIn(gone, self.audit(gc_seconds=10)[1])
+            self.objects.pop(BLOB)
+            self.assertEqual(self.audit(), (0, ""))
+            self.assertIn(gone, self.audit(expect_retained_drops=True)[1])
+        with patch.dict(self.objects):
+            self.objects.pop(delta)
+            self.put_base(3, uid, [("part", new), ("part", new.replace("p_2_2_1", "p_3_3_1").replace(uid, f"{EPOCH}-i2"))])
+            self.assertIn(f"{EPOCH}-i2 has 0 of 1", self.audit(gc_seconds=10)[1])
+
         data = self.objects[index]
         for path, changed in (
             (index, data[:-4]),
@@ -3115,6 +3128,65 @@ class AuditTest(unittest.TestCase):
             with self.subTest(path=path, size=len(changed)), patch.dict(self.objects, {path: changed}):
                 with self.assertRaises(ValueError):
                     self.audit(expect_retained_drops=True)
+
+    def test_last_steps_of_dropped_tables(self):
+        """When the blobs are gone: the index, the chain, `table`, the node. What was decided stays."""
+        self.write_deltas()
+        node = f"/root/dropped_tables/{INC}"
+        self.nodes[node] = self.nodes.pop(f"/root/tables/{INC}")
+        self.remove_table()
+        end = self.put_end()
+        index, start = f"recovery_index/{zlib.crc32(b'/t'):08x}/{INC}", f"recovery/{INC}/start-0000000001"
+        blobs = {path: data for path, data in self.objects.items() if not path.startswith("recovery")}
+        self.assertTrue(blobs)
+        for path in blobs:
+            self.objects.pop(path)
+        chain = [path for path in self.objects if path not in (index, start, end, TABLE)]
+        self.assertGreater(len(chain), 2)
+        self.assertEqual(self.audit(), (0, ""))
+
+        self.objects.pop(index)
+        self.assertEqual(self.audit(), (0, ""))
+        with patch.dict(self.objects, blobs):
+            self.assertIn(f"missing entry of {INC} in the index by path", self.audit()[1])
+        with patch.dict(self.objects):
+            self.objects.pop(start)
+            self.assertIn("missing start", self.audit()[1])
+        with patch.dict(self.objects):
+            self.objects.pop(end)
+            self.assertIn("missing end", self.audit()[1])
+        late = {path: self.objects.pop(path) for path in chain[1:]}
+        self.assertEqual(self.audit(), (0, ""))
+        self.assertIn(f"pending {chain[0]}", self.output.getvalue())
+        self.objects.pop(chain[0])
+        self.assertEqual(self.audit(), (0, ""))
+
+        table = self.objects.pop(TABLE)
+        self.assertEqual(self.audit(), (0, ""))
+        with patch.dict(self.objects, late):
+            self.assertEqual(self.audit(), (0, ""))
+            self.assertIn(f"late {chain[1]}", self.output.getvalue())
+        with patch.dict(self.objects, blobs):
+            self.assertIn("early table marker removal", self.audit()[1])
+
+        self.nodes.pop(node)
+        self.assertEqual(self.audit(), (0, ""))
+        for path in (start, end):
+            self.assertIn(f"permanent {path}", self.output.getvalue())
+        for changes in (
+            {start: None},
+            {end: None},
+            {end: encode(f"decision: successor\nroot id: {EPOCH}\nsuccessor: {'9' * 32}\n")},
+            {end: encode(f"decision: dropped\nroot id: {'9' * 32}\n")},
+            {TABLE: table},
+            blobs,
+            late,
+            {index: encode("path: /t\nend\n")},
+        ):
+            with self.subTest(changes=list(changes)), patch.dict(self.objects, changes):
+                for path in [path for path, data in self.objects.items() if data is None]:
+                    self.objects.pop(path)
+                self.assertIn("orphan", self.audit()[1])
 
     def test_recovery_deltas(self):
         self.write_deltas()

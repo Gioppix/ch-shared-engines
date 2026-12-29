@@ -53,6 +53,8 @@ from records import (
 
 # The entry of an incarnation in the index by path.
 INDEX_KEY = rf"recovery_index/([0-9a-f]{{8}})/({HEX})"
+# Of the objects below `recovery/<incarnation>/`, these are never deleted.
+PERMANENT_NAME = r"end|(?:start|generation)-0{9}1"
 
 # Merges of an ordinary, aggregating, replacing, graphite or coalescing table keep at least one row.
 # Those of a collapsing or summing one, or with one of the `REMOVING_KEYS`, can remove them all.
@@ -379,12 +381,14 @@ class Audit:
         self.refs = {}
         self.epochs = {}
         self.root_ids = {}
-        # The tables with the feature `recovery`, and what their first state has to contain.
+        # The tables with the feature `recovery draft`, and what their first state has to contain.
         self.recovery = {}
         self.recovery_objects = defaultdict(dict)
         # The entries in the index by path, each with its hash, and the sizes of the blobs of dropped tables.
         self.path_index = defaultdict(list)
         self.dropped_blobs = defaultdict(dict)
+        # The objects of tables that have no node any more.
+        self.removed = defaultdict(dict)
         self.log_texts = defaultdict(dict)
         self.insert_tokens = {}
         self.errors = Findings()
@@ -1053,8 +1057,13 @@ class Audit:
                 )
 
     def add_recovery_object(self, inc, name, path):
-        """Whether an object below `recovery/<incarnation>/` can belong there. Nothing deletes those of a dropped table yet."""
-        if name == "end":
+        """Whether an object below `recovery/<incarnation>/` can belong there."""
+        if inc not in self.tables and inc not in self.unregistered:
+            # The node of a dropped table goes last, and what was decided stays for ever.
+            if not re.fullmatch(PERMANENT_NAME, name):
+                return False
+            self.removed[inc][name] = path
+        elif name == "end":
             # Every table can have it, whether recovery is on or not.
             if inc not in self.tables:
                 return False
@@ -1085,11 +1094,15 @@ class Audit:
             objects = dict(self.recovery_objects[inc])
             end = objects.pop("end", None)
             # Each server writes the index by path before its first commit, and `start` is older than that and is never deleted.
-            had_recovery = table or objects or inc in self.path_index
+            had_recovery = table or objects or self.path_index.get(inc)
             if end or had_recovery:
                 self.check_end(inc, end)
             if not had_recovery:
                 continue
+            if end and inc in self.dropped and not self.path_index.get(inc) and not self.expect_retained_drops:
+                if not any(owner == inc for owner, _ in self.dropped_blobs):
+                    self.check_last_steps(inc, objects)
+                    continue
             deltas = {
                 number(name[-20:].lstrip("0") or "0", 63): name for name in objects if name.startswith("delta-")
             }
@@ -1134,6 +1147,28 @@ class Audit:
                     if self.position_of(name) not in ends:
                         self.errors.append(f"{name} of {inc} is not at an end of the chain")
                     print(f"pending {segments[name]}")
+
+    def check_last_steps(self, inc, objects):
+        """When no blob is left, the entry in the index goes first, then the chain, `table` and the node."""
+        if "start-0000000001" not in objects:
+            self.errors.append(f"missing start of the recovery of {inc}")
+        state = "pending" if f"{self.prefix}recovery/{inc}/table" in self.objects else "late"
+        for name, path in sorted(objects.items()):
+            if not re.fullmatch(PERMANENT_NAME, name):
+                print(f"{state} {path}")
+
+    def check_removed(self):
+        """What is left for ever of a dropped table with recovery."""
+        for inc, objects in sorted(self.removed.items()):
+            is_known = False
+            if "end" in objects and "start-0000000001" in objects:
+                fields = record(lines(self.bucket.read(objects["end"])), {"decision": 1, "root id": 1}, {"successor": 1})
+                is_known = fields == {"decision": "dropped", "root id": self.root_id}
+            for path in objects.values():
+                if is_known:
+                    print(f"permanent {path}")
+                else:
+                    self.orphan(path, self.objects[path][1].timestamp())
 
     def check_end(self, inc, path):
         """The decision how an incarnation ended. It is written before the registration of the dropped table."""
@@ -1321,6 +1356,7 @@ class Audit:
     def check_dropped_state(self, inc, base, parts, chain):
         """The chain describes the table at the moment of its drop. As long as its objects are kept, its rows can come back."""
         state, *_ = self.fold(inc, base, parts, chain)
+        errors = []
         for uid, (kind, part) in sorted(state.items()):
             # Blobs that it has borrowed from another table are only there as long as that table has them.
             needed = {uid: (part.count, part.size)}
@@ -1328,19 +1364,25 @@ class Audit:
             for owner, (count, size) in needed.items():
                 sizes = self.dropped_blobs.get((inc, owner), {})
                 if len(sizes) != count or max(sizes, default=-1) >= count:
-                    self.errors.append(
+                    errors.append(
                         f"{part.name} was in {kind} of {inc} at its drop, but {owner} has {len(sizes)} of {count} blobs"
                     )
                 elif sum(sizes.values()) != size:
-                    self.errors.append(
-                        f"{part.name} was in {kind} of {inc} at its drop, but {owner} has wrong total bytes"
-                    )
+                    errors.append(f"{part.name} was in {kind} of {inc} at its drop, but {owner} has wrong total bytes")
         # The blobs of an insert that has failed, or of a part from before the base. Or an entry is missing at the end of the chain.
         known = state.keys() | {
             part.uid for entry in chain.values() for part in [*entry.additions, *entry.detached]
         }
-        for uid in sorted(uid for owner, uid in self.dropped_blobs if owner == inc and uid not in known):
+        left = {uid for owner, uid in self.dropped_blobs if owner == inc}
+        for uid in sorted(left - known):
             print(f"not in the chain of dropped {inc}: {uid}")
+        # After its lifetime all blobs go, except those that another table uses. The audit does not know the lifetime.
+        used = {owner for owner, _ in self.refs}
+        if errors and left & known <= used and not self.expect_retained_drops:
+            print(f"deleted the blobs of dropped {inc}, except for {len(left & known)} parts that are in use")
+        else:
+            for error in errors:
+                self.errors.append(error)
 
     def check_first_state(self, inc, table, path, chosen):
         fields = dict(read_state(self.bucket.read(path)))
@@ -1712,6 +1754,8 @@ class Audit:
         self.references()
         self.check_keys(uploads)
         self.check_recovery_objects()
+        self.errors.about = None
+        self.check_removed()
         self.errors.about = SEVERAL_TABLES
         for reason in self.find_changes().values():
             raise ValueError(reason)

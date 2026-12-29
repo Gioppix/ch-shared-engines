@@ -15,7 +15,7 @@ namespace DB
 
 class StorageSharedMergeTree;
 
-/** Everything that a table with the feature `recovery` does while it is in use, see `RECOVERY.md`:
+/** Everything that a table with the feature `Format::recovery` does while it is in use, see `RECOVERY.md`:
   * - It writes the entries of the log into the object storage as deltas, in each period, and at once if a statement waits for them.
   * - From time to time it folds them into a new state, a base, and deletes what is older. Otherwise a recovery would take longer and longer.
   * - It looks whether somebody has begun to recover the table in another Keeper. Then nothing may be committed or deleted here any more.

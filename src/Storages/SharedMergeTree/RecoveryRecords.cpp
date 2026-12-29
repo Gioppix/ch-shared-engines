@@ -93,6 +93,46 @@ String getRecoveryAttemptName(const String & incarnation)
     return "attempt-" + incarnation;
 }
 
+RecoveryObjectKind getRecoveryObjectKind(std::string_view name)
+{
+    if (name == "table")
+        return RecoveryObjectKind::Table;
+    if (name == incarnation_end_name)
+        return RecoveryObjectKind::Decision;
+    if (name == "predecessors" || name.starts_with("attempt-"))
+        return RecoveryObjectKind::Relative;
+
+    VectorWithMemoryTracking<std::string_view> fields;
+    for (size_t begin = 0; begin <= name.size();)
+    {
+        const auto end = std::min(name.find('-', begin), name.size());
+        fields.push_back(name.substr(begin, end - begin));
+        begin = end + 1;
+    }
+    auto is_number = [&](size_t field, size_t digits)
+    {
+        return fields[field].size() == digits && std::ranges::all_of(fields[field], isNumericASCII);
+    };
+    auto is_id = [&](size_t field)
+    {
+        return fields[field].size() == id_size && fields[field].find_first_not_of("0123456789abcdef") == std::string_view::npos;
+    };
+
+    const auto type = fields.front();
+    if (type == "scratch" && fields.size() == 2 && is_id(1))
+        return RecoveryObjectKind::Chain;
+    if (fields.size() < 2 || !is_number(1, generation_digits))
+        return RecoveryObjectKind::Unknown;
+    if (fields.size() == 2)
+        return type == "start" || type == "generation" ? RecoveryObjectKind::Decision : RecoveryObjectKind::Unknown;
+    if (!is_number(2, position_digits))
+        return RecoveryObjectKind::Unknown;
+    const bool is_chain = (type == "delta" && fields.size() == 3)
+        || ((type == "first" || type == "base") && fields.size() == 4 && is_id(3))
+        || (type == "segment" && fields.size() == 5 && is_id(3) && !fields[4].empty() && is_number(4, fields[4].size()));
+    return is_chain ? RecoveryObjectKind::Chain : RecoveryObjectKind::Unknown;
+}
+
 template <> struct Codec<GenerationEnd>
 {
     void operator()(auto & io, auto & r) const
