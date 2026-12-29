@@ -1,0 +1,30 @@
+-- DROP PARTITION: the update begins again and also changes the row that came after the drop
+2	102	
+1	101	
+-- ALTER without a mutation
+2	202	
+1	201	
+-- ALTER with a mutation
+METADATA_MISMATCH
+0
+10
+-- ALTER that took its block number before the update, but is committed after that
+NO_SUCH_COLUMN_IN_TABLE
+10
+-- a merge and a mutation: the update comes before the mutation
+1	20	
+2	30	
+-- a merge does not go past the update for a newer one
+1	1000	new
+2	1000	new
+1	1000	new
+2	1000	new
+-- DETACH PARTITION finds an update that was committed after its look
+SUPPORT_IS_DISABLED
+1	1000	newer
+2	1000	newer
+-- the reply of Keeper is lost
+1	1001	newer
+2	1001	newer
+1	1002	newer
+2	1002	newer

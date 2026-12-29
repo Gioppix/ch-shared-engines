@@ -706,14 +706,15 @@ bool StorageSharedMergeTree::tryDropPartition(
         auto snapshot = updater->applyToHead(joined, {partition_id}, [&] { statement.checkCancelled(); });
         auto & parts = snapshot.parts;
         std::erase_if(parts, [&](const auto & part) { return part.info.max_block >= drop->blockNumber(); });
-        /// The rows of these updates are all below the block number, and the list is complete too. `DETACH` is refused as long as one of them is
-        /// needed. The others stay until they are cleaned up.
-        auto & patches = snapshot.patches;
-        std::erase_if(patches, [&](const auto & patch) { return detach || patch.info.getDataVersion() >= drop->blockNumber(); });
         if (detach && parts.empty())
             return true;
+        /// Also because of an update that is newer than the block number: it has read these parts, because they are still there.
         if (detach)
             statement.checkCanBeDetached(snapshot, fmt::format("DETACH PARTITION {}", partition_id));
+        /// The rows of these updates are all below the block number, and the list is complete too. After a `DETACH` nobody needs them, and they
+        /// stay until they are cleaned up.
+        auto & patches = snapshot.patches;
+        std::erase_if(patches, [&](const auto & patch) { return detach || patch.info.getDataVersion() >= drop->blockNumber(); });
         std::ranges::sort(parts, {}, [](const auto & part) { return part.info.min_block; });
 
         /// The patches go last, because the parts that are left still need them.
