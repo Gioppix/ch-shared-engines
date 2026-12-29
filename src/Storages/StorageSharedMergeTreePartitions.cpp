@@ -757,6 +757,7 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
         return true;
     });
 
+    Strings finished;
     for (const auto & id : partition_ids)
     {
         PartitionStatement statement(*this, query_context);
@@ -774,8 +775,11 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
             if (statement.hasCommitted())
                 e.addMessage("Parts of the partition {} were {} already before the error. Run the statement again for the rest",
                     id, detach ? "detached" : "removed");
+            if (!finished.empty())
+                e.addMessage("These partitions were {} before the error: {}", detach ? "detached" : "removed", fmt::join(finished, ", "));
             throw;
         }
+        finished.push_back(id);
     }
 }
 
@@ -1656,8 +1660,6 @@ bool StorageSharedMergeTree::tryMovePartition(
 
     while (true)
     {
-        /// Before the parts, as in `tryDropPartition`.
-        const auto mutations_version = source_table.readMutationsVersion(*source_joined->keeper);
         /// Only merges and mutations change the parts below the block number now. Each merge leaves fewer parts, and this throws if a mutation has
         /// not reached one of them. So this comes to an end.
         const auto parts = get_parts(drop->blockNumber());
@@ -1678,6 +1680,12 @@ bool StorageSharedMergeTree::tryMovePartition(
             client, joined->epoch, SharedMergeTree::AttemptID::parse(in.id), partition_id, /*view=*/ nullptr, copies.size(), in.type);
         statement.addCopies(*commit, copies, in);
         FailPointInjection::pauseFailPoint(FailPoints::smt_move_partition_pause_before_last_look);
+
+        /// The commit is refused after each new mutation, also one of another partition. So as late as possible, otherwise the statement does not
+        /// end beside many mutations. The version comes before the parts, as in `tryDropPartition`. If the parts have changed, the commit is
+        /// refused too, and the next round copies the new ones.
+        const auto mutations_version = source_table.readMutationsVersion(*source_joined->keeper);
+        get_parts(drop->blockNumber());
         FailPointInjection::pauseFailPoint(FailPoints::smt_move_partition_pause_before_commit);
 
         PartitionStatement::Source other{
