@@ -2982,10 +2982,12 @@ class AuditTest(unittest.TestCase):
             }
 
         # Written after an `ALTER` that was lost.
-        newer = part.replace("metadata version: 0", "metadata version: 9")
-        self.assertNotEqual(newer, part)
+        newer = part.replace("metadata version: 0", "metadata version: 9").replace("open\t5\n", "open\t5\t0\n")
         with patch.dict(self.objects, add(newer)), patch.dict(self.nodes, {f"/t/detached/{uid}": newer}):
             self.assertEqual(self.audit_recovered(), (0, ""))
+        for wrong in (newer.replace("open\t5\t0\n", "open\t5\n"), newer.replace("open\t5\t0\n", "open\t5\t8\n")):
+            with patch.dict(self.objects, add(wrong)), patch.dict(self.nodes, {f"/t/detached/{uid}": wrong}):
+                self.assertIn(f"p_3_3_0 does not say that {INC} had the metadata version 0", self.audit_recovered()[1])
         with patch.dict(self.objects, add(part)):
             self.assertEqual(self.audit_recovered(), (0, ""))
             with patch.dict(self.objects):
@@ -3027,6 +3029,8 @@ class AuditTest(unittest.TestCase):
             read_part(lines(encode(part.replace("unconfirmed: open", f"unconfirmed: {status}"))))
         for before, after in (
             ("unconfirmed: open", "unconfirmed: perhaps"),
+            ("open\t5\n", "open\t5\t0\n"),
+            ("open\t5\n", "open\n"),
             ("p_3_3_0", "p_3_4_0"),
             ("p_3_3_0", "p_3_3_1"),
             ("-c1\n", "-m1\n"),

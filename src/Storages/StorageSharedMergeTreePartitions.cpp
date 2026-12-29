@@ -1014,8 +1014,8 @@ void StorageSharedMergeTree::checkHasMutationsOfAlters(const PartRecord & detach
     if (const auto version = metadata_snapshot->getMetadataVersion(); detached.metadata_version > version)
         throw Exception(ErrorCodes::METADATA_MISMATCH,
             "The detached part {} was written with the metadata version {}, but the table has only the version {}, because an ALTER was lost "
-            "together with Keeper. Repeat this ALTER exactly as it was, then the part can be attached. Its columns are compared, but not the "
-            "expressions of its skip indexes, projections and statistics, and with other ones queries can miss rows",
+            "together with Keeper. Repeat this ALTER exactly as it was, then the part can be attached, without its skip indexes, statistics and "
+            "projections",
             detached.name, detached.metadata_version, version);
     if (const auto altered = updater->getMutations()->getAltered(); detached.metadata_version < altered)
         throw Exception(ErrorCodes::METADATA_MISMATCH,
@@ -1040,8 +1040,15 @@ void StorageSharedMergeTree::checkHasColumnsOfPart(const DataPartPtr & part, con
     }
 }
 
+struct StorageSharedMergeTree::CopiedPart
+{
+    PartitionStatement::NewPart new_part;
+    PartRecord record;
+    String source_key = {};
+};
+
 bool StorageSharedMergeTree::tryAttachPart(
-    const JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement)
+    const JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement, const ContextPtr & query_context)
 {
     new_name.clear();
     updater->waitForHead(joined, [&] { statement.checkCancelled(); });
@@ -1076,6 +1083,27 @@ bool StorageSharedMergeTree::tryAttachPart(
     {
         checkHasColumnsOfPart(part, *metadata_snapshot);
         tokens = statement.addTokens(*joined, detached, *part, entry);
+        if (detached.unconfirmed->recovered_version)
+        {
+            /// Somebody has repeated the lost `ALTER`, but it can be another one: an index with the same name and another expression, for
+            /// example. Nothing in the part shows it, and queries would skip rows that are there.
+            NameSet names;
+            for (const auto & [name, _] : part->checksums.files)
+                names.insert(name);
+            if (!SharedMergeTree::getCalculatedFiles(names).empty())
+            {
+                auto copy = copyPart(joined, part, info, detached.metadata_version, /*keep_calculated_files=*/ false, max_copy_threads, statement,
+                    query_context);
+                entry.id = copy.new_part.attempt->uid();
+                entry.added.front().part = std::move(copy.record);
+                statement.discard(new_parts);
+                new_parts.push_back(std::move(copy.new_part));
+                LOG_WARNING(log, "Attaching the part {} as {} without its skip indexes, statistics and projections, because it was written after an "
+                    "ALTER that was lost together with Keeper, and they can have other expressions than those of the table. A merge builds the "
+                    "indexes and statistics again.{}", detached.name, new_name, metadata_snapshot->hasProjections()
+                        ? " But the part is only merged with others after ALTER TABLE ... MATERIALIZE PROJECTION" : "");
+            }
+        }
     }
     FailPointInjection::pauseFailPoint(FailPoints::smt_attach_pause_before_commit);
     /// Refused if another statement has taken the detached part, if a drop of the partition has taken the block number away, after an
@@ -1138,7 +1166,7 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
         try
         {
             statement.run(fmt::format("the attach of the part {}", record->name),
-                [&](const JoinedPtr & joined) { return tryAttachPart(joined, record->uid, new_name, statement); });
+                [&](const JoinedPtr & joined) { return tryAttachPart(joined, record->uid, new_name, statement, query_context); });
         }
         catch (Exception & e)
         {
@@ -1335,13 +1363,6 @@ void StorageSharedMergeTree::checkHasAcceptedMutations(
     }
     checkHasMutations(lowest_versions, accepted, getStorageID(), command);
 }
-
-struct StorageSharedMergeTree::CopiedPart
-{
-    PartitionStatement::NewPart new_part;
-    PartRecord record;
-    String source_key = {};
-};
 
 struct StorageSharedMergeTree::PartToCopy
 {

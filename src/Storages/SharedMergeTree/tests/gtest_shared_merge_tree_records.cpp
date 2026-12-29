@@ -533,6 +533,16 @@ TEST(SharedMergeTreeRecords, UnconfirmedPart)
     EXPECT_EQ(serializeRecord(parseRecord<PartRecord>(text)), text);
     part.unconfirmed->status = "duplicate";
     EXPECT_EQ(parseRecord<PartRecord>(serializeRecord(part)).unconfirmed.value().status, "duplicate");
+    EXPECT_FALSE(parseRecord<PartRecord>(text).unconfirmed.value().recovered_version);
+    /// The table was recovered with an older structure.
+    auto newer = part;
+    newer.metadata_version = 7;
+    newer.unconfirmed->recovered_version = 6;
+    const auto newer_text = serializeRecord(newer);
+    EXPECT_NE(newer_text.find("unconfirmed: duplicate\t5\t6\n"), String::npos);
+    EXPECT_EQ(parseRecord<PartRecord>(newer_text).unconfirmed.value().recovered_version, 6);
+    newer.unconfirmed->recovered_version = 7;
+    EXPECT_THROW(serializeRecord(newer), Exception);
 
     const String dep = String("dep: ") + epoch + "-i7\t01230123012301230123012301230123\t1\t20\n";
     auto check = [&](const String & from, const String & to)
@@ -544,6 +554,8 @@ TEST(SharedMergeTreeRecords, UnconfirmedPart)
     };
     check("unconfirmed: open", "unconfirmed: perhaps");
     check("unconfirmed: open\t5", "unconfirmed: open");
+    check("unconfirmed: open\t5", "unconfirmed: open\t5\t");
+    check("unconfirmed: open\t5", "unconfirmed: open\t5\t0\t0");
     check("name: 202601_0_0_0", "name: 202601_0_1_0");
     check("name: 202601_0_0_0", "name: 202601_0_0_1");
     check("name: 202601_0_0_0", "name: 202601_0_0_0_3");

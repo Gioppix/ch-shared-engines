@@ -125,7 +125,7 @@ def lines(data):
 
 
 def record(source, required, optional=(), repeated=(), nested=False):
-    """The schema maps each key to its arity. Only `remove` has a variable tail."""
+    """The schema maps each key to its arity, or to several possible ones. Only `remove` has a variable tail."""
     schema = required | dict(optional) | dict(repeated)
     fields = defaultdict(list)
     for line in source:
@@ -139,7 +139,8 @@ def record(source, required, optional=(), repeated=(), nested=False):
         require(key in schema, f"unknown key {key!r}")
         require(key in repeated or key not in fields, f"duplicate {key}")
         arity = schema[key]
-        require(len(values) == arity or (arity == -1 and len(values) >= 4), f"invalid {key} fields")
+        is_valid = len(values) in arity if isinstance(arity, tuple) else len(values) == arity or (arity == -1 and len(values) >= 4)
+        require(is_valid, f"invalid {key} fields")
         if key in ("add", "detach"):
             part = read_part(source, nested=key)
             require(values[0] == (part.name if key == "add" else part.uid), f"{key} record mismatch")
@@ -246,7 +247,7 @@ def read_part(source, nested=False):
             1,
         )
         | {"head": 2},
-        {"partition": 1, "manifest": 2, "invalidated columns": 1, "ttl hash": 1, "column ttl hash": 1, "unconfirmed": 2}
+        {"partition": 1, "manifest": 2, "invalidated columns": 1, "ttl hash": 1, "column ttl hash": 1, "unconfirmed": (2, 3)}
         | ({"small files": 1} if nested == "add" else {}),
         {"minmax": 2, "projection": 3, "blob": 3, "dep": 4},
         nested=nested,
@@ -283,9 +284,11 @@ def read_part(source, nested=False):
     require(bool(fields["blob"]) != ("manifest" in fields), "expected either blobs or a manifest")
     if "unconfirmed" in fields:
         # A recovery has made it from an insert that was newer than the state. The first one has copied the objects.
-        status, written = fields["unconfirmed"]
+        status, written, *recovered = fields["unconfirmed"]
         require(status in ("open", "closed", "duplicate"), "unknown status of an unconfirmed part")
         number(written, 63)
+        for version in recovered:
+            require(number(version) < number(fields["metadata version"]), "unconfirmed part that is not newer than its table")
         name = part_name(fields["name"])
         require(fields["uid"][33] == "c" and not name.patch, "unconfirmed part of a wrong kind")
         require(name.first == name.last and not name.level and not name.mutation, "unconfirmed part that is no insert")

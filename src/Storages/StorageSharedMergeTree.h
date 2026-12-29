@@ -552,7 +552,8 @@ private:
     static void checkHasColumnsOfPart(const DataPartPtr & part, const StorageInMemoryMetadata & metadata);
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
-        const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement,
+        const ContextPtr & query_context);
     /// `IDataType::equals` is true for types that store the same values, also if functions give other results for them: `DateTime` with another
     /// time zone, or `Bool` and `UInt8`. So the names are compared, and of all stored columns: a key, an index, a projection, a TTL or the
     /// default of another column can read each of them.

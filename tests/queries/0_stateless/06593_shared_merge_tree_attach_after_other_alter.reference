@@ -1,0 +1,18 @@
+-- index, packed
+without its skip indexes, statistics and projections
+105	5
+105	5
+-- projection, packed
+without its skip indexes, statistics and projections
+after ALTER TABLE ... MATERIALIZE PROJECTION
+105	5
+105	5
+-- index, full
+without its skip indexes, statistics and projections
+105	5
+105	5
+-- projection, full
+without its skip indexes, statistics and projections
+after ALTER TABLE ... MATERIALIZE PROJECTION
+105	5
+105	5
