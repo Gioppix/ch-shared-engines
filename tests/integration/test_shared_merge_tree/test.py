@@ -207,9 +207,21 @@ def test_replicated_database():
     assert node1.query(members) == "1\n2\n"
     assert node2.query("SELECT k FROM r.t ORDER BY k") == "1\n2\n"
 
-    # The initiator checks the size of the table. node2 cannot read the table, so it does not know the size, but it must not refuse the
-    # entry: its database would stop there.
-    assert "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT" in node1.query_and_get_error("DROP TABLE r.t SETTINGS max_table_size_to_drop = 1")
+    # The initiator checks the size of the table, also if its own name was removed, because the others rely on it.
+    drop_with_limit = "DROP TABLE r.t SETTINGS max_table_size_to_drop = 1"
+    assert "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT" in node1.query_and_get_error(drop_with_limit)
+    node2.stop_clickhouse(kill=True)
+    node1.query_with_retry("SYSTEM DROP REPLICA '2' FROM TABLE r.t", retry_count=60, sleep_time=1)
+    assert node1.query(members) == "1\n"
+    node2.start_clickhouse()
+    assert "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT" in node2.query_and_get_error(drop_with_limit)
+    assert node1.query("SELECT k FROM r.t ORDER BY k") == "1\n2\n"
+    node2.query("DROP DATABASE r SYNC")
+    node2.query(create_database)
+    node2.query("SYSTEM SYNC DATABASE REPLICA r")
+    assert node1.query(members) == "1\n2\n"
+
+    # node2 cannot read the table, so it does not know the size, but it must not refuse the entry: its database would stop there.
     node2.query("SYSTEM ENABLE FAILPOINT smt_join_throw_before_request")
     node2.query("SYSTEM RESTART REPLICA r.t")
     # Each replica drops its own table, and the last one the data. The statement does not wait for the end of this on node2.

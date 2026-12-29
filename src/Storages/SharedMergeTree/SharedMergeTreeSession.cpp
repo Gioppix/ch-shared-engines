@@ -1831,7 +1831,7 @@ bool SharedMergeTreeSession::removeMember(
     }
 }
 
-bool SharedMergeTreeSession::isOnlyLocal() const
+bool SharedMergeTreeSession::isOnlyLocal(bool on_all_replicas) const
 {
     using OpenState = SharedMergeTreeKeeper::OpenState;
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::isOnlyLocal");
@@ -1851,7 +1851,7 @@ bool SharedMergeTreeSession::isOnlyLocal() const
             return false;
         /// The name can also belong to a copy of this server, but only an observation would tell.
         case OpenState::Table:
-            return !opened.member || !belongsTo(*opened.member, identity);
+            return !on_all_replicas && (!opened.member || !belongsTo(*opened.member, identity));
     }
 }
 

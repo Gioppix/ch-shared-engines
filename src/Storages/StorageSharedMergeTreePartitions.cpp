@@ -834,6 +834,8 @@ void StorageSharedMergeTree::checkTableSizeBelowDropLimit(ContextPtr query_conte
         return;
 
     const auto table_id = getStorageID();
+    const auto transaction = query_context->getZooKeeperMetadataTransaction();
+    const bool is_secondary = transaction && !transaction->isInitialQuery();
     std::optional<size_t> size;
     String reason;
     try
@@ -847,7 +849,8 @@ void StorageSharedMergeTree::checkTableSizeBelowDropLimit(ContextPtr query_conte
         bool is_only_local = false;
         try
         {
-            is_only_local = session->isOnlyLocal();
+            /// The other servers of the shard drop the table too, and they rely on the check of the initiator.
+            is_only_local = session->isOnlyLocal(/*on_all_replicas=*/ transaction && !is_secondary);
         }
         catch (...)
         {
@@ -859,8 +862,6 @@ void StorageSharedMergeTree::checkTableSizeBelowDropLimit(ContextPtr query_conte
     if (size && *size <= limit)
         return;
 
-    const auto transaction = query_context->getZooKeeperMetadataTransaction();
-    const bool is_secondary = transaction && !transaction->isInitialQuery();
     if (is_secondary && isInitiatorInOwnShard(*transaction, table_id.database_name))
         return;
 
