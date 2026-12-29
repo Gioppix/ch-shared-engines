@@ -15,7 +15,8 @@ root="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 # In the background, nothing is written to the object storage during the test.
 $CLICKHOUSE_CLIENT -q "
     CREATE TABLE t (k UInt64, a UInt64, b UInt64) ENGINE = SharedMergeTree('$root/t', '1') ORDER BY k
-    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000, cleanup_delay_period = 1000000"
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000,
+        cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000001"
 
 function get_last_result()
 {
