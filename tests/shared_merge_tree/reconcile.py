@@ -400,6 +400,7 @@ class Audit:
         # What a lost incarnation was at its end, and with what the next one has begun.
         self.final_states = {}
         self.first_states = {}
+        self.older_tokens = defaultdict(list)
         self.state_epochs = {}
         self.unused_copies = []
         # Recoveries that were not finished, because another one was faster.
@@ -922,8 +923,22 @@ class Audit:
         if self.keeps_rows(table, partitions):
             for partition, owners in blocks.items():
                 kept = [(start, end, 0) for start, end, _ in live[partition]] + voids[partition]
-                if lost := owners.keys() - covered_blocks(owners, kept).keys():
+                lost = owners.keys() - covered_blocks(owners, kept).keys()
+                # Those from before a recovery are looked at later, see check_older_tokens.
+                older = {block for block in lost if owners[block][:32] not in self.epochs[inc]}
+                self.older_tokens[inc].append((table, partition, older))
+                if lost := lost - older:
                     self.errors.append(f"no part or void for token blocks {sorted(lost)} in {table}/{partition}")
+
+    def check_older_tokens(self, inc):
+        """The mutations of the lost incarnation are not known here, so its merges may have left no rows. But what the first state had has to be there."""
+        ranges = defaultdict(list)
+        for kind, part in self.first_states[inc][1].values():
+            if kind == "parts":
+                ranges[part.info.partition].append((part.info.first, part.info.last, 0))
+        for table, partition, blocks in self.older_tokens[inc]:
+            if lost := covered_blocks(blocks, ranges[partition]):
+                self.errors.append(f"no part or void for token blocks {sorted(lost)} in {table}/{partition}")
 
     def read_table(self, inc, table):
         self.check_reserved_children(table, inc)
@@ -1217,6 +1232,7 @@ class Audit:
                     if first in read:
                         state, parts = self.first_states[inc] = read[first]
                         self.check_first_entry(inc, table, first, state)
+                        self.check_older_tokens(inc)
                 else:
                     if first in objects:
                         state = read_state(self.bucket.read(objects[first]))
@@ -1785,6 +1801,9 @@ class Audit:
                     continue
                 alive = re.fullmatch(ALIVE_KEY, key)
                 if alive and not size and alive[1] in {self.root_id, *self.root_ids.values()}:
+                    if not self.tables:
+                        # One for each root, and nobody deletes it. Without a table, nothing else explains it.
+                        print(f"sign of life {path}")
                     continue
                 indexed = re.fullmatch(INDEX_KEY, key)
                 if indexed and indexed[2] in self.attempts:

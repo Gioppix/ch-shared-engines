@@ -2872,6 +2872,7 @@ class AuditTest(unittest.TestCase):
         lost, first = self.recover()
         self.assertEqual(self.audit_recovered(), (0, ""))
         self.assertNotIn("not compared", self.output.getvalue())
+        self.assertNotIn("sign of life", self.output.getvalue())
         segment = first.replace("first-", "segment-") + "-0"
         clone = f"{WRITER}-c0"
 
@@ -2910,6 +2911,17 @@ class AuditTest(unittest.TestCase):
             )
             self.put_delta(UID, {2: text})
             self.assertIn(f"p_2_2_0 was in parts of {INC}, but the first state of {NEXT} does not have it", self.audit_recovered()[1])
+
+        # The token of an insert whose rows the lost table had deleted, and the one of a part that is in the first state.
+        token = f"name: p_0_0_0\nuid: {EPOCH}-i7\nblock: 0\n"
+        with patch.dict(self.nodes, {"/t/deduplication_hashes/p_8": token}):
+            tokens = {"/t/deduplication_hashes/p_7": 0, "/t/deduplication_hashes/p_8": 0}
+            known = self.objects[first].replace(b"epoch: ", f"token: p_8\tp_0_0_0\t{EPOCH}-i7\t0\nepoch: ".encode(), 1)
+            with patch.dict(self.objects, {first: known}):
+                self.assertEqual(self.audit(creation_ids=tokens), (0, ""))
+        nodes = {path: data for path, data in self.nodes.items() if path != "/t/parts/p_1_1_1"}
+        with patch.dict(self.nodes, nodes, clear=True):
+            self.assertIn("no part or void for token blocks [1] in /t/p", self.audit_recovered()[1])
 
         # Only the nodes of the table were lost, so its root still has a reference of it.
         with patch.dict(self.nodes, {f"/root/refs/{UID}/{EPOCH}-c9": f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"}):
@@ -3374,7 +3386,13 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(), (0, ""))
         for path in (start, end):
             self.assertIn(f"permanent {path}", self.output.getvalue())
+        alive = f"recovery_cross/{EPOCH}/alive"
+        with patch.dict(self.objects, {alive: b""}):
+            self.assertEqual(self.audit(), (0, ""))
+            self.assertIn(f"sign of life {alive}", self.output.getvalue())
         for changes in (
+            {alive: b"x"},
+            {f"recovery_cross/{'9' * 32}/alive": b""},
             {start: None},
             {end: None},
             {end: encode(f"decision: successor\nroot id: {EPOCH}\nsuccessor: {'9' * 32}\n")},
