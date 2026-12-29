@@ -89,6 +89,7 @@ namespace ErrorCodes
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TABLE_WAS_NOT_DROPPED;
+    extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_FORMAT_VERSION;
 }
 
@@ -1025,6 +1026,63 @@ UInt64 StorageSharedMergeTree::getMaxBytesOfSmallFiles() const
 void StorageSharedMergeTree::waitForRecovery(Int64 entry) const
 {
     recovery->waitForEntry(entry, getCheckCancelled());
+}
+
+bool StorageSharedMergeTree::hasRecovery() const
+{
+    return recovery->isOn() || (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds] != 0;
+}
+
+void StorageSharedMergeTree::commitBeforeReport(const ZooKeeperMetadataTransactionPtr & transaction) const
+{
+    if (!transaction || transaction->isExecuted() || !hasRecovery())
+        return;
+    Coordination::Requests ops;
+    transaction->moveOpsBeforeReportTo(ops);
+    if (!ops.empty())
+        transaction->getZooKeeper()->multi(ops, /*check_session_valid=*/ true);
+}
+
+void StorageSharedMergeTree::waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped)
+{
+    if (!hasRecovery())
+        return;
+
+    const Stopwatch watch;
+    const auto check_query = getCheckCancelled();
+    const auto check = [&]
+    {
+        check_stopped();
+        check_query();
+        if (shutdown_called || is_dropped)
+            throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
+        if (watch.elapsedMilliseconds() >= timeout_ms)
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Waited {} seconds in vain", timeout_ms / 1000);
+    };
+    size_t failures = 0;
+    while (true)
+    {
+        check();
+        /// Throws if somebody has to act first.
+        if (const auto joined = session->tryGetJoinedForInsert())
+        {
+            try
+            {
+                /// The entry was committed before anybody asks this, so it is not above the head.
+                updater->waitForHead(joined, check);
+                recovery->waitForEntry(updater->getPosition(), check);
+                return;
+            }
+            catch (...)
+            {
+                check();
+                /// An error that can go away, like a lost connection, only costs time. The client must not get it for a query that has
+                /// succeeded.
+                tryLogCurrentException(log, "Cannot find out whether the object storage has the change, will try again");
+            }
+        }
+        sleepForMilliseconds(std::min<UInt64>(1000, 100ULL << std::min<size_t>(failures++, 4)));
+    }
 }
 
 UInt64 StorageSharedMergeTree::getMaxLogEntries() const

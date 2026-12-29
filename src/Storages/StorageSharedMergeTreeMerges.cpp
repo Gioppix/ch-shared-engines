@@ -824,6 +824,9 @@ bool StorageSharedMergeTree::optimize(
         result = optimizeAnyPartition(options);
     }
 
+    /// Unlike a merge in the background, one with `DEDUPLICATE` would not run again after a recovery.
+    waitForRecovery(updater->getNewestEntry());
+
     /// Nothing is left to do.
     if (result || result.error().reason == SelectMergeFailure::Reason::NOTHING_TO_MERGE)
         return true;

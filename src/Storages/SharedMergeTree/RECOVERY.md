@@ -12,9 +12,9 @@ Keeper with three nodes survives the loss of one. This document is about losing 
 |---|---|
 | Inserts up to the recovery position | back, automatically |
 | Inserts acknowledged after it, normally those of about the last 30 s | the blobs are found and offered as detached parts. The operator decides |
-| `DROP`, `TRUNCATE`, `DETACH`, `ATTACH`, `RESTORE`, `REPLACE`, `ALTER`, mutations, `KILL MUTATION`, lightweight updates and deletes, `DROP TABLE` | an acknowledged statement is never undone |
+| `DROP`, `TRUNCATE`, `DETACH`, `ATTACH`, `RESTORE`, `REPLACE`, `ALTER`, mutations, `KILL MUTATION`, lightweight updates and deletes, `DROP TABLE`, `OPTIMIZE` | an acknowledged statement is never undone. A statement that has waited for its mutation or merge returns when the object storage has the result, too |
 | `MOVE PARTITION TO TABLE` | the same, and it happens in both tables or in neither |
-| Merges and mutations of single parts after the position | run again, their sources are still there. With a function that is not deterministic, a repeated mutation can give another result than queries saw before |
+| Merges and mutations of single parts after the position, if nobody has waited for them | run again, their sources are still there. With a function that is not deterministic, a repeated mutation can give another result than queries saw before |
 
 **What it costs**
 
@@ -22,7 +22,7 @@ Keeper with three nodes survives the loss of one. This document is about losing 
 |---|---|
 | Insert of a part with one object, the normal case of packed storage | none |
 | Insert of a part with several objects, for example with projections | 1 `PUT` for a manifest, unless the part has one anyway |
-| A statement of the third row | 1 `PUT` and 1 `GET` before it returns |
+| A statement of the third row | 1 `PUT` and 1 `GET` before it returns, and the same again if it has waited for a mutation (`mutations_sync`, `alter_sync`, `lightweight_deletes_sync`) |
 | A move between two tables | up to 2 deltas, 1 `op` object and 1 `GET` |
 | In the background | 1 `PUT` and 1 `GET` for each period with commits, a base now and then, and 1 `PUT` for each period and `<root>` (`alive`) |
 | Joining, and each new session of a process that writes deltas | 1 `LIST`, 1 `GET` for the newest delta or the head of the newest base |
@@ -60,6 +60,8 @@ Any replica may write a delta, and no lease is needed: `T/recovery` itself says 
 1. Read `T/recovery` with its version, and the entries after its position. **If `T/replaced` exists, write nothing.** It is read in the same multi-read as the last of these entries, so this costs no request. So no delta contains an entry from after that node: a replica that joins then closes its earlier epoch, and a recovery that is repeated must not see that. Write `delta-<generation>-<position>`, by a request that fails if the object exists. If it exists, another writer was faster: read it, compare it with the log as described below, and use its last position. One delta serves all statements whose entries it contains.
 2. **Look** for `generation-<generation>`. If it says `closed`, somebody is recovering this incarnation: stop the whole table with `T/replaced`, see below.
 3. One multi: check `table-<incarnation>`, and set `T/recovery` to the last position of the delta at the version from step 1.
+
+**In a `Replicated` database**, the worker of the database waits instead of the statement, and reports the statement only after that, on every replica (section 7 of `ARCHITECTURE.md`).
 
 **A delta ends after 8 MB of entries**, but it always has at least one, and the next one goes on from there, until every waiting statement has its entry. If the table has to stop before that, the statement throws `UNKNOWN_STATUS_OF_TRANSACTION` and says that its change was committed in Keeper. It must not throw an error that means "nothing was committed", because the statement or the client would do the same again. Deltas are written once, so they need a single `PUT` (see "Conditional writes are proven"), and that has a limit of size. After the object storage was away for some time, all entries up to the head can be more. Such a write would be refused each time: the position would stand still, and the statements would wait for good. Bases and segments decide nothing, so they need neither the condition nor a single `PUT`.
 

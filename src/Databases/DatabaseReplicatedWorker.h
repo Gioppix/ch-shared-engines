@@ -1,6 +1,7 @@
 #pragma once
 #include <Interpreters/DDLWorker.h>
 #include <Interpreters/QueryFlags.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Core/QualifiedTableName.h>
 #include <Poco/Event.h>
@@ -86,9 +87,9 @@ private:
     std::condition_variable wait_current_task_change;
 
     String current_task;
-    /// The number of initial queries being executed by `tryEnqueueAndExecuteEntry` on the submitting threads.
+    /// The entries of the initial queries being executed by `tryEnqueueAndExecuteEntry` on the submitting threads.
     /// Protected by `mutex`, see `waitForForegroundTasks`.
-    size_t foreground_tasks = 0;
+    SetWithMemoryTracking<String> foreground_entries;
     std::condition_variable foreground_tasks_finished;
     /// Set by `stopInitialQueries`. Protected by `mutex`.
     bool initial_queries_stopped = false;
