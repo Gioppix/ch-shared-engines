@@ -7,6 +7,7 @@
 #include <Databases/DatabaseReplicatedHelpers.h>
 #include <Databases/DatabasesCommon.h>
 #include <Databases/IDatabase.h>
+#include <Interpreters/Cluster.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLTask.h>
 #include <Interpreters/DatabaseCatalog.h>
@@ -24,6 +25,7 @@
 #include <Storages/SharedMergeTree/checkAlterOfDerivedData.h>
 #include <Storages/Statistics/Statistics.h>
 #include <base/sleep.h>
+#include <Common/assert_cast.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/Jemalloc.h>
@@ -163,6 +165,10 @@ void StorageSharedMergeTree::checkDefinitionInDatabase(const StorageInMemoryMeta
 
     const auto table_id = getStorageID();
     const auto database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
+    /// A single shard has missed nothing. If they differ, the table was altered outside of the database, and this statement corrects the definition.
+    if (const auto cluster = assert_cast<const DatabaseReplicated &>(*database).tryGetCluster(); cluster && cluster->getShardsInfo().size() == 1)
+        return;
+
     const auto database_path = transaction->getDatabaseZooKeeperPath();
     const auto text = transaction->getZooKeeper()->get(
         zkutil::joinZooKeeperPath(database_path, "metadata", escapeForFileName(table_id.table_name)));
@@ -175,8 +181,8 @@ void StorageSharedMergeTree::checkDefinitionInDatabase(const StorageInMemoryMeta
     const auto own = stored->clone();
     applyMetadataChangesToCreateQuery(own, metadata, getContext(), /*validate_new_create_query=*/ false);
     throw Exception(ErrorCodes::METADATA_MISMATCH,
-        "The table {} has another structure in the shard {} than in the definition of the Replicated database, so the shard has missed an ALTER. "
-        "This statement would remove the missed change from the definition, too, and a new shard would never get it. First repeat the missed "
+        "The table {} has another structure in the shard {} than in the definition of the Replicated database, so the shard has missed an ALTER, "
+        "or the table was altered outside of the database. This statement would remove the missed change from the definition, too, and a new shard would never get it. First repeat the missed "
         "ALTER with IF NOT EXISTS or IF EXISTS on a server of a shard that has it. The definition of the database: {}. The one of this shard: {}",
         table_id.getNameForLogs(), getReplicatedDatabaseShardName(database), stored->formatForErrorMessage(), own->formatForErrorMessage());
 }
