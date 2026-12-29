@@ -109,6 +109,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsSeconds shared_merge_tree_dropped_parts_lifetime;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_bytes_of_small_files_in_log;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_log_entries;
+    extern const MergeTreeSettingsSeconds shared_merge_tree_orphaned_objects_lifetime;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_recovery_period_seconds;
     extern const MergeTreeSettingsBool table_disk;
     extern const MergeTreeSettingsBool table_readonly;
@@ -298,7 +299,11 @@ StorageSharedMergeTree::StorageSharedMergeTree(
 
     /// Before the definition is written on this server: `ATTACH` never takes a name that it does not find.
     if (!expectsExistingState(mode))
+    {
+        if (hasRecovery())
+            checkLifetimeWithRecovery(*getSettings());
         session->create(getDefinition(), create_query_zookeeper_retries_info);
+    }
 }
 
 StorageSharedMergeTree::~StorageSharedMergeTree()
@@ -495,6 +500,17 @@ void StorageSharedMergeTree::checkObjectStorage(const SharedMergeTreeKeeper & ta
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} describes another table than the one at {}", path, zookeeper_info.path);
 }
 
+void StorageSharedMergeTree::checkLifetimeWithRecovery(const MergeTreeSettings & settings) const
+{
+    static constexpr Int64 min_seconds = 24 * 60 * 60;
+    const Int64 seconds = settings[MergeTreeSetting::shared_merge_tree_orphaned_objects_lifetime].totalSeconds();
+    if (seconds < min_seconds)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "The setting `shared_merge_tree_orphaned_objects_lifetime` is {}, but a table that can be recovered from the object storage needs at "
+            "least {} seconds, one day. If Keeper loses entries, the objects of the last inserts belong to no part until somebody recovers the table",
+            seconds, min_seconds);
+}
+
 void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult & table, SharedMergeTreeSession::StructureCheck check) const
 {
     checkObjectStorage(*table.table);
@@ -508,6 +524,9 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "The table at {} was created {} recovery from the object storage, and this cannot be changed, so the setting `{}` cannot be {} here",
             zookeeper_info.path, table.table->hasRecovery() ? "with" : "without", recovery_setting_name, recovery_period);
+
+    if (check == SharedMergeTreeSession::StructureCheck::Equal && table.table->hasRecovery())
+        checkLifetimeWithRecovery(*getSettings());
 
     /// An older replica can have missed an `ALTER`. It takes the structure from Keeper, see `applySchema`.
     if (check == SharedMergeTreeSession::StructureCheck::Immutable)

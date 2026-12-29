@@ -1024,9 +1024,16 @@ SharedMergeTreeSession::RestoreMethod SharedMergeTreeSession::chooseRestoreMetho
         case SharedMergeTreeKeeper::OpenState::Recovery:
             /// Otherwise it would recover the table and then not join it.
             if (last_recoverable_incarnation)
+            {
+                const auto end = callbacks.get_recovery_objects(*last_recoverable_incarnation).tryRead<IncarnationEnd>(incarnation_end_name);
+                if (end && !end->successor)
+                    throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                        "The table {} at {} was dropped, so there is nothing to restore. Use DROP TABLE here, too",
+                        *last_recoverable_incarnation, identity.table_path);
                 throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
                     "Keeper has lost the table {} at {}, but this server still has the state from before. Nothing was recovered. Restart the server, "
                     "or use DETACH TABLE and ATTACH TABLE. Then repeat SYSTEM RESTORE REPLICA", *last_recoverable_incarnation, identity.table_path);
+            }
             return RestoreMethod::Recover;
         case SharedMergeTreeKeeper::OpenState::Dropping:
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table at {} is being dropped, so no replica can join it", identity.table_path);

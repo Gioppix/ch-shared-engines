@@ -355,7 +355,7 @@ Two kinds of information are lost with the disks of all servers, and they have d
 | I34 | After `T/replaced` exists, nothing commits in this incarnation but `DROP TABLE` and the join of a replica, which can close its own earlier epoch. No delta contains such an entry. |
 | I32 | The tree of a recovery equals the candidate in `start-1` when it is published. Only `closed_epochs` can have more: the epochs of workers that have lost. |
 
-**Not protected:** loss of the bucket. Inserts that servers with a returned old Keeper still acknowledge, see "What is guaranteed, and what is not": they stay in the old incarnation and can be read there. Inserts that a returned old Keeper has forgotten, if nobody notices for 3 days that it was restored: the objects of an insert that no entry names are deleted then as orphans (section 10). A Keeper that has lost more than the last delta is noticed in the next session, so only inserts of about one period can be concerned. `CREATE` with recovery refuses to set this time to less than one day.
+**Not protected:** loss of the bucket. Inserts that servers with a returned old Keeper still acknowledge, see "What is guaranteed, and what is not": they stay in the old incarnation and can be read there. Inserts that a returned old Keeper has forgotten, if nobody notices for 3 days that it was restored: the objects of an insert that no entry names are deleted then as orphans (section 10). A Keeper that has lost more than the last delta is noticed in the next session, so only inserts of about one period can be concerned. `CREATE` with recovery and `MODIFY SETTING` refuse to set this time (`shared_merge_tree_orphaned_objects_lifetime`) to less than one day.
 
 ## Changes to the core
 
