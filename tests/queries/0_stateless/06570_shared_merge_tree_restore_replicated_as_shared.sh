@@ -70,6 +70,7 @@ sql "CREATE MATERIALIZED VIEW p ENGINE = ReplicatedMergeTree('/clickhouse/tables
     SETTINGS storage_policy = 's3_cache', index_granularity = 1000 AS SELECT n FROM source"
 inner=".inner_id.$(sql "SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = 'p'")"
 sql "ALTER TABLE \`$inner\` ATTACH PARTITION tuple() FROM plain"
+sql "DROP TABLE plain SYNC"
 sql "BACKUP TABLE p TO $(backup p)" | cut -f 2
 sql "DROP TABLE p SYNC"
 restore p
