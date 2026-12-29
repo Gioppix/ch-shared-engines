@@ -507,7 +507,7 @@ def test_objects_of_dropped_tables_are_deleted():
     for k in range(3):
         node1.query(f"INSERT INTO x VALUES ({k})")
     # A table that can be recovered has more objects here from the beginning.
-    recovery = f"data/recovery/{incarnation}/start-1"
+    recovery = f"data/recovery/{incarnation}/start-0000000001"
     cluster.minio_client.put_object(cluster.minio_bucket, recovery, io.BytesIO(b"x"), 1)
     assert count_objects() == 5
     node2.query("DROP TABLE x SYNC")
