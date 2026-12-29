@@ -266,6 +266,28 @@ void StorageSharedMergeTree::checkTTLsReadNoUpdatedColumn(const StorageInMemoryM
             fmt::join(updated_columns, ", "));
 }
 
+/// A new update of such a column is refused, but the TTL can be younger than the update. If a merge that did not apply the patch has calculated
+/// its bounds, they are from the old values, and all rows would be deleted by them.
+bool StorageSharedMergeTree::haveInputsOfTTL(const DataPartsVector & patches, const StorageInMemoryMetadata & metadata) const
+{
+    if (patches.empty() || !metadata.hasAnyTTL())
+        return false;
+    SharedMergeTree::ReadColumns inputs(metadata.getColumns());
+    for (const auto & name : getNamesInTTLs(metadata))
+        inputs.add(name);
+    return std::ranges::any_of(patches, [&](const auto & patch)
+    {
+        /// Its columns can have other names since then.
+        if (patch->getMetadataVersion() < metadata.getMetadataVersion() && updater->getMutations()->hasAlterMutations())
+            return true;
+        return std::ranges::any_of(patch->getColumns(), [&](const auto & column)
+        {
+            const auto * description = metadata.getColumns().tryGet(column.name);
+            return inputs.get().contains(column.name) || (description && description->ttl);
+        });
+    });
+}
+
 /// The order of a TTL and a mutation matters if one of them reads what the other one writes. A TTL that deletes rows writes nothing that stays,
 /// so only a mutation that writes one of its inputs holds it back. The TTL of a column changes values, and `GROUP BY` changes rows. The
 /// predicate of a mutation can read them: a row that the user has deleted would stay, because its value was cleared first. So every mutation

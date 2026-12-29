@@ -863,14 +863,17 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
             { return !part->isEmpty() && part->ttl_infos.table_ttl.min == 0; }))
         global_ctx->new_data_part->ttl_infos.table_ttl = {};
 
+    const bool do_patches_change_ttl = global_ctx->metadata_snapshot->hasAnyTTL()
+        && global_ctx->data->haveInputsOfTTL(global_ctx->future_part->patch_parts, *global_ctx->metadata_snapshot);
     for (const auto kind : {DataTTLKind::Rows, DataTTLKind::Columns})
     {
         if (!global_ctx->metadata_snapshot->hasAnyTTL()
-            || std::ranges::all_of(global_ctx->future_part->parts, [&](const auto & part)
-                { return global_ctx->data->hasBoundsOfCurrentTTL(*part, *global_ctx->metadata_snapshot, kind); }))
+            || (!do_patches_change_ttl
+                && std::ranges::all_of(global_ctx->future_part->parts, [&](const auto & part)
+                    { return global_ctx->data->hasBoundsOfCurrentTTL(*part, *global_ctx->metadata_snapshot, kind); })))
             continue;
 
-        LOG_INFO(ctx->log, "Some {} TTL values of the source parts belong to another TTL. Will calculate them forcefully during merge.",
+        LOG_INFO(ctx->log, "Some {} TTL values of the source parts belong to another TTL or to other values. Will calculate them forcefully during merge.",
             kind == DataTTLKind::Rows ? "rows" : "column");
         global_ctx->new_data_part->ttl_infos.forgetBoundsOfDataTTLs(kind);
         ctx->need_remove_expired_values = true;

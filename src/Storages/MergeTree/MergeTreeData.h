@@ -1656,6 +1656,10 @@ public:
         return true;
     }
 
+    /// Whether the patches that a merge applies change what the TTLs in `metadata` read or clear. Then the bounds of the source parts are not
+    /// those of the result.
+    virtual bool haveInputsOfTTL(const DataPartsVector & /*patches*/, const StorageInMemoryMetadata & /*metadata*/) const { return false; }
+
     /// Whether a mutation that a part with this name has not behind it gives another result if the TTLs of the table are applied first. Then
     /// they have to wait: for example, the mutation can move the time at which a row expires.
     virtual bool isTTLHeldBack(const MergeTreePartInfo & /*info*/, const StorageInMemoryMetadata & /*metadata*/) const { return false; }

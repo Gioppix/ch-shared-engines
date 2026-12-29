@@ -107,6 +107,7 @@ public:
     StorageSnapshotPtr getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const override;
 
     bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata, DataTTLKind kind) const override;
+    bool haveInputsOfTTL(const DataPartsVector & patches, const StorageInMemoryMetadata & metadata) const override;
     bool isTTLHeldBack(const MergeTreePartInfo & info, const StorageInMemoryMetadata & metadata) const override;
     UInt64 getQueryConditionCacheSalt(const StorageInMemoryMetadata & metadata) const override;
     bool keepsDerivedDataExact() const override { return true; }

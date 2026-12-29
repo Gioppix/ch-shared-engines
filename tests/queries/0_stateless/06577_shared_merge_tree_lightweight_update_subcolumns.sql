@@ -39,3 +39,21 @@ UPDATE ttl SET v = 2 WHERE k < 5;
 ALTER TABLE ttl UPDATE t = (toDateTime('2030-01-01 00:00:00'), 2) WHERE k < 5 SETTINGS alter_update_mode = 'heavy';
 SELECT sum(v), max(m) FROM ttl;
 SELECT delete_ttl_info_max > '2029-01-01' FROM system.parts WHERE database = currentDatabase() AND table = 'ttl' AND active AND partition_id = 'all';
+
+SELECT 'a TTL that is younger than the update';
+CREATE TABLE late (k UInt64, d DateTime) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/late', '1') ORDER BY k
+SETTINGS storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1, max_bytes_to_merge_at_max_space_in_pool = 1,
+    apply_patches_on_merge = 0;
+
+INSERT INTO late SELECT number, '2020-01-01 00:00:00' FROM numbers(50);
+INSERT INTO late SELECT 50 + number, '2020-01-01 00:00:00' FROM numbers(50);
+UPDATE late SET d = '2100-01-01 00:00:00' WHERE k % 2;
+ALTER TABLE late MODIFY TTL d + INTERVAL 1 DAY SETTINGS materialize_ttl_after_modify = 0;
+-- Calculates the bounds without the update.
+OPTIMIZE TABLE late FINAL;
+SELECT count(), countIf(d > '2099-01-01') FROM late;
+ALTER TABLE late MODIFY SETTING apply_patches_on_merge = 1;
+OPTIMIZE TABLE late FINAL;
+SELECT delete_ttl_info_max > '2099-01-01' FROM system.parts WHERE database = currentDatabase() AND table = 'late' AND active AND partition_id = 'all';
+OPTIMIZE TABLE late FINAL;
+SELECT count(), countIf(d > '2099-01-01') FROM late;
