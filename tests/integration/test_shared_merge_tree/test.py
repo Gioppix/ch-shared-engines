@@ -19,9 +19,9 @@ RETAINED = {
     "test_deletion_is_switched_off": (15, 45),
     "test_sweep_deletes_only_what_nobody_can_own": (16, 47),
     "test_truncate_of_a_view_while_its_inner_table_restarts": (17, 50),
-    "test_partition_commands_of_a_view": (19, 63),
-    "test_another_server_executes_the_statement_meanwhile": (20, 66),
-    "test_objects_of_dropped_tables_are_deleted": (22, 23),
+    "test_partition_commands_of_a_view": (20, 76),
+    "test_another_server_executes_the_statement_meanwhile": (21, 79),
+    "test_objects_of_dropped_tables_are_deleted": (23, 24),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -750,7 +750,7 @@ def test_objects_of_dropped_tables_are_deleted():
     def wait_for_deletion(node, expected):
         """Until only these dropped tables have objects of parts."""
         incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
-        assert len(incarnations) == 18
+        assert len(incarnations) == 22
         end = time.monotonic() + timeout
         while True:
             objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
