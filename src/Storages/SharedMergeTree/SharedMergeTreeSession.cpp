@@ -1460,7 +1460,7 @@ void SharedMergeTreeSession::run()
             failures = 0;
             next_run_ms = check_period_ms;
             /// Now, because nobody would see it until the next look. The join has set the watch of the epoch.
-            if (const auto joined = tryGetJoined(); joined && watchReplaced(*joined))
+            if (const auto now = tryGetJoined(); now && watchReplaced(*now))
                 next_run_ms = min_retry_ms;
         }
     }
