@@ -10,6 +10,3 @@ applied by a merge
 a TTL
 15	2030-01-01 00:00:00
 1
-a TTL that is younger than the update
-100	50
-50	50

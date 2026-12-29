@@ -107,17 +107,17 @@ finish smt_update_pause_after_block_number
 sql "SELECT sum(n) FROM r1"
 wait_for_mutations
 
-echo "-- the same for a TTL. Its mutation calculates the bounds without the update, and only the merge that applies it knows the new values"
+echo "-- a TTL that is younger than the update, with bounds from a mutation that is older than the update"
 sql "CREATE TABLE ttl (k UInt64, d DateTime) ENGINE = SharedMergeTree('${path}_ttl', '1') ORDER BY k
     SETTINGS storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1, max_bytes_to_merge_at_max_space_in_pool = 1"
-sql "INSERT INTO ttl SELECT number, '2020-01-01 00:00:00' FROM numbers(10)"
-# The first update of these columns creates a partition, and then the ALTER would begin again.
-sql "UPDATE ttl SET d = '2020-01-02 00:00:00' WHERE k = 1"
-start smt_mutation_pause_before_commit "ALTER TABLE ttl MODIFY TTL d + INTERVAL 1 DAY SETTINGS alter_sync = 0"
-sql "UPDATE ttl SET d = '2100-01-01 00:00:00' WHERE k % 2 SETTINGS update_sequential_consistency = 0"
-finish smt_mutation_pause_before_commit
+sql "INSERT INTO ttl SELECT number, '2020-01-01 00:00:00' FROM numbers(100)"
+sql "SYSTEM STOP MERGES ttl"
+sql "ALTER TABLE ttl UPDATE d = '2020-01-02 00:00:00' WHERE 1 SETTINGS mutations_sync = 0"
+sql "UPDATE ttl SET d = '2100-01-01 00:00:00' WHERE k % 2"
+sql "ALTER TABLE ttl MODIFY TTL d + INTERVAL 1 DAY SETTINGS materialize_ttl_after_modify = 0"
+sql "SYSTEM START MERGES ttl"
 wait_for_mutations ttl
-sql "SELECT count(), max(delete_ttl_info_max) < '2021-01-01' FROM system.parts WHERE database = currentDatabase() AND table = 'ttl' AND active AND partition_id = 'all'"
+sql "SELECT count(), max(delete_ttl_info_max) BETWEEN '2020-01-01' AND '2021-01-01' FROM system.parts WHERE database = currentDatabase() AND table = 'ttl' AND active AND partition_id = 'all'"
 sql "OPTIMIZE TABLE ttl FINAL"
 sql "OPTIMIZE TABLE ttl FINAL"
 sql "SELECT count(), countIf(d > '2099-01-01') FROM ttl"

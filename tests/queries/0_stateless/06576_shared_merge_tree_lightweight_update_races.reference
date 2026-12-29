@@ -11,9 +11,9 @@ METADATA_MISMATCH
 -- ALTER that took its block number before the update, but is committed after that
 NO_SUCH_COLUMN_IN_TABLE
 10
--- the same for a TTL. Its mutation calculates the bounds without the update, and only the merge that applies it knows the new values
+-- a TTL that is younger than the update, with bounds from a mutation that is older than the update
 1	1
-5	5
+50	50
 -- a merge and a mutation: the update comes before the mutation
 1	20	
 2	30	

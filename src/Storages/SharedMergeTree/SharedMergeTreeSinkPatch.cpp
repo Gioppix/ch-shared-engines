@@ -51,6 +51,8 @@ constexpr size_t max_bytes_with_small_files = 1 << 20;
 
 void SharedMergeTreeUpdateHolder::release()
 {
+    /// The lock is removed with a request to Keeper.
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeUpdateHolder::release");
     update.reset();
     lock.reset();
 }
@@ -69,8 +71,7 @@ SharedMergeTreeSinkPatch::SharedMergeTreeSinkPatch(
 
 SharedMergeTreeSinkPatch::~SharedMergeTreeSinkPatch()
 {
-    /// After an exception, or if the query was cancelled. The lock is removed with a request to Keeper.
-    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSinkPatch::~SharedMergeTreeSinkPatch");
+    /// After an exception, or if the query was cancelled.
     holder.release();
 }
 
