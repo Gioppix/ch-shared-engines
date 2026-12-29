@@ -79,9 +79,10 @@ for _ in {1..600}; do
     sleep 0.1
 done
 kill_mutations killed 1
+# If the statement was executed again, this lets it end, and the row shows it.
+sql "SYSTEM START MERGES killed"
 wait
 count_mutations killed
-sql "SYSTEM START MERGES killed"
 sql "SELECT v FROM killed"
 
 echo "-- Keeper does not answer to the commit of the mutation"
