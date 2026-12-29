@@ -331,8 +331,19 @@ def test_shards_with_one_table():
     # From whatever shard a statement comes, it is executed once in the table of the first two shards, and once in the one of the third shard.
     node3.query("INSERT INTO one_table.t VALUES (3, 0)")
     settings = {"mutations_sync": 1, "distributed_ddl_task_timeout": 60}
-    for node in nodes:
-        node.query("ALTER TABLE one_table.t UPDATE v = v + 1 WHERE 1", settings=settings)
+    update = "ALTER TABLE one_table.t UPDATE v = v + 1 WHERE 1"
+    for node in (node1, node2):
+        node.query(update, settings=settings)
+    # Both execute the statement of the third shard at the same time. The slower one is refused, and has to report the statement nevertheless.
+    node1.query("SYSTEM ENABLE FAILPOINT smt_mutation_pause_before_commit")
+    node3.query(update, settings={"mutations_sync": 1, "distributed_ddl_task_timeout": 0})
+    node1.query("SYSTEM WAIT FAILPOINT smt_mutation_pause_before_commit PAUSE")
+    log = "/clickhouse/databases/one_table/log"
+    entry = node3.query(f"SELECT max(name) FROM system.zookeeper WHERE path = '{log}'").strip()
+    reports = f"SELECT name FROM system.zookeeper WHERE path = '{log}/{entry}/finished' ORDER BY name"
+    wait_for(node1, reports, "s2|2\ns3|3\n")
+    node1.query("SYSTEM DISABLE FAILPOINT smt_mutation_pause_before_commit")
+    wait_for(node1, reports, "s1|1\ns2|2\ns3|3\n")
     node1.query("ALTER TABLE one_table.t ADD COLUMN c UInt64 DEFAULT 5", settings=settings)
     node3.query("ALTER TABLE one_table.t ADD COLUMN d UInt64 DEFAULT 6", settings=settings)
     node2.query("ALTER TABLE one_table.t DELETE WHERE v != 3", settings=settings)
