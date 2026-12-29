@@ -217,30 +217,30 @@ FROM system.detached_parts WHERE reason LIKE 'unconfirmed%' ORDER BY modificatio
 |---|---|---|
 | `unconfirmed` | the server of the insert was still working when Keeper was lost. Most of these inserts were confirmed | attach the part, then look whether its rows are there twice |
 | `unconfirmed-closed` | the server of the insert had stopped or was cut off before the loss. Most of these inserts have failed, and their clients have repeated them | the same, but expect that many rows are there twice |
-| `unconfirmed-duplicate` | the table had an insert with the same data already | most likely the rows are there, so drop the part. They are only missing if somebody has inserted the same data twice on purpose, with more time in between than `replicated_deduplication_window_seconds` (one hour). Then use `deduplicate_insert = 'disable'` in addition to the setting below |
+| `unconfirmed-duplicate` | the table had an insert with the same data already | most likely the rows are there, so drop the part. They are only missing if the same data was inserted twice on purpose, and the table had forgotten the first insert by then: after one hour, or after 10,000 newer tokens, which can be minutes on a busy table. If that is possible, attach it with `deduplicate_insert = 'disable'` in addition to the setting below, and look for double rows |
 
 ```sql
 ALTER TABLE db.table ATTACH PART 'name' SETTINGS allow_attach_unconfirmed_parts = 1;
 ALTER TABLE db.table DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
 ```
 
-    - **The setting is your confirmation that you look for double rows yourself.** The table forgets after a time which inserts were repeated. A detached part cannot be read, so attach first and look then. Before that, run `SYSTEM STOP MERGES db.table` on every server, otherwise a merge can take in the attached part, and you cannot take it out again. This query shows which parts have the same rows (put in a time shortly before the first of the parts):
+    - **The setting is your confirmation that you look for double rows yourself.** The table forgets after a time which inserts were repeated. A detached part cannot be read, so attach first and look then. Before that, run `SYSTEM STOP MERGES db.table` on every server, otherwise a merge can take in the attached part, and you cannot take it out again. The attached part gets a new name, look for the newest one in `system.parts` (the highest block number, the second number in the name). This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
 
 ```sql
-SELECT parts, count() AS rows_twice FROM
+SELECT sum(here) AS rows_of_part, sumIf(here, elsewhere >= here) AS rows_twice FROM
 (
-    SELECT *, count() AS copies, arraySort(groupUniqArray(_part)) AS parts
-    FROM db.table WHERE time >= '2026-12-29 10:00:00' GROUP BY ALL HAVING copies > 1
-)
-GROUP BY parts ORDER BY rows_twice DESC;
+    SELECT *, countIf(_part = 'its new name') AS here, countIf(_part != 'its new name') AS elsewhere
+    FROM db.table WHERE _partition_id = 'its partition_id' GROUP BY ALL HAVING here > 0
+);
 ```
 
-      If all rows of an attached part are there twice, take it out with `ALTER TABLE db.table DETACH PART 'its new name'` and drop it. The attached part is the one with the higher block number, the second number in its name. Rows that your source has twice are shown too. At the end, run `SYSTEM START MERGES db.table` on every server.
+      **Only if both numbers are the same,** take the part out with `ALTER TABLE db.table DETACH PART 'its new name'` and drop it. Then run the query again before you take out the next one: if two attached parts have the same rows, each of them looks like the double of the other, and one has to stay. If only some rows are there twice, delete these as described below. Rows that your source has twice are counted too. At the end, run `SYSTEM START MERGES db.table` on every server.
     - **`INSERT_WAS_DEDUPLICATED`** has two meanings, so read the message:
       - *It "knows all of its deduplication tokens":* the table has the rows already. Drop the part.
       - *It "knows 1 of its 2", for example:* **do not drop the part.** With asynchronous inserts, one part has rows of several clients, and only some of them have repeated theirs. The rows of the others are only here. Attach the part with `SETTINGS allow_attach_unconfirmed_parts = 1, deduplicate_insert = 'disable'`, look for the double rows with the query above, and delete them in this part after you have started the merges again: `ALTER TABLE db.table DELETE WHERE _part = 'its new name' AND ...`, with a condition for these rows. Look up the name directly before that, a merge changes it.
       - Never put `deduplicate_insert = 'disable'` into a script for all parts. It also attaches those whose rows are all there.
-    - **If a client repeats its insert after the part was attached,** the table recognizes it, as long as it keeps the tokens (`replicated_deduplication_window`, 10,000 inserts, and `replicated_deduplication_window_seconds`, one hour). If clients have written already, the other order works as well, for the same time.
+    - **`SharedSummingMergeTree`, `SharedAggregatingMergeTree` and the collapsing engines:** the query does not find double rows if the rows of the table were merged since. The same holds for rows that a mutation has changed. Compare the sums with your source there, and if you cannot do that, leave the part detached.
+    - **If a client repeats its insert after the part was attached,** the table recognizes it, as long as it keeps the tokens: the last 10,000 of the whole table (`replicated_deduplication_window`), and one hour at most (`replicated_deduplication_window_seconds`). An insert has one token for each block and partition, and an asynchronous one has one for each client, so on a busy table this can be minutes. If clients have written already, the other order works as well, for the same time.
     - **Never recognized:** a repeated `INSERT ... SELECT` without `ORDER BY ALL` or a token of its own (`insert_deduplication_token`), an insert without deduplication, and a client that puts the rows into other blocks when it repeats them. There, only comparing the rows helps.
     - **Inserts whose objects are missing or damaged** are not offered. The log of the server that has run `SYSTEM RESTORE REPLICA` names them: look for "Leaving out the insert". What is left of them stays in the bucket.
     - Nothing here can name an insert that never reached the bucket. So compare the newest rows with their source.

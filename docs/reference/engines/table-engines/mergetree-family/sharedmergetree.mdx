@@ -335,7 +335,7 @@ SELECT partition_id, name, reason, modification_time, bytes_on_disk FROM system.
 
 - `unconfirmed`: the server of the insert was still working when ClickHouse Keeper lost its data. Most of these inserts were confirmed.
 - `unconfirmed-closed`: the server had stopped or was cut off before the loss. Most of these inserts have failed, and their clients have repeated them.
-- `unconfirmed-duplicate`: the table had an insert with the same data already, so most likely it has the rows. They are only missing if somebody has inserted the same data twice on purpose, after `replicated_deduplication_window_seconds`.
+- `unconfirmed-duplicate`: the table had an insert with the same data already, so most likely it has the rows. They are only missing if the same data was inserted twice on purpose, and the table had forgotten the first insert by then: after `replicated_deduplication_window_seconds` (one hour), or after `replicated_deduplication_window` newer tokens (10,000 for the whole table, which can be minutes on a busy one).
 
 Do this before the clients write again. A detached part cannot be read, so attach the parts one by one, and then look for rows that are there twice. The setting is your confirmation that you do that:
 
@@ -344,18 +344,19 @@ ALTER TABLE events ATTACH PART 'name' SETTINGS allow_attach_unconfirmed_parts = 
 ALTER TABLE events DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
 ```
 
-Run `SYSTEM STOP MERGES events` on every server before that, and `SYSTEM START MERGES events` at the end. Otherwise a merge can take in the attached part. This query shows which parts have the same rows:
+Run `SYSTEM STOP MERGES events` on every server before that, and `SYSTEM START MERGES events` at the end. Otherwise a merge can take in the attached part. The attached part has a new name, the one with the highest block number in `system.parts`. This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
 
 ```sql
-SELECT parts, count() AS rows_twice FROM
+SELECT sum(here) AS rows_of_part, sumIf(here, elsewhere >= here) AS rows_twice FROM
 (
-    SELECT *, count() AS copies, arraySort(groupUniqArray(_part)) AS parts
-    FROM events WHERE time >= '2026-12-29 10:00:00' GROUP BY ALL HAVING copies > 1
-)
-GROUP BY parts ORDER BY rows_twice DESC;
+    SELECT *, countIf(_part = 'its new name') AS here, countIf(_part != 'its new name') AS elsewhere
+    FROM events WHERE _partition_id = 'its partition_id' GROUP BY ALL HAVING here > 0
+);
 ```
 
-If all rows of an attached part are there twice, take it out again with `ALTER TABLE events DETACH PART 'its new name'`, and drop it.
+Only if both numbers are the same, take the part out again with `ALTER TABLE events DETACH PART 'its new name'`, and drop it. Then run the query again before you take out the next one, because two attached parts can have the same rows, and one of them has to stay.
+
+With `SharedSummingMergeTree`, `SharedAggregatingMergeTree` and the collapsing engines, the query does not find double rows if the rows of the table were merged since. The same holds for rows that a mutation has changed. Compare the sums with your source there, and if you cannot do that, leave the part detached.
 
 - **A part is refused with `INSERT_WAS_DEDUPLICATED` if the table knows that it has rows of it.** If the message says that it knows *all* deduplication tokens of the part, drop the part. If it knows only some of them, do not: an asynchronous insert has rows of several clients in one part, and only some of them have repeated theirs. Attach it with `deduplicate_insert = 'disable'` in addition to the setting above, and delete the rows that are there twice.
 - An insert that is repeated after its part was attached is recognized, as long as the table keeps its token (`replicated_deduplication_window` and `replicated_deduplication_window_seconds`).
