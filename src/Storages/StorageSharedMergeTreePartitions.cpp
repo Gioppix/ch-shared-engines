@@ -909,7 +909,7 @@ DetachedPartsInfo StorageSharedMergeTree::getDetachedParts() const
         part.record.emplace(record->bytes, record->created);
         if (const auto & unconfirmed = record->unconfirmed)
         {
-            part.prefix = unconfirmed->epoch == "closed" ? "unconfirmed-closed" : "unconfirmed";
+            part.prefix = unconfirmed->status == "open" ? "unconfirmed" : "unconfirmed-" + unconfirmed->status;
             part.record->modification_time = unconfirmed->written;
         }
     }

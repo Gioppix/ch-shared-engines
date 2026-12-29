@@ -3016,6 +3016,8 @@ class AuditTest(unittest.TestCase):
         with patch.dict(self.objects, add(plain)), patch.dict(self.nodes, {f"/t/detached/{uid}": plain}):
             self.assertIn(f"p_3_3_0 is in detached of the first state of {NEXT}, but {INC} did not have it", self.audit_recovered()[1])
 
+        for status in ("closed", "duplicate"):
+            read_part(lines(encode(part.replace("unconfirmed: open", f"unconfirmed: {status}"))))
         for before, after in (
             ("unconfirmed: open", "unconfirmed: perhaps"),
             ("p_3_3_0", "p_3_4_0"),

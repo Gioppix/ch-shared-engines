@@ -50,6 +50,8 @@ struct RecoveredTree
         String data;
         /// They are created and removed together with the node.
         VectorWithMemoryTracking<Reference> references;
+        /// Created in the same transaction as the node before it.
+        bool is_with_previous = false;
     };
     /// Each one after its parent.
     VectorWithMemoryTracking<Node> nodes;

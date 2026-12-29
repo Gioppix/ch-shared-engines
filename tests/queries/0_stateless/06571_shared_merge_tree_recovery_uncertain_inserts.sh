@@ -77,7 +77,8 @@ for kind in packed projection full; do
     sql "SYSTEM RESTORE REPLICA found_$kind" | grep -o -m1 "only the nodes of the table are gone"
     sql "SYSTEM RESTORE REPLICA found_$kind FORCE"
     show_rows
-    # Not the first attempt of the repeated insert, because the table has its rows.
+    # The table has the tokens of the first attempt of the repeated insert, and its reason says so. It is not left out, because an insert of
+    # the same data after the deduplication window looks the same.
     show_detached
 
     # The table knows the tokens of the inserts that it has.
