@@ -661,6 +661,29 @@ def test_partition_commands_of_a_view():
     for node in (node1, node2):
         node.query(f"SYSTEM SYNC REPLICA `{inner}`")
         assert node.query(content) == "0\t[100]\n1\t[100]\n2\t[2,100]\n3\t[100]\n4\t[100]\n"
+
+    # In a `Replicated` database with one shard. One command alone would not go through its log, except for MOVE PARTITION.
+    for node in (node1, node2):
+        node.query("CREATE DATABASE views ENGINE = Replicated('/clickhouse/databases/views', 's1', '{replica}')")
+    node1.query("CREATE TABLE views.source (p UInt8, k UInt64) ENGINE = Null")
+    node1.query(f"CREATE MATERIALIZED VIEW views.v ENGINE = SharedMergeTree PARTITION BY p ORDER BY k {settings} AS SELECT p, k FROM views.source")
+    content = content.replace("FROM v", "FROM views.v")
+    node1.query("ALTER TABLE views.v ATTACH PARTITION 4 FROM default.other, ATTACH PARTITION 5 FROM default.other")
+    node2.query("SYSTEM SYNC DATABASE REPLICA views")
+    assert node1.query(content) == "4\t[4]\n5\t[5]\n"
+    node2.query("DETACH DATABASE views")
+    node1.query("ALTER TABLE views.v MOVE PARTITION 4 TO TABLE default.other", settings={"distributed_ddl_output_mode": "none_only_active"})
+    node1.query("INSERT INTO views.source VALUES (4, 100)")
+    node2.query("ATTACH DATABASE views")
+    node2.query("SYSTEM SYNC DATABASE REPLICA views")
+    assert node1.query(content) == "4\t[100]\n5\t[5]\n"
+    # A command that changes the view itself reaches both servers.
+    node1.query("ALTER TABLE views.v MODIFY COMMENT 'new'")
+    node2.query("SYSTEM SYNC DATABASE REPLICA views")
+    for node in (node1, node2):
+        assert node.query("SELECT comment FROM system.tables WHERE database = 'views' AND name = 'v'") == "new\n"
+    for node in (node2, node1):
+        node.query("DROP DATABASE views SYNC")
     for table in ("alias", "v", "other", "source"):
         node1.query(f"DROP TABLE {table} ON CLUSTER both SYNC")
 

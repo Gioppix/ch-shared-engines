@@ -121,7 +121,7 @@ ALTER TABLE events DROP COLUMN IF EXISTS message;
 
 ### With ON CLUSTER {#changes-with-on-cluster}
 
-One replica of each shard executes the statement, and never twice, even if its server stops before it can report that. The replicas of a shard share the data, so with one shard you do not need `ON CLUSTER` for `TRUNCATE`, `DELETE`, `UPDATE` and an `ALTER` of the structure or of partitions. Settings and comments belong to each server, so an `ALTER` for these needs it.
+One replica of each shard executes the statement, and never twice, even if its server stops before it can report that. If the server stops while the statement waits for its mutation (`mutations_sync`, `alter_sync`), the statement ends without waiting any more, so look at `system.mutations` then. The replicas of a shard share the data, so with one shard you do not need `ON CLUSTER` for `TRUNCATE`, `DELETE`, `UPDATE` and an `ALTER` of the structure or of partitions. Settings and comments belong to each server, so an `ALTER` for these needs it.
 
 These statements are refused with `ON CLUSTER` (`SUPPORT_IS_DISABLED`). Run them on one server of each shard instead:
 

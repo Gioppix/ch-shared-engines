@@ -27,6 +27,7 @@ struct State
 {
     /// The commit whose outcome is not known yet.
     String sent_id;
+    String repeatable_id;
     bool has_committed = false;
 };
 
@@ -36,7 +37,13 @@ thread_local State state;
 
 void SharedMergeTreeOnClusterStatement::setSent(const String & id)
 {
-    state.sent_id = id;
+    if (state.repeatable_id != id)
+        state.sent_id = id;
+}
+
+void SharedMergeTreeOnClusterStatement::setRepeatable(const String & id)
+{
+    state.repeatable_id = id;
 }
 
 void SharedMergeTreeOnClusterStatement::setCommitted(const String & id)

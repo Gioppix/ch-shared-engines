@@ -20,7 +20,7 @@ cluster="ON CLUSTER test_shard_localhost"
 function sql()
 {
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --mutations_sync 1 --alter_sync 1 \
-        --select_sequential_consistency 1 --distributed_ddl_output_mode none -q "$1" 2>&1 < /dev/null
+        --select_sequential_consistency 1 --distributed_ddl_output_mode none "${@:2}" -q "$1" 2>&1 < /dev/null
 }
 
 function forget_and_run()
@@ -31,12 +31,14 @@ function forget_and_run()
 
 function get_error()
 {
-    sql "$1" | grep -oE -m1 "it has several commits" || echo "no error: $1"
+    sql "$1" "${@:3}" | grep -oE -m1 "$2" || echo "no error: $1"
 }
 
 function disable_failpoints()
 {
-    for name in ddl_worker_forgets_on_cluster_query ddl_worker_does_not_ask_the_table; do sql "SYSTEM DISABLE FAILPOINT $name"; done
+    for name in ddl_worker_forgets_on_cluster_query ddl_worker_does_not_ask_the_table smt_drop_partition_pause_before_commit; do
+        sql "SYSTEM DISABLE FAILPOINT $name"
+    done
 }
 trap disable_failpoints EXIT
 
@@ -102,7 +104,7 @@ echo "-- statements that find nothing to change are marked too, because rows can
 create empty 0
 for statement in "TRUNCATE TABLE empty $cluster" "ALTER TABLE empty $cluster DROP PARTITION 9" "ALTER TABLE empty $cluster DETACH PARTITION 9" \
     "ALTER TABLE empty $cluster MOVE PARTITION 9 TO TABLE source_t0" "ALTER TABLE empty $cluster REPLACE PARTITION 9 FROM source_t0" \
-    "ALTER TABLE empty $cluster ADD COLUMN IF NOT EXISTS v UInt64"; do
+    "ALTER TABLE empty $cluster ATTACH PARTITION 9 FROM source_t0" "ALTER TABLE empty $cluster ADD COLUMN IF NOT EXISTS v UInt64"; do
     forget_and_run "$statement"
 done
 sql "SELECT count() FROM system.zookeeper WHERE path IN (SELECT '/clickhouse/task_queue/ddl/' || entry || '/executed_tables'
@@ -116,10 +118,31 @@ forget_and_run "ALTER TABLE t0 $cluster DROP PARTITION 1"
 sql "SYSTEM DISABLE FAILPOINT ddl_worker_does_not_ask_the_table"
 show t0
 
+echo "-- the queue deletes the entry, and with it the mark, while the server stands before the first of several commits"
+create deleted 0
+sql "INSERT INTO deleted VALUES (1, 1), (2, 2), (3, 3)"
+sql "SYSTEM ENABLE FAILPOINT smt_drop_partition_pause_before_commit"
+sql "TRUNCATE TABLE deleted $cluster" --distributed_ddl_task_timeout 0
+sql "SYSTEM WAIT FAILPOINT smt_drop_partition_pause_before_commit PAUSE"
+entry=$(sql "SELECT entry FROM system.distributed_ddl_queue WHERE query LIKE '% TABLE $CLICKHOUSE_DATABASE.deleted %' LIMIT 1")
+$CLICKHOUSE_KEEPER_CLIENT -q "rmr '/clickhouse/task_queue/ddl/$entry'" 2>&1
+sql "INSERT INTO deleted VALUES (1, 10), (2, 20), (3, 30)"
+sql "SYSTEM DISABLE FAILPOINT smt_drop_partition_pause_before_commit"
+# The queue executes one entry after the other.
+sql "TRUNCATE TABLE empty $cluster"
+show deleted
+
 echo "-- refused, because it would have several commits"
-get_error "ALTER TABLE t0 $cluster ATTACH PARTITION ALL FROM source_t0"
-get_error "ALTER TABLE t0 $cluster UPDATE v = v + 1 WHERE 1, DROP PARTITION 2"
-get_error "ALTER TABLE t0 $cluster DROP PARTITION 2, DROP PARTITION 5"
+get_error "ALTER TABLE t0 $cluster ATTACH PARTITION ALL FROM source_t0" "it has several commits"
+get_error "ALTER TABLE t0 $cluster UPDATE v = v + 1 WHERE 1, DROP PARTITION 2" "it has several commits"
+get_error "ALTER TABLE t0 $cluster DROP PARTITION 2, DROP PARTITION 5" "it has several commits"
 show t0
+
+echo "-- a mutation that fails after its commit is an error, although the entry is marked"
+sql "CREATE TABLE text (s String) ENGINE = SharedMergeTree('$path/text', '1') ORDER BY tuple() SETTINGS storage_policy = 's3_cache'"
+sql "INSERT INTO text VALUES ('abc')"
+get_error "ALTER TABLE text $cluster MODIFY COLUMN s UInt64" "Cannot parse string 'abc' as UInt64" --distributed_ddl_output_mode throw
+sql "SELECT count(), countIf(is_done) FROM system.mutations WHERE database = currentDatabase() AND table = 'text'"
+sql "KILL MUTATION WHERE database = currentDatabase() AND table = 'text' SYNC FORMAT Null"
 
 for table in t0 t10000 source_t0 source_t10000; do sql "SYSTEM STOP MERGES $table"; done
