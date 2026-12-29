@@ -111,6 +111,9 @@ private:
     UInt64 getPeriodMs() const;
     /// So that the replicas of a table do not all begin at the same time.
     UInt64 getRandomDelayMs() const;
+    /// How long an entry that can go waits at most until a round is worth it.
+    UInt64 getMaxWaitMs() const;
+    static double getRandomWaitPeriods();
     /// Runs again when the first of the entries that are too young is old enough, or when the next sweep is due.
     void scheduleDistantRun();
 
@@ -312,6 +315,8 @@ private:
     /// Read before the last round, so whatever has changed since then is different in the next one.
     std::optional<SharedMergeTreeKeeper::CleaningLook> last_look;
     Stopwatch round_watch;
+    /// Another one after each round.
+    double wait_periods = getRandomWaitPeriods();
     /// It had an error or no lease, or it ended early, so something can be left that a look at Keeper does not show.
     bool must_repeat_round = false;
     /// Nothing was left after it, except for entries that are too young.
