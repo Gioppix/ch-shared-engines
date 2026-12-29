@@ -60,5 +60,22 @@ NOT_IMPLEMENTED
 waits	1
 The ALTER was committed nevertheless
 3	33	33
+-- an alias in the database leads to a table outside of it
+MODIFY COMMENT 'of the table' 
+ADD COLUMN c UInt64 DEFAULT v SUPPORT_IS_DISABLED
+UPDATE v = v + 1 WHERE 1 SUPPORT_IS_DISABLED
+1	10
+TRUNCATE SUPPORT_IS_DISABLED
+1
+MODIFY COMMENT 'of the table' 
+ADD COLUMN c UInt64 DEFAULT v 
+UPDATE v = v + 1 WHERE 1 
+1	11	10
+TRUNCATE 
+0
+0	Alias
+1	Alias
+of the table
+2	20	20
 -- every entry that was executed is also finished
 1	0

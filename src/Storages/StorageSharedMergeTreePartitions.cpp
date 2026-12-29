@@ -304,6 +304,9 @@ public:
         if (database_transaction && !database_transaction->isExecuted())
         {
             active_node_path = database_transaction->getActiveNodePath();
+            const auto replica = storage.getDatabaseReplica();
+            if (replica && replica->path == database_transaction->getDatabaseZooKeeperPath())
+                executed_node_path = database_transaction->getExecutedNodePath(replica->shard);
             is_report_deferred = storage.hasRecovery();
         }
     }
@@ -465,7 +468,12 @@ public:
                     extra.insert(extra.end(), database_ops.begin(), database_ops.end());
                 }
                 else if (!active_node_path.empty())
+                {
                     extra.push_back(zkutil::makeCheckRequest(active_node_path, -1));
+                    /// Another shard with the same table does not wait for this one. If it has finished the entry for both, new rows stay.
+                    if (!executed_node_path.empty())
+                        extra.push_back(zkutil::makeCheckRequest(executed_node_path, -1, /*not_exists=*/ true));
+                }
                 /// Whoever has to clean up after a RESTORE that has ended half-way needs the names, also if the outcome is not known.
                 if (is_restore)
                 {
@@ -612,11 +620,9 @@ private:
     {
         if (!database_transaction || database_transaction->isExecuted())
             return;
-        SharedMergeTreeDatabaseEntry::checkTable(database_transaction, joined);
-        if (is_report_deferred)
-            database_transaction->moveOpsBeforeReportTo(database_ops);
-        else
-            database_transaction->moveOpsTo(database_ops);
+        SharedMergeTreeDatabaseEntry::takeRequests(
+            *database_transaction, SharedMergeTreeDatabaseEntry::checkTable(database_transaction, storage.getDatabaseReplica(), joined),
+            is_report_deferred, database_ops);
     }
 
     /// Takes the parts over, so that no caller can discard them after an exception: they are parts of the table now.
@@ -648,6 +654,7 @@ private:
     bool is_restore = false;
     bool needs_empty_table = false;
     String active_node_path;
+    String executed_node_path;
     Coordination::Requests database_ops;
 
     /// The last request, if its outcome is not known.
@@ -755,7 +762,7 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
     search.repeat("the search for partitions", [&](const JoinedPtr & joined)
     {
         /// Before the first commit, because only the last one contains the operations of the database.
-        SharedMergeTreeDatabaseEntry::checkTable(query_context->getZooKeeperMetadataTransaction(), *joined);
+        SharedMergeTreeDatabaseEntry::checkTable(query_context->getZooKeeperMetadataTransaction(), getDatabaseReplica(), *joined);
         partition_ids.clear();
         if (partition_id)
             partition_ids.push_back(*partition_id);
@@ -1824,7 +1831,7 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
     statement.run(command, [&](const JoinedPtr & joined)
     {
         /// Before the parts are copied.
-        SharedMergeTreeDatabaseEntry::checkTable(query_context->getZooKeeperMetadataTransaction(), *joined);
+        SharedMergeTreeDatabaseEntry::checkTable(query_context->getZooKeeperMetadataTransaction(), getDatabaseReplica(), *joined);
         /// After the end of a session, one of the tables is faster than the other. This error is tried again.
         const auto source_joined = source.session->tryGetJoinedForInsert();
         if (!source_joined || source_joined->keeper != joined->keeper)

@@ -279,16 +279,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
                     "Then use SYSTEM RESTORE DATABASE REPLICA {} first",
                     backQuoteIfNeed(database->getDatabaseName()), path, backQuoteIfNeed(database->getDatabaseName()));
             },
-            .get_database_replica = [this]() -> std::optional<DatabaseReplica>
-            {
-                const auto database = getReplicatedDatabase();
-                if (!database)
-                    return {};
-                return DatabaseReplica{
-                    .path = getReplicatedDatabaseZooKeeperPath(database),
-                    .shard = getReplicatedDatabaseShardName(database),
-                    .replica = getReplicatedDatabaseReplicaName(database)};
-            },
+            .get_database_replica = [this] { return getDatabaseReplica(); },
         });
 
     /// Before the definition is written on this server: `ATTACH` never takes a name that it does not find.
@@ -312,6 +303,17 @@ DatabasePtr StorageSharedMergeTree::getReplicatedDatabase() const
     if (!database)
         database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
     return database->getEngineName() == "Replicated" ? database : nullptr;
+}
+
+std::optional<DatabaseReplica> StorageSharedMergeTree::getDatabaseReplica() const
+{
+    const auto database = getReplicatedDatabase();
+    if (!database)
+        return {};
+    return DatabaseReplica{
+        .path = getReplicatedDatabaseZooKeeperPath(database),
+        .shard = getReplicatedDatabaseShardName(database),
+        .replica = getReplicatedDatabaseReplicaName(database)};
 }
 
 StorageSharedMergeTree::~StorageSharedMergeTree()
@@ -1191,7 +1193,8 @@ ReplicatedQueryState StorageSharedMergeTree::getReplicatedQueryState(const Repli
     const auto & created = joined->table->getMarker().database_entry;
     if (created && created->zookeeper_path == query.zookeeper_path && created->czxid == query.czxid && query.number <= created->number)
         return ReplicatedQueryState::Contained;
-    return SharedMergeTreeDatabaseEntry::isExecutedByAnyShard(query, *joined) ? ReplicatedQueryState::Contained : ReplicatedQueryState::Needed;
+    return SharedMergeTreeDatabaseEntry::isExecutedByAnyShard(query, getDatabaseReplica(), *joined)
+        ? ReplicatedQueryState::Contained : ReplicatedQueryState::Needed;
 }
 
 void StorageSharedMergeTree::waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped)

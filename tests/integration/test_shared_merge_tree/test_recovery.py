@@ -8,11 +8,11 @@ from helpers.cluster import ClickHouseCluster
 
 cluster = ClickHouseCluster(__file__)
 
-for replica in (1, 2):
+for replica in (1, 2, 3):
     cluster.add_instance(
         f"node{replica}",
         main_configs=["configs/storage.xml"],
-        macros={"replica": str(replica), "one": "one_table"},
+        macros={"replica": str(replica), "one": "one_table" if replica < 3 else "own_table"},
         with_minio=True,
         with_zookeeper=True,
         keeper_required_feature_flags=["multi_read", "check_not_exists", "create_if_not_exists", "check_stat"],
@@ -21,6 +21,7 @@ for replica in (1, 2):
 
 node1 = cluster.instances["node1"]
 node2 = cluster.instances["node2"]
+node3 = cluster.instances["node3"]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -327,8 +328,9 @@ def test_shard_is_down_for_too_many_statements():
 
 
 def test_shards_with_one_table():
-    """The path of the table is the same in both shards, because a macro has the same value on both servers. Each shard would execute a statement."""
-    for shard, node in enumerate((node1, node2), start=1):
+    """The path of the table is the same in two of the shards, because a macro has the same value on both servers. Each shard would execute a
+    statement."""
+    for shard, node in enumerate((node1, node2, node3), start=1):
         node.query(f"CREATE DATABASE one_table ENGINE = Replicated('/clickhouse/databases/one_table', 's{shard}', '{{replica}}')")
     sync_database(node2, "one_table")
     node2.query("DETACH DATABASE one_table")
@@ -352,13 +354,25 @@ def test_shards_with_one_table():
         "ALTER TABLE one_table.t ADD COLUMN c UInt64",
         "TRUNCATE TABLE one_table.t",
     ):
-        assert "belong to the shards 's1' and 's2'" in node1.query_and_get_error(statement), statement
+        assert "belongs to the shards 's1' and 's2'" in node1.query_and_get_error(statement), statement
     # Nothing got into the log of the database, so the queue of the other shard goes on.
     node1.query("ALTER TABLE one_table.t MODIFY COMMENT 'one table'")
     for node in (node1, node2):
         sync_database(node, "one_table")
         wait_for(node, "SELECT * FROM one_table.t ORDER BY k", "2\t0\n")
         assert node.query("SELECT count() FROM system.mutations WHERE database = 'one_table'") == "0\n"
+
+    # The third shard has a table of its own, so it cannot know that. Of the other two, one executes the statement for both.
+    node3.query("INSERT INTO one_table.t VALUES (3, 0)")
+    for statement in ("UPDATE v = v + 1 WHERE 1", "ADD COLUMN c UInt64 DEFAULT 5", "DELETE WHERE k = 7"):
+        node3.query(f"ALTER TABLE one_table.t {statement}", settings={"mutations_sync": 1, "distributed_ddl_task_timeout": 60})
+    for node, expected in ((node1, "2\t1\t5\n"), (node2, "2\t1\t5\n"), (node3, "3\t1\t5\n")):
+        wait_for(node, "SELECT * FROM one_table.t ORDER BY k", expected)
+    node3.query("TRUNCATE TABLE one_table.t", settings={"distributed_ddl_task_timeout": 60})
+    node1.query("INSERT INTO one_table.t VALUES (4, 0, 0)")
+    for node, expected in ((node1, "4\t0\t0\n"), (node2, "4\t0\t0\n"), (node3, "")):
+        sync_database(node, "one_table")
+        wait_for(node, "SELECT * FROM one_table.t ORDER BY k", expected)
 
 
 def test_replica_repeats_statements_that_are_older_than_the_table():

@@ -276,6 +276,8 @@ private:
 
     /// Nothing if the database of the table has another engine.
     DatabasePtr getReplicatedDatabase() const;
+    /// This server in that database.
+    std::optional<SharedMergeTree::DatabaseReplica> getDatabaseReplica() const;
 
     SharedMergeTreeSession::Definition getDefinition() const;
     /// Not at the start of a server, and not if the default in its configuration has changed: a table that exists has to work.
@@ -305,6 +307,7 @@ private:
 
     /// For an `ALTER` that replaces the definition in the `Replicated` database by the one of this shard, which has the structure `metadata`.
     /// Throws if they differ, because the shard has missed another `ALTER`: nobody would get that one from the definition any more.
+    /// Only if `SharedMergeTreeDatabaseEntry::needsDefinition`.
     void checkDefinitionInDatabase(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const;
     void takeSettingsAndComments(const ASTPtr & create_query, const ContextPtr & query_context);
     /// Settings and comments belong to this server only.
