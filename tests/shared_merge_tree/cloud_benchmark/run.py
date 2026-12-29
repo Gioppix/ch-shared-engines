@@ -498,10 +498,10 @@ class Session:
         self.reads("lookup_cold", "lookup", {f"L{number}": sql for number, sql in enumerate(item["items"])}, "cold",
                    self.small(item["runs_per_session"], 5, 2), {}, rows)
 
-    def lookup_hot(self):
+    def lookup_hot(self, name="lookup_hot", rounds=None):
         item, rows = self.classes["lookup_hot"], self.prepare_lookup()
         for clients in item["clients"]:
-            for number in range(self.small(item["rounds_per_session"], 3)):
+            for number in range(rounds or self.small(item["rounds_per_session"], 3)):
                 def measure(rng):
                     seed = rng.random()
 
@@ -525,7 +525,19 @@ class Session:
                         times, errors, seconds = closed_loop(clients, self.small(item["seconds"], 10), step)
                         return self.latencies(times, errors, seconds, clients, self.server_times(side, prefix))
                     return self.alternate(rng, one)
-                self.unit("lookup_hot", f"{clients} clients", number, measure)
+                self.unit(name, f"{clients} clients", number, measure)
+
+    def pinned_cores(self):
+        """One round of lookup_hot with our servers on as many cores as their quota has CPUs, because with many clients the kind of the limit
+        decides the percentiles. It does not count."""
+        config = self.sides["ours"].config
+        if "pin_cores" not in config:
+            return
+        subprocess.run(config["pin_cores"], check=True)
+        try:
+            self.lookup_hot("lookup_hot, our servers on as many cores", rounds=1)
+        finally:
+            subprocess.run(config["unpin_cores"], check=True)
 
     @staticmethod
     def latencies(times, errors, seconds, clients, in_server=None):
@@ -788,7 +800,7 @@ def main():
     parser.add_argument("--replicas-cannot-be-asked", action="store_true", help="the second way of insert_visible, for both sides")
     args = parser.parse_args()
     session = Session(args)
-    known = ["control", "noise", "answers", *session.classes, "defaults", "after_restart"]
+    known = ["control", "noise", "answers", *session.classes, "defaults", "pinned_cores", "after_restart"]
     chosen = args.only.split(",") if args.only else known
     if set(chosen) - set(known):
         parser.error(f"unknown classes {sorted(set(chosen) - set(known))}")

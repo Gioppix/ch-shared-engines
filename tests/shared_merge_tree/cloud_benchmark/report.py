@@ -65,7 +65,8 @@ def read_session(folder, sha, rehearsal):
             continue
         for side, results in record["results"].items():
             for result in results:
-                for name in PERCENTILES.get(record["class"], ("value",)):
+                # A class that does not count has a comma after the name of the class that it repeats.
+                for name in PERCENTILES.get(record["class"].split(", ")[0], ("value",)):
                     item = record["item"] if name == "value" else f"{record['item']}, {name}"
                     invalid = result.get("invalid")
                     runs[record["class"], item, "invalid" if invalid else "valid"] += 1
@@ -73,6 +74,9 @@ def read_session(folder, sha, rehearsal):
                         failed[record["class"], item].add(side)
                     elif not invalid:
                         values[record["class"], item][side].append(result[name])
+                if record["class"].startswith("lookup_hot") and not result.get("invalid"):
+                    # The other way round than a time, so that below 1 still means that ours is better.
+                    values[record["class"] + ", queries per second", record["item"]][side].append(1 / result["per_second"])
     ratios = collections.defaultdict(dict)
     for key in values.keys() | failed.keys():
         name, item = key
@@ -165,7 +169,9 @@ def main():
               f"**{', '.join(answers)} differ**, also without the LIMIT."))
         for name in sorted(name for name in ratios if ", " in name):
             numbers = [math.log(ratio) for ratio in ratios[name].values() if not isinstance(ratio, str)]
-            print(f"Does not count: {name}: " + (f"{math.exp(statistics.fmean(numbers)):.3f} over {len(numbers)} queries" if numbers else "failed"))
+            single = "; ".join(f"{item} {ratio if isinstance(ratio, str) else format(ratio, '.2f')}" for item, ratio in sorted(ratios[name].items()))
+            print(f"Does not count: {name}: " + (f"{math.exp(statistics.fmean(numbers)):.3f} over {len(numbers)} items" if numbers else "failed")
+                  + (f" ({single})" if len(ratios[name]) <= 4 else ""))
     control = [ratios.get("control", {}) for ratios, _, _ in first + second]
     cores = [math.log(ratio) for items in control for name, ratio in items.items() if name != "one core" and not isinstance(ratio, str)]
     one = [math.log(items["one core"]) for items in control if not isinstance(items.get("one core", ""), str)]

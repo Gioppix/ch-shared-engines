@@ -13,11 +13,26 @@ The claim needs all classes to be met. The sentence with the claim names what wa
 ## What makes it fair
 
 - **The same machines on paper.** The small rig has 2 replicas with 4 CPUs and 16 GiB, the full one 3 replicas with 7 CPUs and 28 GiB. We do not know the CPU model of Cloud. The queries in `control` use no storage and show how much of a difference comes from the CPU. If our CPU is more than 5 % faster, our servers get less of it before the measurement starts. That does not make a single core slower, so the ratio on one core is reported as well.
+- **The same kind of CPU limit, as far as we can guess it.** Our servers have a quota of CPU time on machines with more cores, see [below](#the-cpu-limit).
 - **One client.** The same machine sends the queries to both sides, in the same region, with TLS, over one connection for each client. The sides alternate for each run. Cloud is behind a balancer and our servers are not. So for the short queries and inserts the time in the server decides, and the time in the client is reported next to it.
 - **The same codec and compatibility version.** Open source and Cloud have different defaults for both.
 - **The same settings.** All settings that change the amount of work are set for both sides, see [below](#newer-defaults). `clickbench_hot`, `clickbench_cold` and `lookup_cold` are measured once more with the defaults of each side, for information only.
 - **The same data.** The number of rows and a hash of all rows must be equal after each load.
 - **Before the comparison** each session measures one side against itself. That shows how large a difference has to be to mean something.
+
+## The CPU limit
+
+Our servers run on machines with 16 cores and have a quota of 4 or 7 CPUs. In the first two versions of `workloads.json` they had machines with about as many cores as the rig has CPUs. The two are not the same if many clients send short queries. With a quota, the server uses many cores at once until the quota of the period is used up, and then all queries wait for the next period: most are very fast and a few are slow. With a few cores, all queries share them, and none is very fast or very slow.
+
+We measured this with our own engine and with `ReplicatedMergeTree` before the decision. For 32 clients with point lookups on servers with 4 CPUs, the median was 1.4 ms with a quota and 6.0 ms with 4 cores, the 99th percentile 63 and 18 ms, and the queries per second were the same within 3 %. Both engines behaved in the same way. So in `lookup_hot` the percentiles can compare two kinds of CPU limits instead of two engines.
+
+**That Cloud has a quota is a guess from outside.** The times of its queries with many clients had the shape of a quota in the rehearsal. We do not know how it limits the CPU. So this is what keeps everybody able to judge the choice:
+
+- The `control` queries still decide how much CPU our servers get, and their ratio on all cores and on one core is a part of the claim.
+- The queries per second of `lookup_hot` are reported next to its percentiles.
+- One round of `lookup_hot` runs with our servers on as many cores as the quota has CPUs. It is reported and does not count.
+
+This was decided before any measurement of Cloud with version 3 of `workloads.json`.
 
 ## Newer defaults
 
@@ -38,7 +53,7 @@ diff <(clickhouse local -q "SELECT name, value FROM system.settings WHERE NOT is
      <(clickhouse local --compatibility 26.8 -q "SELECT name, value FROM system.settings WHERE NOT is_obsolete ORDER BY name")
 ```
 
-If Cloud has a newer version by then, `compatibility` is higher and changes fewer settings. A setting that both sides have then moves to the second group before the series starts. Results of version 1 of `workloads.json` did not have these settings and cannot be combined with later ones.
+If Cloud has a newer version by then, `compatibility` is higher and changes fewer settings. A setting that both sides have then moves to the second group before the series starts. Version 1 of `workloads.json` did not have these settings, and version 2 did not have the quota. Results of different versions cannot be combined.
 
 ## How many sessions
 

@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "status": "Frozen when this file is merged. Every result stores the SHA-256 of this file. After a change, both sides are measured again.",
   "sides": {
     "ours": "SharedMergeTree of this repository on EC2 with S3",
@@ -46,16 +46,17 @@
       "replicas": 2,
       "cpus": 4,
       "memory_gib": 16,
-      "ours": "2 x m7gd.xlarge, Keeper 3 x m7g.medium, client c7g.xlarge",
+      "ours": "2 x m7gd.4xlarge limited to 4 CPUs and 16 GiB, Keeper 3 x m7g.medium, client c7g.xlarge",
       "cloud": "2 replicas of 16 GiB"
     },
     "full": {
       "replicas": 3,
       "cpus": 7,
       "memory_gib": 28,
-      "ours": "3 x m7gd.2xlarge limited to 7 CPUs and 28 GiB, Keeper 3 x m7g.large, client c7g.2xlarge",
+      "ours": "3 x m7gd.4xlarge limited to 7 CPUs and 28 GiB, Keeper 3 x m7g.large, client c7g.2xlarge",
       "cloud": "3 replicas of 28 GiB"
     },
+    "cpu_limit": "A quota of CPU time for each of our servers (cpu.max of its cgroup, with the default period of 100 ms) on a machine with more cores. Not a smaller machine and not a set of cores. The README has the reason.",
     "region": "us-east-1, all our machines in one availability zone, S3 through a gateway endpoint"
   },
   "settings": {
@@ -328,7 +329,7 @@
       "SELECT countIf(match(toString(number), '1.*7.*3')) FROM numbers_mt(30000000)"
     ],
     "runs_per_session": 15,
-    "rule": "Before a series both sides run the control queries. If our side is more than 5 % faster in the geometric mean of the queries on all cores, the CPU limit of our servers is lowered until it is not. If our side is slower, nothing changes. The final ratio and the ratio on one core are a part of the claim.",
+    "rule": "Before a series both sides run the control queries. If our side is more than 5 % faster in the geometric mean of the queries on all cores, the CPU quota of our servers is lowered until it is not. If our side is slower, nothing changes. The final ratio and the ratio on one core are a part of the claim.",
     "way_to_the_server": "SELECT 1 with 1 and 32 clients on both sides, p50 and p99, reported next to every time in the client.",
     "one_core": {
       "query": "SELECT sum(sipHash64(number)) FROM numbers(100000000)",
@@ -339,6 +340,8 @@
     }
   },
   "reported_only": [
+    "lookup_hot: the queries per second, next to p50 and p99.",
+    "One round of lookup_hot with our servers on as many cores as their quota has CPUs, next to the class. So everybody can see what the kind of the limit does.",
     "If the step drop is used: one pass of the items of clickbench_cold and lookup_cold after the step restart, on both sides, next to the cold classes. No user empties the distributed cache of Cloud, and it is what Cloud has after a restart.",
     "bytes on disk and codec of each table",
     "S3 requests, Keeper requests and bytes for each class on our side",
