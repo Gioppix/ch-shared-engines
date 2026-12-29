@@ -137,5 +137,8 @@ sql "SYSTEM ENABLE FAILPOINT smt_load_parts_fail"
 sql "SYSTEM DISABLE FAILPOINT smt_load_parts_out_of_memory"
 wait_for "SELECT zookeeper_exception LIKE '%Injected failure%' FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
 sql "SYSTEM DISABLE FAILPOINT smt_load_parts_fail"
+# It is twice the last pause, not one of some minutes.
+sql "SELECT parseDateTimeBestEffort(extract(zookeeper_exception, 'the next one is at ([0-9: -]+)'), serverTimezone()) < now() + 60
+    FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
 wait_for_join
 sql "SELECT count() FROM t"

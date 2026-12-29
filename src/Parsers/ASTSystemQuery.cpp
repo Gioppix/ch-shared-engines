@@ -288,6 +288,12 @@ void ASTSystemQuery::formatImpl(WriteBuffer & ostr, const FormatSettings & setti
                 print_database_table();
             }
 
+            if (is_restore_forced)
+            {
+                ostr << ' ';
+                print_keyword("FORCE");
+            }
+
             if (sync_replica_mode != SyncReplicaMode::DEFAULT)
             {
                 ostr << ' ';

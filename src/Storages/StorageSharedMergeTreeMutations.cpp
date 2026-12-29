@@ -351,8 +351,8 @@ bool StorageSharedMergeTree::isTTLHeldBack(const MergeTreePartInfo & info, const
         {
             for (const auto & patch : updater->getSnapshot().patches)
             {
-                /// As long as it is not open, nobody knows its columns.
-                if (!changes_rows && patch.part
+                /// As long as it is not open, nobody knows its columns. And they can have other names since then.
+                if (!changes_rows && patch.part && (patch.record->metadata_version >= version || !mutations->hasAlterMutations())
                     && std::ranges::none_of(patch.part->getColumns(), [&](const auto & column) { return inputs.get().contains(column.name); }))
                     continue;
                 auto & last = holders[patch.info.getOriginalPartitionId()];
@@ -561,6 +561,8 @@ void StorageSharedMergeTree::waitForDoneMutation(const String & id, UInt64 mutat
             mutation_statuses_changed.wait_for(lock, std::chrono::milliseconds(max_wait_ms));
         }
     }
+    /// Otherwise it would run again after a recovery, and until then queries would see the rows that it has deleted.
+    waitForRecovery(done_position);
     if (mutations_sync >= 2)
         waitForActiveReplicas(done_position, check_cancelled);
 }
@@ -605,7 +607,7 @@ void StorageSharedMergeTree::runMutationsTask()
     bool has_too_many = false;
     try
     {
-        /// Without a session there is nothing to do. The next join schedules this again.
+        /// Without a session there is nothing to do. The next one schedules this again.
         const auto joined = session->tryGetJoined();
         try_again = joined && findDoneMutations(joined);
         has_too_many = joined && forgetDoneMutations();

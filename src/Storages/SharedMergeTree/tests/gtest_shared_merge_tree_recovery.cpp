@@ -1,6 +1,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <IO/SharedThreadPools.h>
 #include <IO/WriteBufferFromFileBase.h>
+#include <Storages/SharedMergeTree/RecoveredTree.h>
 #include <Storages/SharedMergeTree/RecoveryChain.h>
 #include <Storages/SharedMergeTree/RecoveryIndex.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
@@ -12,8 +13,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <map>
+#include <set>
 #include <thread>
 
 
@@ -839,6 +843,216 @@ TEST(SharedMergeTreeRecoveryState, FirstStateOfARecovery)
     EXPECT_EQ(next.definition, state.definition);
     EXPECT_FALSE(next.created);
     EXPECT_FALSE(next.replica);
+}
+
+/// The lost table is `root_a`, the new one `root_b`.
+class SharedMergeTreeRecoveredTree : public ::testing::Test
+{
+protected:
+    const Recovering reservation{.source = root_a, .incarnation = root_b, .root = "/smt", .root_id = String(32, 'e'), .shards = 16, .extensions = {}};
+    const RecoveryWriter writer{.epoch = String(32, '1'), .author = String(32, '2'), .created = 1234, .replica = "r9"};
+    const StateName first{.is_first = true, .generation = 1, .position = 0, .id = String(32, 'd')};
+    const String patch = "patch-x-all_5_5_0_4";
+
+    FoldedState lost() const
+    {
+        Log log;
+        log.schema("create", 0);
+        log.schema("alter", 1);
+        log.insert(epoch_a, 0, "all_0_0_0", {"x"});
+        log.insert(epoch_a, 1, "all_1_1_0", {"y"});
+        log.insert(epoch_a, 2, "all_2_2_0", {"z"});
+        auto & merge = log.append("merge", epoch_b + "-m0");
+        merge.removed = {Log::removed("all_0_0_0", epoch_a + "-i0"), Log::removed("all_1_1_0", epoch_a + "-i1")};
+        merge.added.emplace_back(Log::makePart("all_0_1_1", epoch_b + "-m0"), std::nullopt);
+        auto & detach = log.fence("detach");
+        detach.removed = {Log::removed("all_2_2_0", epoch_a + "-i2")};
+        /// It has no objects of its own, like every clone.
+        detach.detached = {Log::makePart("all_2_2_0", epoch_a + "-c0")};
+        detach.detached[0].own_blobs = 0;
+        detach.detached[0].own_bytes = 0;
+        detach.detached[0].blobs[0].key = AttemptID::parse(epoch_a + "-i2").blobKey(root_a, 16, 0);
+        detach.detached[0].deps.push_back({epoch_a + "-i2", root_a, 1, 100});
+        detach.void_ranges.emplace_back(BlockRange{2, 3}, "all");
+        log.schema("alter", 2).mutation = Mutation{"0000000000", "format version: 1\ncreate time: 2026-12-27 00:00:00\nsource replica: r1\n"
+            "block numbers count: 1\nall\t9\ncommands: DELETE WHERE 1\nalter version: 2"};
+
+        auto result = log.fold();
+        /// The state alone does not show that such a part was committed by an `UPDATE`.
+        result.state.parts.push_back({.name = patch, .uid = epoch_b + "-u0"});
+        result.state.partitions.push_back({.id = "patch-x-all", .last_block = 5});
+        result.records.push_back(Log::makePart(patch, epoch_b + "-u0"));
+        return result;
+    }
+
+    /// What another worker reads.
+    static FoldedState reread(const FoldedState & folded)
+    {
+        FoldedState result;
+        result.state = parseRecord<TableState>(serializeRecord(withSegment(FoldedState(folded))));
+        result.state.segments = 0;
+        for (auto * parts : {&result.state.parts, &result.state.detached})
+            for (auto & part : *parts)
+                part.segment = TableState::no_segment;
+        for (const auto & record : folded.records)
+            result.records.push_back(parseRecord<PartRecord>(serializeRecord(record)));
+        std::ranges::reverse(result.records);
+        return result;
+    }
+
+    static std::map<String, String> contents(const RecoveredTree & tree)
+    {
+        std::map<String, String> result;
+        for (const auto & node : tree.nodes)
+            EXPECT_TRUE(result.emplace(node.path, node.data).second) << node.path;
+        return result;
+    }
+};
+
+TEST_F(SharedMergeTreeRecoveredTree, PartsBecomeClones)
+{
+    const auto state = makeRecoveredState(lost(), reservation, writer);
+    EXPECT_EQ(partNames(state.state.parts), (Names{"all_0_1_1", patch}));
+    EXPECT_EQ(partNames(state.state.detached), Names{"all_2_2_0"});
+    EXPECT_EQ(state.state.incarnation, root_b);
+    EXPECT_EQ(state.state.id, writer.author + "-f0");
+    EXPECT_TRUE(state.state.committed.empty());
+
+    std::map<String, std::pair<String, UInt64>> owners;
+    std::set<String> uids;
+    for (const auto & record : state.records)
+    {
+        EXPECT_TRUE(uids.insert(record.uid).second);
+        EXPECT_EQ(AttemptID::parse(record.uid).epoch, writer.epoch);
+        EXPECT_EQ(AttemptID::parse(record.uid).kind, 'c');
+        EXPECT_EQ(record.own_blobs, 0);
+        EXPECT_EQ(record.own_bytes, 0);
+        ASSERT_EQ(record.deps.size(), 1) << record.name;
+        EXPECT_EQ(record.deps[0].incarnation, root_a);
+        owners[record.name] = {record.deps[0].uid, record.deps[0].own_bytes};
+    }
+    /// The clone still refers to the original owner, and not to the clone in the lost table.
+    EXPECT_EQ(owners, (std::map<String, std::pair<String, UInt64>>{
+        {"all_0_1_1", {epoch_b + "-m0", 100}}, {"all_2_2_0", {epoch_a + "-i2", 100}}, {patch, {epoch_b + "-u0", 100}}}));
+}
+
+TEST_F(SharedMergeTreeRecoveredTree, SameForAllWorkers)
+{
+    const auto state = makeRecoveredState(lost(), reservation, writer);
+    const auto tree = makeRecoveredTree(reservation, "/t", first, state);
+    const auto other = makeRecoveredTree(reservation, "/t", first, reread(state));
+    ASSERT_EQ(tree.nodes.size(), other.nodes.size());
+    for (size_t i = 0; i < tree.nodes.size(); ++i)
+    {
+        const auto & left = tree.nodes[i];
+        const auto & right = other.nodes[i];
+        EXPECT_EQ(left.path, right.path);
+        EXPECT_EQ(left.data, right.data) << left.path;
+        ASSERT_EQ(left.references.size(), right.references.size()) << left.path;
+        for (size_t j = 0; j < left.references.size(); ++j)
+        {
+            EXPECT_EQ(left.references[j].owner, right.references[j].owner);
+            EXPECT_EQ(left.references[j].uid, right.references[j].uid);
+            EXPECT_EQ(left.references[j].data, right.references[j].data);
+        }
+    }
+    EXPECT_EQ(tree.first_entry, other.first_entry);
+    EXPECT_EQ(tree.epochs, other.epochs);
+}
+
+TEST_F(SharedMergeTreeRecoveredTree, Nodes)
+{
+    const auto state = makeRecoveredState(lost(), reservation, writer);
+    const auto tree = makeRecoveredTree(reservation, "/t", first, state);
+    const auto nodes = contents(tree);
+
+    EXPECT_EQ(tree.metadata_version, 2);
+    EXPECT_EQ(nodes.at("metadata"), "metadata 2");
+    EXPECT_EQ(nodes.at("columns"), "columns 2");
+    /// Above every block of the lost table, the one of the mutation included.
+    EXPECT_EQ(parseRecord<BlockNumbers>(nodes.at("block_numbers/all")).base, 10);
+    EXPECT_EQ(parseRecord<BlockNumbers>(nodes.at("block_numbers/patch-x-all")).base, 6);
+    EXPECT_TRUE(nodes.contains("jobs/all"));
+    EXPECT_TRUE(nodes.contains("jobs/patch-x-all"));
+    EXPECT_EQ(parseRecord<Mutations>(nodes.at("mutations")).next, 1);
+    EXPECT_EQ(parseRecord<Mutations>(nodes.at("mutations")).altered, 2);
+    EXPECT_EQ(nodes.at("mutations/0000000000"), state.state.mutations.at(0).text);
+
+    /// The rows of `z` were detached. The others are there, also those that were merged.
+    EXPECT_EQ(parseRecord<Token>(nodes.at("deduplication_hashes/x")).uid, epoch_a + "-i0");
+    EXPECT_EQ(parseRecord<Token>(nodes.at("deduplication_hashes/y")).block, 1);
+    EXPECT_FALSE(nodes.contains("deduplication_hashes/z"));
+
+    EXPECT_EQ(parseRecord<ClosedEpoch>(nodes.at("closed_epochs/" + writer.author)).created, writer.created);
+    EXPECT_FALSE(nodes.contains("closed_epochs/" + writer.epoch));
+    EXPECT_EQ(tree.epochs, (VectorWithMemoryTracking<String>{writer.epoch}));
+    EXPECT_EQ(tree.content_of_epochs, nodes.at("closed_epochs/" + writer.author));
+
+    const auto entry = parseRecord<LogEntry>(tree.first_entry);
+    EXPECT_EQ(entry.type, "recovered");
+    EXPECT_EQ(entry.first, first.toString());
+    const auto recovery = parseRecord<Recovery>(nodes.at("recovery"));
+    EXPECT_EQ(recovery.state, "on");
+    EXPECT_EQ(recovery.id, entry.id);
+
+    /// Keeper refuses a node before its parent.
+    std::set<String> seen;
+    for (const auto & node : tree.nodes)
+    {
+        if (const auto slash = node.path.rfind('/'); slash != String::npos)
+            EXPECT_TRUE(seen.contains(node.path.substr(0, slash))) << node.path;
+        seen.insert(node.path);
+    }
+
+    size_t parts = 0;
+    for (const auto & node : tree.nodes)
+    {
+        if (!node.path.starts_with("parts/") && !node.path.starts_with("detached/"))
+        {
+            EXPECT_TRUE(node.references.empty()) << node.path;
+            continue;
+        }
+        ++parts;
+        const auto record = parseRecord<PartRecord>(node.data);
+        ASSERT_EQ(node.references.size(), 1) << node.path;
+        EXPECT_EQ(node.references[0].uid, record.uid);
+        EXPECT_EQ(node.references[0].owner, record.deps.at(0).uid);
+        EXPECT_EQ(node.references[0].incarnation, root_a);
+        const auto reference = parseRecord<Reference>(node.references[0].data);
+        EXPECT_EQ(reference.incarnation, root_b);
+        EXPECT_EQ(reference.own_bytes, 100);
+    }
+    EXPECT_EQ(parts, 3);
+}
+
+TEST_F(SharedMergeTreeRecoveredTree, NoDetachedPatchPart)
+{
+    auto text = serializeRecord(withSegment(makeRecoveredState(lost(), reservation, writer)));
+    const String name = "all_2_2_0";
+    const auto position = text.find(name);
+    ASSERT_NE(position, String::npos);
+    EXPECT_NO_THROW(parseRecord<TableState>(text));
+    text.replace(position, name.size(), "patch-x-all_2_2_0_4");
+    EXPECT_THROW(parseRecord<TableState>(text), Exception);
+}
+
+/// The state of a recovered table can be lost too.
+TEST_F(SharedMergeTreeRecoveredTree, SecondRecovery)
+{
+    const auto once = makeRecoveredState(lost(), reservation, writer);
+    const Recovering next{.source = root_b, .incarnation = successor, .root = "/smt", .root_id = String(32, 'f'), .shards = 16, .extensions = {}};
+    const RecoveryWriter next_writer{.epoch = String(32, '3'), .author = String(32, '4'), .created = 5678, .replica = "r8"};
+    const auto twice = makeRecoveredState(reread(once), next, next_writer);
+    for (const auto & record : twice.records)
+    {
+        ASSERT_EQ(record.deps.size(), 1) << record.name;
+        /// The first incarnation still owns the objects.
+        EXPECT_EQ(record.deps[0].incarnation, root_a);
+        EXPECT_EQ(AttemptID::parse(record.uid).epoch, next_writer.epoch);
+    }
+    const auto nodes = contents(makeRecoveredTree(next, "/t", first, twice));
+    EXPECT_EQ(parseRecord<BlockNumbers>(nodes.at("block_numbers/all")).base, 10);
+    EXPECT_FALSE(nodes.contains("closed_epochs/" + writer.author));
 }
 
 TEST(SharedMergeTreeRecoveryState, UnexpectedEntries)

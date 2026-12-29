@@ -6,6 +6,7 @@
 #include <Storages/SharedMergeTree/Records.h>
 #include <Common/Logger_fwd.h>
 
+#include <ctime>
 #include <optional>
 
 
@@ -38,6 +39,9 @@ public:
         writeContent(name, SharedMergeTree::serializeRecord(record));
     }
 
+    /// Only its time matters. The only object that is written again and again.
+    void touch(const String & name) const { writeContent(name, {}); }
+
     template <typename T>
     std::optional<T> tryRead(const String & name) const
     {
@@ -48,6 +52,14 @@ public:
     /// The names of all objects, in no particular order. More than one request can be needed, and what changes meanwhile can be missing.
     VectorWithMemoryTracking<String> list() const;
 
+    struct ListedObject
+    {
+        String name;
+        /// By the clock of the object storage.
+        time_t last_modified = 0;
+    };
+    VectorWithMemoryTracking<ListedObject> listWithTimes() const;
+
     /// For objects that decide nothing any more. Throws if one of them can still be there. While the deletion of objects is switched off,
     /// nothing happens, and it returns false.
     bool remove(const VectorWithMemoryTracking<String> & names) const;
@@ -57,12 +69,16 @@ public:
     /// first object is written that decides something. The object `scratch-<id>` can stay behind.
     void checkConditionalWrites() const;
 
+    /// The clock that `last_modified` is from. Nobody knows how far the own one is from it. Writes an object `scratch-<id>`, too.
+    time_t getStorageTime() const;
+
 private:
     void writeContent(const String & name, const String & content) const;
     String writeContentOnce(const String & name, const String & content) const;
     std::optional<String> tryReadContent(const String & name) const;
     /// Throws if the object exists, but also after any other error.
     void writeIfAbsent(const String & name, const String & content) const;
+    void tryRemoveScratch(const String & name) const;
 
     const ObjectStoragePtr storage;
     const String directory;

@@ -123,6 +123,30 @@ sql "OPTIMIZE TABLE ttl FINAL"
 sql "OPTIMIZE TABLE ttl FINAL"
 sql "SELECT count(), countIf(d > '2099-01-01') FROM ttl"
 
+echo "-- a merge does not apply the update, and the column of the TTL has another name since then"
+sql "CREATE TABLE renamed (k UInt64, d DateTime, x UInt64) ENGINE = SharedMergeTree('${path}_renamed', '1') ORDER BY k
+    SETTINGS storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1, merge_with_ttl_timeout = 0, apply_patches_on_merge = 0"
+sql "SYSTEM STOP MERGES renamed"
+sql "INSERT INTO renamed SELECT number, '2020-01-01 00:00:00', 0 FROM numbers(10)"
+sql "INSERT INTO renamed SELECT number, '2020-01-01 00:00:00', 0 FROM numbers(10)"
+sql "UPDATE renamed SET d = '2100-01-01 00:00:00' WHERE k % 2"
+sql "ALTER TABLE renamed MODIFY TTL d + INTERVAL 1 DAY SETTINGS materialize_ttl_after_modify = 0"
+# It cannot be done, so the next one waits, too.
+sql "ALTER TABLE renamed UPDATE x = throwIf(k = 1) WHERE 1 SETTINGS mutations_sync = 0"
+sql "ALTER TABLE renamed RENAME COLUMN d TO e SETTINGS alter_sync = 0, mutations_sync = 0"
+sql "SYSTEM START MERGES renamed"
+for _ in {1..300}; do
+    [[ $(sql "SELECT count() < 2 FROM system.parts WHERE database = currentDatabase() AND table = 'renamed' AND active AND partition_id = 'all'") == 1 ]] && break
+    sql "OPTIMIZE TABLE renamed FINAL" > /dev/null 2>&1
+    sleep 0.2
+done
+sql "SELECT countIf(NOT is_done) FROM system.mutations WHERE database = currentDatabase() AND table = 'renamed'"
+sql "SELECT count(), countIf(e > '2099-01-01') FROM renamed"
+sql "KILL MUTATION WHERE database = currentDatabase() AND table = 'renamed' AND command LIKE '%throwIf%' FORMAT Null"
+wait_for_mutations renamed
+sql "OPTIMIZE TABLE renamed FINAL"
+sql "SELECT count(), countIf(e > '2099-01-01') FROM renamed"
+
 echo "-- a merge and a mutation: the update comes before the mutation"
 sql "INSERT INTO r1 (p, k, v, s) VALUES (3, 1, 1, '')"
 sql "INSERT INTO r1 (p, k, v, s) VALUES (3, 2, 2, '')"
@@ -138,6 +162,8 @@ sql "INSERT INTO r1 (p, k, v, s) VALUES (4, 1, 1, '')"
 sql "INSERT INTO r1 (p, k, v, s) VALUES (4, 2, 2, '')"
 start smt_update_pause_before_commit "UPDATE r1 SET v = 1000 WHERE p = 4"
 sql "UPDATE r2 SET s = 'new' WHERE p = 4"
+# It reads the column that the other one writes, so it has to wait for its end.
+sql "UPDATE r2 SET v = v + 1 WHERE p = 4 SETTINGS lock_acquire_timeout = 1" 2>&1 | grep -o -m1 TIMEOUT_EXCEEDED || echo "did not wait"
 sql "OPTIMIZE TABLE r2 PARTITION 4 FINAL"
 finish smt_update_pause_before_commit
 show 4

@@ -24,6 +24,7 @@ namespace ErrorCodes
 {
     extern const int CANNOT_READ_ALL_DATA;
     extern const int CANNOT_UNLINK;
+    extern const int CORRUPTED_DATA;
     extern const int FILE_ALREADY_EXISTS;
     extern const int LOGICAL_ERROR;
     extern const int S3_ERROR;
@@ -35,6 +36,11 @@ namespace
 
 /// The largest objects are bases with the names of all parts.
 constexpr size_t max_object_size = 1024 * 1024 * 1024;
+
+String makeScratchName()
+{
+    return "scratch-" + getHexUIntLowercase(UUIDHelpers::generateV4().toUnderType());
+}
 
 /// Whether the storage has refused the write because the object exists. Any other error proves nothing.
 bool isRefusedByCondition(std::exception_ptr error)
@@ -98,18 +104,26 @@ void SharedMergeTreeRecoveryObjects::writeContent(const String & name, const Str
 
 VectorWithMemoryTracking<String> SharedMergeTreeRecoveryObjects::list() const
 {
+    VectorWithMemoryTracking<String> names;
+    for (auto & object : listWithTimes())
+        names.emplace_back(std::move(object.name));
+    return names;
+}
+
+VectorWithMemoryTracking<SharedMergeTreeRecoveryObjects::ListedObject> SharedMergeTreeRecoveryObjects::listWithTimes() const
+{
     RelativePathsWithMetadata children;
     storage->listObjects(directory, children, /*max_keys=*/ 0);
 
-    VectorWithMemoryTracking<String> names;
-    names.reserve(children.size());
+    VectorWithMemoryTracking<ListedObject> objects;
+    objects.reserve(children.size());
     for (const auto & child : children)
     {
         if (!child->relative_path.starts_with(directory))
             throw Exception(ErrorCodes::LOGICAL_ERROR, "The listing of {} contains {}", directory, child->relative_path);
-        names.emplace_back(child->relative_path.substr(directory.size()));
+        objects.emplace_back(child->relative_path.substr(directory.size()), child->metadata ? child->metadata->last_modified.epochTime() : 0);
     }
-    return names;
+    return objects;
 }
 
 bool SharedMergeTreeRecoveryObjects::remove(const VectorWithMemoryTracking<String> & names) const
@@ -182,9 +196,33 @@ String SharedMergeTreeRecoveryObjects::writeContentOnce(const String & name, con
     std::rethrow_exception(error);
 }
 
+void SharedMergeTreeRecoveryObjects::tryRemoveScratch(const String & name) const
+{
+    try
+    {
+        SharedMergeTree::removeObjects(storage, {StoredObject(directory + name)});
+    }
+    catch (...)
+    {
+        /// Deleting can be forbidden, for example while an operator looks for lost data. The object does no harm.
+        tryLogCurrentException(log, fmt::format("Cannot delete {}{}", directory, name));
+    }
+}
+
+time_t SharedMergeTreeRecoveryObjects::getStorageTime() const
+{
+    const auto name = makeScratchName();
+    writeIfAbsent(name, "time");
+    const auto metadata = storage->tryGetObjectMetadata(directory + name, /*with_tags=*/ false);
+    tryRemoveScratch(name);
+    if (!metadata)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {}{} was written, but it is not there", directory, name);
+    return metadata->last_modified.epochTime();
+}
+
 void SharedMergeTreeRecoveryObjects::checkConditionalWrites() const
 {
-    const String name = "scratch-" + getHexUIntLowercase(UUIDHelpers::generateV4().toUnderType());
+    const auto name = makeScratchName();
     const String first = "first";
     writeIfAbsent(name, first);
 
@@ -200,15 +238,7 @@ void SharedMergeTreeRecoveryObjects::checkConditionalWrites() const
             throw;
     }
     const auto content = tryReadContent(name);
-    try
-    {
-        SharedMergeTree::removeObjects(storage, {StoredObject(directory + name)});
-    }
-    catch (...)
-    {
-        /// Deleting can be forbidden, for example while an operator looks for lost data. The object does no harm.
-        tryLogCurrentException(log, fmt::format("Cannot delete {}{}", directory, name));
-    }
+    tryRemoveScratch(name);
 
     if (!error || content != first)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,

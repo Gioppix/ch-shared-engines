@@ -10,7 +10,10 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
+#include <atomic>
 #include <future>
+#include <thread>
+#include <vector>
 #include <base/scope_guard.h>
 #include <gtest/gtest.h>
 
@@ -1259,6 +1262,23 @@ TEST_F(SharedMergeTreeKeeperTest, KeeperBackoffGrowsOncePerPause)
     ASSERT_TRUE(pause->tryStart(now + 1s).run([] { return true; }));
 }
 
+TEST_F(SharedMergeTreeKeeperTest, KeeperBackoffNeedsRefusal)
+{
+    /// Another thread that asks at the same moment is no reason to wait: the table would become readonly for it.
+    auto pause = SharedMergeTreeKeeperBackoff::get("not refused");
+    std::atomic<size_t> pauses = 0;
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < 8; ++i)
+        threads.emplace_back([&]
+        {
+            for (size_t j = 0; j < 100'000; ++j)
+                pauses += pause->tryStart().remainingPauseMs() != 0;
+        });
+    for (auto & thread : threads)
+        thread.join();
+    EXPECT_EQ(pauses, 0);
+}
+
 TEST_F(SharedMergeTreeKeeperTest, KeeperBackoffReturnsAbandonedProbe)
 {
     using namespace std::chrono_literals;
@@ -2031,6 +2051,33 @@ TEST_F(SharedMergeTreeKeeperTest, JobRequiresMergeOrMutationInItsPartition)
     EXPECT_FALSE(job->mayBeCommitted());
     EXPECT_TRUE(zk->exists(job->fencePath()));
     EXPECT_FALSE(zk->exists(table.logPath(3)));
+}
+
+/// A recovered table begins with parts that have only objects of the table before it. A mutation keeps the ones that it does not change.
+TEST_F(SharedMergeTreeKeeperTest, CommitPassesOnObjectsOfAnotherTable)
+{
+    auto merge = prepareMerge();
+    auto job = acquireJob(merge);
+    auto & source = merge.removed.front();
+    auto & part = merge.added.front().part;
+    const String predecessor(32, 'e');
+    const auto owner_id = AttemptID::parse(source.uid);
+
+    auto clone_id = owner_id;
+    clone_id.kind = 'c';
+    source.uid = clone_id.toString();
+    source.deps.push_back({owner_id.toString(), predecessor, source.own_blobs, source.own_bytes});
+    source.own_blobs = 0;
+    source.own_bytes = 0;
+    part.deps = source.deps;
+    part.blobs.front().key = owner_id.blobKey(predecessor, marker.shards, 0);
+    part.own_blobs = 0;
+    part.own_bytes = 0;
+
+    ASSERT_EQ(std::get<Committed>(job->send(merge, pin(2))).sequence, 3);
+    const auto reference = parseRecord<Reference>(zk->get(table.referencePath(owner_id.toString(), part.uid)));
+    EXPECT_EQ(reference.incarnation, marker.incarnation);
+    EXPECT_EQ(reference.own_blobs, part.deps.front().own_blobs);
 }
 
 TEST_F(SharedMergeTreeKeeperTest, CommitCreatesReferences)

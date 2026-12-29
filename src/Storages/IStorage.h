@@ -763,6 +763,11 @@ public:
 
     virtual void waitForMutation(const String & /*mutation_id*/, bool /*wait_for_another_mutation*/);
 
+    /// For a query of a `Replicated` database that is committed already, by this replica or by another one. Returns when its change is as
+    /// safe as the engine promises for a query that is reported as finished. Throws if that is not the case after `timeout_ms`, or if
+    /// `check_stopped` throws.
+    virtual void waitForDurability(UInt64 /*timeout_ms*/, const std::function<void()> & /*check_stopped*/) {}
+
     virtual void setMutationCSN(const String & /*mutation_id*/, UInt64 /*csn*/);
 
     /// Cancel a part move to shard.

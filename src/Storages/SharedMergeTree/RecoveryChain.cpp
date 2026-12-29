@@ -3,6 +3,7 @@
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Core/UUID.h>
+#include <IO/ReadHelpers.h>
 #include <IO/SharedThreadPools.h>
 #include <Common/Exception.h>
 #include <Common/Hex.h>
@@ -144,6 +145,27 @@ UnorderedMapWithMemoryTracking<String, Delta> readListedDeltas(
     return result;
 }
 
+}
+
+std::optional<UInt64> findRecoverableGeneration(const SharedMergeTreeRecoveryObjects & objects)
+{
+    constexpr std::string_view prefix = "start-";
+    UInt64 newest = 0;
+    for (const auto & name : objects.list())
+    {
+        if (!name.starts_with(prefix))
+            continue;
+        UInt64 generation = 0;
+        if (!tryParse(generation, name.substr(prefix.size())) || generation == 0 || getGenerationStartName(generation) != name)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected recovery object {}", name);
+        newest = std::max(newest, generation);
+    }
+    if (!newest)
+        return {};
+    const auto end = objects.tryRead<GenerationEnd>(getGenerationEndName(newest));
+    if (end && end->decision == "disabled")
+        return {};
+    return newest;
 }
 
 std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation)
@@ -329,6 +351,67 @@ bool visitRecords(
 
 }
 
+namespace
+{
+
+/// Puts the records of a state into segments. After `finish`, the state can be written.
+class SegmentWriter
+{
+public:
+    SegmentWriter(const SharedMergeTreeRecoveryObjects & objects_, const StateName & name_, TableState & state_)
+        : objects(objects_), name(name_), state(state_) { }
+
+    void add(TableState::Part & part, PartRecord && record)
+    {
+        part.segment = state.segments;
+        segment.parts.push_back({.part = std::move(record), .small_files = {}});
+        if (segment.parts.size() == max_parts_in_segment)
+            finish();
+    }
+
+    void finish()
+    {
+        if (segment.parts.empty())
+            return;
+        objects.write(getSegmentName(name, state.segments), segment);
+        ++state.segments;
+        segment = {};
+    }
+
+private:
+    const SharedMergeTreeRecoveryObjects & objects;
+    const StateName & name;
+    TableState & state;
+    Segment segment;
+};
+
+/// The records of all parts of the state. Returns nothing if a newer base has replaced it.
+std::optional<FoldedState> readRecords(
+    const SharedMergeTreeRecoveryObjects & objects, const TableObject & table, const StateName & beginning, FoldedState && folded,
+    const std::function<void()> & check_cancelled)
+{
+    VectorWithMemoryTracking<PartRecord> records;
+    records.reserve(folded.state.parts.size() + folded.state.detached.size());
+    auto add = [&](TableState::Part & part, PartRecord && record)
+    {
+        record.checkOwnKeys(table.incarnation, table.shards);
+        part.segment = TableState::no_segment;
+        records.emplace_back(std::move(record));
+    };
+    if (!visitRecords(objects, beginning, folded, check_cancelled, add))
+        return {};
+    folded.records = std::move(records);
+    return std::move(folded);
+}
+
+void checkIncarnation(const TableState & state, const String & name, const TableObject & table)
+{
+    if (state.incarnation != table.incarnation)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The state {} of {} belongs to {}", name, table.incarnation, state.incarnation);
+}
+
+}
+
 FoldedState readRecoveryState(
     const SharedMergeTreeRecoveryObjects & objects, const TableObject & table, UInt64 generation, const std::function<void()> & check_cancelled)
 {
@@ -338,27 +421,45 @@ FoldedState readRecoveryState(
         auto chain = readRecoveryChain(objects, generation);
         if (!chain)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing start of generation {} of {}", generation, table.incarnation);
-        if (chain->state.incarnation != table.incarnation)
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "The state {} of {} belongs to {}",
-                chain->beginning, table.incarnation, chain->state.incarnation);
+        checkIncarnation(chain->state, chain->beginning, table);
 
         const auto beginning = StateName::parse(chain->beginning);
         const auto token_window = chain->state.token_window;
-        auto folded = std::move(*chain).fold(token_window);
-        VectorWithMemoryTracking<PartRecord> records;
-        records.reserve(folded.state.parts.size() + folded.state.detached.size());
-        auto add = [&](TableState::Part & part, PartRecord && record)
-        {
-            record.checkOwnKeys(table.incarnation, table.shards);
-            part.segment = TableState::no_segment;
-            records.emplace_back(std::move(record));
-        };
-        if (visitRecords(objects, beginning, folded, check_cancelled, add))
-        {
-            folded.records = std::move(records);
-            return folded;
-        }
+        if (auto result = readRecords(objects, table, beginning, std::move(*chain).fold(token_window), check_cancelled))
+            return std::move(*result);
     }
+}
+
+std::optional<FirstState> readFirstState(
+    const SharedMergeTreeRecoveryObjects & objects, const TableObject & table, UInt64 generation, const std::function<void()> & check_cancelled)
+{
+    const auto name = tryReadFirst(objects, generation);
+    if (!name)
+        return {};
+    auto state = objects.tryRead<TableState>(name->toString());
+    if (!state)
+    {
+        if (findBeginning(objects.list(), *name) != *name)
+            return {};
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "{} is missing, but {} names it", name->toString(), getGenerationStartName(generation));
+    }
+    checkIncarnation(*state, name->toString(), table);
+    auto folded = readRecords(objects, table, *name, {.state = checkState(std::move(*state), *name), .records = {}}, check_cancelled);
+    if (!folded)
+        return {};
+    return FirstState{*name, std::move(*folded)};
+}
+
+StateName writeFirstState(const SharedMergeTreeRecoveryObjects & objects, FoldedState && folded)
+{
+    auto & state = folded.state;
+    StateName name{.is_first = true, .generation = state.generation, .position = state.position, .id = randomID()};
+    SegmentWriter writer(objects, name, state);
+    visitRecords(objects, name, folded, [] {}, [&](auto & part, auto && record) { writer.add(part, std::move(record)); });
+    writer.finish();
+    /// Everything that it names is there.
+    objects.write(name.toString(), state);
+    return name;
 }
 
 std::optional<StateName> writeRecoveryBase(
@@ -379,26 +480,10 @@ std::optional<StateName> writeRecoveryBase(
     auto & state = folded.state;
     state.definition = definition;
 
-    Segment segment;
-    auto write_segment = [&]
-    {
-        if (segment.parts.empty())
-            return;
-        objects.write(getSegmentName(name, state.segments), segment);
-        ++state.segments;
-        segment = {};
-    };
-    auto add = [&](TableState::Part & part, PartRecord && record)
-    {
-        part.segment = state.segments;
-        segment.parts.push_back({.part = std::move(record), .small_files = {}});
-        if (segment.parts.size() == max_parts_in_segment)
-            write_segment();
-    };
-
-    if (!visitRecords(objects, beginning, folded, [] {}, add))
+    SegmentWriter writer(objects, name, state);
+    if (!visitRecords(objects, beginning, folded, [] {}, [&](auto & part, auto && record) { writer.add(part, std::move(record)); }))
         return {};
-    write_segment();
+    writer.finish();
 
     /// Everything that it names is there.
     objects.write(name.toString(), state);

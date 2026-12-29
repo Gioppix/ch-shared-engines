@@ -1,0 +1,14 @@
+-- after a CREATE
+0
+1
+TABLE_IS_READ_ONLY
+-- after an ATTACH
+0
+0
+1
+TABLE_IS_READ_ONLY
+-- after a new session
+0
+0
+1
+TABLE_IS_READ_ONLY
