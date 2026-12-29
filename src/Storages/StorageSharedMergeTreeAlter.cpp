@@ -121,21 +121,6 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands
 
     const auto old_settings = getSettings();
     const auto old_metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
-    if (!commands.areNonReplicatedAlterCommands())
-    {
-        const auto transaction = query_context->getZooKeeperMetadataTransaction();
-        /// For example, an `Alias` in another database hands the statement on.
-        if (const auto database = getReplicatedDatabase();
-            database && (!transaction || transaction->getDatabaseZooKeeperPath() != getReplicatedDatabaseZooKeeperPath(database)))
-            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-                "The structure of the table {} can only be changed by a statement in its Replicated database, because the other shards and new "
-                "replicas get the change from there. Use the name of the table itself", getStorageID().getNameForLogs());
-        if (transaction && std::ranges::any_of(commands, isLocal))
-            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-                "In a Replicated database, one ALTER of a {} cannot change the structure together with settings or the comment of the table. "
-                "Every replica executes a change of settings, but only one replica of each shard a change of the structure. Use two statements",
-                getName());
-    }
 
     auto new_settings = getDefaultSettings();
     StorageInMemoryMetadata new_metadata = *old_metadata;
@@ -332,7 +317,7 @@ void StorageSharedMergeTree::alterSchema(
         const auto change = getMetadataWithSchema(schema, old_metadata);
         checkDefinition(change.metadata, *settings);
         checkMetadataDoesNotExceedMaxQuerySize(getStorageID(), change.metadata, query_context);
-        if (database_entry.needsDefinition() && getReplicatedDatabase())
+        if (database_entry.needsDefinition())
         {
             const auto table_id = getStorageID();
             const auto definition = DatabaseCatalog::instance().getDatabase(table_id.database_name)->getCreateTableQuery(table_id.table_name, query_context);

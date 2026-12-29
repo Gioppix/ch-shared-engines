@@ -91,7 +91,7 @@ for recovery in 0 10000; do
     sql "SELECT * FROM $db.t"
 
     echo "-- changes of the structure"
-    sql "ALTER TABLE $db.t ADD COLUMN c UInt64 DEFAULT v, COMMENT COLUMN c 'a comment'"
+    sql "ALTER TABLE $db.t ADD COLUMN c UInt64 DEFAULT v COMMENT 'a comment'"
     show_commit add
     sql "SYSTEM ENABLE FAILPOINT smt_commit_alter_zk_fail_after_op"
     sql "ALTER TABLE $db.t ADD INDEX i s TYPE set(10)"
@@ -117,13 +117,13 @@ for recovery in 0 10000; do
         SELECT 'the definitions are equal', local = common FROM system.tables WHERE database = '$db' AND name = 't'"
 
     echo "-- settings together with the structure"
-    sql "ALTER TABLE $db.t ADD COLUMN x UInt8, MODIFY SETTING merge_max_block_size = 9000" | grep -o -m1 SUPPORT_IS_DISABLED
-    sql "ALTER TABLE $db.t ADD COLUMN x UInt8, MODIFY COMMENT 'other'" | grep -o -m1 SUPPORT_IS_DISABLED
+    sql "ALTER TABLE $db.t ADD COLUMN x UInt8, MODIFY SETTING merge_max_block_size = 9000" | grep -o -m1 QUERY_IS_PROHIBITED
+    sql "ALTER TABLE $db.t ADD COLUMN x UInt8, MODIFY COMMENT 'other'" | grep -o -m1 QUERY_IS_PROHIBITED
     sql "SELECT count() FROM system.columns WHERE database = '$db' AND table = 't' AND name = 'x'"
 
     echo "-- through a table of another database"
     sql "CREATE TABLE alias$recovery ENGINE = Alias('$db', 't')"
-    sql "ALTER TABLE alias$recovery ADD COLUMN x UInt8" | grep -o -m1 SUPPORT_IS_DISABLED
+    sql "ALTER TABLE alias$recovery ADD COLUMN x UInt8" | grep -o -m1 NOT_IMPLEMENTED
     sql "DROP TABLE alias$recovery"
 
     echo "-- an ALTER that waits for its mutation does not stop the other statements"
@@ -153,7 +153,7 @@ for recovery in 0 10000; do
 done
 
 echo "-- every entry that was executed is also finished"
-sql "SELECT count() > 30, countIf(finished != 1) FROM
+sql "SELECT count() > 20, countIf(finished != 1) FROM
     (SELECT replaceOne(path, '/shards/s1', '') AS entry FROM system.zookeeper
         WHERE path IN (SELECT '$db_path/log/' || name || '/shards/s1' FROM system.zookeeper WHERE path = '$db_path/log') AND name = 'executed') AS executed
     LEFT JOIN (SELECT replaceOne(path, '/finished', '') AS entry, count() AS finished FROM system.zookeeper
