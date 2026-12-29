@@ -113,7 +113,8 @@ def differences(shown, rig):
     """What one line of `show` has more than the rig. Fewer CPUs are allowed, by the rule of the control queries."""
     result, limits = [], rig["limits"]
     quota, period = shown["cpu.max"].split()
-    if quota == "max" or int(quota) > rig["cpus"] * int(period):
+    # A shorter period with the same quota makes the slowest queries faster.
+    if quota == "max" or int(period) != PERIOD_US or int(quota) > rig["cpus"] * PERIOD_US:
         result.append(f"cpu.max is {shown['cpu.max']}")
     if shown["memory.max"] != str(rig["memory_gib"] * 2**30):
         result.append(f"memory.max is {shown['memory.max']}")

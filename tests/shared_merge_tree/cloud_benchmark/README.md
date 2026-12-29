@@ -98,6 +98,7 @@ Reads with empty caches matter most when the storage is separate, so they are le
 ## What is not known before the first run
 
 - Which of the ways to empty the caches Cloud allows, and whether it has a cache that outlives a stop.
+- Which replica answers. Cloud has one address, and its balancer chooses a replica for each connection. Where it matters, `run.py` asks each connection for its server and opens new ones until they are as the class says: the inserts of `read_while_inserting` on another replica than the query, and those of `large_insert` divided between all replicas. Afterwards it looks into `system.query_log`, and the run is invalid if that was not the case. For many clients, the balancer decides, as for every user, and `report.py` prints the largest part that one replica got.
 - Whether merges can be stopped there. The documentation says no. Then neither side stops them, and the number of parts has to be stable for 10 minutes before the reads.
 
 ## The scripts

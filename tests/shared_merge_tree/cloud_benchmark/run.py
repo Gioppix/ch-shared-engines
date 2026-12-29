@@ -9,6 +9,7 @@ sides.json has the keys "ours" and "cloud", see `Side` in connection.py. Start t
 each unit (one item in one round, on both sides) is written when it is finished, and finished units are skipped.
 """
 import argparse
+import collections
 import hashlib
 import json
 import math
@@ -196,6 +197,7 @@ class Session:
         older = min((tuple(map(int, version.split(".")[:2])) for version in versions.values()))
         self.settings = {**self.list["settings"]["all"], "max_threads": self.rig["cpus"],
                          "max_memory_usage": int(self.rig["memory_gib"] * 0.8 * 2**30), "compatibility": f"{older[0]}.{older[1]}"}
+        self.check_settings()
         self.merges_run, self.one_address = args.merges_cannot_be_stopped, args.replicas_cannot_be_asked
         limit = min(side.config.get("parts_limit", 1000000) for side in self.sides.values())
         self.many_parts_allowed = {"parts_to_delay_insert": limit, "parts_to_throw_insert": limit}
@@ -212,7 +214,8 @@ class Session:
         self.path = args.out / "results.jsonl"
         self.done = self.read_finished()
         facts = {name: side.client.rows("SELECT version() AS version, (SELECT value FROM system.settings WHERE name = 'max_threads') AS default_threads")[0]
-                 | {"replicas": side.replicas} for name, side in self.sides.items()}
+                 | {"replicas": side.replicas, "settings": side.config.get("settings", {}), "table_settings": side.table_settings}
+                 for name, side in self.sides.items()}
         facts["ours"]["build_options"] = build_options(self.sides["ours"])
         # The rule of the control queries can have lowered it.
         facts["ours"]["cpu_limit"] = sorted(float(row["value"]) for row in self.sides["ours"].everywhere("value", "system.asynchronous_metrics", "metric = 'CGroupMaxCPU'"))
@@ -231,6 +234,14 @@ class Session:
         if len(servers) != self.sides["ours"].replicas:
             raise RuntimeError(f"the command `limits` answered for {len(servers)} servers")
         return servers
+
+    def check_settings(self):
+        """What workloads.json sets, sides.json may not change for our side."""
+        fixed = {*self.settings, *self.list["settings"]["ours_only"], "default_compression_codec",
+                 *(name for item in self.list["classes"] for name in (*item.get("settings", {}), *item.get("table_settings", {})))}
+        config = self.sides["ours"].config
+        if changed := sorted(fixed & {*config.get("settings", {}), *config.get("table_settings", {})}):
+            raise ValueError(f"sides.json changes settings of workloads.json for our side: {', '.join(changed)}")
 
     def check_limits(self, servers):
         for number, server in enumerate(servers, 1):
@@ -262,11 +273,13 @@ class Session:
             file.write("".join(json.dumps({**self.identity, **record}) + "\n" for record in records))
 
     def server_times(self, side, prefix):
-        """Times in the server in ms. The time in the client has the way through the balancer of Cloud in it."""
+        """Of the queries whose id begins with the prefix: the times in the server in ms, and how many each replica has executed. The time in the
+        client has the way through the balancer of Cloud in it, and the balancer decides about the replica."""
         side.system("FLUSH LOGS")
-        rows = side.everywhere("dateDiff('microsecond', query_start_time_microseconds, event_time_microseconds) / 1000 AS ms", "system.query_log",
-                               f"type = 'QueryFinish' AND is_initial_query AND event_date >= today() - 1 AND startsWith(query_id, '{prefix}')")
-        return [row["ms"] for row in rows]
+        rows = side.everywhere("_shard_num AS replica, dateDiff('microsecond', query_start_time_microseconds, event_time_microseconds) / 1000 AS ms",
+                               "system.query_log", "type = 'QueryFinish' AND is_initial_query AND event_date >= today() - 1 "
+                                                   f"AND startsWith(query_id, '{prefix}')")
+        return [row["ms"] for row in rows], dict(collections.Counter(str(row["replica"]) for row in rows))
 
     def small(self, number, factor=100, least=1):
         """The number itself, or a small part of it in a rehearsal."""
@@ -438,17 +451,25 @@ class Session:
         side.create(table, columns)
 
     def load_hits(self, side, table, replicas):
-        """The files divided between the first `replicas` replicas."""
+        """The files divided between so many replicas. Returns the seconds, the inserts that each replica has executed, and why the run is invalid."""
         source = self.hits_source or self.list["data"]["hits"]["source"]
         files = self.rehearsal_files if self.rehearsal else 100
-        groups = [range(files)[index::replicas] for index in range(replicas)]
+        groups = [group for index in range(replicas) if (group := range(files)[index::replicas])]
+        prefix, clients, used = f"compare-{uuid.uuid4()}", [], set()
+        for index in range(len(groups)):
+            client, replica = side.connect_to(lambda number: number not in used, first=index)
+            clients.append(client)
+            used.add(replica)
 
         def insert(index):
             names = ",".join(map(str, groups[index]))
             address = source.replace("{0..99}", "{" + names + "}" if len(groups[index]) > 1 else names)
-            side.connect(index).execute(f"INSERT INTO {table} SELECT * FROM url('{address}', 'Parquet')",
-                                        {"async_insert": 0, "max_memory_usage": self.settings["max_memory_usage"], **side.settings})
-        together([lambda index=index: insert(index) for index in range(replicas) if groups[index]])
+            clients[index].execute(f"INSERT INTO {table} SELECT * FROM url('{address}', 'Parquet')",
+                                   {"async_insert": 0, "max_memory_usage": self.settings["max_memory_usage"], **side.settings}, f"{prefix}-{index}")
+        start = time.perf_counter()
+        together([lambda index=index: insert(index) for index in range(len(groups))])
+        seconds, found = time.perf_counter() - start, self.server_times(side, prefix)[1]
+        return seconds, found, None if len(found) == len(groups) else f"the inserts ran on {len(found)} replicas instead of {len(groups)}"
 
     def freeze(self, side, table):
         end = time.monotonic() + 3600
@@ -581,14 +602,16 @@ class Session:
                 orders = [rng.sample(lines, len(lines)) for _ in range(item["clients"])]
 
                 def one(side):
-                    times, connections = [], [side.connect(index) for index in range(item["clients"])]
+                    times, connections, prefix = [], [side.connect(index) for index in range(item["clients"])], f"compare-{uuid.uuid4()}"
 
                     def client(index):
                         for sql in orders[index]:
-                            times.append(connections[index].execute(sql + " FORMAT Null", {**self.settings, **side.settings})[1] * 1000)
+                            times.append(connections[index].execute(
+                                sql + " FORMAT Null", {**self.settings, **side.settings}, f"{prefix}{uuid.uuid4()}")[1] * 1000)
                     start = time.perf_counter()
                     together([lambda index=index: client(index) for index in range(item["clients"])])
-                    return [{"value": (time.perf_counter() - start) * 1000, "p95": percentile(times, 0.95)}]
+                    seconds = time.perf_counter() - start
+                    return [{"value": seconds * 1000, "p95": percentile(times, 0.95), "replicas": self.server_times(side, prefix)[1]}]
                 return self.alternate(rng, one)
             self.unit("clickbench_clients", f"{item['clients']} clients", number, measure)
 
@@ -638,15 +661,16 @@ class Session:
             subprocess.run(config["unpin_cores"], check=True)
 
     @staticmethod
-    def latencies(times, errors, seconds, clients, in_server=None):
-        """`in_server` decides if it is given. The times of the client are kept next to it."""
+    def latencies(times, errors, seconds, clients, server=None):
+        """The times of `server_times` decide if they are given. Those of the client are kept next to them."""
+        in_server, replicas = server or (None, None)
         invalid = f"failed: {errors[0]}" if errors else None if times else "failed: no answer in time"
         if in_server is not None and not invalid and len(in_server) != len(times):
             invalid = f"{len(in_server)} of {len(times)} queries are in the query log"
         decides = times if in_server is None else in_server
         record = {f"p{level}": percentile(decides, level / 100) if decides else None for level in (50, 95, 99)}
         if in_server is not None:
-            record |= {f"client_p{level}": percentile(times, level / 100) if times else None for level in (50, 95, 99)}
+            record |= {f"client_p{level}": percentile(times, level / 100) if times else None for level in (50, 95, 99)} | {"replicas": replicas}
         return [{"value": record["p50"], **record, "per_second": len(times) / seconds, "count": len(times), "clients": clients, "invalid": invalid}]
 
     def large_insert(self):
@@ -656,12 +680,10 @@ class Session:
                 def measure(rng):
                     def one(side):
                         self.hits_table(side, "hits_load")
-                        start = time.perf_counter()
-                        self.load_hits(side, "hits_load", count)
-                        seconds = time.perf_counter() - start
+                        seconds, found, invalid = self.load_hits(side, "hits_load", count)
                         rows = side.fingerprint("hits_load")
                         side.drop("hits_load")
-                        return [{"value": seconds * 1000, **rows}]
+                        return [{"value": seconds * 1000, **rows, "replicas": found, "invalid": invalid}]
                     results = self.alternate(rng, one)
                     if len({rows[0].get("hash") for rows in results.values() if not rows[0].get("invalid")}) > 1:
                         raise RuntimeError(f"the rows differ: {results}")
@@ -719,7 +741,13 @@ class Session:
                 side.drop("visible")
                 side.create("visible", self.list["data"]["small"]["columns"].replace(", ORDER BY", ", PRIMARY KEY"))
                 writers, times = [side.connect(index) for index in range(len(side.hosts))], []
-                way = statistics.median(side.client.execute("SELECT 1")[1] for _ in range(50)) * 1000
+
+                def way_to_the_server(index):
+                    """With one address for all replicas, each question has a new connection."""
+                    start = time.perf_counter()
+                    (side.connect(index) if self.one_address else side.client).execute("SELECT 1")
+                    return (time.perf_counter() - start) * 1000
+                way = statistics.median(way_to_the_server(index) for index in range(50))
                 for number in range(1, count + 1):
                     writers[number % len(writers)].execute("INSERT INTO visible FORMAT TSV", {"async_insert": 0, **side.settings},
                                                            data=f"{number}\t2026-01-01 00:00:00.000\t1\t1\tx\n".encode())
@@ -727,14 +755,18 @@ class Session:
                     in_a_row = 0
                     while True:
                         if self.one_address:
-                            in_a_row = in_a_row + 1 if side.connect().value(f"SELECT count() FROM visible WHERE id = {number}") else 0
+                            # One after the other on our side, by the balancer on the other one. The first of the 20 answers has the time.
+                            in_a_row = in_a_row + 1 if side.connect(in_a_row).value(f"SELECT count() FROM visible WHERE id = {number}") else 0
+                            if in_a_row == 1:
+                                end = time.perf_counter()
                             if in_a_row == 20:
                                 break
                         elif len(side.everywhere("_shard_num AS replica, count() AS c", f"{side.config['database']}.visible", f"id = {number} GROUP BY replica")) == side.replicas:
+                            end = time.perf_counter()
                             break
                         if time.perf_counter() - start > 60:
                             raise ClickHouseError(f"row {number} is not on all replicas after 60 s")
-                    times.append(max(0.0, (time.perf_counter() - start) * 1000 - way))
+                    times.append(max(0.0, (end - start) * 1000 - way))
                 side.drop("visible")
                 return self.latencies(times, [], sum(times) / 1000, 1)
             return self.alternate(rng, one)
@@ -817,7 +849,12 @@ class Session:
                     self.fill_lookup(side, "mixed", rows)
                     side.sync("mixed")
                     stop, first, lock, failed = threading.Event(), [rows], threading.Lock(), []
-                    answer = side.client.execute(sql, {**self.settings, **side.settings})[0]
+                    of_query, of_inserts = f"compare-{uuid.uuid4()}", f"compare-{uuid.uuid4()}"
+                    # The query runs on the replica that is warm, and all inserts on one other replica.
+                    reader, at = side.connect_to(lambda _: True)
+                    answer = reader.execute(sql, {**self.settings, **side.settings})[0]
+                    writer, target = side.connect_to(lambda number: number != at or side.replicas == 1, len(side.hosts) - 1)
+                    clients = [writer, *(side.connect_to(lambda number: number == target, len(side.hosts) - 1)[0] for _ in range(3))]
 
                     def insert(client):
                         while not stop.is_set():
@@ -825,17 +862,17 @@ class Session:
                                 offset, first[0] = first[0], first[0] + 10000
                             try:
                                 client.execute("INSERT INTO mixed " + self.list["data"]["lookup"]["select"].format(first=offset, count=10000),
-                                               {"async_insert": 0, "max_threads": 1, **side.settings})
+                                               {"async_insert": 0, "max_threads": 1, **side.settings}, f"{of_inserts}{uuid.uuid4()}")
                             except Exception as error:
                                 failed.append(repr(error)[:300])
                                 return
 
                     def step(_):
-                        body, seconds = side.client.execute(sql, {**self.settings, **side.settings})
+                        body, seconds = reader.execute(sql, {**self.settings, **side.settings}, f"{of_query}{uuid.uuid4()}")
                         if body != answer:
                             raise RuntimeError(f"the answer has changed from {answer} to {body}")
                         return seconds
-                    writers = [threading.Thread(target=insert, args=(side.connect(len(side.hosts) - 1),)) for _ in range(4)]
+                    writers = [threading.Thread(target=insert, args=(client,)) for client in clients]
                     for writer in writers:
                         writer.start()
                     times, errors, seconds = closed_loop(1, self.small(item["seconds"], 10), step)
@@ -843,7 +880,11 @@ class Session:
                     for writer in writers:
                         writer.join()
                     side.drop("mixed")
-                    return [{**self.latencies(times, errors + failed, seconds, 1)[0], "inserted_rows": first[0] - rows}]
+                    record = {**self.latencies(times, errors + failed, seconds, 1)[0], "inserted_rows": first[0] - rows,
+                              "replicas_of_query": self.server_times(side, of_query)[1], "replicas_of_inserts": self.server_times(side, of_inserts)[1]}
+                    if not record["invalid"] and side.replicas > 1 and record["replicas_of_query"].keys() & record["replicas_of_inserts"].keys():
+                        record["invalid"] = "inserts ran on a replica of the query"
+                    return [record]
                 return self.alternate(rng, one)
             self.unit("read_while_inserting", "scan", number, measure)
 

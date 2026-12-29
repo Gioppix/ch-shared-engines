@@ -13,7 +13,7 @@ class HotLookup(unittest.TestCase):
         session.sides = {"ours": Mock(), "cloud": Mock()}
         session.prepare_lookup = Mock(return_value=100)
         session.rehearsal, session.done, session.seed = False, set(), 1
-        session.server_times = Mock(return_value=[2.0])
+        session.server_times = Mock(return_value=([2.0], {"1": 1}))
         session.write = Mock()
 
         def loop(clients, phases, step):
