@@ -1125,7 +1125,7 @@ A sweep begins once in `shared_merge_tree_sweep_period` (1 day by default, 0 for
 | Many parts at once | own pool for IO. Its size does not depend on CPU threads |
 | Prune before opening | the record holds rows, bytes, partition value and min/max of the partition key |
 | Primary index and marks | for a **new** part the replica loads the whole head in the background as soon as it learns about the part, on the same IO pool. A part that is still missing when a query arrives is loaded there too, for all parts of the query at once |
-| Data | from memory for a tiny part whose archive was in the log entry (section 2). For all others the filesystem cache of the disk, prefetching and range reads as for any S3 disk |
+| Data | from memory for a tiny part whose archive was in the log entry (section 4). For all others the filesystem cache of the disk, prefetching and range reads as for any S3 disk |
 | Restart | heads and manifests come from the filesystem cache on local disk, if it survived |
 
 **Waiting for object storage must not use up CPU limits.** Threads that load indexes only wait. Today three limits meant for CPU and memory hold them back: `max_threads`, the slots of `use_concurrency_control` and `max_threads_min_free_memory_per_thread`. Measured on 2026-12-26 on a busy machine with 4 CPUs: a cold point lookup over 1,000 packed parts, one `GET` of 26 ms for each, took 4.5 s with 8 threads, 2.2 s with 64 threads without concurrency control, and about 0.1 s hot. So index loading runs on the IO pool, outside these limits, and has its own limit for memory.
