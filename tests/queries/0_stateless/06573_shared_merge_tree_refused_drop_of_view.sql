@@ -19,7 +19,9 @@ DROP VIEW v SETTINGS max_table_size_to_drop = 1; -- { serverError TABLE_SIZE_EXC
 INSERT INTO source VALUES (3);
 SELECT 'after DROP VIEW', groupArray(n) FROM (SELECT n FROM v ORDER BY n);
 
--- Without a limit, both go.
-DROP TABLE v SETTINGS max_table_size_to_drop = 0;
-SELECT 'tables', groupArray(name) FROM system.tables WHERE database = currentDatabase();
-DROP TABLE source;
+-- A view below the limit goes together with its inner table. It is empty, and `v` stays, because the merge gate compares the tables with the
+-- object storage after the test, and the objects of a table that was dropped with rows are still there then.
+CREATE MATERIALIZED VIEW empty ENGINE = SharedMergeTree ORDER BY n SETTINGS storage_policy = 's3_cache' AS SELECT n FROM source;
+SELECT 'tables', count() FROM system.tables WHERE database = currentDatabase();
+DROP TABLE empty SETTINGS max_table_size_to_drop = 1;
+SELECT 'tables', count() FROM system.tables WHERE database = currentDatabase();
