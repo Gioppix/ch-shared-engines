@@ -1,0 +1,8 @@
+-- index_granularity_bytes = 0
+BACKUP_CREATED
+does not fit the granularity of the table (CANNOT_RESTORE_TABLE)
+0	0
+-- index_granularity_bytes = 10485760
+BACKUP_CREATED
+RESTORED
+10	45

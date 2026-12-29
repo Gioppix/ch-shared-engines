@@ -87,6 +87,37 @@ def test_server_dies_before_the_commit_of_its_merge():
     assert node2.query(content) == "4\t6\t['all_0_3_2']\n"
 
 
+def test_server_dies_during_restore():
+    """The table is there without rows, because one commit adds all parts. The objects that were uploaded belong to the epoch of the
+    dead server, and the RESTORE can be repeated. The table stays for the audit."""
+    node1.query(
+        "CREATE TABLE r (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/r', '{replica}') PARTITION BY k % 3 "
+        "ORDER BY k SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    )
+    node1.query("INSERT INTO r SELECT number FROM numbers(9)")
+    backup = f"S3('http://minio1:9001/{cluster.minio_bucket}/backups/r', 'minio', 'ClickHouse_Minio_P@ssw0rd')"
+    assert "BACKUP_CREATED" in node1.query(f"BACKUP TABLE r TO {backup}")
+
+    restore = f"RESTORE TABLE r AS restored FROM {backup}"
+    node1.query("SYSTEM ENABLE FAILPOINT smt_replace_partition_pause_before_commit")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(node1.query_and_get_error, restore)
+        node1.query("SYSTEM WAIT FAILPOINT smt_replace_partition_pause_before_commit PAUSE")
+        node1.stop_clickhouse(kill=True)
+        running.result()
+    node1.start_clickhouse()
+
+    content = "SELECT count(), sum(k), uniqExact(_part) FROM restored"
+    assert node1.query_with_retry(content, retry_count=60, sleep_time=1) == "0\t0\t0\n"
+    # The table is readonly until Keeper has ended the session of the dead server.
+    assert "RESTORED" in node1.query_with_retry(restore, retry_count=60, sleep_time=1)
+    assert node1.query(content) == "9\t36\t3\n"
+
+    # The audit knows only the objects of the tables.
+    for item in list(cluster.minio_client.list_objects(cluster.minio_bucket, "backups/", recursive=True)):
+        cluster.minio_client.remove_object(cluster.minio_bucket, item.object_name)
+
+
 def test_backup_of_replicas_at_different_positions():
     """Both replicas take part in the BACKUP, but one of them has applied less of the log. The backup has the parts of one position:
     the sources of a merge together with its result would be the same rows twice."""

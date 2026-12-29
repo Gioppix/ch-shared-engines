@@ -1,0 +1,21 @@
+-- a table
+BACKUP_CREATED
+RESTORED
+SharedMergeTree
+10	45
+SharedMergeTree
+11	55
+-- into the table that exists
+already contains some data (CANNOT_RESTORE_TABLE)
+RESTORED
+SharedMergeTree
+21	100
+-- a view with its table
+BACKUP_CREATED
+RESTORED
+SharedSummingMergeTree
+MaterializedView
+3	45
+SharedSummingMergeTree
+MaterializedView
+3	90
