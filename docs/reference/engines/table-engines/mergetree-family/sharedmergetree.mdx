@@ -5,7 +5,7 @@ title: 'Shared* table engines'
 doc_type: 'reference'
 ---
 
-The replicas of a `SharedMergeTree` table share one copy of the data. The data is in object storage, and ClickHouse Keeper holds the list of the data parts. So a replica can be added or removed without copying data, and each insert is written once.
+The replicas of a `SharedMergeTree` table share one copy of the data. The data is in object storage, and ClickHouse Keeper holds the list of the data parts. So a replica can be added or removed without copying data, and each insert is written once. Another server can see a new insert up to one second later. If a query needs it at once, use the setting `select_sequential_consistency`, or run `SYSTEM SYNC REPLICA` before it.
 
 There is one engine for each engine of the `MergeTree` family: `SharedMergeTree`, `SharedReplacingMergeTree`, `SharedSummingMergeTree`, `SharedAggregatingMergeTree`, `SharedCollapsingMergeTree`, `SharedVersionedCollapsingMergeTree`, `SharedCoalescingMergeTree` and `SharedGraphiteMergeTree`.
 

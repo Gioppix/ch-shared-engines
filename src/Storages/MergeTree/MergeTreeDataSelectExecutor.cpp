@@ -18,6 +18,8 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/GenericExclusionSearch.h>
 #include <Storages/MergeTree/KeyCondition.h>
+#include <Storages/MergeTree/MergeTreeDataPartWide.h>
+#include <Storages/MergeTree/MergeTreeMarksLoader.h>
 #include <Storages/MergeTree/PartsReadAhead.h>
 #include <Storages/MergeTree/StorageFromMergeTreeDataPart.h>
 #include <Storages/MergeTree/MergeTreeSelectProcessor.h>
@@ -428,6 +430,62 @@ static IMergeTreeDataPart::IndexPtr getIndexLoadedAhead(PartsReadAhead * read_ah
 }
 
 
+MergeTreeDataSelectExecutor::MarksLoaders MergeTreeDataSelectExecutor::loadMarksAhead(
+    const RangesInDataParts & parts, const ReadAfterAnalysis * read)
+{
+    MarksLoaders res;
+    if (!read || parts.empty() || !parts.front().data_part->storage.isSharedStorage())
+        return res;
+
+    const auto & [columns, reader_settings, context] = *read;
+    if (context->isExplain() || !context->getSettingsRef()[Setting::load_primary_index_asynchronously]
+        || !reader_settings.load_marks_asynchronously || !reader_settings.save_marks_in_cache)
+        return res;
+
+    const auto mark_cache = context->getMarkCache();
+    if (!mark_cache || !mark_cache->maxSizeInBytes())
+        return res;
+
+    /// Requests that nobody needs must not cost much, neither money nor time. With more files, there usually are many parts, and then the query
+    /// waits for the slowest of them anyway.
+    static constexpr size_t max_files = 16;
+
+    VectorWithMemoryTracking<std::pair<const MergeTreeDataPartWide *, Names>> streams_of_parts;
+    size_t num_files = 0;
+    size_t num_requests = 0;
+    for (const auto & part : parts)
+    {
+        /// The archive of a packed part begins with the primary index and the marks, so they come with one request anyway.
+        const auto * wide_part = typeid_cast<const MergeTreeDataPartWide *>(part.data_part.get());
+        if (!wide_part || wide_part->getDataPartStorage().getType() != MergeTreeDataPartStorageType::Full
+            || !wide_part->isStoredOnRemoteDisk() || !wide_part->getIndexSizeFromFile().data_uncompressed)
+            continue;
+
+        auto streams = wide_part->getStreamsWithMarks(columns);
+        num_files += streams.size();
+        if (num_files > max_files)
+            return res;
+
+        /// Such a part counts too. An earlier step of the same query can have loaded only some of the primary indexes.
+        if (part.data_part->isIndexInMemory())
+            continue;
+        num_requests += streams.size();
+        streams_of_parts.emplace_back(wide_part, std::move(streams));
+    }
+
+    /// Without free threads, the requests would not begin together with the one for the primary index.
+    auto & pool = context->getLoadMarksThreadpool();
+    if (pool.active() + num_requests > pool.getMaxThreads())
+        return res;
+
+    res.reserve(num_requests);
+    for (const auto & [part, streams] : streams_of_parts)
+        for (const auto & stream_name : streams)
+            res.push_back(part->startLoadingMarks(stream_name, mark_cache.get(), reader_settings, pool));
+    return res;
+}
+
+
 size_t MergeTreeDataSelectExecutor::getMinMarksToLoadStatistics(size_t min_marks_per_part, size_t parts_to_load_statistics)
 {
     if (parts_to_load_statistics && min_marks_per_part > std::numeric_limits<size_t>::max() / parts_to_load_statistics)
@@ -443,7 +501,8 @@ bool MergeTreeDataSelectExecutor::hasFewerMarksToReadThan(
     size_t limit,
     const Settings & settings,
     LoggerPtr log,
-    PrimaryKeyProbeCache * probe_cache)
+    PrimaryKeyProbeCache * probe_cache,
+    const ReadAfterAnalysis * read)
 {
     if (limit == 0)
         return false;
@@ -480,6 +539,8 @@ bool MergeTreeDataSelectExecutor::hasFewerMarksToReadThan(
         return {};
     };
 
+    /// Before the primary indexes, because whoever loads one holds its mutex, and this asks whether it is in memory.
+    const auto marks_ahead = loadMarksAhead(parts, read);
     /// If the analysis stops early, the read itself still needs the indexes that are already being loaded.
     const auto read_ahead = loadPrimaryIndexesAhead(parts, settings, [&](const RangesInDataPart & part)
     {
@@ -1269,7 +1330,8 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByStatistics(
     ReadFromMergeTree::IndexStats & index_stats,
     RangesInDataParts * deferred_parts,
     NameSet * deferred_statistics_columns,
-    PrimaryKeyProbeCache * probe_cache)
+    PrimaryKeyProbeCache * probe_cache,
+    const ReadAfterAnalysis * read)
 {
     const auto & settings = context->getSettingsRef();
 
@@ -1387,7 +1449,7 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByStatistics(
         min_marks_per_part_to_load_statistics, parts_to_load_statistics.size());
 
     const bool load_statistics = !hasFewerMarksToReadThan(
-        parts_to_load_statistics, metadata_snapshot, key_condition, min_marks_to_load_statistics, settings, log, probe_cache);
+        parts_to_load_statistics, metadata_snapshot, key_condition, min_marks_to_load_statistics, settings, log, probe_cache, read);
 
     if (!load_statistics)
         LOG_TRACE(log, "Not pruning {} parts without statistics in memory, because fewer than {} marks are left to read in them by the primary key",
@@ -2001,6 +2063,8 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
         /// Without a condition for the primary key or the offset in the part the index is not used, see `markRangesFromPKRange`.
         const bool uses_primary_index = use_primary_key
             && !(is_useless(key_condition) && is_useless(part_offset_condition) && is_useless(total_offset_condition));
+        /// Before the primary indexes, because whoever loads one holds its mutex, and this asks whether it is in memory.
+        const auto marks_ahead = loadMarksAhead(parts_with_ranges, uses_primary_index ? filter_context.read : nullptr);
         const auto read_ahead = uses_primary_index
             ? loadPrimaryIndexesAhead(parts_with_ranges, settings, [](const RangesInDataPart &) { return true; })
             : nullptr;

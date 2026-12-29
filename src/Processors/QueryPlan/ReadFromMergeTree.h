@@ -429,7 +429,9 @@ public:
         bool report_index_usage,
         bool stop_at_first_match,
         /// The given ranges are already the result of the index analysis: keep them.
-        bool index_analysis_already_done = false);
+        bool index_analysis_already_done = false,
+        /// This is not an estimate: the parts are read next, so their marks can be loaded together with the primary index.
+        bool reads_parts_afterwards = false);
 
 
     AnalysisResultPtr selectRangesToRead(bool find_exact_ranges = false) const;

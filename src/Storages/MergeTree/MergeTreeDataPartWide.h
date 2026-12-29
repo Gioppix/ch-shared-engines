@@ -3,6 +3,8 @@
 #include <Storages/MergeTree/IDataPartStorage.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
 #include <Storages/MergeTree/StreamWithSizeHint.h>
+#include <Common/ThreadPool_fwd.h>
+#include <Common/VectorWithMemoryTracking.h>
 
 #include <functional>
 #include <map>
@@ -10,6 +12,9 @@
 
 namespace DB
 {
+
+class MergeTreeMarksLoader;
+struct MergeTreeReaderSettings;
 
 /** In wide format data of each column is stored in one or several (for complex types) files.
   * Every data file is followed by marks file.
@@ -48,6 +53,15 @@ public:
     std::optional<time_t> getColumnModificationTime(const String & column_name) const override;
 
     void loadMarksToCache(const Names & column_names, MarkCache * mark_cache) const override;
+
+    /// The streams of these columns whose marks a reader needs. Without columns with dynamic subcolumns: which of their streams are read is only
+    /// known after their prefix was read.
+    Names getStreamsWithMarks(const Names & column_names) const;
+
+    /// Starts to load the marks of the stream into the mark cache, on the threads that also load them for the readers. The destructor of the
+    /// loader waits, or cancels it if it has not begun.
+    std::unique_ptr<MergeTreeMarksLoader> startLoadingMarks(
+        const String & stream_name, MarkCache * mark_cache, const MergeTreeReaderSettings & reader_settings, ThreadPool & pool) const;
     void removeMarksFromCache(MarkCache * mark_cache) const override;
 
     static void loadIndexGranularityImpl(

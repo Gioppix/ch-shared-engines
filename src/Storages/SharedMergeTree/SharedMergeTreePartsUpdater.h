@@ -126,6 +126,11 @@ public:
     void start();
     void stop();
 
+    /// Everything up to this entry is visible from now on, also if parts of it are still being loaded, see `DelayedInsert`. It need not be
+    /// applied yet. For whoever has told a client that the entry exists, and for those who must see all that is applied.
+    void show(Int64 entry);
+
+    /// All that is applied. A part of a delayed insert looks as if it were not open.
     Snapshot getSnapshot() const;
     Snapshot getSnapshot(const NameSet & partition_ids) const;
 
@@ -175,13 +180,18 @@ public:
     /// After `stop`: whether a query, an insert or a backup of this server still holds a part.
     bool isAnyPartInUse() const;
     /// Before a query takes its snapshot. Throws if this replica has no state that it may show.
-    void waitForQuery(bool sequential_consistency, const JoinedPtr & joined_, const CheckCancelled & check_cancelled);
-    /// All parts at one position, opened. With a partition only its parts, so that an unreadable part of another one does not
-    /// matter.
+    /// With `needs_all_inserts`, everything that is applied becomes visible, see `DelayedInsert`.
+    void waitForQuery(
+        bool sequential_consistency, bool needs_all_inserts, const JoinedPtr & joined_, const CheckCancelled & check_cancelled);
+    /// All parts at one position, opened. With a partition only its parts, so that an unreadable part of another one does not matter.
+    /// Everything that is applied when this is called becomes visible, see `DelayedInsert`: a statement that copies, moves or merges
+    /// parts must not miss an insert.
     /// `mutations_of_state` gets the mutations at the same position.
     MergeTreeData::DataPartsVector getOpenedParts(
         const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {},
         SharedMergeTreeMutationsPtr * mutations_of_state = nullptr);
+    /// Only for the snapshot of a query, after `waitForQuery`: the same without the inserts that are delayed.
+    MergeTreeData::DataPartsVector getVisibleParts(const CheckCancelled & check_cancelled);
     /// Never null.
     SharedMergeTreeMutationsPtr getMutations() const;
     /// Without partitions all parts.
@@ -198,7 +208,7 @@ public:
         size_t bytes = 0;
         size_t uncompressed_bytes = 0;
     };
-    /// Of all parts, opened or not.
+    /// Of all parts that queries see, opened or not.
     Totals getTotals() const;
     size_t getPartsCount() const;
 
@@ -249,9 +259,15 @@ public:
         Int64 small_files_entry = -1;
         /// Another server has inserted it, and its data goes into the filesystem cache in the background.
         bool should_load = false;
+        /// The entry of a `DelayedInsert` that has this part, otherwise -1. Changes under the lock of the parts and `opening_mutex`.
+        Int64 delayed_entry = -1;
 
         /// Guarded by `opening_mutex`.
         MergeTreeData::DataPartPtr part;
+        /// The same while its insert is delayed. The storage does not know it yet. For everybody else it is not open.
+        MergeTreeData::MutableDataPartPtr delayed_part;
+        /// Until its data is in the filesystem cache or cannot be loaded.
+        bool is_loading = false;
         bool is_opening = false;
         bool is_removed = false;
         /// A backup has asked for it. Then it keeps `part` after it was removed, and can still be opened: another object for the
@@ -289,6 +305,34 @@ private:
         bool isInUse() const;
         /// Not by a query.
         bool isHeld() const;
+    };
+
+    /** An applied insert of another server that no query sees yet, because its parts are still being loaded into the filesystem cache.
+      * Otherwise nearly every query would wait for such a part while somebody inserts all the time.
+      *
+      * Queries never see a state that did not exist. They see the state after an older entry, so all inserts after the first one that is
+      * delayed are delayed as well. Everything becomes visible in the order of the log, and all parts of an entry at once.
+      *
+      * Only merges that keep all rows can become visible before an older insert. Every other entry shows all inserts before it. For example, if
+      * a merge removes an expired row, and the insert of the row that replaces it were still delayed, queries would see neither of them.
+      */
+    struct DelayedInsert
+    {
+        Int64 entry = -1;
+        VectorWithMemoryTracking<TrackedPartPtr> parts;
+        /// Then it becomes visible in any case. Milliseconds of a monotonic clock.
+        UInt64 deadline = 0;
+
+        bool isLoading() const;
+    };
+
+    /// What an entry is for the inserts that are delayed.
+    enum class EntryKind : uint8_t
+    {
+        Insert,
+        /// Queries get the same result before and after it.
+        MergeWithSameRows,
+        Other,
     };
 
     /// One state of the table that is not visible yet.
@@ -366,8 +410,15 @@ private:
     /// Everything that belongs to one position changes under one lock.
     /// `new_mutations` is null if they stay the same.
     void change(
-        TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, DetachedChange detached,
+        EntryKind kind, TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, DetachedChange detached,
         SharedMergeTreeMutationsPtr new_mutations, EntryID last_entry);
+    /// Makes the inserts that are delayed visible up to this entry. Needs `opening_mutex` as well.
+    void showInserts(Int64 last_entry, DataPartsLock & lock);
+    void showAllInserts();
+    /// Those that are loaded, or have waited too long.
+    void showLoadedInserts() noexcept;
+    /// The data of the part is in the filesystem cache, or it will not be loaded.
+    void onLoaded(const TrackedPartPtr & part) noexcept;
     void writePosition(const Joined & current);
     /// Without this, removed parts would stay in memory although nobody reads them, and all of them would count as used.
     /// A task of its own, because it waits until their directories are deleted, and a slow disk must not hold back the log.
@@ -378,8 +429,14 @@ private:
     void scheduleOpening(const TrackedPartPtr & part);
     void scheduleAllOpenings();
     void open(const TrackedPartPtr & part);
+    /// Returns false if nobody needs the part any more.
+    bool addOpenedPart(const TrackedPartPtr & part, const MergeTreeData::MutableDataPartPtr & opened);
 
     MergeTreeData::MutableDataPartPtr findLocalPart(const String & uid) const;
+
+    MergeTreeData::DataPartsVector waitForOpenedParts(
+        const CheckCancelled & check_cancelled, bool shows_delayed_inserts, const std::optional<String> & partition_id,
+        SharedMergeTreeMutationsPtr * mutations_of_state);
 
     /// Returns false after the timeout.
     bool wait(
@@ -397,7 +454,21 @@ private:
     /// Changes together with the parts.
     Int64 last_removal = -1;
     std::atomic<UInt64> unopened_generation = 0;
+    /// Without the parts of delayed inserts.
     std::atomic<size_t> unopened_count = 0;
+    /// The end of the loading is reported by jobs that can outlive the table.
+    struct LoadingListener
+    {
+        /// Held while one of them uses this class. Taken before the lock of the parts.
+        std::mutex mutex;
+        bool is_stopped = false;
+    };
+    const std::shared_ptr<LoadingListener> loading_listener = std::make_shared<LoadingListener>();
+    /// In the order of the log. Changes under the lock of the parts and `opening_mutex`.
+    ListWithMemoryTracking<DelayedInsert> delayed_inserts;
+    std::atomic<size_t> delayed_parts_count = 0;
+    /// Everything up to this entry has to be visible as soon as it is applied. Guarded by `opening_mutex`.
+    Int64 shown_entry = -1;
     /// A backup can still use it when the table is gone.
     const std::shared_ptr<std::atomic<size_t>> removing_entries = std::make_shared<std::atomic<size_t>>(0);
     std::atomic<Int64> oldest_unapplied_time = 0;
@@ -489,6 +560,7 @@ private:
     size_t resolving_failures = 0;
 
     BackgroundSchedulePoolTaskHolder opening_task;
+    BackgroundSchedulePoolTaskHolder showing_task;
     BackgroundSchedulePoolTaskHolder resolving_task;
     BackgroundSchedulePoolTaskHolder forgetting_task;
     BackgroundSchedulePoolTaskHolder task;

@@ -1,0 +1,60 @@
+-- a later insert waits for an earlier one
+the replica with the inserts	3000	3000	[1,2,3]
+the other one	1000	1000	[1]
+when all is loaded	3000	3000	[1,2,3]
+-- all parts of an insert become visible at once
+before	1000	1000	[1]
+4000
+-- an own insert
+before	1000	1000	[1]
+after	3000	3000	[1,2,3]
+-- an own insert that is a duplicate
+before	1000	1000	[1]
+after	2000	2000	[1,2]
+-- SYSTEM SYNC REPLICA
+before	1000	1000	[1]
+after	2000	2000	[1,2]
+-- select_sequential_consistency
+before	1000	1000	[1]
+2000
+-- INSERT SELECT
+before	1000	1000	[1]
+2000
+-- a merge of the new part
+before	1000	1000	[1]
+after	3000	3000	[1,2]
+-- a merge of other parts
+after	1000	1000	[1]
+-- DROP PARTITION
+before	1000	1000	[1]
+after	1000	1000	[2]
+-- ALTER
+before	1000	1000	[1]
+after	2000	2000	[1,2]
+-- REPLACE PARTITION FROM the table
+the copy	1000	1000	[2]
+after	2000	2000	[1,2]
+-- MOVE PARTITION TO TABLE
+the other table	1000	1000	[2]
+after	1000	1000	[1]
+-- OPTIMIZE on the replica that waits
+before	1000	1000	[1]
+after	3000	3000	[1,2]
+-- a later insert that is not delayed, because the setting was turned off meanwhile
+before	1000	1000	[1]
+after	3000	3000	[1,2,3]
+-- a merge that removes expired rows
+before	1000	1000	[1]
+after	1500	1500	[1,2]
+-- a merge that removes expired values, but no rows
+before	1000	1000	[1]
+after	2000	1500	[1,2]
+-- the loading fails
+0
+after	1000	1000	[1]
+-- the time is over
+0
+inserts that were not loaded: 1
+-- the setting is off
+0
+after	1000	1000	[1]

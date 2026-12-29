@@ -95,6 +95,8 @@ public:
 
     /// Called when all metadata of the part is loaded: frees the beginning of the archive, see `PackedPartHead`.
     void releaseHead();
+    /// Null unless the part is so small that all of it stays in memory. Then nothing is read from the disk.
+    PackedFilesHeadPtr getArchiveInMemory() const;
 
     /// Finalizes writer and writes buffered data into transaction.
     void precommitTransaction() override;

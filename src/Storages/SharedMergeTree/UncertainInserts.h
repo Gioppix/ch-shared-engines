@@ -54,6 +54,9 @@ VectorWithMemoryTracking<UncertainInsert> findUncertainInserts(
 /// answer to it. For an insert with one object, the archive of a packed part, only `blobs` is there.
 std::optional<Manifest> readUncertainInsert(const DataLocation & lost, const UncertainInsert & insert, const LoggerPtr & log);
 
+/// The deduplication tokens of an insert that an earlier recovery has made a detached part of. `key_prefix` is the one of the disk.
+VectorWithMemoryTracking<String> readInsertTokens(const IObjectStorage & storage, const String & key_prefix, const PartRecord & record);
+
 struct CopiedInsert
 {
     /// With the keys of the copies.
