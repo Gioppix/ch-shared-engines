@@ -20,11 +20,11 @@ function sql()
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
 }
 
-# The same statement for each table, with its name instead of `TABLE`.
+# The same statement for each table, with its name instead of `{t}`.
 function for_all()
 {
     local queries=""
-    for ((i = 1; i <= tables; ++i)); do queries+="${1//TABLE/t$i};"; done
+    for ((i = 1; i <= tables; ++i)); do queries+="${1//\{t\}/t$i};"; done
     sql "$queries"
 }
 
@@ -34,7 +34,7 @@ function finish()
     sql "SYSTEM DISABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
     sql "SYSTEM START MERGES"
     # A merge in the background would stop at the failpoint of a later test, and that one would wait for its own merge.
-    for_all "SYSTEM STOP MERGES TABLE"
+    for_all "SYSTEM STOP MERGES {t}"
     sql "SYSTEM STOP MERGES busy"
 }
 trap finish EXIT
@@ -66,10 +66,10 @@ tables=5
 sql "SYSTEM FLUSH LOGS /* all tables */"
 sql "SYSTEM STOP MERGES"
 wait_for "SELECT value = 0 FROM system.metrics WHERE metric = 'BackgroundMergesAndMutationsPoolTask'"
-for_all "CREATE TABLE TABLE (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/TABLE', '1') ORDER BY k
+for_all "CREATE TABLE {t} (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{t}', '1') ORDER BY k
     SETTINGS storage_policy = 's3_cache'"
-for_all "SYSTEM STOP MERGES TABLE"
-for_all "INSERT INTO TABLE SELECT number FROM numbers(10) SETTINGS max_block_size = 1, min_insert_block_size_rows = 1, max_insert_threads = 1"
+for_all "SYSTEM STOP MERGES {t}"
+for_all "INSERT INTO {t} SELECT number FROM numbers(10) SETTINGS max_block_size = 1, min_insert_block_size_rows = 1, max_insert_threads = 1"
 sql "SELECT 'parts for each table', min(c), max(c) FROM (SELECT count() AS c FROM system.parts WHERE database = currentDatabase() AND active GROUP BY table)"
 
 echo "-- the merges of another table leave two slots"
@@ -84,9 +84,9 @@ wait_for "SELECT value = $slots - 2 FROM system.metrics WHERE metric = 'Backgrou
 echo "-- five tables have something to merge, and create two jobs"
 before=$(count_jobs)
 sql "SYSTEM ENABLE FAILPOINT smt_assignment_pause_before_slot"
-for_all "SYSTEM START MERGES TABLE"
+for_all "SYSTEM START MERGES {t}"
 # Each commit lets its table look for a merge.
-for_all "INSERT INTO TABLE VALUES (10)"
+for_all "INSERT INTO {t} SELECT 10"
 wait_for "SELECT sum(value) - $before >= 2 FROM system.events WHERE event = 'SharedMergeTreeMergeMutationAssignmentSuccessful'"
 sleep 5
 sql "SELECT 'jobs', $(count_jobs) - $before"
