@@ -115,7 +115,7 @@ protected:
     SharedMergeTreeKeeper makeTable(const String & path, const String & incarnation) const
     {
         return {
-            TableMarker{incarnation, "/smt", root_id, 16, {}},
+            TableMarker{incarnation, "/smt", root_id, 16, {}, {}},
             RegistryEntry{path, incarnation, root_id, "s3", "https://example.com", "test", "data/", 16, {}}, /*has_recovery_=*/ true};
     }
 

@@ -3576,7 +3576,9 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(bool 
         skip_ranges_analysis,
         /*report_index_usage=*/true,
         /*stop_at_first_match=*/false,
-        index_analysis_done_by_coordinator);
+        index_analysis_done_by_coordinator,
+        /// The exact ranges are for a count that needs no data.
+        /*reads_parts_afterwards=*/!find_exact_ranges);
 
     /// After the row-limit checks above; like them, the analysis totals count the rows before deletes.
     if (const auto * uk_read_snapshot = tryGetDeleteBitmapSnapshot(*storage_snapshot))
@@ -4599,7 +4601,8 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
     bool skip_ranges_analysis,
     bool report_index_usage,
     bool stop_at_first_match,
-    bool index_analysis_already_done)
+    bool index_analysis_already_done,
+    bool reads_parts_afterwards)
 {
     ProfileEvents::increment(ProfileEvents::IndexAnalysisRounds);
 
@@ -4698,12 +4701,17 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
         ProfileEvents::increment(ProfileEvents::GranulesDroppedByPartitionKey,
             result.index_stats.front().num_granules_after - result.index_stats.back().num_granules_after);
 
+    auto reader_settings = createReaderSettings(context_, *data_settings_, query_info_, data, *metadata_snapshot);
+
+    const MergeTreeDataSelectExecutor::ReadAfterAnalysis read{.columns = all_column_names, .reader_settings = reader_settings, .context = context_};
+    const auto * read_ptr = reads_parts_afterwards && !skip_ranges_analysis ? &read : nullptr;
+
     /// Loading statistics costs a few reads per part, which is more than a small read that pruning by
     /// statistics could save, so parts are pruned by statistics only if the primary key leaves enough marks.
     res_parts = MergeTreeDataSelectExecutor::filterPartsByStatistics(
         res_parts, metadata_snapshot, query_info_, mutations_snapshot, indexes->key_condition,
         settings[Setting::min_marks_per_part_to_load_statistics], context_, log, result.index_stats,
-        /*deferred_parts=*/nullptr, /*deferred_statistics_columns=*/nullptr, indexes->primary_key_probe_cache.get());
+        /*deferred_parts=*/nullptr, /*deferred_statistics_columns=*/nullptr, indexes->primary_key_probe_cache.get(), read_ptr);
 
     result.sampling = MergeTreeDataSelectExecutor::getSampling(
         query_info_,
@@ -4746,7 +4754,6 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
     bool has_projections = metadata_snapshot->hasProjections() || projection_parts_exist || find_exact_ranges;
     bool support_projection_optimization = settings[Setting::parallel_replicas_support_projection] && (has_projections || find_exact_ranges);
 
-    auto reader_settings = createReaderSettings(context_, *data_settings_, query_info_, data, *metadata_snapshot);
     if (!allow_query_condition_cache_)
         reader_settings.use_query_condition_cache = false;
 
@@ -4783,6 +4790,7 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
         .check_row_limits = check_row_limits,
         .report_index_usage = report_index_usage,
         .stop_at_first_match = stop_at_first_match,
+        .read = read_ptr,
         .result = result,
     };
 
@@ -8019,6 +8027,9 @@ ReadFromMergeTree::PartsForPrewhere ReadFromMergeTree::getPartsForPrewhere(const
         getParts(), *indexes, getStorageMetadata(), data, getContext(),
         max_block_numbers_to_read.get(), log, unused_stats);
 
+    const auto context_of_read = getContext();
+    const MergeTreeDataSelectExecutor::ReadAfterAnalysis read{.columns = all_column_names, .reader_settings = reader_settings, .context = context_of_read};
+
     /// Pruning parts decides by itself whether the read is large enough to load statistics.
     /// It prunes the parts whose statistics are in memory regardless, before the primary key is probed below.
     RangesInDataParts parts_with_deferred_statistics;
@@ -8026,7 +8037,7 @@ ReadFromMergeTree::PartsForPrewhere ReadFromMergeTree::getPartsForPrewhere(const
     res.parts = MergeTreeDataSelectExecutor::filterPartsByStatistics(
         res.parts, getStorageMetadata(), query_info, mutations_snapshot, indexes->key_condition,
         min_marks_per_part_to_load_statistics, getContext(), log, unused_stats, &parts_with_deferred_statistics,
-        &deferred_statistics_columns, indexes->primary_key_probe_cache.get());
+        &deferred_statistics_columns, indexes->primary_key_probe_cache.get(), &read);
 
     if (!selectivity_estimator_columns || !settings[Setting::use_statistics] || !getStorageMetadata()->hasStatistics())
     {
@@ -8038,7 +8049,7 @@ ReadFromMergeTree::PartsForPrewhere ReadFromMergeTree::getPartsForPrewhere(const
     /// load statistics for a read that is cheaper than loading them.
     res.use_statistics = !MergeTreeDataSelectExecutor::hasFewerMarksToReadThan(
         res.parts, getStorageMetadata(), indexes->key_condition, min_marks_to_load_statistics(res.parts), settings, log,
-        indexes->primary_key_probe_cache.get());
+        indexes->primary_key_probe_cache.get(), &read);
 
     /// The statistics are loaded for ordering the conditions anyway, so prune the parts whose statistics
     /// were not loaded above as well, if ordering loads every statistic their pruning needs. The others were checked above.
