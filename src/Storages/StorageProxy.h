@@ -32,6 +32,10 @@ public:
     std::vector<StoragePtr> getUnderlyingStorages() const override { return getNested()->getUnderlyingStorages(); }
     bool isView() const override { return getNested()->isView(); }
     bool supportsTruncate() const override { return getNested()->supportsTruncate(); }
+    void waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped) override
+    {
+        getNested()->waitForDurability(timeout_ms, check_stopped);
+    }
     bool supportsSampling() const override { return getNested()->supportsSampling(); }
     bool supportsFinal() const override { return getNested()->supportsFinal(); }
     bool supportsStreaming() const override { return getNested()->supportsStreaming(); }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/RecoveredTree.h>
 #include <Storages/SharedMergeTree/RecoveryState.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 
@@ -121,6 +122,55 @@ public:
         zkutil::ZooKeeper & keeper, const String & root, const String & root_id, const UUID & random = UUIDHelpers::generateV4());
     Coordination::Requests prepareCreate(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create, Creation & creation) const;
     void createTable(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create, Creation & creation) const;
+    /// A path that is reserved for a table that is being recovered, or that was given up and is not free yet.
+    struct Reservation
+    {
+        SharedMergeTree::Recovering record;
+        /// The original bytes, which can have fields that are unknown here.
+        String data;
+        Int64 czxid = -1;
+        Int32 format_version = -1;
+        bool is_abandoned = false;
+    };
+
+    /// Throws if there is a reservation that was not made by a recovery in this root, because nobody may continue or remove it.
+    static std::optional<Reservation> readReservation(zkutil::ZooKeeper & keeper, const String & table_path, const String & root);
+
+    /// Takes the path for the table of `creation` by the rules of `CREATE`. After an error without an answer of Keeper, call
+    /// `disarmReservation`, which can use another session, and then `readReservation`: whatever is there now counts, whoever has made it.
+    void reserveRecovery(zkutil::ZooKeeper & keeper, const String & source, Creation & creation) const;
+    static void disarmReservation(zkutil::ZooKeeper & keeper, Creation & creation);
+
+    /// Every run of a worker needs its own epoch, and it has to be there before the first object is written under it. It is closed from the
+    /// beginning, so nothing can be committed under it. Empty if the reservation has gone.
+    std::optional<String> registerRecoveryEpoch(zkutil::ZooKeeper & keeper, const Reservation & reservation, Int64 created) const;
+
+    /// Which of these tables were dropped under this root and are not cleaned up yet. Their objects can be deleted at any moment.
+    Strings findDroppedTables(zkutil::ZooKeeper & keeper, const Strings & incarnations) const;
+
+    enum class BuildResult
+    {
+        /// Everything is there, and each node has the content of the tree.
+        Complete,
+        /// The table was published, or the attempt was given up.
+        NoReservation,
+        /// A table was dropped whose objects the tree refers to, so this tree can never be completed.
+        OwnerDropped,
+    };
+    /// The whole tree except the marker. Any number of workers can do that at the same time, and each of them can stop anywhere.
+    BuildResult buildRecoveredTree(
+        zkutil::ZooKeeper & keeper, const Reservation & reservation, const SharedMergeTree::RecoveredTree & tree,
+        const std::function<void()> & check_cancelled = {}) const;
+
+    /// Only after the object storage has decided for this table. False if the reservation has gone, see `readReservation` and `tryOpen`.
+    bool publishRecoveredTable(zkutil::ZooKeeper & keeper, const Reservation & reservation) const;
+
+    /// Only after the decision for something else. Then no worker can add anything to the tree. False if the reservation has gone.
+    static bool abandonRecovery(zkutil::ZooKeeper & keeper, const String & table_path, const Reservation & reservation);
+    /// Removes the tree of an abandoned attempt with its references, and frees the path. Like `finishDrop`, it can be stopped and repeated.
+    static void finishAbandoning(
+        zkutil::ZooKeeper & keeper, const String & table_path, const Reservation & reservation, const std::function<void()> & check_cancelled = {});
+
     /// False disarms a late multi. It does not authorize removal of the table
     /// object. Keeper could have lost a committed table after a lost reply.
     bool resolveCreate(zkutil::ZooKeeper & keeper, Creation & creation) const;
@@ -534,7 +584,11 @@ public:
         /// The newest entry always stays, because a join needs it. If it has removed parts too,
         /// another entry has to follow before they can go.
         bool is_newest_garbage = false;
+        /// It was read and has removed no part.
+        bool is_newest_empty = false;
         Int64 newest_entry = -1;
+        /// Nothing was left out because it was too much for one call.
+        bool is_complete = true;
         /// Nothing is left, not even something that has to wait for a replica: each open epoch has passed all entries of the log, and
         /// these are only the newest one, if it has removed no part, and the ones that are too young. A `retired` record can still
         /// wait for its last reference. It goes when a part is deleted, so there is a round then. While `Holding::holds_all` is set,
@@ -578,6 +632,24 @@ public:
         }
         bool holds(const Entry & entry) const { return holds_all || getMissingAge(entry) > 0; }
     };
+
+    /// What a round of the cleaner depends on, read in one request and without `sync`. It only saves rounds that can do nothing: what
+    /// may go is always read again by `findGarbage` and never follows from this.
+    struct CleaningLook
+    {
+        /// Sorted. Also the epochs that were not asked for.
+        Strings epochs;
+        VectorWithMemoryTracking<Int64> log;
+        /// Of the open epochs that were asked for.
+        Strings inactive_epochs;
+        Int64 passed_by_all = 0;
+        UnorderedSetWithMemoryTracking<Int64> in_use;
+        /// Changes with each `retired` record that comes or goes.
+        Int64 retired_pzxid = 0;
+        /// Somebody has begun to delete parts. If that replica has died, another one has to finish it.
+        bool is_deleting = false;
+    };
+    CleaningLook lookBeforeCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Strings & epochs) const;
 
     /// Reads at most `max_entries` entries, the oldest first, and as many that are still in use. What it
     /// finds stays garbage forever, but only the same session can begin to clean it.
@@ -1111,6 +1183,12 @@ private:
         Coordination::RequestPtr checkMarker(const String & path) const;
     };
 
+    static void sendCreation(zkutil::ZooKeeper & keeper, const Coordination::Requests & ops, Creation & creation);
+    /// The marker is the node that proves that nobody adds anything below `table_path` any more.
+    static void removeTree(
+        zkutil::ZooKeeper & keeper, const String & table_path, const String & root, const String & incarnation, const String & marker_name,
+        Int64 marker_czxid, Int32 format_version, const std::function<void()> & check_cancelled);
+
     static OpenResult tryOpenOnce(
         zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica);
     static TableState readTableAt(
@@ -1120,6 +1198,9 @@ private:
     /// Part of every multi that commits, removes a record or prepares that. Not of `DROP TABLE`, and not of a join.
     void checkNotReplaced(Coordination::Requests & ops) const;
     void checkCreation(const Creation & creation) const;
+    /// The beginning of the multi that takes the path, for `CREATE` and for a recovery.
+    Coordination::Requests preparePath(zkutil::ZooKeeper & keeper, const Creation & creation) const;
+    String recoveringPath() const;
 
     struct LeaveResult
     {

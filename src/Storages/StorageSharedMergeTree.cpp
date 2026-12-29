@@ -21,6 +21,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLTask.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Parsers/ASTCreateQuery.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Interpreters/PartLog.h>
 #include <Interpreters/ProcessList.h>
@@ -40,6 +41,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeGarbageReader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
+#include <Storages/SharedMergeTree/getAttachQuery.h>
 #include <Storages/SharedMergeTree/getTTLHashes.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
@@ -89,6 +91,7 @@ namespace ErrorCodes
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TABLE_WAS_NOT_DROPPED;
+    extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_FORMAT_VERSION;
 }
 
@@ -256,6 +259,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
             .resume = [this](const auto & joined) { return updater->resume(joined); },
+            .wake = [this] { mutations_task->schedule(); },
             .get_max_log_entries = [this] { return getMaxLogEntries(); },
             .find_lost_entries = [this](auto & keeper, const auto & table) { return updater->findLostEntries(keeper, table); },
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
@@ -370,6 +374,20 @@ SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryIndex(const St
     return {
         overlay_disk->getObjectStorage(), getObjectPath(fmt::format("recovery_index/{}/", getRecoveryIndexName(table_path))),
         getContext()->getReadSettings(), getContext()->getWriteSettings()};
+}
+
+String StorageSharedMergeTree::getDefinitionWithoutSecrets() const
+{
+    const auto table_id = getStorageID();
+    if (const auto database = DatabaseCatalog::instance().tryGetDatabase(table_id.database_name))
+    {
+        const auto query = database->tryGetCreateTableQuery(table_id.table_name, getContext());
+        /// Another table can have taken the name in the meantime.
+        if (const auto * create = query ? query->as<ASTCreateQuery>() : nullptr; create && create->uuid == table_id.uuid)
+            return SharedMergeTree::getDefinition(*create);
+    }
+    /// A `CREATE`, `DROP` or `RENAME` is running.
+    return create_query_without_secrets;
 }
 
 SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryObjects(const String & incarnation) const
@@ -821,10 +839,10 @@ void StorageSharedMergeTree::reportBrokenPart(DataPartPtr data_part) const
 
 time_t StorageSharedMergeTree::getAbsoluteDelay() const
 {
-    /// A readonly replica does not learn about new parts.
-    time_t since = session->getReadonlyStartTime();
-    if (!since)
-        since = updater->getOldestUnappliedTime() / 1000;
+    /// A readonly replica does not learn about new parts. It can have been behind before that already.
+    time_t since = updater->getOldestUnappliedTime() / 1000;
+    if (const time_t readonly_since = session->getReadonlyStartTime(); readonly_since && (!since || readonly_since < since))
+        since = readonly_since;
     return since ? std::max<time_t>(0, time(nullptr) - since) : 0;
 }
 
@@ -1040,6 +1058,63 @@ UInt64 StorageSharedMergeTree::getMaxBytesOfSmallFiles() const
 void StorageSharedMergeTree::waitForRecovery(Int64 entry) const
 {
     recovery->waitForEntry(entry, getCheckCancelled());
+}
+
+bool StorageSharedMergeTree::hasRecovery() const
+{
+    return recovery->isOn() || (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds] != 0;
+}
+
+void StorageSharedMergeTree::commitBeforeReport(const ZooKeeperMetadataTransactionPtr & transaction) const
+{
+    if (!transaction || transaction->isExecuted() || !hasRecovery())
+        return;
+    Coordination::Requests ops;
+    transaction->moveOpsBeforeReportTo(ops);
+    if (!ops.empty())
+        transaction->getZooKeeper()->multi(ops, /*check_session_valid=*/ true);
+}
+
+void StorageSharedMergeTree::waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped)
+{
+    if (!hasRecovery())
+        return;
+
+    const Stopwatch watch;
+    const auto check_query = getCheckCancelled();
+    const auto check = [&]
+    {
+        check_stopped();
+        check_query();
+        if (shutdown_called || is_dropped)
+            throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
+        if (watch.elapsedMilliseconds() >= timeout_ms)
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Waited {} seconds in vain", timeout_ms / 1000);
+    };
+    size_t failures = 0;
+    while (true)
+    {
+        check();
+        /// Throws if somebody has to act first.
+        if (const auto joined = session->tryGetJoinedForInsert())
+        {
+            try
+            {
+                /// The entry was committed before anybody asks this, so it is not above the head.
+                updater->waitForHead(joined, check);
+                recovery->waitForEntry(updater->getPosition(), check);
+                return;
+            }
+            catch (...)
+            {
+                check();
+                /// An error that can go away, like a lost connection, only costs time. The client must not get it for a query that has
+                /// succeeded.
+                tryLogCurrentException(log, "Cannot find out whether the object storage has the change, will try again");
+            }
+        }
+        sleepForMilliseconds(std::min<UInt64>(1000, 100ULL << std::min<size_t>(failures++, 4)));
+    }
 }
 
 UInt64 StorageSharedMergeTree::getMaxLogEntries() const

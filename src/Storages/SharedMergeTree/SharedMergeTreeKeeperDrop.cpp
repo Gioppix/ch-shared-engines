@@ -1,4 +1,5 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeperRequests.h>
 #include <Storages/SharedMergeTree/RecordValidation.h>
 
 #include <Common/Exception.h>
@@ -115,12 +116,13 @@ VectorWithMemoryTracking<UsedOwner> checkRecord(std::string_view path, std::stri
 }
 
 void releaseReferences(
-    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, const SetWithMemoryTracking<UsedOwner> & used, Coordination::Requests & ops)
+    zkutil::ZooKeeper & keeper, const String & root, const String & incarnation, const SetWithMemoryTracking<UsedOwner> & used,
+    Coordination::Requests & ops)
 {
     /// Several records can name the same part, and the first of them has released its references.
     Strings paths;
     for (const auto & item : used)
-        paths.push_back(table.referencePath(item.owner, item.referrer));
+        paths.push_back(zkutil::joinZooKeeperPath(root, "refs", item.owner, item.referrer));
     auto reads = keeper.tryGet(paths);
     for (size_t i = 0; i < paths.size(); ++i)
     {
@@ -131,7 +133,7 @@ void releaseReferences(
         try
         {
             const auto reference = parseRecord<Reference>(reads[i].data);
-            if (reference.incarnation != table.getMarker().incarnation)
+            if (reference.incarnation != incarnation)
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The reference belongs to the table {}", reference.incarnation);
         }
         catch (const Exception & e)
@@ -140,7 +142,7 @@ void releaseReferences(
                 throw;
             /// It stays, and that can only keep objects.
             LOG_ERROR(getLogger("SharedMergeTreeKeeper"), "Leaving the reference {} of the dropped table {}: {}",
-                paths[i], table.getMarker().incarnation, e.message());
+                paths[i], incarnation, e.message());
             continue;
         }
         ops.emplace_back(zkutil::makeRemoveRequest(paths[i], reads[i].stat.version));
@@ -151,9 +153,6 @@ void releaseReferences(
 
 void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::function<void()> & check_cancelled) const
 {
-    const auto dropping_name = "dropping-" + marker.incarnation;
-    const auto dropping = tablePath() + "/" + dropping_name;
-    const auto format = tablePath() + "/format";
     keeper.sync(tablePath());
     TableState table;
     try
@@ -166,16 +165,29 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
             return;
         throw;
     }
+    removeTree(
+        keeper, tablePath(), marker.root, marker.incarnation, "dropping-" + marker.incarnation, table.marker_czxid, table.format_version,
+        check_cancelled);
+}
+
+void SharedMergeTreeKeeper::removeTree(
+    zkutil::ZooKeeper & keeper, const String & table_path, const String & root, const String & incarnation, const String & marker_name,
+    Int64 marker_czxid, Int32 format_version, const std::function<void()> & check_cancelled)
+{
+    const auto marker_path = zkutil::joinZooKeeperPath(table_path, marker_name);
+    const auto format = table_path + "/format";
+    /// `CREATE` and a recovery make these two empty. The last replica of a table removes them, and an attempt never had one.
+    const bool is_attempt = marker_name.starts_with("abandoning-");
 
     /// A second finisher may have freed the path for another table. Verify
     /// ownership in the same multi-read before interpreting names or data.
-    auto still_dropping = [&](const auto & read)
+    auto still_ours = [&](const auto & read)
     {
         if (read.error == Error::ZNONODE)
             return false;
         if (read.error != Error::ZOK)
-            throw Coordination::Exception::fromPath(read.error, dropping);
-        return read.stat.czxid == table.marker_czxid;
+            throw Coordination::Exception::fromPath(read.error, marker_path);
+        return read.stat.czxid == marker_czxid;
     };
 
     /// Every successful batch makes the remaining tree smaller. Nothing can
@@ -191,11 +203,11 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
                 check_cancelled();
             auto end = std::min(start + zkutil::MULTI_BATCH_SIZE, paths.size());
             VectorWithMemoryTracking<String> batch(paths.begin() + start, paths.begin() + end);
-            batch.push_back(dropping);
+            batch.push_back(marker_path);
             auto records = keeper.tryGet(batch.begin(), batch.end());
-            if (!still_dropping(records[batch.size() - 1]))
+            if (!still_ours(records[batch.size() - 1]))
                 return false;
-            Coordination::Requests ops{table.checkMarker(dropping), zkutil::makeCheckRequest(format, table.format_version)};
+            Coordination::Requests ops{checkIdentity(marker_path, marker_czxid), zkutil::makeCheckRequest(format, format_version)};
             SetWithMemoryTracking<UsedOwner> used;
             for (size_t i = start; i < end; ++i)
             {
@@ -204,7 +216,7 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
                     continue;
                 if (record.error != Error::ZOK)
                     throw Coordination::Exception::fromPath(record.error, paths[i]);
-                const auto path = std::string_view(paths[i]).substr(tablePath().size() + 1);
+                const auto path = std::string_view(paths[i]).substr(table_path.size() + 1);
                 if (canHaveReferences(path.substr(0, path.find('/'))) && path.contains('/'))
                 {
                     try
@@ -223,14 +235,14 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
                         /// Otherwise the table could never be removed. A reference that stays can only keep objects.
                         constexpr size_t max_logged_bytes = 1024;
                         LOG_ERROR(getLogger("SharedMergeTreeKeeper"), "Removing the damaged record {} of the dropped table {}. It has {} bytes, the first ones are {}: {}",
-                            paths[i], table.identity.incarnation, record.data.size(), quoteString(std::string_view(record.data).substr(0, max_logged_bytes)), e.message());
+                            paths[i], incarnation, record.data.size(), quoteString(std::string_view(record.data).substr(0, max_logged_bytes)), e.message());
                     }
                 }
                 ops.emplace_back(zkutil::makeRemoveRequest(paths[i], record.stat.version));
                 if (ops.size() + used.size() >= max_requests)
                     end = i + 1;
             }
-            releaseReferences(keeper, *this, used, ops);
+            releaseReferences(keeper, root, incarnation, used, ops);
 
             Coordination::Responses responses;
             auto code = keeper.tryMulti(ops, responses);
@@ -252,17 +264,17 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
 
     auto childrenOf = [&](const String & path, Strings & children)
     {
-        auto reads = keeper.tryGetChildren(Strings{path, dropping});
-        if (!still_dropping(reads[1]))
+        auto reads = keeper.tryGetChildren(Strings{path, marker_path});
+        if (!still_ours(reads[1]))
             return false;
         if (reads[0].error == Error::ZNONODE)
             return true;
         if (reads[0].error != Error::ZOK)
             throw Coordination::Exception::fromPath(reads[0].error, path);
         children = std::move(reads[0].names);
-        if (path == tablePath())
+        if (path == table_path)
             return true;
-        const auto parent = std::string_view(path).substr(tablePath().size() + 1);
+        const auto parent = std::string_view(path).substr(table_path.size() + 1);
         for (auto & child : children)
         {
             try
@@ -280,22 +292,22 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
     };
 
     Strings top;
-    if (!childrenOf(tablePath(), top))
+    if (!childrenOf(table_path, top))
         return;
     for (const auto & name : top)
-        if (name != dropping_name && name != "format" && name != "metadata" && name != "columns"
+        if (name != marker_name && name != "format" && name != "metadata" && name != "columns"
             && name != "cleaning" && name != "cleaner" && name != "last_cleaning" && name != "recovery" && name != "replaced"
-            && !isDirectory(name))
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected node {}/{} under dropping table", tablePath(), name);
+            && !isDirectory(name) && !(is_attempt && (name == "members" || name == "epochs")))
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected node {}/{} under dropping table", table_path, name);
 
     /// A table has only two levels below its directories, with the extra
     /// level used by partition fences and by the locks of updates. Never recurse into an unknown tree.
     Strings remaining;
     for (const auto & name : top)
     {
-        if (name == dropping_name || name == "format")
+        if (name == marker_name || name == "format")
             continue;
-        const auto & path = remaining.emplace_back(zkutil::joinZooKeeperPath(tablePath(), name));
+        const auto & path = remaining.emplace_back(zkutil::joinZooKeeperPath(table_path, name));
         if (!isDirectory(name))
             continue;
         if (check_cancelled)
@@ -321,10 +333,10 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
     if (check_cancelled)
         check_cancelled();
     Coordination::Requests ops{
-        table.checkMarker(dropping),
-        zkutil::makeRemoveRequest(format, table.format_version),
-        zkutil::makeRemoveRequest(dropping, -1),
-        zkutil::makeRemoveRequest(tablePath(), -1)};
+        checkIdentity(marker_path, marker_czxid),
+        zkutil::makeRemoveRequest(format, format_version),
+        zkutil::makeRemoveRequest(marker_path, -1),
+        zkutil::makeRemoveRequest(table_path, -1)};
     Coordination::Responses responses;
     auto code = keeper.tryMulti(ops, responses);
     if ((code == Error::ZNONODE || code == Error::ZBADVERSION) && zkutil::getFailedOpIndex(code, responses) == 0)

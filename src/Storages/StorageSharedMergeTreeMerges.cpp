@@ -478,7 +478,6 @@ void StorageSharedMergeTree::onApplied(const LogEntry & entry) noexcept
 void StorageSharedMergeTree::onJoined(const SharedMergeTreeSession::JoinedPtr & joined) noexcept
 {
     stopMerges([&](const auto & merge) { return !merge.isOf(*joined); });
-    mutations_task->schedule();
 }
 
 ActionLock StorageSharedMergeTree::getActionLock(StorageActionBlockType action_type)
@@ -875,6 +874,9 @@ bool StorageSharedMergeTree::optimize(
         updater->getOpenedParts(check_cancelled);
         result = optimizeAnyPartition(options);
     }
+
+    /// Unlike a merge in the background, one with `DEDUPLICATE` would not run again after a recovery.
+    waitForRecovery(updater->getNewestEntry());
 
     /// Nothing is left to do.
     if (result || result.error().reason == SelectMergeFailure::Reason::NOTHING_TO_MERGE)

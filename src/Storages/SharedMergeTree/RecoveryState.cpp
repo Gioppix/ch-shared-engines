@@ -92,6 +92,7 @@ void checkState(const TableState & state)
     {
         check_part(part);
         require(AttemptID::parse(part.uid).kind == 'c', "detached uid");
+        require(!parsePartName(part.name).isPatch(), "detached patch part");
     }
 
     require(state.tokens.size() <= state.token_window, "token window");

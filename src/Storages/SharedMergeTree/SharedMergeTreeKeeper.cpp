@@ -70,14 +70,6 @@ using Coordination::Responses;
 namespace
 {
 
-void checkFeatures(zkutil::ZooKeeper & keeper)
-{
-    for (auto feature : {KeeperFeatureFlag::MULTI_READ, KeeperFeatureFlag::CHECK_NOT_EXISTS,
-                         KeeperFeatureFlag::CREATE_IF_NOT_EXISTS, KeeperFeatureFlag::CHECK_STAT})
-        if (!keeper.isFeatureEnabled(feature))
-            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "SharedMergeTree requires Keeper feature {}", magic_enum::enum_name(feature));
-}
-
 void checkComponent(std::string_view name)
 {
     if (name == "replicas" || name == "dropped")
@@ -114,68 +106,6 @@ Int64 suffix(std::string_view name, std::string_view prefix)
     }
 
     throw Exception(ErrorCodes::CORRUPTED_DATA, "Invalid SharedMergeTree sequential node '{}'", name);
-}
-
-void persistent(Requests & ops, const String & path, const String & data = {})
-{
-    ops.emplace_back(makeCreateRequest(path, data, zkutil::CreateMode::Persistent));
-}
-
-void checkPathComponents(std::string_view path)
-{
-    checkKeeperPath(path);
-    while (!path.empty())
-    {
-        path.remove_prefix(1);
-        const auto component = path.substr(0, path.find('/'));
-        if (component == "format" || component == "replicas" || component == "dropped"
-            || component.starts_with("table-") || component.starts_with("dropping-")
-            || component.starts_with("recovering-") || component.starts_with("abandoning-"))
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Reserved SharedMergeTree path component '{}'", component);
-        path.remove_prefix(component.size());
-    }
-}
-
-void prepareAncestors(zkutil::ZooKeeper & keeper, Requests & ops, const String & path)
-{
-    Strings parents;
-    for (auto pos = path.find('/', 1); pos != String::npos; pos = path.find('/', pos + 1))
-        parents.emplace_back(path.substr(0, pos));
-    if (parents.empty())
-        return;
-
-    /// A replicated database keeps its name in the root node even after it
-    /// removes the last replica. Checking only the children can miss a drop.
-    auto reads = keeper.tryGet(parents);
-    for (size_t i = 0; i < parents.size(); ++i)
-    {
-        const auto & parent = parents[i];
-        const auto & read = reads[i];
-        if (read.error == Error::ZNONODE)
-        {
-            /// A concurrent creator must make us re-read its data and markers.
-            persistent(ops, parent);
-            continue;
-        }
-        if (read.error != Error::ZOK)
-            throw Coordination::Exception::fromPath(read.error, parent);
-        if (!read.data.empty() || read.stat.ephemeralOwner)
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "SharedMergeTree ancestor {} has data or is ephemeral", parent);
-        ops.emplace_back(checkIdentity(parent, read.stat.czxid, read.stat.version));
-        for (const auto * reserved : {"format", "replicas", "dropped", "max_log_ptr"})
-            ops.emplace_back(makeCheckRequest(joinZooKeeperPath(parent, reserved), -1, true));
-    }
-}
-
-void checkCreateResult(Error code, const Requests & ops, const Responses & responses)
-{
-    if (code == Error::ZNODEEXISTS)
-    {
-        const auto & op = ops.at(zkutil::getFailedOpIndex(code, responses));
-        if (const auto * check = dynamic_cast<const Coordination::CheckRequest *>(op.get()); check && check->not_exists)
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Reserved table or database marker {} exists", check->path);
-    }
-    zkutil::KeeperMultiException::check(code, ops, responses);
 }
 
 /// Only Keeper knows the name of an ephemeral sequential node until we
@@ -423,6 +353,11 @@ String SharedMergeTreeKeeper::markerPath() const
     return joinZooKeeperPath(tablePath(), "table-" + marker.incarnation);
 }
 
+String SharedMergeTreeKeeper::recoveringPath() const
+{
+    return joinZooKeeperPath(tablePath(), "recovering-" + marker.incarnation);
+}
+
 String SharedMergeTreeKeeper::metadataPath() const
 {
     return joinZooKeeperPath(tablePath(), "metadata");
@@ -668,7 +603,11 @@ bool SharedMergeTreeKeeper::resolveCreate(zkutil::ZooKeeper & keeper, Creation &
 
 void SharedMergeTreeKeeper::createTable(zkutil::ZooKeeper & keeper, const LogEntry & create, Creation & creation) const
 {
-    auto ops = prepareCreate(keeper, create, creation);
+    sendCreation(keeper, prepareCreate(keeper, create, creation), creation);
+}
+
+void SharedMergeTreeKeeper::sendCreation(zkutil::ZooKeeper & keeper, const Requests & ops, Creation & creation)
+{
     Responses responses;
     auto code = tryWrite(keeper, ops, responses);
     if (code == Error::ZOK)
@@ -683,7 +622,7 @@ void SharedMergeTreeKeeper::createTable(zkutil::ZooKeeper & keeper, const LogEnt
     checkCreateResult(code, ops, responses);
 }
 
-Requests SharedMergeTreeKeeper::prepareCreate(zkutil::ZooKeeper & keeper, const LogEntry & create, Creation & creation) const
+Requests SharedMergeTreeKeeper::preparePath(zkutil::ZooKeeper & keeper, const Creation & creation) const
 {
     checkCreation(creation);
     if (creation.state != Creation::State::Reserved)
@@ -693,24 +632,17 @@ Requests SharedMergeTreeKeeper::prepareCreate(zkutil::ZooKeeper & keeper, const 
     const auto id_path = marker.root + "/id";
     if (parseRecord<RootID>(keeper.get(id_path, &root_stat)).root_id != marker.root_id)
         throw Exception(ErrorCodes::METADATA_MISMATCH, "Wrong SharedMergeTree root id for {}", tablePath());
+    Requests ops{checkIdentity(id_path, root_stat.czxid, root_stat.version), makeRemoveRequest(creation.fence, -1)};
+    prepareTablePath(keeper, ops, tablePath());
+    return ops;
+}
+
+Requests SharedMergeTreeKeeper::prepareCreate(zkutil::ZooKeeper & keeper, const LogEntry & create, Creation & creation) const
+{
     if (create.type != "create" || create.metadata_version != 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected a create entry at metadata version zero");
     auto data = serializeRecord(create);
-    Requests ops{checkIdentity(id_path, root_stat.czxid, root_stat.version), makeRemoveRequest(creation.fence, -1)};
-    prepareAncestors(keeper, ops, tablePath());
-    Coordination::Stat stat;
-    if (keeper.exists(tablePath(), &stat))
-    {
-        if (stat.ephemeralOwner || stat.dataLength != 0)
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an empty persistent node at {}", tablePath());
-        if (stat.numChildren)
-            throw Coordination::Exception::fromPath(Error::ZNODEEXISTS, tablePath());
-        ops.emplace_back(makeCheckRequest(tablePath(), -1, false, Coordination::Stat{
-            .czxid = stat.czxid, .mzxid = -1, .ctime = -1, .mtime = -1, .version = stat.version, .cversion = stat.cversion,
-            .aversion = -1, .ephemeralOwner = 0, .dataLength = 0, .numChildren = 0, .pzxid = -1}));
-    }
-    else
-        persistent(ops, tablePath());
+    auto ops = preparePath(keeper, creation);
     persistent(ops, markerPath(), serializeRecord(marker));
     Format format;
     Recovery recovery;

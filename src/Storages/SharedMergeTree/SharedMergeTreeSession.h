@@ -128,6 +128,9 @@ public:
         /// The epoch goes on in a new session, so the parts are still the right ones. Returns why this is not possible, if Keeper
         /// does not have everything that it has confirmed before.
         std::function<std::optional<String>(const JoinedPtr &)> resume;
+        /// After `activate` or `resume`, as soon as `tryGetJoined` returns the new session. For tasks that have found none and sleep until
+        /// there is one. If they were started any earlier, they could find none again, and nobody would start them after that.
+        std::function<void()> wake;
         /// See the setting `shared_merge_tree_max_log_entries`.
         std::function<UInt64()> get_max_log_entries;
         /// Before a join with a new epoch. Returns which entries of the log are missing although this process knows them.
@@ -327,8 +330,16 @@ private:
     std::optional<String> findLostWrites(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table) const;
     std::optional<Obstacle> findRecoveryProblem(
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, bool * is_replaced = nullptr) const;
-    /// Whether nobody has begun to recover the table in another Keeper. Sets a watch for that.
-    bool isRecoveryGood(const Joined & current);
+    /// Whether somebody has begun to recover the table in another Keeper. If not, the task runs when somebody does.
+    bool watchReplaced(const Joined & current);
+    enum class Look
+    {
+        Good,
+        Closed,
+        HasRecoveryProblem,
+    };
+    /// One request, and no watch: `join` and `reconnect` have set these.
+    Look look(const Joined & current) const;
     /// Whether `active` of the epoch `held` belongs to this session. Then others see that the process is there, and nothing has to be
     /// written for that.
     bool isActiveInSession(zkutil::ZooKeeper & keeper) const;

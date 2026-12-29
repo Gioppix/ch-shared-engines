@@ -236,6 +236,11 @@ public:
     bool isRemote() const override { return getTargetTable()->isRemote(); }
     bool readRequiresAnalyzedQuery() const override { return getTargetTable()->readRequiresAnalyzedQuery(); }
     bool isSharedStorage() const override { return getTargetTable()->isSharedStorage(); }
+    /// `TRUNCATE` and `ALTER` change the target.
+    void waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped) override
+    {
+        getTargetTable()->waitForDurability(timeout_ms, check_stopped);
+    }
     bool supportsReplication() const override
     {
         auto target = tryGetTargetTable();

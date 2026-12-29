@@ -80,6 +80,7 @@ namespace DB
     ONCE(smt_commit_write_zk_fail_after_op) \
     ONCE(smt_commit_write_zk_fail_before_op) \
     ONCE(smt_restore_attach_retry) \
+    REGULAR(ddl_worker_short_wait_for_durability) \
     PAUSEABLE_ONCE(smt_commit_tweaks_gate_open) \
     PAUSEABLE_ONCE(smt_commit_tweaks_gate_close) \
     PAUSEABLE_ONCE(smt_get_status_pause_before_keeper_read) \
@@ -108,6 +109,8 @@ namespace DB
     REGULAR(smt_log_limit_for_small_files_is_three) \
     REGULAR(smt_insert_memory_limit_after_commit) \
     PAUSEABLE(smt_session_pause) \
+    PAUSEABLE(smt_session_pause_before_joined) \
+    REGULAR(smt_updater_fail_at_request) \
     PAUSEABLE(smt_updater_pause) \
     PAUSEABLE(smt_updater_task_pause) \
     PAUSEABLE(smt_recovery_task_pause) \
@@ -116,6 +119,7 @@ namespace DB
     REGULAR(smt_load_parts_out_of_memory) \
     REGULAR(smt_drop_table_throw_before_end) \
     REGULAR(smt_recovery_throw_before_position) \
+    REGULAR(smt_recovery_client_repeats_write) \
     REGULAR(smt_recovery_write_base_always) \
     PAUSEABLE(smt_insert_pause_before_commit) \
     PAUSEABLE_ONCE(smt_insert_pause_before_send) \
@@ -147,6 +151,7 @@ namespace DB
     REGULAR(smt_dropped_table_throw_after_chain) \
     REGULAR(smt_dropped_table_throw_after_marker) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
+    REGULAR(smt_cleaner_many_entries_is_ten) \
     ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \

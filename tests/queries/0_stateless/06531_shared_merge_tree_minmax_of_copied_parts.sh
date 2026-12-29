@@ -19,8 +19,10 @@ function show()
 {
     for i in 1 2; do
         table="${storage}_d$i"
-        # The second query compares the ranges with what the parts really have, the third one finds the rows of the last block by its range.
+        # `mergeTreeIndex` has the part of another replica only when it is open. A query that reads the data waits for that.
+        # The third query compares the ranges with what the parts really have, the last one finds the rows of the last block by its range.
         sql "
+            SELECT * FROM $table FORMAT Null;
             SELECT DISTINCT 'd$i', part_name, minmax__block_number, minmax__block_offset
                 FROM mergeTreeIndex(currentDatabase(), '$table', with_minmax = 1) ORDER BY part_name;
             SELECT 'wrong', part, number, numbers, offset, offsets FROM

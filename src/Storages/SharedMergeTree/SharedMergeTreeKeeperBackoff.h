@@ -44,7 +44,7 @@ public:
         Request & operator=(const Request &) = delete;
         ~Request();
 
-        /// When nonzero, reschedule the task and ask again then.
+        /// When nonzero, Keeper has refused a request before. Reschedule the task and ask again then.
         UInt64 remainingPauseMs() const { return delay_ms; }
 
         /// Run once. Return true from the callback only for a confirmed write.

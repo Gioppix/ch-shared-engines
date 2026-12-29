@@ -48,6 +48,8 @@ function wait_until_it_waits()
 function show()
 {
     sql "SYSTEM SYNC REPLICA ${table}1"
+    # `system.parts` has the part of another replica only when it is open. A query that reads the data waits for that.
+    sql "SELECT * FROM ${table}1 FORMAT Null"
     sql "SELECT name, rows FROM system.parts WHERE database = currentDatabase() AND table = '${table}1' AND active AND partition = '$1' ORDER BY name"
     sql "SELECT 'merges', count() FROM system.zookeeper WHERE path = '$path/log' AND value LIKE '%type: merge%' AND value LIKE '%remove: $1\\_%'"
 }

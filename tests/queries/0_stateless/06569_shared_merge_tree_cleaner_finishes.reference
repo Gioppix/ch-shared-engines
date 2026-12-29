@@ -1,0 +1,15 @@
+-- a round loses its lease
+1
+1
+1
+0
+-- a round loses its session, and the next ones have none
+1
+1
+1
+0
+-- a replica joins and cannot read the newest entry, and the one that uses its parts is lost
+1
+0
+1	1
+1	2

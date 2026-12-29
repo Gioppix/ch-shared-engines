@@ -14,6 +14,7 @@
 #include <Storages/StorageMaterializedView.h>
 #include <Common/FailPoint.h>
 #include <Common/OpenTelemetryTraceContext.h>
+#include <Common/Stopwatch.h>
 #include <Common/saturatedDuration.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperPathUtils.h>
@@ -249,9 +250,9 @@ void DatabaseReplicatedDDLWorker::waitForForegroundTasks()
 {
     std::unique_lock lock{mutex};
     chassert(stop_flag || initial_queries_stopped);
-    if (foreground_tasks)
-        LOG_TRACE(log, "Waiting for {} admitted initial queries", foreground_tasks);
-    foreground_tasks_finished.wait(lock, [&] { return foreground_tasks == 0; });
+    if (!foreground_entries.empty())
+        LOG_TRACE(log, "Waiting for {} admitted initial queries", foreground_entries.size());
+    foreground_tasks_finished.wait(lock, [&] { return foreground_entries.empty(); });
 }
 
 void DatabaseReplicatedDDLWorker::initializeReplication()
@@ -608,14 +609,13 @@ String DatabaseReplicatedDDLWorker::tryEnqueueAndExecuteEntry(DDLLogEntry & entr
 
         /// The predicate above has checked `stop_flag` and `initial_queries_stopped` under `mutex`,
         /// so `waitForForegroundTasks` will wait for this query.
-        ++foreground_tasks;
+        foreground_entries.emplace(entry_name);
     }
 
     SCOPE_EXIT({
         std::lock_guard lock{mutex};
-        --foreground_tasks;
-        if (foreground_tasks == 0)
-            foreground_tasks_finished.notify_all();
+        foreground_entries.erase(entry_name);
+        foreground_tasks_finished.notify_all();
     });
 
     FailPointInjection::pauseFailPoint(FailPoints::database_replicated_pause_before_initial_query_execution);
@@ -808,10 +808,30 @@ DDLTaskPtr DatabaseReplicatedDDLWorker::initAndCheckTask(const String & entry_na
         }
     }
 
-    if (!zookeeper->exists(zkutil::joinZooKeeperPath(entry_path, "committed")))
+    String committed_by;
+    if (!zookeeper->tryGet(zkutil::joinZooKeeperPath(entry_path, "committed"), committed_by))
     {
         out_reason = fmt::format("Entry {} hasn't been committed", entry_name);
         return {};
+    }
+
+    /// Some engines commit the initial query before they report it, see `ZooKeeperMetadataTransaction::moveOpsBeforeReportTo`. If it has
+    /// failed in between, for example because it was killed or because the server was restarted, this thread has to finish the entry.
+    if (!dry_run && committed_by == task->host_id_str && !zookeeper->exists(task->getFinishedNodePath()))
+    {
+        LOG_TRACE(log, "Waiting for the initial query to report the entry {}", entry_name);
+        Stopwatch watch;
+        {
+            std::unique_lock lock{mutex};
+            /// Not for the other ones: an `ALTER` that was reported long ago can still wait for its mutation.
+            while (foreground_entries.contains(entry_name) && !stop_flag)
+                foreground_tasks_finished.wait_for(lock, std::chrono::seconds(1));
+        }
+        if (stop_flag)
+            throw Exception(ErrorCodes::UNFINISHED, "Replication was stopped");
+        task->is_committed_by_this_host = true;
+        task->waited_for_initial_query_ms = watch.elapsedMilliseconds();
+        task->is_initial_query = task->is_initial_query && zookeeper->exists(task->getFinishedNodePath());
     }
 
     if (task->is_initial_query)

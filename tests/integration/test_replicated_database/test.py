@@ -2768,3 +2768,54 @@ def test_attach_mv_replays_on_replica_without_source(started_cluster):
     for node in [main_node, dummy_node]:
         node.query("DROP DATABASE attach_mv_db SYNC")
     main_node.query("DROP DATABASE attach_mv_src SYNC")
+
+
+def test_truncate_is_executed_once(started_cluster):
+    # A replica that executes the entry late must not remove the rows that were inserted since.
+    db = "truncate_once"
+    nodes = [main_node, dummy_node]
+    for i, node in enumerate(nodes):
+        node.query(f"CREATE DATABASE {db} ENGINE = Replicated('/test/{db}', 'shard1', 'replica{i + 1}')")
+    main_node.query(f"CREATE TABLE {db}.source (n Int32) ENGINE = MergeTree ORDER BY n")
+    main_node.query(f"CREATE TABLE {db}.t (n Int32) ENGINE = ReplicatedMergeTree ORDER BY n")
+    main_node.query(
+        f"CREATE MATERIALIZED VIEW {db}.view ENGINE = ReplicatedMergeTree ORDER BY n AS SELECT n FROM {db}.source"
+    )
+    dummy_node.query(f"SYSTEM SYNC DATABASE REPLICA {db}", timeout=60)
+
+    def truncate(table):
+        main_node.query(f"INSERT INTO {db}.{table} VALUES (1)")
+        main_node.query(
+            f"TRUNCATE TABLE {db}.{table}",
+            settings={"distributed_ddl_task_timeout": 0, "distributed_ddl_output_mode": "none"},
+        )
+        main_node.query(f"SYSTEM SYNC DATABASE REPLICA {db}", timeout=60)
+        main_node.query(f"INSERT INTO {db}.{table} VALUES (2)")
+
+    def check(table):
+        dummy_node.query(f"SYSTEM SYNC DATABASE REPLICA {db}", timeout=60)
+        for node in nodes:
+            assert_eq_with_retry(node, f"SELECT n FROM {db}.{table}", "2")
+
+    # The other replica has no table for a moment.
+    dummy_node.query("SYSTEM ENABLE FAILPOINT restart_replica_fail_after_detach")
+    restart = threading.Thread(target=dummy_node.query, args=(f"SYSTEM RESTART REPLICA {db}.t",))
+    restart.start()
+    try:
+        assert_eq_with_retry(
+            dummy_node, f"SELECT count() FROM system.tables WHERE database = '{db}' AND name = 't'", "0", sleep_time=0.1, retry_count=50
+        )
+        truncate("t")
+    finally:
+        dummy_node.query("SYSTEM DISABLE FAILPOINT restart_replica_fail_after_detach")
+        restart.join()
+    check("t")
+
+    # The table of the view is replicated, although the view is not.
+    dummy_node.query(f"DETACH DATABASE {db}")
+    truncate("view")
+    dummy_node.query(f"ATTACH DATABASE {db}")
+    check("view")
+
+    for node in nodes:
+        node.query(f"DROP DATABASE {db} SYNC")

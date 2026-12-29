@@ -122,6 +122,21 @@ struct Recovery
     Extensions extensions;
 };
 
+/// `T/recovering-<incarnation>`, or `T/abandoning-<incarnation>` after the attempt was given up: the path is reserved for a table that is being
+/// recovered from the object storage.
+struct Recovering
+{
+    /// The table that is lost.
+    String source;
+    /// The new table.
+    String incarnation;
+    String root;
+    String root_id;
+    /// The same as in the lost table.
+    UInt64 shards = 0;
+    Extensions extensions;
+};
+
 /// `T/replaced`: somebody has recovered this generation of the table in another Keeper.
 struct Replaced
 {
