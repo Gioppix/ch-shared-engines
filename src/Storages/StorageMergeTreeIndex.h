@@ -23,7 +23,8 @@ public:
         const StorageMetadataPtr & source_metadata_snapshot_,
         const ColumnsDescription & columns,
         bool with_marks_,
-        bool with_minmax_);
+        bool with_minmax_,
+        ContextPtr context);
 
     void readImpl(
         QueryPlan & query_plan,
