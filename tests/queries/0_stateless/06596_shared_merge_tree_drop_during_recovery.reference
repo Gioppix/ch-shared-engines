@@ -1,0 +1,10 @@
+-- a restore with a wrong definition leaves the recovery unfinished
+(METADATA_MISMATCH)
+1
+-- the table in the Replicated database has not read its parts
+(TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT)
+1
+-- the other one goes
+0
+-- and the recovery goes on
+1000
