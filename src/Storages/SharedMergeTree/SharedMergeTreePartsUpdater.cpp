@@ -212,8 +212,11 @@ void SharedMergeTreePartsUpdater::stop()
     resolving_task->deactivate();
     opening_task->deactivate();
     opening_pool.wait();
-    /// It gets new parts from the pool, and tells this class when they are loaded.
-    storage.new_parts_loader->stop();
+    {
+        /// The loading of parts goes on without the table.
+        std::lock_guard lock(loading_listener->mutex);
+        loading_listener->is_stopped = true;
+    }
     showing_task->deactivate();
     try
     {
@@ -1303,8 +1306,11 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
     if (is_added && should_schedule_loading)
     {
         /// A pointer that keeps the part would look like a use of it.
-        storage.new_parts_loader->schedule(opened, [this, weak_part = std::weak_ptr(part)]
+        storage.new_parts_loader->schedule(opened, [this, listener = loading_listener, weak_part = std::weak_ptr(part)]
         {
+            std::lock_guard lock(listener->mutex);
+            if (listener->is_stopped)
+                return;
             if (const auto loaded_part = weak_part.lock())
                 onLoaded(loaded_part);
         });

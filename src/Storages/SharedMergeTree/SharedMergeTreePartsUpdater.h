@@ -440,6 +440,14 @@ private:
     std::atomic<UInt64> unopened_generation = 0;
     /// Without the parts of delayed inserts.
     std::atomic<size_t> unopened_count = 0;
+    /// The end of the loading is reported by jobs that can outlive the table.
+    struct LoadingListener
+    {
+        /// Held while one of them uses this class. Taken before the lock of the parts.
+        std::mutex mutex;
+        bool is_stopped = false;
+    };
+    const std::shared_ptr<LoadingListener> loading_listener = std::make_shared<LoadingListener>();
     /// In the order of the log. Changes under the lock of the parts and `opening_mutex`.
     ListWithMemoryTracking<DelayedInsert> delayed_inserts;
     std::atomic<size_t> delayed_parts_count = 0;
