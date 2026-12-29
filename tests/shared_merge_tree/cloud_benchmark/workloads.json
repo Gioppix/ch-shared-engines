@@ -16,7 +16,7 @@
     "lost": "The lower end of the interval is above 1.00, or our engine does not support the class, or a query of the class fails on our side only.",
     "undecided": "Everything else.",
     "second_series": "If a class is undecided after the first series, one second series may be run, with all classes and the same number of sessions. A class that is lost in the first series stays lost. After the second series a class is also lost if the lower end of the interval over the sessions of both series is above 1.00. A class is met if the second series alone meets it and the point estimate over the sessions of both series is at most 1.00. Otherwise it is not shown. There is no third series. All series are reported.",
-    "claim": "\"At least as fast as Cloud\" needs every class to be met. The sentence with the claim names the classes that were not compared, both ratios of the control queries (all cores and one core), and both versions. It says that our servers had a CPU quota on larger machines, with more network and disk than machines of the size of the rig. If lookup_hot is met, but not in the round with our servers on as many cores, it says that, too. If a class was lost or not shown, the claim is made only for the others, and the sentence names that class.",
+    "claim": "\"At least as fast as Cloud\" needs every class to be met. The sentence with the claim names the classes that were not compared, both ratios of the control queries (all cores and one core), and both versions. It says that our servers had a CPU quota on larger machines, whose network and disk were limited to those of machines of the size of the rig. If lookup_hot is met, but not in the round with our servers on as many cores, it says that, too. If a class was lost or not shown, the claim is made only for the others, and the sentence names that class.",
     "single_item": "The ratio of an item is the geometric mean over the sessions.",
     "single_item_at_most": 1.25,
     "single_item_above": "Lost, unless it is listed, explained and accepted by the project lead. Every item with a ratio above 1 is listed.",
@@ -46,17 +46,31 @@
       "replicas": 2,
       "cpus": 4,
       "memory_gib": 16,
-      "ours": "2 x m7gd.4xlarge limited to 4 CPUs and 16 GiB, Keeper 3 x m7g.medium, client c7g.xlarge",
+      "ours": "2 x m7gd.4xlarge with the limits of m7gd.xlarge, Keeper 3 x m7g.medium, client c7g.xlarge",
+      "limits": {
+        "network_baseline_gbps": 1.876,
+        "network_burst_gbps": 12.5,
+        "network_burst_seconds": 300,
+        "disk_reads_per_second": 67083,
+        "disk_writes_per_second": 33542
+      },
       "cloud": "2 replicas of 16 GiB"
     },
     "full": {
       "replicas": 3,
       "cpus": 7,
       "memory_gib": 28,
-      "ours": "3 x m7gd.4xlarge limited to 7 CPUs and 28 GiB, Keeper 3 x m7g.large, client c7g.2xlarge",
+      "ours": "3 x m7gd.4xlarge with 7 CPUs, 28 GiB and the other limits of m7gd.2xlarge, Keeper 3 x m7g.large, client c7g.2xlarge",
+      "limits": {
+        "network_baseline_gbps": 3.75,
+        "network_burst_gbps": 15,
+        "network_burst_seconds": 300,
+        "disk_reads_per_second": 134167,
+        "disk_writes_per_second": 67084
+      },
       "cloud": "3 replicas of 28 GiB"
     },
-    "cpu_limit": "A quota of CPU time for each of our servers (cpu.max of its cgroup, with the default period of 100 ms) on a machine with more cores. Not a smaller machine and not a set of cores. The README has the reason.",
+    "cpu_limit": "A quota of CPU time for each of our servers (cpu.max of its cgroup, with the default period of 100 ms) on a machine with more cores. Not a smaller machine and not a set of cores. The README has the reason. limits.py sets it, together with the limits for memory, network and disk.",
     "region": "us-east-1, all our machines in one availability zone, S3 through a gateway endpoint"
   },
   "settings": {

@@ -28,22 +28,28 @@ We measured this with our own engine and with `ReplicatedMergeTree` before the d
 
 **The quota makes our own score better.** With 32 clients the median gets 4.4 times better and the 99th percentile 3.4 times worse, and both have the same weight. So the ratio of the whole class gets smaller by about 6 %, if nothing changes with one client. That is more than the 5 % for the noise, so it can decide the class.
 
-**The larger machines also have more network and disk**, by the list of AWS:
+**Network and disk are limited, too.** The larger machines have more of both. So our servers get the values that AWS lists for machines of the size of the rig:
 
-| | `m7gd.xlarge` | `m7gd.2xlarge` | `m7gd.4xlarge` |
+| | `m7gd.xlarge` (small rig) | `m7gd.2xlarge` (full rig) | `m7gd.4xlarge` (what they run on) |
 |---|---:|---:|---:|
-| Used before for | the small rig | the full rig | |
-| Network, baseline, Gbps | 1.876 | 3.75 | 7.5 |
+| Network, baseline, Gbit/s | 1.876 | 3.75 | 7.5 |
+| Network, burst, Gbit/s | 12.5 | 15 | 15 |
 | Local NVMe, random reads per second | 67,083 | 134,167 | 268,333 |
+| Local NVMe, writes per second | 33,542 | 67,084 | 134,167 |
 
-So the small rig has four times as much as before and the full one twice as much, which can matter for cold reads, merges and inserts. We do not limit them to the old values. What Cloud has is not known, so any limit would be arbitrary, and for some minutes the small machines also reach much more than their baseline. For each read, the bytes that came from S3 are stored with the result, so everybody can compare them with these numbers. For merges and inserts they are not.
+`limits.py` sets them, with the memory and the CPU quota. We may lose a class because of a limit, but we do not want to win one because of the machine. The limits are not exactly what EC2 does:
+
+- EC2 gives a machine credits for the network, one account for each direction, and says that a burst lasts "typically from 5 to 60 minutes". `limits.py` keeps the same accounts, with 5 minutes, the least. It looks at them twice a second. We tested it with small values: 3 seconds at the burst value, then the baseline, in both directions.
+- The network limit is for the whole machine, as on EC2. The packets per second and the number of connections are not limited.
+- For the disk, only the operations per second are limited, because AWS lists no bytes per second. Reads from the page cache in memory are not limited, as on every machine.
+- What Cloud has is not known. These are the limits of our rig, and no statement about Cloud.
 
 **That Cloud has a quota is a guess from outside.** The times of its queries with many clients had the shape of a quota in the rehearsal. We do not know how it limits the CPU. So this is what keeps everybody able to judge the choice:
 
 - The `control` queries still decide how much CPU our servers get, and their ratio on all cores and on one core is a part of the claim.
 - The queries per second of `lookup_hot` are reported next to its percentiles.
 - One round of `lookup_hot` runs with our servers on as many cores as the quota has CPUs. It is reported and does not count. But if the class is met and this round is not, the sentence with the claim says so.
-- The claim also says that our servers had larger machines with a quota, and each result stores the limit that our servers had.
+- The claim also says that our servers had larger machines with limits, and each result stores the CPU limit that our servers had.
 
 This was decided before any measurement of Cloud with version 3 of `workloads.json`.
 
@@ -98,6 +104,7 @@ Reads with empty caches matter most when the storage is separate, so they are le
 | `run.py` | runs the classes on both sides and writes every single result, can be interrupted and goes on where it was |
 | `report.py` | the decision by the rules of `workloads.json` |
 | `servers.py` | the configuration of our servers and Keepers, that is all that differs from the defaults |
+| `limits.py` | runs on each of our servers during the session: the limits for CPU, memory, network and disk |
 | `service.py` | opens the Cloud service for one client and a limited time, and closes it. After a restart of the machine that runs it, call `service.py close` |
 | `connection.py` | HTTP(S) to both sides, only the standard library |
 
