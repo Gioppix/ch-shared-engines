@@ -92,7 +92,10 @@ protected:
 
     std::optional<CopiedInsert> copy(const UncertainInsert & insert) const
     {
-        return copyUncertainInsert(lost, insert, recovered, copy_uid, getLogger("SharedMergeTreeUncertainInserts"));
+        auto manifest = readUncertainInsert(lost, insert, getLogger("SharedMergeTreeUncertainInserts"));
+        if (!manifest)
+            return {};
+        return copyUncertainInsert(lost, insert, std::move(*manifest), recovered, copy_uid);
     }
 
     static String read(const String & path)
@@ -215,9 +218,11 @@ TEST_F(SharedMergeTreeUncertainInserts, SeveralObjects)
     EXPECT_TRUE(is_left_out(put(uid, {files[0], files[1], makeManifest(a + "-i1", files)}))) << "of another insert";
     EXPECT_FALSE(is_left_out(put(uid, {files[0], files[1], manifest})));
 
+    EXPECT_FALSE(isBeingDeleted(lost, insert));
     /// It was there when the table was listed.
     std::filesystem::remove(lost.getPath(uid, 0));
-    EXPECT_TRUE(is_left_out(insert));
+    EXPECT_ANY_THROW(copy(insert));
+    EXPECT_TRUE(isBeingDeleted(lost, insert));
 }
 
 /// Such an error does not mean that the insert was discarded.
