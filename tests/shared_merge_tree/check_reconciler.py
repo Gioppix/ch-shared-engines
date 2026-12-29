@@ -704,6 +704,7 @@ class AuditTest(unittest.TestCase):
         creation_ids=None,
         gone=(),
         meanwhile=None,
+        rewritten_objects=(),
         repeat=None,
         pause=lambda: None,
     ):
@@ -770,7 +771,10 @@ class AuditTest(unittest.TestCase):
                 before = set(self.nodes)
                 meanwhile()
                 gone.update(before - self.nodes.keys())
-            return {k: (len(v), modified, "etag") for k, v in self.objects.items()}, uploads
+            later = modified + timedelta(seconds=30 * (bucket.inventory.call_count - 1))
+            return {
+                k: (len(v), later if k in rewritten_objects else modified, "etag") for k, v in self.objects.items()
+            }, uploads
 
         client = Mock()
         client.get.side_effect = get
@@ -853,6 +857,35 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.notes.getvalue(), f"audit starts again: node disappeared {first}\n")
         # Only the last reading is printed.
         self.assertEqual(self.output.getvalue(), "tables=1 parts=2 refs=0 objects=3 uploads=0 errors=0\n")
+
+    def test_sign_of_life_during_the_audit(self):
+        """A server writes this object again and again. Any other change of it, and the same change of another object, still counts."""
+        alive = f"recovery_cross/{EPOCH}/alive"
+        unknown = f"recovery_cross/{'9' * 32}/alive"
+        with patch.dict(self.objects, {alive: b""}):
+            self.assertEqual(self.audit(rewritten_objects=[alive]), (0, ""))
+            self.assertEqual(self.audit(rewritten_objects=[alive], repeat=60), (0, ""))
+            self.sleep.assert_not_called()
+            for path in (BLOB, unknown):
+                with (
+                    self.subTest(path=path),
+                    patch.dict(self.objects, {path: self.objects.get(path, b"")}),
+                    self.assertRaisesRegex(ValueError, "object inventory changed"),
+                ):
+                    self.audit(rewritten_objects=[alive, path])
+            for change in (
+                lambda: self.objects.pop(alive),
+                lambda: self.objects.update({alive: b"x"}),
+                lambda: self.objects.update({unknown: b""}),
+            ):
+                with (
+                    self.subTest(change=change),
+                    patch.dict(self.objects),
+                    self.assertRaisesRegex(ValueError, "object inventory changed"),
+                ):
+                    self.audit(rewritten_objects=[alive], meanwhile=change)
+        with self.assertRaisesRegex(ValueError, "object inventory changed"):
+            self.audit(meanwhile=lambda: self.objects.update({alive: b""}))
 
     def test_findings_before_the_audit_starts_again(self):
         """A finding about a table that has changed can be false. About another one it is true and must not get lost."""
