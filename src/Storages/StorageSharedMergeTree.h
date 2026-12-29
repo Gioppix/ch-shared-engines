@@ -9,6 +9,7 @@
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeHints.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
@@ -86,7 +87,8 @@ public:
     void drop() override;
 
     /// `SYSTEM RESTORE REPLICA`: joins again after the name of this replica was removed.
-    void restoreReplica();
+    /// If Keeper has lost the table, recovers it from the object storage first. `is_forced`: also if it seems to be in use under another Keeper.
+    void restoreReplica(bool is_forced, const ZooKeeperRetriesInfo & retries_info);
 
     void checkTableCanBeRenamed(const StorageID & new_name) const override;
     void rename(const String & new_path_to_table_data, const StorageID & new_table_id) override;
@@ -372,6 +374,12 @@ private:
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
+    /// Other Keepers can see from now on that the tables of this root are in use.
+    void showSignOfLife() const;
+    /// Where the tables of this root have their data.
+    SharedMergeTreeDroppedTablesCleaner::Location getLocation() const;
+    /// The objects of all tables below this root in Keeper.
+    SharedMergeTreeRecoveryObjects getRootObjects(const String & root_id) const;
     /// The present one, for `SharedMergeTree::TableState::definition`.
     String getDefinitionWithoutSecrets() const;
     /// One object for each table with recovery that has ever had this path in Keeper, and maybe for others.

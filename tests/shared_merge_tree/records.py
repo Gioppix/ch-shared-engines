@@ -180,9 +180,6 @@ class Part:
         if kind == "u":
             require(p.patch, f"update without patch name {self.name}")
             require(p.first == p.last and p.level == 0 and p.mutation, f"invalid patch part {self.name}")
-        if kind == "c":
-            # Only recovery can clone a patch. This audit requires recovery to be off.
-            require(not p.patch, f"cloned patch {self.name}")
         require(self.count or kind in "mc", f"no own blobs for {self.uid}")
         require(self.count or not self.size, "positive bytes without any blobs")
         for dep, (incarnation, count, _) in self.deps.items():
@@ -196,6 +193,8 @@ class Part:
         # A detached clone can keep its old range and version even in retirement.
         if self.uid[33] == "c":
             p = self.info
+            # Only a recovery clones live patches.
+            require(not p.patch, f"cloned patch {self.name}")
             require(p.first == p.last and not p.mutation, f"invalid live clone {self.name}")
 
     @property
@@ -418,6 +417,19 @@ def read_segment(data):
     return parts
 
 
+def read_predecessors(data):
+    """The object `predecessors` of a recovered table: its lost incarnations, the oldest first, with their roots and numbers of shards."""
+    end = b"end\n"
+    require(data.endswith(b"\n" + end), "predecessors that were cut")
+    rows = record(lines(data[: -len(end)]), {}, repeated={"predecessor": 3})["predecessor"]
+    require(rows and len({incarnation for incarnation, _, _ in rows}) == len(rows), "no or repeated predecessors")
+    for incarnation, root_id, shards in rows:
+        match(HEX, incarnation)
+        match(HEX, root_id)
+        require(1 <= number(shards) <= 256, "invalid shard count")
+    return rows
+
+
 def read_insert_tokens(data):
     """The file `insert_tokens.txt` of an inserted part."""
     tokens = [token for (token,) in record(lines(data), {}, repeated={"token": 1})["token"]]
@@ -565,7 +577,8 @@ def check_ranges(kind, additions, removals, voids):
     return set()
 
 
-def read_log(data, sequence):
+def read_log(data, sequence, is_recovered=False):
+    """An entry of the log. A recovered table can remove clones that no `ATTACH` could have made."""
     common = {"type": 1, "epoch": 1, "id": 1, "resolved": 4, "replica": 1, "created": 1}
     fields = record(
         lines(data),
@@ -605,6 +618,7 @@ def read_log(data, sequence):
     kinds = {"insert": "i", "update": "u", "merge": "m", "mutate": "m"}
     for part in fields["add"] + fields["detach"]:
         require(part.uid[33] == kinds.get(kind, "c"), f"unexpected uid kind in {kind}")
+        require(part.uid[33] != "c" or not part.info.patch, f"cloned patch in {kind}")
         require(part.uid[:32] == fields["epoch"], f"wrong epoch for {part.uid} in {kind}")
     if "mutation" in fields:
         match(r"[0-9]{10}", fields["mutation"][0])
@@ -650,8 +664,9 @@ def read_log(data, sequence):
     for part in additions:
         part.check_live()
     for part in removals:
-        if part.uid not in from_detached:
+        if part.uid not in from_detached and not is_recovered:
             part.check_live()
+        require(part.uid not in from_detached or not part.info.patch, f"detached patch in {kind}")
     tokens = {token for (token,) in fields["token"]}
     return LogEntry(
         additions,

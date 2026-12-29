@@ -67,6 +67,20 @@ std::optional<StateName> writeRecoveryBase(
     const SharedMergeTreeRecoveryObjects & objects, RecoveryChain && chain, const Recovery & recovery, UInt64 token_window,
     const String & definition);
 
+/// Writes the complete state of a table that begins with it, as a candidate for `start-<generation>`.
+StateName writeFirstState(const SharedMergeTreeRecoveryObjects & objects, FoldedState && folded);
+
+struct FirstState
+{
+    StateName name;
+    /// With all records and without segments.
+    FoldedState folded;
+};
+/// The state that `start-<generation>` names, without the deltas after it. Returns nothing if there is no such object, or if the table is in
+/// use already and a base has replaced this state.
+std::optional<FirstState> readFirstState(
+    const SharedMergeTreeRecoveryObjects & objects, const TableObject & table, UInt64 generation, const std::function<void()> & check_cancelled);
+
 /// Deletes all states, segments and deltas below the newest base. They do not count any more, also if one of them arrives later. Nothing at
 /// the same position is deleted: of two bases there, the one with the smaller id counts, and it can be the later one. `look` is called
 /// before the deletion, and throws if somebody has begun to recover the table. Whoever begins later finds the new base.
