@@ -1154,7 +1154,8 @@ class Audit:
         for pair in expected.keys() | self.refs.keys():
             if expected.get(pair) != self.refs.get(pair):
                 if pair not in expected and self.is_released_later(*pair):
-                    print(f"pending reference {pair} of {self.refs[pair][0]}")
+                    holder = self.refs[pair][0]
+                    print(f"pending reference {pair} of {'the lost table ' if holder in self.lost else ''}{holder}")
                     continue
                 self.errors.append(
                     f"reference mismatch {pair} expected {expected.get(pair)}, found {self.refs.get(pair)}"
