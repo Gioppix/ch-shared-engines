@@ -13,6 +13,3 @@
 -- the name of the replica was removed, so there is only the local table
 1
 1
--- a secondary of a Replicated database does not refuse, and goes on with the next statement
-(TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT)
-0

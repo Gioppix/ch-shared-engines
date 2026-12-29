@@ -171,8 +171,17 @@ def test_replicated_database():
     assert node1.query(members) == "1\n2\n"
     assert node2.query("SELECT k FROM r.t ORDER BY k") == "1\n2\n"
 
+    # The initiator checks the size of the table. node2 cannot read the table, so it does not know the size, but it must not refuse the
+    # entry: its database would stop there.
+    assert "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT" in node1.query_and_get_error("DROP TABLE r.t SETTINGS max_table_size_to_drop = 1")
+    node2.query("SYSTEM ENABLE FAILPOINT smt_join_throw_before_request")
+    node2.query("SYSTEM RESTART REPLICA r.t")
     # Each replica drops its own table, and the last one the data. The statement does not wait for the end of this on node2.
     node1.query("DROP TABLE r.t SYNC")
+    node1.query("CREATE TABLE r.next (k UInt64) ENGINE = MergeTree ORDER BY k")
+    node2.query("SYSTEM SYNC DATABASE REPLICA r")
+    assert node2.query("SHOW TABLES FROM r") == "next\n"
+    node2.query("SYSTEM DISABLE FAILPOINT smt_join_throw_before_request")
     nodes = f"SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = '{uuid}'"
     node1.query_with_retry(nodes, retry_count=60, sleep_time=1, check_callback=lambda result: result == "0\n")
     assert node1.query(nodes) == "0\n"
