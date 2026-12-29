@@ -1078,6 +1078,15 @@ class AuditTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.audit()
 
+    def test_metadata_version_of_part(self):
+        """A part with a version above the one of the table, which is 2 here, would be read as if it had the next `ALTER`s already."""
+        for version, expected in (("2", ""), ("3", "metadata version 3 of /t/parts/p_1_1_1 above the one of the table, 2")):
+            part = PART.replace("metadata version: 0", f"metadata version: {version}")
+            nodes = {path: text.replace(PART, part) for path, text in self.nodes.items() if isinstance(text, str) and PART in text}
+            self.assertEqual(len(nodes), 2)
+            with self.subTest(version=version), patch.dict(self.nodes, nodes):
+                self.assertEqual(self.audit(), (int(bool(expected)), expected))
+
     def test_set_fields(self):
         for path, line in (
             ("/t/format", "feature: future"),
@@ -2935,8 +2944,15 @@ class AuditTest(unittest.TestCase):
         with patch.dict(self.objects):
             for key in (f"recovery/{NEXT}/table", f"recovery/{NEXT}/predecessors", first):
                 self.objects[key.replace(NEXT, other)] = self.objects[key].replace(NEXT.encode(), other.encode())
+            copy = f"00/{other}/{WRITER}/c1/0"
+            self.objects[copy] = self.objects[BLOB]
             self.assertEqual(self.audit_recovered(), (0, ""))
             self.assertIn(f"lost attempt {other}", self.output.getvalue())
+            self.assertIn(f"pending copy of a lost attempt {copy}", self.output.getvalue())
+            # A recovery writes nothing else.
+            insert = copy.replace("/c1/", "/i1/")
+            self.objects[insert] = self.objects[BLOB]
+            self.assertIn(f"orphan {insert}", self.audit_recovered()[1])
         # Without the lost table as its predecessor, it is a table that nobody knows.
         with patch.dict(self.objects):
             for key in (f"recovery/{NEXT}/table", first):
@@ -2965,6 +2981,11 @@ class AuditTest(unittest.TestCase):
                 first: self.objects[first].replace(b"partition: p\t2", b"partition: p\t3").replace(b"token: ", row.encode() + b"token: "),
             }
 
+        # Written after an `ALTER` that was lost.
+        newer = part.replace("metadata version: 0", "metadata version: 9")
+        self.assertNotEqual(newer, part)
+        with patch.dict(self.objects, add(newer)), patch.dict(self.nodes, {f"/t/detached/{uid}": newer}):
+            self.assertEqual(self.audit_recovered(), (0, ""))
         with patch.dict(self.objects, add(part)):
             self.assertEqual(self.audit_recovered(), (0, ""))
             with patch.dict(self.objects):
@@ -3002,6 +3023,8 @@ class AuditTest(unittest.TestCase):
         with patch.dict(self.objects, add(plain)), patch.dict(self.nodes, {f"/t/detached/{uid}": plain}):
             self.assertIn(f"p_3_3_0 is in detached of the first state of {NEXT}, but {INC} did not have it", self.audit_recovered()[1])
 
+        for status in ("closed", "duplicate"):
+            read_part(lines(encode(part.replace("unconfirmed: open", f"unconfirmed: {status}"))))
         for before, after in (
             ("unconfirmed: open", "unconfirmed: perhaps"),
             ("p_3_3_0", "p_3_4_0"),

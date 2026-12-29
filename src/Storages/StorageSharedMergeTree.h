@@ -40,6 +40,7 @@ namespace SharedMergeTree
 struct DataLocation;
 struct Recovering;
 struct TableState;
+struct FoldedState;
 struct UncertainInsert;
 }
 
@@ -425,8 +426,10 @@ private:
     void takeSchemaOfLostTable(const SharedMergeTree::TableState & lost);
     /// See `SharedMergeTreeRestore::Callbacks`.
     VectorWithMemoryTracking<SharedMergeTree::PartRecord> copyUncertainInserts(
-        const SharedMergeTree::TableState & lost, const SharedMergeTree::Recovering & reservation, const String & epoch,
+        SharedMergeTree::FoldedState & folded, const SharedMergeTree::Recovering & reservation, const String & epoch,
         const CheckCancelled & check_cancelled);
+    /// For an insert that an earlier recovery has found.
+    void markIfRepeated(SharedMergeTree::PartRecord & record, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens) const;
     /// Returns nothing if there is nothing to offer, and says why in the log. The name in the record has no block number yet.
     std::optional<SharedMergeTree::PartRecord> copyUncertainInsert(
         const SharedMergeTree::DataLocation & source, const SharedMergeTree::UncertainInsert & insert, const SharedMergeTree::DataLocation & target,

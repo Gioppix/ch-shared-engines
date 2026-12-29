@@ -527,10 +527,12 @@ TEST(SharedMergeTreeRecords, UnconfirmedPart)
     rename(text, "-i0", "-c0");
     rename(text, "/i0/", "/c0/");
     part = parseRecord<PartRecord>(text);
-    part.unconfirmed = {.epoch = "open", .written = 5};
+    part.unconfirmed = {.status = "open", .written = 5};
     text = serializeRecord(part);
     EXPECT_NE(text.find("unconfirmed: open\t5\n"), String::npos);
     EXPECT_EQ(serializeRecord(parseRecord<PartRecord>(text)), text);
+    part.unconfirmed->status = "duplicate";
+    EXPECT_EQ(parseRecord<PartRecord>(serializeRecord(part)).unconfirmed.value().status, "duplicate");
 
     const String dep = String("dep: ") + epoch + "-i7\t01230123012301230123012301230123\t1\t20\n";
     auto check = [&](const String & from, const String & to)

@@ -152,7 +152,7 @@ def test_keeper_is_lost_twice():
 
     def attach(partition):
         name = node1.query(f"SELECT name FROM system.detached_parts WHERE table = 't' AND partition_id = '{partition}'").strip()
-        return f"ALTER TABLE t ATTACH PART '{name}'"
+        return f"ALTER TABLE t ATTACH PART '{name}' SETTINGS allow_attach_unconfirmed_parts = 1"
 
     node1.query(attach(4))
     # The client repeats it only now.

@@ -965,6 +965,7 @@ class Audit:
             if altered > version:
                 self.errors.append(f"altered {altered} of {table} above metadata version {version}")
         ranges = defaultdict(list)
+        part_versions = []
         for kind in ("parts", "detached", "retired"):
             for name in self.k.children(f"{table}/{kind}"):
                 path = f"{table}/{kind}/{name}"
@@ -974,6 +975,9 @@ class Audit:
                 self.register(inc, kind, part)
                 if kind != "retired" and "unconfirmed" in part.metadata:
                     require(kind == "detached" and inc in self.predecessors, f"unconfirmed part {path}")
+                # Nobody reads the version of a retired part, and an insert from before a recovery can have the one of an ALTER that was lost.
+                elif kind != "retired" and part.metadata is not None:
+                    part_versions.append((path, number(part.metadata["metadata version"])))
                 if kind == "detached":
                     require(part.uid[33] == "c", f"invalid detached uid {part.uid}")
                     require(not part.info.patch, f"detached patch {part.uid}")
@@ -981,6 +985,12 @@ class Audit:
                     self.reclaimable[part.uid] = self.k.created[path]
                 if kind == "parts":
                     ranges[part.info.partition].append((part.info.first, part.info.last, name))
+        # Read after the parts, for the same reason.
+        self.k.get(f"{table}/metadata")
+        version = self.k.data_versions[f"{table}/metadata"]
+        for path, part_version in part_versions:
+            if part_version > version:
+                self.errors.append(f"metadata version {part_version} of {path} above the one of the table, {version}")
         voids = defaultdict(list)
         partitions = self.k.children(f"{table}/block_numbers")
         self.jobs(table, partitions)
@@ -1266,8 +1276,11 @@ class Audit:
         first, clones = self.first_states[successor]
 
         def describe(kind, part, deps):
-            own = {"uid", "own blobs", "own bytes", "dep"}
+            own = {"uid", "own blobs", "own bytes", "dep", "unconfirmed"}
             content = sorted((key, repr(value)) for key, value in part.metadata.items() if key not in own)
+            if "unconfirmed" in part.metadata:
+                # The recovery changes the status if the client has repeated the insert since.
+                content.append(("unconfirmed", part.metadata["unconfirmed"][1]))
             return kind, part.name, sorted(deps.items()), content
 
         expected = []
@@ -1754,6 +1767,7 @@ class Audit:
             if inc not in self.tables and self.is_attempt(inc):
                 print(f"lost attempt {inc}")
                 self.attempts.add(inc)
+                self.shards[inc] = number(fields["shards"])
                 continue
             if inc not in self.tables:
                 table = fields["T"]
@@ -1825,6 +1839,10 @@ class Audit:
                         self.errors.append(f"unknown epoch {inc}/{uid[:32]} for {path}")
                         continue
                     if inc in self.shards and shard == self.shard(inc, uid):
+                        if inc in self.attempts and uid[33] == "c":
+                            # It had copied the uncertain inserts. Nothing deletes them yet, either.
+                            print(f"pending copy of a lost attempt {path}")
+                            continue
                         if inc in self.lost:
                             # Those that no part uses any more stay, too. Nothing deletes them yet.
                             self.lost_blobs[inc, uid][index] = size
