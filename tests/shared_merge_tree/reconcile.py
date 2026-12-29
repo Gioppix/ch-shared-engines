@@ -400,6 +400,9 @@ class Audit:
         # What a lost incarnation was at its end, and with what the next one has begun.
         self.final_states = {}
         self.first_states = {}
+        self.older_tokens = defaultdict(list)
+        self.state_epochs = {}
+        self.unused_copies = []
         # Recoveries that were not finished, because another one was faster.
         self.attempts = set()
         # The epochs that have written something in an incarnation, or still can.
@@ -518,6 +521,17 @@ class Audit:
     def is_initial(self, inc, uid):
         """Whether the recovery that has created this incarnation has made this clone. The epoch in its uid has never joined."""
         return inc in self.predecessors and uid[33] == "c" and uid[:32] not in self.authors[inc]
+
+    def is_overtaken(self, inc, uid):
+        """Whether a recovery has made this copy (see is_initial) of an insert, but another one was faster. It closes its epoch before its first copy, and
+        nobody can close another one before the table is there. The state of the table only has the epochs of the faster one. A sweep of the
+        table deletes the copy later."""
+        if uid[:32] in self.state_epochs.get(inc, {uid[:32]}):
+            return False
+        table = self.tables[inc]
+        closed = self.k.observed_creation_id(f"{table}/closed_epochs/{uid[:32]}")
+        published = self.k.observed_creation_id(f"{table}/table-{inc}")
+        return closed is not None and published is not None and closed < published
 
     def register(self, inc, kind, part):
         require(part.uid not in self.parts, f"duplicate uid {part.uid} in {kind}")
@@ -909,8 +923,22 @@ class Audit:
         if self.keeps_rows(table, partitions):
             for partition, owners in blocks.items():
                 kept = [(start, end, 0) for start, end, _ in live[partition]] + voids[partition]
-                if lost := owners.keys() - covered_blocks(owners, kept).keys():
+                lost = owners.keys() - covered_blocks(owners, kept).keys()
+                # Those from before a recovery are looked at later, see check_older_tokens.
+                older = {block for block in lost if owners[block][:32] not in self.epochs[inc]}
+                self.older_tokens[inc].append((table, partition, older))
+                if lost := lost - older:
                     self.errors.append(f"no part or void for token blocks {sorted(lost)} in {table}/{partition}")
+
+    def check_older_tokens(self, inc):
+        """The mutations of the lost incarnation are not known here, so its merges may have left no rows. But what the first state had has to be there."""
+        ranges = defaultdict(list)
+        for kind, part in self.first_states[inc][1].values():
+            if kind == "parts":
+                ranges[part.info.partition].append((part.info.first, part.info.last, 0))
+        for table, partition, blocks in self.older_tokens[inc]:
+            if lost := covered_blocks(blocks, ranges[partition]):
+                self.errors.append(f"no part or void for token blocks {sorted(lost)} in {table}/{partition}")
 
     def read_table(self, inc, table):
         self.check_reserved_children(table, inc)
@@ -1204,6 +1232,7 @@ class Audit:
                     if first in read:
                         state, parts = self.first_states[inc] = read[first]
                         self.check_first_entry(inc, table, first, state)
+                        self.check_older_tokens(inc)
                 else:
                     if first in objects:
                         state = read_state(self.bucket.read(objects[first]))
@@ -1211,12 +1240,19 @@ class Audit:
                     for path in objects.values():
                         self.check_first_state(inc, table, path, state)
             if state:
+                self.state_epochs[inc] = {epoch for epoch, *_ in state["epoch"]}
                 ends = self.check_chain(inc, table, state, parts or {}, deltas)
                 for name in sorted(segments):
                     # The base of a slow server can still come, or never.
                     if self.position_of(name) not in ends:
                         self.errors.append(f"{name} of {inc} is not at an end of the chain")
                     print(f"pending {segments[name]}")
+        for inc, uid, path, timestamp in self.unused_copies:
+            self.errors.about = inc
+            if self.is_overtaken(inc, uid):
+                print(f"pending copy of a slower recovery {path}")
+            else:
+                self.orphan(path, timestamp)
         for inc, successor in sorted(self.lost.items()):
             self.errors.about = inc
             self.compare_with_successor(inc, successor)
@@ -1765,6 +1801,9 @@ class Audit:
                     continue
                 alive = re.fullmatch(ALIVE_KEY, key)
                 if alive and not size and alive[1] in {self.root_id, *self.root_ids.values()}:
+                    if not self.tables:
+                        # One for each root, and nobody deletes it. Without a table, nothing else explains it.
+                        print(f"sign of life {path}")
                     continue
                 indexed = re.fullmatch(INDEX_KEY, key)
                 if indexed and indexed[2] in self.attempts:
@@ -1804,6 +1843,9 @@ class Audit:
                         if uid in self.parts and self.parts[uid][0] == inc and index < self.parts[uid][2].count:
                             present[inc, uid].add(index)
                             sizes[inc, uid] += size
+                            continue
+                        if inc in self.tables and inc not in self.dropped and self.is_initial(inc, uid):
+                            self.unused_copies.append((inc, uid, path, timestamp))
                             continue
             self.orphan(path, timestamp)
         self.errors.about = None

@@ -23,14 +23,15 @@ function run()
 function create()
 {
     echo "$1 $2: $3"
-    run "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$2', '$1') ORDER BY k SETTINGS storage_policy = 's3_cache', $3"
+    run "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$2', '$1') ORDER BY k
+        SETTINGS storage_policy = 's3_cache', index_granularity = 8192, index_granularity_bytes = 10485760, $3"
 }
 
 create r1 recovery "shared_merge_tree_recovery_period_seconds = 1000, shared_merge_tree_orphaned_objects_lifetime = 86399"
 create r1 recovery "shared_merge_tree_recovery_period_seconds = 1000, shared_merge_tree_orphaned_objects_lifetime = 86400"
 echo "-- the table has recovery, also if the statement for another replica does not say so"
 create r2 recovery "shared_merge_tree_orphaned_objects_lifetime = 0"
-create r2 recovery "index_granularity = 8192"
+create r2 recovery "merge_max_block_size = 8192"
 create other other "shared_merge_tree_orphaned_objects_lifetime = 0"
 
 echo "-- ALTER"

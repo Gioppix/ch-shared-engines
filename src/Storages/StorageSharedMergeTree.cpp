@@ -702,7 +702,16 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
         return ReplicatedMergeTreeTableMetadata(*this, metadata_snapshot).toString()
             + metadata_snapshot->getColumns().toString(/*include_comments=*/ true);
     };
-    const auto old_structure = describe_structure();
+    /// The client gets this message too. Nobody reads the log of a server that works again.
+    const auto warn_if_changed = [&, old_structure = describe_structure()]
+    {
+        if (const auto structure = describe_structure(); structure != old_structure)
+            LOG_WARNING(log, "The definition of the table on this server was not the one of the table in Keeper, which counts from now on. If "
+                "Keeper has lost its data, probably an ALTER was lost with it. Then repeat this ALTER. Detached parts that were written after it "
+                "can only be attached then. Before:\n{}\nNow:\n{}", old_structure, structure);
+    };
+    /// A statement that fails can have changed it already, and the next one would not see that.
+    SCOPE_EXIT_SAFE(warn_if_changed());
     auto result = session->restore(check_cancelled);
     while (result.needs_recovery)
     {
@@ -731,12 +740,6 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
             table->incarnation, zookeeper_info.path, DateLUT::serverTimezoneInstance().timeToString(table->created_ms / 1000),
             /// Also the ones that are not opened yet, which is all of them now.
             updater->getSnapshot().parts.size(), updater->getTotals().rows);
-
-    /// The client gets this message too. Nobody reads the log of a server that works again.
-    if (const auto structure = describe_structure(); structure != old_structure)
-        LOG_WARNING(log, "The definition of the table on this server was not the one of the table in Keeper, which counts from now on. If Keeper has "
-            "lost its data, probably an ALTER was lost with it. Then repeat this ALTER. Detached parts that were written after it can only be "
-            "attached then. Before:\n{}\nNow:\n{}", old_structure, structure);
 }
 
 void StorageSharedMergeTree::checkTableCanBeRenamed(const StorageID & new_name) const
@@ -1450,26 +1453,28 @@ std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
     const DataLocation & source, const UncertainInsert & insert, const DataLocation & target, const String & uid,
     const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens)
 {
-    const auto copied = SharedMergeTree::copyUncertainInsert(source, insert, target, uid, log.load());
-    if (!copied)
-        return {};
-
-    const auto directory_name = "unconfirmed_" + uid;
-    const auto directory = std::filesystem::path(relative_data_path) / directory_name;
-    VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> files;
-    for (const auto & blob : copied->manifest.blobs)
-        files.push_back({blob.path, {StoredObject(getObjectPath(blob.key), directory / blob.path, blob.size)}, {}});
-    for (const auto & small_file : copied->manifest.files)
-        files.push_back({small_file.path, {}, small_file.data});
-
-    MutableDataPartPtr part;
-    SCOPE_EXIT_MEMORY_SAFE({
-        part.reset();
-        overlay_disk->removeRecursive(directory);
-    });
-    mountDirectory(*overlay_disk, directory, std::move(files));
+    bool is_opening = false;
     try
     {
+        auto manifest = readUncertainInsert(source, insert, log.load());
+        if (!manifest)
+            return {};
+
+        const auto directory_name = "unconfirmed_" + uid;
+        const auto directory = std::filesystem::path(relative_data_path) / directory_name;
+        VectorWithMemoryTracking<MetadataStorageFromMemory::MountedFile> files;
+        for (const auto & blob : manifest->blobs)
+            files.push_back({blob.path, {StoredObject(getObjectPath(blob.key), directory / blob.path, blob.size)}, {}});
+        for (const auto & small_file : manifest->files)
+            files.push_back({small_file.path, {}, small_file.data});
+        mountDirectory(*overlay_disk, directory, std::move(files));
+        MutableDataPartPtr part;
+        SCOPE_EXIT_MEMORY_SAFE({
+            part.reset();
+            overlay_disk->removeRecursive(directory);
+        });
+
+        is_opening = true;
         const auto volume = std::make_shared<SingleDiskVolume>("volume_" + directory_name, overlay_disk, 0);
         part = getDataPartBuilder("all_0_0_0", volume, directory_name, getReadSettings(), PartDirIntent::OpenExisting)
             .withPartInfo(MergeTreePartInfo("all", 0, 0, 0))
@@ -1496,32 +1501,40 @@ std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
         }
 
         auto record = describeCopiedPart(*part, *overlay_disk);
+        is_opening = false;
+
+        const auto copied = SharedMergeTree::copyUncertainInsert(source, insert, std::move(*manifest), target, uid);
         record.uid = uid;
-        record.own_blobs = copied->own_blobs;
-        record.own_bytes = copied->own_bytes;
+        record.own_blobs = copied.own_blobs;
+        record.own_bytes = copied.own_bytes;
         record.unconfirmed = {.epoch = insert.is_epoch_closed ? "closed" : "open", .written = insert.written};
         if (record.storage == "packed")
         {
-            record.blobs = copied->manifest.blobs;
+            record.blobs = copied.manifest.blobs;
             record.checkOwnKeys(target.incarnation, target.shards);
         }
         else
         {
-            const auto key = target.getPath(uid, copied->own_blobs - 1).substr(target.key_prefix.size());
-            record.manifest = {key, copied->manifest_text.size()};
-            record.metadata_hash = sipHash128String(copied->manifest_text);
-            record.checkManifest(copied->manifest);
-            record.checkOwnKeys(target.incarnation, target.shards, &copied->manifest);
+            const auto key = target.getPath(uid, copied.own_blobs - 1).substr(target.key_prefix.size());
+            record.manifest = {key, copied.manifest_text.size()};
+            record.metadata_hash = sipHash128String(copied.manifest_text);
+            record.checkManifest(copied.manifest);
+            record.checkOwnKeys(target.incarnation, target.shards, &copied.manifest);
         }
         LOG_INFO(log, "The insert {} with {} rows has become the detached part {}", insert.uid, record.rows, uid);
         return record;
     }
     catch (...)
     {
-        /// An error of the server or of the object storage says nothing about the part, and the statement can be repeated.
         const auto code = getCurrentExceptionCode();
         const auto exception = std::current_exception();
-        if (isRetryableException(exception) || isQueryCancellation(exception) || code == ErrorCodes::S3_ERROR
+        if (!isQueryCancellation(exception) && isBeingDeleted(source, insert))
+        {
+            LOG_INFO(log, "Leaving out the insert {}, which has not finished: its objects are being deleted", insert.uid);
+            return {};
+        }
+        /// An error of the server or of the object storage says nothing about the part, and the statement can be repeated.
+        if (!is_opening || isRetryableException(exception) || isQueryCancellation(exception) || code == ErrorCodes::S3_ERROR
             || code == ErrorCodes::AZURE_BLOB_STORAGE_ERROR || code == ErrorCodes::LOGICAL_ERROR)
             throw;
         /// The table can be used without it, and nothing deletes its objects.

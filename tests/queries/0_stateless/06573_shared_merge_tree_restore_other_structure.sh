@@ -12,7 +12,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # attached the table with a wrong statement.
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
-settings="storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000"
+settings="storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000, index_granularity = 8192, index_granularity_bytes = 10485760"
 
 function sql()
 {
@@ -24,11 +24,11 @@ function get_error()
     sql "$1" | grep -oE "\([A-Z_]{4,}\)" | tail -n 1
 }
 
-# In the other Keeper, where the table is not.
+# Keeper does not have the table any more.
 function attach()
 {
     local name=$1 replica=$2 columns=$3 keys=$4
-    sql "ATTACH TABLE $name UUID '$(sql "SELECT generateUUIDv4()")' ($columns) ENGINE = SharedMergeTree('zookeeper2:$path', '$replica') $keys
+    sql "ATTACH TABLE $name UUID '$(sql "SELECT generateUUIDv4()")' ($columns) ENGINE = SharedMergeTree('$path', '$replica') $keys
         SETTINGS $settings"
 }
 
@@ -39,6 +39,7 @@ function show_columns()
 
 sql "CREATE TABLE lost (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '1') PARTITION BY p ORDER BY k SETTINGS $settings"
 sql "INSERT INTO lost VALUES (1, 1), (2, 2)"
+$CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path' 1000"
 
 echo "-- other keys: the partition of an uncertain insert would be wrong"
 for keys in "PARTITION BY k ORDER BY k" "PARTITION BY p ORDER BY (k, p)"; do
@@ -63,11 +64,11 @@ show_columns second
 show_columns third
 
 echo "-- whoever writes a CREATE wants what it says"
-get_error "CREATE TABLE fourth (p UInt8, k UInt64, late UInt8 DEFAULT 1) ENGINE = SharedMergeTree('zookeeper2:$path', '4') PARTITION BY p ORDER BY k
+get_error "CREATE TABLE fourth (p UInt8, k UInt64, late UInt8 DEFAULT 1) ENGINE = SharedMergeTree('$path', '4') PARTITION BY p ORDER BY k
     SETTINGS $settings"
 
 echo "-- the table was dropped, not lost, after this replica had lost its name"
-dropped="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/dropped"
+dropped="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/gone"
 for i in 1 2; do
     sql "CREATE TABLE dropped_$i (k UInt64) ENGINE = SharedMergeTree('$dropped', '$i') ORDER BY k SETTINGS $settings"
 done

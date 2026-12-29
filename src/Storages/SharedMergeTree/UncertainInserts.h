@@ -50,19 +50,27 @@ struct UncertainInsert
 VectorWithMemoryTracking<UncertainInsert> findUncertainInserts(
     const DataLocation & lost, const TableState & state, const std::function<void()> & check_cancelled);
 
+/// Which object of the insert is which file. Returns nothing if the insert was not finished, and says so in the log. Then nobody has got an
+/// answer to it. For an insert with one object, the archive of a packed part, only `blobs` is there.
+std::optional<Manifest> readUncertainInsert(const DataLocation & lost, const UncertainInsert & insert, const LoggerPtr & log);
+
 struct CopiedInsert
 {
-    /// Which object is which file.
+    /// With the keys of the copies.
     Manifest manifest;
-    /// The bytes of the manifest, if the insert has one. An insert with one object, the archive of a packed part, has none.
+    /// The bytes of the manifest, if the insert has one.
     String manifest_text;
     UInt64 own_blobs = 0;
     UInt64 own_bytes = 0;
 };
 
-/// Copies all objects of the insert, because the lost table can have sent a request to delete them that is still on its way. Returns nothing
-/// if the insert was not finished, and says so in the log. Then nobody has got an answer to it.
-std::optional<CopiedInsert> copyUncertainInsert(
-    const DataLocation & lost, const UncertainInsert & insert, const DataLocation & recovered, const String & uid, const LoggerPtr & log);
+/// Copies all objects of the insert, because the lost table can have sent a request to delete them that is still on its way. `manifest` is
+/// the one from `readUncertainInsert`.
+CopiedInsert copyUncertainInsert(
+    const DataLocation & lost, const UncertainInsert & insert, Manifest && manifest, const DataLocation & recovered, const String & uid);
+
+/// Whether objects of the insert have disappeared since it was found. A server of the lost table can have sent the requests to delete a failed
+/// insert before it stopped.
+bool isBeingDeleted(const DataLocation & lost, const UncertainInsert & insert);
 
 }
