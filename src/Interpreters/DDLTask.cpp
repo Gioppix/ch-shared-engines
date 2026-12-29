@@ -926,6 +926,22 @@ void DatabaseReplicatedTask::createSyncedNodeIfNeed(const ZooKeeperPtr & zookeep
     zookeeper->createIfNotExists(getSyncedNodePath(), "");
 }
 
+static ReplicatedDatabaseEntry readDatabaseEntry(const ZooKeeperPtr & zookeeper, const String & database_path, const String & entry_path)
+{
+    const auto max_log_ptr = zkutil::joinZooKeeperPath(database_path, "max_log_ptr");
+    Coordination::Stat stat;
+    zookeeper->get(max_log_ptr, &stat);
+    return {
+        .zookeeper_path = database_path,
+        .czxid = stat.czxid,
+        .number = DDLTaskBase::getLogEntryNumber(std::filesystem::path(entry_path).filename())};
+}
+
+std::optional<ReplicatedDatabaseEntry> DatabaseReplicatedTask::getDatabaseEntry(const ZooKeeperPtr & zookeeper) const
+{
+    return readDatabaseEntry(zookeeper, database->zookeeper_path, entry_path);
+}
+
 String DDLTaskBase::getLogEntryName(UInt32 log_entry_number)
 {
     return zkutil::getSequentialNodeName("query-", log_entry_number);
@@ -938,6 +954,11 @@ UInt32 DDLTaskBase::getLogEntryNumber(const String & log_entry_name)
     UInt32 num = parse<UInt32>(log_entry_name.substr(strlen(name)));
     chassert(num < std::numeric_limits<Int32>::max());
     return num;
+}
+
+ReplicatedDatabaseEntry ZooKeeperMetadataTransaction::getEntryOfDefinition() const
+{
+    return entry_of_definition ? *entry_of_definition : readDatabaseEntry(current_zookeeper, zookeeper_path, task_path);
 }
 
 void ZooKeeperMetadataTransaction::moveOpsBeforeReportTo(Coordination::Requests & other_ops)

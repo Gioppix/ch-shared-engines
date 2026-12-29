@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Core/Types.h>
+#include <Databases/ReplicatedDatabaseEntry.h>
 #include <Interpreters/Cluster.h>
 #include <Parsers/StorageID.h>
 #include <Common/OpenTelemetryTracingContext.h>
@@ -163,6 +164,8 @@ struct DDLTaskBase
     virtual Coordination::RequestPtr getOpToUpdateLogPointer() { return nullptr; }
 
     virtual void createSyncedNodeIfNeed(const ZooKeeperPtr & /*zookeeper*/) {}
+    /// Only for `DatabaseReplicated`.
+    virtual std::optional<ReplicatedDatabaseEntry> getDatabaseEntry(const ZooKeeperPtr & /*zookeeper*/) const { return {}; }
 
     String getActiveNodePath() const { return zkutil::joinZooKeeperPath(entry_path, "active", host_id_str); }
     String getFinishedNodePath() const { return zkutil::joinZooKeeperPath(entry_path, "finished", host_id_str); }
@@ -209,6 +212,7 @@ struct DatabaseReplicatedTask : public DDLTaskBase
     ContextMutablePtr makeQueryContext(ContextPtr from_context, const ZooKeeperPtr & zookeeper) override;
     Coordination::RequestPtr getOpToUpdateLogPointer() override;
     void createSyncedNodeIfNeed(const ZooKeeperPtr & zookeeper) override;
+    std::optional<ReplicatedDatabaseEntry> getDatabaseEntry(const ZooKeeperPtr & zookeeper) const override;
 
     /// The node that `SYSTEM STOP REPLICATED DDL QUERIES` creates in the replica path of every `Replicated` database
     /// to fence the initial DDL entries of this server that are already queued. It is located in the replica path,
@@ -241,6 +245,7 @@ class ZooKeeperMetadataTransaction
     bool is_initial_query;
     String task_path;
     String active_node_path;
+    std::optional<ReplicatedDatabaseEntry> entry_of_definition;
     Coordination::Requests ops;
     /// The operations at these paths report the query to others, see `moveOpsBeforeReportTo`.
     Strings report_paths;
@@ -276,6 +281,11 @@ public:
     String getDatabaseZooKeeperPath() const { return zookeeper_path; }
 
     String getTaskZooKeeperPath() const { return task_path; }
+
+    /// The definition of a table that is created with this transaction contains all entries of the log up to this one: the entry of the query, or a
+    /// later one if a replica recovers and has read the newest definitions.
+    ReplicatedDatabaseEntry getEntryOfDefinition() const;
+    void setEntryOfDefinition(ReplicatedDatabaseEntry entry) { entry_of_definition = std::move(entry); }
 
     /// As long as this ephemeral node exists, no other replica executes the task. Empty if there is no task.
     String getActiveNodePath() const { return active_node_path; }

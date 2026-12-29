@@ -51,6 +51,18 @@ void SharedMergeTreeDatabaseEntry::checkTable(const ZooKeeperMetadataTransaction
     }
 }
 
+bool SharedMergeTreeDatabaseEntry::isExecutedByAnyShard(
+    const ReplicatedDatabaseEntry & query, const SharedMergeTreeSession::Joined & joined)
+{
+    const auto shards_path = zkutil::joinZooKeeperPath(
+        query.zookeeper_path, "log", DDLTaskBase::getLogEntryName(static_cast<UInt32>(query.number)), "shards");
+    for (const auto & [_, replica] : joined.table->readDatabaseReplicas(*joined.keeper))
+        if (replica.path == query.zookeeper_path
+            && joined.keeper->exists(zkutil::joinZooKeeperPath(shards_path, replica.shard, "executed")))
+            return true;
+    return false;
+}
+
 bool SharedMergeTreeDatabaseEntry::needsDefinition() const
 {
     return transaction && transaction->isInitialQuery();

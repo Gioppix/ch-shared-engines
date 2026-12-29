@@ -372,8 +372,6 @@ public:
     {
         return registry.table_path;
     }
-    /// In milliseconds, by the clock of Keeper.
-    Int64 getCreationTime(zkutil::ZooKeeper & keeper) const;
 
     const SharedMergeTree::TableMarker & getMarker() const
     {

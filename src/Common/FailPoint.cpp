@@ -412,6 +412,7 @@ namespace DB
     PAUSEABLE_ONCE(database_replicated_pause_before_initial_query_execution) \
     PAUSEABLE_ONCE(database_replicated_pause_after_reading_log_pointer) \
     PAUSEABLE_ONCE(database_replicated_pause_after_snapshot_identity_check) \
+    PAUSEABLE_ONCE(database_replicated_pause_before_creating_tables) \
     PAUSEABLE(database_replicated_pause_after_database_name_fetch) \
     REGULAR(remove_merge_tree_part_delay) \
     REGULAR(plain_object_storage_copy_temp_source_file_fail_on_file_move) \
@@ -627,6 +628,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_merge_commit_pause_after_state_swap) \
     PAUSEABLE(smt_apply_log_pause_before_entry) \
     PAUSEABLE_ONCE(smt_merge_pause_before_commit) \
+    REGULAR(smt_too_high_metadata_version) \
     PAUSEABLE_ONCE(smt_alter_pause_before_commit) \
     PAUSEABLE_ONCE(smt_mutation_pause_before_commit) \
     REGULAR(smt_forget_done_mutations_early) \

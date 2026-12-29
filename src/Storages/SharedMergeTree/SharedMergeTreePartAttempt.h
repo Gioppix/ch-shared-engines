@@ -20,6 +20,7 @@ namespace DB
 
 class DiskObjectStorage;
 using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
+class IDisk;
 class IMergeTreeDataPart;
 
 /// The directories in which parts of a table are written now. The overlay disk asks here for the key of each new object.
@@ -162,5 +163,8 @@ private:
 };
 
 using SharedMergeTreePartAttemptPtr = std::unique_ptr<SharedMergeTreePartAttempt>;
+
+/// The record of a finished part whose files were copied by somebody else, without its uid and its objects.
+SharedMergeTree::PartRecord describeCopiedPart(IMergeTreeDataPart & part, const IDisk & disk);
 
 }

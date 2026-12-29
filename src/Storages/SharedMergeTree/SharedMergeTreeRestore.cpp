@@ -11,6 +11,8 @@
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 
+#include <algorithm>
+
 
 namespace DB
 {
@@ -114,7 +116,7 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
     registry.root_id = record.root_id;
     registry.shards = record.shards;
     const SharedMergeTreeKeeper table(
-        TableMarker{record.incarnation, record.root, record.root_id, record.shards, {}}, std::move(registry), /*has_recovery_=*/ true);
+        TableMarker{record.incarnation, record.root, record.root_id, record.shards, {}, {}}, std::move(registry), /*has_recovery_=*/ true);
 
     const auto source_objects = callbacks.get_recovery_objects(record.source);
     const IncarnationEnd own_end{.decision = "successor", .root_id = record.root_id, .successor = record.incarnation, .extensions = {}};
@@ -133,9 +135,16 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
         const TableObject own{record.incarnation, target.table_path, record.root, record.root_id, record.shards, 0, {}};
         first = readFirstState(callbacks.get_recovery_objects(record.incarnation), own, first_generation, callbacks.check_cancelled);
         if (!first)
+        {
+            /// Another worker has published the table since this one has looked, and a base has replaced the first state.
+            const auto present = SharedMergeTreeKeeper::readReservation(keeper, target.table_path, target.root);
+            if (!present || present->czxid != reservation->czxid)
+                return false;
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-                "The table {} was already recovered as {} and has changed since, but Keeper has gone back to the middle of that recovery",
-                record.source, record.incarnation);
+                "The table {} was already recovered as {} and has changed since, but Keeper has gone back to the middle of that recovery. "
+                "Remove all nodes at {} from Keeper and repeat the statement, then it recovers {}",
+                record.source, record.incarnation, target.table_path, record.incarnation);
+        }
     }
     else
     {
@@ -182,8 +191,10 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
     {
         /// This is the only step that decides.
         check_end(source_objects.writeOnce(incarnation_end_name, own_end));
-        LOG_INFO(log, "The table {} is the successor of {}, with {} parts and {} detached parts",
-            record.incarnation, record.source, first->folded.state.parts.size(), first->folded.state.detached.size());
+        LOG_INFO(log, "The table {} is the successor of {}, with {} parts and {} detached parts. {} of the detached ones are from inserts that "
+            "nobody knows to be confirmed, see the reason in `system.detached_parts`",
+            record.incarnation, record.source, first->folded.state.parts.size(), first->folded.state.detached.size(),
+            std::ranges::count_if(first->folded.records, [](const auto & part) { return part.unconfirmed.has_value(); }));
         callbacks.check_cancelled();
     }
     table.publishRecoveredTable(keeper, *reservation);
@@ -222,7 +233,7 @@ void SharedMergeTreeRestore::reserve(zkutil::ZooKeeper & keeper)
     registry.root_id = root_id;
     registry.shards = source.shards;
     const SharedMergeTreeKeeper table(
-        TableMarker{unfinished->incarnation(), target.root, root_id, source.shards, {}}, std::move(registry), /*has_recovery_=*/ true);
+        TableMarker{unfinished->incarnation(), target.root, root_id, source.shards, {}, {}}, std::move(registry), /*has_recovery_=*/ true);
     try
     {
         table.reserveRecovery(keeper, source.incarnation, *unfinished);
@@ -357,9 +368,12 @@ std::optional<FirstState> SharedMergeTreeRestore::fixState(
                 "The table {} uses objects of the table {}, which was dropped under the root {} and is not cleaned up yet. "
                 "To recover such a table is not supported yet", record.source, dropped.front(), record.root));
 
+        auto unconfirmed = callbacks.copy_uncertain_inserts(lost.state, record, *epoch);
+        callbacks.check_cancelled();
+
         const RecoveryWriter writer{
             .epoch = *epoch, .author = table.newEpoch(keeper), .created = created, .replica = target.replica};
-        const auto name = writeFirstState(objects, makeRecoveredState(std::move(lost), record, writer));
+        const auto name = writeFirstState(objects, makeRecoveredState(std::move(lost), record, writer, std::move(unconfirmed)));
         callbacks.check_cancelled();
         objects.writeOnce(getGenerationStartName(first_generation), GenerationStart{.first = name.toString(), .extensions = {}});
 

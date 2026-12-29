@@ -36,7 +36,7 @@ public:
     {
         getNested()->waitForDurability(timeout_ms, check_stopped);
     }
-    bool needsReplicatedQuery(Int64 query_time_ms, bool is_new) const override { return getNested()->needsReplicatedQuery(query_time_ms, is_new); }
+    ReplicatedQueryState getReplicatedQueryState(const ReplicatedDatabaseEntry & query) const override { return getNested()->getReplicatedQueryState(query); }
     bool updateFromReplicatedDefinition(const ASTPtr & create_query, const ContextPtr & query_context) override
     {
         return getNested()->updateFromReplicatedDefinition(create_query, query_context);

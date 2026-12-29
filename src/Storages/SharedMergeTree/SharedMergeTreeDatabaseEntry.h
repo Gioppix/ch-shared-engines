@@ -23,6 +23,10 @@ public:
     /// of the database are in this table: each shard would execute the statement, so `UPDATE v = v + 1` would add twice.
     static void checkTable(const ZooKeeperMetadataTransactionPtr & transaction, const SharedMergeTreeSession::Joined & joined);
 
+    /// Whether one of the shards whose replicas are in this table has executed a query. It can be in the log from before the second shard has
+    /// joined the table. That one must not execute it again, and its queue must not stand still there for ever.
+    static bool isExecutedByAnyShard(const ReplicatedDatabaseEntry & query, const SharedMergeTreeSession::Joined & joined);
+
     /// The database has a copy of the definition for its new replicas. The replica that got the statement changes it for all shards. It is the
     /// first one, so nobody else can put an older definition there later.
     bool needsDefinition() const;

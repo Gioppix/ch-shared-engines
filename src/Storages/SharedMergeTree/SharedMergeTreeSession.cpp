@@ -511,7 +511,7 @@ void SharedMergeTreeSession::createOrJoin(
                 std::rethrow_exception(opened.error);
         }
 
-        callbacks.check_table(opened, /*is_create=*/ true);
+        callbacks.check_table(opened, StructureCheck::Equal);
         if (opened.recovery.state == "starting")
         {
             /// Also if somebody else has created the table, whose server can be gone. What counts is what the next look finds.
@@ -588,6 +588,7 @@ void SharedMergeTreeSession::createTable(
     marker.root = identity.root;
     marker.root_id = root_id;
     marker.shards = definition.shards;
+    marker.database_entry = definition.database_entry;
 
     auto registry = definition.location;
     registry.table_path = identity.table_path;
@@ -1037,9 +1038,16 @@ SharedMergeTreeSession::RestoreMethod SharedMergeTreeSession::chooseRestoreMetho
         case SharedMergeTreeKeeper::OpenState::Recovery:
             /// Otherwise it would recover the table and then not join it.
             if (last_recoverable_incarnation)
+            {
+                const auto end = callbacks.get_recovery_objects(*last_recoverable_incarnation).tryRead<IncarnationEnd>(incarnation_end_name);
+                if (end && !end->successor)
+                    throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                        "The table {} at {} was dropped, so there is nothing to restore. Use DROP TABLE here, too",
+                        *last_recoverable_incarnation, identity.table_path);
                 throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
                     "Keeper has lost the table {} at {}, but this server still has the state from before. Nothing was recovered. Restart the server, "
                     "or use DETACH TABLE and ATTACH TABLE. Then repeat SYSTEM RESTORE REPLICA", *last_recoverable_incarnation, identity.table_path);
+            }
             return RestoreMethod::Recover;
         case SharedMergeTreeKeeper::OpenState::Dropping:
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table at {} is being dropped, so no replica can join it", identity.table_path);
@@ -1188,7 +1196,7 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
                 identity.replica, identity.table_path)};
         /// The same as `CREATE` does when it finds the table without this name: after a restart nobody knows which table it was, but the
         /// definition has to fit. If the table was altered since it was created, the replica can have missed that.
-        callbacks.check_table(opened, /*is_create=*/ opened.metadata_version == 0);
+        callbacks.check_table(opened, opened.metadata_version == 0 ? StructureCheck::EqualUnlessRecovered : StructureCheck::Immutable);
         if (auto problem = findRecoveryProblem(*keeper, *opened.table, opened.marker_czxid))
             return problem;
         Coordination::Stat marker;
@@ -1237,7 +1245,7 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
                 .ends_by_itself = true};
     }
 
-    callbacks.check_table(opened, /*is_create=*/ false);
+    callbacks.check_table(opened, StructureCheck::Immutable);
     /// Before anything is written: if Keeper has lost entries, a closed epoch would hide which inserts are missing.
     bool is_replaced = false;
     auto problem = findRecoveryProblem(*keeper, *opened.table, opened.marker_czxid, &is_replaced);

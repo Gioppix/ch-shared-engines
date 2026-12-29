@@ -9,6 +9,7 @@
 #include <Common/ListWithMemoryTracking.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
+#include <Common/ThreadStatus.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 
 #include <atomic>
@@ -308,6 +309,12 @@ private:
     };
 
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
+    /// An earlier version could give a part the metadata version of the table from which it was copied. Then readers took later `ALTER`s for done
+    /// that the part does not have. Replaces the record by one with the right version if this one is above the version of the table. Keeper gets
+    /// it with the next merge or mutation of the part.
+    void repairMetadataVersion(
+        std::shared_ptr<const SharedMergeTree::PartRecord> & record, bool is_detached, Int32 table_version,
+        const SharedMergeTreeMutations & known_mutations) const;
     /// With the partitions of the commands that name some. A query that applies mutations while it reads leaves out a command
     /// whose partitions are not known.
     SharedMergeTreeMutations::EntryPtr parseMutation(const SharedMergeTree::Mutation & mutation) const;
@@ -469,7 +476,10 @@ private:
     /// Taken after the lock of the parts.
     mutable std::mutex opening_mutex;
     std::condition_variable part_opened;
-    bool opening_stopped = true;
+    /// Changes under `opening_mutex`.
+    std::atomic<bool> opening_stopped = true;
+    /// The threads that open parts belong to it. After each failed request, a read asks the group of its thread whether it was cancelled.
+    const ThreadGroupPtr opening_group;
     ThreadPool opening_pool;
 
     /// Held while commits are resolved. Taken before all others.

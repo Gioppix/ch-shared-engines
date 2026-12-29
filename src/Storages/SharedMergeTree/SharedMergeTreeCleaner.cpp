@@ -101,6 +101,12 @@ void SharedMergeTreeKnownTokens::add(const TokenNode & node)
         it->second = node;
 }
 
+const SharedMergeTreeKnownTokens::TokenNode * SharedMergeTreeKnownTokens::findNewer(const TokenNode & node) const
+{
+    const auto it = nodes.find(node.hash);
+    return it != nodes.end() && it->second.czxid > node.czxid ? &it->second : nullptr;
+}
+
 void SharedMergeTreeKnownTokens::remove(const TokenNode & node)
 {
     if (auto it = nodes.find(node.hash); it != nodes.end() && it->second.czxid <= node.czxid)
@@ -183,7 +189,8 @@ void SharedMergeTreeCleaner::onEntry(Int64 number, const SharedMergeTree::LogEnt
     {
         std::lock_guard lock(mutex);
         setDue();
-        must_check_ranges |= !entry.void_ranges.empty();
+        if (!entry.void_ranges.empty() && !std::exchange(must_check_ranges, true))
+            unchecked_ranges_time = ctime;
         must_check_references |= entry.closed.has_value();
         /// If memory is short, the next round reads them from Keeper.
         const bool was_complete = std::exchange(is_complete, false);
@@ -352,6 +359,27 @@ SharedMergeTreeCleaner::Estimate SharedMergeTreeCleaner::estimateWork(const Shar
             res.wait_ms = std::min<UInt64>(res.wait_ms.value_or(std::numeric_limits<UInt64>::max()), ready_time + max_delay_ms - now);
     }
     res.is_worth_a_round |= ready_entries >= entries_worth_a_round;
+
+    /// A void range can go although no entry can: an insert has replaced its last token, and it is the newest entry, or a dropped part had none.
+    std::optional<Int64> ranges_time;
+    if (must_check_ranges)
+        ranges_time = unchecked_ranges_time;
+    else
+        for (const auto & token : range_tokens)
+            if (const auto * newer = tokens.findNewer(token))
+                ranges_time = std::min(ranges_time.value_or(std::numeric_limits<Int64>::max()), newer->ctime);
+    if (ranges_time)
+    {
+        const Int64 late_time = *ranges_time + max_delay_ms;
+        res.is_finished = false;
+        if (late_time <= now)
+        {
+            res.is_late = true;
+            res.is_worth_a_round = true;
+        }
+        else
+            res.wait_ms = std::min<UInt64>(res.wait_ms.value_or(std::numeric_limits<UInt64>::max()), late_time - now);
+    }
     return res;
 }
 

@@ -1151,6 +1151,25 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
                 break;
             }
 
+            /// The initial query is newer than all definitions.
+            const auto database_entry = task.is_initial_query ? std::nullopt : task.getDatabaseEntry(zookeeper);
+            const auto state = database_entry ? storage->getReplicatedQueryState(*database_entry) : ReplicatedQueryState::NotTracked;
+            if (state == ReplicatedQueryState::Unknown)
+                throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                    "The table {} has no session with Keeper, so it is not known whether it contains the query already",
+                    storage->getStorageID().getNameForLogs());
+            if (state == ReplicatedQueryState::Contained)
+            {
+                LOG_INFO(log, "Task {} is older than the table {} of this shard and is not executed. The table was created from a definition that "
+                              "contains it", task.entry_name, storage->getStorageID().getNameForLogs());
+                task.execution_status = ExecutionStatus(0);
+                task.ops.push_back(create_shard_flag);
+                if (auto op = task.getOpToUpdateLogPointer())
+                    task.ops.push_back(op);
+                executed_by_us = true;
+                break;
+            }
+
             /// Checking and incrementing counter exclusively.
             size_t counter = parse<int>(zookeeper->get(tries_to_execute_path));
             if (counter > MAX_TRIES_TO_EXECUTE)
