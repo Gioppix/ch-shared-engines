@@ -961,11 +961,15 @@ ReplicatedDatabaseEntry ZooKeeperMetadataTransaction::getEntryOfDefinition() con
     return entry_of_definition ? *entry_of_definition : readDatabaseEntry(current_zookeeper, zookeeper_path, task_path);
 }
 
-void ZooKeeperMetadataTransaction::markAsExecutedInShard(const String & shard)
+void ZooKeeperMetadataTransaction::markAsExecutedInTable(const String & table)
 {
+    auto path = getExecutedTablePath(task_path, table);
+    if (executed_table_path == path)
+        return;
+    executed_table_path = std::move(path);
     addOp(zkutil::makeCreateRequest(
-        zkutil::joinZooKeeperPath(task_path, "shards", shard), "", zkutil::CreateMode::Persistent, /*ignore_if_exists=*/ true));
-    addOp(zkutil::makeCreateRequest(getExecutedNodePath(shard), "by another shard", zkutil::CreateMode::Persistent));
+        zkutil::joinZooKeeperPath(task_path, "executed_tables"), "", zkutil::CreateMode::Persistent, /*ignore_if_exists=*/ true));
+    addOp(zkutil::makeCreateRequest(executed_table_path, "", zkutil::CreateMode::Persistent));
 }
 
 void ZooKeeperMetadataTransaction::moveOpsBeforeReportTo(Coordination::Requests & other_ops)

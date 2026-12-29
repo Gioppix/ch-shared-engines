@@ -16,8 +16,8 @@ VIOLATED_CONSTRAINT
 DUPLICATE_COLUMN
 DUPLICATE_COLUMN
 no entry
--- settings and comments in the same statement stay on this server
-t1	only here
+-- settings in the same statement stay on this server, comments of columns do not
+t1	for all
 t2	for all
 t1	77
 t2	50

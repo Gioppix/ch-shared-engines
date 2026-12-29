@@ -328,9 +328,9 @@ def test_shard_is_down_for_too_many_statements():
 
 
 def test_shards_with_one_table():
-    """The path of the table is the same in two of the shards, because a macro has the same value on both servers. Each shard would execute a
-    statement."""
-    for shard, node in enumerate((node1, node2, node3), start=1):
+    """The path of the table is the same in two of the shards, because a macro has the same value on both servers. Both execute each statement."""
+    nodes = (node1, node2, node3)
+    for shard, node in enumerate(nodes, start=1):
         node.query(f"CREATE DATABASE one_table ENGINE = Replicated('/clickhouse/databases/one_table', 's{shard}', '{{replica}}')")
     sync_database(node2, "one_table")
     node2.query("DETACH DATABASE one_table")
@@ -348,31 +348,22 @@ def test_shards_with_one_table():
     node1.query("SYSTEM SYNC REPLICA one_table.t")
     assert node1.query("SELECT * FROM one_table.t") == "2\t0\n"
 
-    for statement in (
-        "ALTER TABLE one_table.t UPDATE v = v + 1 WHERE 1",
-        "DELETE FROM one_table.t WHERE 1",
-        "ALTER TABLE one_table.t ADD COLUMN c UInt64",
-        "TRUNCATE TABLE one_table.t",
-    ):
-        assert "belongs to the shards 's1' and 's2'" in node1.query_and_get_error(statement), statement
-    # Nothing got into the log of the database, so the queue of the other shard goes on.
-    node1.query("ALTER TABLE one_table.t MODIFY COMMENT 'one table'")
-    for node in (node1, node2):
-        sync_database(node, "one_table")
-        wait_for(node, "SELECT * FROM one_table.t ORDER BY k", "2\t0\n")
-        assert node.query("SELECT count() FROM system.mutations WHERE database = 'one_table'") == "0\n"
-
-    # The third shard has a table of its own, so it cannot know that. Of the other two, one executes the statement for both.
+    # From whatever shard a statement comes, it is executed once in the table of the first two shards, and once in the one of the third shard.
     node3.query("INSERT INTO one_table.t VALUES (3, 0)")
-    for statement in ("UPDATE v = v + 1 WHERE 1", "ADD COLUMN c UInt64 DEFAULT 5", "DELETE WHERE k = 7"):
-        node3.query(f"ALTER TABLE one_table.t {statement}", settings={"mutations_sync": 1, "distributed_ddl_task_timeout": 60})
-    for node, expected in ((node1, "2\t1\t5\n"), (node2, "2\t1\t5\n"), (node3, "3\t1\t5\n")):
-        wait_for(node, "SELECT * FROM one_table.t ORDER BY k", expected)
-    node3.query("TRUNCATE TABLE one_table.t", settings={"distributed_ddl_task_timeout": 60})
-    node1.query("INSERT INTO one_table.t VALUES (4, 0, 0)")
-    for node, expected in ((node1, "4\t0\t0\n"), (node2, "4\t0\t0\n"), (node3, "")):
+    settings = {"mutations_sync": 1, "distributed_ddl_task_timeout": 60}
+    for node in nodes:
+        node.query("ALTER TABLE one_table.t UPDATE v = v + 1 WHERE 1", settings=settings)
+    node1.query("ALTER TABLE one_table.t ADD COLUMN c UInt64 DEFAULT 5", settings=settings)
+    node3.query("ALTER TABLE one_table.t ADD COLUMN d UInt64 DEFAULT 6", settings=settings)
+    node2.query("ALTER TABLE one_table.t DELETE WHERE v != 3", settings=settings)
+    for node, expected in zip(nodes, ("2\t3\t5\t6\n", "2\t3\t5\t6\n", "3\t3\t5\t6\n")):
+        wait_for(node, "SELECT * FROM one_table.t", expected)
+
+    node3.query("TRUNCATE TABLE one_table.t", settings=settings)
+    node1.query("INSERT INTO one_table.t (k, v) VALUES (4, 0)")
+    for node, expected in zip(nodes, ("4\t0\t5\t6\n", "4\t0\t5\t6\n", "")):
         sync_database(node, "one_table")
-        wait_for(node, "SELECT * FROM one_table.t ORDER BY k", expected)
+        wait_for(node, "SELECT * FROM one_table.t", expected)
 
 
 def test_replica_repeats_statements_that_are_older_than_the_table():

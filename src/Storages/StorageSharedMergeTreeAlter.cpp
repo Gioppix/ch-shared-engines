@@ -167,6 +167,15 @@ void StorageSharedMergeTree::alter(
         alterSchema(commands, query_context, table_lock_holder, ddl_guard);
 }
 
+bool StorageSharedMergeTree::changesDefinitionInDatabase(const ContextPtr & query_context) const
+{
+    const auto transaction = query_context->getZooKeeperMetadataTransaction();
+    if (!transaction || !transaction->isInitialQuery())
+        return false;
+    const auto database = getReplicatedDatabase();
+    return database && getReplicatedDatabaseZooKeeperPath(database) == transaction->getDatabaseZooKeeperPath();
+}
+
 void StorageSharedMergeTree::checkDefinitionInDatabase(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const
 {
     const auto transaction = query_context->getZooKeeperMetadataTransaction();
@@ -211,7 +220,7 @@ void StorageSharedMergeTree::alterLocally(
 
     /// This replica writes the definition that new replicas of the database get. It must not take a structure back that is newer than the one it
     /// has applied.
-    if (SharedMergeTreeDatabaseEntry(query_context, getDatabaseReplica(), hasRecovery()).needsDefinition())
+    if (changesDefinitionInDatabase(query_context))
     {
         const auto query_status = query_context->getProcessListElementSafe();
         updater->waitForHead(session->getJoined(), [&]
@@ -290,6 +299,8 @@ void StorageSharedMergeTree::alterSchema(
     };
 
     const auto joined = session->getJoined();
+    /// Here, so that it is also in the entry if there is nothing to do.
+    SharedMergeTreeDatabaseEntry::begin(query_context->getZooKeeperMetadataTransaction(), *joined);
     updater->waitForHead(joined, check_cancelled);
 
     /// The interpreter has checked the commands against the metadata that the query saw first. They must not be applied to another one.
@@ -351,7 +362,7 @@ void StorageSharedMergeTree::alterSchema(
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "CLEAR ... IN PARTITION cannot be in one ALTER with a change of the structure. Use two statements");
 
-    SharedMergeTreeDatabaseEntry database_entry(query_context, getDatabaseReplica(), hasRecovery());
+    SharedMergeTreeDatabaseEntry database_entry(query_context, hasRecovery());
     /// For example, `ADD COLUMN IF NOT EXISTS` can have nothing to do.
     std::optional<Int64> entry;
     if (changes_structure || !mutation.commands.empty())
@@ -360,7 +371,7 @@ void StorageSharedMergeTree::alterSchema(
         const auto change = getMetadataWithSchema(schema, old_metadata);
         checkDefinition(change.metadata, *settings);
         checkMetadataDoesNotExceedMaxQuerySize(getStorageID(), change.metadata, query_context);
-        if (database_entry.needsDefinition())
+        if (changesDefinitionInDatabase(query_context))
         {
             checkDefinitionInDatabase(*old_metadata, query_context);
             const auto table_id = getStorageID();
