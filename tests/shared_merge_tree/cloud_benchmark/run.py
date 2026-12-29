@@ -387,13 +387,16 @@ class Session:
                     raise
         if not self.merges_run:
             side.system("STOP MERGES", f"{side.config['database']}.{table}")
-            return
-        # Neither side stops merges if one cannot. The reads start when the number of parts has been the same for 10 minutes.
-        parts, since = side.parts(table), time.monotonic()
-        while time.monotonic() - since < self.small(600, 60):
+
+    def wait_for_same_parts(self, table):
+        """Neither side stops merges if one cannot. The reads start when the number of parts has been the same for 10 minutes on both. The list of a
+        session that makes no claim can have a shorter time."""
+        count = lambda: {name: side.parts(table) for name, side in self.sides.items()}
+        parts, since = count(), time.monotonic()
+        while time.monotonic() - since < self.small(self.list["data"].get("seconds_with_the_same_parts", 600), 60):
             time.sleep(1)
-            if side.parts(table) != parts:
-                parts, since = side.parts(table), time.monotonic()
+            if (now := count()) != parts:
+                parts, since = now, time.monotonic()
 
     def prepare(self, table, load):
         """A table for the reads, on both sides with the same rows. A finished one stays for the next start of the session."""
@@ -404,6 +407,9 @@ class Session:
                 if not (self.reuse_tables and side.client.value(found)):
                     load(side)
                 self.freeze(side, table)
+            if self.merges_run:
+                self.wait_for_same_parts(table)
+            for name, side in self.sides.items():
                 results[name] = [{"value": 0, "parts": side.parts(table), **side.fingerprint(table)}]
             if len({(rows[0]["rows"], rows[0]["hash"]) for rows in results.values()}) != 1:
                 raise RuntimeError(f"{table} differs: {results}")
