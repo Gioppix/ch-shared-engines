@@ -231,7 +231,7 @@ def test_size_limits_in_a_database_with_shards():
     assert node1.query("SELECT count() FROM shards.t") == "0\n"
     assert node2.query("SELECT count() FROM shards.t") == "1200\n"
 
-    refuse("DROP TABLE shards.t", "after_drop")
+    refuse("DROP TABLE shards.t SYNC", "after_drop")
     assert node1.query("EXISTS TABLE shards.t") == "0\n"
     assert node2.query("EXISTS TABLE shards.t") == "0\n"
     kept = node2.query("SHOW TABLES FROM shards_broken_replicated_tables").strip()
@@ -547,7 +547,7 @@ def test_objects_of_dropped_tables_are_deleted():
     def wait_for_deletion(node, expected):
         """Until only these dropped tables have objects of parts."""
         incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
-        assert len(incarnations) == 11
+        assert len(incarnations) == 15
         end = time.monotonic() + timeout
         while True:
             objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
