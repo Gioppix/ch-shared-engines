@@ -211,8 +211,8 @@ void SharedMergeTreePartsUpdater::repairMetadataVersion(
     /// the right one. So the number of the last mutation tells what the part has. It has each `ALTER` with a mutation up to this number, because
     /// no command is ever skipped because of the version: it only decides how a part is read, and if a renamed column would be lost, the mutation
     /// fails. And it has none with a higher number, because such an `ALTER` is not committed before all earlier mutations are done. An `ALTER` is
-    /// not forgotten as long as a part does not have its mutation, except by `KILL MUTATION`. One case cannot be recognized: if the earlier version
-    /// has attached such a part after an `ALTER` that the part does not have, it has a new number.
+    /// not forgotten as long as a part does not have its mutation, except by `KILL MUTATION`. A part that was attached has a new number, but
+    /// `ATTACH` has always refused a version above the one of the table.
     Int32 version = table_version;
     const Int32 altered = known_mutations.getAltered();
     bool has_last_alter = !altered;
