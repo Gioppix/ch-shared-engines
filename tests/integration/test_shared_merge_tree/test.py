@@ -208,23 +208,24 @@ def test_size_limits_in_a_database_with_shards():
         node1.query(f"INSERT INTO shards.{table} VALUES (0, '')")
         node2.query(f"INSERT INTO shards.{table} SELECT number, randomString(1000) FROM numbers(1000)")
 
-    def wait_until(condition):
-        end = time.monotonic() + 180
-        while not condition():
-            assert time.monotonic() < end
-            time.sleep(0.2)
+    def count_attempts():
+        """Without the third equal error in a row, because the table can be gone right after it."""
+        return sum(int(node2.count_in_log(f"Unexpected error ({number} times in a row)")) for number in (1, 2))
 
     def refuse(statement, next_table):
         """node1 executes the statement and creates a table. node2 gets there without executing the statement."""
-        attempts = [f"Unexpected error ({number} times in a row)" for number in (1, 2)]
-        before = [int(node2.count_in_log(line)) for line in attempts]
+        attempts = count_attempts()
         settings = {"distributed_ddl_task_timeout": 0}
         node1.query(f"{statement} SETTINGS max_table_size_to_drop = 100000", settings=settings)
         node1.query(f"CREATE TABLE shards.{next_table} (k UInt64) ENGINE = MergeTree ORDER BY k", settings=settings)
-        for line, count in zip(attempts, before):
-            wait_until(lambda: int(node2.count_in_log(line)) > count)
-            node2.query("INSERT INTO shards.t SELECT number, randomString(1000) FROM numbers(100)")
-        wait_until(lambda: node2.query(f"EXISTS TABLE shards.{next_table}") == "1\n")
+        end = time.monotonic() + 180
+        while node2.query(f"EXISTS TABLE shards.{next_table}") != "1\n":
+            assert time.monotonic() < end
+            # If the size was in the error, no two errors in a row would be equal, and the database would never give up.
+            if count_attempts() > attempts:
+                attempts += 1
+                node2.query("INSERT INTO shards.t SELECT number, randomString(1000) FROM numbers(100)")
+            time.sleep(0.1)
 
     create("t")
     refuse("TRUNCATE TABLE shards.t", "after_truncate")
