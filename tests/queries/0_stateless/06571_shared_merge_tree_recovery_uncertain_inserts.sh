@@ -50,7 +50,7 @@ for kind in packed projection full; do
     [[ $kind == projection ]] && columns+=", PROJECTION s (SELECT v, sum(k) GROUP BY v)"
     [[ $kind == full ]] && max_bytes=0 || max_bytes=1000000000
     settings="storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000, min_bytes_for_full_part_storage = $max_bytes,
-        shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        shared_merge_tree_disable_merges_and_mutations_assignment = 1, index_granularity = 8192, index_granularity_bytes = 10485760"
 
     sql "CREATE TABLE lost_$kind ($columns) ENGINE = SharedMergeTree('$path/$kind', '1') PARTITION BY p ORDER BY k SETTINGS $settings"
     sql "INSERT INTO lost_$kind SELECT 1, number, 'a' FROM numbers(10)"
