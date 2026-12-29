@@ -11,12 +11,13 @@ from helpers.cluster import ClickHouseCluster
 # each dropped table, one object for each part that was written, nothing else. The audit after each test compares these numbers.
 # The last test deletes the objects of the parts, except the one of its last table.
 RETAINED = {
-    "test_backup_of_replicas_at_different_positions": (2, 8),
-    "test_replicated_database": (3, 11),
-    "test_drop_replica_of_a_database": (8, 20),
-    "test_deletion_is_switched_off": (9, 22),
-    "test_sweep_deletes_only_what_nobody_can_own": (10, 24),
-    "test_objects_of_dropped_tables_are_deleted": (12, 13),
+    "test_server_dies_during_restore": (2, 11),
+    "test_backup_of_replicas_at_different_positions": (4, 19),
+    "test_replicated_database": (5, 22),
+    "test_drop_replica_of_a_database": (10, 31),
+    "test_deletion_is_switched_off": (11, 33),
+    "test_sweep_deletes_only_what_nobody_can_own": (12, 35),
+    "test_objects_of_dropped_tables_are_deleted": (14, 15),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -88,10 +89,11 @@ def test_server_dies_before_the_commit_of_its_merge():
 
 
 def test_server_dies_during_restore():
-    """The table is there without rows, because one commit adds all parts. The objects that were uploaded belong to the epoch of the
-    dead server, and the RESTORE can be repeated. The table stays for the audit."""
+    """The table is there without rows, because one commit adds all parts. The three objects that were uploaded belong to the epoch of
+    the dead server, and the RESTORE can be repeated."""
     node1.query(
-        "CREATE TABLE r (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/r', '{replica}') PARTITION BY k % 3 "
+        "CREATE TABLE r UUID '6b0f8c1e-5d6a-4c39-9d3e-0a4f2f5c7e11' (k UInt64) "
+        "ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') PARTITION BY k % 3 "
         "ORDER BY k SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
     )
     node1.query("INSERT INTO r SELECT number FROM numbers(9)")
@@ -112,6 +114,8 @@ def test_server_dies_during_restore():
     # The table is readonly until Keeper has ended the session of the dead server.
     assert "RESTORED" in node1.query_with_retry(restore, retry_count=60, sleep_time=1)
     assert node1.query(content) == "9\t36\t3\n"
+    node1.query("DROP TABLE r SYNC")
+    node1.query("DROP TABLE restored SYNC")
 
     # The audit knows only the objects of the tables.
     for item in list(cluster.minio_client.list_objects(cluster.minio_bucket, "backups/", recursive=True)):
