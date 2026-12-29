@@ -49,9 +49,10 @@ sql "BACKUP TABLE t TO Disk('backups', '$CLICKHOUSE_TEST_UNIQUE_NAME')" > "$CLIC
 timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_backup_pause_before_open PAUSE"
 sql "OPTIMIZE TABLE t SETTINGS optimize_throw_if_noop = 1"
 
-# The time between two looks doubles: 3, 6, 12 seconds, and then the next one is 24 seconds away.
-wait_for "SYSTEM FLUSH LOGS zookeeper_log; SELECT arrayMax(arrayDifference(arraySort(groupArray(toUnixTimestamp(event_time))))) >= 10 FROM system.zookeeper_log
-    WHERE event_time >= toDateTime($start) AND type = 'Request' AND op_num = 'Exists' AND path = '$path/retired'"
+# The first look comes when the merge has waited for 30 seconds. Then the time doubles: after 6 and 12 seconds the next look is 24 seconds away.
+wait_for "SYSTEM FLUSH LOGS zookeeper_log;
+    WITH arrayDifference(arraySort(groupArray(toUnixTimestamp(event_time)))) AS gaps SELECT gaps[-2] BETWEEN 5 AND 9 AND gaps[-1] BETWEEN 10 AND 19
+    FROM system.zookeeper_log WHERE event_time >= toDateTime($start) AND type = 'Request' AND op_num = 'Exists' AND path = '$path/retired'"
 
 sql "SYSTEM ENABLE FAILPOINT smt_cleaner_many_entries_is_ten"
 burst=$SECONDS
