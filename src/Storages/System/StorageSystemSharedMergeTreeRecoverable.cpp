@@ -139,13 +139,16 @@ private:
         {
             f(row);
         }
-        catch (const Exception & e)
+        catch (...)
         {
+            /// A disk that cannot be reached can also throw an error of a library, for example the one of Azure.
+            const auto error = getCurrentExceptionCode();
             /// These are not about the table.
             for (const auto code : {ErrorCodes::QUERY_WAS_CANCELLED, ErrorCodes::TIMEOUT_EXCEEDED, ErrorCodes::MEMORY_LIMIT_EXCEEDED})
-                if (e.code() == code)
+                if (error == code)
                     throw;
-            row.last_error = e.message();
+            row.last_error = getCurrentExceptionMessage(
+                /*with_stacktrace=*/ false, /*check_embedded_stacktrace=*/ false, /*with_extra_info=*/ false, /*with_version=*/ false);
         }
     }
 

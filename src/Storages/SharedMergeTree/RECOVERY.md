@@ -315,7 +315,7 @@ A joining replica may read `segment` objects instead of single parts: list the n
 
 1. Make sure Keeper cannot be repaired. Stop all servers that use the bucket. Wait five minutes. If a statement below refuses because the old side seems to be alive, find out why. Do not use `FORCE` to save time.
 2. Start a new, empty Keeper, then one server.
-3. Read `system.shared_merge_tree_recoverable`: position, time, rows, and whether other tables share blobs.
+3. Read `system.shared_merge_tree_recoverable`: position, time, rows, and whether other tables share blobs. Compare the list with the tables that you expect. A table whose disk was defined only in its statement (`disk = disk(...)`) is missing there if no server has the statement any more, because no server knows the disk. For such tables, first define a disk with the same endpoint and prefix in the configuration of the server.
 4. For each table: `SYSTEM RESTORE REPLICA`. **If the servers still have their disks, their own definitions are used**, and nothing else is needed: the settings of a table are local, and each server has its own. If the local definition is lost too, first run the `ATTACH TABLE` statement from the column `attach_query` of that system table, after you have looked at it (see "The definition after a total loss"). `ATTACH` never creates anything in Keeper: the table is readonly until it is restored. `CREATE` would be refused by the check above.
 5. Compare the row counts. Look at `system.detached_parts` with the reason `unconfirmed` and attach or drop them.
 6. Start the other servers.
