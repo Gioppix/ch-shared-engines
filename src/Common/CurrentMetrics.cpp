@@ -35,6 +35,8 @@
     M(BackgroundDistributedSchedulePoolSize, "Limit on number of tasks in BackgroundDistributedSchedulePool") \
     M(BackgroundMessageBrokerSchedulePoolTask, "Number of active tasks in BackgroundMessageBrokerSchedulePool for message streaming") \
     M(BackgroundMessageBrokerSchedulePoolSize, "Limit on number of tasks in BackgroundMessageBrokerSchedulePool for message streaming") \
+    M(BackgroundSharedMergeTreeSchedulePoolTask, "Number of active tasks in BackgroundSharedMergeTreeSchedulePool. In this pool, the tables with the engine SharedMergeTree keep their sessions in Keeper and apply the log") \
+    M(BackgroundSharedMergeTreeSchedulePoolSize, "Limit on number of tasks in BackgroundSharedMergeTreeSchedulePool") \
     M(BackgroundStreamingSchedulePoolTask, "Number of active tasks in BackgroundStreamingSchedulePool for streaming queries tasks") \
     M(BackgroundStreamingSchedulePoolSize, "Limit on number of tasks in BackgroundStreamingSchedulePool for streaming queries tasks") \
     M(CacheDictionaryUpdateQueueBatches, "Number of 'batches' (a set of keys) in update queue in CacheDictionaries.") \

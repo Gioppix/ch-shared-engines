@@ -98,7 +98,7 @@ FROM system.replicas WHERE engine LIKE 'Shared%' ORDER BY absolute_delay DESC LI
 ```
 
 - **`last_queue_update_exception` is not empty:** the server cannot apply an entry, for example because it does not know a function in the structure of the table. Update it, or bring its configuration in line with the others. It goes on by itself, no entry is skipped.
-- **It is empty, and all tables are behind:** the server or Keeper is overloaded. Look at the threads of `BackgroundSchedulePool` and at the latency of Keeper.
+- **It is empty, and all tables are behind:** the server or Keeper is overloaded. Look at the threads of the pool that applies the logs (metrics `BackgroundSharedMergeTreeSchedulePoolTask` and `BackgroundSharedMergeTreeSchedulePoolSize`) and at the latency of Keeper.
 - A query that has to see all acknowledged rows can ask for it with `select_sequential_consistency = 1`.
 
 ## Keeper is away
