@@ -1184,7 +1184,7 @@ Joining a table with 100,000 parts: about 40 MB from Keeper and 100,000 `GET` re
 | `is_leader`, `can_become_leader` | the replica has joined; always 1 |
 | `is_readonly`, `readonly_start_time`, `zookeeper_exception` | not joined, since when, and why |
 | `log_pointer`, `log_max_index` | position + 1; head of the log |
-| `absolute_delay` | age of the oldest entry that is not applied, 0 at the head. Without a session, the time since the last answer of Keeper |
+| `absolute_delay` | age of the oldest entry that is not applied, 0 at the head. If nobody has read it yet, the time since the watch on it has fired, so it also grows if the updater gets no thread. Without a session, the time since the last answer of Keeper |
 | `queue_size` | live parts that are not opened yet |
 | `last_queue_update`, `last_queue_update_exception` | when the last entry was applied; why the position does not move, for example a schema that this server cannot read |
 | `replica_path`, `columns_version` | `T/members/<replica>`; the version of `metadata` |
