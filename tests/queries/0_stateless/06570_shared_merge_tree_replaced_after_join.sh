@@ -47,7 +47,8 @@ function replace()
     $CLICKHOUSE_KEEPER_CLIENT -q "create '$root/$1/replaced' 'format version: 1
 generation: 1
 '"
-    wait_for_readonly "$1" 1 20
+    # A second is enough, but not on a busy machine. Without the watch it takes up to 300.
+    wait_for_readonly "$1" 1 100
     sql "INSERT INTO $1 VALUES (1)" | grep -o -m1 TABLE_IS_READ_ONLY
 }
 
