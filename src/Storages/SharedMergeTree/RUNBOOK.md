@@ -205,7 +205,7 @@ SELECT database, table, count() AS parts, sum(rows) AS rows FROM system.parts WH
 ```
 
     `rows` can be smaller if a merge or a mutation has removed rows since. `count()` can be smaller too, because it leaves out rows of a lightweight `DELETE`. **This shows only that the list of the parts is complete, not that the objects are there:** `CHECK TABLE db.table` reads all of them, which takes as long as reading the whole table. Mutations that were running go on by themselves.
-11. **Decide about the last inserts, before the clients write again.** Inserts of about the last 30 seconds before the loss are not in the table, because nobody knows whether their clients got an answer. They are detached parts. If an `ALTER` was lost (step 8), repeat it first.
+11. **Decide about the last inserts, before the clients write again.** Inserts of about the last 30 seconds before the loss are not in the table, because nobody knows whether their clients got an answer. They are detached parts. If an `ALTER` was lost (step 8), repeat it first, **exactly as it was**. An index, a projection or statistics with the same name but another definition would give wrong results for these parts.
 
 ```sql
 SELECT database, table, partition_id, name, reason, modification_time, bytes_on_disk
@@ -235,7 +235,10 @@ GROUP BY parts ORDER BY rows_twice DESC;
 ```
 
       If all rows of an attached part are there twice, take it out with `ALTER TABLE db.table DETACH PART 'its new name'` and drop it. The attached part is the one with the higher block number, the second number in its name. Rows that your source has twice are shown too. At the end, run `SYSTEM START MERGES db.table` on every server.
-    - **`INSERT_WAS_DEDUPLICATED`** means that the table has the rows already. Drop the part. Never put `deduplicate_insert = 'disable'` into a script for all parts: it attaches these too, and their rows are there twice.
+    - **`INSERT_WAS_DEDUPLICATED`** has two meanings, so read the message:
+      - *It "knows all of its deduplication tokens":* the table has the rows already. Drop the part.
+      - *It "knows 1 of its 2", for example:* **do not drop the part.** With asynchronous inserts, one part has rows of several clients, and only some of them have repeated theirs. The rows of the others are only here. Attach the part with `deduplicate_insert = 'disable'`, look for the double rows with the query above, and delete them in this part after you have started the merges again: `ALTER TABLE db.table DELETE WHERE _part = 'its new name' AND ...`, with a condition for these rows. Look up the name directly before that, a merge changes it.
+      - Never put `deduplicate_insert = 'disable'` into a script for all parts. It also attaches those whose rows are all there.
     - **If a client repeats its insert after the part was attached,** the table recognizes it, as long as it keeps the tokens (`replicated_deduplication_window`, 10,000 inserts, and `replicated_deduplication_window_seconds`, one hour). If clients have written already, the other order works as well, for the same time.
     - **Never recognized:** a repeated `INSERT ... SELECT` without `ORDER BY ALL` or a token of its own (`insert_deduplication_token`), an insert without deduplication, and a client that puts the rows into other blocks when it repeats them. There, only comparing the rows helps.
     - **Inserts whose objects are missing or damaged** are not offered. The log of the server that has run `SYSTEM RESTORE REPLICA` names them: look for "Leaving out the insert". What is left of them stays in the bucket.
