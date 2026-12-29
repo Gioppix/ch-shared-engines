@@ -573,9 +573,6 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
         session->stop();
     if (updater)
         updater->stop();
-    /// Afterwards, because the updater gives it new parts until it stops.
-    if (new_parts_loader)
-        new_parts_loader->stop();
     /// Leaving the table closes the epoch too, and while it is open, nobody can take the name in between.
     if (session)
         session->disconnect(/*close_epoch=*/ !is_drop && updater && !updater->isAnyPartInUse());

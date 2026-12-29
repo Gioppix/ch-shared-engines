@@ -6,7 +6,6 @@
 #include <Common/UnorderedMapWithMemoryTracking.h>
 
 #include <atomic>
-#include <condition_variable>
 #include <memory>
 #include <mutex>
 
@@ -28,7 +27,6 @@ class SharedMergeTreeNewPartsLoader
 {
 public:
     SharedMergeTreeNewPartsLoader(const MergeTreeData & storage_, DiskPtr disk_, LoggerPtr log_);
-    ~SharedMergeTreeNewPartsLoader();
 
     void onQuery() noexcept;
 
@@ -36,6 +34,7 @@ public:
     bool shouldLoad(const SharedMergeTree::PartRecord & record) const;
 
     /// Loads the archive of an open part. Returns at once. If too many parts of the table are waiting already, the part is left out.
+    /// `DROP` and shutdown do not wait for this, because the object storage can hang. So a job uses nothing of the table.
     void schedule(const MergeTreeData::DataPartPtr & part) noexcept;
 
     /// The same in this thread, for a part that is not open yet. `path` is on the disk of the table.
@@ -46,10 +45,6 @@ public:
     /// columns. Not for parts that were removed in another way, because then a clone often uses the same object.
     void onMerged(const String & part_directory, const String & object_path);
     void onForgotten(const String & part_directory) noexcept;
-
-    /// No job uses the table after that, and no new one begins. Waits only for those that are loading a part at the moment. The others can
-    /// stand behind those of all other tables, and end without a request when it is their turn.
-    void stop();
 
 private:
     const MergeTreeData & storage;
@@ -63,16 +58,8 @@ private:
     /// The path of the archive in the object storage by the directory of the part
     UnorderedMapWithMemoryTracking<String, String> merged_parts;
 
-    /// Shared with the jobs, because those that have not begun can outlive the table.
-    struct Jobs
-    {
-        std::mutex mutex;
-        std::condition_variable job_ended;
-        size_t waiting = 0;
-        size_t running = 0;
-        bool stopped = false;
-    };
-    const std::shared_ptr<Jobs> jobs = std::make_shared<Jobs>();
+    /// Of this table, waiting or running. Shared with them, because nobody waits for them.
+    const std::shared_ptr<std::atomic<size_t>> jobs = std::make_shared<std::atomic<size_t>>(0);
 };
 
 }

@@ -50,11 +50,6 @@ SharedMergeTreeNewPartsLoader::SharedMergeTreeNewPartsLoader(const MergeTreeData
 {
 }
 
-SharedMergeTreeNewPartsLoader::~SharedMergeTreeNewPartsLoader()
-{
-    stop();
-}
-
 void SharedMergeTreeNewPartsLoader::onQuery() noexcept
 {
     last_query_time.store(getTime(), std::memory_order_relaxed);
@@ -78,72 +73,24 @@ bool SharedMergeTreeNewPartsLoader::shouldLoad(const PartRecord & record) const
     return archive != record.blobs.end() && archive->size <= max_bytes && record.metadata_end < archive->size;
 }
 
-void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & part) noexcept
+static ReadSettings getSettingsToLoad(const MergeTreeData & storage)
 {
-    {
-        std::lock_guard lock(jobs->mutex);
-        if (jobs->stopped || jobs->waiting + jobs->running >= max_jobs_of_table)
-        {
-            ProfileEvents::increment(ProfileEvents::SharedMergeTreeNewPartsNotLoaded);
-            return;
-        }
-        ++jobs->waiting;
-    }
-
-    bool is_scheduled = false;
-    try
-    {
-        is_scheduled = getSharedMergeTreeCacheHintsThreadPool().get().trySchedule([this, table_jobs = jobs, weak_part = std::weak_ptr(part)]
-        {
-            {
-                /// `this` and the part are only there if the table was not stopped.
-                std::lock_guard lock(table_jobs->mutex);
-                --table_jobs->waiting;
-                if (table_jobs->stopped)
-                    return;
-                ++table_jobs->running;
-            }
-            /// The part goes before the job ends, because it uses the table.
-            SCOPE_EXIT({
-                std::lock_guard lock(table_jobs->mutex);
-                --table_jobs->running;
-                table_jobs->job_ended.notify_all();
-            });
-            setThreadName(ThreadName::MERGETREE_PREWARM_CACHE);
-            /// It can be merged by now.
-            const auto locked_part = weak_part.lock();
-            if (!locked_part || locked_part->getState() != MergeTreeDataPartState::Active)
-                return;
-            const auto path = std::filesystem::path(locked_part->getDataPartStorage().getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
-            load(path, disk->getFileSize(path));
-        });
-    }
-    catch (...)
-    {
-        tryLogCurrentException(log, "Cannot load a new part in the background", LogsLevel::information);
-    }
-
-    if (!is_scheduled)
-    {
-        ProfileEvents::increment(ProfileEvents::SharedMergeTreeNewPartsNotLoaded);
-        std::lock_guard lock(jobs->mutex);
-        --jobs->waiting;
-    }
+    auto settings = storage.getContext()->getReadSettings();
+    settings.filesystem_cache_settings.read_if_exists_otherwise_bypass = false;
+    settings.remote_fs_settings.method = RemoteFSReadMethod::read;
+    settings.remote_fs_settings.prefetch = false;
+    return settings;
 }
 
-void SharedMergeTreeNewPartsLoader::load(const String & path, size_t size) const noexcept
+static void loadFile(const IDisk & disk, const String & path, size_t size, const ReadSettings & settings, const LoggerPtr & log) noexcept
 {
     try
     {
-        auto settings = storage.getContext()->getReadSettings();
         if (!settings.enable_filesystem_cache)
             return;
-        settings.filesystem_cache_settings.read_if_exists_otherwise_bypass = false;
-        settings.remote_fs_settings.method = RemoteFSReadMethod::read;
-        settings.remote_fs_settings.prefetch = false;
 
         /// Reading the whole file with one request writes it to the cache. The bytes themselves are not needed.
-        auto in = disk->readFile(path, settings.adjustBufferSize(size), size);
+        auto in = disk.readFile(path, settings.adjustBufferSize(size), size);
         in->setReadUntilPosition(size);
         in->ignore(size);
         ProfileEvents::increment(ProfileEvents::SharedMergeTreeNewPartsLoaded);
@@ -151,6 +98,50 @@ void SharedMergeTreeNewPartsLoader::load(const String & path, size_t size) const
     catch (...)
     {
         /// The query that needs the part reads it itself, and reports the error if there still is one.
+        tryLogCurrentException(log, fmt::format("Cannot load {} into the filesystem cache", path), LogsLevel::information);
+    }
+}
+
+void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & part) noexcept
+{
+    bool is_scheduled = false;
+    if (jobs->fetch_add(1) < max_jobs_of_table)
+    {
+        try
+        {
+            const auto path = std::filesystem::path(part->getDataPartStorage().getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
+            is_scheduled = getSharedMergeTreeCacheHintsThreadPool().get().trySchedule(
+                [jobs_of_table = jobs, disk_of_table = disk, weak_part = std::weak_ptr(part), path = path.string(),
+                    size = disk->getFileSize(path), settings = getSettingsToLoad(storage), table_log = log]
+            {
+                SCOPE_EXIT({ --*jobs_of_table; });
+                setThreadName(ThreadName::MERGETREE_PREWARM_CACHE);
+                /// It can be merged by now, or the table is gone. The pointer is not locked, because the part must not outlive the table.
+                if (!weak_part.expired())
+                    loadFile(*disk_of_table, path, size, settings, table_log);
+            });
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Cannot load a new part in the background", LogsLevel::information);
+        }
+    }
+
+    if (!is_scheduled)
+    {
+        ProfileEvents::increment(ProfileEvents::SharedMergeTreeNewPartsNotLoaded);
+        --*jobs;
+    }
+}
+
+void SharedMergeTreeNewPartsLoader::load(const String & path, size_t size) const noexcept
+{
+    try
+    {
+        loadFile(*disk, path, size, getSettingsToLoad(storage), log);
+    }
+    catch (...)
+    {
         tryLogCurrentException(log, fmt::format("Cannot load {} into the filesystem cache", path), LogsLevel::information);
     }
 }
@@ -181,13 +172,6 @@ void SharedMergeTreeNewPartsLoader::onForgotten(const String & part_directory) n
         /// It leaves the cache when that is full.
         tryLogCurrentException(log, fmt::format("Cannot drop the merged part {} from the filesystem cache", part_directory), LogsLevel::information);
     }
-}
-
-void SharedMergeTreeNewPartsLoader::stop()
-{
-    std::unique_lock lock(jobs->mutex);
-    jobs->stopped = true;
-    jobs->job_ended.wait(lock, [this] { return jobs->running == 0; });
 }
 
 }
