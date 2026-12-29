@@ -47,7 +47,8 @@ function create()
 }
 
 function count_retired() { sql "SELECT count() FROM system.zookeeper WHERE path = '$path/retired'"; }
-function get_round() { sql "SELECT mzxid FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"; }
+# 0 if there was none yet.
+function get_round() { sql "SELECT max(mzxid) FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"; }
 
 # A complete round of the replica $1.
 function clean()
