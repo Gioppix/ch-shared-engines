@@ -30,10 +30,12 @@ trap clean_up EXIT
 function show()
 {
     local call
-    for call in "mergeTreeIndex(currentDatabase(), r2, with_marks = true)" "mergeTreeTextIndex(currentDatabase(), r2, words)" \
-        "mergeTreeCodecBlockCounts(currentDatabase(), r2)" "mergeTreeAnalyzeIndexes(currentDatabase(), r2)"
+    # `mergeTreeAnalyzeIndexes` has always waited, but after it had taken its list of parts. It comes first, before another one opens the part.
+    for call in "mergeTreeAnalyzeIndexes(currentDatabase(), r2)" "mergeTreeAnalyzeIndexes(currentDatabase(), r2, 1, $names)" \
+        "mergeTreeIndex(currentDatabase(), r2, with_marks = true)" "mergeTreeTextIndex(currentDatabase(), r2, words)" \
+        "mergeTreeCodecBlockCounts(currentDatabase(), r2)"
     do
-        echo "${call%%(*} $(sql "SELECT uniqExact(part_name) FROM $call $1" | grep -oE '^[0-9]+$|\([A-Z_]{8,}\)' | head -n 1)"
+        echo "${call/currentDatabase(), /}: $(sql "SELECT uniqExact(part_name) FROM $call $1" | grep -oE '^[0-9]+$|\([A-Z_]{8,}\)' | head -n 1)"
     done
 }
 
@@ -50,12 +52,10 @@ sql "SYSTEM ENABLE FAILPOINT smt_open_part_pause"
 sql "INSERT INTO r1 VALUES (2, 'two')"
 timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_open_part_pause PAUSE"
 
+names=$(sql "SELECT arraySort(groupArray(name)) FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND active")
+
 echo "-- the second part is not open: they wait until their time limit"
 show "SETTINGS max_execution_time = 1"
-
-echo "-- with a list of parts, the caller sees which one is missing"
-names=$(sql "SELECT arraySort(groupArray(name)) FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND active")
-sql "SELECT count() FROM mergeTreeAnalyzeIndexes(currentDatabase(), r2, 1, $names)"
 
 echo "-- it cannot be opened"
 sql "SYSTEM ENABLE FAILPOINT smt_open_part_fail"

@@ -326,11 +326,7 @@ StorageMergeTreeAnalyzeIndexes::StorageMergeTreeAnalyzeIndexes(
     if (!merge_tree_data)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Storage MergeTreeAnalyzeIndexes expected MergeTree table, got: {}", source_table->getName());
 
-    /// With a list of parts, the distributed index analysis asks for them. It analyzes the parts that are missing here on the initiator, so
-    /// nobody has to wait for them.
-    data_parts = parts_.empty()
-        ? merge_tree_data->getDataPartsVectorForIntrospection({MergeTreeData::DataPartKind::Regular}, context)
-        : merge_tree_data->getDataPartsVectorForInternalUsage();
+    data_parts = merge_tree_data->getDataPartsVectorForIntrospection({MergeTreeData::DataPartKind::Regular}, context);
     std::erase_if(data_parts, [](const MergeTreeData::DataPartPtr & part) { return part->isEmpty(); });
     if (!parts_.empty())
     {
