@@ -647,6 +647,7 @@ void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Def
         TableState nothing;
         nothing.incarnation = table.getMarker().incarnation;
         nothing.generation = recovery.generation;
+        nothing.definition = definition.create_query;
         StateFold fold(std::move(nothing), definition.token_window);
         fold.apply(recovery.position, entry);
         const auto name = StateName{
