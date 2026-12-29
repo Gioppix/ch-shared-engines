@@ -180,7 +180,8 @@ FROM system.shared_merge_tree_epochs WHERE database = 'db' AND table = 'events';
 | `last_cleaning_error` is not empty | the cleaner cannot delete | remove the cause it names. If it is the brake or `SYSTEM STOP CLEANUP`, switch the deletion on again |
 | the same replica has `holds_cleaning = 1` and the same `applied` for more than a minute | it does not follow | "A replica is behind", on that server |
 | an old entry in `oldest_entry_in_use` | a long query or a backup uses old parts | wait, or end the query (`system.processes` on that server) |
-| nothing of this | more is written than the cleaner removes | `shared_merge_tree_max_deleted_objects_per_hour` (1,000,000) can be too low for this table |
+| nothing of this, and fewer than 100 entries | the cleaner waits until a round is worth it, up to 20 x `cleanup_delay_period` (10 minutes by default) | nothing |
+| nothing of this, and the log goes on growing | more is written than the cleaner removes | `shared_merge_tree_max_deleted_objects_per_hour` (1,000,000) can be too low for this table |
 
 ## The bucket grows
 

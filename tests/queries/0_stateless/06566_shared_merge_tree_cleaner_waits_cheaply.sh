@@ -14,6 +14,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # The tables are not dropped at the end: the merge gate compares them with the object storage after the test.
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE/t"
+start=$(date +%s)
 
 function sql()
 {
@@ -35,7 +36,7 @@ function count_requests()
 {
     sql "SYSTEM FLUSH LOGS zookeeper_log"
     sql "SELECT countIf(op_num = 'Create' AND path = '$path/cleaner'), countIf(op_num = 'Exists' AND path = '$path/retired') FROM system.zookeeper_log
-        WHERE type = 'Request' AND startsWith(path, '$path/') FORMAT TSV"
+        WHERE event_time >= toDateTime($start) AND type = 'Request' AND startsWith(path, '$path/') FORMAT TSV"
 }
 
 for i in 1 2; do
