@@ -25,6 +25,9 @@ SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = 0, min_b
 CREATE TABLE many (k UInt64, v UInt64, s String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/many', '1') ORDER BY k
 SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, prewarm_mark_cache = 0,
     use_primary_key_cache = 0, index_granularity = 100, enable_block_number_column = 0, enable_block_offset_column = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1, auto_statistics_types = '';
+CREATE TABLE pairs (p UInt8, k UInt64, v UInt64, s String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/pairs', '1') PARTITION BY p ORDER BY k
+SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, prewarm_mark_cache = 0,
+    use_primary_key_cache = 0, index_granularity = 100, enable_block_number_column = 0, enable_block_offset_column = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1;
 CREATE TABLE plain (k UInt64, v UInt64, s String) ENGINE = MergeTree ORDER BY k
 SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, prewarm_mark_cache = 0,
     use_primary_key_cache = 0, index_granularity = 100, enable_block_number_column = 0, enable_block_offset_column = 0;
@@ -37,6 +40,8 @@ INSERT INTO explained SELECT number, number * 2, toString(number) FROM numbers(1
 INSERT INTO without SELECT number, number * 2, toString(number) FROM numbers(1000) SETTINGS materialize_statistics_on_insert = 1;
 INSERT INTO plain SELECT number, number * 2, toString(number) FROM numbers(1000) SETTINGS materialize_statistics_on_insert = 1;
 INSERT INTO t SELECT number + 10000, number, 'another part' FROM numbers(1000);
+INSERT INTO pairs SELECT number % 10, number, number, toString(number) FROM numbers(10000);
+INSERT INTO pairs SELECT number % 10, number + 5000, number, toString(number) FROM numbers(10000, 10000);
 INSERT INTO many SELECT number, number, toString(number) FROM numbers(800)
     SETTINGS max_block_size = 100, max_insert_block_size = 100, min_insert_block_size_rows = 1, min_insert_block_size_bytes = 1, max_insert_threads = 1;
 
@@ -47,6 +52,7 @@ SYSTEM UNLOAD PRIMARY KEY explained;
 SYSTEM UNLOAD PRIMARY KEY without;
 SYSTEM UNLOAD PRIMARY KEY plain;
 SYSTEM UNLOAD PRIMARY KEY many;
+SYSTEM UNLOAD PRIMARY KEY pairs;
 
 SELECT * FROM t WHERE k = 555 SETTINGS log_comment = '1 with the primary index';
 -- With several conditions, the primary index is needed earlier, to decide whether it is worth it to load statistics.
@@ -60,6 +66,18 @@ SELECT count() > 0 FROM (EXPLAIN indexes = 1 SELECT * FROM explained WHERE k = 5
 -- Eight parts have too many files, and here nobody would need them.
 SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = 'many' AND active;
 SELECT * FROM many WHERE k = 1000000 SETTINGS log_comment = '8 many parts';
+
+-- With several parts, threads load the primary indexes. The marks must not wait for them. Each partition has two parts that nobody has read.
+SELECT * FROM pairs WHERE p = 0 AND k = 5550 SETTINGS log_comment = 'several parts';
+SELECT * FROM pairs WHERE p = 1 AND k = 5551 SETTINGS log_comment = 'several parts';
+SELECT * FROM pairs WHERE p = 2 AND k = 5552 SETTINGS log_comment = 'several parts';
+SELECT * FROM pairs WHERE p = 3 AND k = 5553 SETTINGS log_comment = 'several parts';
+SELECT * FROM pairs WHERE p = 4 AND k = 5554 SETTINGS log_comment = 'several parts';
+SELECT * FROM pairs WHERE p = 5 AND k = 5555 SETTINGS log_comment = 'several parts';
+SELECT * FROM pairs WHERE p = 6 AND k = 5556 SETTINGS log_comment = 'several parts';
+SELECT * FROM pairs WHERE p = 7 AND k = 5557 SETTINGS log_comment = 'several parts';
+SELECT * FROM pairs WHERE p = 8 AND k = 5558 SETTINGS log_comment = 'several parts';
+SELECT * FROM pairs WHERE p = 9 AND k = 5559 SETTINGS log_comment = 'several parts';
 
 -- The primary index is in memory, so nothing is loaded together with it. The marks of the first query are still in the cache.
 SELECT * FROM t WHERE k = 777 SETTINGS log_comment = '7 the second query';
@@ -82,6 +100,11 @@ SELECT count(), uniqExact(ProfileEvents['LoadedMarksFiles'])
 FROM system.query_log
 WHERE current_database = currentDatabase() AND event_date >= yesterday() AND type = 'QueryFinish'
     AND log_comment IN ('2 several conditions', '3 projections', '4 the setting is off', '5 another engine');
+
+-- One of the two parts has the row, and five files with marks. The other one is excluded by its primary index, but that is not known in time.
+SELECT count(), countIf(ProfileEvents['LoadedMarksFiles'] + ProfileEvents['LoadingMarksTasksCanceled'] >= 6)
+FROM system.query_log
+WHERE current_database = currentDatabase() AND event_date >= yesterday() AND type = 'QueryFinish' AND log_comment = 'several parts';
 
 -- The audit after the tests knows only `SharedMergeTree`.
 DROP TABLE plain SYNC;

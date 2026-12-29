@@ -539,12 +539,13 @@ bool MergeTreeDataSelectExecutor::hasFewerMarksToReadThan(
         return {};
     };
 
+    /// Before the primary indexes, because whoever loads one holds its mutex, and this asks whether it is in memory.
+    const auto marks_ahead = loadMarksAhead(parts, read);
     /// If the analysis stops early, the read itself still needs the indexes that are already being loaded.
     const auto read_ahead = loadPrimaryIndexesAhead(parts, settings, [&](const RangesInDataPart & part)
     {
         return !probe_cache || !find_in_probe_cache(part, SkipIndexOrderCache::makeKey(*part.data_part));
     });
-    const auto marks_ahead = loadMarksAhead(parts, read);
 
     auto probe_part = [&](const RangesInDataPart & part) -> size_t
     {
@@ -2062,10 +2063,11 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
         /// Without a condition for the primary key or the offset in the part the index is not used, see `markRangesFromPKRange`.
         const bool uses_primary_index = use_primary_key
             && !(is_useless(key_condition) && is_useless(part_offset_condition) && is_useless(total_offset_condition));
+        /// Before the primary indexes, because whoever loads one holds its mutex, and this asks whether it is in memory.
+        const auto marks_ahead = loadMarksAhead(parts_with_ranges, uses_primary_index ? filter_context.read : nullptr);
         const auto read_ahead = uses_primary_index
             ? loadPrimaryIndexesAhead(parts_with_ranges, settings, [](const RangesInDataPart &) { return true; })
             : nullptr;
-        const auto marks_ahead = loadMarksAhead(parts_with_ranges, uses_primary_index ? filter_context.read : nullptr);
 
         auto process_part = [&](size_t part_index)
         {
