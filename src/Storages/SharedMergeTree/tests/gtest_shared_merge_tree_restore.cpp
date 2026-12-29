@@ -513,6 +513,16 @@ protected:
         storage = std::make_shared<LocalObjectStorage>(LocalObjectStorageSettings("test", directory->path(), /*read_only_=*/ false));
         addTable(source);
         objects(source).writeOnce(getGenerationStartName(3), GenerationStart{writeFirstState(objects(source), lost(parts)).toString(), {}});
+        waitUntilNotInUse();
+    }
+
+    /// Everything that the object storage has is older than the last sign of life may be.
+    void waitUntilNotInUse() const
+    {
+        const auto time = std::filesystem::file_time_type::clock::now() - std::chrono::minutes(6);
+        for (const auto & file : std::filesystem::recursive_directory_iterator(directory->path()))
+            if (file.is_regular_file())
+                std::filesystem::last_write_time(file.path(), time);
     }
 
     void addTable(const String & incarnation) const
@@ -605,11 +615,6 @@ protected:
         for (const auto & owner : session.getChildren("/smt/refs"))
             EXPECT_TRUE(session.getChildren("/smt/refs/" + owner).empty());
     }
-
-    void makeOld(const String & path) const
-    {
-        std::filesystem::last_write_time(directory->path() + "/" + path, std::filesystem::file_time_type::clock::now() - std::chrono::minutes(6));
-    }
 };
 
 TEST_F(SharedMergeTreeRestoreStatementTest, Recover)
@@ -699,9 +704,20 @@ TEST_F(SharedMergeTreeRestoreStatementTest, NextKeeperIsLost)
         {
         }
         zk = makeEmptyKeeper();
+        waitUntilNotInUse();
         run(zk);
         expectRecovered(*zk);
     });
+}
+
+/// Otherwise a second Keeper takes the table from the first one, which has just recovered it.
+TEST_F(SharedMergeTreeRestoreStatementTest, RecoveredTableIsInUse)
+{
+    run(zk);
+    const auto another = makeEmptyKeeper();
+    EXPECT_EQ(getError(another), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_FALSE(another->exists("/t"));
+    expectRecovered(*zk);
 }
 
 TEST_F(SharedMergeTreeRestoreStatementTest, InUse)
@@ -712,7 +728,7 @@ TEST_F(SharedMergeTreeRestoreStatementTest, InUse)
     EXPECT_FALSE(zk->exists("/t"));
     EXPECT_FALSE(objects(source).tryRead<GenerationEnd>(getGenerationEndName(3)));
 
-    makeOld(cross + "/alive");
+    waitUntilNotInUse();
     Delta delta;
     LogEntry entry;
     entry.type = "empty";
@@ -727,7 +743,7 @@ TEST_F(SharedMergeTreeRestoreStatementTest, InUse)
     EXPECT_EQ(getError(zk), ErrorCodes::TABLE_IS_READ_ONLY);
     EXPECT_FALSE(zk->exists("/t"));
 
-    makeOld("recovery/" + source + "/" + name);
+    waitUntilNotInUse();
     run(zk);
     expectRecovered(*zk);
 }

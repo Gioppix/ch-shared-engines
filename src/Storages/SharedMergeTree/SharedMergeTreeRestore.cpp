@@ -236,9 +236,12 @@ void SharedMergeTreeRestore::checkNotInUse(const TableObject & source) const
     for (const auto & object : callbacks.get_root_objects(source.root_id).listWithTimes())
         if (object.name == "alive")
             check(object, fmt::format("the sign of life of its root {}", source.root_id));
+    /// All that the table writes itself, also at its beginning: a table that was recovered a moment ago has no delta yet. The other objects
+    /// are from attempts to recover it.
     for (const auto & object : objects.listWithTimes())
-        if (object.name.starts_with("delta-"))
-            check(object, object.name);
+        for (const auto * prefix : {"first-", "start-", "base-", "delta-"})
+            if (object.name.starts_with(prefix))
+                check(object, object.name);
 }
 
 std::optional<UInt64> SharedMergeTreeRestore::closeGeneration(const SharedMergeTreeRecoveryObjects & source_objects) const
