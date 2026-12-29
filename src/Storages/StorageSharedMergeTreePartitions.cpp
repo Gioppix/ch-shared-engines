@@ -849,6 +849,15 @@ void StorageSharedMergeTree::checkHasReadParts() const
         session->getJoined();
 }
 
+/// Unlike `getTotals`, it does not depend on whether queries can see each part already.
+static size_t getSizeOfRecords(const SharedMergeTreePartsUpdater::Snapshot & snapshot)
+{
+    size_t size = 0;
+    for (const auto & part : snapshot.parts)
+        size += part.record->bytes;
+    return size;
+}
+
 void StorageSharedMergeTree::checkTableSizeBelowDropLimit(ContextPtr query_context) const
 {
     const auto & setting = query_context->getSettingsRef()[Setting::max_table_size_to_drop];
@@ -864,7 +873,7 @@ void StorageSharedMergeTree::checkTableSizeBelowDropLimit(ContextPtr query_conte
     try
     {
         checkHasReadParts();
-        size = updater->getTotals().bytes;
+        size = getSizeOfRecords(updater->getSnapshot());
     }
     catch (...)
     {
@@ -925,11 +934,8 @@ void StorageSharedMergeTree::checkPartitionCanBeDropped(const ASTPtr & partition
     const auto * partition_ast = partition->as<ASTPartition>();
     const auto snapshot = partition_ast && partition_ast->all
         ? updater->getSnapshot() : updater->getSnapshot(NameSet{getPartitionIDFromQuery(partition, query_context)});
-    size_t size = 0;
-    for (const auto & part : snapshot.parts)
-        size += part.record->bytes;
     const auto table_id = getStorageID();
-    getContext()->checkPartitionCanBeDropped(table_id.database_name, table_id.table_name, size, limit);
+    getContext()->checkPartitionCanBeDropped(table_id.database_name, table_id.table_name, getSizeOfRecords(snapshot), limit);
 }
 
 void StorageSharedMergeTree::checkPartCanBeDropped(const String & part_name, ContextPtr query_context)
