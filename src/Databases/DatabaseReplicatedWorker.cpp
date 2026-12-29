@@ -209,7 +209,7 @@ std::optional<DatabaseReplicatedDDLWorker::MissingQuery> DatabaseReplicatedDDLWo
     DatabaseReplicated & database, const ZooKeeperPtr & zookeeper, const String & entry_name)
 {
     DatabaseReplicatedTask task(entry_name, zkutil::joinZooKeeperPath(database.zookeeper_path, "log", entry_name), &database);
-    const auto nodes = zookeeper->tryGet(Strings{
+    auto nodes = zookeeper->tryGet(Strings{
         task.entry_path,
         zkutil::joinZooKeeperPath(task.entry_path, "committed"),
         zkutil::joinZooKeeperPath(task.getShardNodePath(), "executed")});

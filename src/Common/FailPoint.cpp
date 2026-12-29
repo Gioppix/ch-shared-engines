@@ -73,6 +73,8 @@ namespace DB
     REGULAR(file_checker_repair_memory_limit_exceeded) \
     ONCE(rocksdb_rename_throw_filesystem_error) \
     REGULAR(rocksdb_rename_fail_reopen) \
+    ONCE(smt_commit_alter_zk_fail_after_op) \
+    ONCE(smt_commit_alter_zk_fail_before_op) \
     ONCE(smt_commit_merge_mutate_zk_fail_after_op) \
     ONCE(smt_commit_merge_mutate_zk_fail_before_op) \
     ONCE(smt_commit_partition_zk_fail_after_op) \
