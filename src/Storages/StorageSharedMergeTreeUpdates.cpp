@@ -33,6 +33,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_update_pause_before_block_number[];
     extern const char smt_update_pause_after_block_number[];
 }
 
@@ -159,6 +160,7 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
     const auto metadata_handle = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
     holder.metadata_snapshot = metadata_handle;
     checkTTLsReadNoUpdatedColumn(*holder.metadata_snapshot, commands.getAllUpdatedColumns());
+    FailPointInjection::pauseFailPoint(FailPoints::smt_update_pause_before_block_number);
     /// Before the block numbers, see below.
     const auto view = table.readMutations(*joined->keeper);
     const auto partitions = getPartitionsToMutate(view, commands, query_context, /*commands_run_in_background=*/ false);
