@@ -134,7 +134,8 @@ private:
     bool closeLostEpochs(const Joined & current);
     void compactClosedEpochs(const Joined & current);
     /// Returns false if something is left, also if it only has to wait.
-    bool removeGarbage(const Joined & current);
+    /// `is_complete`: this round has seen everything that nobody needs any more.
+    bool removeGarbage(const Joined & current, bool & is_complete);
     enum class Outcome
     {
         Done,
@@ -240,8 +241,10 @@ private:
     /// The entries of the log that were still there when this replica looked last, and the ones that it has applied since.
     struct WaitingEntry
     {
-        SharedMergeTreeKeeper::Holding::Entry age;
+        SharedMergeTreeKeeper::Holding::Entry age{};
         bool has_removed_parts = false;
+        /// It is older than the epoch, and no round could read it yet, so nothing of the above is known.
+        bool is_unread = false;
     };
     MapWithMemoryTracking<Int64, WaitingEntry> waiting;
     /// A lower bound of the clock of Keeper, and the time since then.
@@ -305,8 +308,10 @@ private:
     /// Read before the last round, so whatever has changed since then is different in the next one.
     std::optional<SharedMergeTreeKeeper::CleaningLook> last_look;
     Stopwatch round_watch;
-    /// It had an error, or something is left that a look at Keeper does not show.
+    /// It had an error or no lease, or it ended early, so something can be left that a look at Keeper does not show.
     bool must_repeat_round = false;
+    /// Nothing was left after it, except for entries that are too young.
+    bool was_round_finished = false;
     bool has_removed_something = false;
     /// The time until the next look at Keeper. It grows as long as nothing can be removed.
     UInt64 look_delay_ms = 0;

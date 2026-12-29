@@ -533,7 +533,11 @@ public:
         /// The newest entry always stays, because a join needs it. If it has removed parts too,
         /// another entry has to follow before they can go.
         bool is_newest_garbage = false;
+        /// It was read and has removed no part.
+        bool is_newest_empty = false;
         Int64 newest_entry = -1;
+        /// Nothing was left out because it was too much for one call.
+        bool is_complete = true;
         /// Nothing is left, not even something that has to wait for a replica: each open epoch has passed all entries of the log, and
         /// these are only the newest one, if it has removed no part, and the ones that are too young. A `retired` record can still
         /// wait for its last reference. It goes when a part is deleted, so there is a round then. While `Holding::holds_all` is set,

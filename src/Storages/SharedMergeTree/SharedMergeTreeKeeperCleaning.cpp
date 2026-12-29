@@ -213,7 +213,6 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
     VectorWithMemoryTracking<Int64> selected;
     size_t unused_entries = 0;
     size_t used_entries = 0;
-    bool is_newest_empty = false;
     for (const auto sequence : sequences)
     {
         if (sequence > passed_by_all)
@@ -228,7 +227,10 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
         }
         auto & count = is_used ? used_entries : unused_entries;
         if (count == max_entries)
+        {
+            result.is_complete &= is_used;
             continue;
+        }
         ++count;
         selected.push_back(sequence);
     }
@@ -258,7 +260,7 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
             if (garbage.parts.empty())
             {
                 if (is_newest)
-                    is_newest_empty = true;
+                    result.is_newest_empty = true;
                 else
                     result.empty_entries.push_back(*garbage.sequence);
             }
@@ -277,7 +279,7 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
 
     /// These parts have waited already before their entry has gone.
     auto & retired = lists[1].names;
-    result.is_finished = sequences.size() == result.held + is_newest_empty && !(holding.holds_all && result.held + retired.size());
+    result.is_finished = sequences.size() == result.held + result.is_newest_empty && !(holding.holds_all && result.held + retired.size());
     if (holding.holds_all)
     {
         result.held += retired.size();
@@ -322,7 +324,10 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
     if (being_deleted.size() > max_uids_in_list)
     {
         if (std::erase_if(result.garbage, [&](const auto & garbage) { return !is_begun(garbage); }))
+        {
             result.is_finished = false;
+            result.is_complete = false;
+        }
     }
     else
         std::ranges::stable_partition(result.garbage, is_begun);

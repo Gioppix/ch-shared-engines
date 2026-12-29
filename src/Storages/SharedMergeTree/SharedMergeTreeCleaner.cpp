@@ -178,16 +178,9 @@ void SharedMergeTreeCleaner::wakeup()
 
 void SharedMergeTreeCleaner::onEntry(Int64 number, const SharedMergeTree::LogEntry & entry, Int64 czxid, Int64 ctime) noexcept
 {
+    bool has_many_entries = false;
     try
     {
-        bool has_many_entries = false;
-        {
-            std::lock_guard lock(mutex);
-            has_many_entries = isMany(waiting.size());
-        }
-        /// First, because the entry itself has to go one day, too.
-        scheduleNextRun(/*is_urgent=*/ has_many_entries);
-
         std::lock_guard lock(mutex);
         setDue();
         must_check_ranges |= !entry.void_ranges.empty();
@@ -199,12 +192,22 @@ void SharedMergeTreeCleaner::onEntry(Int64 number, const SharedMergeTree::LogEnt
         is_complete = was_complete;
         setKeeperTime(ctime);
         waiting.insert_or_assign(number, WaitingEntry{{ctime, hasDroppedParts(entry)}, !entry.removed.empty()});
+        has_many_entries = isMany(waiting.size());
     }
     catch (...)
     {
         tryLogCurrentException(log, "Cannot remember a new entry of the log");
         std::lock_guard lock(mutex);
         is_full_round_requested = true;
+    }
+    try
+    {
+        /// Afterwards. A run in between would not know the entry, and would schedule no other one.
+        scheduleNextRun(/*is_urgent=*/ has_many_entries);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot schedule the next round");
     }
 }
 
@@ -321,6 +324,15 @@ SharedMergeTreeCleaner::Estimate SharedMergeTreeCleaner::estimateWork(const Shar
     size_t ready_entries = 0;
     for (const auto & [number, entry] : waiting)
     {
+        const bool is_needed = look && (number > look->passed_by_all || look->in_use.contains(number));
+        /// It can have removed parts long ago, also if it is the newest one.
+        if (entry.is_unread)
+        {
+            res.is_finished = false;
+            res.is_late = true;
+            res.is_worth_a_round |= !is_needed;
+            continue;
+        }
         /// The newest one stays. If it has removed parts, the round adds an empty one after it.
         if (!entry.has_removed_parts && number == waiting.rbegin()->first)
             continue;
@@ -331,7 +343,7 @@ SharedMergeTreeCleaner::Estimate SharedMergeTreeCleaner::estimateWork(const Shar
         const bool is_late = ready_time + max_delay_ms <= now;
         res.is_finished &= !is_ready;
         res.is_late |= is_late;
-        if (look && (number > look->passed_by_all || look->in_use.contains(number)))
+        if (is_needed)
             continue;
         ready_entries += is_ready;
         if (is_late)
@@ -351,9 +363,12 @@ bool SharedMergeTreeCleaner::isRoundNeeded(const Joined & current)
     const auto session_id = current.keeper->getClientID();
     for (const auto & [_, observed] : observed_epochs)
         must_run |= observed.session_id != session_id || observed.watch.elapsedMilliseconds() >= observed.wait_ms;
+    UInt64 seen_events = 0;
     {
         std::lock_guard lock(mutex);
-        must_run |= is_full_round_requested;
+        seen_events = due_events;
+        /// A lost replica can have released the last reference to a part whose objects are still there.
+        must_run |= is_full_round_requested || must_check_references;
     }
 
     auto finish = [&](const Estimate & estimate, bool is_finished)
@@ -362,7 +377,7 @@ bool SharedMergeTreeCleaner::isRoundNeeded(const Joined & current)
         if (has_sweep_failed)
             return;
         std::lock_guard lock(mutex);
-        if (is_finished)
+        if (is_finished && due_events == seen_events)
             due.reset();
         else if (!estimate.is_late)
             due.emplace();
@@ -375,8 +390,14 @@ bool SharedMergeTreeCleaner::isRoundNeeded(const Joined & current)
         {
             finish(estimate, estimate.is_finished && observed_epochs.empty());
             look_delay_ms = period_ms;
-            if (estimate.wait_ms || !observed_epochs.empty() || getSweepDelayMs())
-                scheduleRun(estimate.wait_ms.value_or(std::numeric_limits<UInt32>::max()), NextRun::Distant);
+            auto wait_ms = estimate.wait_ms;
+            /// In any case, if this replica overlooks something.
+            if (!was_round_finished)
+                wait_ms = std::min(
+                    wait_ms.value_or(std::numeric_limits<UInt64>::max()),
+                    max_periods_without_round * period_ms - std::min(max_periods_without_round * period_ms, round_watch.elapsedMilliseconds()));
+            if (wait_ms || !observed_epochs.empty() || getSweepDelayMs())
+                scheduleRun(wait_ms.value_or(std::numeric_limits<UInt32>::max()), NextRun::Distant);
             return false;
         }
     }
@@ -391,9 +412,8 @@ bool SharedMergeTreeCleaner::isRoundNeeded(const Joined & current)
         {
             return entry.first < newest && !std::ranges::binary_search(look->log, entry.first);
         });
-        /// They are older than the epoch, so nothing is known about their age. Unlike the others, the newest one can have to stay for ever.
         for (const auto number : look->log)
-            waiting.try_emplace(number, WaitingEntry{{}, /*has_removed_parts=*/ number != newest});
+            waiting.try_emplace(number, WaitingEntry{.is_unread = true});
     }
     catch (...)
     {
@@ -450,6 +470,7 @@ void SharedMergeTreeCleaner::run()
         has_lost_writes = false;
         last_look.reset();
         must_repeat_round = false;
+        was_round_finished = false;
         look_delay_ms = 0;
     }
     if (current && !isRoundNeeded(*current))
@@ -495,7 +516,13 @@ void SharedMergeTreeCleaner::run()
         must_repeat_round |= !is_complete_step;
         return is_complete_step;
     });
-    run_step("remove unused parts", [&] { return removeGarbage(*current); });
+    run_step("remove unused parts", [&]
+    {
+        bool is_complete = false;
+        const bool is_finished = removeGarbage(*current, is_complete);
+        must_repeat_round |= !is_complete;
+        return is_finished && is_complete;
+    });
     /// The last one, because it can take long.
     run_step("sweep the objects that belong to nobody", [&] { return sweep(current); });
     if (isStopped())
@@ -512,7 +539,9 @@ void SharedMergeTreeCleaner::run()
         std::lock_guard lock(mutex);
         has_many_entries = isMany(waiting.size());
     }
-    if (is_done || has_removed_something || has_many_entries || current_sweep)
+    was_round_finished = is_done;
+    /// Without a session, nothing was looked at.
+    if (!current || is_done || has_removed_something || has_many_entries || current_sweep)
         look_delay_ms = period_ms;
     else
         look_delay_ms = std::min(2 * std::max(look_delay_ms, period_ms), max_delay_periods * period_ms);
@@ -640,7 +669,7 @@ void SharedMergeTreeCleaner::compactClosedEpochs(const Joined & current)
             "The replicas of this table restart very often");
 }
 
-bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
+bool SharedMergeTreeCleaner::removeGarbage(const Joined & current, bool & is_complete)
 {
     auto & keeper = *current.keeper;
     const auto & table = *current.table;
@@ -702,6 +731,8 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
             std::lock_guard lock(mutex);
             for (const auto & [number, age] : holding.entries)
                 waiting.insert_or_assign(number, WaitingEntry{age, /*has_removed_parts=*/ true});
+            if (const auto newest = waiting.find(found.newest_entry); found.is_newest_empty && newest != waiting.end() && newest->second.is_unread)
+                newest->second = WaitingEntry{};
         }
         if (holding.holds_all && found.newly_held)
             LOG_WARNING(log, "{}, so {} entries of the log have to stay", obstacle, found.held);
@@ -721,6 +752,7 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current)
                 appendEmptyEntry(current, found.newest_entry);
                 has_removed_something = true;
             }
+            is_complete = found.is_complete && !found.newly_held;
             return found.is_finished;
         }
 
