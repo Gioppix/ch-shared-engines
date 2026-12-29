@@ -130,10 +130,10 @@ sql "SYSTEM STOP MERGES renamed"
 sql "INSERT INTO renamed SELECT number, '2020-01-01 00:00:00', 0 FROM numbers(10)"
 sql "INSERT INTO renamed SELECT number, '2020-01-01 00:00:00', 0 FROM numbers(10)"
 sql "UPDATE renamed SET d = '2100-01-01 00:00:00' WHERE k % 2"
-sql "ALTER TABLE renamed MODIFY TTL d + INTERVAL 1 DAY SETTINGS materialize_ttl_after_modify = 0"
 # It cannot be done, so the next one waits, too.
 sql "ALTER TABLE renamed UPDATE x = throwIf(k = 1) WHERE 1 SETTINGS mutations_sync = 0"
 sql "ALTER TABLE renamed RENAME COLUMN d TO e SETTINGS alter_sync = 0, mutations_sync = 0"
+sql "ALTER TABLE renamed MODIFY TTL e + INTERVAL 1 DAY SETTINGS materialize_ttl_after_modify = 0, alter_sync = 0"
 sql "SYSTEM START MERGES renamed"
 for _ in {1..300}; do
     [[ $(sql "SELECT count() < 2 FROM system.parts WHERE database = currentDatabase() AND table = 'renamed' AND active AND partition_id = 'all'") == 1 ]] && break
