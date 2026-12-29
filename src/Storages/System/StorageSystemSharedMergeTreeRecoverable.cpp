@@ -85,17 +85,21 @@ public:
             for (const auto & name : index.list())
             {
                 check_cancelled();
-                tryRead(rows.emplace_back(), [&](Row & row)
+                auto & row = rows.emplace_back();
+                tryRead(row, [&](Row &)
                 {
                     const auto entry = index.tryRead<RecoveryIndexEntry>(name);
                     if (!entry)
-                        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object recovery_index/{} is gone", name);
+                        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object is gone");
                     row.path = entry->table_path;
                     if (!name.starts_with(getRecoveryIndexName(entry->table_path) + "/"))
-                        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object recovery_index/{} is misplaced", name);
+                        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object belongs to another path");
                     if (!path_filter || path_filter(entry->table_path))
                         paths.emplace(entry->table_path);
                 });
+                /// Without a path, only the name tells which table it is.
+                if (!row.last_error.empty())
+                    row.last_error = fmt::format("Cannot use the object recovery_index/{}: {}", name, row.last_error);
             }
         });
 
