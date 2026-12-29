@@ -1167,9 +1167,13 @@ bool StorageSharedMergeTree::tryAttachPart(
             {
                 auto copy = copyPart(joined, part, info, detached.metadata_version, /*keep_calculated_files=*/ false, max_copy_threads, statement,
                     query_context);
-                entry.id = copy.new_part.attempt->uid();
-                entry.added.front().part = std::move(copy.record);
                 statement.discard(new_parts);
+                const auto & uid = copy.new_part.attempt->uid();
+                setBlockNumber(*copy.new_part.part, attach->blockNumber());
+                moveToFinalDirectory(*copy.new_part.part, uid);
+                copy.record.name = new_name;
+                entry.id = uid;
+                entry.added.front().part = std::move(copy.record);
                 new_parts.push_back(std::move(copy.new_part));
                 LOG_WARNING(log, "Attaching the part {} as {} without its skip indexes, statistics and projections, because it was written after an "
                     "ALTER that was lost together with Keeper, and they can have other expressions than those of the table. A merge builds the "

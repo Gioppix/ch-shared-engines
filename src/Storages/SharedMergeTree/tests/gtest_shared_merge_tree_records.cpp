@@ -538,11 +538,11 @@ TEST(SharedMergeTreeRecords, UnconfirmedPart)
     auto newer = part;
     newer.metadata_version = 7;
     newer.unconfirmed->recovered_version = 6;
-    const auto newer_text = serializeRecord(newer);
+    auto newer_text = serializeRecord(newer);
     EXPECT_NE(newer_text.find("unconfirmed: duplicate\t5\t6\n"), String::npos);
     EXPECT_EQ(parseRecord<PartRecord>(newer_text).unconfirmed.value().recovered_version, 6);
-    newer.unconfirmed->recovered_version = 7;
-    EXPECT_THROW(serializeRecord(newer), Exception);
+    rename(newer_text, "duplicate\t5\t6\n", "duplicate\t5\t7\n");
+    EXPECT_THROW(parseRecord<PartRecord>(newer_text), Exception);
 
     const String dep = String("dep: ") + epoch + "-i7\t01230123012301230123012301230123\t1\t20\n";
     auto check = [&](const String & from, const String & to)
