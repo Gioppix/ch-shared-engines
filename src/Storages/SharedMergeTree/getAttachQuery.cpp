@@ -3,6 +3,7 @@
 #include <Databases/DatabasesCommon.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTLiteral.h>
+#include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/ParserCreateQuery.h>
 #include <Parsers/parseQuery.h>
 #include <Storages/MergeTree/MergeTreeData.h>
@@ -19,6 +20,23 @@ namespace DB::ErrorCodes
 
 namespace DB::SharedMergeTree
 {
+
+String getDefinition(const ASTCreateQuery & query)
+{
+    const auto copy = query.clone();
+    auto & create = copy->as<ASTCreateQuery &>();
+    create.attach = false;
+    create.attach_short_syntax = false;
+    create.if_not_exists = false;
+    create.is_create_empty = false;
+    create.replace_table = false;
+    create.create_or_replace = false;
+    create.as_database.clear();
+    create.as_table.clear();
+    create.cluster.clear();
+    create.reset(create.select);
+    return create.formatForLogging();
+}
 
 String getAttachQuery(const TableState & state, ContextPtr context)
 {
