@@ -924,6 +924,10 @@ So there are three levels, and waiting goes only downwards:
 | `ALTER` | the written definition, finished mutations | 3 for 2 | `max_execution_time`, and `lock_acquire_timeout` for earlier mutations |
 | `SYSTEM SYNC REPLICA`, `OPTIMIZE`, statements on partitions | the head | 3 for 1 | `max_execution_time` |
 | a statement on partitions, `ALTER`, a mutation or `KILL MUTATION`, with recovery | its entry in the object storage (`ALTER` waits after it has released its locks). The statement writes the log itself, and waits only for whoever is writing already, another statement or the task | 3 for 3, 3 for 2 | the limits of the query, it looks at them every 100 ms while it waits for the other writer. The task never waits for a statement: if somebody is writing, it ends |
+| the thread that executes the log of a `Replicated` database, after a statement for this table | the head, and with recovery the entry in the object storage | 3 for 1, 3 for 2 | 3 minutes, then it goes on without the report |
+| the same thread, before an `ALTER` that this replica only executes | earlier mutations | 3 for 2 | 10 seconds, then it tries the entry again |
+| the same thread, for an entry that a query of this server executes | the commit and the report of the query, not its mutation | 3 for 3 | `wait_entry_commited_timeout_sec` for the commit, then it cancels the entry. The report comes within the 3 minutes above, or the query ends without it and this thread does the rest |
+| the task that writes the definition, in a `Replicated` database | nothing. It only tries to get the lock of the database, and comes back later | 2 | |
 | `DROP`, `DETACH`, shutdown | merges and the opening of parts of this table | 3 for 2 | none, both are cancelled first |
 
 **A background task applies the log itself, a query never does.** An exception by the memory limit or `KILL QUERY` in the middle of an entry would leave the state of the table half changed.
