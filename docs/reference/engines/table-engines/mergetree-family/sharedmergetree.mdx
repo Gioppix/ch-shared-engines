@@ -83,7 +83,7 @@ The statements work as for [other engines](/reference/statements/alter/partition
 
 ### What an ALTER waits for {#what-an-alter-waits-for}
 
-An `ALTER` that rewrites parts waits until all earlier mutations of the table are done, also an `UPDATE` or `DELETE`. So does one that changes, adds or removes the `DEFAULT`, `MATERIALIZED` or `ALIAS` expression of an existing column, because the mutations need the old one for parts that do not have the column yet. It waits for at most `lock_acquire_timeout`, 120 seconds by default, and then ends with `CANNOT_ASSIGN_ALTER` and changes nothing. So a long `UPDATE` holds it up, and with a steady stream of them it can fail. Meanwhile, other `ALTER` statements of the structure on the same server wait too, and can end with `TIMEOUT_EXCEEDED`:
+An `ALTER` that rewrites parts waits until all earlier mutations of the table are done, also an `UPDATE` or `DELETE`. So does one that changes the type of an existing column, for example adds a value to an `Enum`, or that changes, adds or removes its `DEFAULT`, `MATERIALIZED` or `ALIAS` expression, because the earlier mutations still need the old ones. It waits for at most `lock_acquire_timeout`, 120 seconds by default, and then ends with `CANNOT_ASSIGN_ALTER` and changes nothing. So a long `UPDATE` holds it up, and with a steady stream of them it can fail. Meanwhile, other `ALTER` statements of the structure on the same server wait too, and can end with `TIMEOUT_EXCEEDED`:
 
 ```sql
 ALTER TABLE events RENAME COLUMN message TO text SETTINGS lock_acquire_timeout = 3600;

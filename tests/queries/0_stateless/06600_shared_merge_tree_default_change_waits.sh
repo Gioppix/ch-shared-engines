@@ -12,7 +12,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/../shell_config.sh
 
 # A part that is older than a column has no values for it, and a mutation calculates them when it runs. So an ALTER that changes the default of a
-# column waits for all mutations. Otherwise a DELETE that was confirmed would keep its rows.
+# column, or its type, waits for all mutations. Otherwise a DELETE that was confirmed would keep its rows.
 # The tables are not dropped at the end: the merge gate compares them with the object storage after the test.
 
 function sql()
@@ -68,6 +68,17 @@ for kind in DEFAULT MATERIALIZED ALIAS; do
     sql "ALTER TABLE $table MODIFY COLUMN a UInt64 DEFAULT 7"
     sql "SELECT k, x FROM $table"
 done
+
+echo "-- a type that changes without a mutation"
+create types "ADD COLUMN e Enum8('a' = 1, 'b' = 2), ADD COLUMN t DateTime('UTC')"
+sql "ALTER TABLE types DELETE WHERE e = 'a' AND k = 1"
+sql "ALTER TABLE types UPDATE x = toHour(t) + 1 WHERE 1"
+for change in "e Enum8('z' = 0, 'a' = 1, 'b' = 2)" "t DateTime('Asia/Tokyo')" "t UInt32"; do
+    get_error "ALTER TABLE types MODIFY COLUMN $change SETTINGS lock_acquire_timeout = 1"
+done
+sql "SYSTEM START MERGES types"
+sql "ALTER TABLE types MODIFY COLUMN e Enum8('z' = 0, 'a' = 1, 'b' = 2), MODIFY COLUMN t DateTime('Asia/Tokyo')"
+sql "SELECT k, x FROM types"
 
 echo "-- MATERIALIZE COLUMN, then REMOVE DEFAULT"
 create written "ADD COLUMN c UInt64 DEFAULT 5"

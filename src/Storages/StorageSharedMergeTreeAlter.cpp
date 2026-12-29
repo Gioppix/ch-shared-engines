@@ -397,15 +397,17 @@ void StorageSharedMergeTree::alterSchema(
             /// A part that is older than a column has no values for it, and each job calculates them with the expression of its own time. So a
             /// `DELETE WHERE c = 5` would keep its rows if the default of `c` changed before it ran. This can also happen through another column
             /// whose expression reads this one, so no mutation is left out.
-            const bool changes_defaults = std::ranges::any_of(old_metadata->columns, [&](const auto & column)
+            /// The same with a type that changes without a mutation: the default of an `Enum` is its lowest value, and `toHour` depends on the
+            /// time zone. `equals` ignores both, so this compares the names.
+            const bool changes_values = std::ranges::any_of(old_metadata->columns, [&](const auto & column)
             {
                 const auto * changed = change.metadata.columns.tryGet(column.name);
-                return changed && !(column.default_desc == changed->default_desc);
+                return changed && (!(column.default_desc == changed->default_desc) || column.type->getName() != changed->type->getName());
             });
             /// Again if there is a new mutation.
             auto wait_and_check = [&]
             {
-                waitForMutationsBeforeAlter(/*only_of_alters=*/ !changes_defaults, deadline, check_cancelled);
+                waitForMutationsBeforeAlter(/*only_of_alters=*/ !changes_values, deadline, check_cancelled);
                 check_mutations();
             };
             entry = commitAlter(joined, schema, wait_and_check, database_entry, check_cancelled);
