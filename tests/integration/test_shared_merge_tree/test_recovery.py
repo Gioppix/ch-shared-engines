@@ -264,7 +264,8 @@ def test_shard_cannot_execute_an_alter_yet():
     node2.query(f"CREATE DATABASE obstacle ENGINE = Replicated('{path}', 's2', 'successor')")
     sync_database(node2, "obstacle")
     assert node2.contains_in_log(f"This replica skips the entry {entry}, but no replica of the shard s2 has executed this query")
-    assert node2.count_in_log(differs) == "2\n"
+    # A new file since the last start of the server.
+    assert node2.count_in_log(differs) == "1\n"
     assert node2.query("SELECT * FROM obstacle.t") == "1\t1\t7\n"
     node1.query("ALTER TABLE obstacle.t ADD COLUMN IF NOT EXISTS d UInt64 DEFAULT 8")
     for node in (node1, node2):
