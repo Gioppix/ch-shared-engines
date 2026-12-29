@@ -11,12 +11,13 @@ from helpers.cluster import ClickHouseCluster
 # each dropped table, one object for each part that was written, nothing else. The audit after each test compares these numbers.
 # The last test deletes the objects of the parts, except the one of its last table.
 RETAINED = {
-    "test_backup_of_replicas_at_different_positions": (2, 8),
-    "test_replicated_database": (3, 11),
-    "test_drop_replica_of_a_database": (8, 20),
-    "test_deletion_is_switched_off": (9, 22),
-    "test_sweep_deletes_only_what_nobody_can_own": (10, 24),
-    "test_objects_of_dropped_tables_are_deleted": (12, 13),
+    "test_server_dies_during_restore": (2, 11),
+    "test_backup_of_replicas_at_different_positions": (4, 19),
+    "test_replicated_database": (5, 22),
+    "test_drop_replica_of_a_database": (10, 31),
+    "test_deletion_is_switched_off": (11, 33),
+    "test_sweep_deletes_only_what_nobody_can_own": (12, 35),
+    "test_objects_of_dropped_tables_are_deleted": (14, 15),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -85,6 +86,40 @@ def test_server_dies_before_the_commit_of_its_merge():
     assert node1.query(content) == "4\t6\t['all_0_3_2']\n"
     node2.query("SYSTEM SYNC REPLICA t")
     assert node2.query(content) == "4\t6\t['all_0_3_2']\n"
+
+
+def test_server_dies_during_restore():
+    """The table is there without rows, because one commit adds all parts. The three objects that were uploaded belong to the epoch of
+    the dead server, and the RESTORE can be repeated."""
+    node1.query(
+        "CREATE TABLE r UUID '6b0f8c1e-5d6a-4c39-9d3e-0a4f2f5c7e11' (k UInt64) "
+        "ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') PARTITION BY k % 3 "
+        "ORDER BY k SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    )
+    node1.query("INSERT INTO r SELECT number FROM numbers(9)")
+    backup = f"S3('http://minio1:9001/{cluster.minio_bucket}/backups/r', 'minio', 'ClickHouse_Minio_P@ssw0rd')"
+    assert "BACKUP_CREATED" in node1.query(f"BACKUP TABLE r TO {backup}")
+
+    restore = f"RESTORE TABLE r AS restored FROM {backup}"
+    node1.query("SYSTEM ENABLE FAILPOINT smt_replace_partition_pause_before_commit")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(node1.query_and_get_error, restore)
+        node1.query("SYSTEM WAIT FAILPOINT smt_replace_partition_pause_before_commit PAUSE")
+        node1.stop_clickhouse(kill=True)
+        running.result()
+    node1.start_clickhouse()
+
+    content = "SELECT count(), sum(k), uniqExact(_part) FROM restored"
+    assert node1.query_with_retry(content, retry_count=60, sleep_time=1) == "0\t0\t0\n"
+    # The table is readonly until Keeper has ended the session of the dead server.
+    assert "RESTORED" in node1.query_with_retry(restore, retry_count=60, sleep_time=1)
+    assert node1.query(content) == "9\t36\t3\n"
+    node1.query("DROP TABLE r SYNC")
+    node1.query("DROP TABLE restored SYNC")
+
+    # The audit knows only the objects of the tables.
+    for item in list(cluster.minio_client.list_objects(cluster.minio_bucket, "backups/", recursive=True)):
+        cluster.minio_client.remove_object(cluster.minio_bucket, item.object_name)
 
 
 def test_backup_of_replicas_at_different_positions():
@@ -481,7 +516,7 @@ def test_objects_of_dropped_tables_are_deleted():
     def wait_for_deletion(node, expected):
         """Until only these dropped tables have objects of parts."""
         incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
-        assert len(incarnations) == 11
+        assert len(incarnations) == 13
         end = time.monotonic() + timeout
         while True:
             objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
