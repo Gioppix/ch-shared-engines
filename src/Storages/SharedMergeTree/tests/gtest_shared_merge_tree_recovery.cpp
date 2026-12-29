@@ -942,6 +942,17 @@ TEST_F(SharedMergeTreeRecoveredTree, Nodes)
     EXPECT_EQ(parts, 3);
 }
 
+TEST_F(SharedMergeTreeRecoveredTree, NoDetachedPatchPart)
+{
+    auto text = serializeRecord(withSegment(makeRecoveredState(lost(), reservation, writer)));
+    const String name = "all_2_2_0";
+    const auto position = text.find(name);
+    ASSERT_NE(position, String::npos);
+    EXPECT_NO_THROW(parseRecord<TableState>(text));
+    text.replace(position, name.size(), "patch-x-all_2_2_0_4");
+    EXPECT_THROW(parseRecord<TableState>(text), Exception);
+}
+
 /// The state of a recovered table can be lost too.
 TEST_F(SharedMergeTreeRecoveredTree, SecondRecovery)
 {

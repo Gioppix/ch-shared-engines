@@ -257,7 +257,6 @@ void checkEntry(const LogEntry & entry)
     {
         const auto clone = AttemptID::parse(part.uid);
         require(clone.kind == 'c' && clone.epoch == entry.epoch, "clone uid");
-        require(!parsePartName(part.name).isPatch(), "patch part clone");
     };
     if (type == "detach")
     {
