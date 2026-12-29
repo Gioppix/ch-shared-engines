@@ -9,7 +9,10 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 
+#include <atomic>
 #include <future>
+#include <thread>
+#include <vector>
 #include <base/scope_guard.h>
 #include <gtest/gtest.h>
 
@@ -1226,6 +1229,23 @@ TEST_F(SharedMergeTreeKeeperTest, KeeperBackoffGrowsOncePerPause)
     pause->reportIfRefused(Coordination::Error::ZOUTOFMEMORY, now);
     EXPECT_EQ(pause->tryStart(now).remainingPauseMs(), 1000);
     ASSERT_TRUE(pause->tryStart(now + 1s).run([] { return true; }));
+}
+
+TEST_F(SharedMergeTreeKeeperTest, KeeperBackoffNeedsRefusal)
+{
+    /// Another thread that asks at the same moment is no reason to wait: the table would become readonly for it.
+    auto pause = SharedMergeTreeKeeperBackoff::get("not refused");
+    std::atomic<size_t> pauses = 0;
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < 8; ++i)
+        threads.emplace_back([&]
+        {
+            for (size_t j = 0; j < 100'000; ++j)
+                pauses += pause->tryStart().remainingPauseMs() != 0;
+        });
+    for (auto & thread : threads)
+        thread.join();
+    EXPECT_EQ(pauses, 0);
 }
 
 TEST_F(SharedMergeTreeKeeperTest, KeeperBackoffReturnsAbandonedProbe)
