@@ -20,7 +20,8 @@ RETAINED = {
     "test_sweep_deletes_only_what_nobody_can_own": (16, 47),
     "test_truncate_of_a_view_while_its_inner_table_restarts": (17, 50),
     "test_partition_commands_of_a_view": (19, 63),
-    "test_objects_of_dropped_tables_are_deleted": (21, 22),
+    "test_another_server_executes_the_statement_meanwhile": (20, 66),
+    "test_objects_of_dropped_tables_are_deleted": (22, 23),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -662,6 +663,39 @@ def test_partition_commands_of_a_view():
         assert node.query(content) == "0\t[100]\n1\t[100]\n2\t[2,100]\n3\t[100]\n4\t[100]\n"
     for table in ("alias", "v", "other", "source"):
         node1.query(f"DROP TABLE {table} ON CLUSTER both SYNC")
+
+
+def test_another_server_executes_the_statement_meanwhile():
+    """node1 stands before the commit of a statement with ON CLUSTER for longer than its session lives, for example because its virtual machine is
+    frozen. node2 takes the statement over. When node1 goes on in a new session, Keeper refuses its commit, so the row that was inserted since
+    stays. The statement is reported without an error."""
+    node1.query(
+        "CREATE TABLE taken ON CLUSTER both (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') ORDER BY k "
+        "SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, "
+        "shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    )
+    node1.query("INSERT INTO taken VALUES (1)")
+    # So that node1 is the first one.
+    node2.stop_clickhouse()
+    failpoint = "FAILPOINT smt_drop_partition_pause_before_commit"
+    node1.query(f"SYSTEM ENABLE {failpoint}")
+    node1.query("ALTER TABLE taken ON CLUSTER both DROP PARTITION tuple()", settings={"distributed_ddl_task_timeout": 0})
+    node1.query(f"SYSTEM WAIT {failpoint} PAUSE")
+    node2.start_clickhouse()
+    node1.query("SYSTEM RECONNECT ZOOKEEPER")
+    count = "SELECT count() FROM taken"
+    assert node2.query_with_retry(count, retry_count=300, sleep_time=0.2, check_callback=lambda rows: rows == "0\n") == "0\n"
+    node2.query("INSERT INTO taken VALUES (2)")
+    node1.query(f"SYSTEM DISABLE {failpoint}")
+
+    # The queue executes one entry after the other, so this waits for the statement on both servers.
+    node1.query("DROP TABLE IF EXISTS nothing ON CLUSTER both")
+    for node in (node1, node2):
+        node.query("SYSTEM SYNC REPLICA taken")
+        assert node.query("SELECT k FROM taken") == "2\n"
+    reports = "SELECT count() FROM system.distributed_ddl_queue WHERE query LIKE '%taken ON CLUSTER%DROP PARTITION%' AND status = 'Finished' AND exception_code = 0"
+    assert node1.query(reports) == "2\n"
+    node1.query("DROP TABLE taken ON CLUSTER both SYNC")
 
 
 def test_objects_of_dropped_tables_are_deleted():
