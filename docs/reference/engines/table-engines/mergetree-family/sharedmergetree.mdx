@@ -77,6 +77,16 @@ The statements work as for [other engines](/reference/statements/alter/partition
 - `ATTACH` adds the parts one by one, each with a new block number. A damaged part is refused and stays detached.
 - `DETACH` is refused while an `UPDATE`, `DELETE` or another mutation has not reached all of the parts, because it would never change the detached ones. Wait until it is done, see `system.mutations`, or give it up with `KILL MUTATION`. The same holds for the statements below that copy or move a partition. If a table gets new mutations all the time, pause them for these statements.
 
+## Lightweight updates {#lightweight-updates}
+
+The [lightweight `UPDATE`](/reference/statements/update) needs a table that was created with `enable_block_number_column = 1` and `enable_block_offset_column = 1`. It works as for the other engines, with these differences:
+
+- All changes of one `UPDATE` become visible at once, also in several partitions. For that, one `UPDATE` can write at most 1,000 patch parts. If it changes more rows, it fails and changes nothing. Use `ALTER TABLE ... UPDATE` then.
+- **After the first `UPDATE` of a table, servers with a version of ClickHouse that does not have lightweight updates for this engine cannot use the table any more.** While such a server still has a replica of the table, the `UPDATE` is refused.
+- An `UPDATE` that meets a `DROP PARTITION` or loses its session with Keeper begins again by itself. If an `ALTER` that rewrites parts comes in between, it fails with `METADATA_MISMATCH` and changes nothing. Repeat it.
+- `DETACH`, `BACKUP` and the statements that copy or move a partition are refused while an `UPDATE` is not applied to all of their parts, because its changes would be lost. `ALTER TABLE ... APPLY PATCHES SETTINGS mutations_sync = 2` applies it.
+- `ALTER TABLE ... DROP PART` with the name of a patch part undoes the changes in this part.
+
 ## Change the structure of a table {#change-the-structure-of-a-table}
 
 `ALTER TABLE` changes the table on all replicas. If existing parts have to be rewritten, for example for `MODIFY COLUMN` with another type, a mutation does that in the background, see `system.mutations`. Queries see the new structure at once.
