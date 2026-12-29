@@ -212,8 +212,8 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
     if (!table.hasLightweightUpdates(*joined->keeper))
     {
         updater->waitForHead(joined, check_cancelled);
-        checkTTLsReadNoUpdatedColumn(
-            *getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true), commands.getAllUpdatedColumns());
+        const auto metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+        checkTTLsReadNoUpdatedColumn(*metadata, commands.getAllUpdatedColumns());
         if (getPartitionsToMutate(table.readMutations(*joined->keeper), commands, query_context, /*commands_run_in_background=*/ false).empty())
             return QueryPipeline{};
         table.enableLightweightUpdates(*joined->keeper, joined->epoch);
