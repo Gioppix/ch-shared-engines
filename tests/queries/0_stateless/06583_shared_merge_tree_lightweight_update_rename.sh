@@ -42,13 +42,13 @@ number=0
 for window in before_block_number after_block_number before_commit; do
     for state in waiting forgotten killed; do
         number=$((number + 1))
-        # No mutation runs with such a limit.
-        limit=$([[ $state == forgotten ]] && echo 0 || echo 1000)
+        # Then no mutation runs, but `OPTIMIZE` does.
+        is_paused=$([[ $state == forgotten ]] && echo 0 || echo 1)
         for replica in 1 2; do
             sql "CREATE TABLE t${number}_$replica (k UInt64, a UInt64)
                 ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t$number', '$replica') ORDER BY k
                 SETTINGS storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1, finished_mutations_to_keep = 0,
-                    number_of_free_entries_in_pool_to_execute_mutation = $limit, max_bytes_to_merge_at_max_space_in_pool = 1"
+                    shared_merge_tree_disable_merges_and_mutations_assignment = $is_paused, max_bytes_to_merge_at_max_space_in_pool = 1"
         done
         sql "INSERT INTO t${number}_1 SELECT number, 1 FROM numbers(10)"
 
@@ -76,7 +76,7 @@ for window in before_block_number after_block_number before_commit; do
 
         sql "SYSTEM SYNC REPLICA t${number}_1"
         before=$(sql "SELECT sum(b) FROM t${number}_1")
-        for replica in 1 2; do sql "ALTER TABLE t${number}_$replica MODIFY SETTING number_of_free_entries_in_pool_to_execute_mutation = 0"; done
+        for replica in 1 2; do sql "ALTER TABLE t${number}_$replica MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0"; done
         sql "OPTIMIZE TABLE t${number}_2 FINAL"
         wait_for_no_mutations "t${number}_2"
         echo "$window $state: $outcome $before $(sql "SELECT sum(b) FROM t${number}_2")"
