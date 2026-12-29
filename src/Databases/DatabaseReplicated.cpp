@@ -1853,7 +1853,7 @@ void DatabaseReplicated::updateTableAfterRecovery(const ZooKeeperPtr & current_z
                 parseQueryFromMetadataInZooKeeper(getContext(), getDatabaseName(), zookeeper_path, table_name, definition), query_context))
             return;
         /// Then the table is right, and was altered outside of the database.
-        if (const auto cluster = tryGetCluster(); cluster && cluster->getShardsInfo().size() == 1)
+        if (const auto current_cluster = tryGetCluster(); current_cluster && current_cluster->getShardsInfo().size() == 1)
             return;
 
         /// The table can have a newer structure than the definition that was read before.

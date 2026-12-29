@@ -284,7 +284,14 @@ def test_shard_is_down_for_too_many_statements():
     sync_database(node2, "missed")
     node2.stop_clickhouse()
     entries = []
-    for change in ("ADD COLUMN a UInt64 DEFAULT 5", "UPDATE v = v + 1 WHERE 1", "ADD COLUMN b UInt64 DEFAULT 6"):
+    for change in (
+        "ADD COLUMN a UInt64 DEFAULT 5",
+        "MODIFY SETTING old_parts_lifetime = 600",
+        "MODIFY COMMENT 'new comment'",
+        "COMMENT COLUMN v 'a value'",
+        "UPDATE v = v + 1 WHERE 1",
+        "ADD COLUMN b UInt64 DEFAULT 6",
+    ):
         node1.query(f"ALTER TABLE missed.t {change}", settings={"distributed_ddl_task_timeout": 0, "mutations_sync": 1})
         entries.append(node1.query(f"SELECT max(name) FROM system.zookeeper WHERE path = '{path}/log'").strip())
     # As the cleaner of the database does it after a while.
@@ -296,9 +303,16 @@ def test_shard_is_down_for_too_many_statements():
 
     number = int(entries[0].removeprefix("query-"))
     assert node2.contains_in_log(f"The entries {number} to {number} were removed from the log of the database before any replica of the shard s2")
-    for entry in entries[1:]:
+    for entry in entries[4:]:
         assert node2.contains_in_log(f"This replica skips the entry {entry}, but no replica of the shard s2 has executed this query")
     assert node2.contains_in_log("The table missed.t .* has another structure in the shard s2 than in the definition of the database")
+    # Every replica changes these for itself, so it takes them from the definition.
+    local_changes = """
+        SELECT create_table_query LIKE '%old_parts_lifetime = 600%', comment,
+            (SELECT groupArray((name, comment)) FROM system.columns WHERE database = 'missed' AND comment != '')
+        FROM system.tables WHERE database = 'missed'
+    """
+    assert node2.query(local_changes) == node1.query(local_changes) == "1\tnew comment\t[('v','a value')]\n"
     # Each of them would write the definition of this shard into the database.
     for change in ("ADD COLUMN c UInt64", "MODIFY COMMENT 'a comment'"):
         assert "so the shard has missed an ALTER" in node2.query_and_get_error(f"ALTER TABLE missed.t {change}"), change
