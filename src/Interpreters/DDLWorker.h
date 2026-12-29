@@ -149,6 +149,12 @@ protected:
 
     /// Check that query should be executed on leader replica only
     static bool taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage);
+    /// Whether that depends on the table at all.
+    static bool canBeExecutedOnLeader(const ASTPtr & ast_ddl);
+
+    /// Whether this host, or another replica of its shard, has executed a task of a `Replicated` database already. The table can have new
+    /// rows since then, so a second execution would lose them.
+    bool isAlreadyExecuted(const DDLTaskBase & task, zkutil::ZooKeeper & zookeeper) const;
 
     /// Executes query only on leader replica in case of replicated table.
     /// Queries like TRUNCATE/ALTER .../OPTIMIZE have to be executed only on one node of shard.
@@ -163,6 +169,11 @@ protected:
         std::unique_ptr<zkutil::ZooKeeperLock> & execute_on_single_replica_lock);
 
     bool tryExecuteQuery(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, bool internal);
+
+    /// For a task of a `Replicated` database that was executed, but is not reported yet, see `IStorage::waitForDurability`. A table that
+    /// cannot get there must not block the queue of the database for ever, because `DROP TABLE` has to get through it, too. So after some
+    /// time the worker goes on without a report, and the initiator of the query does not count this host as finished.
+    void waitForDurability(DDLTaskBase & task, const StorageID & table_id);
 
     /// Checks and cleanups queue's nodes
     void cleanupQueue(Int64 current_time_seconds, const ZooKeeperPtr & zookeeper);
