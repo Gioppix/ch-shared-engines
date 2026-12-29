@@ -371,10 +371,12 @@ ALTER TABLE events ATTACH PARTITION ALL FROM only_here;
 DROP TABLE only_here;
 ```
 
+**`DETACH PART` makes the table forget this insert.** A client that repeats it later doubles its rows. So if a client still has the data and will repeat it, let it do that first, and only then take the part out or replace it.
+
 With `SharedSummingMergeTree`, `SharedAggregatingMergeTree` and the collapsing engines, the query does not find double rows if the rows of the table were merged since. The same holds for rows that a mutation has changed. Compare the sums with your source there, and if you cannot do that, leave the part detached.
 
 - **A part is refused with `INSERT_WAS_DEDUPLICATED` if the table knows that it has rows of it.** If the message says that it knows *all* deduplication tokens of the part, drop the part. If it knows only some of them, do not: an asynchronous insert has rows of several clients in one part, and only some of them have repeated theirs. Attach it with `deduplicate_insert = 'disable'` in addition to the setting above, and replace it by its missing rows as described above.
-- An insert that is repeated after its part was attached is recognized, as long as the table keeps its token (`replicated_deduplication_window` and `replicated_deduplication_window_seconds`).
+- An insert that is repeated after its part was attached is recognized, as long as the part was not detached again and the table keeps its token (`replicated_deduplication_window` and `replicated_deduplication_window_seconds`).
 - **This needs deduplication.** If the insert was made without it, or if the client puts the rows into other blocks when it repeats them, the table cannot tell. The same holds for a repeated `INSERT ... SELECT` without `ORDER BY ALL` or an `insert_deduplication_token`.
 - An insert whose objects are missing or damaged is not offered. The server log names it ("Leaving out the insert").
 - `ATTACH PARTITION` leaves these parts out.

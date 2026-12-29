@@ -252,13 +252,15 @@ DROP TABLE only_here;
 ```
 
       Compare the number of rows, and only then drop the detached part.
+
+      **`DETACH PART` makes the table forget this insert,** in both cases above. A client that repeats it later doubles its rows. So if a client still has the data and will repeat it, let it do that first, and only then take the part out or replace it.
       At the end, run `SYSTEM START MERGES db.table` on every server.
     - **`INSERT_WAS_DEDUPLICATED`** has two meanings, so read the message:
       - *It "knows all of its deduplication tokens":* the table has the rows already. Drop the part.
       - *It "knows 1 of its 2", for example:* **do not drop the part.** With asynchronous inserts, one part has rows of several clients, and only some of them have repeated theirs. The rows of the others are only here. Attach the part with `SETTINGS allow_attach_unconfirmed_parts = 1, deduplicate_insert = 'disable'`, and replace it by its missing rows as described above.
       - Never put `deduplicate_insert = 'disable'` into a script for all parts. It also attaches those whose rows are all there.
     - **`SharedSummingMergeTree`, `SharedAggregatingMergeTree` and the collapsing engines:** the query does not find double rows if the rows of the table were merged since. The same holds for rows that a mutation has changed. Compare the sums with your source there, and if you cannot do that, leave the part detached.
-    - **If a client repeats its insert after the part was attached,** the table recognizes it, as long as it keeps the tokens: the last 10,000 of the whole table (`replicated_deduplication_window`), and one hour at most (`replicated_deduplication_window_seconds`). An insert has one token for each block and partition, and an asynchronous one has one for each client, so on a busy table this can be minutes. If clients have written already, the other order works as well, for the same time.
+    - **If a client repeats its insert after the part was attached,** the table recognizes it, as long as the part was not detached again and the table keeps the tokens: the last 10,000 of the whole table (`replicated_deduplication_window`), and one hour at most (`replicated_deduplication_window_seconds`). An insert has one token for each block and partition, and an asynchronous one has one for each client, so on a busy table this can be minutes. If clients have written already, the other order works as well, for the same time.
     - **Never recognized:** a repeated `INSERT ... SELECT` without `ORDER BY ALL` or a token of its own (`insert_deduplication_token`), an insert without deduplication, and a client that puts the rows into other blocks when it repeats them. There, only comparing the rows helps.
     - **Inserts whose objects are missing or damaged** are not offered. The log of the server that has run `SYSTEM RESTORE REPLICA` names them: look for "Leaving out the insert". What is left of them stays in the bucket.
     - Nothing here can name an insert that never reached the bucket. So compare the newest rows with their source.
