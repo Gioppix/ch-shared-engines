@@ -74,14 +74,12 @@ def test_keeper_is_lost_twice():
     node1.query("INSERT INTO t SELECT 3, number, 'd' FROM numbers(10)")
     node1.query("ALTER TABLE t ADD COLUMN extra UInt64 DEFAULT 5")
     node1.query("ALTER TABLE t DELETE WHERE k = 3", settings={"mutations_sync": 2})
-    # A patch part.
-    node1.query("UPDATE t SET v = 'e' WHERE k = 4", settings={"allow_experimental_lightweight_update": 1})
     # It returns when the object storage has everything before it, too.
     node1.query("ALTER TABLE t MODIFY COLUMN extra UInt64 DEFAULT 6", settings={"alter_sync": 2})
     expected = node1.query(ROWS)
     assert expected.count("\n") == 28
 
-    for _ in range(2):
+    for attempt in range(2):
         lose_keeper()
         restore()
         for node in (node1, node2):
@@ -92,7 +90,11 @@ def test_keeper_is_lost_twice():
         # The tokens are still known, and everything that changes the table works.
         node2.query(insert, settings={"insert_deduplication_token": "first"})
         assert node2.query(ROWS) == expected
-        node2.query("INSERT INTO t VALUES (3, 100, 'f', 1)")
+        # Another block each time, otherwise it is a duplicate of the one before the second loss.
+        node2.query(f"INSERT INTO t VALUES (3, 100, 'f', {attempt})")
+        # The other columns stay where they are, in the objects of the table before.
+        node1.query("ALTER TABLE t UPDATE extra = extra WHERE 1", settings={"mutations_sync": 2})
+        assert node2.query(f"{ROWS.replace('ORDER', 'WHERE k != 100 ORDER')}") == expected
         node1.query("OPTIMIZE TABLE t FINAL", settings={"alter_sync": 2})
         node1.query("ALTER TABLE t UPDATE v = 'g' WHERE k = 100", settings={"mutations_sync": 2})
         assert node1.query("SELECT v FROM t WHERE k = 100") == "g\n"

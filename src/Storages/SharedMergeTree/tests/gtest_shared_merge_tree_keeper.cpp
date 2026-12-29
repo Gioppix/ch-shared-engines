@@ -1957,6 +1957,31 @@ TEST_F(SharedMergeTreeKeeperTest, JobRequiresMergeOrMutationInItsPartition)
     EXPECT_FALSE(zk->exists(table.logPath(3)));
 }
 
+/// A recovered table begins with parts that have only objects of the table before it. A mutation keeps the ones that it does not change.
+TEST_F(SharedMergeTreeKeeperTest, CommitPassesOnObjectsOfAnotherTable)
+{
+    auto merge = prepareMerge();
+    auto job = acquireJob(merge);
+    auto & source = merge.removed.front();
+    auto & part = merge.added.front().part;
+    const String predecessor(32, 'e');
+    auto owner_id = AttemptID::parse(source.uid);
+    owner_id.counter += 100;
+
+    source.deps.push_back({owner_id.toString(), predecessor, source.own_blobs, source.own_bytes});
+    source.own_blobs = 0;
+    source.own_bytes = 0;
+    part.deps = source.deps;
+    part.blobs.front().key = owner_id.blobKey(predecessor, marker.shards, 0);
+    part.own_blobs = 0;
+    part.own_bytes = 0;
+
+    ASSERT_EQ(std::get<Committed>(job->send(merge, pin(2))).sequence, 3);
+    const auto reference = parseRecord<Reference>(zk->get(table.referencePath(owner_id.toString(), part.uid)));
+    EXPECT_EQ(reference.incarnation, marker.incarnation);
+    EXPECT_EQ(reference.own_blobs, part.deps.front().own_blobs);
+}
+
 TEST_F(SharedMergeTreeKeeperTest, CommitCreatesReferences)
 {
     auto merge = prepareMerge();
