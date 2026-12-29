@@ -239,7 +239,7 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
 {
     const auto & joined = selected.attempt->getJoined();
     LogEntry entry;
-    /// A `mutate` always adds a part. If a mutation has left no rows, its entry is the one of a merge without rows.
+    /// A `mutate` always adds a part. If a mutation adds none, its entry is the one of a merge without rows.
     entry.type = new_part ? selected.job.type : "merge";
     entry.epoch = joined.epoch.epoch;
     entry.id = selected.attempt->uid();
@@ -315,12 +315,13 @@ void SharedMergeTreeMergeTask::finishPart()
         checkRows();
     }
     new_part->getDataPartStorage().commitTransaction();
-    /// A part without rows is not added to the table, so its objects do not matter any more. The mutation can also have deleted them already.
-    const bool has_rows = new_part->rows_count;
-    if (mutate_task && has_rows)
+    /// If a merge leaves no rows, or a mutation that has applied a TTL, no part is added. The mutation can have deleted its objects already.
+    /// After another mutation, for example a `DELETE`, the empty part stays as long as `remove_empty_parts` and `empty_parts_lifetime` say.
+    const bool adds_part = new_part->rows_count || (mutate_task && mutate_task->keepsTTLBounds());
+    if (mutate_task && adds_part)
         selected.attempt->copySharedObjects(*new_part);
     StorageSharedMergeTree::moveToFinalDirectory(*new_part, selected.attempt->uid());
-    if (!has_rows)
+    if (!adds_part)
         StorageSharedMergeTree::forgetPart(std::exchange(new_part, nullptr));
     else
         new_part->setTTLHashes(getTTLHashesOfNewPart());

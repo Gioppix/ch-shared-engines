@@ -6,7 +6,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-# A mutation that leaves no rows removes its source and adds no part. With `ttl_only_drop_parts`, it has deleted the objects of the new part by
+# A mutation that leaves no rows because of a TTL removes its source and adds no part. With `ttl_only_drop_parts`, it has deleted the objects of the new part by
 # then, so in full storage it could never be committed.
 # The tables are not dropped at the end: the merge gate compares them with the object storage after the test.
 
@@ -47,9 +47,4 @@ for type in compact wide; do
     create "modify_$type" "1 YEAR"
     sql "ALTER TABLE modify_$type MODIFY TTL d + INTERVAL 1 DAY"
     show "modify_$type"
-
-    echo "-- $type: DELETE"
-    create "delete_$type" "1 YEAR"
-    sql "ALTER TABLE delete_$type DELETE WHERE 1"
-    show "delete_$type"
 done
