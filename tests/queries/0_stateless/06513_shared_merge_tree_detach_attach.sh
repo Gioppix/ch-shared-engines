@@ -30,8 +30,8 @@ function expect()
     sql "$2" | grep -o -m1 "$1" || echo "no $1: $2"
 }
 
-# The numbers from 5 on belong to the parts that `ATTACH` has made. A try that was refused, for example because a cleaner was faster, has taken a
-# number too, so they can be higher.
+# The numbers from 5 on belong to the parts that `ATTACH` has made. They can be higher by one: if a cleaner removes an old void range between the
+# block number of `DROP PARTITION` and its commit, the commit is refused, and the second try takes another number.
 function show_attached()
 {
     cut -f 1-4 | sed -E 's/_([5-9]|[0-9]{2,})_\1_/_N_N_/g'
