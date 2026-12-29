@@ -6,6 +6,6 @@
 1
 -- the other one goes
 0
--- and the recovery goes on
-1000
-1000
+-- and the recovery goes on. The insert was newer than the state in the object storage
+unconfirmed	1
+1
