@@ -437,6 +437,25 @@ TEST(SharedMergeTreeRecoveryRecords, Names)
         EXPECT_THROW(StateName::parse(name), Exception) << name;
 }
 
+/// Whoever cleans up a dropped table deletes nothing if one name is unknown.
+TEST(SharedMergeTreeRecoveryRecords, KindsOfObjects)
+{
+    using enum RecoveryObjectKind;
+    const StateName base{false, 2, 100, root_a};
+    for (const auto & [name, kind] : std::initializer_list<std::pair<String, RecoveryObjectKind>>{
+             {"table", Table}, {incarnation_end_name, Decision}, {getGenerationStartName(12), Decision}, {getGenerationEndName(1), Decision},
+             {candidate, Chain}, {base.toString(), Chain}, {getSegmentName(base, 0), Chain}, {getSegmentName(base, 1234), Chain},
+             {getDeltaName(1, 777), Chain}, {"scratch-" + root_a, Chain},
+             {"predecessors", Relative}, {getRecoveryAttemptName(successor), Relative}, {"attempt-", Relative},
+             {"", Unknown}, {"-", Unknown}, {"tables", Unknown}, {"end-", Unknown}, {"start", Unknown}, {"start-1", Unknown},
+             {"alive", Unknown}, {"sub/table", Unknown}, {getGenerationStartName(1) + "-", Unknown}, {getGenerationEndName(1) + "x", Unknown},
+             {"end-0000000001", Unknown}, {getDeltaName(1, 777) + "-" + root_a, Unknown}, {getDeltaName(1, 777).substr(1), Unknown},
+             {"delta-0000000001-777", Unknown}, {candidate + "0", Unknown}, {candidate + "-0", Unknown}, {candidate.substr(0, candidate.size() - 1) + "D", Unknown},
+             {getSegmentName(base, 0) + "x", Unknown}, {getSegmentName(base, 0).substr(0, getSegmentName(base, 0).size() - 1), Unknown},
+             {"scratch-" + root_a + "0", Unknown}, {"scratch-1", Unknown}})
+        EXPECT_EQ(getRecoveryObjectKind(name), kind) << name;
+}
+
 const String epoch_a(32, 'a');
 const String epoch_b(32, 'b');
 /// Of the server that has created the table. It never joins.

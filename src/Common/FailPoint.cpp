@@ -138,6 +138,9 @@ namespace DB
     PAUSEABLE_ONCE(smt_sweep_pause_before_delete) \
     PAUSEABLE_ONCE(smt_dropped_table_pause_before_delete) \
     REGULAR(smt_dropped_tables_have_no_lifetime) \
+    REGULAR(smt_dropped_table_throw_after_index) \
+    REGULAR(smt_dropped_table_throw_after_chain) \
+    REGULAR(smt_dropped_table_throw_after_marker) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
     ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \

@@ -62,7 +62,6 @@ constexpr UInt64 default_period_seconds = 30;
 constexpr UInt64 min_retry_ms = 50;
 constexpr UInt64 max_retry_ms = 5'000;
 
-const String incarnation_end_name = "end";
 const String replaced_reason
     = "The table was recovered in another Keeper, and everything goes on there. Here it can only be read and dropped";
 
