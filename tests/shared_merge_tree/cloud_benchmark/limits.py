@@ -136,7 +136,8 @@ def main():
     elif args.action == "pin":
         (args.cgroup / "cpuset.cpus").write_text(f"0-{rig['cpus'] - 1}")
     elif args.action == "unpin":
-        (args.cgroup / "cpuset.cpus").write_text("\n")
+        # The kernel refuses an empty set while the server runs, so these are all cores by name.
+        (args.cgroup / "cpuset.cpus").write_text((args.cgroup.parent / "cpuset.cpus.effective").read_text())
 
     if args.action == "apply":
         keep_accounts(directions, args.state)
