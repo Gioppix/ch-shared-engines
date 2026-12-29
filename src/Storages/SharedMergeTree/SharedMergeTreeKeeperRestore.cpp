@@ -365,6 +365,9 @@ bool SharedMergeTreeKeeper::publishRecoveredTable(zkutil::ZooKeeper & keeper, co
         makeRemoveRequest(recoveringPath(), -1)};
     persistent(ops, markerPath(), serializeRecord(marker));
     persistent(ops, joinZooKeeperPath(marker.root, "tables", marker.incarnation), serializeRecord(registry));
+    /// If Keeper has lost only the nodes of the table, its root still says that the table is there.
+    if (const auto lost = joinZooKeeperPath(marker.root, "tables", reservation.record.source); keeper.exists(lost))
+        ops.push_back(makeRemoveRequest(lost, -1));
     Responses responses;
     const auto code = tryWrite(keeper, ops, responses);
     if (hasNoReservation(code, responses))

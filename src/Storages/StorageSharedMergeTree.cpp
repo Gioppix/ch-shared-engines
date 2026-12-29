@@ -40,6 +40,7 @@
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeGarbageReader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRestore.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/SharedMergeTree/getAttachQuery.h>
 #include <Storages/SharedMergeTree/getTTLHashes.h>
@@ -376,6 +377,13 @@ SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryIndex(const St
         getContext()->getReadSettings(), getContext()->getWriteSettings()};
 }
 
+SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRootObjects(const String & root_id) const
+{
+    return {
+        overlay_disk->getObjectStorage(), getObjectPath(fmt::format("recovery_cross/{}/", root_id)),
+        getContext()->getReadSettings(), getContext()->getWriteSettings()};
+}
+
 String StorageSharedMergeTree::getDefinitionWithoutSecrets() const
 {
     const auto table_id = getStorageID();
@@ -547,13 +555,23 @@ void StorageSharedMergeTree::startup()
     background_operations_assignee.start();
 
     /// It goes on after this table is dropped, because this can be the last one of the server.
+    SharedMergeTreeDroppedTablesCleaner::instance().add(getContext(), getLocation(), overlay_disk->getObjectStorage());
+}
+
+SharedMergeTreeDroppedTablesCleaner::Location StorageSharedMergeTree::getLocation() const
+{
     const auto storage = overlay_disk->getObjectStorage();
-    SharedMergeTreeDroppedTablesCleaner::instance().add(getContext(), {
+    return {
         .zookeeper_name = zookeeper_info.zookeeper_name,
         .root = getContext()->getServerSettings()[ServerSetting::shared_merge_tree_root_path],
         .endpoint = storage->getDescription(),
         .bucket = storage->getObjectsNamespace(),
-        .prefix = storage->getCommonKeyPrefix()}, storage);
+        .prefix = storage->getCommonKeyPrefix()};
+}
+
+void StorageSharedMergeTree::showSignOfLife() const
+{
+    SharedMergeTreeDroppedTablesCleaner::instance().addSignOfLife(getContext(), getLocation(), overlay_disk->getObjectStorage());
 }
 
 void StorageSharedMergeTree::shutdown(bool is_drop)
@@ -638,10 +656,29 @@ void StorageSharedMergeTree::drop()
     dropAllData();
 }
 
-void StorageSharedMergeTree::restoreReplica()
+void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetriesInfo & retries_info)
 {
+    const auto check_cancelled = getCheckCancelled();
+    auto result = session->restore(check_cancelled);
+    while (result.needs_recovery)
+    {
+        const auto & identity = session->getIdentity();
+        SharedMergeTreeRestore restore(
+            {.table_path = identity.table_path, .root = identity.root, .replica = identity.replica, .location = getDefinition().location,
+             .is_forced = is_forced},
+            {.get_keeper = [this] { return session->getKeeper(); },
+             .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
+             .get_recovery_index = [this](const auto & path) { return getRecoveryIndex(path); },
+             .get_root_objects = [this](const auto & root_id) { return getRootObjects(root_id); },
+             .check_cancelled = check_cancelled},
+            log.load());
+        restore.run(retries_info);
+        /// Now it can join like a replica that has only lost its name. The table can also be gone again already.
+        result = session->restore(check_cancelled);
+    }
+
     /// After a restart, nothing but the definition tells whether this is the table that the replica had before. The operator can see it here.
-    if (const auto table = session->restore(getCheckCancelled()))
+    if (const auto & table = result.table)
         LOG_INFO(log, "SYSTEM RESTORE REPLICA has joined the table {} at {}, created at {}, with {} parts and {} rows",
             table->incarnation, zookeeper_info.path, DateLUT::serverTimezoneInstance().timeToString(table->created_ms / 1000),
             /// Also the ones that are not opened yet, which is all of them now.
