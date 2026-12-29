@@ -1,0 +1,57 @@
+-- packed
+(UNKNOWN_STATUS_OF_INSERT)
+(UNKNOWN_STATUS_OF_INSERT)
+only the nodes of the table are gone
+1	11	145
+1_3_3_0	1	unconfirmed-duplicate	1	1
+1_4_4_0	1	unconfirmed	1	1
+1_5_5_0	1	unconfirmed	1	1
+2_0_0_0	2	unconfirmed	1	1
+3_1_1_0	3	unconfirmed	1	1
+1	12	345
+(NOT_IMPLEMENTED)
+(BAD_ARGUMENTS)
+1	12	345
+5
+1_3_3_0	1	unconfirmed-duplicate	1	1
+1_4_4_0	1	unconfirmed	1	1
+1_5_5_0	1	unconfirmed	1	1
+3_1_1_0	3	unconfirmed	1	1
+-- projection
+(UNKNOWN_STATUS_OF_INSERT)
+(UNKNOWN_STATUS_OF_INSERT)
+only the nodes of the table are gone
+1	11	145
+1_3_3_0	1	unconfirmed-duplicate	1	1
+1_4_4_0	1	unconfirmed	1	1
+1_5_5_0	1	unconfirmed	1	1
+2_0_0_0	2	unconfirmed	1	1
+3_1_1_0	3	unconfirmed	1	1
+1	12	345
+(NOT_IMPLEMENTED)
+(BAD_ARGUMENTS)
+1	12	345
+5
+1_3_3_0	1	unconfirmed-duplicate	1	1
+1_4_4_0	1	unconfirmed	1	1
+1_5_5_0	1	unconfirmed	1	1
+3_1_1_0	3	unconfirmed	1	1
+-- full
+(UNKNOWN_STATUS_OF_INSERT)
+(UNKNOWN_STATUS_OF_INSERT)
+only the nodes of the table are gone
+1	11	145
+1_3_3_0	1	unconfirmed-duplicate	1	1
+1_4_4_0	1	unconfirmed	1	1
+1_5_5_0	1	unconfirmed	1	1
+2_0_0_0	2	unconfirmed	1	1
+3_1_1_0	3	unconfirmed	1	1
+1	12	345
+(NOT_IMPLEMENTED)
+(BAD_ARGUMENTS)
+1	12	345
+5
+1_3_3_0	1	unconfirmed-duplicate	1	1
+1_4_4_0	1	unconfirmed	1	1
+1_5_5_0	1	unconfirmed	1	1
+3_1_1_0	3	unconfirmed	1	1

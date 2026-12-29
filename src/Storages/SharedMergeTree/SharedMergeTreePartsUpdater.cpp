@@ -12,12 +12,12 @@
 #include <Common/FailPoint.h>
 #include <Common/LockMemoryExceptionInThread.h>
 #include <Common/Stopwatch.h>
+#include <Common/ThreadGroupSwitcher.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
-#include <Common/setThreadName.h>
 #include <Common/thread_local_rng.h>
 
 #include <algorithm>
@@ -128,12 +128,21 @@ size_t getRetryDelay(size_t failures)
 SharedMergeTreePartsUpdater::SharedMergeTreePartsUpdater(StorageSharedMergeTree & storage_, const StorageID & table_id, ContextPtr context_)
     : storage(storage_)
     , log(getLogger(table_id.getNameForLogs() + " (SharedMergeTreePartsUpdater)"))
+    , opening_group(ThreadGroup::createWithoutQueryContext(context_->getGlobalContext()))
     , opening_pool(
         CurrentMetrics::MergeTreePartsLoaderThreads,
         CurrentMetrics::MergeTreePartsLoaderThreadsActive,
         CurrentMetrics::MergeTreePartsLoaderThreadsScheduled,
         max_opening_threads, /*max_free_threads=*/ 0, /*queue_size=*/ 0)
 {
+    opening_group->setQueryCancellationPredicates(
+        [this] { return opening_stopped.load(); },
+        [this]
+        {
+            if (opening_stopped)
+                throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table is shut down, so its parts are not opened any more");
+        });
+
     /// Tasks of the common pool wait for what these do, so they need threads that nobody else can take.
     auto own_pool = context_->getSharedMergeTreeSchedulePool();
     auto pool = context_->getSchedulePool();
@@ -206,6 +215,9 @@ void SharedMergeTreePartsUpdater::repairMetadataVersion(
     std::shared_ptr<const PartRecord> & record, bool is_detached, Int32 table_version, const SharedMergeTreeMutations & known_mutations) const
 {
     if (record->metadata_version <= table_version)
+        return;
+    /// An insert from before a recovery can have the structure of an `ALTER` that was lost with Keeper. Then its version is right.
+    if (record->unconfirmed)
         return;
 
     /// Only mutations have given such a version to a part: first one that had nothing to do in it, and later ones have kept it. A merge writes
@@ -1132,8 +1144,16 @@ void SharedMergeTreePartsUpdater::scheduleAllOpenings()
 
 void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
 {
-    setThreadName(ThreadName::MERGETREE_LOAD_ACTIVE_PARTS);
+    ThreadGroupSwitcher switcher(opening_group, ThreadName::MERGETREE_LOAD_ACTIVE_PARTS);
     FailPointInjection::pauseFailPoint(FailPoints::smt_open_part_pause);
+
+    /// `stop` waits for all jobs, also for those that were still in the queue. If the object storage hangs, each of them would take minutes.
+    if (opening_stopped)
+    {
+        std::lock_guard opening_lock(opening_mutex);
+        part->is_opening = false;
+        return;
+    }
 
     MergeTreeData::MutableDataPartPtr opened;
     std::exception_ptr error;

@@ -890,6 +890,11 @@ DetachedPartsInfo StorageSharedMergeTree::getDetachedParts() const
     {
         auto & part = res.emplace_back(DetachedPartInfo::parseDetachedPartName(overlay_disk, record->name, format_version));
         part.record.emplace(record->bytes, record->created);
+        if (const auto & unconfirmed = record->unconfirmed)
+        {
+            part.prefix = unconfirmed->status == "open" ? "unconfirmed" : "unconfirmed-" + unconfirmed->status;
+            part.record->modification_time = unconfirmed->written;
+        }
     }
     return res;
 }
@@ -999,6 +1004,31 @@ bool StorageSharedMergeTree::tryAttachPart(
         /*source=*/ nullptr, metadata_version);
 }
 
+/// Nobody knows whether the client has got an answer to such an insert, or has repeated it since. So a person has to decide about each one.
+void StorageSharedMergeTree::checkUnconfirmedParts(DetachedRecords & records, bool is_part) const
+{
+    Strings names;
+    std::erase_if(records, [&](const auto & record)
+    {
+        if (!record->unconfirmed)
+            return false;
+        names.push_back(record->name);
+        return true;
+    });
+    if (names.empty())
+        return;
+    if (is_part)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "The detached part {} is an insert that nobody knows to be confirmed, from the time before the table was recovered. "
+            "To attach such a part is not supported yet", names.front());
+    if (records.empty())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "All {} selected detached parts are inserts that nobody knows to be confirmed, from the time before the table was recovered. "
+            "They can only be attached one by one, with ATTACH PART. The first one is {}", names.size(), names.front());
+    LOG_WARNING(log, "Leaving out {} detached parts, because nobody knows whether these inserts were confirmed. They can only be attached one by "
+        "one, with ATTACH PART. The first one is {}", names.size(), names.front());
+}
+
 PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     const PartitionCommand & command, const StorageMetadataPtr &, ContextPtr query_context)
 {
@@ -1012,6 +1042,7 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     {
         updater->waitForHead(joined, [&] { search.checkCancelled(); });
         records = selectDetachedParts(command.partition, command.part, /*part_like=*/ false, query_context);
+        checkUnconfirmedParts(records, command.part);
         /// Before the first one is attached.
         for (const auto & record : records)
             checkHasMutationsOfAlters(*record);
