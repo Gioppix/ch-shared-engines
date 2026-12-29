@@ -59,3 +59,5 @@ sql "ALTER TABLE t MODIFY SETTING shared_merge_tree_disable_merges_and_mutations
 sql "OPTIMIZE TABLE t FINAL SETTINGS optimize_throw_if_noop = 1"
 sql "SELECT groupArray((k, v)) FROM (SELECT k, v FROM t ORDER BY k) SETTINGS apply_patch_parts = 0"
 show
+
+sql "SYSTEM STOP MERGES t"

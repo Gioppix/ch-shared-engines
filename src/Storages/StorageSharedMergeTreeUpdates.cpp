@@ -207,7 +207,17 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
     const CheckCancelled & check_cancelled)
 {
     const auto & table = *joined->table;
-    table.enableLightweightUpdates(*joined->keeper, joined->epoch);
+    /// The feature cannot be taken away again and shuts out servers of an older version. So a statement that is refused or has nothing to
+    /// change must not add it. The same is checked again below, under the lock.
+    if (!table.hasLightweightUpdates(*joined->keeper))
+    {
+        updater->waitForHead(joined, check_cancelled);
+        const auto metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+        checkTTLsReadNoUpdatedColumn(*metadata, commands.getAllUpdatedColumns());
+        if (getPartitionsToMutate(table.readMutations(*joined->keeper), commands, query_context, /*commands_run_in_background=*/ false).empty())
+            return QueryPipeline{};
+        table.enableLightweightUpdates(*joined->keeper, joined->epoch);
+    }
 
     SharedMergeTreeUpdateHolder holder;
     holder.joined = joined;

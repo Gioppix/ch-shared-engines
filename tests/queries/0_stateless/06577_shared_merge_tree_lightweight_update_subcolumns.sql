@@ -34,9 +34,13 @@ CREATE TABLE ttl (k UInt64, t Tuple(d DateTime, y UInt64), m DateTime MATERIALIZ
 ENGINE = SharedMergeTree('/clickhouse/tables/{database}/ttl', '1') ORDER BY k TTL t.d + INTERVAL 1 DAY
 SETTINGS storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1, max_bytes_to_merge_at_max_space_in_pool = 1;
 
+-- Servers of an older version cannot use the table after the first update. A statement that does nothing must not shut them out.
+UPDATE ttl SET v = 2 WHERE k < 5;
 INSERT INTO ttl SELECT number, (now(), 1), 1 FROM numbers(10);
 UPDATE ttl SET t = (toDateTime('2030-01-01 00:00:00'), 2) WHERE k < 5; -- { serverError CANNOT_UPDATE_COLUMN }
+SELECT value LIKE '%lightweight updates%' FROM system.zookeeper WHERE path = '/clickhouse/tables/' || currentDatabase() || '/ttl' AND name = 'format';
 UPDATE ttl SET v = 2 WHERE k < 5;
+SELECT value LIKE '%lightweight updates%' FROM system.zookeeper WHERE path = '/clickhouse/tables/' || currentDatabase() || '/ttl' AND name = 'format';
 ALTER TABLE ttl UPDATE t = (toDateTime('2030-01-01 00:00:00'), 2) WHERE k < 5 SETTINGS alter_update_mode = 'heavy';
 SELECT sum(v), max(m) FROM ttl;
 SELECT delete_ttl_info_max > '2029-01-01' FROM system.parts WHERE database = currentDatabase() AND table = 'ttl' AND active AND partition_id = 'all';

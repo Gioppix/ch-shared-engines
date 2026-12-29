@@ -1105,6 +1105,9 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
             part->part = opened;
             part->error = nullptr;
             --unopened_count;
+            /// Its columns are known now.
+            if (part->info.isPatch())
+                ++patches_generation;
         }
         else if (part->is_held)
         {
