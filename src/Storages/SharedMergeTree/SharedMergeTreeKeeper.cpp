@@ -2189,8 +2189,12 @@ std::unique_ptr<SharedMergeTreeKeeper::Update> SharedMergeTreeKeeper::allocateUp
 
 void SharedMergeTreeKeeper::allocatePatches(Update & update, Strings partitions) const
 {
-    if (update.state != Commit::State::Allocated || !update.new_partitions.empty())
+    /// Also if an earlier call has failed after it had created the numbers.
+    if (update.state != Commit::State::Allocated || update.block_paths.size() != update.numbers.size())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected an update without patches, not {}", update.fence);
+    if (partitions.size() > max_parts_of_update)
+        throw Exception(ErrorCodes::LIMIT_EXCEEDED,
+            "The lightweight UPDATE needs {} patch parts, the limit is {}. Use ALTER TABLE ... UPDATE", partitions.size(), max_parts_of_update);
 
     Requests ops{checkEpoch(update.joined)};
     /// As in `partitionBase`, but for all partitions at once.
@@ -2449,7 +2453,7 @@ SharedMergeTreeKeeper::Commit::Layout SharedMergeTreeKeeper::Commit::append(
     layout.epoch = ops.size();
     const auto data = serializeRecord(entry);
     if (kind == Kind::Update && data.size() > max_bytes_of_update)
-        throw Exception(ErrorCodes::LIMIT_EXCEEDED, "The records of the {} patch parts of {} have {} bytes, the limit is {}",
+        throw Exception(ErrorCodes::LIMIT_EXCEEDED, "The records of the {} patch parts of {} have {} bytes, the limit is {}. Use ALTER TABLE ... UPDATE",
             entry.added.size(), fence, data.size(), max_bytes_of_update);
     const auto table = zkutil::parentZooKeeperPath(marker);
     ops.emplace_back(checkIdentity(epoch_path, joined.epoch_czxid));

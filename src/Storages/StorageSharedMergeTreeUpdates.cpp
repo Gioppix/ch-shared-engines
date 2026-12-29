@@ -156,7 +156,8 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
 
     /// Another server can have acknowledged rows in a partition that this one does not know yet.
     updater->waitForHead(joined, check_cancelled);
-    holder.metadata_snapshot = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    const auto metadata_handle = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    holder.metadata_snapshot = metadata_handle;
     /// Before the block numbers, see below.
     const auto view = table.readMutations(*joined->keeper);
     const auto partitions = getPartitionsToMutate(view, commands, query_context, /*commands_run_in_background=*/ false);

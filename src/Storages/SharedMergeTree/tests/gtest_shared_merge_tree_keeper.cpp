@@ -4384,6 +4384,15 @@ TEST_F(SharedMergeTreeKeeperTest, UpdateHasLimits)
 {
     createPartition("all");
     auto update = allocateUpdate({"all"});
+    try
+    {
+        table.allocatePatches(*update, Strings(max_parts_of_update + 1, patchPartition("all")));
+        FAIL();
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::LIMIT_EXCEEDED);
+    }
     const Strings patches(max_parts_of_update, patchPartition("all"));
     table.allocatePatches(*update, patches);
     const auto view = readPartition();
