@@ -125,7 +125,7 @@ FROM system.replicas WHERE engine LIKE 'Shared%' ORDER BY absolute_delay DESC LI
 
 ## Keeper has lost data
 
-Read this part once to the end before you begin. After step 2 nothing is urgent any more: the rows are in the bucket, and they stay there while you think.
+Read this part once to the end before you begin. After step 2 nothing is urgent any more: the rows are in the bucket, and they stay there while you think. All steps were tried on 2026-12-29 with two servers and small tables, except where the text says something else. Steps 1 to 6 took 330 seconds, 300 of them the five minutes of step 5, steps 7 to 9 up to 27 seconds for 8 tables, and step 11 about 0.12 seconds for each part.
 
 | What has happened | What to do |
 |---|---|
@@ -177,8 +177,9 @@ SELECT 'SYSTEM RESTORE REPLICA `' || database || '`.`' || table || '`;'
 FROM system.replicas WHERE engine LIKE 'Shared%' AND is_readonly AND NOT endsWith(database, '_broken_replicated_tables');
 ```
 
-   - **If no server has the table any more,** run the statement in `attach_query` first, after you have looked at it. Secrets are hidden there and have to be filled in. This was not tried in a `Replicated` database.
+   - **If no server has the table any more,** run the statement in `attach_query` first, after you have looked at it. Secrets are hidden there and have to be filled in. *This was not tried yet.*
    - **If it says that the table seems to be in use,** five minutes have not passed yet, or this server has the wrong Keeper in its configuration. Find out which. **Do not add `FORCE` to save time:** wherever the table is in use, it is readonly for good afterwards.
+   - **Tables without recovery fail** with "Neither Keeper nor the object storage has a table with the path ... that can be restored". That is expected for all tables that step 6 did not show. `clickhouse-client` stops at the first error and leaves out the tables after it, so run the statements one by one or with `--ignore-error`.
    - **If it was interrupted,** repeat it, on any server.
    - **If it warns that the definition was not the one of the table in Keeper,** the last `ALTER` was lost. The message shows both. Repeat this `ALTER` before step 11.
 9. **On every other server, one after the other:** steps 7 and 8. No data is copied.
