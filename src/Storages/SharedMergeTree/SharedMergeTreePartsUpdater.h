@@ -182,12 +182,15 @@ public:
     /// With `needs_all_inserts`, everything that is applied becomes visible, see `DelayedInsert`.
     void waitForQuery(
         bool sequential_consistency, bool needs_all_inserts, const JoinedPtr & joined_, const CheckCancelled & check_cancelled);
-    /// All parts that queries see at one position, opened. With a partition only its parts, so that an unreadable part of another one does not
-    /// matter.
+    /// All parts at one position, opened. With a partition only its parts, so that an unreadable part of another one does not matter.
+    /// Everything that is applied when this is called becomes visible, see `DelayedInsert`: a statement that copies, moves or merges
+    /// parts must not miss an insert.
     /// `mutations_of_state` gets the mutations at the same position.
     MergeTreeData::DataPartsVector getOpenedParts(
         const CheckCancelled & check_cancelled, const std::optional<String> & partition_id = {},
         SharedMergeTreeMutationsPtr * mutations_of_state = nullptr);
+    /// Only for the snapshot of a query, after `waitForQuery`: the same without the inserts that are delayed.
+    MergeTreeData::DataPartsVector getVisibleParts(const CheckCancelled & check_cancelled);
     /// Never null.
     SharedMergeTreeMutationsPtr getMutations() const;
     /// Without partitions all parts.
@@ -421,6 +424,10 @@ private:
     bool addOpenedPart(const TrackedPartPtr & part, const MergeTreeData::MutableDataPartPtr & opened);
 
     MergeTreeData::MutableDataPartPtr findLocalPart(const String & uid) const;
+
+    MergeTreeData::DataPartsVector waitForOpenedParts(
+        const CheckCancelled & check_cancelled, bool shows_delayed_inserts, const std::optional<String> & partition_id,
+        SharedMergeTreeMutationsPtr * mutations_of_state);
 
     /// Returns false after the timeout.
     bool wait(

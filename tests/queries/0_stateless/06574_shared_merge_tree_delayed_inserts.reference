@@ -31,6 +31,15 @@ after	1000	1000	[2]
 -- ALTER
 before	1000	1000	[1]
 after	2000	2000	[1,2]
+-- REPLACE PARTITION FROM the table
+the copy	1000	1000	[2]
+after	2000	2000	[1,2]
+-- MOVE PARTITION TO TABLE
+the other table	1000	1000	[2]
+after	1000	1000	[1]
+-- OPTIMIZE on the replica that waits
+before	1000	1000	[1]
+after	3000	3000	[1,2]
 -- the loading fails
 0
 after	1000	1000	[1]

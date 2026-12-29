@@ -1667,8 +1667,24 @@ bool SharedMergeTreePartsUpdater::isAnyPartInUse() const
 MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getOpenedParts(
     const CheckCancelled & check_cancelled, const std::optional<String> & partition_id, SharedMergeTreeMutationsPtr * mutations_of_state)
 {
+    return waitForOpenedParts(check_cancelled, /*shows_delayed_inserts=*/ true, partition_id, mutations_of_state);
+}
+
+MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::getVisibleParts(const CheckCancelled & check_cancelled)
+{
+    return waitForOpenedParts(check_cancelled, /*shows_delayed_inserts=*/ false, /*partition_id=*/ {}, /*mutations_of_state=*/ nullptr);
+}
+
+MergeTreeData::DataPartsVector SharedMergeTreePartsUpdater::waitForOpenedParts(
+    const CheckCancelled & check_cancelled, bool shows_delayed_inserts, const std::optional<String> & partition_id,
+    SharedMergeTreeMutationsPtr * mutations_of_state)
+{
     while (true)
     {
+        /// An insert that is applied after this can be left out. It is newer than everything that the caller has waited for.
+        if (shows_delayed_inserts)
+            show(position);
+
         VectorWithMemoryTracking<TrackedPartPtr> snapshot;
         VectorWithMemoryTracking<size_t> failures_before;
         {

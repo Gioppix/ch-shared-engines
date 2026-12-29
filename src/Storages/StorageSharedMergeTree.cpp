@@ -1416,7 +1416,7 @@ StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) con
         }
     }
 
-    auto parts = updater->getOpenedParts(check_cancelled);
+    auto parts = updater->getVisibleParts(check_cancelled);
     updater->checkReadable();
     auto ranges = std::make_shared<const RangesInDataParts>(parts);
     return {std::move(ranges), std::make_shared<const DataPartsVector>(std::move(parts)), std::move(mutations)};

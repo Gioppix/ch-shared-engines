@@ -163,6 +163,28 @@ done
 show k_2 after
 finish
 
+start o "REPLACE PARTITION FROM the table" "$(insert o_1 2)"
+sql "$(create o_copy 600000)"
+sql "ALTER TABLE o_copy_2 REPLACE PARTITION 2 FROM o_2"
+show o_copy_2 "the copy"
+show o_2 after
+finish
+
+start p "MOVE PARTITION TO TABLE" "$(insert p_1 2)"
+sql "$(create p_other 600000)"
+sql "ALTER TABLE p_2 MOVE PARTITION 2 TO TABLE p_other_2"
+show p_other_2 "the other table"
+show p_2 after
+finish
+
+start q "OPTIMIZE on the replica that waits" "$(insert q_1 2)"
+sql "INSERT INTO q_1 SELECT 2, number, hex(sipHash128(number)) FROM numbers(1000)"
+wait_for_parts q_2 3
+show q_2 before
+sql "OPTIMIZE TABLE q_2 PARTITION 2 FINAL"
+show q_2 after
+finish
+
 echo "-- the loading fails"
 sql "$(create l 600000) SELECT count() FROM l_2; SYSTEM ENABLE FAILPOINT smt_load_new_part_fail; $(insert l_1 1)"
 wait_for_rows l_2 1000
