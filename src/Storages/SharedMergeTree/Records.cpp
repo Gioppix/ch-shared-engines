@@ -145,6 +145,24 @@ template <> struct Codec<TableMarker>
     }
 };
 
+template <> struct Codec<Recovering>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.field("source", r.source);
+        io.field("incarnation", r.incarnation);
+        io.field("root", r.root);
+        io.field("root id", r.root_id);
+        io.field("shards", r.shards);
+        checkUUID(r.source);
+        checkUUID(r.incarnation);
+        require(r.source != r.incarnation, "source");
+        checkPath(r.root, io.userInputError());
+        checkUUID(r.root_id);
+        checkShards(r.shards);
+    }
+};
+
 template <> struct Codec<RegistryEntry>
 {
     void operator()(auto & io, auto & r) const
@@ -416,6 +434,7 @@ template <> struct Codec<LastCleaning>
 
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(RootID);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(TableMarker);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(Recovering);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(RegistryEntry);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(TableObject);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Format);
