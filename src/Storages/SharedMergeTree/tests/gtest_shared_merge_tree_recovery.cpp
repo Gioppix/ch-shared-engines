@@ -294,6 +294,25 @@ TEST_F(SharedMergeTreeRecoveryIndex, EntryDisappearsAfterTheListing)
     EXPECT_FALSE(std::filesystem::exists(file));
 }
 
+/// The successor can be alive, and its entry can be too new for the listing.
+TEST_F(SharedMergeTreeRecoveryIndex, EntryOfAReplacedTableDisappears)
+{
+    const auto file = std::filesystem::path(directory->path()) / "recovery_index" / getRecoveryIndexName(path) / initial;
+    add(initial, root_a);
+    objects(initial).writeOnce("end", replaced);
+    index().write(initial, RecoveryIndexEntry{path, {}});
+    storage->on_metadata = [&](const std::string & name)
+    {
+        if (name.ends_with("/" + initial) && std::filesystem::remove(file))
+        {
+            add(successor, root_b, Predecessors{{{initial, root_a, 16}}, {}});
+            index().write(successor, RecoveryIndexEntry{path, {}});
+        }
+    };
+    EXPECT_THROW(read(), Exception);
+    EXPECT_TRUE(read().current.contains(successor));
+}
+
 TEST_F(SharedMergeTreeRecoveryIndex, MisplacedEntry)
 {
     index().write(initial, RecoveryIndexEntry{"/other", {}});

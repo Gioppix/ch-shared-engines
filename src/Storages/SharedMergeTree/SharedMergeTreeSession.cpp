@@ -453,21 +453,23 @@ void SharedMergeTreeSession::createOrJoin(
                     return readRecoveryIndex(
                         identity.table_path, callbacks.get_recovery_index(identity.table_path), callbacks.get_recovery_objects, check_cancelled);
                 };
-                if (!look().current.empty())
+                if (const auto first = look().current; !first.empty())
                 {
                     /// A concurrent CREATE can have finished and written its index entry since our first look. Join that table as usual.
                     const auto state = open(*keeper).state;
                     if (state != SharedMergeTreeKeeper::OpenState::Missing && state != SharedMergeTreeKeeper::OpenState::Empty)
                         continue;
-                    /// The other one can also have dropped it already.
-                    const auto found = look();
-                    if (found.current.empty())
+                    /// Of the tables that this Keeper knew at the first look, all have an `end` now. A table that only the second look
+                    /// finds can have been created after the path was free, so start again.
+                    const auto second = look().current;
+                    const auto lost = std::ranges::find_if(first, [&](const auto & table) { return second.contains(table.first); });
+                    if (lost == first.end())
                         continue;
                     throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
                         "Cannot create a table at {}, because the object storage still has the data of the table {} with this path, and "
                         "Keeper does not know it. Check the Keeper configuration. If Keeper was lost, this version cannot get the table back "
                         "yet (SYSTEM RESTORE REPLICA), and a new table needs another path",
-                        identity.table_path, found.current.begin()->first);
+                        identity.table_path, lost->first);
                 }
                 createTable(*keeper, definition, unfinished);
                 continue;
