@@ -2109,7 +2109,8 @@ void SharedMergeTreeKeeper::allocatePatches(Update & update, Strings partitions)
     update.new_partitions = std::move(partitions);
 }
 
-SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(const LogEntry & entry, Floor floor_, Int32 metadata_version)
+SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(
+    const LogEntry & entry, Floor floor_, Int32 metadata_version, const Requests & other_requests)
 {
     if (!entry.mutation || entry.mutation->id != mutation_id)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an entry with the mutation {} for {}", mutation_id, fence);
@@ -2132,11 +2133,13 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(const 
     const size_t partitions_index = extra.size();
     if (is_alter)
         extra.emplace_back(partitions_check);
+    const size_t others_index = extra.size();
+    extra.insert(extra.end(), other_requests.begin(), other_requests.end());
 
     /// The `set` checks the version already, and after it the version is another one.
     auto result = Commit::send(entry, std::move(floor_), extra, /*tokens=*/ nullptr, /*partitions=*/ nullptr,
         is_alter ? std::nullopt : std::optional(metadata_version));
-    if (auto * refused = std::get_if<Refused>(&result); refused && refused->extra_index)
+    if (auto * refused = std::get_if<Refused>(&result); refused && refused->extra_index && *refused->extra_index < others_index)
     {
         if (*refused->extra_index == 0 || *refused->extra_index == partitions_index)
             refused->reason = Refused::Reason::Mutations;

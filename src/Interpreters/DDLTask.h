@@ -2,11 +2,13 @@
 
 #include <Core/Types.h>
 #include <Interpreters/Cluster.h>
+#include <Interpreters/StorageID.h>
 #include <Common/OpenTelemetryTracingContext.h>
 #include <Common/SettingsChanges.h>
 #include <Common/ZooKeeper/Types.h>
 #include <Common/ZooKeeper/ZooKeeperPathUtils.h>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -132,6 +134,8 @@ struct DDLTaskBase
     Coordination::Requests ops;
     ExecutionStatus execution_status;
     bool was_executed = false;
+    /// The one that the query names, if any.
+    StorageID table_id = StorageID::createEmpty();
 
     /// Only for `DatabaseReplicated`, see `DDLWorker::waitForDurability`. This host has executed the query already, only the report is missing.
     bool is_committed_by_this_host = false;
@@ -242,6 +246,8 @@ class ZooKeeperMetadataTransaction
     Strings report_paths;
     bool is_report_deferred = false;
 
+    std::function<void()> reporter;
+
     using FinalizerCallback = std::function<void()>;
     FinalizerCallback finalizer;
 
@@ -317,6 +323,12 @@ public:
 
     /// Empty if the report was sent together with everything else.
     Coordination::Requests takeDeferredReport();
+
+    /// For an engine that has called `moveOpsBeforeReportTo` and committed, but still has to wait for something else, like an `ALTER` for its
+    /// mutation. It reports the query now, as `DDLWorker` would do after the end of the query. Otherwise all entries of the database behind it
+    /// would wait too. Does nothing if there is no deferred report.
+    void reportBeforeEnd();
+    void setReporter(std::function<void()> reporter_) { reporter = std::move(reporter_); }
 
     void commit();
 

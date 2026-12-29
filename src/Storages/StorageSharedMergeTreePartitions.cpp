@@ -30,6 +30,7 @@
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
 #include <Storages/MutationCommands.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
@@ -231,14 +232,7 @@ AcceptedMutations getAcceptedMutations(const MergeTreeData & table, bool with_do
 /// A statement with several commits calls it before the first of them, because only the last one contains the operations of the database.
 void checkKeeperOfDatabase(const ZooKeeperMetadataTransactionPtr & database_transaction, const SharedMergeTreeSession::Joined & joined)
 {
-    if (!database_transaction || database_transaction->isExecuted())
-        return;
-    const auto & database_cluster = database_transaction->getZooKeeper()->getArgs().zookeeper_name;
-    const auto & table_cluster = joined.keeper->getArgs().zookeeper_name;
-    if (database_cluster != table_cluster)
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-            "The table is in the Keeper cluster '{}', but its Replicated database is in '{}', so the statement cannot be one transaction",
-            table_cluster, database_cluster);
+    SharedMergeTreeDatabaseEntry::checkKeeper(database_transaction, *joined.keeper);
 }
 
 [[noreturn]] void throwHasForeignRows(const StorageID & table_id)

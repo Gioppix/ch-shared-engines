@@ -1,0 +1,49 @@
+#pragma once
+
+#include <Interpreters/Context_fwd.h>
+#include <Common/ZooKeeper/IKeeper.h>
+
+namespace zkutil
+{
+class ZooKeeper;
+}
+
+namespace DB
+{
+
+class ZooKeeperMetadataTransaction;
+using ZooKeeperMetadataTransactionPtr = std::shared_ptr<ZooKeeperMetadataTransaction>;
+
+/// The entry in the log of a `Replicated` database from which a statement comes. The multi that makes the statement effective also marks the
+/// entry as executed. Otherwise a server that dies between the two would leave an entry that another replica executes again. See
+/// "`Replicated` databases" in `ARCHITECTURE.md`. For a statement without such an entry, nothing here has an effect.
+class SharedMergeTreeDatabaseEntry
+{
+public:
+    /// With `is_report_deferred_`, the database reports the statement only when the object storage has it, see `IStorage::waitForDurability`.
+    SharedMergeTreeDatabaseEntry(const ContextPtr & context, bool is_report_deferred_);
+
+    /// Throws if the table is in another Keeper cluster than the database, because one multi cannot reach both.
+    static void checkKeeper(const ZooKeeperMetadataTransactionPtr & transaction, const zkutil::ZooKeeper & keeper);
+
+    /// The database has a copy of the definition for its new replicas. The replica that got the statement changes it for all shards. It is the
+    /// first one, so nobody else can put an older definition there later.
+    bool needsDefinition() const;
+    void setDefinition(const String & table_name, const String & definition);
+
+    /// They go to the end of the commit. They are the same for each attempt, because a commit that was refused is sent again with them.
+    const Coordination::Requests & getRequests(const zkutil::ZooKeeper & keeper);
+
+    /// After the commit. Reports the statement to the database, which would otherwise wait with all later entries for the end of the statement,
+    /// for example until a mutation is done. Returns false if nobody waits for this execution, because it only repeats a statement that
+    /// another server has accepted.
+    bool finish() const;
+
+private:
+    ZooKeeperMetadataTransactionPtr transaction;
+    const bool is_report_deferred;
+    bool has_requests = false;
+    Coordination::Requests requests;
+};
+
+}

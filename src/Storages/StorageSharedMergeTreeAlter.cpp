@@ -2,9 +2,12 @@
 
 #include <Core/BackgroundSchedulePool.h>
 #include <Core/Settings.h>
+#include <Databases/DatabaseOnDisk.h>
+#include <Databases/DatabaseReplicatedHelpers.h>
 #include <Databases/DatabasesCommon.h>
 #include <Databases/IDatabase.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DDLTask.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/MutationsInterpreter.h>
 #include <Interpreters/ProcessList.h>
@@ -15,6 +18,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/checkAlterOfDerivedData.h>
 #include <Storages/Statistics/Statistics.h>
@@ -81,6 +85,8 @@ namespace
 constexpr UInt64 min_retry_ms = 100;
 constexpr UInt64 max_retry_ms = 1000;
 constexpr UInt64 definition_retry_ms = 1000;
+/// The worker of a `Replicated` database cannot be stopped while it waits here. It tries again later.
+constexpr UInt64 max_replay_wait_ms = 10'000;
 
 /// All TTL expressions of the table and of its columns.
 Strings getTTLs(const StorageInMemoryMetadata & metadata)
@@ -94,9 +100,10 @@ Strings getTTLs(const StorageInMemoryMetadata & metadata)
     return result;
 }
 
+/// In an `ALTER` that also changes the structure. The comments of columns are a part of what it commits.
 bool isLocal(const AlterCommand & command)
 {
-    return command.isSettingsAlter() || command.isCommentAlter();
+    return command.isSettingsAlter() || command.type == AlterCommand::COMMENT_TABLE;
 }
 
 }
@@ -114,11 +121,10 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands
 
     const auto old_settings = getSettings();
     const auto old_metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
-    if (!commands.areNonReplicatedAlterCommands())
-    {
-        if (query_context->getZooKeeperMetadataTransaction())
-            throwNotImplemented("ALTER of the structure in a Replicated database");
-    }
+    if (query_context->getZooKeeperMetadataTransaction() && !commands.areNonReplicatedAlterCommands() && std::ranges::any_of(commands, isLocal))
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "In a Replicated database, one ALTER of a {} cannot change the structure together with settings or the comment of the table. Every "
+            "replica executes a change of settings, but only one replica of each shard a change of the structure. Use two statements", getName());
 
     auto new_settings = getDefaultSettings();
     StorageInMemoryMetadata new_metadata = *old_metadata;
@@ -165,6 +171,18 @@ void StorageSharedMergeTree::alterLocally(
         /// The last one, because it also changes what depends on the settings in the metadata.
         changeSettings(metadata.getSettingsChanges(), table_lock_holder, run_sanity_checks);
     };
+
+    /// This replica writes the definition that new replicas of the database get. It must not take a structure back that is newer than the one it
+    /// has applied.
+    if (const auto transaction = query_context->getZooKeeperMetadataTransaction(); transaction && transaction->isInitialQuery())
+    {
+        const auto query_status = query_context->getProcessListElementSafe();
+        updater->waitForHead(session->getJoined(), [&]
+        {
+            if (query_status)
+                query_status->checkTimeLimit(OverflowMode::THROW);
+        });
+    }
 
     StorageInMemoryMetadata old_metadata;
     StorageInMemoryMetadata new_metadata;
@@ -294,6 +312,7 @@ void StorageSharedMergeTree::alterSchema(
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "CLEAR ... IN PARTITION cannot be in one ALTER with a change of the structure. Use two statements");
 
+    SharedMergeTreeDatabaseEntry database_entry(query_context, hasRecovery());
     /// For example, `ADD COLUMN IF NOT EXISTS` can have nothing to do.
     std::optional<Int64> entry;
     if (changes_structure || !mutation.commands.empty())
@@ -302,12 +321,21 @@ void StorageSharedMergeTree::alterSchema(
         const auto change = getMetadataWithSchema(schema, old_metadata);
         checkDefinition(change.metadata, *settings);
         checkMetadataDoesNotExceedMaxQuerySize(getStorageID(), change.metadata, query_context);
+        if (database_entry.needsDefinition())
+        {
+            const auto table_id = getStorageID();
+            const auto definition = DatabaseCatalog::instance().getDatabase(table_id.database_name)->getCreateTableQuery(table_id.table_name, query_context);
+            applyMetadataChangesToCreateQuery(definition, change.metadata, query_context);
+            database_entry.setDefinition(table_id.table_name, getObjectDefinitionFromCreateQuery(definition));
+        }
         /// A mutation is executed with the current structure, and in that a later `ALTER` can have renamed a column, or added a new one with
         /// the name of the one that was dropped. So the mutations of earlier `ALTER`s have to be done, as in the other engines, and an
         /// `ALTER` that needs a mutation itself waits for every other mutation too. One that is done stays done, and the commit checks
         /// that nothing new has come first.
-        const auto deadline = std::chrono::steady_clock::now()
-            + std::chrono::milliseconds(query_settings[Setting::lock_acquire_timeout].totalMilliseconds());
+        UInt64 max_wait_for_mutations_ms = query_settings[Setting::lock_acquire_timeout].totalMilliseconds();
+        if (isSecondaryDDLReplay(query_context))
+            max_wait_for_mutations_ms = std::min(max_wait_for_mutations_ms, max_replay_wait_ms);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_wait_for_mutations_ms);
         /// The interpreter has done it too, but with the mutations that this replica knew then. An `UPDATE` that reads a column would never
         /// end after the column was dropped, for example an `ALIAS`.
         auto check_mutations = [&]
@@ -320,7 +348,7 @@ void StorageSharedMergeTree::alterSchema(
         if (mutation.commands.empty())
         {
             waitForMutationsBeforeAlter(/*only_of_alters=*/ true, deadline, check_cancelled);
-            entry = commitAlter(joined, schema, check_mutations, check_cancelled);
+            entry = commitAlter(joined, schema, check_mutations, database_entry, check_cancelled);
         }
         else
         {
@@ -343,7 +371,8 @@ void StorageSharedMergeTree::alterSchema(
                     check_mutations();
                     return false;
                 };
-                entry = commitMutation(mutation, /*schema=*/ nullptr, schema.version - 1, check_earlier, query_context, check_cancelled);
+                entry = commitMutation(
+                    mutation, /*schema=*/ nullptr, schema.version - 1, check_earlier, database_entry, query_context, check_cancelled);
             }
             else
             {
@@ -351,7 +380,8 @@ void StorageSharedMergeTree::alterSchema(
                 /// A job of an earlier mutation would run with the new structure, but without the commands of this mutation. It would take a
                 /// renamed column for one that was dropped.
                 auto wait_for_mutations = [&] { return waitForMutationsBeforeAlter(/*only_of_alters=*/ false, deadline, check_cancelled); };
-                entry = commitMutation(mutation, &schema, schema.version - 1, wait_for_mutations, query_context, check_cancelled);
+                entry = commitMutation(
+                    mutation, &schema, schema.version - 1, wait_for_mutations, database_entry, query_context, check_cancelled);
             }
         }
     }
@@ -372,12 +402,16 @@ void StorageSharedMergeTree::alterSchema(
         if (!entry)
         {
             /// An earlier statement can have done everything without being confirmed.
-            waitForRecovery(updater->getPosition());
+            if (const auto transaction = query_context->getZooKeeperMetadataTransaction())
+                commitBeforeReport(transaction);
+            else
+                waitForRecovery(updater->getPosition());
             return;
         }
 
         updater->waitForEntry(*entry, check_cancelled);
-        waitForRecovery(*entry);
+        if (!finishStatement(database_entry, *entry, query_context))
+            return;
         const auto alter_sync = query_settings[Setting::alter_sync].value;
         if (alter_sync)
         {
@@ -404,7 +438,7 @@ void StorageSharedMergeTree::alterSchema(
 
 Int64 StorageSharedMergeTree::commitAlter(
     const SharedMergeTreeSession::JoinedPtr & joined, const Schema & schema, const CheckMutations & check_mutations,
-    const CheckCancelled & check_cancelled)
+    SharedMergeTreeDatabaseEntry & database_entry, const CheckCancelled & check_cancelled)
 {
     while (true)
     {
@@ -429,10 +463,13 @@ Int64 StorageSharedMergeTree::commitAlter(
 
         const auto commit = table.createAttempt(std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper), joined->epoch, fence, entry.type);
         FailPointInjection::pauseFailPoint(FailPoints::smt_alter_pause_before_commit);
-        const auto result = commit->send(entry, updater->pinFloor(), {
+        Coordination::Requests extra{
             zkutil::makeSetRequest(table.metadataPath(), schema.metadata, schema.version - 1),
             zkutil::makeSetRequest(table.columnsPath(), schema.columns, -1),
-            zkutil::makeCheckRequest(table.mutationsPath(), view.version)});
+            zkutil::makeCheckRequest(table.mutationsPath(), view.version)};
+        const auto & database_requests = database_entry.getRequests(*joined->keeper);
+        extra.insert(extra.end(), database_requests.begin(), database_requests.end());
+        const auto result = commit->send(entry, updater->pinFloor(), extra);
 
         auto finish = [&](Int64 sequence)
         {
@@ -611,10 +648,17 @@ void StorageSharedMergeTree::writeDefinition()
 
     try
     {
-        const auto guard = DatabaseCatalog::instance().tryGetDDLGuardForStorage(
+        /// A `Replicated` database keeps the checksum of all definitions of this server in Keeper. With another one it would take this replica
+        /// for a lost one at the next start. So it has to be corrected together with the definition, but only while the worker of the database
+        /// has a session. This task must not wait for that with the guard in its hands.
+        auto can_be_written = [this]
+        {
+            return DatabaseCatalog::instance().getDatabase(getStorageID().database_name)->canExecuteReplicatedMetadataAlter();
+        };
+        const auto guard = !can_be_written() ? nullptr : DatabaseCatalog::instance().tryGetDDLGuardForStorage(
             shared_from_this(), (*getSettings())[MergeTreeSetting::lock_acquire_timeout_for_background_operations],
             [this] { return !shutdown_called; });
-        if (guard)
+        if (guard && can_be_written())
         {
             StorageInMemoryMetadata metadata;
             UInt64 generation = 0;
@@ -625,8 +669,18 @@ void StorageSharedMergeTree::writeDefinition()
                 generation = schema_generation;
             }
             const auto table_id = getStorageID();
-            DatabaseCatalog::instance().getDatabase(table_id.database_name)->alterTable(
-                getContext(), table_id, metadata, /*validate_new_create_query=*/ false);
+            const auto database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
+            auto context = getContext();
+            if (database->getEngineName() == "Replicated")
+            {
+                auto database_context = Context::createCopy(context);
+                database_context->makeQueryContext();
+                database_context->initZooKeeperMetadataTransaction(std::make_shared<ZooKeeperMetadataTransaction>(
+                    context->getDefaultOrAuxiliaryZooKeeper(getReplicatedDatabaseZooKeeperName(database)),
+                    getReplicatedDatabaseZooKeeperPath(database), /*is_initial_query_=*/ false, /*task_path_=*/ ""));
+                context = database_context;
+            }
+            database->alterTable(context, table_id, metadata, /*validate_new_create_query=*/ false);
             {
                 std::lock_guard lock(metadata_mutex);
                 written_generation = generation;

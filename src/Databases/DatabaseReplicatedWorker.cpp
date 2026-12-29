@@ -20,6 +20,7 @@
 #include <Common/ZooKeeper/ZooKeeperPathUtils.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/thread_local_rng.h>
+#include <Parsers/ASTQueryWithTableAndOutput.h>
 #include <Parsers/ASTRenameQuery.h>
 
 #include <algorithm>
@@ -48,6 +49,7 @@ namespace ErrorCodes
     extern const int NOT_A_LEADER;
     extern const int QUERY_WAS_CANCELLED;
     extern const int TABLE_IS_DROPPED;
+    extern const int TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT;
     extern const int UNFINISHED;
 }
 
@@ -152,15 +154,32 @@ bool DatabaseReplicatedDDLWorker::initializeMainThread()
                     std::unique_lock lock{mutex};
                     current_task_name = current_task;
                 }
-                LOG_WARNING(log, "Database got stuck at processing task {}: it failed {} times in a row with the same error. "
-                                 "Will reset digest to mark our replica as lost, and trigger recovery from the most up-to-date metadata "
-                                 "from ZooKeeper. See max_retries_before_automatic_recovery setting. The error: {}",
-                            current_task, subsequent_errors_count.load(), last_unexpected_error);
+                /// A recovery skips the entry. A `TRUNCATE` that is refused because the table is too large is no loss: its rows stay.
+                const auto missing = last_execution_error_code == ErrorCodes::TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT
+                    ? std::nullopt : tryGetQueryMissingInShard(*database, zookeeper, current_task_name);
+                if (missing)
+                {
+                    LOG_ERROR(log, "The queue of the database stands still at the entry {}, which has failed {} times in a row. No replica of the "
+                                   "shard {} has executed this query for the table {}, so it is not skipped, and this replica tries it again. "
+                                   "If it can never succeed: stop this server, use SYSTEM DROP DATABASE REPLICA on another one, but without "
+                                   "WITH TABLES, start this server, and use SYSTEM RESTORE DATABASE REPLICA. Then the shard never gets the change. "
+                                   "The query: {}. The error: {}",
+                              current_task_name, subsequent_errors_count.load(), database->shard_name,
+                              missing->table_id.getNameForLogs(), missing->query,
+                              last_unexpected_error);
+                }
+                else
+                {
+                    LOG_WARNING(log, "Database got stuck at processing task {}: it failed {} times in a row with the same error. "
+                                     "Will reset digest to mark our replica as lost, and trigger recovery from the most up-to-date metadata "
+                                     "from ZooKeeper. See max_retries_before_automatic_recovery setting. The error: {}",
+                                current_task_name, subsequent_errors_count.load(), last_unexpected_error);
 
-                String digest_str;
-                zookeeper->tryGet(database->replica_path + "/digest", digest_str);
-                LOG_WARNING(log, "Resetting digest from {} to {}", digest_str, FORCE_AUTO_RECOVERY_DIGEST);
-                zookeeper->trySet(database->replica_path + "/digest", FORCE_AUTO_RECOVERY_DIGEST);
+                    String digest_str;
+                    zookeeper->tryGet(database->replica_path + "/digest", digest_str);
+                    LOG_WARNING(log, "Resetting digest from {} to {}", digest_str, FORCE_AUTO_RECOVERY_DIGEST);
+                    zookeeper->trySet(database->replica_path + "/digest", FORCE_AUTO_RECOVERY_DIGEST);
+                }
             }
 
             initializeReplication();
@@ -184,6 +203,41 @@ bool DatabaseReplicatedDDLWorker::initializeMainThread()
     }
 
     return false;
+}
+
+std::optional<DatabaseReplicatedDDLWorker::MissingQuery> DatabaseReplicatedDDLWorker::tryGetQueryMissingInShard(
+    DatabaseReplicated & database, const ZooKeeperPtr & zookeeper, const String & entry_name)
+{
+    DatabaseReplicatedTask task(entry_name, zkutil::joinZooKeeperPath(database.zookeeper_path, "log", entry_name), &database);
+    const auto nodes = zookeeper->tryGet(Strings{
+        task.entry_path,
+        zkutil::joinZooKeeperPath(task.entry_path, "committed"),
+        zkutil::joinZooKeeperPath(task.getShardNodePath(), "executed")});
+    if (nodes[0].error != Coordination::Error::ZOK || nodes[1].error != Coordination::Error::ZOK || nodes[2].error == Coordination::Error::ZOK)
+        return {};
+
+    try
+    {
+        task.entry.parse(nodes[0].data);
+        /// It only says that a replica was added or removed.
+        if (task.entry.query.empty())
+            return {};
+        task.parseQueryFromEntry(database.getContext());
+    }
+    catch (...)
+    {
+        /// Maybe a newer version has written it. Without its table, nothing can be said about it.
+        tryLogCurrentException(database.log, fmt::format("Cannot read the entry {} of the database", entry_name));
+        return {};
+    }
+
+    const auto * query = dynamic_cast<const ASTQueryWithTableAndOutput *>(task.query.get());
+    if (!query || !query->table || !canBeExecutedOnLeader(task.query))
+        return {};
+    const auto table = database.tryGetTable(query->getTable(), database.getContext());
+    if (!table || !table->needsEveryReplicatedQuery())
+        return {};
+    return MissingQuery{.query = task.query_for_logging, .table_id = table->getStorageID()};
 }
 
 void DatabaseReplicatedDDLWorker::shutdown()
@@ -823,9 +877,17 @@ DDLTaskPtr DatabaseReplicatedDDLWorker::initAndCheckTask(const String & entry_na
         Stopwatch watch;
         {
             std::unique_lock lock{mutex};
-            /// Not for the other ones: an `ALTER` that was reported long ago can still wait for its mutation.
+            /// Not for the other ones: an `ALTER` that was reported long ago can still wait for its mutation. This one can do that too, as
+            /// soon as it is reported.
             while (foreground_entries.contains(entry_name) && !stop_flag)
+            {
                 foreground_tasks_finished.wait_for(lock, std::chrono::seconds(1));
+                lock.unlock();
+                const bool is_reported = zookeeper->exists(task->getFinishedNodePath());
+                lock.lock();
+                if (is_reported)
+                    break;
+            }
         }
         if (stop_flag)
             throw Exception(ErrorCodes::UNFINISHED, "Replication was stopped");

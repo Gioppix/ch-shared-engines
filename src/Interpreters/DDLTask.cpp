@@ -957,6 +957,12 @@ Coordination::Requests ZooKeeperMetadataTransaction::takeDeferredReport()
     return std::exchange(ops, {});
 }
 
+void ZooKeeperMetadataTransaction::reportBeforeEnd()
+{
+    if (is_report_deferred && reporter)
+        reporter();
+}
+
 void ZooKeeperMetadataTransaction::commit()
 {
     if (state != CREATED)

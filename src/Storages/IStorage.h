@@ -768,6 +768,10 @@ public:
     /// `check_stopped` throws.
     virtual void waitForDurability(UInt64 /*timeout_ms*/, const std::function<void()> & /*check_stopped*/) {}
 
+    /// Whether a `Replicated` database must not skip a query that one replica of each shard executes, as long as no replica of the shard has
+    /// done it. The definition in Keeper, from which a replica of the database recovers, cannot replace such a query.
+    virtual bool needsEveryReplicatedQuery() const { return false; }
+
     virtual void setMutationCSN(const String & /*mutation_id*/, UInt64 /*csn*/);
 
     /// Cancel a part move to shard.
