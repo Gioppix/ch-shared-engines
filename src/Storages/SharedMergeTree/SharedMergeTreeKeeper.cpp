@@ -52,6 +52,8 @@ namespace FailPoints
     extern const char smt_commit_write_zk_fail_before_op[];
     extern const char smt_commit_write_zk_fail_after_op[];
     extern const char smt_commit_merge_mutate_zk_fail_before_op[];
+    extern const char smt_commit_alter_zk_fail_after_op[];
+    extern const char smt_commit_alter_zk_fail_before_op[];
     extern const char smt_commit_merge_mutate_zk_fail_after_op[];
     extern const char smt_commit_partition_zk_fail_before_op[];
     extern const char smt_commit_partition_zk_fail_after_op[];
@@ -2109,7 +2111,8 @@ void SharedMergeTreeKeeper::allocatePatches(Update & update, Strings partitions)
     update.new_partitions = std::move(partitions);
 }
 
-SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(const LogEntry & entry, Floor floor_, Int32 metadata_version)
+SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(
+    const LogEntry & entry, Floor floor_, Int32 metadata_version, const Requests & other_requests)
 {
     if (!entry.mutation || entry.mutation->id != mutation_id)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an entry with the mutation {} for {}", mutation_id, fence);
@@ -2132,11 +2135,13 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(const 
     const size_t partitions_index = extra.size();
     if (is_alter)
         extra.emplace_back(partitions_check);
+    const size_t others_index = extra.size();
+    extra.insert(extra.end(), other_requests.begin(), other_requests.end());
 
     /// The `set` checks the version already, and after it the version is another one.
     auto result = Commit::send(entry, std::move(floor_), extra, /*tokens=*/ nullptr, /*partitions=*/ nullptr,
         is_alter ? std::nullopt : std::optional(metadata_version));
-    if (auto * refused = std::get_if<Refused>(&result); refused && refused->extra_index)
+    if (auto * refused = std::get_if<Refused>(&result); refused && refused->extra_index && *refused->extra_index < others_index)
     {
         if (*refused->extra_index == 0 || *refused->extra_index == partitions_index)
             refused->reason = Refused::Reason::Mutations;
@@ -2246,12 +2251,12 @@ void SharedMergeTreeKeeper::Commit::check(const LogEntry & entry, const Floor & 
     if (entry.epoch != joined.epoch || entry.type == "create" || entry.type == "recovered" || entry.type == "close epoch")
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong SharedMergeTree entry for {}", epoch_path);
     if (!entry.tokens.empty() && kind != Kind::Block)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Only an insert can have deduplication tokens, not {}", fence);
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Only an insert or an attach can have deduplication tokens, not {}", fence);
 
     if (kind == Kind::Block)
     {
         const bool is_attach = entry.type == "attach";
-        if ((entry.type != "insert" && !is_attach) || entry.added.size() != 1 || (is_attach && !entry.tokens.empty()))
+        if ((entry.type != "insert" && !is_attach) || entry.added.size() != 1 || (is_attach && !entry.tokens.empty() && !has_recovery))
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an insert or an attach for {}", fence);
         const auto & part = entry.added.front().part;
         /// With `optimize_on_insert`, `MergeTreeDataWriter` can merge the block
@@ -2529,6 +2534,8 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
             fiu_do_on(FailPoints::smt_commit_merge_mutate_zk_fail_before_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
         else if (kind == Kind::Drop || kind == Kind::Replace)
             fiu_do_on(FailPoints::smt_commit_partition_zk_fail_before_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
+        else if (kind == Kind::Mutation || entry.type == "alter")
+            fiu_do_on(FailPoints::smt_commit_alter_zk_fail_before_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
 
         auto code = tryWrite(*session, ops, responses, client.get());
 
@@ -2538,6 +2545,8 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
             fiu_do_on(FailPoints::smt_commit_merge_mutate_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
         else if (kind == Kind::Drop || kind == Kind::Replace)
             fiu_do_on(FailPoints::smt_commit_partition_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
+        else if (kind == Kind::Mutation || entry.type == "alter")
+            fiu_do_on(FailPoints::smt_commit_alter_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
 
         if (code != Error::ZOK)
         {

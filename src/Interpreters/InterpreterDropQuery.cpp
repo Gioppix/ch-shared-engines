@@ -82,6 +82,7 @@ namespace ErrorCodes
     extern const int TOO_MANY_SIMULTANEOUS_QUERIES;
     extern const int ASYNC_LOAD_CANCELED;
     extern const int TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT;
+    extern const int CANNOT_GET_CREATE_TABLE_QUERY;
 }
 
 namespace ActionLocks
@@ -282,6 +283,8 @@ static void reportRemainingDependents(
             "These dependents were registered concurrently, after the dependency check, and are left referencing a removed object.",
             removed_table, fmt::join(dependents, ", "));
 }
+
+static bool isSharedMergeTreeToDrop(const StorageID & table_id, ContextPtr context);
 
 BlockIO InterpreterDropQuery::executeToTableImpl(
     const ContextPtr & context_, ASTDropQuery & query, DatabasePtr & db, UUID & uuid_to_wait,
@@ -564,6 +567,21 @@ BlockIO InterpreterDropQuery::executeToTableImpl(
             DatabaseCatalog::instance().checkTableCanBeRemovedOrRenamed(table_id, check_ref_deps, check_loading_deps, is_drop_or_detach_database);
             StorageMaterializedView::checkTableIsNotIncrementalRefreshSource(table_id, context_, is_drop_or_detach_database);
 
+            /// The shutdown disconnects a view from its source. If a size limit refused the inner table after that, the view would stay, and
+            /// later inserts into the source would be confirmed without reaching it. So the inner table is checked before the shutdown, and not
+            /// again when it is dropped: the check can use up `force_drop_table`, and the table can have grown.
+            /// The other engines are still checked only when the inner table is dropped.
+            ContextPtr drop_context = context_;
+            if (const auto view = castStorage<StorageMaterializedView>(table, DeferredTable::Load);
+                view && view->hasInnerTable() && isSharedMergeTreeToDrop(view->getTargetTableId(), context_))
+            {
+                view->checkTableSizeBelowDropLimit(context_);
+                auto context_without_limits = Context::createCopy(context_);
+                context_without_limits->setSetting("max_table_size_to_drop", Field(UInt64{0}));
+                context_without_limits->setSetting("max_partition_size_to_drop", Field(UInt64{0}));
+                drop_context = context_without_limits;
+            }
+
             context_->onQueryExecutionStarted();
             table->flushAndShutdown(true);
 
@@ -599,7 +617,7 @@ BlockIO InterpreterDropQuery::executeToTableImpl(
                     {
                         throw Exception(ErrorCodes::FAULT_INJECTED, "Injecting fault before dropping the metadata of table {}", table_id.getNameForLogs());
                     });
-                database->dropTable(context_, table_id.table_name, query.sync);
+                database->dropTable(drop_context, table_id.table_name, query.sync);
                 if (!DatabaseCatalog::isPredefinedDatabase(table_id.database_name))
                     fiu_do_on(FailPoints::drop_table_fail_after_metadata_drop,
                     {
@@ -1321,6 +1339,57 @@ AccessRightsElements InterpreterDropQuery::getRequiredAccessForDDLOnCluster() co
     return required_access;
 }
 
+/// Also for a table that is not in the catalog, by its stored definition: `SYSTEM RESTART REPLICA` takes a table out for some time.
+static bool isSharedMergeTree(const StorageID & table_id, ContextPtr context)
+{
+    auto is_shared = [](const String & engine) { return engine.starts_with("Shared") && engine.ends_with("MergeTree"); };
+    if (const auto table = DatabaseCatalog::instance().tryGetTable(table_id, context))
+        return is_shared(table->getName());
+
+    const auto database = DatabaseCatalog::instance().tryGetDatabase(table_id.database_name);
+    if (!database)
+        return false;
+    const auto definition = database->tryGetCreateTableQuery(table_id.table_name, context);
+    if (!definition)
+    {
+        const auto path = database->getObjectMetadataPath(table_id.table_name);
+        if (path.empty() || !database->getDisk()->existsFile(path))
+            return false;
+        throw Exception(ErrorCodes::CANNOT_GET_CREATE_TABLE_QUERY, "Cannot read the definition of the table {}", table_id.getNameForLogs());
+    }
+
+    const auto & create = definition->as<const ASTCreateQuery &>();
+    /// Another table can have got the name.
+    if (table_id.hasUUID() && create.uuid != table_id.uuid)
+        return false;
+    return isTableWithEngine(create) && is_shared(create.storage->engine->name);
+}
+
+/// For `DROP`, which must not fail because nobody can read the definition. Then only a table in the catalog is dropped.
+static bool isSharedMergeTreeToDrop(const StorageID & table_id, ContextPtr context)
+{
+    try
+    {
+        return isSharedMergeTree(table_id, context);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(getLogger("InterpreterDropQuery"), "The table is only dropped if it is in the catalog", LogsLevel::warning);
+        return false;
+    }
+}
+
+StoragePtr InterpreterDropQuery::tryGetOwnedTableToDrop(const StorageID & table_id, ContextPtr current_context)
+{
+    auto & catalog = DatabaseCatalog::instance();
+    if (auto table = catalog.tryGetTable(table_id, current_context))
+        return table;
+    if (!isSharedMergeTreeToDrop(table_id, current_context))
+        return nullptr;
+    const auto ddl_guard = catalog.getDDLGuard(table_id.database_name, table_id.table_name, nullptr);
+    return catalog.tryGetTable(table_id, current_context);
+}
+
 void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr current_context,
                                             const StorageID & target_table_id, bool sync, bool ignore_sync_setting, bool need_ddl_guard,
                                             bool propagate_metadata_transaction)
@@ -1344,7 +1413,13 @@ void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr 
         if (guarded_id.database_name != target_table_id.database_name || guarded_id.table_name != target_table_id.table_name)
             return;
     }
-    if (catalog.tryGetTable(target_table_id, current_context))
+    /// `SYSTEM RESTART REPLICA` takes the table out of the catalog for some time, and the query below waits for its `DDLGuard`. Without that, a
+    /// `TRUNCATE` would be confirmed with all rows still there, and a `DROP` would leave the table behind. If the table does not come back,
+    /// `TRUNCATE` throws. `DROP` does not, because one must be able to drop a view without its table.
+    const bool is_drop = kind == ASTDropQuery::Kind::Drop;
+    const bool is_shared = is_drop ? isSharedMergeTreeToDrop(target_table_id, current_context)
+                                   : kind == ASTDropQuery::Kind::Truncate && isSharedMergeTree(target_table_id, current_context);
+    if (is_shared || catalog.tryGetTable(target_table_id, current_context))
     {
         /// We create and execute `drop` query for internal table.
         auto drop_query = make_intrusive<ASTDropQuery>();
@@ -1352,7 +1427,7 @@ void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr 
         drop_query->setTable(target_table_id.table_name);
         drop_query->kind = kind;
         drop_query->sync = sync;
-        drop_query->if_exists = true;
+        drop_query->if_exists = is_drop || !is_shared;
         /// The DDLGuard for this exact name is already held above, and it is not recursive.
         drop_query->no_ddl_lock = need_ddl_guard;
         /// The table belongs to the table the caller operates on, and the caller has authorized the operation on that one.
@@ -1384,6 +1459,11 @@ void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr 
         }
         InterpreterDropQuery drop_interpreter(ast_drop_query, drop_context);
         drop_interpreter.execute();
+
+        if (is_drop && is_shared && isSharedMergeTreeToDrop(target_table_id, current_context))
+            LOG_WARNING(getLogger("InterpreterDropQuery"),
+                "The table {} was not dropped together with the table or view it belongs to, because it is detached or its restart has failed. "
+                "Its data stays until somebody attaches and drops it", target_table_id.getNameForLogs());
     }
 }
 

@@ -24,9 +24,9 @@ The claim needs all classes to be met. The sentence with the claim names what wa
 
 Our servers run on machines with 16 cores and have a quota of 4 or 7 CPUs. In the first two versions of `workloads.json` they had machines with about as many cores as the rig has CPUs. The two are not the same if many clients send short queries. With a quota, the server uses many cores at once until the quota of the period is used up, and then all queries wait for the next period: most are very fast and a few are slow. With a few cores, all queries share them, and none is very fast or very slow.
 
-We measured this with our own engine and with `ReplicatedMergeTree` before the decision. For 32 clients with point lookups on servers with 4 CPUs, the median was 1.4 ms with a quota and 6.0 ms with 4 cores, the 99th percentile 63 and 18 ms, and the queries per second were the same within 3 %. Both engines behaved in the same way. So in `lookup_hot` the percentiles can compare two kinds of CPU limits instead of two engines.
+We measured this with our own engine and with `ReplicatedMergeTree` before the decision. For 32 clients with point lookups on servers with 4 CPUs, the median was 1.4 ms with a quota and 6.0 ms with 4 cores, the 99th percentile 63 and 18 ms, and the queries per second were the same within 3 %. In one more round on EC2 on 2026-12-29, only with our own engine, the median was 1.5 and 6.7 ms and the 99th percentile 49 and 19 ms. Both engines behaved in the same way. So in `lookup_hot` the percentiles can compare two kinds of CPU limits instead of two engines.
 
-**The quota makes our own score better.** With 32 clients the median gets 4.4 times better and the 99th percentile 3.4 times worse, and both have the same weight. So the ratio of the whole class gets smaller by about 6 %, if nothing changes with one client. That is more than the 5 % for the noise, so it can decide the class.
+**The quota makes our own score better.** With 32 clients the median gets 4.4 times better and the 99th percentile 3.4 times worse, and both have the same weight. In the round on EC2 it was 4.6 times and 2.6 times. So the ratio of the whole class gets smaller by about 6 to 13 %, if nothing changes with one client. That is more than the 5 % for the noise, so it can decide the class.
 
 **Network and disk are limited, too.** The larger machines have more of both. So our servers get the values of machines of the size of the rig, from the lists of AWS or measured:
 
@@ -52,7 +52,7 @@ We measured this with our own engine and with `ReplicatedMergeTree` before the d
 - The `control` queries still decide how much CPU our servers get, and their ratio on all cores and on one core is a part of the claim.
 - The queries per second of `lookup_hot` are reported next to its percentiles.
 - One round of `lookup_hot` runs with our servers on as many cores as the quota has CPUs. It is reported and does not count. But if the class is met and this round is not, the sentence with the claim says so.
-- The claim also says that our servers had larger machines with limits, and each result stores the CPU limit that our servers had.
+- The claim also says that our servers had larger machines with limits, and each result stores the CPU limit that our servers had. `run.py` and `report.py` refuse a session in which the limits for CPU, memory or disk were not those of the rig.
 
 This was decided before any measurement of Cloud with version 3 of `workloads.json`.
 
@@ -75,7 +75,7 @@ diff <(clickhouse local -q "SELECT name, value FROM system.settings WHERE NOT is
      <(clickhouse local --compatibility 26.8 -q "SELECT name, value FROM system.settings WHERE NOT is_obsolete ORDER BY name")
 ```
 
-If Cloud has a newer version by then, `compatibility` is higher and changes fewer settings. A setting that both sides have then moves to the second group before the series starts. Version 1 of `workloads.json` did not have these settings, and version 2 did not have the quota. Results of different versions cannot be combined.
+If Cloud has a newer version by then, `compatibility` is higher and changes fewer settings. A setting that both sides have then moves to the second group before the series starts. Version 1 of `workloads.json` did not have these settings, and version 2 did not have the quota. In version 3, the time in the client decided the hot items of `many_parts`, although they are the query of `lookup_hot`. Results of different versions cannot be combined. Before version 4, one small session without a claim had already measured `many_parts` against Cloud, so this change was not made without having seen a result.
 
 ## How many sessions
 
@@ -98,6 +98,7 @@ Reads with empty caches matter most when the storage is separate, so they are le
 ## What is not known before the first run
 
 - Which of the ways to empty the caches Cloud allows, and whether it has a cache that outlives a stop.
+- Which replica answers. Cloud has one address, and its balancer chooses a replica for each connection. Where it matters, `run.py` asks each connection for its server and opens new ones until they are as the class says: the inserts of `read_while_inserting` on another replica than the query, and those of `large_insert` divided between all replicas. Afterwards it looks into `system.query_log`, and the run is invalid if that was not the case. If the balancer does not lead to every replica, `run.py` stops before it measures these classes, because that is not a failure of Cloud. For many clients, the balancer decides, as for every user, and `report.py` prints the largest part that one replica got.
 - Whether merges can be stopped there. The documentation says no. Then neither side stops them, and the number of parts has to be stable for 10 minutes before the reads.
 
 ## The scripts
@@ -106,7 +107,7 @@ Reads with empty caches matter most when the storage is separate, so they are le
 |---|---|
 | `run.py` | runs the classes on both sides and writes every single result, can be interrupted and goes on where it was |
 | `report.py` | the decision by the rules of `workloads.json` |
-| `servers.py` | the configuration of our servers and Keepers, that is all that differs from the defaults |
+| `servers.py` | the configuration of our servers and Keepers, that is all that differs from the defaults. With a certificate, the servers accept TLS, which a real session needs. If it is signed by itself, `run.py` finds it with the environment variable `SSL_CERT_FILE` |
 | `limits.py` | runs on each of our servers during the session: the limits for CPU, memory, network and disk |
 | `service.py` | opens the Cloud service for one client and a limited time, and closes it. After a restart of the machine that runs it, call `service.py close` |
 | `connection.py` | HTTP(S) to both sides, only the standard library |

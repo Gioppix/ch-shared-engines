@@ -109,6 +109,22 @@ def show(cgroup, network, state):
     print(json.dumps(result), flush=True)
 
 
+def differences(shown, rig):
+    """What one line of `show` has more than the rig. Fewer CPUs are allowed, by the rule of the control queries."""
+    result, limits = [], rig["limits"]
+    quota, period = shown["cpu.max"].split()
+    # A shorter period with the same quota makes the slowest queries faster.
+    if quota == "max" or int(period) != PERIOD_US or int(quota) > rig["cpus"] * PERIOD_US:
+        result.append(f"cpu.max is {shown['cpu.max']}")
+    if shown["memory.max"] != str(rig["memory_gib"] * 2**30):
+        result.append(f"memory.max is {shown['memory.max']}")
+    disks = [dict(pair.split("=") for pair in line.split()[1:]) for line in shown["io.max"].splitlines()]
+    if disks != [{"riops": str(limits["disk_reads_per_second"]), "wiops": str(limits["disk_writes_per_second"]),
+                  "rbps": str(limits["disk_read_bytes_per_second"]), "wbps": str(limits["disk_write_bytes_per_second"])}]:
+        result.append(f"io.max is {shown['io.max'] or 'empty'}")
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=["apply", "pin", "unpin", "show"])
@@ -136,7 +152,8 @@ def main():
     elif args.action == "pin":
         (args.cgroup / "cpuset.cpus").write_text(f"0-{rig['cpus'] - 1}")
     elif args.action == "unpin":
-        (args.cgroup / "cpuset.cpus").write_text("\n")
+        # The kernel refuses an empty set while the server runs, so these are all cores by name.
+        (args.cgroup / "cpuset.cpus").write_text((args.cgroup.parent / "cpuset.cpus.effective").read_text())
 
     if args.action == "apply":
         keep_accounts(directions, args.state)

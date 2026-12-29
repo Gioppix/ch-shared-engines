@@ -147,6 +147,7 @@ namespace FailPoints
     extern const char database_replicated_force_metadata_digest_check[];
     extern const char database_replicated_pause_after_reading_log_pointer[];
     extern const char database_replicated_pause_after_snapshot_identity_check[];
+    extern const char database_replicated_pause_before_creating_tables[];
     extern const char database_replicated_pause_after_database_name_fetch[];
     extern const char database_replicated_throw_on_stop_replication[];
     extern const char database_replicated_restore_table_created_by_other_replica[];
@@ -1843,6 +1844,37 @@ static UUID getTableUUIDIfReplicated(const String & metadata, ContextPtr context
     return create.uuid;
 }
 
+Strings DatabaseReplicated::getTablesThatNeedEntry(const ReplicatedDatabaseEntry & entry) const
+{
+    Strings tables;
+    for (auto it = getTablesIterator(getContext(), {}, /*skip_not_loaded=*/ false); it->isValid(); it->next())
+        if (it->table() && canBeNeeded(it->table()->getReplicatedQueryState(entry)))
+            tables.push_back(it->table()->getStorageID().getNameForLogs());
+    return tables;
+}
+
+void DatabaseReplicated::reportEntriesRemovedFromLog(
+    const ZooKeeperPtr & current_zookeeper, UInt32 first_entry, const ReplicatedDatabaseEntry & last_entry) const
+{
+    const auto tables = getTablesThatNeedEntry(last_entry);
+    if (tables.empty())
+        return;
+
+    /// Another replica of the shard that is further has executed them, or it has written this error itself.
+    const auto replicas_path = zkutil::joinZooKeeperPath(zookeeper_path, "replicas");
+    for (const auto & name : current_zookeeper->getChildren(replicas_path))
+    {
+        String log_ptr;
+        if (name != getFullReplicaName() && parseFullReplicaName(name).first == shard_name
+            && current_zookeeper->tryGet(zkutil::joinZooKeeperPath(replicas_path, name, "log_ptr"), log_ptr)
+            && parse<UInt32>(log_ptr) >= last_entry.number)
+            return;
+    }
+    LOG_ERROR(log, "The entries {} to {} were removed from the log of the database before any replica of the shard {} has executed them. If one of "
+                   "them was a TRUNCATE, an ALTER of the structure or a mutation of one of these tables, the shard has lost it: {}",
+              first_entry, last_entry.number, shard_name, fmt::join(tables, ", "));
+}
+
 void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeeper, UInt32 our_log_ptr, UInt32 & max_log_ptr,
                                             int64_t expected_max_log_ptr_czxid)
 {
@@ -1864,8 +1896,14 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
         LOG_WARNING(log, "Will recover replica with staled log pointer {} from log pointer {}", our_log_ptr, max_log_ptr);
 
     auto table_name_to_metadata = tryGetConsistentMetadataSnapshot(current_zookeeper, max_log_ptr, expected_max_log_ptr_czxid);
+    FailPointInjection::pauseFailPoint(FailPoints::database_replicated_pause_before_creating_tables);
 
-    auto make_query_context = [this, current_zookeeper]()
+    auto get_position = [&](UInt32 entry)
+    {
+        return ReplicatedDatabaseEntry{.zookeeper_path = zookeeper_path, .czxid = expected_max_log_ptr_czxid, .number = entry};
+    };
+
+    auto make_query_context = [&]()
     {
         auto query_context = Context::createCopy(getContext());
         query_context->makeQueryContext();
@@ -1893,6 +1931,7 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
         query_context->setSetting("data_type_default_nullable", false);
 
         auto txn = std::make_shared<ZooKeeperMetadataTransaction>(current_zookeeper, zookeeper_path, false, "");
+        txn->setEntryOfDefinition(get_position(max_log_ptr));
         query_context->initZooKeeperMetadataTransaction(txn);
         return query_context;
     };
@@ -2253,9 +2292,30 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
         Strings all_nodes = current_zookeeper->getChildren(zkutil::joinZooKeeperPath(zookeeper_path, "log"));
         std::erase_if(all_nodes, [] (const String & s) { return !startsWith(s, "query-"); });
         auto oldest_node = std::min_element(all_nodes.begin(), all_nodes.end());
+
+        auto report_if_missing_in_shard = [&](const String & entry_name)
+        {
+            const auto missing = DatabaseReplicatedDDLWorker::tryGetQueryMissingInShard(*this, current_zookeeper, entry_name);
+            if (missing)
+                LOG_ERROR(log, "This replica skips the entry {}, but no replica of the shard {} has executed this query for the table {}. If no "
+                               "other one does it later, the shard never gets the change. If one does, the query also changes or removes the rows "
+                               "that were inserted until then. The entry is not marked as finished. The query: {}",
+                          entry_name, shard_name, missing->table_id.getNameForLogs(), missing->query);
+            return missing.has_value();
+        };
+
         if (oldest_node != all_nodes.end())
         {
             UInt32 oldest_entry = DDLTaskBase::getLogEntryNumber(*oldest_node);
+            if (new_replica)
+            {
+                /// It can be the successor of others, and their tables can have missed more than the last entry.
+                const bool has_older_table = !getTablesThatNeedEntry(get_position(first_entry_to_mark_finished)).empty();
+                for (UInt32 ptr = oldest_entry; has_older_table && ptr < first_entry_to_mark_finished; ++ptr)
+                    report_if_missing_in_shard(DDLTaskBase::getLogEntryName(ptr));
+            }
+            else if (our_log_ptr + 1 < oldest_entry)
+                reportEntriesRemovedFromLog(current_zookeeper, our_log_ptr + 1, get_position(oldest_entry - 1));
             first_entry_to_mark_finished = std::max(oldest_entry, first_entry_to_mark_finished);
         }
 
@@ -2265,6 +2325,9 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
         for (UInt32 ptr = first_entry_to_mark_finished; ptr <= max_log_ptr; ++ptr)
         {
             auto entry_name = DDLTaskBase::getLogEntryName(ptr);
+
+            if (report_if_missing_in_shard(entry_name))
+                continue;
 
             const String log_entry_path = zkutil::joinZooKeeperPath(zookeeper_path, "log", entry_name);
             const String finished = zkutil::joinZooKeeperPath(log_entry_path, "finished", getFullReplicaName());
@@ -3080,8 +3143,10 @@ bool DatabaseReplicated::canExecuteReplicatedMetadataAlter() const
     /// It may update the metadata digest (both locally and in ZooKeeper)
     /// before DatabaseReplicatedDDLWorker::initializeReplication() has finished.
     /// We should not update metadata until the database is initialized.
-    std::lock_guard lock{ddl_worker_mutex};
-    return ddl_worker_initialized && ddl_worker->isCurrentlyActive();
+    /// This must not wait: `stopReplication` holds the mutex until the worker has ended, and the worker can execute a `DROP` that waits for
+    /// the task that asks here. The task asks again later.
+    std::unique_lock lock{ddl_worker_mutex, std::try_to_lock};
+    return lock.owns_lock() && ddl_worker_initialized && ddl_worker->isCurrentlyActive();
 }
 
 void DatabaseReplicated::detachTablePermanently(ContextPtr local_context, const String & table_name)

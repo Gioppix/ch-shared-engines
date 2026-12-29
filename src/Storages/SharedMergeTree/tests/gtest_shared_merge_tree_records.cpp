@@ -139,6 +139,12 @@ void expectInvalidRecord(const T & record)
 TEST(SharedMergeTreeRecords, Identity)
 {
     auto m = checkFixture<TableMarker>(marker);
+    EXPECT_FALSE(m.database_entry);
+    m.database_entry = {.zookeeper_path = "/db", .czxid = 12, .number = 0};
+    const String with_entry = serializeRecord(m);
+    EXPECT_TRUE(with_entry.ends_with("\nx-database entry: /db\t12\t0\n"));
+    EXPECT_EQ(serializeRecord(parseRecord<TableMarker>(with_entry)), with_entry);
+    EXPECT_THROW(parseRecord<TableMarker>(with_entry + "x-database entry: /db\t12\t0\n"), Exception);
     auto t = checkFixture<TableObject>(table);
     auto r = checkFixture<RegistryEntry>(registry);
     auto ref = checkFixture<Reference>(reference);
@@ -533,6 +539,16 @@ TEST(SharedMergeTreeRecords, UnconfirmedPart)
     EXPECT_EQ(serializeRecord(parseRecord<PartRecord>(text)), text);
     part.unconfirmed->status = "duplicate";
     EXPECT_EQ(parseRecord<PartRecord>(serializeRecord(part)).unconfirmed.value().status, "duplicate");
+    EXPECT_FALSE(parseRecord<PartRecord>(text).unconfirmed.value().recovered_version);
+    /// The table was recovered with an older structure.
+    auto newer = part;
+    newer.metadata_version = 7;
+    newer.unconfirmed->recovered_version = 6;
+    auto newer_text = serializeRecord(newer);
+    EXPECT_NE(newer_text.find("unconfirmed: duplicate\t5\t6\n"), String::npos);
+    EXPECT_EQ(parseRecord<PartRecord>(newer_text).unconfirmed.value().recovered_version, 6);
+    rename(newer_text, "duplicate\t5\t6\n", "duplicate\t5\t7\n");
+    EXPECT_THROW(parseRecord<PartRecord>(newer_text), Exception);
 
     const String dep = String("dep: ") + epoch + "-i7\t01230123012301230123012301230123\t1\t20\n";
     auto check = [&](const String & from, const String & to)
@@ -544,6 +560,8 @@ TEST(SharedMergeTreeRecords, UnconfirmedPart)
     };
     check("unconfirmed: open", "unconfirmed: perhaps");
     check("unconfirmed: open\t5", "unconfirmed: open");
+    check("unconfirmed: open\t5", "unconfirmed: open\t5\t");
+    check("unconfirmed: open\t5", "unconfirmed: open\t5\t0\t0");
     check("name: 202601_0_0_0", "name: 202601_0_1_0");
     check("name: 202601_0_0_0", "name: 202601_0_0_1");
     check("name: 202601_0_0_0", "name: 202601_0_0_0_3");
@@ -609,7 +627,9 @@ TEST(SharedMergeTreeRecords, TokensDescribeTheOriginalInsert)
     };
     EXPECT_EQ(read("all_7_7_0", "i0").block, 7);
     EXPECT_EQ(read("all_7_7_1", "i1").block, 7);
-    for (const auto * uid : {"c1", "u1", "m1", "f1"})
+    /// An insert that a recovery has found, attached after it.
+    EXPECT_EQ(read("all_7_7_0", "c1").block, 7);
+    for (const auto * uid : {"u1", "m1", "f1"})
         EXPECT_THROW(read("all_7_7_0", uid), Exception);
     for (const auto * name : {"patch-x-all_7_7_0", "all_7_7_0_2", "all_7_8_1", "all_6_7_1", "all_8_8_0", "all_7_7_2"})
         EXPECT_THROW(read(name, "i1"), Exception);
@@ -1146,9 +1166,13 @@ TEST(SharedMergeTreeRecords, CloneKinds)
     expectInvalidRecord(entry);
     entry.added.front().part = clone;
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+    entry.tokens = {"all_1"};
+    expectInvalidRecord(entry);
     entry.type = "attach";
     entry.cross.reset();
     entry.id = clone.uid;
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+    entry.tokens.clear();
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
 
     /// Only a recovery clones patch parts, and the log does not show that.

@@ -33,7 +33,7 @@ function wait_for()
 
 sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/t', '1') ORDER BY k
     SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
-        cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000"
+        cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, old_parts_lifetime = 160"
 sql "INSERT INTO t SELECT number FROM numbers(10)"
 sql "INSERT INTO t SELECT number + 10 FROM numbers(10)"
 sql "SYSTEM ENABLE FAILPOINT smt_remove_parts_pause"

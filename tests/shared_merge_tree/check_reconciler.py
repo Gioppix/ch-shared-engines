@@ -704,6 +704,7 @@ class AuditTest(unittest.TestCase):
         creation_ids=None,
         gone=(),
         meanwhile=None,
+        rewritten_objects=(),
         repeat=None,
         pause=lambda: None,
     ):
@@ -770,7 +771,10 @@ class AuditTest(unittest.TestCase):
                 before = set(self.nodes)
                 meanwhile()
                 gone.update(before - self.nodes.keys())
-            return {k: (len(v), modified, "etag") for k, v in self.objects.items()}, uploads
+            later = modified + timedelta(seconds=30 * (bucket.inventory.call_count - 1))
+            return {
+                k: (len(v), later if k in rewritten_objects else modified, "etag") for k, v in self.objects.items()
+            }, uploads
 
         client = Mock()
         client.get.side_effect = get
@@ -853,6 +857,35 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.notes.getvalue(), f"audit starts again: node disappeared {first}\n")
         # Only the last reading is printed.
         self.assertEqual(self.output.getvalue(), "tables=1 parts=2 refs=0 objects=3 uploads=0 errors=0\n")
+
+    def test_sign_of_life_during_the_audit(self):
+        """A server writes this object again and again. Any other change of it, and the same change of another object, still counts."""
+        alive = f"recovery_cross/{EPOCH}/alive"
+        unknown = f"recovery_cross/{'9' * 32}/alive"
+        with patch.dict(self.objects, {alive: b""}):
+            self.assertEqual(self.audit(rewritten_objects=[alive]), (0, ""))
+            self.assertEqual(self.audit(rewritten_objects=[alive], repeat=60), (0, ""))
+            self.sleep.assert_not_called()
+            for path in (BLOB, unknown):
+                with (
+                    self.subTest(path=path),
+                    patch.dict(self.objects, {path: self.objects.get(path, b"")}),
+                    self.assertRaisesRegex(ValueError, "object inventory changed"),
+                ):
+                    self.audit(rewritten_objects=[alive, path])
+            for change in (
+                lambda: self.objects.pop(alive),
+                lambda: self.objects.update({alive: b"x"}),
+                lambda: self.objects.update({unknown: b""}),
+            ):
+                with (
+                    self.subTest(change=change),
+                    patch.dict(self.objects),
+                    self.assertRaisesRegex(ValueError, "object inventory changed"),
+                ):
+                    self.audit(rewritten_objects=[alive], meanwhile=change)
+        with self.assertRaisesRegex(ValueError, "object inventory changed"):
+            self.audit(meanwhile=lambda: self.objects.update({alive: b""}))
 
     def test_findings_before_the_audit_starts_again(self):
         """A finding about a table that has changed can be false. About another one it is true and must not get lost."""
@@ -1127,6 +1160,8 @@ class AuditTest(unittest.TestCase):
             self.audit(late_join=log)
         for invalid in (
             value.replace("-i0", "-m0"),
+            # Only in a table that was recovered.
+            value.replace("-i0", "-c0"),
             value.replace("-i0", f"-i{1 << 64}"),
             value.replace(EPOCH, "d" * 32),
             value.replace("block: 1", "block: 2"),
@@ -2980,10 +3015,12 @@ class AuditTest(unittest.TestCase):
             }
 
         # Written after an `ALTER` that was lost.
-        newer = part.replace("metadata version: 0", "metadata version: 9")
-        self.assertNotEqual(newer, part)
+        newer = part.replace("metadata version: 0", "metadata version: 9").replace("open\t5\n", "open\t5\t0\n")
         with patch.dict(self.objects, add(newer)), patch.dict(self.nodes, {f"/t/detached/{uid}": newer}):
             self.assertEqual(self.audit_recovered(), (0, ""))
+        for wrong in (newer.replace("open\t5\t0\n", "open\t5\n"), newer.replace("open\t5\t0\n", "open\t5\t8\n")):
+            with patch.dict(self.objects, add(wrong)), patch.dict(self.nodes, {f"/t/detached/{uid}": wrong}):
+                self.assertIn(f"p_3_3_0 does not say that {INC} had the metadata version 0", self.audit_recovered()[1])
         with patch.dict(self.objects, add(part)):
             self.assertEqual(self.audit_recovered(), (0, ""))
             with patch.dict(self.objects):
@@ -3025,6 +3062,8 @@ class AuditTest(unittest.TestCase):
             read_part(lines(encode(part.replace("unconfirmed: open", f"unconfirmed: {status}"))))
         for before, after in (
             ("unconfirmed: open", "unconfirmed: perhaps"),
+            ("open\t5\n", "open\t5\t0\n"),
+            ("open\t5\n", "open\n"),
             ("p_3_3_0", "p_3_4_0"),
             ("p_3_3_0", "p_3_3_1"),
             ("-c1\n", "-m1\n"),
@@ -3034,6 +3073,28 @@ class AuditTest(unittest.TestCase):
             self.assertNotEqual(changed, part)
             with self.subTest(after=after), self.assertRaises(ValueError):
                 read_part(lines(encode(changed)))
+
+        # The next recovery makes a clone, and only marks an insert that was repeated since.
+        clone = part.replace(uid, f"{AUTHOR}-c1").replace("own blobs: 1", "own blobs: 0").replace(f"own bytes: {size}", "own bytes: 0")
+        clone = clone.replace("unconfirmed: ", f"dep: {uid}\t{NEXT}\t1\t{size}\nunconfirmed: ")
+        schema = {"metadata": "", "columns": "", "metadata version": 0}
+        state = {"metadata": "", "columns": "", "metadata version": "0", "next": "0", "mutation": []}
+        for before, after, is_expected in (
+            ("open", "open", True),
+            ("open", "duplicate", True),
+            ("duplicate", "duplicate", True),
+            ("open", "closed", False),
+            ("duplicate", "open", False),
+        ):
+            old = read_part(lines(encode(part.replace("unconfirmed: open", f"unconfirmed: {before}"))))
+            new = read_part(lines(encode(clone.replace("unconfirmed: open", f"unconfirmed: {after}"))))
+            audit = SimpleNamespace(
+                final_states={NEXT: ({uid: ("detached", old)}, schema, {})}, first_states={INC: (state, {f"{AUTHOR}-c1": ("detached", new)})}, errors=[]
+            )
+            with self.subTest(before=before, after=after):
+                Audit.compare_with_successor(audit, NEXT, INC)
+                wrong = f"unconfirmed p_3_3_0 was {before} in {NEXT}, but is {after} in the first state of {INC}"
+                self.assertEqual(audit.errors, [] if is_expected else [wrong])
 
     def test_recovery_bases(self):
         texts = self.write_deltas()

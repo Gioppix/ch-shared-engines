@@ -38,6 +38,7 @@
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/PartitionCommands.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeGarbageReader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRestore.h>
@@ -169,17 +170,6 @@ std::function<void()> getCheckCancelled()
     };
 }
 
-/// Nothing if the database of the table has another engine.
-DatabasePtr getReplicatedDatabase(const StorageID & table_id)
-{
-    /// `RENAME DATABASE` changes the catalog before the name in this table, so the name can lead to nothing for a moment.
-    /// The UUID leads to the database as soon as the table is attached, and no database is renamed before that.
-    auto database = table_id.hasUUID() ? DatabaseCatalog::instance().tryGetByUUID(table_id.uuid).first : nullptr;
-    if (!database)
-        database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
-    return database->getEngineName() == "Replicated" ? database : nullptr;
-}
-
 SharedMergeTreeSession::Identity getIdentity(const TableZnodeInfo & info, const StorageID & table_id, const ContextPtr & context)
 {
     return {
@@ -206,7 +196,8 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     const MergingParams & merging_params_,
     std::unique_ptr<MergeTreeSettings> settings_,
     const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info,
-    const String & create_query_without_secrets_)
+    const String & create_query_without_secrets_,
+    const ZooKeeperMetadataTransactionPtr & database_transaction)
     : MergeTreeData(
         table_id_,
         metadata_,
@@ -218,6 +209,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         mode)
     , zookeeper_info(zookeeper_info_)
     , create_query_without_secrets(create_query_without_secrets_)
+    , loading_mode(mode)
     , writer(*this)
     , merger_mutator(*this)
 {
@@ -272,7 +264,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
             .check_database_replica = [this]
             {
-                const auto database = getReplicatedDatabase(getStorageID());
+                const auto database = getReplicatedDatabase();
                 if (!database)
                     return;
                 if (isReplicatedDatabaseReplicaRegistered(database))
@@ -289,7 +281,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             },
             .get_database_replica = [this]() -> std::optional<DatabaseReplica>
             {
-                const auto database = getReplicatedDatabase(getStorageID());
+                const auto database = getReplicatedDatabase();
                 if (!database)
                     return {};
                 return DatabaseReplica{
@@ -304,8 +296,22 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     {
         if (hasRecovery())
             checkLifetimeWithRecovery(*getSettings());
-        session->create(getDefinition(), create_query_zookeeper_retries_info);
+        auto definition = getDefinition();
+        if (database_transaction)
+            definition.database_entry = database_transaction->getEntryOfDefinition();
+        session->create(definition, create_query_zookeeper_retries_info);
     }
+}
+
+DatabasePtr StorageSharedMergeTree::getReplicatedDatabase() const
+{
+    const auto table_id = getStorageID();
+    /// `RENAME DATABASE` changes the catalog before the name in this table, so the name can lead to nothing for a moment.
+    /// The UUID leads to the database as soon as the table is attached, and no database is renamed before that.
+    auto database = table_id.hasUUID() ? DatabaseCatalog::instance().tryGetByUUID(table_id.uuid).first : nullptr;
+    if (!database)
+        database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
+    return database->getEngineName() == "Replicated" ? database : nullptr;
 }
 
 StorageSharedMergeTree::~StorageSharedMergeTree()
@@ -534,6 +540,15 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
     if (check == SharedMergeTreeSession::StructureCheck::Immutable)
         return;
 
+    /// A `Replicated` database repeats a `CREATE` from its log when other replicas have already executed a later `ALTER`. And it creates a table
+    /// from the newest definition when this shard has not executed the last `ALTER` yet. Only what no `ALTER` can change has to be equal.
+    if (loading_mode == LoadingStrictnessLevel::SECONDARY_CREATE
+        || (expectsExistingState(loading_mode) && getReplicatedDatabase()))
+    {
+        checkSchema({.metadata = table.metadata, .columns = table.columns, .version = table.metadata_version});
+        return;
+    }
+
     const auto columns = ColumnsDescription::parse(table.columns);
     auto throw_different = [&]
     {
@@ -711,7 +726,7 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
     {
         if (const auto structure = describe_structure(); structure != old_structure)
             LOG_WARNING(log, "The definition of the table on this server was not the one of the table in Keeper, which counts from now on. If "
-                "Keeper has lost its data, probably an ALTER was lost with it. Then repeat this ALTER. Detached parts that were written after it "
+                "Keeper has lost its data, probably an ALTER was lost with it. Then repeat this ALTER exactly as it was. Detached parts that were written after it "
                 "can only be attached then. Before:\n{}\nNow:\n{}", old_structure, structure);
     };
     /// A statement that fails can have changed it already, and the next one would not see that.
@@ -727,7 +742,7 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
              .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
              .get_recovery_index = [this](const auto & path) { return getRecoveryIndex(path); },
              .get_root_objects = [this](const auto & root_id) { return getRootObjects(root_id); },
-             .copy_uncertain_inserts = [&](const auto & lost, const auto & reservation, const auto & epoch)
+             .copy_uncertain_inserts = [&](auto & lost, const auto & reservation, const auto & epoch)
              {
                  return copyUncertainInserts(lost, reservation, epoch, check_cancelled);
              },
@@ -1142,6 +1157,15 @@ void StorageSharedMergeTree::waitForRecovery(Int64 entry) const
     recovery->waitForEntry(entry, getCheckCancelled());
 }
 
+bool StorageSharedMergeTree::finishStatement(
+    const SharedMergeTreeDatabaseEntry & database_entry, Int64 entry, const ContextPtr & query_context) const
+{
+    /// In a `Replicated` database, the wait for the object storage is a part of the report.
+    if (!query_context->getZooKeeperMetadataTransaction())
+        waitForRecovery(entry);
+    return database_entry.finish();
+}
+
 bool StorageSharedMergeTree::hasRecovery() const
 {
     return recovery->isOn() || (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds] != 0;
@@ -1157,11 +1181,21 @@ void StorageSharedMergeTree::commitBeforeReport(const ZooKeeperMetadataTransacti
         transaction->getZooKeeper()->multi(ops, /*check_session_valid=*/ true);
 }
 
+ReplicatedQueryState StorageSharedMergeTree::getReplicatedQueryState(const ReplicatedDatabaseEntry & query) const
+{
+    const auto joined = session->tryGetJoined();
+    if (!joined)
+        return ReplicatedQueryState::Unknown;
+    /// The table can be newer than the query, although this replica has executed an old `CREATE`: another one was faster, and it had a newer
+    /// definition.
+    const auto & created = joined->table->getMarker().database_entry;
+    if (created && created->zookeeper_path == query.zookeeper_path && created->czxid == query.czxid && query.number <= created->number)
+        return ReplicatedQueryState::Contained;
+    return SharedMergeTreeDatabaseEntry::isExecuted(query, *joined) ? ReplicatedQueryState::Contained : ReplicatedQueryState::Needed;
+}
+
 void StorageSharedMergeTree::waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped)
 {
-    if (!hasRecovery())
-        return;
-
     const Stopwatch watch;
     const auto check_query = getCheckCancelled();
     const auto check = [&]
@@ -1430,8 +1464,9 @@ void StorageSharedMergeTree::takeSchemaOfLostTable(const TableState & lost)
 }
 
 VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInserts(
-    const TableState & lost, const Recovering & reservation, const String & epoch, const CheckCancelled & check_cancelled)
+    FoldedState & folded, const Recovering & reservation, const String & epoch, const CheckCancelled & check_cancelled)
 {
+    const auto & lost = folded.state;
     const auto storage = overlay_disk->getObjectStorage();
     const DataLocation source{storage, getObjectPath(""), reservation.source, reservation.shards};
     const DataLocation target{storage, getObjectPath(""), reservation.incarnation, reservation.shards};
@@ -1454,15 +1489,46 @@ VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInsert
             const auto uid = AttemptID{epoch, 'c', first_counter + i}.toString();
             records[i] = copyUncertainInsert(source, inserts[i], target, uid, known_tokens);
         });
+    for (auto & record : folded.records)
+        if (record.unconfirmed && record.unconfirmed->status != "duplicate")
+            runner.enqueueAndKeepTrack([&]
+            {
+                check_cancelled();
+                markIfRepeated(record, known_tokens);
+            });
     runner.waitForAllToFinishAndRethrowFirstError();
 
     VectorWithMemoryTracking<PartRecord> result;
     for (auto & record : records)
-        if (record)
-            result.push_back(std::move(*record));
+    {
+        if (!record)
+            continue;
+        /// A later recovery keeps it, and the ones that it finds without it need none: the table never goes back to an older version than this.
+        if (record->metadata_version > lost.metadata_version)
+            record->unconfirmed->recovered_version = lost.metadata_version;
+        result.push_back(std::move(*record));
+    }
     LOG_INFO(log, "The table {} has {} inserts that are newer than its last state. Offering {} of them as detached parts",
         reservation.source, inserts.size(), result.size());
     return result;
+}
+
+void StorageSharedMergeTree::markIfRepeated(PartRecord & record, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens) const
+{
+    try
+    {
+        const auto tokens = readInsertTokens(*overlay_disk->getObjectStorage(), getObjectPath(""), record);
+        if (!tokens.empty() && std::ranges::all_of(tokens, [&](const auto & token) { return known_tokens.contains(token); }))
+            record.unconfirmed->status = "duplicate";
+    }
+    catch (...)
+    {
+        if (isQueryCancellation(std::current_exception()))
+            throw;
+        /// The other parts are not read here, either. Without the mark, somebody still has to look for double rows after attaching this one.
+        LOG_WARNING(log, "Cannot find out whether the insert in the detached part {} was repeated: {}",
+            record.name, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+    }
 }
 
 std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
