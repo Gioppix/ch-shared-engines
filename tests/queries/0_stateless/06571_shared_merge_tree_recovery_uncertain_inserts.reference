@@ -8,7 +8,6 @@ seems to be in use under another Keeper
 2_0_0_0	2	unconfirmed	1	1
 3_1_1_0	3	unconfirmed	1	1
 1	12	345
-(NOT_IMPLEMENTED)
 (BAD_ARGUMENTS)
 1	12	345
 4
@@ -25,7 +24,6 @@ seems to be in use under another Keeper
 2_0_0_0	2	unconfirmed	1	1
 3_1_1_0	3	unconfirmed	1	1
 1	12	345
-(NOT_IMPLEMENTED)
 (BAD_ARGUMENTS)
 1	12	345
 4
@@ -42,7 +40,6 @@ seems to be in use under another Keeper
 2_0_0_0	2	unconfirmed	1	1
 3_1_1_0	3	unconfirmed	1	1
 1	12	345
-(NOT_IMPLEMENTED)
 (BAD_ARGUMENTS)
 1	12	345
 4
