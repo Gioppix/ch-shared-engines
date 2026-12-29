@@ -30,6 +30,13 @@ function expect()
     sql "$2" | grep -o -m1 "$1" || echo "no $1: $2"
 }
 
+# The numbers from 5 on belong to the parts that `ATTACH` has made. A try that was refused, for example because a cleaner was faster, has taken a
+# number too, so they can be higher.
+function show_attached()
+{
+    cut -f 1-4 | sed -E 's/_([5-9]|[0-9]{2,})_\1_/_N_N_/g'
+}
+
 # Reads the objects themselves, not the filesystem cache.
 function show()
 {
@@ -90,14 +97,14 @@ for storage in packed full; do
     show_deleted "$incarnation" "$original"
 
     echo "-- attach a part, then the rest"
-    sql "ALTER TABLE ${storage}_2 ATTACH PART '1_0_1_1' FORMAT TSV" | cut -f 1-4
-    sql "ALTER TABLE ${storage}_2 ATTACH PARTITION ALL FORMAT TSV" | cut -f 1-4
+    sql "ALTER TABLE ${storage}_2 ATTACH PART '1_0_1_1' FORMAT TSV" | show_attached
+    sql "ALTER TABLE ${storage}_2 ATTACH PARTITION ALL FORMAT TSV" | show_attached
     show $storage
     sql "CHECK TABLE ${storage}_1 SETTINGS check_query_single_value_result = 1"
 
     echo "-- the next owner of the same objects"
     sql "ALTER TABLE ${storage}_1 DETACH PART '$(sql "SELECT DISTINCT _part FROM ${storage}_1 WHERE p = 1 AND k = 0")'"
-    sql "ALTER TABLE ${storage}_1 ATTACH PARTITION 1 FORMAT TSV" | cut -f 1-4
+    sql "ALTER TABLE ${storage}_1 ATTACH PARTITION 1 FORMAT TSV" | show_attached
     show $storage
 
     echo "-- a merge rewrites the rows, and the objects of the original part go with the last part that used them"
