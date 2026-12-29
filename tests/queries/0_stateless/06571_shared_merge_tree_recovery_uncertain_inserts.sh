@@ -16,7 +16,7 @@ trap '
     "
     ' EXIT
 
-# An insert does not wait until the object storage knows that it was committed. If the table is recovered in another Keeper, it offers
+# An insert does not wait until the object storage knows that it was committed. If Keeper loses the table, a recovery offers
 # the inserts of the last seconds as detached parts, because nobody knows which of them the clients take for successful.
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
@@ -71,9 +71,10 @@ for kind in packed projection full; do
     # The same token as before, but its rows were dropped. So this is another insert, and nobody else has its rows.
     sql "$dropped"
 
+    $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/$kind' 1000"
     sql "ATTACH TABLE found_$kind UUID '$(sql "SELECT generateUUIDv4()")' ($columns)
-        ENGINE = SharedMergeTree('zookeeper2:$path/$kind', '1') PARTITION BY p ORDER BY k SETTINGS $settings"
-    sql "SYSTEM RESTORE REPLICA found_$kind" | grep -o -m1 "seems to be in use under another Keeper"
+        ENGINE = SharedMergeTree('$path/$kind', '1') PARTITION BY p ORDER BY k SETTINGS $settings"
+    sql "SYSTEM RESTORE REPLICA found_$kind" | grep -o -m1 "only the nodes of the table are gone"
     sql "SYSTEM RESTORE REPLICA found_$kind FORCE"
     show_rows
     # Not the first attempt of the repeated insert, because the table has its rows.
