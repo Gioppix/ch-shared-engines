@@ -452,11 +452,9 @@ MergeTreeDataSelectExecutor::MarksLoaders MergeTreeDataSelectExecutor::loadMarks
 
     VectorWithMemoryTracking<std::pair<const MergeTreeDataPartWide *, Names>> streams_of_parts;
     size_t num_files = 0;
+    size_t num_requests = 0;
     for (const auto & part : parts)
     {
-        if (part.data_part->isIndexInMemory())
-            continue;
-
         /// The archive of a packed part begins with the primary index and the marks, so they come with one request anyway.
         const auto * wide_part = typeid_cast<const MergeTreeDataPartWide *>(part.data_part.get());
         if (!wide_part || wide_part->getDataPartStorage().getType() != MergeTreeDataPartStorageType::Full
@@ -467,15 +465,20 @@ MergeTreeDataSelectExecutor::MarksLoaders MergeTreeDataSelectExecutor::loadMarks
         num_files += streams.size();
         if (num_files > max_files)
             return res;
+
+        /// Such a part counts too. An earlier step of the same query can have loaded only some of the primary indexes.
+        if (part.data_part->isIndexInMemory())
+            continue;
+        num_requests += streams.size();
         streams_of_parts.emplace_back(wide_part, std::move(streams));
     }
 
     /// Without free threads, the requests would not begin together with the one for the primary index.
     auto & pool = context->getLoadMarksThreadpool();
-    if (pool.active() + num_files > pool.getMaxThreads())
+    if (pool.active() + num_requests > pool.getMaxThreads())
         return res;
 
-    res.reserve(num_files);
+    res.reserve(num_requests);
     for (const auto & [part, streams] : streams_of_parts)
         for (const auto & stream_name : streams)
             res.push_back(part->startLoadingMarks(stream_name, mark_cache.get(), reader_settings, pool));
