@@ -35,8 +35,6 @@ constexpr UInt64 first_generation = 1;
 /// A server writes something for each root at least every 30 seconds, see "Is the old side alive?" in `RECOVERY.md`.
 constexpr time_t seconds_until_not_in_use = 300;
 
-const String end_name = "end";
-
 bool isFree(OpenState state)
 {
     return state == OpenState::Missing || state == OpenState::Empty;
@@ -128,7 +126,7 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
     };
 
     /// If the decision was made already, only its answer or the last step got lost.
-    if (!check_end(source_objects.tryRead<IncarnationEnd>(end_name)))
+    if (!check_end(source_objects.tryRead<IncarnationEnd>(incarnation_end_name)))
     {
         LOG_INFO(log, "Recovering the table {} at {} as {}", record.source, target.table_path, record.incarnation);
         const auto source = source_objects.tryRead<TableObject>("table");
@@ -142,7 +140,7 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
         callbacks.check_cancelled();
 
         announce(*reservation, *source);
-        check_end(source_objects.tryRead<IncarnationEnd>(end_name));
+        check_end(source_objects.tryRead<IncarnationEnd>(incarnation_end_name));
         callbacks.check_cancelled();
 
         const auto first = fixState(keeper, table, *reservation, *source, *generation);
@@ -164,7 +162,7 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
         callbacks.check_cancelled();
 
         /// This is the only step that decides.
-        check_end(source_objects.writeOnce(end_name, own_end));
+        check_end(source_objects.writeOnce(incarnation_end_name, own_end));
         LOG_INFO(log, "The table {} is the successor of {}, with {} parts and {} detached parts",
             record.incarnation, record.source, first->folded.state.parts.size(), first->folded.state.detached.size());
         callbacks.check_cancelled();

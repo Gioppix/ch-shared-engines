@@ -3229,8 +3229,11 @@ must be created with it.
 Statements like `DROP PARTITION` return only after the object storage has got them, so a recovery does not undo them. Inserts do not
 wait. If Keeper has lost entries that the object storage has, the table is readonly, because it has to be recovered.
 
-This is not finished. There is no statement yet that recovers a table. A table that is created with it can only be used by this version:
-later ones refuse it. Drop it before you update the server.
+`SYSTEM RESTORE REPLICA` recovers the table. `system.shared_merge_tree_recoverable` shows what it would find.
+
+This is not finished. Inserts of about the last period before the loss are not recovered, and nothing deletes the objects that a recovered
+table does not use. A table that is created with it can only be used by this version: later ones refuse it. Drop it before you update the
+server.
 )", 0, \
         {"27.1", 0, 0, "New setting"}) \
     \
