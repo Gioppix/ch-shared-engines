@@ -85,6 +85,7 @@ The [lightweight `UPDATE`](/reference/statements/update) needs a table that was 
 - **After the first `UPDATE` of a table, servers with a version of ClickHouse that does not have lightweight updates for this engine cannot use the table any more.** While such a server still has a replica of the table, the `UPDATE` is refused.
 - An `UPDATE` that meets a `DROP PARTITION` or loses its session with Keeper begins again by itself. If an `ALTER` that rewrites parts comes in between, it fails with `METADATA_MISMATCH` and changes nothing. Repeat it.
 - `DETACH`, `BACKUP` and the statements that copy or move a partition are refused while an `UPDATE` is not applied to all of their parts, because its changes would be lost. `ALTER TABLE ... APPLY PATCHES SETTINGS mutations_sync = 2` applies it.
+- An `UPDATE` of a column that a TTL reads, or of which it reads a subcolumn, is refused. Use `ALTER TABLE ... UPDATE` with `alter_update_mode = 'heavy'`.
 - `ALTER TABLE ... DROP PART` with the name of a patch part undoes the changes in this part.
 
 ## Change the structure of a table {#change-the-structure-of-a-table}
