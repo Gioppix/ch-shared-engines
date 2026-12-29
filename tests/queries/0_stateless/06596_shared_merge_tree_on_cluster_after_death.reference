@@ -1,0 +1,31 @@
+-- recovery period 0
+4	14
+3	10
+4	15
+4	15
+2	7
+2	10
+mutation, mutation, alter, replace, replace, detach, attach, drop, move out
+2	30
+-- recovery period 10000
+4	14
+3	10
+4	15
+4	15
+3	12
+1	5
+mutation, mutation, alter, replace, replace, detach, attach, drop
+2	30
+-- a table without partitions
+1
+-- the table looks itself
+3	31
+-- refused, because it would have several commits
+it has several commits
+it has several commits
+it has several commits
+-- or because the table is in another Keeper cluster
+the queue of ON CLUSTER is in
+3	31
+1	1
+1	2

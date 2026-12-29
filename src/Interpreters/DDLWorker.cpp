@@ -100,6 +100,7 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char ddl_worker_does_not_ask_the_table[];
+    extern const char ddl_worker_forgets_on_cluster_query[];
     extern const char ddl_worker_short_wait_for_durability[];
 }
 
@@ -917,6 +918,10 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
             std::lock_guard lock(failed_attempts_mutex);
             failed_attempts.erase(task.entry_name);
         }
+
+        /// As if the server died before it could say that the query is executed.
+        if (!dynamic_cast<DatabaseReplicatedTask *>(&task))
+            fiu_do_on(FailPoints::ddl_worker_forgets_on_cluster_query, { throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED); });
 
         /// We need to distinguish ZK errors occurred before and after query executing
         task.was_executed = true;
