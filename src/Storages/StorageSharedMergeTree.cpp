@@ -1494,12 +1494,8 @@ std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
         String text;
         readStringUntilEOF(text, *part->getDataPartStorage().readFile(InsertTokens::file_name, getReadSettings(), std::nullopt));
         const auto tokens = parseRecord<InsertTokens>(text).tokens;
-        if (!tokens.empty() && std::ranges::all_of(tokens, [&](const auto & token) { return known_tokens.contains(token); }))
-        {
-            LOG_INFO(log, "Leaving out the insert {}, because the table has its rows already: all of its {} deduplication tokens are known",
-                insert.uid, tokens.size());
-            return {};
-        }
+        const bool is_duplicate
+            = !tokens.empty() && std::ranges::all_of(tokens, [&](const auto & token) { return known_tokens.contains(token); });
 
         auto record = describeCopiedPart(*part, *overlay_disk);
         is_opening = false;
@@ -1508,7 +1504,7 @@ std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
         record.uid = uid;
         record.own_blobs = copied.own_blobs;
         record.own_bytes = copied.own_bytes;
-        record.unconfirmed = {.epoch = insert.is_epoch_closed ? "closed" : "open", .written = insert.written};
+        record.unconfirmed = {.status = is_duplicate ? "duplicate" : insert.is_epoch_closed ? "closed" : "open", .written = insert.written};
         if (record.storage == "packed")
         {
             record.blobs = copied.manifest.blobs;
@@ -1522,7 +1518,8 @@ std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
             record.checkManifest(copied.manifest);
             record.checkOwnKeys(target.incarnation, target.shards, &copied.manifest);
         }
-        LOG_INFO(log, "The insert {} with {} rows has become the detached part {}", insert.uid, record.rows, uid);
+        LOG_INFO(log, "The insert {} with {} rows has become the detached part {}{}", insert.uid, record.rows, uid,
+            is_duplicate ? ". The table knows all of its deduplication tokens, so it probably has the rows already" : "");
         return record;
     }
     catch (...)

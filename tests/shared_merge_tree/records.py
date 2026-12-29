@@ -283,8 +283,8 @@ def read_part(source, nested=False):
     require(bool(fields["blob"]) != ("manifest" in fields), "expected either blobs or a manifest")
     if "unconfirmed" in fields:
         # A recovery has made it from an insert that was newer than the state. The first one has copied the objects.
-        epoch, written = fields["unconfirmed"]
-        require(epoch in ("open", "closed"), "unknown state of the epoch of an unconfirmed part")
+        status, written = fields["unconfirmed"]
+        require(status in ("open", "closed", "duplicate"), "unknown status of an unconfirmed part")
         number(written, 63)
         name = part_name(fields["name"])
         require(fields["uid"][33] == "c" and not name.patch, "unconfirmed part of a wrong kind")
