@@ -119,4 +119,16 @@ wait_for "removal of the old patch" count_patches_of_quiet 0
 wait_for "end of the mutation" count_mutations 0
 sql "SELECT sum(w) FROM quiet SETTINGS apply_patch_parts = 0"
 
-for table in r1 r2 quiet; do sql "SYSTEM STOP MERGES $table"; done
+echo "-- many small updates stop the inserts only until their patch parts are merged"
+sql "CREATE TABLE many (k UInt64, v UInt64) ENGINE = SharedMergeTree('$path/many', '1') ORDER BY k SETTINGS storage_policy = 's3_cache',
+    enable_block_number_column = 1, enable_block_offset_column = 1, parts_to_throw_insert = 10"
+sql "SYSTEM STOP MERGES many"
+sql "INSERT INTO many SELECT number, 0 FROM numbers(20)"
+for i in {1..12}; do sql "UPDATE many SET v = $i WHERE k = $i"; done
+function insert() { sql "INSERT INTO many VALUES (100, 100)" 2>&1 | grep -o -m1 TOO_MANY_PARTS || echo inserted; }
+insert
+sql "SYSTEM START MERGES many"
+wait_for "an insert" insert inserted
+sql "SELECT count(), sum(v) FROM many"
+
+for table in r1 r2 quiet many; do sql "SYSTEM STOP MERGES $table"; done

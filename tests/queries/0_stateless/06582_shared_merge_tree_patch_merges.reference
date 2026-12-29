@@ -15,3 +15,6 @@
 -- the patch has an older structure than the table
 535
 535
+-- many small updates stop the inserts only until their patch parts are merged
+TOO_MANY_PARTS
+21	178
