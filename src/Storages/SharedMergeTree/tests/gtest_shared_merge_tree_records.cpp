@@ -813,7 +813,7 @@ TEST(SharedMergeTreeRecords, TextOfTTLHashes)
     const auto hashes = SharedMergeTree::getTTLHashes(metadata);
     EXPECT_EQ(hashes.rows, sipHash128String(String(
         "toDateTime(time) + toIntervalDay(1) WHERE (kind = 'b') AND (k IN (1, 2))\n"
-        "toDate(time) + toIntervalYear(3) GROUP BY k SET s = sum(s)\n"
+        "DATE(time) + toIntervalYear(3) GROUP BY k SET s = sum(s)\n"
         "day + toIntervalYear(10)\n"
         "\n"
         "`day` Date DEFAULT toDate(time + 1)\n"
