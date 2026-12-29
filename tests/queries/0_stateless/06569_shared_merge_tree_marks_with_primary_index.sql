@@ -57,16 +57,21 @@ SELECT count(), sum(v), max(s) FROM t WHERE k >= 0;
 
 SYSTEM FLUSH LOGS query_log;
 
--- A part has at least three files with marks and at most four. If the analysis ends before a file was requested, the loader is cancelled, and the
--- reader loads the file.
+-- A part has at least three files with marks. If the analysis ends before a file was requested, the loader is cancelled, and the reader loads the
+-- file.
 SELECT
     log_comment,
     ProfileEvents['LoadedMarksFiles'] >= 3 AS loads_marks,
-    ProfileEvents['LoadedMarksFiles'] <= 8 AS only_marks_of_the_table,
     ProfileEvents['MarksTasksFromCache'] + ProfileEvents['LoadingMarksTasksCanceled'] >= 3 AS readers_find_marks_in_cache
 FROM system.query_log
 WHERE current_database = currentDatabase() AND event_date >= yesterday() AND type = 'QueryFinish' AND log_comment LIKE '_ %'
 ORDER BY log_comment;
+
+-- These tables have the same columns and one part. So each query loads each file once, no matter who does it, and no file of a projection.
+SELECT count(), uniqExact(ProfileEvents['LoadedMarksFiles'])
+FROM system.query_log
+WHERE current_database = currentDatabase() AND event_date >= yesterday() AND type = 'QueryFinish'
+    AND log_comment IN ('2 several conditions', '3 projections', '4 the setting is off', '5 another engine');
 
 -- The audit after the tests knows only `SharedMergeTree`.
 DROP TABLE plain SYNC;

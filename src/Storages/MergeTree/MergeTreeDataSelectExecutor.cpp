@@ -431,20 +431,15 @@ static IMergeTreeDataPart::IndexPtr getIndexLoadedAhead(PartsReadAhead * read_ah
 
 
 MergeTreeDataSelectExecutor::MarksLoaders MergeTreeDataSelectExecutor::loadMarksAhead(
-    const RangesInDataParts & parts,
-    const Names & columns,
-    const ConditionTemplate<KeyCondition>::Ptr & key_condition,
-    const MergeTreeReaderSettings & reader_settings,
-    const ContextPtr & context)
+    const RangesInDataParts & parts, const ReadAfterAnalysis * read)
 {
     MarksLoaders res;
-    if (parts.empty() || !parts.front().data_part->storage.isSharedStorage() || context->isExplain()
-        || !context->getSettingsRef()[Setting::load_primary_index_asynchronously]
-        || !reader_settings.load_marks_asynchronously || !reader_settings.save_marks_in_cache)
+    if (!read || parts.empty() || !parts.front().data_part->storage.isSharedStorage())
         return res;
 
-    /// Then the primary index is not needed, so nothing waits for it.
-    if (!key_condition || key_condition->generateUnsubstituted().alwaysUnknownOrTrue())
+    const auto & [columns, reader_settings, context] = *read;
+    if (context->isExplain() || !context->getSettingsRef()[Setting::load_primary_index_asynchronously]
+        || !reader_settings.load_marks_asynchronously || !reader_settings.save_marks_in_cache)
         return res;
 
     const auto mark_cache = context->getMarkCache();
@@ -452,7 +447,8 @@ MergeTreeDataSelectExecutor::MarksLoaders MergeTreeDataSelectExecutor::loadMarks
         return res;
 
     auto & pool = context->getLoadMarksThreadpool();
-    const size_t max_files = pool.getMaxThreads();
+    const size_t max_threads = pool.getMaxThreads();
+    const size_t max_files = max_threads - std::min(max_threads, pool.active());
     for (const auto & part : parts)
     {
         if (res.size() >= max_files)
@@ -485,7 +481,8 @@ bool MergeTreeDataSelectExecutor::hasFewerMarksToReadThan(
     size_t limit,
     const Settings & settings,
     LoggerPtr log,
-    PrimaryKeyProbeCache * probe_cache)
+    PrimaryKeyProbeCache * probe_cache,
+    const ReadAfterAnalysis * read)
 {
     if (limit == 0)
         return false;
@@ -527,6 +524,7 @@ bool MergeTreeDataSelectExecutor::hasFewerMarksToReadThan(
     {
         return !probe_cache || !find_in_probe_cache(part, SkipIndexOrderCache::makeKey(*part.data_part));
     });
+    const auto marks_ahead = loadMarksAhead(parts, read);
 
     auto probe_part = [&](const RangesInDataPart & part) -> size_t
     {
@@ -1311,7 +1309,8 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByStatistics(
     ReadFromMergeTree::IndexStats & index_stats,
     RangesInDataParts * deferred_parts,
     NameSet * deferred_statistics_columns,
-    PrimaryKeyProbeCache * probe_cache)
+    PrimaryKeyProbeCache * probe_cache,
+    const ReadAfterAnalysis * read)
 {
     const auto & settings = context->getSettingsRef();
 
@@ -1429,7 +1428,7 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByStatistics(
         min_marks_per_part_to_load_statistics, parts_to_load_statistics.size());
 
     const bool load_statistics = !hasFewerMarksToReadThan(
-        parts_to_load_statistics, metadata_snapshot, key_condition, min_marks_to_load_statistics, settings, log, probe_cache);
+        parts_to_load_statistics, metadata_snapshot, key_condition, min_marks_to_load_statistics, settings, log, probe_cache, read);
 
     if (!load_statistics)
         LOG_TRACE(log, "Not pruning {} parts without statistics in memory, because fewer than {} marks are left to read in them by the primary key",
@@ -2046,6 +2045,7 @@ RangesInDataParts MergeTreeDataSelectExecutor::filterPartsByPrimaryKeyAndSkipInd
         const auto read_ahead = uses_primary_index
             ? loadPrimaryIndexesAhead(parts_with_ranges, settings, [](const RangesInDataPart &) { return true; })
             : nullptr;
+        const auto marks_ahead = loadMarksAhead(parts_with_ranges, uses_primary_index ? filter_context.read : nullptr);
 
         auto process_part = [&](size_t part_index)
         {

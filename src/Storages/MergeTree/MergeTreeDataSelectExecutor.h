@@ -293,21 +293,26 @@ public:
     using MarksLoaders = VectorWithMemoryTracking<std::unique_ptr<MergeTreeMarksLoader>>;
 
     /// The first row of a part that is read for the first time needs three requests to object storage, one after the other: the primary
-    /// index, the marks and the data. This is called right before the primary index is needed, and starts to load the marks of `columns`
-    /// into the mark cache, where the readers find them. Only for `SharedMergeTree`, and only for parts whose primary index is not in
-    /// memory. It is in vain for a part that the primary index excludes, so there are never more files than are loaded at once.
-    /// The loaders have to live until the primary index was used. Their destructors wait, but the readers would wait for the same requests.
-    static MarksLoaders loadMarksAhead(
-        const RangesInDataParts & parts,
-        const Names & columns,
-        const ConditionTemplate<KeyCondition>::Ptr & key_condition,
-        const MergeTreeReaderSettings & reader_settings,
-        const ContextPtr & context);
+    /// index, the marks and the data. If the parts are read after the analysis, whatever needs their primary index gets this from its
+    /// caller, and starts to load the marks of these columns into the mark cache at the same time. The readers find them there.
+    struct ReadAfterAnalysis
+    {
+        const Names & columns;
+        const MergeTreeReaderSettings & reader_settings;
+        const ContextPtr & context;
+    };
+
+    /// Only for `SharedMergeTree`, and only for parts whose primary index is not in memory. It is in vain for a part that the primary index
+    /// excludes. So it never starts more files than the pool has free threads: then each request begins at once, together with the one
+    /// for the primary index, and the destructors of the loaders wait for one round of requests at most. The loaders have to live until
+    /// the primary index was used.
+    static MarksLoaders loadMarksAhead(const RangesInDataParts & parts, const ReadAfterAnalysis * read);
 
     /// Whether fewer than `limit` marks of the parts are left to read after the primary key analysis.
     /// Stops the analysis as soon as `limit` marks are found, and bounds the analysis of each part,
     /// so the answer is false when it cannot be established cheaply. Always false if `limit` is zero.
     /// If `probe_cache` is not nullptr, a part probed with the same key condition and ranges is not probed again.
+    /// For `read`, see `ReadAfterAnalysis`.
     static bool hasFewerMarksToReadThan(
         const RangesInDataParts & parts,
         const StorageMetadataPtr & metadata_snapshot,
@@ -315,7 +320,8 @@ public:
         size_t limit,
         const Settings & settings,
         LoggerPtr log,
-        PrimaryKeyProbeCache * probe_cache = nullptr);
+        PrimaryKeyProbeCache * probe_cache = nullptr,
+        const ReadAfterAnalysis * read = nullptr);
 
     /// Apply snapshot, virtual-column, min-max and partition filters before range analysis.
     static RangesInDataParts filterParts(
@@ -361,7 +367,8 @@ public:
         ReadFromMergeTree::IndexStats & index_stats,
         RangesInDataParts * deferred_parts = nullptr,
         NameSet * deferred_statistics_columns = nullptr,
-        PrimaryKeyProbeCache * probe_cache = nullptr);
+        PrimaryKeyProbeCache * probe_cache = nullptr,
+        const ReadAfterAnalysis * read = nullptr);
 
     struct IndexAnalysisContext
     {
@@ -383,6 +390,7 @@ public:
         bool report_index_usage = true;
         bool use_primary_key = true;
         bool stop_at_first_match = false;
+        const ReadAfterAnalysis * read = nullptr;
         ReadFromMergeTree::AnalysisResult & result;
     };
 
