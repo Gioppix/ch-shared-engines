@@ -25,7 +25,7 @@ PERCENTILES = {"lookup_hot": ("p50", "p99"), "small_insert": ("p50", "p99"), "in
                "clickbench_clients": ("value", "p95")}
 PINNED = "lookup_hot, our servers on as many cores"
 # In these the time in the server decides, because the time in the client has the way through the balancer of Cloud in it.
-IN_THE_SERVER = ("lookup_hot", "small_insert")
+IN_THE_SERVER = ("lookup_hot", "small_insert", "many_parts")
 IN_THE_CLIENT = ", time in the client"
 
 
@@ -101,7 +101,9 @@ def read_session(folder, sha, rehearsal, rigs):
                     # The other way round than a time, so that below 1 still means that ours is better.
                     keys.append(((record["class"] + ", queries per second", record["item"]), None if invalid else 1 / result["per_second"]))
                 if record["class"] in IN_THE_SERVER:
-                    keys += [((record["class"] + IN_THE_CLIENT, f"{record['item']}, {name}"), result.get(f"client_{name}")) for name in PERCENTILES[repeated]]
+                    # The cold items of many_parts have only the time in the client.
+                    keys += [((name + IN_THE_CLIENT, item), result.get(f"client_{column}", value))
+                             for ((name, item), value), column in zip(keys, PERCENTILES.get(repeated, ("value",)))]
                 for key, value in keys:
                     runs[(*key, "invalid" if invalid else "valid")] += 1
                     if invalid and invalid.startswith("failed"):
@@ -198,7 +200,7 @@ def print_way_and_replicas(records):
         print(f"Way to the server, {item}, p50 and p99 in ms: " + ", ".join(
             "{} {:.2f} and {:.2f}".format(side, *map(statistics.median, zip(*values))) for side, values in sorted(sides.items())))
     if ways:
-        print("It is a part of the time in all classes in which the time in the client decides, also in many_parts.")
+        print("It is a part of the time in all classes in which the time in the client decides.")
     for name, sides in sorted(shares.items()):
         print(f"Largest part of the queries on one replica, {name}: " + ", ".join(f"{side} {statistics.median(values):.2f}" for side, values in sorted(sides.items())))
 

@@ -30,6 +30,7 @@ from connection import ClickHouseError, Side, hidden
 from limits import differences
 
 HERE = Path(__file__).resolve().parent
+WRONG_REPLICA = "inserts ran on a replica of the query"
 PINNED = "lookup_hot, our servers on as many cores"
 CACHES = ["FILESYSTEM CACHE", "PAGE CACHE", "MARK CACHE", "PRIMARY INDEX CACHE", "UNCOMPRESSED CACHE", "INDEX MARK CACHE",
           "INDEX UNCOMPRESSED CACHE", "QUERY CONDITION CACHE", "QUERY CACHE"]
@@ -345,7 +346,8 @@ class Session:
         side.system("FLUSH LOGS")
         ids = ", ".join(f"'{record['query_id']}'" for record in records)
         found = {row["id"]: row for row in side.everywhere(
-            "initial_query_id AS id, max(is_initial_query) AS initial, maxIf(query_duration_ms, is_initial_query) AS server_ms, "
+            "initial_query_id AS id, max(is_initial_query) AS initial, "
+            "maxIf(dateDiff('microsecond', query_start_time_microseconds, event_time_microseconds), is_initial_query) / 1000 AS server_ms, "
             + ", ".join(f"sum(ProfileEvents['{name}']) AS {name}" for name in COUNTERS), "system.query_log",
             f"type = 'QueryFinish' AND event_date >= today() - 1 AND initial_query_id IN ({ids}) GROUP BY id")}
         for record in records:
@@ -364,8 +366,9 @@ class Session:
         _, seconds = side.client.execute(sql + " FORMAT Null", {**self.settings, **settings, **side.settings}, query_id)
         return {"value": seconds * 1000, "query_id": query_id}
 
-    def reads(self, name, table, queries, state, runs, settings, rows=1):
-        """Each query `runs` times on both sides in turn. {n} is a random row, the same on both sides."""
+    def reads(self, name, table, queries, state, runs, settings, rows=1, in_server=False):
+        """Each query `runs` times on both sides in turn. {n} is a random row, the same on both sides. With `in_server` the time in the server
+        decides, and that of the client is kept next to it."""
         if state == "cold" and self.cold_step != "drop":
             return self.cold_passes(name, table, queries, runs, settings, rows)
         for item, sql in queries.items():
@@ -402,6 +405,8 @@ class Session:
                         records[side_name] = [{"value": None, "invalid": failed[side_name]}]
                     else:
                         self.add_counters(side, records[side_name], state)
+                        for record in records[side_name] if in_server else ():
+                            record |= {"client_value": record["value"], "value": record.get("server_ms")}
                 return records
             self.unit(name, item, 0, measure)
 
@@ -679,11 +684,14 @@ class Session:
             for number in range(self.small(self.classes["large_insert"]["rounds_per_session"], 3)):
                 def measure(rng):
                     def one(side):
-                        self.hits_table(side, "hits_load")
-                        seconds, found, invalid = self.load_hits(side, "hits_load", count)
-                        rows = side.fingerprint("hits_load")
-                        side.drop("hits_load")
-                        return [{"value": seconds * 1000, **rows, "replicas": found, "invalid": invalid}]
+                        records = []
+                        # An invalid run is measured again.
+                        while not records or (records[-1]["invalid"] and len(records) < 3):
+                            self.hits_table(side, "hits_load")
+                            seconds, found, invalid = self.load_hits(side, "hits_load", count)
+                            records.append({"value": seconds * 1000, **side.fingerprint("hits_load"), "replicas": found, "invalid": invalid})
+                            side.drop("hits_load")
+                        return records
                     results = self.alternate(rng, one)
                     if len({rows[0].get("hash") for rows in results.values() if not rows[0].get("invalid")}) > 1:
                         raise RuntimeError(f"the rows differ: {results}")
@@ -833,7 +841,7 @@ class Session:
             self.unit("prepare", table, 0, load)
             query = {f"{parts} parts": self.classes["lookup_hot"]["query"]}
             runs = self.small(15, 5, 2)
-            self.reads("many_parts", table, {f"{key}, hot": sql for key, sql in query.items()}, "hot", runs, {}, rows)
+            self.reads("many_parts", table, {f"{key}, hot": sql for key, sql in query.items()}, "hot", runs, {}, rows, in_server=True)
             self.reads("many_parts", table, {f"{key}, cold": sql for key, sql in query.items()}, "cold", runs, {}, rows)
             self.unit("parts after the reads", table, 0, lambda rng: {name: [{"value": 0, "parts": side.parts(table)}] for name, side in self.sides.items()})
 
@@ -883,9 +891,15 @@ class Session:
                     record = {**self.latencies(times, errors + failed, seconds, 1)[0], "inserted_rows": first[0] - rows,
                               "replicas_of_query": self.server_times(side, of_query)[1], "replicas_of_inserts": self.server_times(side, of_inserts)[1]}
                     if not record["invalid"] and side.replicas > 1 and record["replicas_of_query"].keys() & record["replicas_of_inserts"].keys():
-                        record["invalid"] = "inserts ran on a replica of the query"
-                    return [record]
-                return self.alternate(rng, one)
+                        record["invalid"] = WRONG_REPLICA
+                    return record
+
+                def until_valid(side):
+                    records = [one(side)]
+                    while records[-1]["invalid"] == WRONG_REPLICA and len(records) < 3:
+                        records.append(one(side))
+                    return records
+                return self.alternate(rng, until_valid)
             self.unit("read_while_inserting", "scan", number, measure)
 
     def control(self):

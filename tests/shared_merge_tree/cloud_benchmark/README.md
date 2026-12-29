@@ -75,7 +75,7 @@ diff <(clickhouse local -q "SELECT name, value FROM system.settings WHERE NOT is
      <(clickhouse local --compatibility 26.8 -q "SELECT name, value FROM system.settings WHERE NOT is_obsolete ORDER BY name")
 ```
 
-If Cloud has a newer version by then, `compatibility` is higher and changes fewer settings. A setting that both sides have then moves to the second group before the series starts. Version 1 of `workloads.json` did not have these settings, and version 2 did not have the quota. Results of different versions cannot be combined.
+If Cloud has a newer version by then, `compatibility` is higher and changes fewer settings. A setting that both sides have then moves to the second group before the series starts. Version 1 of `workloads.json` did not have these settings, and version 2 did not have the quota. In version 3, the time in the client decided the hot items of `many_parts`, although they are the query of `lookup_hot`. Results of different versions cannot be combined. Before version 4, one small session without a claim had already measured `many_parts` against Cloud, so this change was not made without having seen a result.
 
 ## How many sessions
 
