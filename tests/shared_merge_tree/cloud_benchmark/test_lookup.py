@@ -16,8 +16,9 @@ class HotLookup(unittest.TestCase):
         session.server_times = Mock(return_value=[2.0])
         session.write = Mock()
 
-        def loop(clients, seconds, step):
-            return ([100.0], errors, 10) if seconds == 10 else ([3.0], [], 30)
+        def loop(clients, phases, step):
+            self.assertEqual(phases, [10, 30])
+            return [([100.0], errors, 10), ([3.0], [], 30)]
 
         with patch("run.closed_loop_in_processes", loop):
             session.lookup_hot()

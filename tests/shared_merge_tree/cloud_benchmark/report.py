@@ -212,7 +212,7 @@ def main():
         print("Our servers had a CPU quota on larger machines, with the network and the disk of machines of the size of the rig.")
         # The kind of the CPU limit decides the percentiles with many clients, so the claim has to stand without the quota, too.
         pinned = scores(first + second, PINNED)
-        if verdicts.get("lookup_hot") == "met" and (isinstance(pinned, str) or statistics.fmean(pinned) > 0):
+        if verdicts.get("lookup_hot") == "met" and (isinstance(pinned, str) or first_verdict(pinned, rule) != "met"):
             print("lookup_hot is not met with our servers on as many cores: "
                   + (pinned if isinstance(pinned, str) else f"{math.exp(statistics.fmean(pinned)):.3f}") + ".")
 
