@@ -8,6 +8,7 @@
 #include <Processors/Executors/CompletedPipelineExecutor.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/PatchParts/PatchPartsLock.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeJobs.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
@@ -206,6 +207,8 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
     const SharedMergeTreeSession::JoinedPtr & joined, const MutationCommands & commands, const ContextPtr & query_context, size_t failed_tries,
     const CheckCancelled & check_cancelled)
 {
+    if (!beginStatement(joined, query_context, check_cancelled))
+        return QueryPipeline{};
     const auto & table = *joined->table;
     /// The feature cannot be taken away again and shuts out servers of an older version. So a statement that is refused or has nothing to
     /// change must not add it. The same is checked again below, under the lock.
@@ -215,7 +218,10 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
         const auto metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
         checkTTLsReadNoUpdatedColumn(*metadata, commands.getAllUpdatedColumns());
         if (getPartitionsToMutate(table.readMutations(*joined->keeper), commands, query_context, /*commands_run_in_background=*/ false).empty())
+        {
+            SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *joined);
             return QueryPipeline{};
+        }
         table.enableLightweightUpdates(*joined->keeper, joined->epoch);
     }
 
@@ -233,7 +239,10 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
     const auto view = table.readMutations(*joined->keeper);
     const auto partitions = getPartitionsToMutate(view, commands, query_context, /*commands_run_in_background=*/ false);
     if (partitions.empty())
+    {
+        SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *joined);
         return QueryPipeline{};
+    }
 
     const auto fence = session->makeFence(*joined);
     holder.id = fence.toString();

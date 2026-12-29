@@ -1,11 +1,14 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSinkPatch.h>
 
+#include <Databases/ReplicatedDatabaseEntry.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DDLTask.h>
 #include <Interpreters/PartLog.h>
 #include <Interpreters/ProcessList.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/PatchParts/PatchPartIndex.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/StorageSharedMergeTree.h>
@@ -170,6 +173,7 @@ void SharedMergeTreeSinkPatch::onFinish()
         return;
     if (new_parts.empty())
     {
+        SharedMergeTreeDatabaseEntry::markWithoutCommit(context->getOnClusterEntry(), *holder.joined);
         holder.release();
         return;
     }
@@ -258,6 +262,10 @@ std::optional<Int64> SharedMergeTreeSinkPatch::send(LogEntry & entry)
     for (const auto & [partition_id, _] : update.blockNumbers())
         partitions.push_back(partition_id);
     Int32 metadata_version = holder.metadata_snapshot->getMetadataVersion();
+    /// If another server has executed the statement in the meantime, Keeper refuses this one. The queue tries it again and finds that out.
+    Coordination::Requests extra;
+    if (const auto on_cluster_entry = context->getOnClusterEntry())
+        extra = ZooKeeperMetadataTransaction::makeExecutedTableRequests(on_cluster_entry->path, joined.table->getMarker().incarnation);
 
     /// The entry can be applied before the reply arrives.
     for (auto & new_part : new_parts)
@@ -272,7 +280,7 @@ std::optional<Int64> SharedMergeTreeSinkPatch::send(LogEntry & entry)
         /// As soon as a request is sent, only its outcome decides what the client is told.
         LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
         /// Throws only if nothing was sent.
-        const auto result = update.send(entry, storage.updater->pinFloor(), view, metadata_version);
+        const auto result = update.send(entry, storage.updater->pinFloor(), view, metadata_version, extra);
         if (const auto * committed = std::get_if<SharedMergeTreeKeeper::Committed>(&result))
             return committed->sequence;
 

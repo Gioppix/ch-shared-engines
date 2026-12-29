@@ -1102,7 +1102,9 @@ public:
         /// - `Metadata`: the table does not have `metadata_version`. Apply the log to its head. Only if no `ALTER` with a mutation is
         ///   newer than the parts, they still fit to the table, and can be sent with the new version.
         /// After the reason `Fence` the rows that the `UPDATE` has read are going away. Then it has to begin again.
-        CommitResult send(const SharedMergeTree::LogEntry & entry, Floor floor_, const PartitionViews & view, Int32 metadata_version);
+        CommitResult send(
+            const SharedMergeTree::LogEntry & entry, Floor floor_, const PartitionViews & view, Int32 metadata_version,
+            const Coordination::Requests & extra = {});
 
     private:
         friend class SharedMergeTreeKeeper;

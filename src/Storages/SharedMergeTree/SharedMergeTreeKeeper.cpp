@@ -2213,7 +2213,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(
 }
 
 SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Update::send(
-    const LogEntry & entry, Floor floor_, const PartitionViews & view, Int32 metadata_version)
+    const LogEntry & entry, Floor floor_, const PartitionViews & view, Int32 metadata_version, const Coordination::Requests & extra)
 {
     for (const auto & added : entry.added)
     {
@@ -2226,7 +2226,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Update::send(
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "The part {} was written with the metadata version {}, which is newer than {}",
                 part.name, part.metadata_version, metadata_version);
     }
-    return Commit::send(entry, std::move(floor_), /*extra=*/ {}, /*tokens=*/ nullptr, &view, metadata_version);
+    return Commit::send(entry, std::move(floor_), extra, /*tokens=*/ nullptr, &view, metadata_version);
 }
 
 SharedMergeTreeKeeper::Commit::~Commit() noexcept
