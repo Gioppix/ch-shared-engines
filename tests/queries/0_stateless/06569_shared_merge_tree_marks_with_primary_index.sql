@@ -20,8 +20,8 @@ SYSTEM STOP MERGES plain;
 
 INSERT INTO t SELECT number, number * 2, toString(number) FROM numbers(1000);
 INSERT INTO t SELECT number + 10000, number, 'another part' FROM numbers(1000);
-INSERT INTO without SELECT * FROM t WHERE k < 10000;
-INSERT INTO plain SELECT * FROM t WHERE k < 10000;
+INSERT INTO without SELECT number, number * 2, toString(number) FROM numbers(1000);
+INSERT INTO plain SELECT number, number * 2, toString(number) FROM numbers(1000);
 
 SYSTEM UNLOAD PRIMARY KEY t;
 SYSTEM UNLOAD PRIMARY KEY without;
