@@ -2169,6 +2169,8 @@ void SharedMergeTreeKeeper::enableLightweightUpdates(zkutil::ZooKeeper & keeper,
         if (code == Error::ZBADVERSION)
             continue;
         zkutil::KeeperMultiException::check(code, ops, responses);
+        LOG_INFO(getLogger("SharedMergeTreeKeeper"),
+            "The table at {} has its first lightweight update. Servers without lightweight updates cannot use this table any more", tablePath());
         return;
     }
 }

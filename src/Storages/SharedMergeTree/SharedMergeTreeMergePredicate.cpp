@@ -79,6 +79,8 @@ SharedMergeTreeMergePredicate::SharedMergeTreeMergePredicate(
     /// takes a patch only if no block below it is open. This is known up to the last patch of `before`: every `UPDATE` with a lower number
     /// got it before the open blocks were read, so it was still open then, or its patches are in `now`, or they will never exist. After that,
     /// two updates can both have begun later, and the second one can be committed first.
+    /// The patches have to be the ones of `now`. An update that was committed just before the open blocks were read is not open any more, and
+    /// if this replica lags, it is missing in `before`.
     std::vector<MergeTreePartInfo> patches;
     for (const auto & patch : state_now.patches)
         if (const auto last = last_patches_before.find(patch.getOriginalPartitionId());

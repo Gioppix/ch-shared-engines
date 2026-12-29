@@ -837,12 +837,10 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::dropPart");
     const auto info = MergeTreePartInfo::fromPartName(part_name, format_version);
-    /// Without it, an update that was acknowledged would be lost. And it refers to rows by the block numbers of their parts, so nobody could
-    /// attach it again.
-    if (info.isPatch())
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-            "Cannot {} the patch part {}, because its UPDATE would be lost. ALTER TABLE ... APPLY PATCHES applies it", detach ? "detach" : "drop", part_name);
-    const auto partition_id = info.getPartitionId();
+    /// It refers to rows by the block numbers of their parts, so nobody could attach it again.
+    if (detach && info.isPatch())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot detach the patch part {}. ALTER TABLE ... APPLY PATCHES applies it", part_name);
+    const auto partition_id = info.getOriginalPartitionId();
     PartitionStatement statement(*this, query_context);
     statement.run(fmt::format("the {} of the part {}", detach ? "detach" : "drop", part_name), [&](const JoinedPtr & joined)
     {
@@ -852,7 +850,7 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
         if (detach)
             mutations_version = joined->table->readMutationsVersion(*joined->keeper);
         const auto snapshot = updater->applyToHead(joined, {partition_id}, [&] { statement.checkCancelled(); });
-        const auto & parts = snapshot.parts;
+        const auto & parts = info.isPatch() ? snapshot.patches : snapshot.parts;
         const auto part = std::ranges::find(parts, part_name, [](const auto & state) -> const String & { return state.record->name; });
         if (part == parts.end())
             throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "There is no part {} in {}. It can have been merged", part_name, getStorageID().getNameForLogs());
@@ -871,8 +869,13 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
             clones.push_back({statement.startClone(joined), nullptr});
             entry.detached.push_back(clones.back().attempt->makeClone(*part->record));
         }
-        /// Also for a merged part: the rows of all these blocks are in it, or were removed before.
-        entry.void_ranges.push_back({{info.min_block, info.max_block}, partition_id});
+        /// Also for a merged part: the rows of all these blocks are in it, or were removed before. A patch part has no tokens.
+        if (!info.isPatch())
+            entry.void_ranges.push_back({{info.min_block, info.max_block}, partition_id});
+        else
+            /// Possible, because it is the only way out if the part cannot be read: every query of the partition needs it.
+            LOG_WARNING(log, "The patch part {} is about to be dropped. This undoes a part of the lightweight UPDATE with the block number {}",
+                part_name, info.mutation);
         auto attempt = joined->table->createAttempt(
             std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper), joined->epoch, SharedMergeTree::AttemptID::parse(entry.id), entry.type);
         return !statement.send(
