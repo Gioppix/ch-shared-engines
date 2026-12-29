@@ -896,7 +896,8 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
 {
     TrackedParts added;
     /// All earlier entries are applied, so this is the structure from the time of the entry.
-    const auto table_version = storage.getInMemoryMetadataPtr(storage.getContext(), /*bypass_metadata_cache=*/ true)->getMetadataVersion();
+    const auto metadata_snapshot = storage.getInMemoryMetadataPtr(storage.getContext(), /*bypass_metadata_cache=*/ true);
+    const auto table_version = metadata_snapshot->getMetadataVersion();
     for (auto & record : entry.added)
     {
         auto part = track(record.part);
