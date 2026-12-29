@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Tags: zookeeper, no-fasttest, no-parallel, no-replicated-database
+# Tags: long, zookeeper, no-fasttest, no-parallel
+# long: many statements wait for mutations
 # no-fasttest: needs S3
 # no-parallel: failpoints
-# no-replicated-database: ALTER of the structure is not supported there yet
 
 # Otherwise the output of a statement has log lines of the server.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
