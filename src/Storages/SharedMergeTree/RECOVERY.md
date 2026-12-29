@@ -317,7 +317,7 @@ Two kinds of information are lost with the disks of all servers, and they have d
 
 `attach_query` in `system.shared_merge_tree_recoverable` is made of both: the statement in `definition`, with everything that is shared replaced by the state (`applyMetadataChangesToCreateQuery`). It is empty if there is no `definition` or if it cannot be read, and then the operator writes the statement. **No decision depends on `definition`**, and nothing is executed by itself.
 
-**Secrets never get into the bucket.** `definition` is written with hidden secrets, as `SHOW CREATE TABLE` shows it. With a disk that is defined inside the table (`disk = disk(...)`), the operator has to fill them in, and `attach_query` shows where.
+**Secrets of the statement.** `definition` is written with hidden secrets, as `SHOW CREATE TABLE` shows it, so credentials of a disk never get into the bucket. **This is not true for expressions**: the state has the columns with their defaults, the keys, the indexes, the projections, the constraints and the TTL in clear text, as Keeper has them, because a recovered table needs them. A key in `DEFAULT encrypt(...)` can be read by everybody who can read the bucket. With a disk that is defined inside the table (`disk = disk(...)`), the operator has to fill them in, and `attach_query` shows where.
 
 ## Invariants of recovery
 
