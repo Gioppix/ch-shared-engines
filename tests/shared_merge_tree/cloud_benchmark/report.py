@@ -209,6 +209,12 @@ def main():
         good = [name for name, verdict in verdicts.items() if verdict == "met"]
         rest = {name: verdict for name, verdict in verdicts.items() if verdict != "met"}
         print(f"\nAt least as fast as Cloud in {len(good)} of {len(verdicts)} classes" + (f". Not: {', '.join(f'{name} ({verdict})' for name, verdict in rest.items())}" if rest else ", in all of them") + ".")
+        print("Our servers had a CPU quota on larger machines, with the network and the disk of machines of the size of the rig.")
+        # The kind of the CPU limit decides the percentiles with many clients, so the claim has to stand without the quota, too.
+        pinned = scores(first + second, PINNED)
+        if verdicts.get("lookup_hot") == "met" and (isinstance(pinned, str) or statistics.fmean(pinned) > 0):
+            print("lookup_hot is not met with our servers on as many cores: "
+                  + (pinned if isinstance(pinned, str) else f"{math.exp(statistics.fmean(pinned)):.3f}") + ".")
 
 
 if __name__ == "__main__":

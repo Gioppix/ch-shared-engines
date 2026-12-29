@@ -106,7 +106,7 @@ Reads with empty caches matter most when the storage is separate, so they are le
 |---|---|
 | `run.py` | runs the classes on both sides and writes every single result, can be interrupted and goes on where it was |
 | `report.py` | the decision by the rules of `workloads.json` |
-| `servers.py` | the configuration of our servers and Keepers, that is all that differs from the defaults |
+| `servers.py` | the configuration of our servers and Keepers, that is all that differs from the defaults. With a certificate, the servers accept TLS, which a real session needs. If it is signed by itself, `run.py` finds it with the environment variable `SSL_CERT_FILE` |
 | `limits.py` | runs on each of our servers during the session: the limits for CPU, memory, network and disk |
 | `service.py` | opens the Cloud service for one client and a limited time, and closes it. After a restart of the machine that runs it, call `service.py close` |
 | `connection.py` | HTTP(S) to both sides, only the standard library |

@@ -147,7 +147,10 @@ class Session:
         facts["ours"]["build_options"] = build_options(self.sides["ours"])
         # The rule of the control queries can have lowered it.
         facts["ours"]["cpu_limit"] = sorted(float(row["value"]) for row in self.sides["ours"].everywhere("value", "system.asynchronous_metrics", "metric = 'CGroupMaxCPU'"))
-        self.write([{"facts": facts, "limits": self.limits(), "started": time.time(), "cold_step": args.cold_step}])
+        limits = self.limits()
+        if not all(server["accounts_kept"] for server in limits):
+            raise RuntimeError("limits.py does not run on all of our servers")
+        self.write([{"facts": facts, "limits": limits, "started": time.time(), "cold_step": args.cold_step}])
 
     def limits(self):
         """The limits of each of our servers. report.py refuses a session in which nobody kept them."""
