@@ -3,6 +3,7 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/SharedMergeTree/PartRecord.h>
 #include <Common/Logger_fwd.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -43,6 +44,12 @@ public:
     /// The same in this thread, for a part that is not open yet. `path` is on the disk of the table.
     void load(const String & path, size_t size) const noexcept;
 
+    /// A merge has removed a part that was loaded here. When nobody uses it any more, `onForgotten` drops its archive from the filesystem cache.
+    /// Only the server that deletes the object does this otherwise, and the others would fill their caches with merged parts, with all their
+    /// columns. Not for parts that were removed in another way, because then a clone often uses the same object.
+    void onMerged(const String & part_directory, const String & object_path);
+    void onForgotten(const String & part_directory) noexcept;
+
     /// No job uses the table after that, and no new one begins. Waits only for those that are loading a part at the moment. The others can
     /// stand behind those of all other tables, and end without a request when it is their turn.
     void stop();
@@ -54,6 +61,10 @@ private:
 
     /// Milliseconds of a monotonic clock. Zero if there was none.
     std::atomic<UInt64> last_query_time = 0;
+
+    std::mutex merged_mutex;
+    /// The path of the archive in the object storage by the directory of the part
+    UnorderedMapWithMemoryTracking<String, String> merged_parts;
 
     /// Shared with the jobs, because those that have not begun can outlive the table.
     struct Jobs

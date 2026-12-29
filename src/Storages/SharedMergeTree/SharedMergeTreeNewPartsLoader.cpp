@@ -181,6 +181,34 @@ void SharedMergeTreeNewPartsLoader::load(const String & path, size_t size) const
     }
 }
 
+void SharedMergeTreeNewPartsLoader::onMerged(const String & part_directory, const String & object_path)
+{
+    std::lock_guard lock(merged_mutex);
+    merged_parts.emplace(part_directory, object_path);
+}
+
+void SharedMergeTreeNewPartsLoader::onForgotten(const String & part_directory) noexcept
+{
+    try
+    {
+        String object_path;
+        {
+            std::lock_guard lock(merged_mutex);
+            const auto it = merged_parts.find(part_directory);
+            if (it == merged_parts.end())
+                return;
+            object_path = std::move(it->second);
+            merged_parts.erase(it);
+        }
+        disk->getObjectStorage()->removeCacheIfExists(object_path);
+    }
+    catch (...)
+    {
+        /// It leaves the cache when that is full.
+        tryLogCurrentException(log, fmt::format("Cannot drop the merged part {} from the filesystem cache", part_directory), LogsLevel::information);
+    }
+}
+
 void SharedMergeTreeNewPartsLoader::stop()
 {
     std::unique_lock lock(jobs->mutex);
