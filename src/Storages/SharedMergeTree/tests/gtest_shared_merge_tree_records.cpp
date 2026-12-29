@@ -532,7 +532,7 @@ TEST(SharedMergeTreeRecords, UnconfirmedPart)
     EXPECT_NE(text.find("unconfirmed: open\t5\n"), String::npos);
     EXPECT_EQ(serializeRecord(parseRecord<PartRecord>(text)), text);
 
-    const String dep = String("dep: ") + epoch + "-i7\t01230123012301230123012301230123\t1\t10\n";
+    const String dep = String("dep: ") + epoch + "-i7\t01230123012301230123012301230123\t1\t20\n";
     auto check = [&](const String & from, const String & to)
     {
         auto changed = text;
@@ -545,12 +545,14 @@ TEST(SharedMergeTreeRecords, UnconfirmedPart)
     check("name: 202601_0_0_0", "name: 202601_0_1_0");
     check("name: 202601_0_0_0", "name: 202601_0_0_1");
     check("name: 202601_0_0_0", "name: 202601_0_0_0_3");
-    /// It has either copied all of its objects, or none.
-    check("unconfirmed: ", dep + "unconfirmed: ");
-    /// Any other part may have the same.
-    auto other = text;
-    rename(other, "unconfirmed: open\t5\n", dep);
-    EXPECT_NO_THROW(parseRecord<PartRecord>(other));
+    /// It has either copied all of its objects, or none. Any other part can have some.
+    auto mixed = text;
+    rename(mixed, "/c0/1", "/i7/0");
+    rename(mixed, "own blobs: 2", "own blobs: 1");
+    rename(mixed, "own bytes: 100\n", "own bytes: 80\n" + dep);
+    EXPECT_THROW(parseRecord<PartRecord>(mixed), Exception);
+    rename(mixed, "unconfirmed: open\t5\n", "");
+    EXPECT_NO_THROW(parseRecord<PartRecord>(mixed));
 
     /// Only an insert that this table has never committed is unconfirmed.
     auto entry = checkFixture<LogEntry>(insert_record);
