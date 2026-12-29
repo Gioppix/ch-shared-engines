@@ -177,7 +177,6 @@ public:
         const Settings & settings,
         ContextPtr query_context) const override;
 
-
     void mutate(const MutationCommands & commands, ContextPtr query_context) override;
     std::expected<void, PreformattedMessage> supportsLightweightUpdate() const override;
     QueryPipeline updateLightweight(const MutationCommands & commands, ContextPtr query_context) override;
