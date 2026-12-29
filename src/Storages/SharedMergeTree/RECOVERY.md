@@ -317,7 +317,7 @@ Two kinds of information are lost with the disks of all servers, and they have d
 
 `attach_query` in `system.shared_merge_tree_recoverable` is made of both: the statement in `definition`, with everything that is shared replaced by the state (`applyMetadataChangesToCreateQuery`). It is empty if there is no `definition` or if it cannot be read, and then the operator writes the statement. **No decision depends on `definition`**, and nothing is executed by itself.
 
-**Secrets never get into the bucket.** `definition` is written with hidden secrets, as `SHOW CREATE TABLE` shows it. With a disk that is defined inside the table (`disk = disk(...)`), the operator has to fill them in, and `attach_query` shows where.
+**Secrets of the statement.** `definition` is written with hidden secrets, as `SHOW CREATE TABLE` shows it, so credentials of a disk never get into the bucket. **This is not true for expressions**: the state has the columns with their defaults, the keys, the indexes, the projections, the constraints and the TTL in clear text, as Keeper has them, because a recovered table needs them. A key in `DEFAULT encrypt(...)` can be read by everybody who can read the bucket. With a disk that is defined inside the table (`disk = disk(...)`), the operator has to fill them in, and `attach_query` shows where.
 
 ## Invariants of recovery
 
@@ -451,7 +451,9 @@ An object of an earlier step that still exists after one of a later step is miss
 | R6 | Cleaning up after a recovery: the release, lost attempts, references of the recovered table | R5, M8, sweeps (M7), `DETACH` and `ATTACH` (M10) |
 | R7 | Turning recovery on and off for a table that exists, and `op` objects for moves | R4, features in `T/format` (M14), moves (M10) |
 
-Recovery is off by default (`shared_merge_tree_recovery_period_seconds` = 0) until R5 is merged, and on (30) from then on. Until R6 is merged, the objects of a dropped table with the feature `recovery` are not deleted by anybody.
+**Until these formats are complete, the feature is called `recovery draft` in `T/format` and in the epochs.** A server that knows only a part of them would take the rest for damage, for example the tokens in an `attach` entry of a recovered table (found by judge-opus). The draft promises nothing between two versions, also not between two states of `master`: a table with it has to be dropped with the version that has made it.
+
+**Recovery stays off by default** (`shared_merge_tree_recovery_period_seconds` = 0) until its formats are frozen, after R5 and all of R6. One change does everything together: it gives the feature the name `recovery` (`Format::recovery`), which no version before has ever named as supported, it no longer accepts the draft, and it sets the default to 30. Until R6 is merged, the objects of a dropped table with this feature are not deleted by anybody.
 
 ## Open questions
 

@@ -768,6 +768,8 @@ std::optional<UInt64> SharedMergeTreeSession::join(
     record.replica = identity.replica;
     record.server = identity.server;
     record.host = identity.host;
+    for (const auto feature : SharedMergeTree::Format::known_features)
+        record.supported_features.emplace_back(feature);
     record.created = time(nullptr);
     record.session_timeout_ms = keeper->getNegotiatedSessionTimeoutMS();
     record.data_directory = identity.data_directory;

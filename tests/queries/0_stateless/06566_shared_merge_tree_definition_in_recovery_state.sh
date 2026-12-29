@@ -11,8 +11,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_recovery_write_base_always"' EXIT
 
-# If Keeper and all servers are lost, the settings of a table and its name are only in the state in the object storage. The state never has
-# a secret of the statement.
+# If Keeper and all servers are lost, the settings of a table and its name are only in the state in the object storage. It hides
+# the credentials in the statement.
 
 function sql()
 {
