@@ -8,6 +8,7 @@
 #include <Core/DeduplicateInsert.h>
 #include <Core/Settings.h>
 #include <DataTypes/IDataType.h>
+#include <Databases/DatabaseReplicated.h>
 #include <Disks/SingleDiskVolume.h>
 #include <Disks/TemporaryFileOnDisk.h>
 #include <IO/Operators.h>
@@ -17,6 +18,7 @@
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLTask.h>
+#include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/InterpreterCreateQuery.h>
 #include <Interpreters/ProcessList.h>
@@ -39,6 +41,7 @@
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
 #include <Storages/MutationCommands.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
@@ -54,9 +57,9 @@
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
 #include <Common/likePatternToRegexp.h>
-#include <Common/quoteString.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Common/formatReadable.h>
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
 #include <Common/quoteString.h>
@@ -68,7 +71,9 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <limits>
 #include <mutex>
+#include <optional>
 
 
 namespace CurrentMetrics
@@ -90,11 +95,13 @@ namespace ErrorCodes
     extern const int FAULT_INJECTED;
     extern const int INSERT_WAS_DEDUPLICATED;
     extern const int LIMIT_EXCEEDED;
+    extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
     extern const int NO_SUCH_DATA_PART;
     extern const int NOT_IMPLEMENTED;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
@@ -118,6 +125,8 @@ namespace Setting
 {
     extern const SettingsBool allow_attach_unconfirmed_parts;
     extern const SettingsBool allow_replace_partition_from_empty_source;
+    extern const SettingsUInt64 max_partition_size_to_drop;
+    extern const SettingsUInt64 max_table_size_to_drop;
     extern const SettingsMaxThreads max_threads;
     extern const SettingsUInt64 keeper_max_retries;
     extern const SettingsUInt64 keeper_retry_initial_backoff_ms;
@@ -239,19 +248,6 @@ AcceptedMutations getAcceptedMutations(const MergeTreeData & table, bool with_do
             result.push_back({status.id, status.block_numbers, status.command, status.latest_fail_reason});
     }
     return result;
-}
-
-/// A statement with several commits calls it before the first of them, because only the last one contains the operations of the database.
-void checkKeeperOfDatabase(const ZooKeeperMetadataTransactionPtr & database_transaction, const SharedMergeTreeSession::Joined & joined)
-{
-    if (!database_transaction || database_transaction->isExecuted())
-        return;
-    const auto & database_cluster = database_transaction->getZooKeeper()->getArgs().zookeeper_name;
-    const auto & table_cluster = joined.keeper->getArgs().zookeeper_name;
-    if (database_cluster != table_cluster)
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-            "The table is in the Keeper cluster '{}', but its Replicated database is in '{}', so the statement cannot be one transaction",
-            table_cluster, database_cluster);
 }
 
 [[noreturn]] void throwHasForeignRows(const StorageID & table_id)
@@ -556,11 +552,16 @@ public:
                 }
                 if (is_last && finishes_entry)
                 {
-                    takeDatabaseOperations(joined);
+                    takeDatabaseOperations();
                     extra.insert(extra.end(), database_ops.begin(), database_ops.end());
                 }
                 else if (!active_node_path.empty())
+                {
                     extra.push_back(zkutil::makeCheckRequest(active_node_path, -1));
+                    /// Another shard with the same table does not wait for this one. If it has finished the statement, new rows stay.
+                    if (const auto & path = database_transaction->getExecutedTablePath(); !path.empty())
+                        extra.push_back(zkutil::makeCheckRequest(path, -1, /*not_exists=*/ true));
+                }
                 /// Whoever has to clean up after a RESTORE that has ended half-way needs the names, also if the outcome is not known.
                 if (is_restore)
                 {
@@ -704,11 +705,13 @@ private:
     };
 
     /// They stay here until they are committed, because a request that was refused is sent again with them.
-    void takeDatabaseOperations(const SharedMergeTreeSession::Joined & joined)
+    void takeDatabaseOperations()
     {
         if (!database_transaction || database_transaction->isExecuted())
             return;
-        checkKeeperOfDatabase(database_transaction, joined);
+        /// Another shard with the same table would execute the statement once more.
+        if (database_transaction->getExecutedTablePath().empty())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The commit does not mark the statement of the database as executed in the table");
         if (is_report_deferred)
             database_transaction->moveOpsBeforeReportTo(database_ops);
         else
@@ -850,7 +853,7 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
     PartitionStatement search(*this, query_context);
     search.repeat("the search for partitions", [&](const JoinedPtr & joined)
     {
-        checkKeeperOfDatabase(query_context->getZooKeeperMetadataTransaction(), *joined);
+        SharedMergeTreeDatabaseEntry::begin(query_context->getZooKeeperMetadataTransaction(), *joined);
         partition_ids.clear();
         if (partition_id)
             partition_ids.push_back(*partition_id);
@@ -907,6 +910,144 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
         if (!transaction)
             waitForRecovery(updater->getPosition());
     }
+}
+
+/// The initiator has checked only the data of its own shard.
+static bool isInitiatorInOwnShard(const ZooKeeperMetadataTransaction & transaction, const String & database_name)
+{
+    const auto database = DatabaseCatalog::instance().tryGetDatabase(database_name);
+    const auto * replicated = dynamic_cast<const DatabaseReplicated *>(database.get());
+    String initiator;
+    return replicated && transaction.getZooKeeper()->tryGet(transaction.getTaskZooKeeperPath() + "/committed", initiator)
+        && DatabaseReplicated::parseFullReplicaName(initiator).first == replicated->getShardName();
+}
+
+void StorageSharedMergeTree::checkHasReadParts() const
+{
+    /// They are read before the replica has joined. After a lost session, the last ones are good enough to tell the size.
+    if (updater->getPosition() < 0)
+        session->getJoined();
+}
+
+/// Unlike `getTotals`, it does not depend on whether queries can see each part already.
+static size_t getSizeOfRecords(const SharedMergeTreePartsUpdater::Snapshot & snapshot)
+{
+    size_t size = 0;
+    for (const auto & part : snapshot.parts)
+        size += part.record->bytes;
+    return size;
+}
+
+void StorageSharedMergeTree::checkTableSizeBelowDropLimit(ContextPtr query_context) const
+{
+    const auto & setting = query_context->getSettingsRef()[Setting::max_table_size_to_drop];
+    const size_t limit = setting.changed ? setting.value : getContext()->getMaxTableSizeToDrop();
+    if (!limit)
+        return;
+
+    const auto table_id = getStorageID();
+    const auto transaction = query_context->getZooKeeperMetadataTransaction();
+    const bool is_secondary = transaction && !transaction->isInitialQuery();
+    std::optional<size_t> size;
+    String reason;
+    try
+    {
+        checkHasReadParts();
+        size = getSizeOfRecords(updater->getSnapshot());
+    }
+    catch (...)
+    {
+        reason = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
+        bool is_only_local = false;
+        try
+        {
+            /// The other servers of the shard drop the table too, and they rely on the check of the initiator.
+            is_only_local = session->isOnlyLocal(/*on_all_replicas=*/ transaction && !is_secondary);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Cannot find out whether the table has data", LogsLevel::warning);
+        }
+        if (is_only_local)
+            return;
+    }
+    if (size && *size <= limit)
+        return;
+
+    if (is_secondary && isInitiatorInOwnShard(*transaction, table_id.database_name))
+        return;
+
+    if (!size && !is_secondary)
+        throw Exception(ErrorCodes::TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT,
+            "The size of table {} cannot be checked against max_table_size_to_drop ({}) because its parts have not been read yet. "
+            "To drop it, set max_table_size_to_drop = 0 for this query. The reason: {}", table_id.getNameForLogs(), limit, reason);
+
+    try
+    {
+        /// It also looks for the file that allows one big drop.
+        getContext()->checkTableCanBeDropped(
+            table_id.database_name, table_id.table_name, size.value_or(std::numeric_limits<size_t>::max()), limit);
+    }
+    catch (const Exception & e)
+    {
+        if (!is_secondary || e.code() != ErrorCodes::TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT)
+            throw;
+        LOG_WARNING(log, "Will not drop the data of this table, because {}",
+            size ? fmt::format("it has {}", formatReadableSizeWithBinarySuffix(*size)) : "its size is unknown: " + reason);
+        /// The database tries the entry again and counts how often it fails with the same text, before it goes on without it. So nothing
+        /// in the text can change between two attempts.
+        throw Exception(ErrorCodes::TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT,
+            "The data of table {} is not dropped in this shard. It is larger than max_table_size_to_drop ({}), or its size is unknown, "
+            "see the warning before this error. The server that has started the query belongs to another shard and could not check this. "
+            "To drop the data, set max_table_size_to_drop = 0 for the query", table_id.getNameForLogs(), limit);
+    }
+}
+
+void StorageSharedMergeTree::checkPartitionCanBeDropped(const ASTPtr & partition, ContextPtr query_context)
+{
+    const auto & setting = query_context->getSettingsRef()[Setting::max_partition_size_to_drop];
+    const size_t limit = setting.changed ? setting.value : getContext()->getMaxPartitionSizeToDrop();
+    if (!limit)
+        return;
+
+    checkHasReadParts();
+    const auto * partition_ast = partition->as<ASTPartition>();
+    const auto snapshot = partition_ast && partition_ast->all
+        ? updater->getSnapshot() : updater->getSnapshot(NameSet{getPartitionIDFromQuery(partition, query_context)});
+    const auto table_id = getStorageID();
+    getContext()->checkPartitionCanBeDropped(table_id.database_name, table_id.table_name, getSizeOfRecords(snapshot), limit);
+}
+
+void StorageSharedMergeTree::checkPartCanBeDropped(const String & part_name, ContextPtr query_context)
+{
+    const auto & setting = query_context->getSettingsRef()[Setting::max_partition_size_to_drop];
+    const size_t limit = setting.changed ? setting.value : getContext()->getMaxPartitionSizeToDrop();
+    if (!limit)
+        return;
+
+    const auto partition_id = MergeTreePartInfo::fromPartName(part_name, format_version).getPartitionId();
+    auto check_cancelled = [query_status = query_context->getProcessListElementSafe()]
+    {
+        if (query_status)
+            query_status->checkTimeLimit(OverflowMode::THROW);
+    };
+    auto find_part = [&](const auto & parts)
+    {
+        return std::ranges::find(parts, part_name, [](const auto & state) -> const String & { return state.record->name; });
+    };
+    checkHasReadParts();
+    auto snapshot = updater->getSnapshot({partition_id});
+    auto part = find_part(snapshot.parts);
+    if (part == snapshot.parts.end())
+    {
+        /// Another replica can have added it a moment ago.
+        snapshot = updater->applyToHead(session->getJoined(), {partition_id}, check_cancelled);
+        part = find_part(snapshot.parts);
+    }
+    if (part == snapshot.parts.end())
+        throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "There is no part {} in {}. It can have been merged", part_name, getStorageID().getNameForLogs());
+    const auto table_id = getStorageID();
+    getContext()->checkPartitionCanBeDropped(table_id.database_name, table_id.table_name, part->record->bytes, limit);
 }
 
 void StorageSharedMergeTree::dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context)
@@ -2029,8 +2170,6 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
     SCOPE_EXIT_MEMORY_SAFE({ statement.discardCopies(copies); });
     statement.run(command, [&](const JoinedPtr & joined)
     {
-        /// Before the parts are copied.
-        checkKeeperOfDatabase(query_context->getZooKeeperMetadataTransaction(), *joined);
         /// After the end of a session, one of the tables is faster than the other. This error is tried again.
         const auto source_joined = source.session->tryGetJoinedForInsert();
         if (!source_joined || source_joined->keeper != joined->keeper)
@@ -2039,6 +2178,8 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
         if (source_joined->table->getMarker().incarnation == joined->table->getMarker().incarnation)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "{} and {} are replicas of the same table",
                 source.getStorageID().getNameForLogs(), getStorageID().getNameForLogs());
+        /// The statement names the source, so `DDLWorker` asks that one whether it is executed.
+        SharedMergeTreeDatabaseEntry::begin(query_context->getZooKeeperMetadataTransaction(), *source_joined);
         /// The state of each table in the object storage goes on separately, so after a recovery the rows could be in none of them or in both.
         /// The commit checks it again, but nothing has to be copied before that.
         if (source_joined->table->hasRecovery() || joined->table->hasRecovery())

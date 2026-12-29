@@ -241,6 +241,11 @@ public:
     {
         getTargetTable()->waitForDurability(timeout_ms, check_stopped);
     }
+    ReplicatedQueryState getReplicatedQueryState(const ReplicatedDatabaseEntry & query) const override
+    {
+        auto target = tryGetTargetTable();
+        return target ? target->getReplicatedQueryState(query) : ReplicatedQueryState::NotTracked;
+    }
     bool supportsReplication() const override
     {
         auto target = tryGetTargetTable();

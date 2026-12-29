@@ -1058,7 +1058,9 @@ public:
         /// `metadata_version` is the version that the table has to have before.
         /// An `ALTER` is also refused with the reason `Mutations` if there is a new partition. Its parts can have the old structure, and
         /// without a number of the mutation there, nobody would ever convert them. For another mutation, a new partition comes later.
-        CommitResult send(const SharedMergeTree::LogEntry & entry, Floor floor_, Int32 metadata_version);
+        /// `other_requests` do not belong to the table. If one of them is refused, the reason is `Other`.
+        CommitResult send(
+            const SharedMergeTree::LogEntry & entry, Floor floor_, Int32 metadata_version, const Coordination::Requests & other_requests = {});
 
     private:
         friend class SharedMergeTreeKeeper;

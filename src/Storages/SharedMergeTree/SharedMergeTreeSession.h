@@ -72,6 +72,7 @@ public:
         UInt64 token_window = 0;
         /// The `CREATE` statement without secrets. The recovery state contains it as a proposal for the operator.
         String create_query;
+        std::optional<ReplicatedDatabaseEntry> database_entry;
         /// Object storage has no transaction with Keeper, so this is called before the table is created there.
         std::function<void(const SharedMergeTree::TableObject &)> write_table_object;
         /// Called only if Keeper has never created a table with this object, so nothing can refer to it.
@@ -268,6 +269,9 @@ public:
 
     /// Empty if the replica has joined.
     String getReadonlyReason() const;
+    /// Whether it is certain that `DROP TABLE` would only remove the local table, see `leave`. Asks Keeper. If the statement also goes to the
+    /// other replicas, that has to be true for all of them: then it is not enough that the name of this one is missing.
+    bool isOnlyLocal(bool on_all_replicas) const;
     time_t getReadonlyStartTime() const;
 
     const Identity & getIdentity() const { return identity; }
