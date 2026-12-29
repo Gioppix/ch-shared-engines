@@ -103,12 +103,12 @@ def test_replicated_database():
     node2.query("INSERT INTO db.t VALUES (3)")
     node1.query("SYSTEM SYNC REPLICA db.t")
     assert node1.query("SELECT k FROM db.t ORDER BY k") == "1\n3\n"
-    # The next test loses Keeper again.
-    for node in (node1, node2):
-        node.query("DROP DATABASE db SYNC")
 
 
 def test_keeper_is_lost_twice():
+    for node in (node1, node2):
+        # The other test leaves its table for the audit, and it would be lost here.
+        node.query("DROP DATABASE IF EXISTS db SYNC")
     for node in (node1, node2):
         node.query(
             "CREATE TABLE t (p UInt8, k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/t', '{replica}') "
