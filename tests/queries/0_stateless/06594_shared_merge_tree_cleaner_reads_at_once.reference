@@ -1,3 +1,4 @@
 references: 1
-the list alone: 0	own references alone: 0	all at once: 1
-10	55	45
+references: 0
+the list alone: 0	with the references of both kinds: 1
+10	45
