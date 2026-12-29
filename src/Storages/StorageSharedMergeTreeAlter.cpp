@@ -60,6 +60,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 index_granularity_bytes;
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
     extern const MergeTreeSettingsBool share_nested_offsets;
+    extern const MergeTreeSettingsSeconds shared_merge_tree_orphaned_objects_lifetime;
     extern const MergeTreeSettingsString storage_policy;
 }
 
@@ -129,6 +130,9 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands
         new_settings->applyChanges(changes->as<const ASTSetQuery &>().changes, query_context, /*is_loading_from_existing_metadata=*/ true);
 
     checkDefinition(new_metadata, *new_settings);
+    if (hasRecovery() && (*new_settings)[MergeTreeSetting::shared_merge_tree_orphaned_objects_lifetime].totalSeconds()
+        != (*old_settings)[MergeTreeSetting::shared_merge_tree_orphaned_objects_lifetime].totalSeconds())
+        checkLifetimeWithRecovery(*new_settings);
     SharedMergeTree::checkAlterOfDerivedData(commands, *old_metadata, new_metadata, query_context);
 
     /// The disk is a part of the table: all replicas have to use the same object storage.

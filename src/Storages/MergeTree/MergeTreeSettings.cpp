@@ -2210,7 +2210,10 @@ tables if the object storage is under load.
     DECLARE(Seconds, shared_merge_tree_orphaned_objects_lifetime, 3 * 24 * 60 * 60, R"(
 For `SharedMergeTree` only. A sweep leaves objects that belong to no part alone
 until they are that old, in seconds. What may be deleted does not depend on it.
-It only gives time to notice a mistake.
+It only gives time to notice a mistake. A table that can be recovered from the
+object storage (`shared_merge_tree_recovery_period_seconds`) needs at least one
+day, because the last inserts before a loss of ClickHouse Keeper look like this
+too.
 )", 0, \
         {"27.1", 3 * 24 * 60 * 60, 3 * 24 * 60 * 60, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_orphaned_parts_in_sweep, 1000, R"(
@@ -3243,9 +3246,12 @@ wait. If Keeper has lost entries that the object storage has, the table is reado
 
 `SYSTEM RESTORE REPLICA` recovers the table. `system.shared_merge_tree_recoverable` shows what it would find.
 
-This is not finished. Inserts of about the last period before the loss are not recovered, and nothing deletes the objects that a recovered
-table does not use. A table that is created with it can only be used by this version: later ones refuse it. Drop it before you update the
-server.
+The rows of inserts of about the last period before the loss are not in the recovered table, because nobody knows whether these inserts were
+confirmed. They become detached parts with the reason `unconfirmed`, `unconfirmed-closed` or `unconfirmed-duplicate` in
+`system.detached_parts`. For the last one, the table knows the deduplication tokens, so it probably has the rows already.
+
+This is not finished. These detached parts cannot be attached yet, and nothing deletes the objects that a recovered table does not use. A
+table that is created with it can only be used by this version: later ones refuse it. Drop it before you update the server.
 )", 0, \
         {"27.1", 0, 0, "New setting"}) \
     \

@@ -216,6 +216,9 @@ void SharedMergeTreePartsUpdater::repairMetadataVersion(
 {
     if (record->metadata_version <= table_version)
         return;
+    /// An insert from before a recovery can have the structure of an `ALTER` that was lost with Keeper. Then its version is right.
+    if (record->unconfirmed)
+        return;
 
     /// Only mutations have given such a version to a part: first one that had nothing to do in it, and later ones have kept it. A merge writes
     /// the right one. So the number of the last mutation tells what the part has. It has each `ALTER` with a mutation up to this number, because

@@ -400,6 +400,9 @@ class Audit:
         # What a lost incarnation was at its end, and with what the next one has begun.
         self.final_states = {}
         self.first_states = {}
+        self.older_tokens = defaultdict(list)
+        self.state_epochs = {}
+        self.unused_copies = []
         # Recoveries that were not finished, because another one was faster.
         self.attempts = set()
         # The epochs that have written something in an incarnation, or still can.
@@ -518,6 +521,17 @@ class Audit:
     def is_initial(self, inc, uid):
         """Whether the recovery that has created this incarnation has made this clone. The epoch in its uid has never joined."""
         return inc in self.predecessors and uid[33] == "c" and uid[:32] not in self.authors[inc]
+
+    def is_overtaken(self, inc, uid):
+        """Whether a recovery has made this copy (see is_initial) of an insert, but another one was faster. It closes its epoch before its first copy, and
+        nobody can close another one before the table is there. The state of the table only has the epochs of the faster one. A sweep of the
+        table deletes the copy later."""
+        if uid[:32] in self.state_epochs.get(inc, {uid[:32]}):
+            return False
+        table = self.tables[inc]
+        closed = self.k.observed_creation_id(f"{table}/closed_epochs/{uid[:32]}")
+        published = self.k.observed_creation_id(f"{table}/table-{inc}")
+        return closed is not None and published is not None and closed < published
 
     def register(self, inc, kind, part):
         require(part.uid not in self.parts, f"duplicate uid {part.uid} in {kind}")
@@ -907,8 +921,22 @@ class Audit:
         if self.keeps_rows(table, partitions):
             for partition, owners in blocks.items():
                 kept = [(start, end, 0) for start, end, _ in live[partition]] + voids[partition]
-                if lost := owners.keys() - covered_blocks(owners, kept).keys():
+                lost = owners.keys() - covered_blocks(owners, kept).keys()
+                # Those from before a recovery are looked at later, see check_older_tokens.
+                older = {block for block in lost if owners[block][:32] not in self.epochs[inc]}
+                self.older_tokens[inc].append((table, partition, older))
+                if lost := lost - older:
                     self.errors.append(f"no part or void for token blocks {sorted(lost)} in {table}/{partition}")
+
+    def check_older_tokens(self, inc):
+        """The mutations of the lost incarnation are not known here, so its merges may have left no rows. But what the first state had has to be there."""
+        ranges = defaultdict(list)
+        for kind, part in self.first_states[inc][1].values():
+            if kind == "parts":
+                ranges[part.info.partition].append((part.info.first, part.info.last, 0))
+        for table, partition, blocks in self.older_tokens[inc]:
+            if lost := covered_blocks(blocks, ranges[partition]):
+                self.errors.append(f"no part or void for token blocks {sorted(lost)} in {table}/{partition}")
 
     def read_table(self, inc, table):
         self.check_reserved_children(table, inc)
@@ -943,8 +971,10 @@ class Audit:
                 part = read_retired(data) if kind == "retired" else read_part(lines(data))
                 require(name == (part.name if kind == "parts" else part.uid), f"misnamed record {path}")
                 self.register(inc, kind, part)
-                # Nobody reads the version of a retired part.
-                if kind != "retired" and part.metadata is not None:
+                if kind != "retired" and "unconfirmed" in part.metadata:
+                    require(kind == "detached" and inc in self.predecessors, f"unconfirmed part {path}")
+                # Nobody reads the version of a retired part, and an insert from before a recovery can have the one of an ALTER that was lost.
+                elif kind != "retired" and part.metadata is not None:
                     part_versions.append((path, number(part.metadata["metadata version"])))
                 if kind == "detached":
                     require(part.uid[33] == "c", f"invalid detached uid {part.uid}")
@@ -1210,6 +1240,7 @@ class Audit:
                     if first in read:
                         state, parts = self.first_states[inc] = read[first]
                         self.check_first_entry(inc, table, first, state)
+                        self.check_older_tokens(inc)
                 else:
                     if first in objects:
                         state = read_state(self.bucket.read(objects[first]))
@@ -1217,12 +1248,19 @@ class Audit:
                     for path in objects.values():
                         self.check_first_state(inc, table, path, state)
             if state:
+                self.state_epochs[inc] = {epoch for epoch, *_ in state["epoch"]}
                 ends = self.check_chain(inc, table, state, parts or {}, deltas)
                 for name in sorted(segments):
                     # The base of a slow server can still come, or never.
                     if self.position_of(name) not in ends:
                         self.errors.append(f"{name} of {inc} is not at an end of the chain")
                     print(f"pending {segments[name]}")
+        for inc, uid, path, timestamp in self.unused_copies:
+            self.errors.about = inc
+            if self.is_overtaken(inc, uid):
+                print(f"pending copy of a slower recovery {path}")
+            else:
+                self.orphan(path, timestamp)
         for inc, successor in sorted(self.lost.items()):
             self.errors.about = inc
             self.compare_with_successor(inc, successor)
@@ -1245,7 +1283,15 @@ class Audit:
             own = {uid: (inc, part.count, part.size)} if part.count else {}
             expected.append(describe(kind, part, part.deps | own))
         found = []
+        newest = defaultdict(lambda: -1)
+        for _, part in lost.values():
+            newest[part.info.partition] = max(newest[part.info.partition], part.info.last)
         for uid, (kind, part) in clones.items():
+            if "unconfirmed" in part.metadata and part.count:
+                # The copy of an insert that the chain does not have.
+                if kind != "detached" or part.info.first <= newest[part.info.partition]:
+                    self.errors.append(f"unconfirmed {part.name} is in {kind} of the first state of {successor}, but {inc} had newer parts")
+                continue
             if uid[33] != "c" or part.count:
                 self.errors.append(f"{uid} in the first state of {successor} is no clone")
             found.append(describe(kind, part, part.deps))
@@ -1374,7 +1420,7 @@ class Audit:
         highest = {partition: number(block) for partition, block in state["partition"]}
         for kind, part in parts.values():
             info = part.info
-            if kind == "parts" and not info.patch and highest.get(info.partition, -1) < info.last:
+            if (kind == "parts" or "unconfirmed" in part.metadata) and not info.patch and highest.get(info.partition, -1) < info.last:
                 self.errors.append(f"{name} of {inc} has no block number for {part.name}")
         return state, parts
 
@@ -1716,6 +1762,7 @@ class Audit:
             if inc not in self.tables and self.is_attempt(inc):
                 print(f"lost attempt {inc}")
                 self.attempts.add(inc)
+                self.shards[inc] = number(fields["shards"])
                 continue
             if inc not in self.tables:
                 table = fields["T"]
@@ -1787,6 +1834,10 @@ class Audit:
                         self.errors.append(f"unknown epoch {inc}/{uid[:32]} for {path}")
                         continue
                     if inc in self.shards and shard == self.shard(inc, uid):
+                        if inc in self.attempts and uid[33] == "c":
+                            # It had copied the uncertain inserts. Nothing deletes them yet, either.
+                            print(f"pending copy of a lost attempt {path}")
+                            continue
                         if inc in self.lost:
                             # Those that no part uses any more stay, too. Nothing deletes them yet.
                             self.lost_blobs[inc, uid][index] = size
@@ -1805,6 +1856,9 @@ class Audit:
                         if uid in self.parts and self.parts[uid][0] == inc and index < self.parts[uid][2].count:
                             present[inc, uid].add(index)
                             sizes[inc, uid] += size
+                            continue
+                        if inc in self.tables and inc not in self.dropped and self.is_initial(inc, uid):
+                            self.unused_copies.append((inc, uid, path, timestamp))
                             continue
             self.orphan(path, timestamp)
         self.errors.about = None
