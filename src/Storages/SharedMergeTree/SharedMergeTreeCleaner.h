@@ -184,6 +184,8 @@ private:
 
     /// Returns false if old tokens can be left.
     bool removeOldTokens(const Joined & current);
+    /// Asks only this replica, not Keeper.
+    bool hasUnusedPatches() const;
     /// Returns false if a patch part can be left that no part needs.
     bool removeUnusedPatches(const Joined & current);
     /// Returns false if a range can be left that no token needs.

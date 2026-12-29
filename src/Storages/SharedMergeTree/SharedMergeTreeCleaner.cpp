@@ -371,6 +371,8 @@ bool SharedMergeTreeCleaner::isRoundNeeded(const Joined & current)
         /// A lost replica can have released the last reference to a part whose objects are still there.
         must_run |= is_full_round_requested || must_check_references;
     }
+    /// They do not wait until enough old entries can go, because their size limits further updates.
+    must_run |= hasUnusedPatches();
 
     auto finish = [&](const Estimate & estimate, bool is_finished)
     {
@@ -1051,10 +1053,15 @@ bool SharedMergeTreeCleaner::removeOldTokens(const Joined & current)
     return true;
 }
 
+bool SharedMergeTreeCleaner::hasUnusedPatches() const
+{
+    return storage.updater->getPatchesCount() && (*storage.getSettings())[MergeTreeSetting::remove_unused_patch_parts]
+        && !storage.getUnusedPatches().empty();
+}
+
 bool SharedMergeTreeCleaner::removeUnusedPatches(const Joined & current)
 {
-    if (!storage.updater->getPatchesCount() || !(*storage.getSettings())[MergeTreeSetting::remove_unused_patch_parts]
-        || storage.getUnusedPatches().empty())
+    if (!hasUnusedPatches())
         return true;
 
     checkStopped();
