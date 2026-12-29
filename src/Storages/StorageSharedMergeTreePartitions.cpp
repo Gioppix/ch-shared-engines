@@ -450,13 +450,14 @@ public:
                 throw Exception(ErrorCodes::INSERT_WAS_DEDUPLICATED,
                     "The table probably has rows of the detached part {} already: when Keeper was lost, it knew all deduplication tokens of this "
                     "insert. It can also be a second insert of the same data, if that came after `replicated_deduplication_window_seconds`. "
-                    "Compare the rows, and the time in system.detached_parts. Then drop the part, or attach it with SETTINGS "
-                    "deduplicate_insert = 'disable', which can double rows", detached.name);
+                    "Drop the part, or attach it with SETTINGS deduplicate_insert = 'disable', which can double rows. It cannot be read before that. "
+                    "So stop the merges on every replica first, and detach the part again if its rows are there twice", detached.name);
             if (!settings[Setting::allow_attach_unconfirmed_parts])
                 throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
                     "The detached part {} is an insert from before the table was recovered, and nobody knows whether the client has repeated it. "
-                    "The table does not know its deduplication tokens, but it forgets them after a time. Compare the rows. If they are missing, "
-                    "attach the part with SETTINGS allow_attach_unconfirmed_parts = 1", detached.name);
+                    "The table does not know its deduplication tokens, but it forgets them after a time. A detached part cannot be read. So stop the "
+                    "merges on every replica, attach the part with SETTINGS allow_attach_unconfirmed_parts = 1, and detach it again if its rows are "
+                    "there twice", detached.name);
         };
 
         String text;

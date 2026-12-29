@@ -1470,7 +1470,7 @@ void StorageSharedMergeTree::markIfRepeated(PartRecord & record, const Unordered
     {
         if (isQueryCancellation(std::current_exception()))
             throw;
-        /// The other parts are not read here, either. Without the mark, somebody still has to compare the rows before attaching this one.
+        /// The other parts are not read here, either. Without the mark, somebody still has to look for double rows after attaching this one.
         LOG_WARNING(log, "Cannot find out whether the insert in the detached part {} was repeated: {}",
             record.name, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
     }
