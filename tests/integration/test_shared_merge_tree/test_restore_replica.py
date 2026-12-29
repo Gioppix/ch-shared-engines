@@ -5,6 +5,7 @@ import concurrent.futures
 import pytest
 
 from helpers.cluster import ClickHouseCluster
+from helpers.network import PartitionManager
 
 cluster = ClickHouseCluster(__file__)
 
@@ -103,13 +104,24 @@ def test_keeper_is_lost_twice():
     node1.query("INSERT INTO t SELECT 1, number, 'h', 7 FROM numbers(10)")
     unconfirmed = "INSERT INTO t (p, k, v, extra) SETTINGS insert_deduplication_token = 'unconfirmed' SELECT 4, number, 'i', 8 FROM numbers(10)"
     node2.query(unconfirmed)
-    # This `ALTER` never returns, but the other server uses its column already.
+    # Before it returns, this `ALTER` writes the log to the object storage itself. It cannot, but the other server uses its column already.
     alter = "ALTER TABLE t ADD COLUMN late UInt8 DEFAULT 1"
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    unfinished = pool.submit(node1.query_and_get_error, alter)
-    has_column = "SELECT count() FROM system.columns WHERE table = 't' AND name = 'late'"
-    assert node2.query_with_retry(has_column, check_callback=lambda result: result == "1\n", retry_count=120, sleep_time=0.5) == "1\n"
-    node2.query("INSERT INTO t SELECT 5, number, 'j', 9, 2 FROM numbers(10)")
+    with PartitionManager() as network:
+        network.add_rule(
+            {
+                "instance": node1,
+                "chain": "OUTPUT",
+                "protocol": "tcp",
+                "destination_port": cluster.minio_port,
+                "action": "REJECT --reject-with tcp-reset",
+            }
+        )
+        unfinished = pool.submit(node1.query_and_get_error, alter)
+        has_column = "SELECT count() FROM system.columns WHERE table = 't' AND name = 'late'"
+        assert node2.query_with_retry(has_column, check_callback=lambda result: result == "1\n", retry_count=120, sleep_time=0.5) == "1\n"
+        node2.query("INSERT INTO t SELECT 5, number, 'j', 9, 2 FROM numbers(10)")
+        node1.stop_clickhouse(kill=True)
 
     for attempt, lose in enumerate((lose_keeper, lose_nodes)):
         lose()
