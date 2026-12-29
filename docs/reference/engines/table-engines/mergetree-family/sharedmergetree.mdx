@@ -341,7 +341,7 @@ ALTER TABLE events DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
 ```
 
 - **A part whose insert was repeated is refused with `INSERT_WAS_DEDUPLICATED`.** Drop it. An insert that is repeated after its part was attached is recognized too.
-- **This needs deduplication.** If the insert was made without it, if its token is not kept any more (`replicated_deduplication_window`), or if the client has put the rows into other blocks, the rows appear twice. Look at the rows of the table before you attach such a part.
+- **This needs deduplication.** If the insert was made without it, if its token is not kept any more (`replicated_deduplication_window`), or if the client has put the rows into other blocks, the rows appear twice. Look at the rows of the table before you attach such a part. A repeated `INSERT ... SELECT` is not recognized by default, only with `ORDER BY ALL` or an `insert_deduplication_token`.
 - `ATTACH PARTITION` leaves these parts out.
 - If an `ALTER` was lost too, repeat it first. A part that was written after it is refused until then.
 

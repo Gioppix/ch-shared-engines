@@ -185,7 +185,7 @@ FROM system.replicas WHERE engine LIKE 'Shared%' AND is_readonly AND NOT endsWit
    - A server that was not restarted since the loss refuses until you restart it, or use `DETACH TABLE` and `ATTACH TABLE`.
    - A `Replicated` database creates the tables that this server did not know yet, and they join by themselves. For these, "is not readonly, so there is nothing to restore" is a good answer.
    - "Cannot create a table at ..., because the object storage still has the data" means that this table was not recovered on the first server yet. Do that. The database tries again every 5 seconds, and nothing is lost.
-   - **Look for a database `<database>_broken_replicated_tables` before you restart this server.** Tables that the first server did not know were moved there, under a new name such as `events_1_205`: newer ones, or some that were dropped in the meantime. An empty database `<database>_broken_tables` beside it means nothing. They are readonly, and their data is still there. If `{shard}` or `{replica}` in their path is not defined in the config of the server, but only by the `Replicated` database, define it there first. Otherwise these tables cannot be loaded after the restart, and queries on `system.replicas` fail. If you need such a table, bring it back like this (tried on 2026-12-29). If the path has no `{uuid}`, write another path into the `CREATE`. Compare the rows before the `DROP`:
+   - **Look for a database `<database>_broken_replicated_tables` before you restart this server.** Tables that the first server did not know were moved there, under a new name such as `events_1_205`: newer ones, or some that were dropped in the meantime. They are readonly, and their data is still there. An empty database `<database>_broken_tables` beside it means nothing. If `{shard}` or `{replica}` in their path is not defined in the config of the server, but only by the `Replicated` database, define it there first. Otherwise these tables cannot be loaded after the restart, and queries on `system.replicas` fail. If you need such a table, bring it back like this (tried on 2026-12-29). If the path has no `{uuid}`, write another path into the `CREATE`. Compare the rows before the `DROP`:
 
 ```sql
 SYSTEM RESTORE REPLICA db_broken_replicated_tables.events_1_205;
@@ -218,7 +218,7 @@ ALTER TABLE db.table DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
 ```
 
     - A part whose insert was repeated is refused with `INSERT_WAS_DEDUPLICATED`. Drop it.
-    - **This needs deduplication, and it works only while the tokens are kept** (`replicated_deduplication_window`). Otherwise look at the rows of the table before you attach a part, or they are there twice.
+    - **This needs deduplication, and it works only while the tokens are kept** (`replicated_deduplication_window`, `replicated_deduplication_window_seconds`). Otherwise look at the rows of the table before you attach a part, or they are there twice. **A repeated `INSERT ... SELECT` is not recognized by default,** only with `ORDER BY ALL` or a token of its own (`insert_deduplication_token`).
     - `unconfirmed-closed`: the server of the insert had stopped before the loss. Most of these inserts have failed, and their clients have repeated them.
     - Nothing here can name an insert that never reached the bucket. So compare the newest rows with their source.
 
