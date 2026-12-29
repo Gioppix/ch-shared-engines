@@ -81,7 +81,8 @@ def test_keeper_is_lost_twice():
     for node in (node1, node2):
         node.query(
             "CREATE TABLE t (p UInt8, k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/t', '{replica}') "
-            "PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 1, "
+            # With such a long period, only statements write the log to the object storage.
+            "PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000, "
             "enable_block_number_column = 1, enable_block_offset_column = 1"
         )
     insert = "INSERT INTO t (p, k, v) SELECT 1, number, 'a' FROM numbers(10)"
@@ -97,10 +98,7 @@ def test_keeper_is_lost_twice():
     node1.query("ALTER TABLE t MODIFY COLUMN extra UInt64 DEFAULT 6", settings={"alter_sync": 2})
     expected = node1.query(ROWS)
     assert expected.count("\n") == 28
-    # The object storage does not know yet that these were committed.
-    for node in (node1, node2):
-        node.query("SYSTEM ENABLE FAILPOINT smt_recovery_task_pause")
-        node.query("SYSTEM WAIT FAILPOINT smt_recovery_task_pause PAUSE", timeout=60)
+    # The object storage does not know that these were committed.
     node1.query("INSERT INTO t SELECT 1, number, 'h', 7 FROM numbers(10)")
     unconfirmed = "INSERT INTO t (p, k, v, extra) SETTINGS insert_deduplication_token = 'unconfirmed' SELECT 4, number, 'i', 8 FROM numbers(10)"
     node2.query(unconfirmed)
