@@ -1801,6 +1801,9 @@ class Audit:
                     continue
                 alive = re.fullmatch(ALIVE_KEY, key)
                 if alive and not size and alive[1] in {self.root_id, *self.root_ids.values()}:
+                    if not self.tables:
+                        # One for each root, and nobody deletes it. Without a table, nothing else explains it.
+                        print(f"sign of life {path}")
                     continue
                 indexed = re.fullmatch(INDEX_KEY, key)
                 if indexed and indexed[2] in self.attempts:
