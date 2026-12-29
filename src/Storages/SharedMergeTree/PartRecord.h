@@ -66,6 +66,18 @@ struct Manifest
     Extensions extensions;
 };
 
+/// An insert that was uncertain when Keeper was lost: nobody knows whether it was acknowledged. A recovery has made a detached part from its
+/// objects, see "Uncertain inserts" in `RECOVERY.md`.
+struct Unconfirmed
+{
+    /// `duplicate` if the state of the lost table had all of its tokens. Then it usually is an unfinished attempt of an insert whose rows the
+    /// table has. But the state remembers tokens longer than Keeper, so it can also be a later insert of the same data.
+    /// Otherwise its epoch in that state, `open` or `closed`. In a closed one, the insert has usually failed.
+    String status;
+    /// When its newest object was written.
+    Int64 written = 0;
+};
+
 struct PartRecord : RemovedPart
 {
     UInt64 rows = 0;
@@ -91,6 +103,8 @@ struct PartRecord : RemovedPart
     std::optional<String> invalidated_columns;
     VectorWithMemoryTracking<Blob> blobs;
     std::optional<ManifestLocation> manifest;
+    /// Only in a detached part, until it is attached.
+    std::optional<Unconfirmed> unconfirmed;
     Extensions extensions;
 
     /// Whether these are the bytes that `metadata_hash` covers.

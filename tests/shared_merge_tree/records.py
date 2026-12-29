@@ -246,7 +246,7 @@ def read_part(source, nested=False):
             1,
         )
         | {"head": 2},
-        {"partition": 1, "manifest": 2, "invalidated columns": 1, "ttl hash": 1, "column ttl hash": 1}
+        {"partition": 1, "manifest": 2, "invalidated columns": 1, "ttl hash": 1, "column ttl hash": 1, "unconfirmed": 2}
         | ({"small files": 1} if nested == "add" else {}),
         {"minmax": 2, "projection": 3, "blob": 3, "dep": 4},
         nested=nested,
@@ -281,6 +281,15 @@ def read_part(source, nested=False):
         require(fields["storage"] == "packed" and not patch, "invalidated columns of a full or a patch part")
         require(fields["invalidated columns"], "empty invalidated columns")
     require(bool(fields["blob"]) != ("manifest" in fields), "expected either blobs or a manifest")
+    if "unconfirmed" in fields:
+        # A recovery has made it from an insert that was newer than the state. The first one has copied the objects.
+        status, written = fields["unconfirmed"]
+        require(status in ("open", "closed", "duplicate"), "unknown status of an unconfirmed part")
+        number(written, 63)
+        name = part_name(fields["name"])
+        require(fields["uid"][33] == "c" and not name.patch, "unconfirmed part of a wrong kind")
+        require(name.first == name.last and not name.level and not name.mutation, "unconfirmed part that is no insert")
+        require(len(fields["dep"]) == (fields["own blobs"] == "0"), "objects of an unconfirmed part")
     check_blobs(fields["blob"])
     if "manifest" in fields:
         key, size = fields["manifest"]
@@ -659,6 +668,7 @@ def read_log(data, sequence, is_recovered=False):
             [part.name for part in detached] == [part.name for part in removals],
             "detach name mismatch",
         )
+    require(not any("unconfirmed" in part.metadata for part in additions + detached), "unconfirmed part in the log")
     check_owners(additions + detached + removals)
     from_detached = check_ranges(kind, additions, removals, voids)
     for part in additions:

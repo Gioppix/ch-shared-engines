@@ -138,7 +138,7 @@ protected:
         auto reservation = read(path).value();
         auto epoch = table->registerRecoveryEpoch(*zk, reservation, 7).value();
         const RecoveryWriter writer{.epoch = epoch, .author = String(32, 'e'), .created = 1234, .replica = "r9"};
-        const auto state = makeRecoveredState(lost(parts), reservation.record, writer);
+        const auto state = makeRecoveredState(lost(parts), reservation.record, writer, {});
         const StateName first{.is_first = true, .generation = 1, .position = 0, .id = String(32, 'd')};
         auto tree = makeRecoveredTree(reservation.record, path, first, state);
         return {std::move(table), std::move(reservation), std::move(epoch), std::move(tree)};
@@ -807,6 +807,7 @@ protected:
              .get_recovery_objects = [this](const String & incarnation) { return objects(incarnation); },
              .get_recovery_index = [this](const String &) { return index(); },
              .get_root_objects = [this](const String & root_id) { return getDirectory("recovery_cross/" + root_id); },
+             .copy_uncertain_inserts = [](const auto &, const auto &, const auto &) { return VectorWithMemoryTracking<PartRecord>{}; },
              .check_cancelled = at_each_step},
             getLogger("SharedMergeTreeRestoreStatementTest")).run({});
     }
@@ -1058,6 +1059,35 @@ TEST_F(SharedMergeTreeRestoreStatementTest, KeeperGoesBackToTheAttempt)
     run(zk);
     expectRecovered(*zk);
     EXPECT_TRUE(zk->exists("/t/jobs/all"));
+}
+
+/// A worker has stopped after the decision. The next one finds this attempt, but before it reads the first state, yet another one publishes the
+/// table, and a base replaces the first state.
+TEST_F(SharedMergeTreeRestoreStatementTest, PublishedMeanwhile)
+{
+    const auto remove_first_state = [&]
+    {
+        const auto incarnation = SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/smt").table->getMarker().incarnation;
+        size_t removed = 0;
+        for (const auto & file : std::filesystem::directory_iterator(directory->path() + "/recovery/" + incarnation))
+            if (file.path().filename().string().starts_with("first-"))
+                removed += std::filesystem::remove(file.path());
+        EXPECT_EQ(removed, 1);
+    };
+    forEachMoment([&](const AtMoment & at_moment)
+    {
+        loseTable();
+        EXPECT_THROW(run(zk, [&] { if (objects(source).tryRead<IncarnationEnd>("end")) throw Stopped{}; }), Stopped);
+        run(zk, [&]
+        {
+            at_moment([&]
+            {
+                run(zk);
+                remove_first_state();
+            });
+        });
+        EXPECT_EQ(SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/smt").state, OpenState::Table);
+    });
 }
 
 TEST_F(SharedMergeTreeRestoreStatementTest, Forced)

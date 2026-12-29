@@ -10,10 +10,10 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Common/ProfileEvents.h>
 #include <Common/Stopwatch.h>
+#include <Common/ThreadGroupSwitcher.h>
 #include <Common/ThreadPool.h>
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
-#include <Common/setThreadName.h>
 
 #include <filesystem>
 
@@ -26,6 +26,11 @@ namespace ProfileEvents
 
 namespace DB
 {
+
+namespace ErrorCodes
+{
+    extern const int ABORTED;
+}
 
 namespace MergeTreeSetting
 {
@@ -49,7 +54,15 @@ UInt64 getTime()
 
 SharedMergeTreeNewPartsLoader::SharedMergeTreeNewPartsLoader(const MergeTreeData & storage_, DiskPtr disk_, LoggerPtr log_)
     : storage(storage_), disk(std::move(disk_)), log(std::move(log_))
+    , thread_group(ThreadGroup::createWithoutQueryContext(storage_.getContext()->getGlobalContext()))
 {
+    thread_group->setQueryCancellationPredicates(
+        [stopped = is_stopped] { return stopped->load(); },
+        [stopped = is_stopped]
+        {
+            if (stopped->load())
+                throw Exception(ErrorCodes::ABORTED, "The table is shut down, so its new parts are not loaded any more");
+        });
 }
 
 void SharedMergeTreeNewPartsLoader::onQuery() noexcept
@@ -116,12 +129,12 @@ void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & 
             const auto path = std::filesystem::path(part->getDataPartStorage().getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
             is_scheduled = getSharedMergeTreeCacheHintsThreadPool().get().trySchedule(
                 [jobs_of_table = jobs, disk_of_table = disk, weak_part = std::weak_ptr(part), archive_path = path.string(),
-                    size = disk->getFileSize(path), settings = getSettingsToLoad(storage), table_log = log]
+                    size = disk->getFileSize(path), settings = getSettingsToLoad(storage), table_log = log, group = thread_group, stopped = is_stopped]
             {
                 SCOPE_EXIT({ --*jobs_of_table; });
-                setThreadName(ThreadName::MERGETREE_PREWARM_CACHE);
+                ThreadGroupSwitcher switcher(group, ThreadName::MERGETREE_PREWARM_CACHE);
                 /// It can be merged by now, or the table is gone. The pointer is not locked, because the part must not outlive the table.
-                if (!weak_part.expired())
+                if (!stopped->load() && !weak_part.expired())
                     loadFile(*disk_of_table, archive_path, size, settings, table_log);
             });
         }
@@ -142,6 +155,7 @@ void SharedMergeTreeNewPartsLoader::load(const String & path, size_t size) const
 {
     try
     {
+        ThreadGroupSwitcher switcher(thread_group, ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
         loadFile(*disk, path, size, getSettingsToLoad(storage), log);
     }
     catch (...)
