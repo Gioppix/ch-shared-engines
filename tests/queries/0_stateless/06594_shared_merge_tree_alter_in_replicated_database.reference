@@ -1,0 +1,64 @@
+-- recovery period 0
+-- mutations
+update	['mutation']	0	1
+update, the reply is lost	['mutation']	0	1
+update, the request is lost	['mutation']	0	1
+lightweight delete	['mutation']	0	1
+delete	['mutation']	0	1
+3	33	c
+-- changes of the structure
+add	['alter']	1	1
+add index, the reply is lost	['alter']	1	1
+drop index	['alter']	1	1
+rename	['alter']	1	1
+modify, the reply is lost	['alter']	1	1
+drop	['alter']	1	1
+nothing	[]	0	1
+k	UInt64		
+v	String		
+d	UInt64	v	a comment
+3	33	33
+the definitions are equal	1
+-- settings together with the structure
+QUERY_IS_PROHIBITED
+QUERY_IS_PROHIBITED
+0
+-- through a table of another database
+NOT_IMPLEMENTED
+-- an ALTER that waits for its mutation does not stop the other statements
+waits	1
+The ALTER was committed nevertheless
+3	33	33
+-- recovery period 10000
+-- mutations
+update	['mutation']	0	1
+update, the reply is lost	['mutation']	0	1
+update, the request is lost	['mutation']	0	1
+lightweight delete	['mutation']	0	1
+delete	['mutation']	0	1
+3	33	c
+-- changes of the structure
+add	['alter']	1	1
+add index, the reply is lost	['alter']	1	1
+drop index	['alter']	1	1
+rename	['alter']	1	1
+modify, the reply is lost	['alter']	1	1
+drop	['alter']	1	1
+nothing	[]	0	1
+k	UInt64		
+v	String		
+d	UInt64	v	a comment
+3	33	33
+the definitions are equal	1
+-- settings together with the structure
+QUERY_IS_PROHIBITED
+QUERY_IS_PROHIBITED
+0
+-- through a table of another database
+NOT_IMPLEMENTED
+-- an ALTER that waits for its mutation does not stop the other statements
+waits	1
+The ALTER was committed nevertheless
+3	33	33
+-- every entry that was executed is also finished
+1	0
