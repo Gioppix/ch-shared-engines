@@ -233,7 +233,8 @@ private:
     UInt64 generation = 0;
     /// Whether there can be a void range that `range_tokens` does not know.
     bool must_check_ranges = true;
-    /// In the time of Keeper, the first entry that brought such a range. 0 if it was no entry.
+    /// In the time of Keeper, the first entry that brought such a range. All other reasons for `must_check_ranges` leave the old value, they need
+    /// a round anyway.
     Int64 unchecked_ranges_time = 0;
     /// While each of them exists, no void range can go. So the tokens do not have to be read again.
     TokenNodes range_tokens;
