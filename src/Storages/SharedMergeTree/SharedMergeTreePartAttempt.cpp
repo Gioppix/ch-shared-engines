@@ -301,7 +301,8 @@ String SharedMergeTreePartDirectories::createKeyUnlocked(Writer & writer)
 
 size_t SharedMergeTreePartDirectories::getMaxInlineBytes(const std::string & path)
 {
-    const auto name = std::string_view(path).substr(path.rfind('/') + 1);
+    const auto slash = path.rfind('/');
+    const auto name = std::string_view(path).substr(slash == std::string::npos ? 0 : slash + 1);
     /// An empty file has no object either. Without the 1 its key would be taken before anything is written.
     return isMetadataFile(name) || name == InsertTokens::file_name ? std::numeric_limits<size_t>::max() : 1;
 }
