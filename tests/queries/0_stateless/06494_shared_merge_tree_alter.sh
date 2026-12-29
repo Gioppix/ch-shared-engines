@@ -76,8 +76,8 @@ error_of "ALTER TABLE t1 ADD COLUMN a UInt64"
 error_of "ALTER TABLE t1 ADD COLUMN e UInt8, ADD COLUMN b UInt64"
 [[ $(sql "SELECT count() FROM system.zookeeper WHERE path = '$path/t/log'") == "$before" ]] && echo "no entry"
 
-echo "-- settings and comments in the same statement stay on this server"
-sql "ALTER TABLE t1 ADD COLUMN e UInt8 COMMENT 'for all', COMMENT COLUMN e 'only here', MODIFY SETTING old_parts_lifetime = 77"
+echo "-- settings in the same statement stay on this server, comments of columns do not"
+sql "ALTER TABLE t1 ADD COLUMN e UInt8 COMMENT 'the first one', COMMENT COLUMN e 'for all', MODIFY SETTING old_parts_lifetime = 77"
 sql "SELECT table, comment FROM system.columns WHERE database = currentDatabase() AND name = 'e' AND startsWith(table, 't') ORDER BY table"
 sql "SELECT name, extract(engine_full, 'old_parts_lifetime = ([0-9]*)') FROM system.tables WHERE database = currentDatabase() ORDER BY name"
 

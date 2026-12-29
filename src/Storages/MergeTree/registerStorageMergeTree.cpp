@@ -1517,7 +1517,8 @@ static StoragePtr create(const StorageFactory::Arguments & args)
                 merging_params,
                 std::move(storage_settings),
                 create_query_zk_retries_info,
-                SharedMergeTree::getDefinition(args.query));
+                SharedMergeTree::getDefinition(args.query),
+                args.getLocalContext()->getZooKeeperMetadataTransaction());
 
         bool need_check_table_structure = true;
         if (auto txn = args.getLocalContext()->getZooKeeperMetadataTransaction())

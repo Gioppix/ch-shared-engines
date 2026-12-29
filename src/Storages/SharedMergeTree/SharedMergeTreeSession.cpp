@@ -588,6 +588,7 @@ void SharedMergeTreeSession::createTable(
     marker.root = identity.root;
     marker.root_id = root_id;
     marker.shards = definition.shards;
+    marker.database_entry = definition.database_entry;
 
     auto registry = definition.location;
     registry.table_path = identity.table_path;
