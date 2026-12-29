@@ -28,6 +28,7 @@ the query sends requests: 1
 loaded: 0
 the query sends requests: 1
 -- after a merge, the archive is not in the cache any more, although nobody has deleted the object
+5000	12497500	160000
 loaded: 1
 requests: 1
 the query sends requests: 0
