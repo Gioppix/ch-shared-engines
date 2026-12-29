@@ -5,9 +5,18 @@
 -- readers find them in the cache.
 
 SET insert_keeper_fault_injection_probability = 0, async_insert = 0, enable_parallel_replicas = 0, use_query_condition_cache = 0, use_skip_indexes = 0;
-SET load_marks_asynchronously = 1, load_primary_index_asynchronously = 1;
+SET load_marks_asynchronously = 1, load_primary_index_asynchronously = 1, optimize_move_to_prewhere = 1, use_statistics = 1, optimize_use_projections = 1;
 
 CREATE TABLE t (k UInt64, v UInt64, s String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/t', '1') ORDER BY k
+SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, prewarm_mark_cache = 0,
+    use_primary_key_cache = 0, index_granularity = 100, enable_block_number_column = 0, enable_block_offset_column = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1;
+CREATE TABLE conditions (k UInt64, v UInt64, s String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/conditions', '1') ORDER BY k
+SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, prewarm_mark_cache = 0,
+    use_primary_key_cache = 0, index_granularity = 100, enable_block_number_column = 0, enable_block_offset_column = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1, auto_statistics_types = 'minmax, uniq';
+CREATE TABLE projections (k UInt64, v UInt64, s String, PROJECTION pv (SELECT * ORDER BY v), PROJECTION ps (SELECT * ORDER BY s)) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/projections', '1') ORDER BY k
+SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, prewarm_mark_cache = 0,
+    use_primary_key_cache = 0, index_granularity = 100, enable_block_number_column = 0, enable_block_offset_column = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1;
+CREATE TABLE explained (k UInt64, v UInt64, s String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/explained', '1') ORDER BY k
 SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, prewarm_mark_cache = 0,
     use_primary_key_cache = 0, index_granularity = 100, enable_block_number_column = 0, enable_block_offset_column = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1;
 CREATE TABLE without (k UInt64, v UInt64, s String) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/without', '1') ORDER BY k
@@ -18,27 +27,43 @@ SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = 0, min_b
     use_primary_key_cache = 0, index_granularity = 100, enable_block_number_column = 0, enable_block_offset_column = 0;
 SYSTEM STOP MERGES plain;
 
-INSERT INTO t SELECT number, number * 2, toString(number) FROM numbers(1000);
+INSERT INTO t SELECT number, number * 2, toString(number) FROM numbers(1000) SETTINGS materialize_statistics_on_insert = 1;
+INSERT INTO conditions SELECT number, number * 2, toString(number) FROM numbers(1000) SETTINGS materialize_statistics_on_insert = 1;
+INSERT INTO projections SELECT number, number * 2, toString(number) FROM numbers(1000) SETTINGS materialize_statistics_on_insert = 1;
+INSERT INTO explained SELECT number, number * 2, toString(number) FROM numbers(1000) SETTINGS materialize_statistics_on_insert = 1;
+INSERT INTO without SELECT number, number * 2, toString(number) FROM numbers(1000) SETTINGS materialize_statistics_on_insert = 1;
+INSERT INTO plain SELECT number, number * 2, toString(number) FROM numbers(1000) SETTINGS materialize_statistics_on_insert = 1;
 INSERT INTO t SELECT number + 10000, number, 'another part' FROM numbers(1000);
-INSERT INTO without SELECT number, number * 2, toString(number) FROM numbers(1000);
-INSERT INTO plain SELECT number, number * 2, toString(number) FROM numbers(1000);
 
 SYSTEM UNLOAD PRIMARY KEY t;
+SYSTEM UNLOAD PRIMARY KEY conditions;
+SYSTEM UNLOAD PRIMARY KEY projections;
+SYSTEM UNLOAD PRIMARY KEY explained;
 SYSTEM UNLOAD PRIMARY KEY without;
 SYSTEM UNLOAD PRIMARY KEY plain;
 
 SELECT * FROM t WHERE k = 555 SETTINGS log_comment = '1 with the primary index';
-SELECT * FROM without WHERE k = 555 SETTINGS log_comment = '2 the setting is off', load_primary_index_asynchronously = 0;
-SELECT * FROM plain WHERE k = 555 SETTINGS log_comment = '3 another engine';
+-- With several conditions, the primary index is needed earlier, to decide whether it is worth it to load statistics.
+SELECT * FROM conditions WHERE k = 555 AND v < 5000 AND s != 'x' SETTINGS log_comment = '2 several conditions';
+-- Projections that are only compared do not load marks.
+SELECT * FROM projections WHERE k = 555 AND v < 5000 AND s != 'x' SETTINGS log_comment = '3 projections';
+SELECT * FROM without WHERE k = 555 SETTINGS log_comment = '4 the setting is off', load_primary_index_asynchronously = 0;
+SELECT * FROM plain WHERE k = 555 SETTINGS log_comment = '5 another engine';
+EXPLAIN indexes = 1 SELECT * FROM explained WHERE k = 555 SETTINGS log_comment = '6 explain' FORMAT Null;
 
 -- The primary index is in memory, so nothing is loaded together with it. The marks of the first query are still in the cache.
-SELECT * FROM t WHERE k = 777 SETTINGS log_comment = '4 the second query';
+SELECT * FROM t WHERE k = 777 SETTINGS log_comment = '7 the second query';
 SELECT count(), sum(v), max(s) FROM t WHERE k >= 0;
 
 SYSTEM FLUSH LOGS query_log;
 
--- Three columns have at least three files with marks.
-SELECT log_comment, ProfileEvents['LoadedMarksFiles'] >= 3 AS loads_marks, ProfileEvents['MarksTasksFromCache'] >= 3 AS readers_find_marks_in_cache
+-- A part has at least three files with marks and at most four. If the analysis ends before a file was requested, the loader is cancelled, and the
+-- reader loads the file.
+SELECT
+    log_comment,
+    ProfileEvents['LoadedMarksFiles'] >= 3 AS loads_marks,
+    ProfileEvents['LoadedMarksFiles'] <= 8 AS only_marks_of_the_table,
+    ProfileEvents['MarksTasksFromCache'] + ProfileEvents['LoadingMarksTasksCanceled'] >= 3 AS readers_find_marks_in_cache
 FROM system.query_log
 WHERE current_database = currentDatabase() AND event_date >= yesterday() AND type = 'QueryFinish' AND log_comment LIKE '_ %'
 ORDER BY log_comment;

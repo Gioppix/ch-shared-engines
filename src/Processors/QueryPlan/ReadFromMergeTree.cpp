@@ -81,6 +81,7 @@
 #include <Storages/MergeTree/MergeTreeIndexMinMax.h>
 #include <Storages/MergeTree/MergeTreeIndexReadResultPool.h>
 #include <Storages/MergeTree/MergeTreeIndexVectorSimilarity.h>
+#include <Storages/MergeTree/MergeTreeMarksLoader.h>
 #include <Storages/MergeTree/MergeTreePrefetchedReadPool.h>
 #include <Storages/MergeTree/MergeTreeReadPool.h>
 #include <Storages/MergeTree/MergeTreeSplitPrewhereIntoReadSteps.h>
@@ -3576,7 +3577,9 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(bool 
         skip_ranges_analysis,
         /*report_index_usage=*/true,
         /*stop_at_first_match=*/false,
-        index_analysis_done_by_coordinator);
+        index_analysis_done_by_coordinator,
+        /// The exact ranges are for a count that needs no data.
+        /*reads_parts_afterwards=*/!find_exact_ranges);
 
     /// After the row-limit checks above; like them, the analysis totals count the rows before deletes.
     if (const auto * uk_read_snapshot = tryGetDeleteBitmapSnapshot(*storage_snapshot))
@@ -4599,7 +4602,8 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
     bool skip_ranges_analysis,
     bool report_index_usage,
     bool stop_at_first_match,
-    bool index_analysis_already_done)
+    bool index_analysis_already_done,
+    bool reads_parts_afterwards)
 {
     ProfileEvents::increment(ProfileEvents::IndexAnalysisRounds);
 
@@ -4698,6 +4702,13 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
         ProfileEvents::increment(ProfileEvents::GranulesDroppedByPartitionKey,
             result.index_stats.front().num_granules_after - result.index_stats.back().num_granules_after);
 
+    auto reader_settings = createReaderSettings(context_, *data_settings_, query_info_, data, *metadata_snapshot);
+
+    /// From here on, the primary index can be loaded.
+    MergeTreeDataSelectExecutor::MarksLoaders marks_ahead;
+    if (reads_parts_afterwards && !skip_ranges_analysis && !index_analysis_already_done)
+        marks_ahead = MergeTreeDataSelectExecutor::loadMarksAhead(res_parts, all_column_names, indexes->key_condition, reader_settings, context_);
+
     /// Loading statistics costs a few reads per part, which is more than a small read that pruning by
     /// statistics could save, so parts are pruned by statistics only if the primary key leaves enough marks.
     res_parts = MergeTreeDataSelectExecutor::filterPartsByStatistics(
@@ -4746,7 +4757,6 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
     bool has_projections = metadata_snapshot->hasProjections() || projection_parts_exist || find_exact_ranges;
     bool support_projection_optimization = settings[Setting::parallel_replicas_support_projection] && (has_projections || find_exact_ranges);
 
-    auto reader_settings = createReaderSettings(context_, *data_settings_, query_info_, data, *metadata_snapshot);
     if (!allow_query_condition_cache_)
         reader_settings.use_query_condition_cache = false;
 
@@ -4783,7 +4793,6 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
         .check_row_limits = check_row_limits,
         .report_index_usage = report_index_usage,
         .stop_at_first_match = stop_at_first_match,
-        .columns_to_read = report_index_usage ? &all_column_names : nullptr,
         .result = result,
     };
 
@@ -8019,6 +8028,11 @@ ReadFromMergeTree::PartsForPrewhere ReadFromMergeTree::getPartsForPrewhere(const
     res.parts = MergeTreeDataSelectExecutor::filterParts(
         getParts(), *indexes, getStorageMetadata(), data, getContext(),
         max_block_numbers_to_read.get(), log, unused_stats);
+
+    /// The primary index is needed below for the first time, long before the analysis of the ranges.
+    MergeTreeDataSelectExecutor::MarksLoaders marks_ahead;
+    if (selectivity_estimator_columns)
+        marks_ahead = MergeTreeDataSelectExecutor::loadMarksAhead(res.parts, all_column_names, indexes->key_condition, reader_settings, getContext());
 
     /// Pruning parts decides by itself whether the read is large enough to load statistics.
     /// It prunes the parts whose statistics are in memory regardless, before the primary key is probed below.

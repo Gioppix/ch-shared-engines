@@ -24,6 +24,7 @@ namespace DB
 
 class KeyCondition;
 class MergeTreeIndexReader;
+class MergeTreeMarksLoader;
 class VectorSimilarityIndexCache;
 struct ProjectionDescription;
 using ProjectionDescriptionRawPtr = const ProjectionDescription *;
@@ -289,6 +290,20 @@ public:
     /// Returns the number of marks to compare with the read, zero if no statistics would be loaded.
     static size_t getMinMarksToLoadStatistics(size_t min_marks_per_part, size_t parts_to_load_statistics);
 
+    using MarksLoaders = VectorWithMemoryTracking<std::unique_ptr<MergeTreeMarksLoader>>;
+
+    /// The first row of a part that is read for the first time needs three requests to object storage, one after the other: the primary
+    /// index, the marks and the data. This is called right before the primary index is needed, and starts to load the marks of `columns`
+    /// into the mark cache, where the readers find them. Only for `SharedMergeTree`, and only for parts whose primary index is not in
+    /// memory. It is in vain for a part that the primary index excludes, so there are never more files than are loaded at once.
+    /// The loaders have to live until the primary index was used. Their destructors wait, but the readers would wait for the same requests.
+    static MarksLoaders loadMarksAhead(
+        const RangesInDataParts & parts,
+        const Names & columns,
+        const ConditionTemplate<KeyCondition>::Ptr & key_condition,
+        const MergeTreeReaderSettings & reader_settings,
+        const ContextPtr & context);
+
     /// Whether fewer than `limit` marks of the parts are left to read after the primary key analysis.
     /// Stops the analysis as soon as `limit` marks are found, and bounds the analysis of each part,
     /// so the answer is false when it cannot be established cheaply. Always false if `limit` is zero.
@@ -368,8 +383,6 @@ public:
         bool report_index_usage = true;
         bool use_primary_key = true;
         bool stop_at_first_match = false;
-        /// If the parts are read right after the analysis: the columns, so that their marks can be loaded together with the primary index.
-        const Names * columns_to_read = nullptr;
         ReadFromMergeTree::AnalysisResult & result;
     };
 
