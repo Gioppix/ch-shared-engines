@@ -42,7 +42,8 @@ function wait_until_task_sleeps()
 }
 
 for i in 1 2; do
-    sql "CREATE TABLE r$i (k UInt64, v UInt64) ENGINE = SharedMergeTree('$path', 'r$i') ORDER BY k"
+    sql "CREATE TABLE r$i (k UInt64, v UInt64) ENGINE = SharedMergeTree('$path', 'r$i') ORDER BY k
+        SETTINGS storage_policy = 's3_cache'"
 done
 
 echo "-- the same epoch goes on in a new session"
