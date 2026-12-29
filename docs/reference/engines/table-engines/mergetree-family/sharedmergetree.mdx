@@ -77,7 +77,7 @@ The statements work as for [other engines](/reference/statements/alter/partition
 - All replicas share the detached parts too. A part that was detached on one replica can be attached on another one, and `system.detached_parts` shows the same parts on every replica.
 - Nothing is copied. A detached part keeps its objects in the object storage until `DROP DETACHED`, or until the whole table is dropped. There is no `detached` directory, so files cannot be put there by hand.
 - More than 1,000 parts are detached in several steps. If the statement fails in between, some parts are detached and others are not. Run it again to detach the rest.
-- `TRUNCATE`, `DROP PARTITION ALL` and `DETACH PARTITION ALL` commit one partition after the other. If the server stops in between, some partitions are still there, and you get an error or no answer. Run the statement again.
+- `TRUNCATE`, `DROP PARTITION ALL` and `DETACH PARTITION ALL` commit one partition after the other. If the server stops in between, some partitions are still there, and you get an error or no answer. Run the statement again. That also removes what was inserted since.
 - `ATTACH` adds the parts one by one, each with a new block number. A damaged part is refused and stays detached.
 - `DETACH` is refused while an `UPDATE`, `DELETE` or another mutation has not reached all of the parts, because it would never change the detached ones. Wait until it is done, see `system.mutations`, or give it up with `KILL MUTATION`. The same holds for the statements below that copy or move a partition. If a table gets new mutations all the time, pause them for these statements.
 
@@ -333,25 +333,26 @@ Stop the servers first, also if you restore ClickHouse Keeper from a snapshot. A
 1. Deny `DeleteObject` for the prefix of the disk in the policy of the bucket. If this is not possible, set `shared_merge_tree_delete_objects` to `0` in the configuration of every server before you start it. See [Stop the deletion of objects](#stop-the-deletion-of-objects).
 2. Stop all servers that have these tables. Do not drop any table, neither now nor later, and do not create one at the same path.
 3. Wait five minutes. A table that seems to be in use is not recovered.
-4. Start ClickHouse Keeper empty, and then the servers. The tables are readonly. An old snapshot is of no help, because it does not know the newest parts.
-5. Look at what can be recovered, up to which moment:
+4. **Move the old directories of ClickHouse Keeper away, with their snapshots, and keep them.** For tables that were created without `shared_merge_tree_recovery_period_seconds`, what is left there is the only list of their parts. They cannot be recovered in the way that is described here, so you need a backup of them, or their rows from the source. If you have neither, ask somebody who knows the engine before you go on. For tables with this setting, an old snapshot is of no help, because it does not know the newest parts.
+5. Keep all clients away until step 9 is done, and keep queues such as `S3Queue` from their source: ClickHouse Keeper has forgotten what they had read already, and they would read all of it again. If your users are in ClickHouse Keeper, you need one from the configuration of the server.
+6. Start ClickHouse Keeper empty, and then the servers. The tables are readonly.
+7. Look at what can be recovered, up to which moment:
 
    ```sql
    SELECT path, state, last_write_time, rows, detached_parts, last_error, attach_query FROM system.shared_merge_tree_recoverable;
    ```
 
-6. Recover each table on one server. In a `Replicated` database, first run [`SYSTEM RESTORE DATABASE REPLICA`](/reference/statements/system#restore-database-replica) there, beginning with a server that has all tables:
+8. Recover each table on one server. In a `Replicated` database, first run [`SYSTEM RESTORE DATABASE REPLICA`](/reference/statements/system#restore-database-replica) there, beginning with a server that has all tables:
 
    ```sql
    SYSTEM RESTORE REPLICA events;
    ```
 
    If no server has the table any more, run the statement in `attach_query` first, after you have checked it. If the statement says that the table is in use, find out by whom. Do not add `FORCE` to save time: it takes the table away from the servers that use it.
-7. When all tables are recovered on this server, run the same statements on the others, one server after the other. No data is copied.
-8. Compare the tables, see below, and decide about the unconfirmed inserts.
-9. Allow the deletion of objects again, after **all** tables were compared.
+9. When all tables are recovered on this server, run the same statements on the others, one server after the other. No data is copied. Then compare the tables, see below, and decide about the unconfirmed inserts.
+10. Allow the deletion of objects again, after **all** tables were compared.
 
-Directly after the recovery, `sum(rows)` of the active parts in `system.parts` has to be the number of rows in `system.shared_merge_tree_recoverable` from step 5. `count()` can be smaller, because it leaves out rows of a lightweight `DELETE`. That shows that the list of the parts is complete, but not that all objects are still there. `CHECK TABLE events` reads all of them, which takes as long as reading the whole table. Neither of them can tell you which of the last inserts are missing, so also compare the newest rows with their source.
+Directly after the recovery, `sum(rows)` of the active parts in `system.parts` has to be the number of rows in `system.shared_merge_tree_recoverable` from step 7. `count()` can be smaller, because it leaves out rows of a lightweight `DELETE`. That shows that the list of the parts is complete, but not that all objects are still there. `CHECK TABLE events` reads all of them, which takes as long as reading the whole table. Neither of them can tell you which of the last inserts are missing, so also compare the newest rows with their source.
 
 If `state` is `unknown`, `last_error` names the object that is missing or damaged. If the bucket keeps old versions of objects, bring the last one back. Without it the table cannot be recovered, but its other objects are still there, so do not delete anything.
 
@@ -440,7 +441,7 @@ These statements end with an error and change nothing.
 | `FETCH PARTITION` | The replicas share all parts. For another table, use `ATTACH PARTITION ... FROM` |
 | `CREATE TABLE ... CLONE AS` | `CREATE TABLE ... AS` and `ATTACH PARTITION ALL FROM` |
 | `MOVE PARTITION ALL TO TABLE`, `REPLACE PARTITION ALL FROM`, and several commands for partitions in one `ALTER` in a `Replicated` database | One statement for each partition |
-| `MOVE PARTITION ... TO TABLE` if one of the tables was created with [recovery](#recover-tables), and to turn the recovery of a table on or off | `ATTACH PARTITION ... FROM`, for a move also `DROP PARTITION` |
+| `MOVE PARTITION ... TO TABLE` if one of the tables was created with [recovery](#recover-tables), and to turn the recovery of a table on or off | `ATTACH PARTITION ... FROM`, for a move also `DROP PARTITION` in the source. Nothing may write into this partition of the source meanwhile, or these rows are dropped |
 | `ATTACH PARTITION ... FROM` a `Shared*` table into a table of another engine | `INSERT ... SELECT`, or `BACKUP` and `RESTORE` |
 | `ATTACH PART ... FROM` a directory | Attach the part to a `MergeTree` table, and use `ATTACH PARTITION ... FROM` |
 | `RENAME` if the path of the table contains the macro `{database}` or `{table}` | A path with `{uuid}` |

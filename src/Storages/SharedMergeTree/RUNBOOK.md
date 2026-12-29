@@ -161,6 +161,12 @@ Read this part once to the end before you begin. After step 2 nothing is urgent 
 
 ### Start again with an empty Keeper
 
+**Before you start anything,** three things have to be ready:
+
+- **Clients stay away until step 11 is done,** for example with a rule of the firewall. The tables take rows again as soon as step 8 is done. New rows make the comparison in step 10 useless, and in step 11 you could take the part of a client for one that you have attached.
+- **Queues must not begin to read.** `S3Queue`, `AzureQueue` and `Kafka` with `kafka_keeper_path` keep in Keeper what they have read already. With an empty Keeper they begin from the start when their table is loaded, and a materialized view writes all rows again. So deny the servers access to the source of these tables, for example `ListBucket` and `GetObject` for its prefix, until step 13. *This was not tried.*
+- **A user from the config of the server.** If your users are in Keeper (`replicated` in `user_directories`), they are gone, and you cannot log in with them.
+
 5. Start all nodes of Keeper with empty directories. Wait until **five minutes** have passed since the last server stopped, then start the servers. All tables are readonly and say "There is no table at ... in Keeper". That is right. A server that was not stopped cannot connect, because Keeper refuses clients that have seen newer transactions. Restart it.
 6. Look at what can be recovered, and keep the answer for step 10:
 
@@ -177,7 +183,7 @@ SELECT path, state, last_write_time, parts, rows, detached_parts, last_error, at
 
 ### Recover the tables
 
-Do steps 7 and 8 on **one server**, and only then step 9 on the others. **If there are `Replicated` databases, choose the server with the newest list of tables for the start.** Its list counts from then on, and the other servers are changed to fit it. With several shards, begin with one server in the same way, and then each shard recovers its own tables. Tried on 2026-12-29 with two servers, as two replicas and as two shards.
+Do steps 7 and 8 on **one server**, and only then step 9 on the others. **If there are `Replicated` databases, choose the server with the newest list of tables for the start.** Its list counts from then on, and the other servers are changed to fit it. Compare the servers with `SELECT count(), max(metadata_modification_time) FROM system.tables WHERE database = 'db'`, and if they differ, look at the names too. With several shards, begin with one server in the same way, and then each shard recovers its own tables. Tried on 2026-12-29 with two servers, as two replicas and as two shards.
 
 7. **For each `Replicated` database,** once on this server, before its tables. It has lost its nodes too, and without them `SYSTEM RESTORE REPLICA` is refused.
 
@@ -202,10 +208,15 @@ FROM system.replicas WHERE engine LIKE 'Shared%' AND is_readonly AND NOT endsWit
    - A server that was not restarted since the loss refuses until you restart it, or use `DETACH TABLE` and `ATTACH TABLE`.
    - A `Replicated` database creates the tables that this server did not know yet, and they join by themselves. For these, "is not readonly, so there is nothing to restore" is a good answer.
    - "Cannot create a table at ..., because the object storage still has the data" means that this table was not recovered on the first server yet. Do that. The database tries again every 5 seconds, and nothing is lost.
-   - **Look for a database `<database>_broken_replicated_tables` before you restart this server.** Tables that the first server did not know were moved there, under a new name such as `events_1_205`: newer ones, or some that were dropped in the meantime. They are readonly, and their data is still there. An empty database `<database>_broken_tables` beside it means nothing. If `{shard}` or `{replica}` in their path is not defined in the config of the server, but only by the `Replicated` database, define it there first. Otherwise these tables cannot be loaded after the restart, and queries on `system.replicas` fail. If you need such a table, bring it back like this (tried on 2026-12-29). If the path has no `{uuid}`, write another path into the `CREATE`. Compare the rows before the `DROP`:
+   - **Look for a database `<database>_broken_replicated_tables` before you restart this server.** Tables that the first server did not know were moved there, under a new name such as `events_1_205`: newer ones, or some that were dropped in the meantime. They are readonly, and their data is still there. An empty database `<database>_broken_tables` beside it means nothing. If `{shard}` or `{replica}` in their path is not defined in the config of the server, but only by the `Replicated` database, define it there first. Otherwise these tables cannot be loaded after the restart, and queries on `system.replicas` fail. If you need such a table, recover it first:
 
 ```sql
 SYSTEM RESTORE REPLICA db_broken_replicated_tables.events_1_205;
+```
+
+     **Then decide about its last inserts, as in step 11, while it is still in this database.** They are detached parts there, the copy below does not take them along, and the `DROP` at the end deletes them. Go on only when `system.detached_parts` has none of this table any more. Then bring it back like this (tried on 2026-12-29, without such parts). If the path has no `{uuid}`, write another path into the `CREATE`. Compare the rows before the `DROP`:
+
+```sql
 CREATE TABLE db.events AS db_broken_replicated_tables.events_1_205;
 ALTER TABLE db.events ATTACH PARTITION ALL FROM db_broken_replicated_tables.events_1_205;
 DROP TABLE db_broken_replicated_tables.events_1_205;
@@ -268,7 +279,7 @@ DROP TABLE only_here;
 
       Compare the number of rows, and only then drop the detached part.
 
-      **`DETACH PART` makes the table forget this insert,** in both cases above. A client that repeats it later doubles its rows. So if a client still has the data and will repeat it, let it do that first, and only then take the part out or replace it.
+      **`DETACH PART` makes the table forget this insert,** in both cases above. A client that repeats it later doubles its rows. So if a client still has the data and will repeat it, let only this client in and do that first, and only then take the part out or replace it.
       At the end, run `SYSTEM START MERGES db.table` on every server.
     - **`INSERT_WAS_DEDUPLICATED`** has two meanings, so read the message:
       - *It "knows all of its deduplication tokens":* the table has the rows already. Drop the part.
@@ -283,7 +294,7 @@ DROP TABLE only_here;
 ### Finish
 
 12. **Allow `DeleteObject` again,** or remove the setting of step 1, after **all** tables were compared.
-13. **Look at what else was in this Keeper:** `ReplicatedMergeTree` tables need their own `SYSTEM RESTORE REPLICA`. If your config keeps users, functions or named collections in Keeper, they are gone. Queues such as `S3Queue` have lost what they had already read, so look at them before they load it a second time.
+13. **Look at what else was in this Keeper:** `ReplicatedMergeTree` tables need their own `SYSTEM RESTORE REPLICA`. If your config keeps users, functions or named collections in Keeper, they are gone. Queues such as `S3Queue` have lost what they had already read. Decide what they may read now, for example create them again with `last_processed_path` or for a new prefix, and only then give them access to their source again.
 14. The objects that only the lost table needed stay in the bucket. This version cannot delete them.
 
 ### Only the nodes of some tables are gone
