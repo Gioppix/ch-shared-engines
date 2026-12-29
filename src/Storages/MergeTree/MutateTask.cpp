@@ -4982,6 +4982,13 @@ private:
 
     [[nodiscard]] bool isRowsMaxTTLExpired() const
     {
+        /// The bounds that the new part has from its source can be those of the TTL before an `ALTER`. If this job leaves out a later mutation,
+        /// that one can still change the values from which the bounds are calculated. In both cases the part stays, and the TTL is left to a merge.
+        if (ctx->data->keepsDerivedDataExact()
+            && (ctx->execute_ttl_type == ExecuteTTLType::NONE
+                || ctx->data->isTTLHeldBack(ctx->future_part->part_info, *ctx->metadata_snapshot)))
+            return false;
+
         const auto ttl = ctx->new_data_part->ttl_infos.table_ttl;
         return ttl.max && ttl.max <= ctx->time_of_mutation;
     }

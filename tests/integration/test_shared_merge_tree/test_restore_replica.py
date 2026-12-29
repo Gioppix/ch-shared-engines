@@ -1,8 +1,10 @@
 """Keeper loses everything, and `SYSTEM RESTORE REPLICA` brings the table back from the object storage."""
 
 import concurrent.futures
+import time
 
 import pytest
+from kazoo.exceptions import NoNodeError, NotEmptyError
 
 from helpers.cluster import ClickHouseCluster
 from helpers.network import PartitionManager
@@ -48,13 +50,23 @@ def lose_keeper():
         node.start_clickhouse()
 
 
+def delete_nodes(zk, path):
+    """The servers go on writing below it, also between the list of the children and the deletion of their parent."""
+    deadline = time.monotonic() + 120
+    while zk.exists(path):
+        try:
+            zk.delete(path, recursive=True)
+        except (NoNodeError, NotEmptyError):
+            assert time.monotonic() < deadline, f"{path} is still there"
+
+
 def lose_nodes():
     """The servers keep running, although the runbook says to stop them. An empty Keeper refuses their sessions, because they have seen newer
     transactions, so this one only loses its nodes."""
     zk = cluster.get_kazoo_client("zoo1")
     for name in zk.get_children("/"):
         if name not in ("keeper", "zookeeper"):
-            zk.delete(f"/{name}", recursive=True)
+            delete_nodes(zk, f"/{name}")
     zk.stop()
     zk.close()
     for node in (node1, node2):

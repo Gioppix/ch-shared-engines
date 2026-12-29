@@ -72,7 +72,7 @@ private:
     /// The result structure for the given source. The structure and the storage are built from the same metadata
     /// snapshot, so the access check in `StorageMergeTreeIndex::readImpl` resolves the requested names against the schema
     /// they were exposed from, even if the table is altered concurrently.
-    ColumnsDescription getColumns(const ResolvedSource & source) const;
+    ColumnsDescription getColumns(const ResolvedSource & source, const ContextPtr & context) const;
 
     StorageID source_table_id{StorageID::createEmpty()};
     bool with_marks = false;
@@ -187,10 +187,10 @@ TableFunctionMergeTreeIndex::ResolvedSource TableFunctionMergeTreeIndex::resolve
 
 ColumnsDescription TableFunctionMergeTreeIndex::getActualTableStructure(ContextPtr context, bool /*is_insert_query*/) const
 {
-    return getColumns(resolveSource(context));
+    return getColumns(resolveSource(context), context);
 }
 
-ColumnsDescription TableFunctionMergeTreeIndex::getColumns(const ResolvedSource & source) const
+ColumnsDescription TableFunctionMergeTreeIndex::getColumns(const ResolvedSource & source, const ContextPtr & context) const
 {
     const auto & source_table = source.table;
     const auto & metadata_snapshot = source.metadata;
@@ -219,7 +219,7 @@ ColumnsDescription TableFunctionMergeTreeIndex::getColumns(const ResolvedSource 
             DataTypes{element_type, element_type},
             Names{"offset_in_compressed_file", "offset_in_decompressed_block"});
 
-        auto data_parts = merge_tree->getDataPartsVectorForInternalUsage();
+        auto data_parts = merge_tree->getDataPartsVectorForIntrospection({MergeTreeData::DataPartKind::Regular}, context);
         auto columns_list = Nested::convertToSubcolumns(metadata_snapshot->getColumns().getAllPhysical());
         const auto & storage_settings = merge_tree->getSettings();
 
@@ -246,11 +246,11 @@ StoragePtr TableFunctionMergeTreeIndex::executeImpl(
     bool /*is_insert_query*/) const
 {
     auto source = resolveSource(context);
-    auto columns = getColumns(source);
+    auto columns = getColumns(source, context);
 
     StorageID storage_id(getDatabaseName(), table_name);
     auto res = std::make_shared<StorageMergeTreeIndex>(
-        std::move(storage_id), std::move(source.table), std::move(source.metadata), std::move(columns), with_marks, with_minmax);
+        std::move(storage_id), std::move(source.table), std::move(source.metadata), std::move(columns), with_marks, with_minmax, context);
 
     res->startup();
     return res;

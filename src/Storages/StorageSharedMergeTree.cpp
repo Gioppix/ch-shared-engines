@@ -245,6 +245,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     mutations_task->deactivate();
     cleaner = std::make_unique<SharedMergeTreeCleaner>(*this, table_id_, getContext());
     recovery = std::make_unique<SharedMergeTreeRecovery>(*this, table_id_, getContext());
+    new_parts_loader = std::make_unique<SharedMergeTreeNewPartsLoader>(*this, overlay_disk, log.load());
     updater = std::make_unique<SharedMergeTreePartsUpdater>(*this, table_id_, getContext());
     session = std::make_unique<SharedMergeTreeSession>(
         getContext(), table_id_, getIdentity(zookeeper_info, table_id_, getContext()),
@@ -643,6 +644,8 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
     /// Everything here can be repeated, because a late `startup` can overtake the first call.
     if (session)
         session->stop();
+    if (new_parts_loader)
+        new_parts_loader->stop();
     if (updater)
         updater->stop();
     /// Leaving the table closes the epoch too, and while it is open, nobody can take the name in between.
@@ -1332,7 +1335,8 @@ void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, con
     part.renameTo(directory_name, /*remove_new_dir_if_exists=*/ false);
 }
 
-MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRecord & record, const std::optional<String> & small_files)
+MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(
+    const PartRecord & record, const std::optional<String> & small_files, bool load_archive)
 {
     Stopwatch watch;
     ProfileEvents::Counters counters;
@@ -1365,6 +1369,12 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         {
             throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while the part {} is opened", record.name);
         });
+
+        if (load_archive)
+        {
+            const auto path = directory / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
+            new_parts_loader->load(path, overlay_disk->getFileSize(path));
+        }
 
         const auto volume = std::make_shared<SingleDiskVolume>("volume_" + record.name, overlay_disk, 0);
         auto builder = [&]
@@ -1609,25 +1619,51 @@ void StorageSharedMergeTree::forgetPart(MutableDataPartPtr part)
 bool StorageSharedMergeTree::removeUnusedParts()
 {
     if (const auto unused_parts = grabOldParts(/*force=*/ true); !unused_parts.empty())
+    {
         clearPartsFromFilesystemAndRollbackIfError(unused_parts, "unused");
+        for (const auto & part : unused_parts)
+            new_parts_loader->onForgotten(part->getDataPartStorage().getPartDirectory());
+    }
 
     auto lock = readLockParts();
     return !getDataPartsStateRange(DataPartState::Outdated).empty();
 }
 
-std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr, SharedMergeTreeMutationsPtr>
-StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) const
+static std::function<void()> getCheckOfTimeLimit(const ContextPtr & local_context)
 {
-    auto check_cancelled = [query_status = local_context->getProcessListElementSafe()]
+    return [query_status = local_context->getProcessListElementSafe()]
     {
         if (query_status)
             query_status->checkTimeLimit(OverflowMode::THROW);
     };
+}
 
+void StorageSharedMergeTree::waitForStateOfQuery(const ContextPtr & local_context, const CheckCancelled & check_cancelled) const
+{
     const bool is_sequential = local_context->getSettingsRef()[Setting::select_sequential_consistency];
     /// With the reason, if there is no state to read or if only the newest one is allowed.
     const auto joined = is_sequential || !updater->isReadable() ? session->getJoined() : nullptr;
     updater->waitForQuery(is_sequential, joined, check_cancelled);
+}
+
+MergeTreeData::DataPartsVector StorageSharedMergeTree::getDataPartsVectorForIntrospection(DataPartsKinds kinds, ContextPtr local_context) const
+{
+    const auto check_cancelled = getCheckOfTimeLimit(local_context);
+    waitForStateOfQuery(local_context, check_cancelled);
+    auto parts = updater->getOpenedParts(check_cancelled);
+    updater->checkReadable();
+    std::erase_if(parts, [&](const auto & part) { return !std::ranges::contains(kinds, part->info.getKind()); });
+    return parts;
+}
+
+std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr, SharedMergeTreeMutationsPtr>
+StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) const
+{
+    const auto check_cancelled = getCheckOfTimeLimit(local_context);
+    /// A mutation in the background takes its parts here too, also on a server that nobody queries.
+    if (local_context->getProcessListElementSafe())
+        new_parts_loader->onQuery();
+    waitForStateOfQuery(local_context, check_cancelled);
 
     /// After the wait, so that no mutation that the client knows is missing, and before the parts: a mutation that is added later is newer
     /// than this query, but one that is removed later can be needed for the parts.

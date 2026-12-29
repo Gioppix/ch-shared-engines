@@ -96,7 +96,7 @@ This comparison applies only while the state is `on` or `stopping`. While it is 
 
 So the old and the new history can never stand next to each other, and the difference is noticed even if no process remembers anything, as far as the lost entries had reached a delta. Entries that were trimmed are never needed for this.
 
-**`T/replaced`: the whole table stops, not only one replica.** The replica that finds `closed` creates this node, which is never removed. The multi checks `table-<incarnation>` and that `T/recovery` still has the generation that was closed. So a delayed one cannot stop a new table at the same path, or a later generation. While recovery is on, **every commit checks that `T/replaced` does not exist**, except `DROP TABLE` and a join. A server that starts later still has to show the rows, so its replica joins, closes its own earlier epoch, and is readonly from the beginning. That is one more check in the multi and no request. All replicas watch it and become readonly.
+**`T/replaced`: the whole table stops, not only one replica.** The replica that finds `closed` creates this node, which is never removed. The multi checks `table-<incarnation>` and that `T/recovery` still has the generation that was closed. So a delayed one cannot stop a new table at the same path, or a later generation. While recovery is on, **every commit checks that `T/replaced` does not exist**, except `DROP TABLE` and a join. A server that starts later still has to show the rows, so its replica joins, closes its own earlier epoch, and is readonly from the beginning. That is one more check in the multi and no request. All replicas watch it from the moment they have joined or have a new session, and become readonly.
 
 **What is guaranteed, and what is not:**
 

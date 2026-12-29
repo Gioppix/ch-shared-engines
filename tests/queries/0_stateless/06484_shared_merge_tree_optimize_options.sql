@@ -30,6 +30,8 @@ OPTIMIZE TABLE final1 PARTITION 77 FINAL; -- { serverError CANNOT_ASSIGN_OPTIMIZ
 SELECT '-- without a partition the selector chooses one that has something to merge';
 INSERT INTO final1 SELECT 2, number FROM numbers(60, 20);
 OPTIMIZE TABLE final2;
+-- `system.parts` has the part of another replica only when it is open. A query that reads the data waits for that.
+SELECT * FROM final2 FORMAT Null;
 SELECT partition, count() FROM system.parts WHERE database = currentDatabase() AND table = 'final2' AND active GROUP BY partition ORDER BY partition;
 
 SELECT '-- DEDUPLICATE';

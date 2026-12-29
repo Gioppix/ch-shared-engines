@@ -1,0 +1,19 @@
+1	one
+-- the second part is not open: they wait until their time limit
+mergeTreeAnalyzeIndexes(r2): (TIMEOUT_EXCEEDED)
+mergeTreeAnalyzeIndexes(r2, 1, ['all_0_0_0','all_1_1_0']): (TIMEOUT_EXCEEDED)
+mergeTreeIndex(r2, with_marks = true): (TIMEOUT_EXCEEDED)
+mergeTreeTextIndex(r2, words): (TIMEOUT_EXCEEDED)
+mergeTreeCodecBlockCounts(r2): (TIMEOUT_EXCEEDED)
+-- it cannot be opened
+mergeTreeAnalyzeIndexes(r2): (FAULT_INJECTED)
+mergeTreeAnalyzeIndexes(r2, 1, ['all_0_0_0','all_1_1_0']): (FAULT_INJECTED)
+mergeTreeIndex(r2, with_marks = true): (FAULT_INJECTED)
+mergeTreeTextIndex(r2, words): (FAULT_INJECTED)
+mergeTreeCodecBlockCounts(r2): (FAULT_INJECTED)
+-- it is open
+mergeTreeAnalyzeIndexes(r2): 2
+mergeTreeAnalyzeIndexes(r2, 1, ['all_0_0_0','all_1_1_0']): 2
+mergeTreeIndex(r2, with_marks = true): 2
+mergeTreeTextIndex(r2, words): 2
+mergeTreeCodecBlockCounts(r2): 2

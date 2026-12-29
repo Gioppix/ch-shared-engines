@@ -13,6 +13,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeHints.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeNewPartsLoader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsCollector.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
@@ -132,6 +133,8 @@ public:
 
     /// Waits for the inserts that were acknowledged on this replica and for the parts that are not open yet.
     std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr, SharedMergeTreeMutationsPtr> getPartsForStorageSnapshot(ContextPtr local_context) const override;
+    /// Waits for the same.
+    DataPartsVector getDataPartsVectorForIntrospection(DataPartsKinds kinds, ContextPtr local_context) const override;
 
     bool supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
     std::optional<UInt64> totalRows(ContextPtr query_context) const override;
@@ -300,6 +303,9 @@ private:
     void alterLocally(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder);
     void alterSchema(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard);
     /// Throws if an unfinished mutation, as this replica knows them, needs something that the `ALTER` changes.
+    /// Until this replica has the state that the query needs. The parts need not be open after that.
+    void waitForStateOfQuery(const ContextPtr & local_context, const CheckCancelled & check_cancelled) const;
+
     using CheckMutations = std::function<void()>;
     /// Commits the entry and returns its number.
     Int64 commitAlter(
@@ -419,7 +425,9 @@ private:
     /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
     /// object storage. For a part with full storage they are its manifest. Each projection of a packed part needs a request of its own.
     /// The caller has compared the small files with the hash in the record.
-    MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files);
+    /// With `load_archive`, the whole archive is loaded into the filesystem cache before that, see `SharedMergeTreeNewPartsLoader`.
+    MutableDataPartPtr openPart(
+        const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files, bool load_archive = false);
     /// Reads the beginning of a mounted file and compares it with its hash. The files that it has are not compressed and have no
     /// checksums of their own, so nothing may parse them before that.
     PackedFilesHeadPtr readMetadata(const SharedMergeTree::PartRecord & record, const std::string & path, size_t size, const String & hash) const;
@@ -706,6 +714,8 @@ private:
     /// Declared first: the updater tells it about new deduplication tokens.
     std::unique_ptr<SharedMergeTreeCleaner> cleaner;
     std::unique_ptr<SharedMergeTreeRecovery> recovery;
+    /// The updater gives it the new parts.
+    std::unique_ptr<SharedMergeTreeNewPartsLoader> new_parts_loader;
     std::unique_ptr<SharedMergeTreePartsUpdater> updater;
     /// Declared last: its task calls the updater and `checkTable`.
     std::unique_ptr<SharedMergeTreeSession> session;
