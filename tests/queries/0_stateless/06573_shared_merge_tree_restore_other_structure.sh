@@ -93,7 +93,17 @@ sql "DROP TABLE dropped_1 SYNC"
 sql "SYSTEM RESTORE REPLICA dropped_2" | grep -o -m1 "was dropped, so there is nothing to restore"
 sql "DROP TABLE dropped_2 SYNC"
 
+echo "-- the insert after the lost ALTER waits until somebody has repeated the ALTER"
+name=$(sql "SELECT name FROM system.detached_parts WHERE database = currentDatabase() AND table = 'first' AND partition_id = '4'")
+sql "ALTER TABLE first ATTACH PART '$name'" | grep -o -m1 "because an ALTER was lost"
+# Then the server reads all records again.
+sql "DETACH TABLE first"
+sql "ATTACH TABLE first"
+sql "SYSTEM SYNC REPLICA first"
+sql "ALTER TABLE first ATTACH PART '$name'" | grep -o -m1 "because an ALTER was lost"
+
 sql "INSERT INTO second VALUES (3, 3)"
 sql "ALTER TABLE third ADD COLUMN late UInt8 DEFAULT 1"
 sql "SYSTEM SYNC REPLICA first"
-sql "SELECT * FROM first"
+sql "ALTER TABLE first ATTACH PART '$name'"
+sql "SELECT * FROM first ORDER BY k"
