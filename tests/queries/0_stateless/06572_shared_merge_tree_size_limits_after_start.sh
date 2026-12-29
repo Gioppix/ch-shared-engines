@@ -27,6 +27,8 @@ trap 'sql "SYSTEM DISABLE FAILPOINT smt_join_throw_before_request"' EXIT
 
 sql "CREATE TABLE t (n UInt64) ENGINE = SharedMergeTree('$path/t', '1') ORDER BY n SETTINGS storage_policy = 's3_cache'"
 sql "INSERT INTO t SELECT number FROM numbers(1000)"
+# This replica stays, because the merge gate compares the table with the object storage after the test.
+sql "CREATE TABLE kept (n UInt64) ENGINE = SharedMergeTree('$path/t', '2') ORDER BY n SETTINGS storage_policy = 's3_cache'"
 
 echo "-- directly after a restart"
 error "SYSTEM RESTART REPLICA t; DROP TABLE t SYNC SETTINGS max_table_size_to_drop = 1"
@@ -47,6 +49,7 @@ error "TRUNCATE TABLE t"
 sql "DROP TABLE t SYNC SETTINGS max_table_size_to_drop = 0"
 sql "EXISTS TABLE t"
 sql "SYSTEM DISABLE FAILPOINT smt_join_throw_before_request"
+sql "SELECT count() FROM kept"
 
 echo "-- the name of the replica was removed, so there is only the local table"
 sql "CREATE TABLE t (n UInt64) ENGINE = SharedMergeTree('$path/u', '1') ORDER BY n SETTINGS storage_policy = 's3_cache'"
