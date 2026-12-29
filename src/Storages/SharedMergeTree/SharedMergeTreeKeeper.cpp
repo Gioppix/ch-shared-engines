@@ -2140,7 +2140,7 @@ void SharedMergeTreeKeeper::enableLightweightUpdates(zkutil::ZooKeeper & keeper,
         Strings paths;
         for (const auto & epoch : epochs)
             paths.push_back(epochPath(epoch));
-        const auto records = keeper.tryGet(paths);
+        auto records = keeper.tryGet(paths);
         for (size_t i = 0; i < paths.size(); ++i)
         {
             /// Closed since.

@@ -8,6 +8,9 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Common/ProfileEvents.h>
+#include <Common/ZooKeeper/ZooKeeper.h>
+
+#include <list>
 
 
 namespace DB

@@ -16,6 +16,7 @@
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/IKeeper.h>
 #include <Common/ZooKeeper/KeeperException.h>
+#include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
 
@@ -236,7 +237,7 @@ std::optional<Int64> SharedMergeTreeSinkPatch::commit()
     for (auto & new_part : committed_parts)
     {
         auto counters = std::make_shared<ProfileEvents::Counters::Snapshot>(new_part.counters.getPartiallyAtomicSnapshot());
-        PartLog::addNewPart(storage.getContext(), PartLog::PartLogEntry(new_part.part, new_part.elapsed_ns, counters));
+        PartLog::addNewPart(storage.getContext(), PartLog::PartLogEntry(new_part.part, new_part.elapsed_ns, counters), /*deduplication_block_ids=*/ {});
     }
     return sequence;
 }
