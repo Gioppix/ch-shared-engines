@@ -1149,7 +1149,12 @@ TEST_F(SharedMergeTreeCleaningTest, FeatureStopsSweep)
     const auto format = zk->get("/t/format");
     zk->set("/t/format", format + "feature: recovery draft\n");
     EXPECT_NE(errorOf([&] { find_orphans(); }), 0);
-    EXPECT_TRUE(table.readSweepTimes(*zk, first.joined).has_features);
+    EXPECT_TRUE(table.readSweepTimes(*zk, first.joined).has_recovery);
+
+    /// The records of patch parts are where all the others are.
+    zk->set("/t/format", format + "feature: lightweight updates\n");
+    EXPECT_EQ(find_orphans().size(), 1);
+    EXPECT_FALSE(table.readSweepTimes(*zk, first.joined).has_recovery);
 
     /// A newer server can keep objects for reasons that this one does not know.
     zk->set("/t/format", format + "feature: future\n");

@@ -293,9 +293,10 @@ SharedMergeTreeKeeper::Orphans SharedMergeTreeKeeper::findOrphans(
     }
     if (dynamic_cast<const Coordination::GetResponse &>(*responses[0]).stat.czxid != joined.marker_czxid)
         throwDropped(tablePath());
-    /// With a feature, for example the recovery, other places can name an object, too.
-    if (!parseRecord<Format>(dynamic_cast<const Coordination::GetResponse &>(*responses[4]).data).features.empty())
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot say which objects of the table {} belong to nobody, because it has features", tablePath());
+    /// With the recovery, other places can name an object, too.
+    if (parseRecord<Format>(dynamic_cast<const Coordination::GetResponse &>(*responses[4]).data).has(Format::recovery))
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "Cannot say which objects of the table {} belong to nobody, because it can be recovered", tablePath());
     const auto open = toSet(dynamic_cast<const Coordination::ListResponse &>(*responses[1]).names);
     auto closed = toSet(dynamic_cast<const Coordination::ListResponse &>(*responses[2]).names);
     for (const auto & epoch : parseRecord<ClosedEpochs>(dynamic_cast<const Coordination::GetResponse &>(*responses[3]).data).epochs)
@@ -988,7 +989,7 @@ SharedMergeTreeKeeper::SweepTimes SharedMergeTreeKeeper::readSweepTimes(zkutil::
         result.has_error = last.sweep_error.has_value();
     }
     checkRead(reads[2], paths[2]);
-    result.has_features = !parseRecord<Format>(reads[2].data).features.empty();
+    result.has_recovery = parseRecord<Format>(reads[2].data).has(Format::recovery);
     /// Without entries that wait for cleaning, a replica writes its position only after a discard. An entry or an epoch can be gone
     /// since the lists were read. Then there is another one that is newer.
     for (size_t i = first_position - 1; i < paths.size(); ++i)

@@ -490,7 +490,7 @@ public:
         /// When somebody has written to the table or discarded something for the last time. Both by the clock of Keeper, in seconds.
         Int64 last_change = 0;
         /// Then `findOrphans` refuses the table.
-        bool has_features = false;
+        bool has_recovery = false;
     };
     SweepTimes readSweepTimes(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
@@ -1038,6 +1038,11 @@ public:
 
         BlockNumbers numbers;
     };
+
+    /// Adds the feature `Format::lightweight_updates` if the table does not have it, and creates the nodes for the locks of updates.
+    /// Throws `SUPPORT_IS_DISABLED` as long as a replica of an older version is in the table: it would take a patch part for an ordinary
+    /// one. After that, no such replica can join any more.
+    void enableLightweightUpdates(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
     /// Takes a block number in each of `partitions`, which exist. From now on no job goes past these numbers.
     std::unique_ptr<Update> allocateUpdate(

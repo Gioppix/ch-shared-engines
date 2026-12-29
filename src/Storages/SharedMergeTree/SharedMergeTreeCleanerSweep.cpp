@@ -214,7 +214,7 @@ std::shared_ptr<SharedMergeTreeCleaner::Sweep> SharedMergeTreeCleaner::beginSwee
         (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_orphaned_objects_lifetime].totalSeconds(), max_lifetime_seconds);
     const auto times = joined->table->readSweepTimes(*joined->keeper, joined->epoch);
     /// Then the records that this server knows are not all that can need an object.
-    if (times.has_features)
+    if (times.has_recovery)
     {
         is_sweep_requested_now = false;
         delaySweep(period);

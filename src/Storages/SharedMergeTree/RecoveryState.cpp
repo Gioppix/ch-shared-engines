@@ -253,7 +253,6 @@ StateFold::StateFold(TableState state_, UInt64 token_window)
 
     for (auto & part : state.parts)
     {
-        checkCanApplyPart(part.name);
         parts.emplace(std::move(part.name), Location{std::move(part.uid), part.segment});
     }
     for (auto & part : state.detached)
@@ -286,7 +285,6 @@ void StateFold::apply(Int64 number, const LogEntry & entry)
     require(number == state.position + 1, "log number");
     /// `recovered` does not list the parts with which its table begins. Whoever began with it would come to an empty table.
     require((number == 0) == (entry.type == "create") && entry.type != "recovered", "log type");
-    checkCanApply(entry);
 
     applyEpochs(entry);
     applyParts(entry);

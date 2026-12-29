@@ -2123,6 +2123,56 @@ std::optional<std::map<String, Int64>> SharedMergeTreeKeeper::allocateNumbers(
     return numbers;
 }
 
+void SharedMergeTreeKeeper::enableLightweightUpdates(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
+{
+    const auto format_path = tablePath() + "/format";
+    const auto epochs_path = tablePath() + "/epochs";
+    while (true)
+    {
+        Coordination::Stat format_stat;
+        auto format = parseRecord<Format>(keeper.get(format_path, &format_stat));
+        if (format.has(Format::lightweight_updates))
+            return;
+
+        /// A join raises the version of this node. So if the multi finds the same version, every epoch that is open then is in the list.
+        Coordination::Stat epochs_stat;
+        const auto epochs = keeper.getChildren(epochs_path, &epochs_stat);
+        Strings paths;
+        for (const auto & epoch : epochs)
+            paths.push_back(epochPath(epoch));
+        const auto records = keeper.tryGet(paths);
+        for (size_t i = 0; i < paths.size(); ++i)
+        {
+            /// Closed since.
+            if (records[i].error == Error::ZNONODE)
+                continue;
+            if (records[i].error != Error::ZOK)
+                throw Coordination::Exception::fromPath(records[i].error, paths[i]);
+            const auto record = parseRecord<Epoch>(records[i].data);
+            if (!std::ranges::contains(record.supported_features, Format::lightweight_updates))
+                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                    "The table at {} cannot have lightweight updates yet, because the replica {} on the host {} has an older version. "
+                    "Update that server first. If it is gone for good, use SYSTEM DROP REPLICA", tablePath(), record.replica, record.host);
+        }
+
+        format.features.emplace_back(Format::lightweight_updates);
+        const auto locks_path = tablePath() + "/lightweight_updates";
+        const Requests ops{
+            checkEpoch(joined),
+            makeCheckRequest(epochs_path, epochs_stat.version),
+            makeSetRequest(format_path, serializeRecord(format), format_stat.version),
+            makeCreateRequest(locks_path, "", zkutil::CreateMode::Persistent),
+            makeCreateRequest(locks_path + "/in_progress", "", zkutil::CreateMode::Persistent)};
+        Responses responses;
+        const auto code = tryWrite(keeper, ops, responses);
+        /// Somebody has joined, or has added the feature.
+        if (code == Error::ZBADVERSION)
+            continue;
+        zkutil::KeeperMultiException::check(code, ops, responses);
+        return;
+    }
+}
+
 std::unique_ptr<SharedMergeTreeKeeper::Update> SharedMergeTreeKeeper::allocateUpdate(
     std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const Strings & partitions,
     const AttemptID & fence) const

@@ -1721,6 +1721,51 @@ TEST_F(SharedMergeTreeKeeperTest, DowngradeCanTakeOverNewerServer)
     EXPECT_EQ(parseRecord<Epoch>(zk->get(table.epochPath(next.epoch))).supported_layout, 1);
 }
 
+TEST_F(SharedMergeTreeKeeperTest, EnableLightweightUpdates)
+{
+    auto has_feature = [&] { return parseRecord<Format>(zk->get("/t/format")).has(Format::lightweight_updates); };
+    auto expect_refused = [&]
+    {
+        try
+        {
+            table.enableLightweightUpdates(*zk, joined);
+            ADD_FAILURE() << "A replica of an older version is in the table";
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), ErrorCodes::SUPPORT_IS_DISABLED) << e.message();
+        }
+        EXPECT_FALSE(has_feature());
+        EXPECT_FALSE(zk->exists("/t/lightweight_updates"));
+    };
+    /// The own epoch of the fixture names no feature.
+    expect_refused();
+    auto newer = record;
+    newer.supported_features = {String(Format::recovery), String(Format::lightweight_updates)};
+    zk->set(table.epochPath(owner.epoch), serializeRecord(newer));
+
+    /// A replica of an older version joins after the epochs were read.
+    auto other = owner;
+    other.epoch = table.newEpoch(*zk);
+    other.table_uuid = String(32, 'f');
+    auto older = record;
+    older.replica = "r2";
+    SharedMergeTreeKeeper::JoinedEpoch other_joined{};
+    keeper->before_write = [&] { other_joined = table.join(*zk, other, older, JoinMode::Create); };
+    expect_refused();
+    ASSERT_FALSE(other_joined.epoch.empty());
+
+    /// As soon as it has the newer version too, nothing is in the way. The second call finds the feature.
+    older.supported_features = newer.supported_features;
+    zk->set(table.epochPath(other.epoch), serializeRecord(older));
+    table.enableLightweightUpdates(*zk, joined);
+    EXPECT_TRUE(has_feature());
+    EXPECT_TRUE(zk->exists("/t/lightweight_updates/in_progress"));
+    const auto version = parseRecord<Format>(zk->get("/t/format")).features.size();
+    table.enableLightweightUpdates(*zk, joined);
+    EXPECT_EQ(parseRecord<Format>(zk->get("/t/format")).features.size(), version);
+}
+
 TEST_F(SharedMergeTreeKeeperTest, InactivityIsSpecificToAnEpoch)
 {
     const auto before = observe();
