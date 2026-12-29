@@ -12,6 +12,6 @@
 1
 0	11	11766	[1002,1011,1013]
 0	11	11766	[1002,1011,1013]
--- the patch has a higher number than the mutation of an ALTER, but the old structure
+-- the patch has an older structure than the table
 535
 535

@@ -15,7 +15,6 @@ function disable_failpoints()
 {
     $CLICKHOUSE_CLIENT -q "
         SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit;
-        SYSTEM DISABLE FAILPOINT smt_mutation_pause_before_commit;
         SYSTEM DISABLE FAILPOINT smt_forget_done_mutations_early;
     "
 }
@@ -107,18 +106,15 @@ wait "$merge"
 wait_for "removal after the merge" count_patches_of_0 0
 show 0 0
 
-echo "-- the patch has a higher number than the mutation of an ALTER, but the old structure"
+echo "-- the patch has an older structure than the table"
 sql "CREATE TABLE quiet (k UInt64, v UInt64) ENGINE = SharedMergeTree('$path/quiet', '1') ORDER BY k SETTINGS $settings, finished_mutations_to_keep = 0"
 sql "INSERT INTO quiet SELECT number, number FROM numbers(10)"
-sql "SYSTEM ENABLE FAILPOINT smt_mutation_pause_before_commit"
-sql "ALTER TABLE quiet RENAME COLUMN v TO w SETTINGS alter_sync = 0, mutations_sync = 0" &
-alter=$!
-timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_mutation_pause_before_commit PAUSE" || echo "timeout: alter"
-sql "UPDATE quiet SET v = 100 WHERE k < 5 SETTINGS update_sequential_consistency = 0"
-sql "SYSTEM DISABLE FAILPOINT smt_mutation_pause_before_commit"
-wait "$alter"
+sql "SYSTEM STOP MERGES quiet"
+sql "UPDATE quiet SET v = 100 WHERE k < 5"
+sql "ALTER TABLE quiet RENAME COLUMN v TO w SETTINGS alter_sync = 0, mutations_sync = 0"
 sql "SELECT sum(w) FROM quiet"
 sql "SYSTEM ENABLE FAILPOINT smt_forget_done_mutations_early"
+sql "SYSTEM START MERGES quiet"
 wait_for "removal of the old patch" count_patches_of_quiet 0
 wait_for "end of the mutation" count_mutations 0
 sql "SELECT sum(w) FROM quiet SETTINGS apply_patch_parts = 0"

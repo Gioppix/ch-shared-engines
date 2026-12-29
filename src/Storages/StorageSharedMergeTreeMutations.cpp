@@ -115,26 +115,6 @@ std::optional<String> findPatchBefore(const SharedMergeTreePartsUpdater::Snapsho
     return {};
 }
 
-/// For each partition the version of the newest patch part from before an `ALTER` with a mutation. Its number can be below the one of the `UPDATE`,
-/// and then this mutation does not apply the patch. As long as the patch is there, the mutation cannot be forgotten.
-MapWithMemoryTracking<String, Int64> getVersionsOfOldPatches(const SharedMergeTreePartsUpdater::Snapshot & snapshot)
-{
-    MapWithMemoryTracking<String, Int64> result;
-    for (const auto & patch : snapshot.patches)
-        if (patch.record->metadata_version < snapshot.mutations->getAltered())
-        {
-            auto & version = result[patch.info.getOriginalPartitionId()];
-            version = std::max(version, patch.info.getDataVersion());
-        }
-    return result;
-}
-
-bool needsOldPatch(const MapWithMemoryTracking<String, Int64> & versions, const MergeTreePartInfo & part)
-{
-    const auto it = versions.find(part.getPartitionId());
-    return it != versions.end() && part.getDataVersion() < it->second;
-}
-
 /// Whether nothing is lost if parts that the mutation of an `ALTER` has not reached stay as they are. A new kind of command has to be
 /// thought about before it is added here. For example, a part finds the files of an index by its name, so after `DROP INDEX` they could be
 /// taken for those of a new index.
@@ -690,15 +670,13 @@ Strings StorageSharedMergeTree::getPartitionsWithMutations(UInt64 max_bytes)
 
     const auto now = SharedMergeTreeMergeHints::getTime();
     const auto snapshot = updater->getSnapshot();
-    const auto old_patches = getVersionsOfOldPatches(snapshot);
     NameSet partitions;
     for (const auto & part : snapshot.parts)
     {
         const auto partition_id = part.info.getPartitionId();
         if (part.part && !partitions.contains(partition_id) && part.record->bytes <= max_bytes
             && (snapshot.mutations->getNextMutationVersion(partition_id, part.info.getDataVersion())
-                || snapshot.mutations->findMissedAlter(part.info, part.record->metadata_version)
-                || needsOldPatch(old_patches, part.info))
+                || snapshot.mutations->findMissedAlter(part.info, part.record->metadata_version))
             && !merge_hints.isPostponed(part.record->name, now)
             && !merge_hints.isPartitionPostponed(partition_id, now, SharedMergeTreeMergeHints::Work::Mutation))
             partitions.insert(partition_id);
@@ -716,31 +694,19 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
     {
         return part.part && part.record->bytes <= max_bytes && snapshot.mutations->findMissedAlter(part.info, part.record->metadata_version);
     };
-    auto needs_old_patch = [&](const auto & old_patches, const SharedMergeTreePartsUpdater::PartState & part)
-    {
-        return part.part && part.record->bytes <= max_bytes && needsOldPatch(old_patches, part.info);
-    };
-    {
-        const auto known = updater->getSnapshot({partition_id});
-        const auto old_patches = getVersionsOfOldPatches(known);
-        if (std::ranges::none_of(known.parts, [&](const auto & part) { return has_missed_alter(known, part) || needs_old_patch(old_patches, part); }))
-            return {};
-    }
+    const auto known = updater->getSnapshot({partition_id});
+    if (std::ranges::none_of(known.parts, [&](const auto & part) { return has_missed_alter(known, part); }))
+        return {};
 
     auto selected = selectMerge(joined, partition_id, [&](const MergeCandidates & candidates) -> std::expected<MergeSelectorChoices, SelectMergeFailure>
     {
         const auto now = SharedMergeTreeMergeHints::getTime();
-        const auto old_patches = getVersionsOfOldPatches(*candidates.snapshot);
         for (const auto & part : candidates.snapshot->parts)
         {
-            const bool is_missed = has_missed_alter(*candidates.snapshot, part);
-            if ((!is_missed && !needs_old_patch(old_patches, part)) || merge_hints.isPostponed(part.record->name, now)
+            if (!has_missed_alter(*candidates.snapshot, part) || merge_hints.isPostponed(part.record->name, now)
                 || !candidates.predicate->canUsePartInMerges(part.record->name, part.info))
                 continue;
             auto ranges = constructPartsRanges({{part.part}}, candidates.metadata_snapshot, getStoragePolicy(), time(nullptr));
-            /// Not while an older update is open. The part would only be rewritten, again and again.
-            if (!is_missed && candidates.predicate->getPatchesToApplyOnMerge(ranges.at(0)).empty())
-                continue;
             return MergeSelectorChoices{MergeSelectorChoice{.range = std::move(ranges.at(0)), .range_patches = {}, .merge_type = MergeType::Regular}};
         }
         return std::unexpected(SelectMergeFailure{
@@ -748,7 +714,7 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
     }, check_cancelled, /*in_schedule_pool=*/ true);
     if (!selected)
         return {};
-    LOG_DEBUG(log, "The part {}, or a patch part for it, has the structure from before an ALTER, so it is merged alone", selected->job.inputs.front());
+    LOG_DEBUG(log, "The part {} was inserted with the structure from before an ALTER, so it is merged alone", selected->job.inputs.front());
     return std::move(*selected);
 }
 

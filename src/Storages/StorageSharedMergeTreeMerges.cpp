@@ -286,15 +286,11 @@ std::expected<MergeTreeData::DataPartsVector, PreformattedMessage> StorageShared
     const Int64 lowest = std::ranges::min(range | std::views::transform(get_version));
     Int64 version = std::ranges::max(range | std::views::transform(get_version));
 
-    /// Without them, the mutation of the `ALTER` could never be forgotten.
-    const bool has_old_patches = std::ranges::any_of(
-        patches, [&](const auto & patch) { return patch.record->metadata_version < candidates.snapshot->mutations->getAltered(); });
-    const bool applies_newer_patches = has_old_patches || (*getSettings())[MergeTreeSetting::apply_patches_on_merge];
     UnorderedSetWithMemoryTracking<String> chosen;
     for (const auto & patch : candidates.predicate->getPatchesToApplyOnMerge(range))
     {
         /// The result has at least the version of its newest source, so the older sources need all patches up to it in any case.
-        if (get_version(patch) > version && !applies_newer_patches)
+        if (get_version(patch) > version && !(*getSettings())[MergeTreeSetting::apply_patches_on_merge])
             continue;
         chosen.insert(patch.name);
     }
