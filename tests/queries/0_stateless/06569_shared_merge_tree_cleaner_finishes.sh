@@ -47,6 +47,7 @@ function create()
 }
 
 function count_retired() { sql "SELECT count() FROM system.zookeeper WHERE path = '$path/retired'"; }
+function count_entries() { sql "SELECT count() FROM system.zookeeper WHERE path = '$path/log'"; }
 function get_epoch() { sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/members' AND name = '1'"; }
 # 0 if there was none yet.
 function get_round() { sql "SELECT max(mzxid) FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"; }
@@ -69,12 +70,13 @@ function release()
     sql "INSERT INTO $1_1 SELECT 1, number FROM numbers(10)"
     sql "ALTER TABLE $1_1 DETACH PARTITION 1"
     sql "ALTER TABLE $1_1 ATTACH PARTITION 1"
-    # The replica has to write first that it has passed the entry.
+    # Everything older has to go first. Otherwise the round below stops before it removes the dropped part, and what waits leads to a new one.
     for _ in {1..30}; do
-        [[ $(count_retired) == 1 ]] && break
+        [[ $(count_retired) == 1 && $(count_entries) == 1 ]] && break
         clean "$1_1"
     done
     count_retired
+    count_entries
     sql "SYSTEM STOP CLEANUP $1_1"
     sql "ALTER TABLE $1_1 DROP PARTITION 1"
     sql "INSERT INTO $1_1 VALUES (2, 2)"
