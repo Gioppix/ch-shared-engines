@@ -65,8 +65,15 @@ constexpr UInt64 minutes_in_window = 60;
 constexpr UInt64 max_referenced_age_ms = 3600 * 1000;
 /// A round is worth its requests if so many entries can go, ...
 constexpr size_t entries_worth_a_round = 100;
-/// ... or if one of them could have gone for so many periods. The time between two looks in vain does not get longer either.
-constexpr UInt64 max_delay_periods = 10;
+/// ... or if one of them could have gone for a random time between so many periods. The tables of a server often begin together, and
+/// with the same time for all of them, their rounds would stay together, too.
+constexpr double min_wait_periods = 20;
+constexpr double max_wait_periods = 30;
+/// With a period that is shorter than the default, the user wants the parts to go soon.
+constexpr UInt64 min_period_for_long_wait_ms = 30 * 1000;
+constexpr UInt64 short_wait_periods = 10;
+/// The time between two looks in vain does not get longer.
+constexpr UInt64 max_look_delay_periods = 10;
 /// A table that waits for something gets a round at least that often, in case a look overlooks what it waits for.
 constexpr UInt64 max_periods_without_round = 120;
 constexpr std::string_view lost_writes_message = "Keeper has lost writes of this table, so nothing of it is deleted";
@@ -260,6 +267,19 @@ UInt64 SharedMergeTreeCleaner::getRandomDelayMs() const
     return std::uniform_int_distribution<UInt64>(0, max_random_ms)(thread_local_rng);
 }
 
+UInt64 SharedMergeTreeCleaner::getMaxWaitMs() const
+{
+    const UInt64 period_ms = getPeriodMs();
+    if (period_ms < min_period_for_long_wait_ms)
+        return short_wait_periods * period_ms;
+    return static_cast<UInt64>(wait_periods * static_cast<double>(period_ms));
+}
+
+double SharedMergeTreeCleaner::getRandomWaitPeriods()
+{
+    return std::uniform_real_distribution<double>(min_wait_periods, max_wait_periods)(thread_local_rng);
+}
+
 void SharedMergeTreeCleaner::scheduleNextRun(bool is_urgent)
 {
     const UInt64 next_ms = getPeriodMs() + getRandomDelayMs();
@@ -323,7 +343,7 @@ SharedMergeTreeCleaner::Estimate SharedMergeTreeCleaner::estimateWork(const Shar
     const Int64 lifetime_ms = 1000 * std::min<Int64>((*settings)[MergeTreeSetting::old_parts_lifetime].totalSeconds(), max_lifetime_seconds);
     const Int64 dropped_lifetime_ms = std::max(lifetime_ms,
         1000 * std::min<Int64>((*settings)[MergeTreeSetting::shared_merge_tree_dropped_parts_lifetime].totalSeconds(), max_lifetime_seconds));
-    const Int64 max_delay_ms = max_delay_periods * getPeriodMs();
+    const Int64 max_delay_ms = getMaxWaitMs();
 
     std::lock_guard lock(mutex);
     const Int64 now = keeper_time_ms + static_cast<Int64>(keeper_time_watch.elapsedMilliseconds());
@@ -461,7 +481,7 @@ bool SharedMergeTreeCleaner::isRoundNeeded(const Joined & current)
         return true;
 
     finish(estimate, estimate.is_finished && is_everybody_active);
-    look_delay_ms = has_many_entries ? period_ms : std::min(2 * std::max(look_delay_ms, period_ms), max_delay_periods * period_ms);
+    look_delay_ms = has_many_entries ? period_ms : std::min(2 * std::max(look_delay_ms, period_ms), max_look_delay_periods * period_ms);
     scheduleRun(look_delay_ms, NextRun::AfterLookInVain);
     return false;
 }
@@ -511,6 +531,7 @@ void SharedMergeTreeCleaner::run()
     if (!isRoundNeeded(*current))
         return;
     round_watch.restart();
+    wait_periods = getRandomWaitPeriods();
     must_repeat_round = false;
     has_removed_something = false;
     bool was_requested = false;
@@ -578,7 +599,7 @@ void SharedMergeTreeCleaner::run()
     if (is_done || has_removed_something || has_many_entries || current_sweep)
         look_delay_ms = period_ms;
     else
-        look_delay_ms = std::min(2 * std::max(look_delay_ms, period_ms), max_delay_periods * period_ms);
+        look_delay_ms = std::min(2 * std::max(look_delay_ms, period_ms), max_look_delay_periods * period_ms);
     if (is_done)
         scheduleDistantRun();
     else

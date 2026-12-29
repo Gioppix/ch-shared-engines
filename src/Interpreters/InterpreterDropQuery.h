@@ -41,6 +41,10 @@ public:
                                  const StorageID & target_table_id, bool sync, bool ignore_sync_setting = false, bool need_ddl_guard = false,
                                  bool propagate_metadata_transaction = true);
 
+    /// The owned table that `executeDropQuery` with `Drop` would drop now, to check it before. Null if there is none. Like the drop, it waits
+    /// for the `SYSTEM RESTART REPLICA` of a `SharedMergeTree`.
+    static StoragePtr tryGetOwnedTableToDrop(const StorageID & table_id, ContextPtr current_context);
+
     [[nodiscard]] bool supportsTransactions() const override;
 
     void extendQueryLogElemImpl(QueryLogElement & elem, const ASTPtr & ast, ContextPtr context_) const override;

@@ -250,7 +250,7 @@ StoragePtr TableFunctionMergeTreeIndex::executeImpl(
 
     StorageID storage_id(getDatabaseName(), table_name);
     auto res = std::make_shared<StorageMergeTreeIndex>(
-        std::move(storage_id), std::move(source.table), std::move(source.metadata), std::move(columns), with_marks, with_minmax, context);
+        std::move(storage_id), std::move(source.table), std::move(source.metadata), std::move(columns), with_marks, with_minmax);
 
     res->startup();
     return res;

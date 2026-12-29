@@ -23,8 +23,7 @@ public:
         const StorageMetadataPtr & source_metadata_snapshot_,
         const ColumnsDescription & columns,
         bool with_marks_,
-        bool with_minmax_,
-        ContextPtr context);
+        bool with_minmax_);
 
     void readImpl(
         QueryPlan & query_plan,
@@ -50,7 +49,6 @@ private:
     /// The source metadata the exposed columns, `key_sample_block` and `minmax_sample_block` are built from. The access
     /// check in `readImpl` resolves subcolumns against it, so it authorizes the columns this storage actually returns.
     StorageMetadataPtr source_metadata_snapshot;
-    MergeTreeData::DataPartsVector data_parts;
     SharedHeader key_sample_block;
     SharedHeader minmax_sample_block;
 };

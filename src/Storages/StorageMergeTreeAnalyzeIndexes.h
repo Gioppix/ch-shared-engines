@@ -17,8 +17,7 @@ public:
         const ColumnsDescription & columns,
         std::vector<String> parts_,
         const ASTPtr & primary_key_predicate_,
-        const OptionalVectorSearchParameters & vector_search_parameters_,
-        ContextPtr context);
+        const OptionalVectorSearchParameters & vector_search_parameters_);
 
     void readImpl(
         QueryPlan & query_plan,
@@ -38,7 +37,8 @@ private:
     friend class ReadFromMergeTreeAnalyzeIndexes;
 
     StoragePtr source_table;
-    MergeTreeData::DataPartsVector data_parts;
+    /// All parts if it is empty.
+    std::vector<String> part_names;
     MergeTreeSettingsPtr table_settings;
     ASTPtr predicate;
     OptionalVectorSearchParameters vector_search_parameters;
