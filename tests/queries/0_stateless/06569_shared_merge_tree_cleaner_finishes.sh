@@ -97,6 +97,8 @@ $CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/cleaner'"
 sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path/retired'"
 count_retired
+# It must not come to the failpoint of the next part.
+sql "SYSTEM STOP CLEANUP lease_1"
 
 echo "-- a round loses its session, and the next ones have none"
 release session
