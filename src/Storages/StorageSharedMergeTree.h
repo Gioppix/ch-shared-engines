@@ -9,9 +9,11 @@
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeHints.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeNewPartsLoader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsCollector.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
@@ -40,6 +42,8 @@ class IBackup;
 class SharedMergeTreeGarbageReader;
 using DiskObjectStoragePtr = std::shared_ptr<DiskObjectStorage>;
 struct ZooKeeperRetriesInfo;
+class ZooKeeperMetadataTransaction;
+using ZooKeeperMetadataTransactionPtr = std::shared_ptr<ZooKeeperMetadataTransaction>;
 
 /** A `MergeTree` whose replicas share one copy of the data in object storage. Keeper holds the list of parts,
   * and a replica keeps nothing on its own disk, so it can be added or lost without copying data.
@@ -84,7 +88,8 @@ public:
     void drop() override;
 
     /// `SYSTEM RESTORE REPLICA`: joins again after the name of this replica was removed.
-    void restoreReplica();
+    /// If Keeper has lost the table, recovers it from the object storage first. `is_forced`: also if it seems to be in use under another Keeper.
+    void restoreReplica(bool is_forced, const ZooKeeperRetriesInfo & retries_info);
 
     void checkTableCanBeRenamed(const StorageID & new_name) const override;
     void rename(const String & new_path_to_table_data, const StorageID & new_table_id) override;
@@ -148,6 +153,7 @@ public:
     /// For `SYSTEM STOP MERGES`.
     ActionLock getActionLock(StorageActionBlockType action_type) override;
     void onActionLockRemove(StorageActionBlockType action_type) override;
+    void waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped) override;
 
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;
@@ -359,12 +365,25 @@ private:
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
+    /// Other Keepers can see from now on that the tables of this root are in use.
+    void showSignOfLife() const;
+    /// Where the tables of this root have their data.
+    SharedMergeTreeDroppedTablesCleaner::Location getLocation() const;
+    /// The objects of all tables below this root in Keeper.
+    SharedMergeTreeRecoveryObjects getRootObjects(const String & root_id) const;
+    /// The present one, for `SharedMergeTree::TableState::definition`.
+    String getDefinitionWithoutSecrets() const;
     /// One object for each table with recovery that has ever had this path in Keeper, and maybe for others.
     SharedMergeTreeRecoveryObjects getRecoveryIndex(const String & table_path) const;
     /// With 0, a replica could never have an entry that it has not applied yet.
     UInt64 getMaxLogEntries() const;
     /// After the commit of a statement: returns when the object storage has the entry, if the table can be recovered from it.
     void waitForRecovery(Int64 entry) const;
+    /// As long as the table has not been checked since the start of the server, only the setting is known.
+    bool hasRecovery() const;
+    /// For a statement of a `Replicated` database that has found nothing to do, maybe because an earlier one was not confirmed. The worker of
+    /// the database waits before it reports the statement. Does nothing if there is no transaction, or if it was committed.
+    void commitBeforeReport(const ZooKeeperMetadataTransactionPtr & transaction) const;
 
     /// Every object that is written needs an attempt, see `SharedMergeTreePartAttempt`. `tryStartPart` returns nothing if this
     /// server still writes another part to the directory.
@@ -387,7 +406,9 @@ private:
     /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
     /// object storage. For a part with full storage they are its manifest. Each projection of a packed part needs a request of its own.
     /// The caller has compared the small files with the hash in the record.
-    MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files);
+    /// With `load_archive`, the whole archive is loaded into the filesystem cache before that, see `SharedMergeTreeNewPartsLoader`.
+    MutableDataPartPtr openPart(
+        const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files, bool load_archive = false);
     /// Reads the beginning of a mounted file and compares it with its hash. The files that it has are not compressed and have no
     /// checksums of their own, so nothing may parse them before that.
     PackedFilesHeadPtr readMetadata(const SharedMergeTree::PartRecord & record, const std::string & path, size_t size, const String & hash) const;
@@ -599,8 +620,7 @@ private:
     bool persistsTTLMergeTimes(const MergeTreeSettings &) const override { return true; }
 
     const TableZnodeInfo zookeeper_info;
-    /// The definition with which the table was created or loaded. Later changes of the settings or of the name are not in it. Only for
-    /// `SharedMergeTree::TableState::definition`.
+    /// The definition with which the table was created or loaded, for `getDefinitionWithoutSecrets`.
     const String create_query_without_secrets;
     MergeTreeDataWriter writer;
     MergeTreeDataMergerMutator merger_mutator;
@@ -652,6 +672,8 @@ private:
     /// Declared first: the updater tells it about new deduplication tokens.
     std::unique_ptr<SharedMergeTreeCleaner> cleaner;
     std::unique_ptr<SharedMergeTreeRecovery> recovery;
+    /// The updater gives it the new parts.
+    std::unique_ptr<SharedMergeTreeNewPartsLoader> new_parts_loader;
     std::unique_ptr<SharedMergeTreePartsUpdater> updater;
     /// Declared last: its task calls the updater and `checkTable`.
     std::unique_ptr<SharedMergeTreeSession> session;

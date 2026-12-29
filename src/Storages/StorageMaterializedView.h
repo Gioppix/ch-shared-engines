@@ -135,6 +135,11 @@ public:
 
     ActionLock getActionLock(StorageActionBlockType type) override;
     void onActionLockRemove(StorageActionBlockType action_type) override;
+    /// `TRUNCATE` changes the inner table.
+    void waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped) override
+    {
+        getTargetTable()->waitForDurability(timeout_ms, check_stopped);
+    }
 
     StorageMetadataHandle getInMemoryMetadataPtr(ContextPtr context, bool bypass_metadata_cache) const override;
 

@@ -19,8 +19,10 @@ function show()
 {
     for table in ${engine}_1 ${engine}_2; do
         echo "- $table"
-        # The second query is answered from the index alone. The next one looks for single rows by the ranges, and for all of them without.
+        # `mergeTreeIndex` has the part of another replica only when it is open. A query that reads the data waits for that.
+        # The third query is answered from the index alone. The next one looks for single rows by the ranges, and for all of them without.
         sql "
+            SELECT * FROM $table FORMAT Null;
             SELECT DISTINCT part_name, minmax_p, minmax__block_number, minmax__block_offset
                 FROM mergeTreeIndex(currentDatabase(), '$table', with_minmax = 1) ORDER BY part_name;
             SELECT min(p), max(p), count() FROM $table;

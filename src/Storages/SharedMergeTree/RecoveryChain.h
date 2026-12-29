@@ -31,6 +31,10 @@ struct RecoveryChain
     FoldedState fold(UInt64 token_window) &&;
 };
 
+/// The generation from which the table can be recovered: the newest one that has started, unless the table has turned its recovery off.
+/// A generation that has only candidates for its first state was never on. A closed one is being recovered, or this was given up.
+std::optional<UInt64> findRecoverableGeneration(const SharedMergeTreeRecoveryObjects & objects);
+
 /// The only function that decides which objects count. Recovery, new bases, the comparison with Keeper and audits have to agree on it, see
 /// "There is only one chain" in `RECOVERY.md`. Returns nothing if the generation has not started. Throws if something is missing or
 /// does not fit.
@@ -62,6 +66,20 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
 std::optional<StateName> writeRecoveryBase(
     const SharedMergeTreeRecoveryObjects & objects, RecoveryChain && chain, const Recovery & recovery, UInt64 token_window,
     const String & definition);
+
+/// Writes the complete state of a table that begins with it, as a candidate for `start-<generation>`.
+StateName writeFirstState(const SharedMergeTreeRecoveryObjects & objects, FoldedState && folded);
+
+struct FirstState
+{
+    StateName name;
+    /// With all records and without segments.
+    FoldedState folded;
+};
+/// The state that `start-<generation>` names, without the deltas after it. Returns nothing if there is no such object, or if the table is in
+/// use already and a base has replaced this state.
+std::optional<FirstState> readFirstState(
+    const SharedMergeTreeRecoveryObjects & objects, const TableObject & table, UInt64 generation, const std::function<void()> & check_cancelled);
 
 /// Deletes all states, segments and deltas below the newest base. They do not count any more, also if one of them arrives later. Nothing at
 /// the same position is deleted: of two bases there, the one with the smaller id counts, and it can be the later one. `look` is called

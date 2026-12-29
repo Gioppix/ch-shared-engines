@@ -94,6 +94,7 @@ namespace FailPoints
     extern const char smt_drop_partition_in_small_chunks[];
     extern const char smt_move_partition_pause_after_copy[];
     extern const char smt_move_partition_pause_before_commit[];
+    extern const char smt_move_partition_pause_before_last_look[];
     extern const char smt_partition_fail_after_acknowledge[];
     extern const char smt_replace_partition_pause_before_block_numbers[];
     extern const char smt_replace_partition_pause_before_parts[];
@@ -282,6 +283,8 @@ public:
 
     /// At least once, also if the statement fails after that.
     bool hasCommitted() const { return has_committed; }
+    /// A `DROP` of an empty partition commits too, but removes nothing.
+    bool hasRemovedParts() const { return has_removed_parts; }
 
     void checkCancelled() const
     {
@@ -310,7 +313,10 @@ public:
         database_transaction = context->getZooKeeperMetadataTransaction();
         finishes_entry = finishes_entry_;
         if (database_transaction && !database_transaction->isExecuted())
+        {
             active_node_path = database_transaction->getActiveNodePath();
+            is_report_deferred = storage.hasRecovery();
+        }
     }
 
     /// `repeat` for a statement, which returns when the object storage has its entry, if the table can be recovered from it.
@@ -322,7 +328,12 @@ public:
         repeat(what, step, after_unknown_outcome);
         /// A statement that is repeated can find nothing to do, because the first one was committed. But that one was not confirmed, so the
         /// object storage may not have its entry yet. After the last commit, the statement has waited for that already.
-        if (!has_last_commit)
+        if (is_report_deferred)
+        {
+            if (finishes_entry)
+                storage.commitBeforeReport(database_transaction);
+        }
+        else if (!has_last_commit)
             storage.waitForRecovery(storage.updater->getPosition());
     }
 
@@ -357,6 +368,7 @@ public:
                         has_last_commit = resolved.is_last;
                         if (resolved.is_last)
                             database_ops.clear();
+                        has_removed_parts |= resolved.removes_parts;
                         setCommitted(*sequence, resolved.id, std::move(resolved.new_parts));
                         if (const auto source_sequence = resolved.commit->getSourceSequence())
                             resolved.source->updater->acknowledge(*source_sequence, resolved.source_id);
@@ -496,6 +508,7 @@ public:
             has_last_commit = is_last;
             if (is_last)
                 database_ops.clear();
+            has_removed_parts |= !entry.removed.empty();
             setCommitted(committed->sequence, entry.id, std::exchange(new_parts, {}));
             if (source)
                 source->storage.updater->acknowledge(committed->source_sequence.value(), source_id);
@@ -505,7 +518,8 @@ public:
         }
         if (const auto * unknown = std::get_if<SharedMergeTreeKeeper::Unknown>(&result))
         {
-            sent.emplace(std::move(commit), std::exchange(new_parts, {}), entry.id, is_last, source ? &source->storage : nullptr, source_id);
+            sent.emplace(
+                std::move(commit), std::exchange(new_parts, {}), entry.id, is_last, !entry.removed.empty(), source ? &source->storage : nullptr, source_id);
             std::rethrow_exception(unknown->error);
         }
         if (keep_refused_parts)
@@ -598,6 +612,7 @@ private:
         NewParts new_parts;
         String id;
         bool is_last = false;
+        bool removes_parts = false;
         /// Only of a move.
         StorageSharedMergeTree * source = nullptr;
         String source_id;
@@ -609,7 +624,10 @@ private:
         if (!database_transaction || database_transaction->isExecuted())
             return;
         checkKeeperOfDatabase(database_transaction, joined);
-        database_transaction->moveOpsTo(database_ops);
+        if (is_report_deferred)
+            database_transaction->moveOpsBeforeReportTo(database_ops);
+        else
+            database_transaction->moveOpsTo(database_ops);
     }
 
     /// Takes the parts over, so that no caller can discard them after an exception: they are parts of the table now.
@@ -618,7 +636,8 @@ private:
         has_committed = true;
         for (const auto & new_part : new_parts)
             new_part.attempt->setCommitted();
-        storage.updater->acknowledge(sequence, id);
+        storage.updater->acknowledge(sequence, id, is_report_deferred
+            ? SharedMergeTreePartsUpdater::Durability::Keeper : SharedMergeTreePartsUpdater::Durability::ObjectStorage);
         fiu_do_on(FailPoints::smt_partition_fail_after_acknowledge,
         {
             throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure after the log entry {} was committed", sequence);
@@ -630,9 +649,13 @@ private:
     const QueryStatusPtr query_status;
 
     bool has_committed = false;
+    bool has_removed_parts = false;
 
     ZooKeeperMetadataTransactionPtr database_transaction;
     bool finishes_entry = false;
+    /// The worker of the database waits for the object storage, and then it reports the entry. The operations that stop a second execution
+    /// cannot wait for that, so they are in the last commit.
+    bool is_report_deferred = false;
     bool is_restore = false;
     bool needs_empty_table = false;
     String active_node_path;
@@ -756,6 +779,7 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
         return true;
     });
 
+    Strings finished;
     for (const auto & id : partition_ids)
     {
         PartitionStatement statement(*this, query_context);
@@ -770,11 +794,31 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
         catch (Exception & e)
         {
             /// A partition with many parts needs several commits, and for example a new mutation can stop the next one.
-            if (statement.hasCommitted())
+            if (statement.hasRemovedParts())
                 e.addMessage("Parts of the partition {} were {} already before the error. Run the statement again for the rest",
                     id, detach ? "detached" : "removed");
+            if (!finished.empty())
+            {
+                /// The message also goes to the log and to `system.query_log`.
+                const size_t named = std::min<size_t>(finished.size(), 100);
+                e.addMessage("These partitions were {} before the error: {}{}", detach ? "detached" : "removed",
+                    fmt::join(finished.begin(), finished.begin() + named, ", "),
+                    named < finished.size() ? fmt::format(" and {} more", finished.size() - named) : "");
+            }
             throw;
         }
+        /// Not one that was empty.
+        if (statement.hasRemovedParts())
+            finished.push_back(id);
+    }
+
+    if (partition_ids.empty())
+    {
+        const auto transaction = query_context->getZooKeeperMetadataTransaction();
+        commitBeforeReport(transaction);
+        /// See `PartitionStatement::run`.
+        if (!transaction)
+            waitForRecovery(updater->getPosition());
     }
 }
 
@@ -1655,8 +1699,6 @@ bool StorageSharedMergeTree::tryMovePartition(
 
     while (true)
     {
-        /// Before the parts, as in `tryDropPartition`.
-        const auto mutations_version = source_table.readMutationsVersion(*source_joined->keeper);
         /// Only merges and mutations change the parts below the block number now. Each merge leaves fewer parts, and this throws if a mutation has
         /// not reached one of them. So this comes to an end.
         const auto parts = get_parts(drop->blockNumber());
@@ -1676,6 +1718,13 @@ bool StorageSharedMergeTree::tryMovePartition(
         auto commit = table.allocateReplace(
             client, joined->epoch, SharedMergeTree::AttemptID::parse(in.id), partition_id, /*view=*/ nullptr, copies.size(), in.type);
         statement.addCopies(*commit, copies, in);
+        FailPointInjection::pauseFailPoint(FailPoints::smt_move_partition_pause_before_last_look);
+
+        /// The commit is refused after each new mutation, also one of another partition. So as late as possible, otherwise the statement does not
+        /// end beside many mutations. The version comes before the parts, as in `tryDropPartition`. If the parts have changed, the commit is
+        /// refused too, and the next round copies the new ones.
+        const auto mutations_version = source_table.readMutationsVersion(*source_joined->keeper);
+        get_parts(drop->blockNumber());
         FailPointInjection::pauseFailPoint(FailPoints::smt_move_partition_pause_before_commit);
 
         PartitionStatement::Source other{
@@ -2118,6 +2167,7 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
             throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
                 "{} is the inner table of a view that existed before the RESTORE, and the view was not compared with the one in the backup, so nobody "
                 "knows whether the parts have the same keys. Do not use the setting `allow_different_table_def` for it", getStorageID().getNameForLogs());
+        /// The stored definition of a view always names `index_granularity` of its table, and nobody can alter that.
         return {.keep_level = merging_params.mode == MergingParams::Ordinary, .has_same_granularity = true, .calculated_differently = {}};
     }
     const auto * definition = query->as<ASTCreateQuery>() ? query->as<ASTCreateQuery>()->storage : nullptr;

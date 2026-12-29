@@ -289,9 +289,9 @@
     M(MergeTreePartsLoaderThreads, "Number of threads in the MergeTree parts loader thread pool.") \
     M(MergeTreePartsLoaderThreadsActive, "Number of threads in the MergeTree parts loader thread pool running a task.") \
     M(MergeTreePartsLoaderThreadsScheduled, "Number of queued or active jobs in the MergeTree parts loader thread pool.") \
-    M(SharedMergeTreeCacheHintsThreads, "Number of threads in the thread pool that fills the disk metadata cache of SharedMergeTree parts at table startup.") \
-    M(SharedMergeTreeCacheHintsThreadsActive, "Number of threads in the SharedMergeTree metadata cache hints thread pool running a task.") \
-    M(SharedMergeTreeCacheHintsThreadsScheduled, "Number of queued or active jobs in the SharedMergeTree metadata cache hints thread pool.") \
+    M(SharedMergeTreeCacheHintsThreads, "Number of threads in the thread pool that loads new parts of SharedMergeTree tables into the filesystem cache.") \
+    M(SharedMergeTreeCacheHintsThreadsActive, "Number of threads in the thread pool that loads new parts of SharedMergeTree tables into the filesystem cache running a task.") \
+    M(SharedMergeTreeCacheHintsThreadsScheduled, "Number of queued or active jobs in the thread pool that loads new parts of SharedMergeTree tables into the filesystem cache.") \
     M(MergeTreeOutdatedPartsLoaderThreads, "Number of threads in the threadpool for loading Outdated data parts.") \
     M(MergeTreeOutdatedPartsLoaderThreadsActive, "Number of active threads in the threadpool for loading Outdated data parts.") \
     M(MergeTreeOutdatedPartsLoaderThreadsScheduled, "Number of queued or active jobs in the threadpool for loading Outdated data parts.") \

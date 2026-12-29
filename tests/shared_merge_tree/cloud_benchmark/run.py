@@ -26,6 +26,7 @@ import uuid
 from connection import ClickHouseError, Side, hidden
 
 HERE = Path(__file__).resolve().parent
+PINNED = "lookup_hot, our servers on as many cores"
 CACHES = ["FILESYSTEM CACHE", "PAGE CACHE", "MARK CACHE", "PRIMARY INDEX CACHE", "UNCOMPRESSED CACHE", "INDEX MARK CACHE",
           "INDEX UNCOMPRESSED CACHE", "QUERY CONDITION CACHE", "QUERY CACHE"]
 COUNTERS = ["ReadBufferFromS3Bytes", "CachedReadBufferReadFromSourceBytes", "DiskS3GetObject", "DiskS3PutObject", "ZooKeeperTransactions",
@@ -144,7 +145,21 @@ class Session:
         facts = {name: side.client.rows("SELECT version() AS version, (SELECT value FROM system.settings WHERE name = 'max_threads') AS default_threads")[0]
                  | {"replicas": side.replicas} for name, side in self.sides.items()}
         facts["ours"]["build_options"] = build_options(self.sides["ours"])
-        self.write([{"facts": facts, "started": time.time(), "cold_step": args.cold_step}])
+        # The rule of the control queries can have lowered it.
+        facts["ours"]["cpu_limit"] = sorted(float(row["value"]) for row in self.sides["ours"].everywhere("value", "system.asynchronous_metrics", "metric = 'CGroupMaxCPU'"))
+        self.write([{"facts": facts, "limits": self.limits(), "started": time.time(), "cold_step": args.cold_step}])
+
+    def limits(self):
+        """The limits of each of our servers. report.py refuses a session in which nobody kept them."""
+        command = self.sides["ours"].config.get("limits")
+        if not command:
+            if not self.rehearsal:
+                raise ValueError("the side ours needs the command `limits`")
+            return []
+        servers = [json.loads(line) for line in subprocess.run(command, check=True, capture_output=True, text=True).stdout.splitlines()]
+        if len(servers) != self.sides["ours"].replicas:
+            raise RuntimeError(f"the command `limits` answered for {len(servers)} servers")
+        return servers
 
     def read_finished(self):
         """The finished units. Removes the rest of an interrupted write."""
@@ -498,10 +513,10 @@ class Session:
         self.reads("lookup_cold", "lookup", {f"L{number}": sql for number, sql in enumerate(item["items"])}, "cold",
                    self.small(item["runs_per_session"], 5, 2), {}, rows)
 
-    def lookup_hot(self):
+    def lookup_hot(self, name="lookup_hot", rounds=None):
         item, rows = self.classes["lookup_hot"], self.prepare_lookup()
         for clients in item["clients"]:
-            for number in range(self.small(item["rounds_per_session"], 3)):
+            for number in range(rounds or self.small(item["rounds_per_session"], 3)):
                 def measure(rng):
                     seed = rng.random()
 
@@ -525,7 +540,19 @@ class Session:
                         times, errors, seconds = closed_loop(clients, self.small(item["seconds"], 10), step)
                         return self.latencies(times, errors, seconds, clients, self.server_times(side, prefix))
                     return self.alternate(rng, one)
-                self.unit("lookup_hot", f"{clients} clients", number, measure)
+                self.unit(name, f"{clients} clients", number, measure)
+
+    def pinned_cores(self):
+        """One round of lookup_hot with our servers on as many cores as their quota has CPUs, because with many clients the kind of the limit
+        decides the percentiles. It does not count."""
+        config = self.sides["ours"].config
+        if "pin_cores" not in config:
+            return
+        subprocess.run(config["pin_cores"], check=True)
+        try:
+            self.lookup_hot(PINNED, rounds=1)
+        finally:
+            subprocess.run(config["unpin_cores"], check=True)
 
     @staticmethod
     def latencies(times, errors, seconds, clients, in_server=None):
@@ -788,13 +815,13 @@ def main():
     parser.add_argument("--replicas-cannot-be-asked", action="store_true", help="the second way of insert_visible, for both sides")
     args = parser.parse_args()
     session = Session(args)
-    known = ["control", "noise", "answers", *session.classes, "defaults", "after_restart"]
+    known = ["control", "noise", "answers", *session.classes, "defaults", "pinned_cores", "after_restart"]
     chosen = args.only.split(",") if args.only else known
     if set(chosen) - set(known):
         parser.error(f"unknown classes {sorted(set(chosen) - set(known))}")
     for name in chosen:
         getattr(session, name)()
-    session.write([{"finished": chosen, "at": time.time()}])
+    session.write([{"finished": chosen, "limits": session.limits(), "at": time.time()}])
 
 
 if __name__ == "__main__":

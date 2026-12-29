@@ -2,6 +2,7 @@
 
 #include <Core/BackgroundSchedulePool.h>
 #include <Interpreters/Context.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
@@ -46,6 +47,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_updater_fail_at_request[];
     extern const char smt_apply_log_pause_before_entry[];
     extern const char smt_keep_unknown_outcome[];
     extern const char smt_load_parts_fail[];
@@ -81,6 +83,12 @@ constexpr size_t pinned_position_period_ms = 100;
 constexpr auto cancellation_period = std::chrono::milliseconds(100);
 /// How long a task of the background schedule pool waits for another thread that applies the log.
 constexpr UInt64 max_background_wait_ms = 5000;
+
+/// In milliseconds, as Keeper has it in `ctime`. Whoever reads it needs only seconds.
+Int64 getLocalTime()
+{
+    return 1000 * static_cast<Int64>(time(nullptr));
+}
 
 size_t getRetryDelay(size_t failures)
 {
@@ -285,15 +293,23 @@ bool SharedMergeTreePartsUpdater::isLogTooLongForSmallFiles() const
 
 std::optional<UInt64> SharedMergeTreePartsUpdater::tryGetLogLength() const
 {
-    std::shared_ptr<std::atomic<bool>> is_outdated;
+    std::shared_ptr<std::atomic<Int64>> unread_since;
     {
         std::lock_guard lock(state_mutex);
-        is_outdated = has_unread_entry;
+        unread_since = has_unread_since;
     }
     const UInt64 length = log_length;
-    if (!is_outdated || *is_outdated)
+    if (!unread_since || *unread_since)
         return {};
     return length;
+}
+
+Int64 SharedMergeTreePartsUpdater::getOldestUnappliedTime() const
+{
+    if (const Int64 since = oldest_unapplied_time)
+        return since;
+    std::lock_guard lock(state_mutex);
+    return has_unread_since ? has_unread_since->load() : 0;
 }
 
 Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
@@ -510,8 +526,8 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         }
         /// The entries before this position were not applied here, and their tokens are not known.
         storage.cleaner->onNewEpoch();
-        /// It belongs to the last session.
-        setNextEntryWatch({});
+        /// The last watch belongs to the last session, and until the first run nobody knows whether there are newer entries.
+        setNextEntryWatch(makeFiredWatch());
         oldest_unapplied_time = 0;
         has_reached_head = false;
         /// The session has written this at the end of the join.
@@ -569,8 +585,9 @@ std::optional<String> SharedMergeTreePartsUpdater::resume(const JoinedPtr & join
     }
     /// The last write can have lost its reply.
     is_published_known = false;
-    /// It belongs to the last session.
-    setNextEntryWatch({});
+    /// As in `activate`. If the watch has fired already, the replica has been behind since then, and not only since this session.
+    if (!next_entry_watch.fired_at || !*next_entry_watch.fired_at)
+        setNextEntryWatch(makeFiredWatch());
     state_changed.notify_all();
     task->schedule();
     resolving_task->schedule();
@@ -675,24 +692,33 @@ void SharedMergeTreePartsUpdater::handleClosedEpoch(const Joined & joined_)
 
 bool SharedMergeTreePartsUpdater::isWatchingNextEntry() const
 {
-    return next_entry_watch.has_fired && !*next_entry_watch.has_fired && next_entry_watch.entry == position + 1;
+    return next_entry_watch.fired_at && !*next_entry_watch.fired_at && next_entry_watch.entry == position + 1;
+}
+
+SharedMergeTreePartsUpdater::EntryWatch SharedMergeTreePartsUpdater::makeFiredWatch() const
+{
+    return {position + 1, std::make_shared<std::atomic<Int64>>(getLocalTime())};
 }
 
 bool SharedMergeTreePartsUpdater::watchNextEntry(const Joined & current)
 {
-    auto has_fired = std::make_shared<std::atomic<bool>>(false);
+    auto fired_at = std::make_shared<std::atomic<Int64>>(0);
     auto callback = std::make_shared<Coordination::WatchCallback>(
-        [has_fired, schedule = task->getWatchCallback()](const Coordination::WatchResponse & response)
+        [fired_at, schedule = task->getWatchCallback()](const Coordination::WatchResponse & response)
         {
-            /// First of all, so that the run which this starts reads the log.
-            *has_fired = true;
+            /// First of all, so that the run which this starts reads the log. This also happens if the task never gets a thread.
+            *fired_at = getLocalTime();
             (*schedule)(response);
         });
 
     const Int64 entry = position + 1;
     if (current.keeper->existsWatch(current.table->logPath(entry), nullptr, callback))
+    {
+        /// Under steady inserts this is the usual case. All earlier entries are applied, so the time begins again.
+        setNextEntryWatch(makeFiredWatch());
         return true;
-    setNextEntryWatch({entry, std::move(has_fired)});
+    }
+    setNextEntryWatch({entry, std::move(fired_at)});
     return false;
 }
 
@@ -700,7 +726,7 @@ void SharedMergeTreePartsUpdater::setNextEntryWatch(EntryWatch watch)
 {
     next_entry_watch = std::move(watch);
     std::lock_guard lock(state_mutex);
-    has_unread_entry = next_entry_watch.has_fired;
+    has_unread_since = next_entry_watch.fired_at;
 }
 
 void SharedMergeTreePartsUpdater::run()
@@ -729,7 +755,13 @@ void SharedMergeTreePartsUpdater::applyLog()
     {
         /// Only a statement that asks for the head needs this. A watch comes from the server of this session anyway.
         if (request)
+        {
+            fiu_do_on(FailPoints::smt_updater_fail_at_request,
+            {
+                throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected failure before the log is read");
+            });
             current->keeper->sync(current->table->logPath());
+        }
 
         /// An own commit wakes the task up twice, through its watch and through `acknowledge`. The second time, nothing is new.
         const bool has_news = request || position < acknowledged || !isWatchingNextEntry();
@@ -758,9 +790,8 @@ void SharedMergeTreePartsUpdater::applyLog()
                 oldest_unapplied_time = ctime;
                 FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
-                storage.cleaner->onEntry(entry, czxid, ctime);
+                storage.cleaner->onEntry(number, entry, czxid, ctime);
             }
-            oldest_unapplied_time = 0;
 
             if (read->entries.size() < max_entries)
             {
@@ -771,6 +802,8 @@ void SharedMergeTreePartsUpdater::applyLog()
                 /// until then nobody else gets the lock, nobody who waits for the head gets an answer, and no position is written.
                 if (!isWatchingNextEntry() && watchNextEntry(*current))
                     task->schedule();
+                /// Only now, because until then the watch still has the time from before this run.
+                oldest_unapplied_time = 0;
                 break;
             }
             max_entries = getNextReadSize(max_entries, *read);
@@ -823,6 +856,7 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
         auto part = track(record.part);
         part->small_files = std::move(record.small_files);
         part->small_files_entry = number;
+        part->should_load = entry.type == "insert" && storage.new_parts_loader->shouldLoad(record.part);
         const auto info = part->info;
         added.emplace(info, std::move(part));
     }
@@ -854,6 +888,20 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
         for (const auto & [uid, record] : detached.added)
             if (detached_parts.contains(uid))
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} detaches the part {} ({}) again", number, record->name, uid);
+    }
+
+    if (entry.type == "merge")
+    {
+        std::lock_guard opening_lock(opening_mutex);
+        for (const auto & part : removed)
+        {
+            /// The storage forgets only parts that it knows, so those that are open.
+            if (!part->should_load || !part->part)
+                continue;
+            const auto archive = std::ranges::find(part->record->blobs, DataPartStorageOnDiskPacked::DATA_FILE_NAME, &Blob::path);
+            storage.new_parts_loader->onMerged(
+                StorageSharedMergeTree::getPartDirectory(part->record->name, part->record->uid), storage.getObjectPath(archive->key));
+        }
     }
 
     std::shared_ptr<SharedMergeTreeMutations> new_mutations;
@@ -1039,6 +1087,7 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
     MergeTreeData::MutableDataPartPtr opened;
     std::exception_ptr error;
     bool is_added = false;
+    bool should_schedule_loading = false;
     try
     {
         /// This is only a copy, so the part does not need it. But it can come from a defect of the writer.
@@ -1048,7 +1097,10 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
                 part->record->name, part->record->uid, part->small_files_entry);
             part->small_files.reset();
         }
-        opened = storage.openPart(*part->record, part->small_files);
+        /// Without the small files, a request is needed now, so it can be the one for the whole archive.
+        const bool load_archive = part->should_load && !part->small_files;
+        opened = storage.openPart(*part->record, part->small_files, load_archive);
+        should_schedule_loading = part->should_load && !load_archive;
         chassert(opened->getNameForCacheKey() == StorageSharedMergeTree::getPartDirectory(part->record->name, part->record->uid));
         part->small_files.reset();
 
@@ -1093,6 +1145,8 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
 
     if (opened && !is_added)
         storage.forgetPart(std::move(opened));
+    else if (opened && should_schedule_loading)
+        storage.new_parts_loader->schedule(opened);
 
     if (error)
     {

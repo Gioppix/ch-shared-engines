@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Storages/SharedMergeTree/LogEntry.h>
+#include <Storages/SharedMergeTree/RecoveredTree.h>
 #include <Storages/SharedMergeTree/RecoveryState.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 
@@ -16,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <variant>
 
 
@@ -120,6 +122,55 @@ public:
         zkutil::ZooKeeper & keeper, const String & root, const String & root_id, const UUID & random = UUIDHelpers::generateV4());
     Coordination::Requests prepareCreate(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create, Creation & creation) const;
     void createTable(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create, Creation & creation) const;
+    /// A path that is reserved for a table that is being recovered, or that was given up and is not free yet.
+    struct Reservation
+    {
+        SharedMergeTree::Recovering record;
+        /// The original bytes, which can have fields that are unknown here.
+        String data;
+        Int64 czxid = -1;
+        Int32 format_version = -1;
+        bool is_abandoned = false;
+    };
+
+    /// Throws if there is a reservation that was not made by a recovery in this root, because nobody may continue or remove it.
+    static std::optional<Reservation> readReservation(zkutil::ZooKeeper & keeper, const String & table_path, const String & root);
+
+    /// Takes the path for the table of `creation` by the rules of `CREATE`. After an error without an answer of Keeper, call
+    /// `disarmReservation`, which can use another session, and then `readReservation`: whatever is there now counts, whoever has made it.
+    void reserveRecovery(zkutil::ZooKeeper & keeper, const String & source, Creation & creation) const;
+    static void disarmReservation(zkutil::ZooKeeper & keeper, Creation & creation);
+
+    /// Every run of a worker needs its own epoch, and it has to be there before the first object is written under it. It is closed from the
+    /// beginning, so nothing can be committed under it. Empty if the reservation has gone.
+    std::optional<String> registerRecoveryEpoch(zkutil::ZooKeeper & keeper, const Reservation & reservation, Int64 created) const;
+
+    /// Which of these tables were dropped under this root and are not cleaned up yet. Their objects can be deleted at any moment.
+    Strings findDroppedTables(zkutil::ZooKeeper & keeper, const Strings & incarnations) const;
+
+    enum class BuildResult
+    {
+        /// Everything is there, and each node has the content of the tree.
+        Complete,
+        /// The table was published, or the attempt was given up.
+        NoReservation,
+        /// A table was dropped whose objects the tree refers to, so this tree can never be completed.
+        OwnerDropped,
+    };
+    /// The whole tree except the marker. Any number of workers can do that at the same time, and each of them can stop anywhere.
+    BuildResult buildRecoveredTree(
+        zkutil::ZooKeeper & keeper, const Reservation & reservation, const SharedMergeTree::RecoveredTree & tree,
+        const std::function<void()> & check_cancelled = {}) const;
+
+    /// Only after the object storage has decided for this table. False if the reservation has gone, see `readReservation` and `tryOpen`.
+    bool publishRecoveredTable(zkutil::ZooKeeper & keeper, const Reservation & reservation) const;
+
+    /// Only after the decision for something else. Then no worker can add anything to the tree. False if the reservation has gone.
+    static bool abandonRecovery(zkutil::ZooKeeper & keeper, const String & table_path, const Reservation & reservation);
+    /// Removes the tree of an abandoned attempt with its references, and frees the path. Like `finishDrop`, it can be stopped and repeated.
+    static void finishAbandoning(
+        zkutil::ZooKeeper & keeper, const String & table_path, const Reservation & reservation, const std::function<void()> & check_cancelled = {});
+
     /// False disarms a late multi. It does not authorize removal of the table
     /// object. Keeper could have lost a committed table after a lost reply.
     bool resolveCreate(zkutil::ZooKeeper & keeper, Creation & creation) const;
@@ -533,7 +584,11 @@ public:
         /// The newest entry always stays, because a join needs it. If it has removed parts too,
         /// another entry has to follow before they can go.
         bool is_newest_garbage = false;
+        /// It was read and has removed no part.
+        bool is_newest_empty = false;
         Int64 newest_entry = -1;
+        /// Nothing was left out because it was too much for one call.
+        bool is_complete = true;
         /// Nothing is left, not even something that has to wait for a replica: each open epoch has passed all entries of the log, and
         /// these are only the newest one, if it has removed no part, and the ones that are too young. A `retired` record can still
         /// wait for its last reference. It goes when a part is deleted, so there is a round then. While `Holding::holds_all` is set,
@@ -577,6 +632,24 @@ public:
         }
         bool holds(const Entry & entry) const { return holds_all || getMissingAge(entry) > 0; }
     };
+
+    /// What a round of the cleaner depends on, read in one request and without `sync`. It only saves rounds that can do nothing: what
+    /// may go is always read again by `findGarbage` and never follows from this.
+    struct CleaningLook
+    {
+        /// Sorted. Also the epochs that were not asked for.
+        Strings epochs;
+        VectorWithMemoryTracking<Int64> log;
+        /// Of the open epochs that were asked for.
+        Strings inactive_epochs;
+        Int64 passed_by_all = 0;
+        UnorderedSetWithMemoryTracking<Int64> in_use;
+        /// Changes with each `retired` record that comes or goes.
+        Int64 retired_pzxid = 0;
+        /// Somebody has begun to delete parts. If that replica has died, another one has to finish it.
+        bool is_deleting = false;
+    };
+    CleaningLook lookBeforeCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Strings & epochs) const;
 
     /// Reads at most `max_entries` entries, the oldest first, and as many that are still in use. What it
     /// finds stays garbage forever, but only the same session can begin to clean it.
@@ -761,6 +834,7 @@ public:
     using CommitResult = std::variant<Committed, Refused, Unknown>;
     class Insert;
     class Mutation;
+    class Update;
 
     class Commit
     {
@@ -782,14 +856,14 @@ public:
         };
 
         /// One send per fence, except that a drop can be sent again after a refusal, with another `id`. Its block number still holds
-        /// back everything that could add a part below it. Use the exact input and output records in the
-        /// entry. Extra operations follow the epoch check and precede the
+        /// back everything that could add a part below it. An `UPDATE` can be sent again too, see there.
+        /// Use the exact input and output records in the entry. Extra operations follow the epoch check and precede the
         /// removals and creates. On refusal their index is relative to extra.
         /// A part can use the objects of another one only if the entry removes that one, or a part that uses them too. Then this
         /// creates the reference. Raise the acknowledged minimum to the committed sequence before
         /// returning success. An unknown outcome keeps the floor pinned.
         /// Creates each token of the entry. One that is `Void` in `tokens` is replaced.
-        /// Adds the void ranges of the entry to `partitions`, which needs each partition that has one.
+        /// Adds the void ranges of the entry to `partitions`, which needs each partition that has one, or a patch for its rows.
         /// The commit is refused with the reason `Metadata` if the table does not have `metadata_version`. Without it, an insert
         /// checks the version of its part, and nothing else is checked. A higher version than the one of the part means that the
         /// caller has looked at everything that has happened in between, which this function cannot know.
@@ -832,6 +906,7 @@ public:
         friend class SharedMergeTreeKeeper;
         friend class Insert;
         friend class Mutation;
+        friend class Update;
         enum class Kind
         {
             Block,
@@ -841,6 +916,7 @@ public:
             Job,
             Attempt,
             Mutation,
+            Update,
         };
         enum class State
         {
@@ -995,6 +1071,55 @@ public:
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const MutationsView & view,
         const Strings & partitions, const SharedMergeTree::AttemptID & fence) const;
 
+    /// A lightweight `UPDATE` before its commit. All its patch parts appear at once.
+    class Update : private Commit
+    {
+    public:
+        using Commit::resolve;
+        using Commit::mayBeCommitted;
+        using Commit::fencePath;
+        using BlockNumbers = Mutation::BlockNumbers;
+
+        /// The number in each partition whose rows can change. It is the version of the patches for this partition.
+        const BlockNumbers & blockNumbers() const
+        {
+            return numbers;
+        }
+
+        /// Of `allocatePatches`: one for each patch part.
+        const VectorWithMemoryTracking<Int64> & patchBlockNumbers() const
+        {
+            return new_blocks;
+        }
+
+        /// The parts of the entry have the numbers of `patchBlockNumbers`, in the same order. `view` has the partitions that they change.
+        ///
+        /// After some refusals the same parts can be sent again, because the numbers are still there:
+        /// - `Partition`: a statement has taken rows out of a partition since `view` was read. Read it again.
+        /// - `Metadata`: the table does not have `metadata_version`. Apply the log to its head. Only if no `ALTER` with a mutation is
+        ///   newer than the parts, they still fit to the table, and can be sent with the new version.
+        /// After the reason `Fence` the rows that the `UPDATE` has read are going away. Then it has to begin again.
+        CommitResult send(const SharedMergeTree::LogEntry & entry, Floor floor_, const PartitionViews & view, Int32 metadata_version);
+
+    private:
+        friend class SharedMergeTreeKeeper;
+        Update(
+            std::shared_ptr<ZooKeeperWithFaultInjection> client_, std::shared_ptr<zkutil::ZooKeeper> session_,
+            const SharedMergeTreeKeeper & table, const JoinedEpoch & joined_)
+            : Commit(std::move(client_), std::move(session_), table, joined_, Kind::Update, {}) {}
+
+        BlockNumbers numbers;
+    };
+
+    /// Takes a block number in each of `partitions`, which exist. From now on no job goes past these numbers.
+    std::unique_ptr<Update> allocateUpdate(
+        std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const Strings & partitions,
+        const SharedMergeTree::AttemptID & fence) const;
+
+    /// Takes the own block number of each patch part. `partitions` are the ones of the parts, so one can be there several times.
+    /// Called once, when all parts are written.
+    void allocatePatches(Update & update, Strings partitions) const;
+
     struct ExistingToken
     {
         /// The first one found. Others can exist too.
@@ -1053,6 +1178,12 @@ private:
         Coordination::RequestPtr checkMarker(const String & path) const;
     };
 
+    static void sendCreation(zkutil::ZooKeeper & keeper, const Coordination::Requests & ops, Creation & creation);
+    /// The marker is the node that proves that nobody adds anything below `table_path` any more.
+    static void removeTree(
+        zkutil::ZooKeeper & keeper, const String & table_path, const String & root, const String & incarnation, const String & marker_name,
+        Int64 marker_czxid, Int32 format_version, const std::function<void()> & check_cancelled);
+
     static OpenResult tryOpenOnce(
         zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica);
     static TableState readTableAt(
@@ -1062,6 +1193,9 @@ private:
     /// Part of every multi that commits, removes a record or prepares that. Not of `DROP TABLE`, and not of a join.
     void checkNotReplaced(Coordination::Requests & ops) const;
     void checkCreation(const Creation & creation) const;
+    /// The beginning of the multi that takes the path, for `CREATE` and for a recovery.
+    Coordination::Requests preparePath(zkutil::ZooKeeper & keeper, const Creation & creation) const;
+    String recoveringPath() const;
 
     struct LeaveResult
     {
@@ -1083,6 +1217,11 @@ private:
     /// Of partitions that exist. The session has to have seen the epoch, see `partitionBase`.
     VectorWithMemoryTracking<Int64> readBases(zkutil::ZooKeeper & session, const Strings & partitions) const;
     void warnIfBlockIsHigh(Int64 block, const String & partition) const;
+    /// Creates the fence of `commit` in `attempts`, and a block number in each partition. Returns nothing if a version in `checks`
+    /// is another one. The first of them has to be the one of the epoch.
+    std::optional<std::map<String, Int64>> allocateNumbers(
+        Commit & commit, const Coordination::Requests & checks, const Strings & partitions, CommittingBlock::Op op,
+        const SharedMergeTree::AttemptID & fence, const String & type) const;
 
     mutable std::mutex bases_mutex;
     mutable UnorderedMapWithMemoryTracking<String, Int64> bases;
