@@ -2142,6 +2142,7 @@ StorageSharedMergeTree::DefinitionInBackup StorageSharedMergeTree::checkDefiniti
             throw Exception(ErrorCodes::CANNOT_RESTORE_TABLE,
                 "{} is the inner table of a view that existed before the RESTORE, and the view was not compared with the one in the backup, so nobody "
                 "knows whether the parts have the same keys. Do not use the setting `allow_different_table_def` for it", getStorageID().getNameForLogs());
+        /// The stored definition of a view always names `index_granularity` of its table, and nobody can alter that.
         return {.keep_level = merging_params.mode == MergingParams::Ordinary, .has_same_granularity = true, .calculated_differently = {}};
     }
     const auto * definition = query->as<ASTCreateQuery>() ? query->as<ASTCreateQuery>()->storage : nullptr;

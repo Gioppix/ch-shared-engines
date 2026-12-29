@@ -216,8 +216,9 @@ public:
     /// The number of entries when the log was read for the last time.
     UInt64 getLogLength() const { return log_length; }
 
-    /// The time of the oldest entry that was read and not applied, in milliseconds by the clock of Keeper. 0 if there is none.
-    Int64 getOldestUnappliedTime() const { return oldest_unapplied_time; }
+    /// Since when there is an entry that is not applied, in milliseconds. 0 if there is none. For an entry that was read, by the clock of
+    /// Keeper. If nobody has read it yet, for example because the task gets no thread, by the clock of this server.
+    Int64 getOldestUnappliedTime() const;
     /// When the set of parts has changed for the last time.
     time_t getLastUpdateTime() const { return last_update_time; }
     /// Why the position does not move. Empty if the last run has succeeded.
@@ -353,6 +354,8 @@ private:
     bool watchNextEntry(const Joined & current);
     struct EntryWatch;
     void setNextEntryWatch(EntryWatch watch);
+    /// For an entry that is there already, or can be.
+    EntryWatch makeFiredWatch() const;
     /// Everything that belongs to one position changes under one lock.
     /// `new_mutations` is null if they stay the same.
     void change(
@@ -399,7 +402,8 @@ private:
     struct EntryWatch
     {
         Int64 entry = -1;
-        std::shared_ptr<std::atomic<bool>> has_fired;
+        /// In milliseconds by the clock of this server. 0 until it fires.
+        std::shared_ptr<std::atomic<Int64>> fired_at;
     };
 
     /// Held while entries are applied, so by the task, by `applyToHeadInBackground` or by `activate`. Taken before the lock of the parts.
@@ -453,8 +457,8 @@ private:
 
     /// Of the last request that has read it.
     std::atomic<UInt64> log_length = 0;
-    /// `has_fired` of `next_entry_watch`, for those who must not wait for `apply_mutex`. Guarded by `state_mutex`.
-    std::shared_ptr<std::atomic<bool>> has_unread_entry;
+    /// `fired_at` of `next_entry_watch`, for those who must not wait for `apply_mutex`. Guarded by `state_mutex`.
+    std::shared_ptr<std::atomic<Int64>> has_unread_since;
     /// Since the last join, there was a moment without an entry left to apply.
     bool has_reached_head = false;
     std::atomic<Int64> acknowledged = -1;

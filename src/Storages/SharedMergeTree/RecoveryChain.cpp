@@ -3,6 +3,7 @@
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Core/UUID.h>
+#include <IO/ReadHelpers.h>
 #include <IO/SharedThreadPools.h>
 #include <Common/Exception.h>
 #include <Common/Hex.h>
@@ -144,6 +145,27 @@ UnorderedMapWithMemoryTracking<String, Delta> readListedDeltas(
     return result;
 }
 
+}
+
+std::optional<UInt64> findRecoverableGeneration(const SharedMergeTreeRecoveryObjects & objects)
+{
+    constexpr std::string_view prefix = "start-";
+    UInt64 newest = 0;
+    for (const auto & name : objects.list())
+    {
+        if (!name.starts_with(prefix))
+            continue;
+        UInt64 generation = 0;
+        if (!tryParse(generation, name.substr(prefix.size())) || generation == 0 || getGenerationStartName(generation) != name)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected recovery object {}", name);
+        newest = std::max(newest, generation);
+    }
+    if (!newest)
+        return {};
+    const auto end = objects.tryRead<GenerationEnd>(getGenerationEndName(newest));
+    if (end && end->decision == "disabled")
+        return {};
+    return newest;
 }
 
 std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation)

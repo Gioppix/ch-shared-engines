@@ -83,6 +83,12 @@ constexpr auto cancellation_period = std::chrono::milliseconds(100);
 /// How long a task of the background schedule pool waits for another thread that applies the log.
 constexpr UInt64 max_background_wait_ms = 5000;
 
+/// In milliseconds, as Keeper has it in `ctime`. Whoever reads it needs only seconds.
+Int64 getLocalTime()
+{
+    return 1000 * static_cast<Int64>(time(nullptr));
+}
+
 size_t getRetryDelay(size_t failures)
 {
     return std::min<size_t>(max_retry_ms, 100ul << std::min<size_t>(failures, 10));
@@ -286,15 +292,23 @@ bool SharedMergeTreePartsUpdater::isLogTooLongForSmallFiles() const
 
 std::optional<UInt64> SharedMergeTreePartsUpdater::tryGetLogLength() const
 {
-    std::shared_ptr<std::atomic<bool>> is_outdated;
+    std::shared_ptr<std::atomic<Int64>> unread_since;
     {
         std::lock_guard lock(state_mutex);
-        is_outdated = has_unread_entry;
+        unread_since = has_unread_since;
     }
     const UInt64 length = log_length;
-    if (!is_outdated || *is_outdated)
+    if (!unread_since || *unread_since)
         return {};
     return length;
+}
+
+Int64 SharedMergeTreePartsUpdater::getOldestUnappliedTime() const
+{
+    if (const Int64 since = oldest_unapplied_time)
+        return since;
+    std::lock_guard lock(state_mutex);
+    return has_unread_since ? has_unread_since->load() : 0;
 }
 
 Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
@@ -511,8 +525,8 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         }
         /// The entries before this position were not applied here, and their tokens are not known.
         storage.cleaner->onNewEpoch();
-        /// It belongs to the last session.
-        setNextEntryWatch({});
+        /// The last watch belongs to the last session, and until the first run nobody knows whether there are newer entries.
+        setNextEntryWatch(makeFiredWatch());
         oldest_unapplied_time = 0;
         has_reached_head = false;
         /// The session has written this at the end of the join.
@@ -570,8 +584,9 @@ std::optional<String> SharedMergeTreePartsUpdater::resume(const JoinedPtr & join
     }
     /// The last write can have lost its reply.
     is_published_known = false;
-    /// It belongs to the last session.
-    setNextEntryWatch({});
+    /// As in `activate`. If the watch has fired already, the replica has been behind since then, and not only since this session.
+    if (!next_entry_watch.fired_at || !*next_entry_watch.fired_at)
+        setNextEntryWatch(makeFiredWatch());
     state_changed.notify_all();
     task->schedule();
     resolving_task->schedule();
@@ -676,24 +691,33 @@ void SharedMergeTreePartsUpdater::handleClosedEpoch(const Joined & joined_)
 
 bool SharedMergeTreePartsUpdater::isWatchingNextEntry() const
 {
-    return next_entry_watch.has_fired && !*next_entry_watch.has_fired && next_entry_watch.entry == position + 1;
+    return next_entry_watch.fired_at && !*next_entry_watch.fired_at && next_entry_watch.entry == position + 1;
+}
+
+SharedMergeTreePartsUpdater::EntryWatch SharedMergeTreePartsUpdater::makeFiredWatch() const
+{
+    return {position + 1, std::make_shared<std::atomic<Int64>>(getLocalTime())};
 }
 
 bool SharedMergeTreePartsUpdater::watchNextEntry(const Joined & current)
 {
-    auto has_fired = std::make_shared<std::atomic<bool>>(false);
+    auto fired_at = std::make_shared<std::atomic<Int64>>(0);
     auto callback = std::make_shared<Coordination::WatchCallback>(
-        [has_fired, schedule = task->getWatchCallback()](const Coordination::WatchResponse & response)
+        [fired_at, schedule = task->getWatchCallback()](const Coordination::WatchResponse & response)
         {
-            /// First of all, so that the run which this starts reads the log.
-            *has_fired = true;
+            /// First of all, so that the run which this starts reads the log. This also happens if the task never gets a thread.
+            *fired_at = getLocalTime();
             (*schedule)(response);
         });
 
     const Int64 entry = position + 1;
     if (current.keeper->existsWatch(current.table->logPath(entry), nullptr, callback))
+    {
+        /// Under steady inserts this is the usual case. All earlier entries are applied, so the time begins again.
+        setNextEntryWatch(makeFiredWatch());
         return true;
-    setNextEntryWatch({entry, std::move(has_fired)});
+    }
+    setNextEntryWatch({entry, std::move(fired_at)});
     return false;
 }
 
@@ -701,7 +725,7 @@ void SharedMergeTreePartsUpdater::setNextEntryWatch(EntryWatch watch)
 {
     next_entry_watch = std::move(watch);
     std::lock_guard lock(state_mutex);
-    has_unread_entry = next_entry_watch.has_fired;
+    has_unread_since = next_entry_watch.fired_at;
 }
 
 void SharedMergeTreePartsUpdater::run()
@@ -767,7 +791,6 @@ void SharedMergeTreePartsUpdater::applyLog()
                 applyEntry(number, entry);
                 storage.cleaner->onEntry(entry, czxid, ctime);
             }
-            oldest_unapplied_time = 0;
 
             if (read->entries.size() < max_entries)
             {
@@ -778,6 +801,8 @@ void SharedMergeTreePartsUpdater::applyLog()
                 /// until then nobody else gets the lock, nobody who waits for the head gets an answer, and no position is written.
                 if (!isWatchingNextEntry() && watchNextEntry(*current))
                     task->schedule();
+                /// Only now, because until then the watch still has the time from before this run.
+                oldest_unapplied_time = 0;
                 break;
             }
             max_entries = getNextReadSize(max_entries, *read);
