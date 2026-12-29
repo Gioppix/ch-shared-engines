@@ -369,11 +369,15 @@ private:
         TrackedParts added, const VectorWithMemoryTracking<TrackedPartPtr> & removed, DetachedChange detached,
         SharedMergeTreeMutationsPtr new_mutations, EntryID last_entry);
     void writePosition(const Joined & current);
+    void startPositionPeriod(time_t now);
+    /// Can become earlier with each new entry.
+    time_t getNextPositionWrite(time_t now) const;
     /// Without this, removed parts would stay in memory although nobody reads them, and all of them would count as used.
     /// A task of its own, because it waits until their directories are deleted, and a slow disk must not hold back the log.
     void forgetRemovedParts() noexcept;
     /// Returns false as long as the position should wait for `forgetRemovedParts`. Without that, each merge would need two writes.
     bool tryForgetRemovedParts(time_t now);
+    void startForgetting(time_t now);
 
     void scheduleOpening(const TrackedPartPtr & part);
     void scheduleAllOpenings();
@@ -432,11 +436,13 @@ private:
     time_t forgetting_since = 0;
     /// The last watch that was set in this session. Changed only by `setNextEntryWatch`.
     EntryWatch next_entry_watch;
-    /// The last content of the position node, and when it can be written again.
+    /// The last content of the position node.
     SharedMergeTree::Position published;
     /// False after a write that has failed, because only its reply can be lost.
     bool is_published_known = false;
-    time_t next_position_write = 0;
+    /// The beginning of the period, and the number that its random part comes from.
+    time_t position_write_time = 0;
+    UInt64 position_jitter = 0;
     /// Until this position is published, the period does not count.
     std::atomic<Int64> awaited_position = -1;
 

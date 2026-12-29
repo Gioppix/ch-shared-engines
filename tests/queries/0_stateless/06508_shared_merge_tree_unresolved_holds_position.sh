@@ -2,7 +2,7 @@
 # Tags: zookeeper, no-fasttest, no-parallel, long
 # no-fasttest: needs S3
 # no-parallel: failpoints
-# long: a replica writes its position every 10 to 20 seconds
+# long: with `old_parts_lifetime = 160`, a replica writes its position every 10 to 20 seconds
 
 # The client also prints log messages of the server, and one of them can name another error than the statement.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
@@ -47,7 +47,7 @@ function get_last_entry()
 
 for i in 1 2; do
     # The cleaner must not remove entries of the log that the test looks at.
-    sql "CREATE TABLE r$i (k UInt64) ENGINE = SharedMergeTree('$path', '$i') ORDER BY k SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    sql "CREATE TABLE r$i (k UInt64) ENGINE = SharedMergeTree('$path', '$i') ORDER BY k SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1, old_parts_lifetime = 160"
 done
 epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/members' AND name = '1'")
 position="FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'position'"

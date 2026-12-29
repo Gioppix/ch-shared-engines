@@ -3,6 +3,7 @@
 #include <Core/BackgroundSchedulePool.h>
 #include <Interpreters/Context.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
+#include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
@@ -45,6 +46,11 @@ namespace ErrorCodes
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
+namespace MergeTreeSetting
+{
+    extern const MergeTreeSettingsSeconds old_parts_lifetime;
+}
+
 namespace FailPoints
 {
     extern const char smt_updater_fail_at_request[];
@@ -56,6 +62,7 @@ namespace FailPoints
     extern const char smt_log_limit_for_small_files_is_three[];
     extern const char smt_position_write_lose_reply[];
     extern const char smt_remove_parts_pause[];
+    extern const char smt_unpublished_entries_limit_is_three[];
     extern const char smt_updater_pause[];
     extern const char smt_updater_task_pause[];
 }
@@ -78,6 +85,11 @@ constexpr UInt64 max_log_length_for_small_files = 10'000;
 constexpr size_t max_opening_threads = 32;
 constexpr size_t max_retry_ms = 10'000;
 constexpr time_t position_period_seconds = 10;
+/// Usually others need the position only to clean, and that waits for `old_parts_lifetime`. So the period is a small part of it, up to this.
+constexpr time_t max_position_period_seconds = 30;
+constexpr time_t position_periods_in_lifetime = 16;
+/// The period does not get longer with so many new entries. Otherwise the log of a table with very many inserts would grow.
+constexpr Int64 max_unpublished_entries = 1000;
 constexpr size_t pinned_position_period_ms = 100;
 /// How often a waiting query looks whether it was cancelled.
 constexpr auto cancellation_period = std::chrono::milliseconds(100);
@@ -593,7 +605,7 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         published.applied = loaded.position;
         is_published_known = true;
         loaded = {};
-        next_position_write = time(nullptr) + position_period_seconds;
+        startPositionPeriod(time(nullptr));
     }
 
     /// Commits of the earlier epoch cannot succeed any more. Those that did are in the set of parts by now. Their objects stay:
@@ -899,7 +911,7 @@ void SharedMergeTreePartsUpdater::applyLog()
         /// Queries do not need the position in Keeper. Others only trim the log and delete objects later.
         tryLogCurrentException(log, "Cannot write the position");
         is_published_known = false;
-        next_position_write = time(nullptr) + position_period_seconds;
+        startPositionPeriod(time(nullptr));
         awaited_position = -1;
         task->scheduleAfter(1000 * position_period_seconds, /*overwrite=*/ false);
     }
@@ -1631,14 +1643,17 @@ void SharedMergeTreePartsUpdater::forgetRemovedParts() noexcept
     task->schedule();
 }
 
+void SharedMergeTreePartsUpdater::startForgetting(time_t now)
+{
+    forgetting = Forgetting::Running;
+    forgetting_since = now;
+    forgetting_task->schedule();
+}
+
 bool SharedMergeTreePartsUpdater::tryForgetRemovedParts(time_t now)
 {
     if (forgetting == Forgetting::No && has_removed_parts)
-    {
-        forgetting = Forgetting::Running;
-        forgetting_since = now;
-        forgetting_task->schedule();
-    }
+        startForgetting(now);
 
     if (forgetting == Forgetting::Running)
     {
@@ -1656,6 +1671,28 @@ bool SharedMergeTreePartsUpdater::tryForgetRemovedParts(time_t now)
     return true;
 }
 
+void SharedMergeTreePartsUpdater::startPositionPeriod(time_t now)
+{
+    position_write_time = now;
+    /// The replicas of a table must not write all at the same time.
+    position_jitter = thread_local_rng();
+}
+
+time_t SharedMergeTreePartsUpdater::getNextPositionWrite(time_t now) const
+{
+    auto get_end = [&](time_t period) { return position_write_time + period + static_cast<time_t>(position_jitter % period); };
+    const auto earliest = get_end(position_period_seconds);
+    if (now < earliest)
+        return earliest;
+
+    Int64 max_entries = max_unpublished_entries;
+    fiu_do_on(FailPoints::smt_unpublished_entries_limit_is_three, { max_entries = 3; });
+    if (!is_published_known || position - published.applied > max_entries || storage.canStatementsWaitForPosition())
+        return earliest;
+    const time_t lifetime = (*storage.getSettings())[MergeTreeSetting::old_parts_lifetime].totalSeconds();
+    return get_end(std::clamp(lifetime / position_periods_in_lifetime, position_period_seconds, max_position_period_seconds));
+}
+
 void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
 {
     /// Only in the session that has `active`: `joined` is empty as long as the epoch is only kept by signs of life. Whoever observes
@@ -1663,9 +1700,19 @@ void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
 
     /// Before anything else: after each entry, the rest would look at all removed parts that are still in use, which can be thousands.
     const time_t now = time(nullptr);
-    if (now < next_position_write && published.applied >= awaited_position)
+    if (auto next_run = getNextPositionWrite(now); now < next_run && published.applied >= awaited_position)
     {
-        task->scheduleAfter(1000 * (next_position_write - now), /*overwrite=*/ false);
+        /// The removed parts leave the memory more often than that.
+        if (forgetting == Forgetting::Done)
+            forgetting = Forgetting::No;
+        if (has_removed_parts)
+        {
+            const time_t next_forgetting = forgetting_since + position_period_seconds;
+            if (forgetting == Forgetting::No && now >= next_forgetting)
+                startForgetting(now);
+            next_run = std::min(next_run, now < next_forgetting ? next_forgetting : now + position_period_seconds);
+        }
+        task->scheduleAfter(1000 * (next_run - now), /*overwrite=*/ false);
         return;
     }
 
@@ -1718,8 +1765,7 @@ void SharedMergeTreePartsUpdater::writePosition(const Joined & current)
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected loss of the reply after the position was written");
     });
     published = std::move(record);
-    /// The replicas of a table must not write all at the same time.
-    next_position_write = now + position_period_seconds + thread_local_rng() % position_period_seconds;
+    startPositionPeriod(now);
 }
 
 MergeTreeData::MutableDataPartPtr SharedMergeTreePartsUpdater::findLocalPart(const String & uid) const

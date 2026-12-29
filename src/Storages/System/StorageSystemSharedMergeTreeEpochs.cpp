@@ -50,7 +50,9 @@ ColumnsDescription StorageSystemSharedMergeTreeEpochs::getColumnsDescription()
         {"last_sign_time", nullable(make_intrusive<DataTypeDateTime>()),
             "The last write to ClickHouse Keeper that shows that the replica was alive. An active replica does not have to write. NULL if the epoch is closed."},
         {"applied", nullable(make_intrusive<DataTypeInt64>()),
-            "The number of the last log entry that the replica has published as applied. It does so at most every 10 seconds."},
+            "The number of the last log entry that the replica has published as applied. "
+            "Under writes, it does so every 30 to 60 seconds, and more often with an `old_parts_lifetime` below 8 minutes, with a mutation that is not "
+            "done, or after 1,000 entries."},
         {"entries_behind", nullable(make_intrusive<DataTypeUInt64>()), "How many entries of the log come after `applied`."},
         {"entries_in_use", nullable(make_intrusive<DataTypeUInt64>()),
             "The number of applied log entries that have removed parts which the replica still uses, for example in a long query."},
