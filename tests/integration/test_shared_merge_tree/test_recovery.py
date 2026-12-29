@@ -12,7 +12,7 @@ for replica in (1, 2):
     cluster.add_instance(
         f"node{replica}",
         main_configs=["configs/storage.xml"],
-        macros={"replica": str(replica)},
+        macros={"replica": str(replica), "one": "one_table"},
         with_minio=True,
         with_zookeeper=True,
         keeper_required_feature_flags=["multi_read", "check_not_exists", "create_if_not_exists", "check_stat"],
@@ -305,11 +305,11 @@ def test_shard_is_down_for_too_many_statements():
 
 
 def test_shards_with_one_table():
-    """If the path of the table is the same in both shards, each of them would execute a statement, and `v + 1` would be added twice."""
+    """The path of the table is the same in both shards, because a macro has the same value on both servers. Each shard would execute a statement."""
     for shard, node in enumerate((node1, node2), start=1):
         node.query(f"CREATE DATABASE one_table ENGINE = Replicated('/clickhouse/databases/one_table', 's{shard}', '{{replica}}')")
     node1.query(
-        "CREATE TABLE one_table.t (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/one_table', '{replica}') ORDER BY k "
+        "CREATE TABLE one_table.t (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{one}', '{replica}') ORDER BY k "
         "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000",
         settings={"database_replicated_allow_replicated_engine_arguments": 1},
     )
