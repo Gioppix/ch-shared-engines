@@ -1236,7 +1236,11 @@ SharedMergeTreeSession::Look SharedMergeTreeSession::look(const Joined & current
     if (current.table->hasRecovery())
         paths.push_back(current.table->replacedPath());
     auto found = current.keeper->exists(paths);
-    if (found[0].error != Error::ZOK)
+    /// Only an absent node proves something. After any other error the epoch can still be open.
+    for (size_t i = 0; i < paths.size(); ++i)
+        if (found[i].error != Error::ZOK && found[i].error != Error::ZNONODE)
+            throw Coordination::Exception::fromPath(found[i].error, paths[i]);
+    if (found[0].error == Error::ZNONODE)
         return Look::Closed;
     const bool is_replaced = paths.size() > 1 && found[1].error == Error::ZOK;
     return is_replaced || (current.table->hasRecovery() && callbacks.has_recovery_problem()) ? Look::HasRecoveryProblem : Look::Good;
