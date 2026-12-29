@@ -349,8 +349,10 @@ SharedMergeTreeCleaner::Estimate SharedMergeTreeCleaner::estimateWork(const Shar
     const Int64 now = keeper_time_ms + static_cast<Int64>(keeper_time_watch.elapsedMilliseconds());
     Estimate res;
     size_t ready_entries = 0;
-    for (const auto & [number, entry] : waiting)
+    for (auto it = waiting.begin(); it != waiting.end(); ++it)
     {
+        const auto & [number, entry] = *it;
+        const auto next = std::next(it);
         const bool is_needed = look && (number > look->passed_by_all || look->in_use.contains(number));
         /// It can have removed parts long ago, also if it is the newest one.
         if (entry.is_unread)
@@ -361,11 +363,12 @@ SharedMergeTreeCleaner::Estimate SharedMergeTreeCleaner::estimateWork(const Shar
             continue;
         }
         /// The newest one stays. If it has removed parts, the round adds an empty one after it.
-        if (!entry.has_removed_parts && number == waiting.rbegin()->first)
+        if (!entry.has_removed_parts && next == waiting.end())
             continue;
-        Int64 ready_time = entry.age.ctime;
-        if (entry.has_removed_parts)
-            ready_time += entry.age.is_dropped ? dropped_lifetime_ms : lifetime_ms;
+        /// An entry without removed parts can go since the next one has come. In a quiet table it is much older than that.
+        const Int64 ready_time = entry.has_removed_parts
+            ? entry.age.ctime + (entry.age.is_dropped ? dropped_lifetime_ms : lifetime_ms)
+            : next->second.age.ctime;
         const bool is_ready = ready_time <= now;
         const bool is_late = ready_time + max_delay_ms <= now;
         res.is_finished &= !is_ready;

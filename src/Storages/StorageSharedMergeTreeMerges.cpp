@@ -951,7 +951,11 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     /// Only now, or tables without work would take the places. It is given back when the merge has its slot, or if there is none.
     const PlaceForAssignment place(getContext()->getMergeMutateExecutor()->getMaxTasksCount());
     if (!place)
-        return false;
+    {
+        /// There is work, and a place is often free again soon. Otherwise the table would wait longer each time, like one without work.
+        assignee.postpone(/*refused_by_executor=*/ true);
+        return true;
+    }
 
     /// If Keeper is short of memory, inserts and signs of life are more important than jobs.
     auto permit = SharedMergeTreeKeeperBackoff::get(*joined->keeper)->tryStart();
