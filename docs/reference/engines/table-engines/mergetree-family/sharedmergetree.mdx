@@ -32,6 +32,7 @@ SETTINGS storage_policy = 's3';
 - The table needs a disk that is backed by object storage. All replicas have to use the same bucket and prefix.
 - The server setting `shared_merge_tree_root_path` has to be the same on all servers that share tables, and must not change while there are any.
 - The database has to be `Atomic` or `Replicated`.
+- **All replicas of a table have to be in one shard**, both of the cluster that you name in `ON CLUSTER` and of a `Replicated` database. Each shard executes a statement such as `TRUNCATE`, `UPDATE` or `DELETE` once. With the replicas in two shards, `UPDATE v = v + 1 ON CLUSTER` adds twice, and a server that was down executes an old `TRUNCATE` when it comes back, and removes rows that were inserted since. For groups of servers with different tasks, define several clusters, but keep these replicas in one shard in each of them.
 - If the rows cannot be loaded again, create the table with `shared_merge_tree_recovery_period_seconds = 30`. Only such a table can be recovered if ClickHouse Keeper loses its data, and this cannot be turned on later. See [Recover tables after ClickHouse Keeper has lost its data](#recover-tables).
 
 The default settings are right for object storage. If the setting `compatibility` names a version before 27.1, set `load_marks_asynchronously = 1` and `load_primary_index_asynchronously = 1` as well. Otherwise queries on data that is not in the cache can be many times slower.
