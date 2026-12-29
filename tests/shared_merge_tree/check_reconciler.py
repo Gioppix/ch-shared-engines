@@ -2385,8 +2385,8 @@ class AuditTest(unittest.TestCase):
         dropped = f"/root/dropped_tables/{other}"
         self.nodes[dropped] = self.nodes[f"/root/tables/{INC}"].replace(INC, other)
         self.assertIn("survived drop", self.audit(creation_ids={dropped: 2})[1])
-        with patch.dict(self.nodes, {dropped: self.nodes[dropped] + "foreign: 1\n"}):
-            with self.assertRaisesRegex(ValueError, "unknown key 'foreign'"):
+        with patch.dict(self.nodes, {dropped: self.nodes[dropped] + "other: 1\n"}):
+            with self.assertRaisesRegex(ValueError, "unknown key 'other'"):
                 self.audit()
         for name in ("recovering", "abandoning", "dropping", "table"):
             with self.subTest(name=name), patch.dict(self.nodes, {f"/t/{name}-{EPOCH}": b""}):
@@ -3423,6 +3423,76 @@ class AuditTest(unittest.TestCase):
             with self.subTest(path=path, size=len(changed)), patch.dict(self.objects, {path: changed}):
                 with self.assertRaises(ValueError):
                     self.audit(expect_retained_drops=True)
+
+    def test_released_table(self):
+        """The lost table is in `dropped_tables`, and its blobs go, except for those that the recovered table uses."""
+        lost, first = self.recover()
+        node = f"/root/dropped_tables/{INC}"
+        text = self.nodes[f"/root/tables/{NEXT}"].replace(NEXT, INC).replace(NEXT_ROOT, EPOCH)
+        self.nodes[node] = text + "foreign: 1\n"
+        self.assertEqual(self.audit_recovered(), (0, ""))
+        for changed, message in (
+            (text, f"registry identity mismatch {INC}"),
+            (text + "foreign: 2\n", f"unexpected foreign of {INC}"),
+            (text + "foreign: 1\nreturnable: 1\n", "both foreign and returnable"),
+            (text.replace("shards: 1", "shards: 2") + "foreign: 1\n", f"identity mismatch for the released {INC}"),
+        ):
+            with self.subTest(registry=changed), patch.dict(self.nodes, {node: changed}), self.assertRaisesRegex(ValueError, message):
+                self.audit_recovered()
+        with patch.dict(self.objects):
+            self.objects.pop(BLOB)
+            self.assertIn(f"{INC}/{UID} of a lost table has 0 of 1 blobs", self.audit_recovered()[1])
+
+        # Whoever cleans the owner removes the references of tables that are gone.
+        unknown = "0" * 31 + "2"
+        for owner, holder, message in ((UID, unknown, ""), (UID, INC, ""), (f"{unknown}-i0", unknown, "reference mismatch"), (UID, NEXT, "reference mismatch")):
+            path = f"/root/refs/{owner}/{EPOCH}-c9"
+            reference = f"T: /t\nincarnation: {holder}\nown blobs: 1\nown bytes: 4\n"
+            with self.subTest(owner=owner, holder=holder), patch.dict(self.nodes, {f"/root/refs/{owner}": "", path: reference}):
+                self.assertIn(message, self.audit_recovered()[1])
+                self.assertEqual("pending reference" in self.output.getvalue(), not message)
+
+        # An attempt that has lost is registered, too.
+        other = "0" * 31 + "1"
+        attempt = {
+            f"recovery/{other}/{name}": self.objects[f"recovery/{NEXT}/{name}"].replace(NEXT.encode(), other.encode())
+            for name in ("table", "predecessors")
+        }
+        with patch.dict(self.objects, attempt), patch.dict(self.nodes, {f"/root/dropped_tables/{other}": text.replace(INC, other) + "foreign: 1\n"}):
+            self.assertEqual(self.audit_recovered(), (0, ""))
+            self.assertIn(f"released {other}", self.output.getvalue())
+        attempt.pop(f"recovery/{other}/table")
+        with patch.dict(self.objects, attempt):
+            self.assertEqual(self.audit_recovered(), (0, ""))
+            self.assertIn(f"permanent recovery/{other}/predecessors", self.output.getvalue())
+
+        # Nothing uses its blobs any more, so everything goes that decides nothing.
+        self.objects.pop(f"recovery_index/{zlib.crc32(b'/t'):08x}/{INC}")
+        self.assertIn(f"missing entry of {INC} in the index by path", self.audit_recovered()[1])
+        self.nodes = {path: data for path, data in self.nodes.items() if not path.startswith(("/t", "/root/tables/", "/root/refs/"))}
+        self.nodes[f"/root/dropped_tables/{NEXT}"] = text.replace(INC, NEXT).replace(EPOCH, NEXT_ROOT) + "returnable: 1\n"
+        permanent = r"recovery/[^/]+/(end|after-drop|predecessors|attempt-.*|(start|generation)-.*)|recovery_cross/.*"
+        self.objects = {path: data for path, data in self.objects.items() if re.fullmatch(permanent, path)}
+        end = self.put_end(NEXT, f"decision: dropped\nroot id: {NEXT_ROOT}\n")
+        after = f"recovery/{NEXT}/after-drop"
+        self.assertIn(f"the objects of {NEXT} were deleted before `after-drop` was written", self.audit()[1])
+        self.objects[after] = encode(f"decision: deleted\nroot id: {NEXT_ROOT}\n")
+        self.assertEqual(self.audit(), (0, ""))
+        with patch.dict(self.objects, {after: encode(f"decision: deleted\nroot id: {EPOCH}\n")}), self.assertRaisesRegex(ValueError, "unsupported decision"):
+            self.audit()
+        self.nodes.pop(node)
+        self.nodes.pop(f"/root/dropped_tables/{NEXT}")
+        self.objects |= attempt
+        self.assertEqual(self.audit(), (0, ""))
+        for path in (f"{lost}end", f"{lost}attempt-{NEXT}", end, after, f"recovery/{NEXT}/predecessors", *attempt):
+            self.assertIn(f"permanent {path}", self.output.getvalue())
+        # The right went on to another root, or the attempt can still win.
+        for path, changed in (
+            (end, encode(f"decision: dropped\nroot id: {EPOCH}\n")),
+            (f"{lost}end", encode(f"decision: successor\nroot id: {NEXT_ROOT}\nsuccessor: {other}\n")),
+        ):
+            with self.subTest(path=path), patch.dict(self.objects, {path: changed}):
+                self.assertIn("orphan", self.audit()[1])
 
     def test_last_steps_of_dropped_tables(self):
         """When the blobs are gone: the index, the chain, `table`, the node. What was decided stays."""
