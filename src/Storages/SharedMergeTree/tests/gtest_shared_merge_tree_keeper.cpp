@@ -4165,7 +4165,7 @@ TEST_F(SharedMergeTreeKeeperTest, Update)
     /// Another base, as after a recovery, and ranges that have to stay.
     const auto numbers = serializeRecord(BlockNumbers{100, {{100, 105}}, {}});
     zk->set(table.blockNumbersPath("other"), numbers);
-    SharedMergeTreeKeeper fresh(marker, registry);
+    SharedMergeTreeKeeper fresh(marker, registry, /*has_recovery_=*/ false);
 
     auto update = fresh.allocateUpdate(client, joined, {"all", "other", "untouched"}, AttemptID{owner.epoch, 'f', 1});
     EXPECT_EQ(update->blockNumbers(), (Update::BlockNumbers{{"all", 1}, {"other", 101}, {"untouched", 1}}));
