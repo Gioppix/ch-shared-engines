@@ -41,7 +41,7 @@ SELECT metric, toFloat64(value) FROM system.metrics WHERE metric = 'ReadonlyRepl
 | `SharedMergeTreeMaxTimeSinceCleaning` above 86,400 | at once | nothing was deleted for a day, the bucket grows | "The bucket grows" |
 | `SharedMergeTreeMaxObjectsDeletedInHour` far above the usual | at once | a large partition was dropped, or something deletes too much | "Too much is deleted" |
 | `SharedMergeTreeMaxUnresolvedAttempts` above 0 | 30 minutes | it is not known whether some inserts were committed | "Keeper is away" |
-| a row in `system.shared_merge_tree_dropped` that is older than 10 days, or has the state `removing records` for more than an hour | | the objects of a dropped table stay | `last_error` there, on all servers. If it says that no object `end` says that the table was dropped, and the server that has dropped it never comes back: create a table with this `path` and the same storage policy, and drop it. `CREATE` finishes the old drop first |
+| a row in `system.shared_merge_tree_dropped` that is older than 10 days, or has the state `removing records` for more than an hour | | the objects of a dropped table stay | `last_error` there, on all servers. If the server that has dropped the table never comes back, another one with a table on the same disk finishes the drop |
 
 The times and the 300 seconds are a proposal and have not been tried in operation.
 
