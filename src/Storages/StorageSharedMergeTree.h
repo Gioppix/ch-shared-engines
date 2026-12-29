@@ -303,6 +303,9 @@ private:
     /// Writes the definition of the table on this server after it was changed in memory by `applySchema`.
     void writeDefinition();
 
+    /// Until this replica has the state that the query needs. The parts need not be open after that.
+    void waitForStateOfQuery(const ContextPtr & local_context, const CheckCancelled & check_cancelled) const;
+
     /// Whether this server got the statement and changes the definition in the `Replicated` database for all of its replicas. Through an `Alias`,
     /// a statement can come from another database than the one of this table, and that one has no definition of it.
     bool changesDefinitionInDatabase(const ContextPtr & query_context) const;
@@ -313,9 +316,6 @@ private:
     void alterLocally(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder);
     void alterSchema(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard);
     /// Throws if an unfinished mutation, as this replica knows them, needs something that the `ALTER` changes.
-    /// Until this replica has the state that the query needs. The parts need not be open after that.
-    void waitForStateOfQuery(const ContextPtr & local_context, const CheckCancelled & check_cancelled) const;
-
     using CheckMutations = std::function<void()>;
     /// Commits the entry and returns its number.
     Int64 commitAlter(
