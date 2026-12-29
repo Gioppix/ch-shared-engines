@@ -275,6 +275,8 @@ private:
 
     /// Nothing if the database of the table has another engine.
     DatabasePtr getReplicatedDatabase() const;
+    /// Empty if the database of the table has another engine.
+    String getReplicatedDatabasePath() const;
 
     SharedMergeTreeSession::Definition getDefinition() const;
     /// Not at the start of a server, and not if the default in its configuration has changed: a table that exists has to work.
@@ -304,6 +306,7 @@ private:
 
     /// For an `ALTER` that replaces the definition in the `Replicated` database by the one of this shard, which has the structure `metadata`.
     /// Throws if they differ, because the shard has missed another `ALTER`: nobody would get that one from the definition any more.
+    /// Only if `SharedMergeTreeDatabaseEntry::needsDefinition`.
     void checkDefinitionInDatabase(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const;
     /// Settings and comments belong to this server only.
     void alterLocally(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder);

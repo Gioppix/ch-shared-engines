@@ -428,7 +428,7 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
     /// So every replica, and every retry here, understands the same partitions.
     resolvePartitionIdsOfScopedCommands(mutation.commands, query_context);
 
-    SharedMergeTreeDatabaseEntry database_entry(query_context, hasRecovery());
+    SharedMergeTreeDatabaseEntry database_entry(query_context, getReplicatedDatabasePath(), hasRecovery());
     const auto entry = commitMutation(
         mutation, /*schema=*/ nullptr, /*only_version=*/ {}, /*wait_for_mutations=*/ {}, database_entry, query_context, check_cancelled);
     try

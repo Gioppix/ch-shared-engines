@@ -314,6 +314,12 @@ DatabasePtr StorageSharedMergeTree::getReplicatedDatabase() const
     return database->getEngineName() == "Replicated" ? database : nullptr;
 }
 
+String StorageSharedMergeTree::getReplicatedDatabasePath() const
+{
+    const auto database = getReplicatedDatabase();
+    return database ? getReplicatedDatabaseZooKeeperPath(database) : String();
+}
+
 StorageSharedMergeTree::~StorageSharedMergeTree()
 {
     try
@@ -1191,7 +1197,8 @@ ReplicatedQueryState StorageSharedMergeTree::getReplicatedQueryState(const Repli
     const auto & created = joined->table->getMarker().database_entry;
     if (created && created->zookeeper_path == query.zookeeper_path && created->czxid == query.czxid && query.number <= created->number)
         return ReplicatedQueryState::Contained;
-    return SharedMergeTreeDatabaseEntry::isExecutedByAnyShard(query, *joined) ? ReplicatedQueryState::Contained : ReplicatedQueryState::Needed;
+    return SharedMergeTreeDatabaseEntry::isExecutedByAnyShard(query, getReplicatedDatabasePath(), *joined)
+        ? ReplicatedQueryState::Contained : ReplicatedQueryState::Needed;
 }
 
 void StorageSharedMergeTree::waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped)

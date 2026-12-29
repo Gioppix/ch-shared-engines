@@ -152,6 +152,32 @@ for recovery in 0 10000; do
     sql "DROP TABLE $db.t SYNC"
 done
 
+echo "-- an alias in the database leads to a table outside of it"
+one_shard_path="/test/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/one_shard"
+one_shard_db="${CLICKHOUSE_DATABASE}_one_shard"
+sql "CREATE DATABASE $one_shard_db ENGINE = Replicated('$one_shard_path', 's1', 'r1')"
+sql "CREATE TABLE outside (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/outside', '1')
+    ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "INSERT INTO outside VALUES (1, 10)"
+# With several shards, each of them would execute the statement in the same table.
+for name in "$db" "$one_shard_db"; do
+    sql "CREATE TABLE $name.outside ENGINE = Alias('$CLICKHOUSE_DATABASE', 'outside')"
+    for command in "MODIFY COMMENT 'of the table'" "ADD COLUMN c UInt64 DEFAULT v" "UPDATE v = v + 1 WHERE 1"; do
+        echo "$command $(sql "ALTER TABLE $name.outside $command" --mutations_sync 1 | grep -o -m1 'SUPPORT_IS_DISABLED\|LOGICAL_ERROR')"
+    done
+    sql "SELECT * FROM outside"
+    echo "TRUNCATE $(sql "TRUNCATE TABLE $name.outside" | grep -o -m1 'SUPPORT_IS_DISABLED\|LOGICAL_ERROR')"
+    sql "SELECT count() FROM outside"
+done
+# Under the same name, the database has the definition of the alias. It must not get the one of the table.
+sql "SELECT path = '$one_shard_path/metadata', extract(value, 'ENGINE = (\\w+)') FROM system.zookeeper
+    WHERE path IN ('$one_shard_path/metadata', '$db_path/metadata') AND name = 'outside' ORDER BY ALL"
+sql "SELECT comment FROM system.tables WHERE database = currentDatabase() AND name = 'outside'"
+sql "INSERT INTO outside (k, v) VALUES (2, 20)"
+sql "ALTER TABLE outside MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+sql "DROP DATABASE $one_shard_db SYNC"
+sql "SELECT * FROM outside"
+
 echo "-- every entry that was executed is also finished"
 sql "SELECT count() > 20, countIf(finished != 1) FROM
     (SELECT replaceOne(path, '/shards/s1', '') AS entry FROM system.zookeeper

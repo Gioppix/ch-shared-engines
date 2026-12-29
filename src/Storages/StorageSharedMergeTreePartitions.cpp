@@ -612,7 +612,7 @@ private:
     {
         if (!database_transaction || database_transaction->isExecuted())
             return;
-        SharedMergeTreeDatabaseEntry::checkTable(database_transaction, joined);
+        SharedMergeTreeDatabaseEntry::checkTable(database_transaction, storage.getReplicatedDatabasePath(), joined);
         if (is_report_deferred)
             database_transaction->moveOpsBeforeReportTo(database_ops);
         else
@@ -755,7 +755,7 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
     search.repeat("the search for partitions", [&](const JoinedPtr & joined)
     {
         /// Before the first commit, because only the last one contains the operations of the database.
-        SharedMergeTreeDatabaseEntry::checkTable(query_context->getZooKeeperMetadataTransaction(), *joined);
+        SharedMergeTreeDatabaseEntry::checkTable(query_context->getZooKeeperMetadataTransaction(), getReplicatedDatabasePath(), *joined);
         partition_ids.clear();
         if (partition_id)
             partition_ids.push_back(*partition_id);
@@ -1824,7 +1824,7 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
     statement.run(command, [&](const JoinedPtr & joined)
     {
         /// Before the parts are copied.
-        SharedMergeTreeDatabaseEntry::checkTable(query_context->getZooKeeperMetadataTransaction(), *joined);
+        SharedMergeTreeDatabaseEntry::checkTable(query_context->getZooKeeperMetadataTransaction(), getReplicatedDatabasePath(), *joined);
         /// After the end of a session, one of the tables is faster than the other. This error is tried again.
         const auto source_joined = source.session->tryGetJoinedForInsert();
         if (!source_joined || source_joined->keeper != joined->keeper)
