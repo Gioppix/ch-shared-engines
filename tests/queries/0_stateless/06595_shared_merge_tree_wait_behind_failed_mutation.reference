@@ -1,0 +1,13 @@
+-- another partition
+1	10
+2	15
+-- the same partition
+The mutation 0000000002 was accepted, but it has to wait for the earlier mutation 0000000000, which fails for the part 1_0_0_0
+the first one fails
+(UNFINISHED)
+0000000000	0
+0000000001	1
+0000000002	0
+-- after KILL MUTATION
+1	115
+2	115

@@ -39,6 +39,7 @@ namespace ErrorCodes
     extern const int KEEPER_EXCEPTION;
     extern const int LOGICAL_ERROR;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int UNFINISHED;
 }
 
 namespace FailPoints
@@ -464,6 +465,7 @@ void StorageSharedMergeTree::waitForDoneMutation(const String & id, UInt64 mutat
             checkMutationStatus(status, {id});
             if (status->is_done)
                 break;
+            throwIfHeldBack(id);
             mutation_statuses_changed.wait_for(lock, std::chrono::milliseconds(max_wait_ms));
         }
     }
@@ -471,6 +473,32 @@ void StorageSharedMergeTree::waitForDoneMutation(const String & id, UInt64 mutat
     waitForRecovery(done_position);
     if (mutations_sync >= 2)
         waitForActiveReplicas(done_position, check_cancelled);
+}
+
+void StorageSharedMergeTree::throwIfHeldBack(const String & id) const
+{
+    const auto mutations = updater->getMutations();
+    const auto & entries = mutations->getEntries();
+    const auto own = entries.find(id);
+    if (own == entries.end())
+        return;
+    const auto & own_blocks = own->second->block_numbers;
+    for (const auto & [earlier_id, earlier] : entries)
+    {
+        const auto it = mutation_statuses.find(earlier_id);
+        if (it == mutation_statuses.end() || it->second.is_done || it->second.latest_fail_reason.empty())
+            continue;
+        const auto & part = it->second.latest_failed_part;
+        const auto partition = MergeTreePartInfo::fromPartName(part, format_version).getPartitionId();
+        const auto own_block = own_blocks.find(partition);
+        const auto earlier_block = earlier->block_numbers.find(partition);
+        if (own_block == own_blocks.end() || earlier_block == earlier->block_numbers.end() || earlier_block->second >= own_block->second)
+            continue;
+        throw Exception(ErrorCodes::UNFINISHED,
+            "The mutation {} was accepted, but it has to wait for the earlier mutation {}, which fails for the part {}: {} "
+            "The mutation {} is not lost and goes on when the earlier one is done, or was given up with KILL MUTATION. Do not repeat the statement, "
+            "otherwise it is applied twice", id, earlier_id, part, it->second.latest_fail_reason, id);
+    }
 }
 
 bool StorageSharedMergeTree::waitForMutationsBeforeAlter(
