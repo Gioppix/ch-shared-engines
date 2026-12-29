@@ -829,6 +829,7 @@ DDLTaskPtr DatabaseReplicatedDDLWorker::initAndCheckTask(const String & entry_na
         }
         if (stop_flag)
             throw Exception(ErrorCodes::UNFINISHED, "Replication was stopped");
+        task->is_committed_by_this_host = true;
         task->waited_for_initial_query_ms = watch.elapsedMilliseconds();
         task->is_initial_query = task->is_initial_query && zookeeper->exists(task->getFinishedNodePath());
     }

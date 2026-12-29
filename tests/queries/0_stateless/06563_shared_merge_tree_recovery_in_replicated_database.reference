@@ -6,10 +6,16 @@ reported by	1
 reported by	0
 reported by	1
 0
+reported by	0
+reported by	1
+8
 -- the statement names another table: view
 reported by	0
 reported by	1
 0
+reported by	0
+reported by	1
+8
 -- the statement is killed before that. The worker of the database reports it
 (QUERY_WAS_CANCELLED)
 reported by	0
@@ -19,7 +25,11 @@ reported by	1
 reported by	0
 reported by	1
 6
--- the same, and the table is restarted
+-- the table is restarted: kill
+reported by	0
+reported by	1
+7
+-- the table is restarted: restart
 reported by	0
 reported by	1
 7

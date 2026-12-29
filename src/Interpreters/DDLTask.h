@@ -133,7 +133,8 @@ struct DDLTaskBase
     ExecutionStatus execution_status;
     bool was_executed = false;
 
-    /// Only for `DatabaseReplicated`, see `DDLWorker::waitForDurability`.
+    /// Only for `DatabaseReplicated`, see `DDLWorker::waitForDurability`. This host has executed the query already, only the report is missing.
+    bool is_committed_by_this_host = false;
     UInt64 waited_for_initial_query_ms = 0;
     bool is_reported = true;
 

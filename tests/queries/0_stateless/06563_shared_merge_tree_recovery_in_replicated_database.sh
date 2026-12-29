@@ -71,8 +71,14 @@ function wait_for_report()
 # It is committed, too, and waits. A second execution of the `TRUNCATE` would remove this row.
 function insert_later()
 {
-    sql "INSERT INTO $db.t VALUES ($1)" > /dev/null &
-    wait_for "SELECT groupArray(k) = [$1] FROM $db.t"
+    sql "INSERT INTO $db.${2:-t} VALUES ($1)" > /dev/null &
+    wait_for "SELECT groupArray(k) = [$1] FROM $db.${2:-t}"
+}
+
+function kill_truncate()
+{
+    sql "KILL QUERY WHERE query_id = '$1' SYNC FORMAT Null"
+    wait_for "SELECT count() = 0 FROM system.processes WHERE query_id = '$1'"
 }
 
 function get_error()
@@ -126,6 +132,19 @@ for table in alias view; do
     cat "$result"
     show_reports
     sql "SELECT count() FROM $db.$table"
+
+    # The same, and it is killed.
+    sql "INSERT INTO $db.$table VALUES (0)"
+    sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
+    start_truncate "${CLICKHOUSE_DATABASE}_killed_$table" $table
+    insert_later 8 $table
+    kill_truncate "${CLICKHOUSE_DATABASE}_killed_$table"
+    show_reports
+    sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+    wait
+    wait_for_report
+    show_reports
+    sql "SELECT k FROM $db.$table"
     sql "DROP TABLE $db.$table"
 done
 
@@ -133,8 +152,7 @@ echo "-- the statement is killed before that. The worker of the database reports
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
 start_truncate "${CLICKHOUSE_DATABASE}_2"
 insert_later 3
-sql "KILL QUERY WHERE query_id = '${CLICKHOUSE_DATABASE}_2' SYNC FORMAT Null"
-wait_for "SELECT count() = 0 FROM system.processes WHERE query_id = '${CLICKHOUSE_DATABASE}_2'"
+kill_truncate "${CLICKHOUSE_DATABASE}_2"
 get_error
 show_reports
 sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
@@ -159,24 +177,28 @@ wait_for_report
 show_reports
 sql "SELECT k FROM $db.t"
 
-echo "-- the same, and the table is restarted"
-sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
-start_truncate "${CLICKHOUSE_DATABASE}_restarted"
-insert_later 7
-sql "KILL QUERY WHERE query_id = '${CLICKHOUSE_DATABASE}_restarted' SYNC FORMAT Null"
-# The table is detached as long as this is on, but for not more than ten seconds.
-sql "SYSTEM ENABLE FAILPOINT restart_replica_fail_after_detach"
-errors=$(sql "SELECT sum(value) FROM system.errors WHERE name = 'UNKNOWN_TABLE'")
-sql "SYSTEM RESTART REPLICA $db.t" &
-wait_for "SELECT sum(value) > $errors FROM system.errors WHERE name = 'UNKNOWN_TABLE'"
-sql "SYSTEM DISABLE FAILPOINT restart_replica_fail_after_detach"
-wait
-show_reports
-sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
-wait_for_report
-show_reports
-wait_for "SELECT count() FROM $db.t"
-sql "SELECT k FROM $db.t"
+# In the first case, the worker waits already. In the second one, the restart ends the statement, and the worker takes the entry over while there
+# is no table.
+for first in kill restart; do
+    echo "-- the table is restarted: $first"
+    sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
+    start_truncate "${CLICKHOUSE_DATABASE}_$first"
+    insert_later 7
+    [[ $first == kill ]] && kill_truncate "${CLICKHOUSE_DATABASE}_$first"
+    # The table is detached as long as this is on, but for not more than ten seconds.
+    sql "SYSTEM ENABLE FAILPOINT restart_replica_fail_after_detach"
+    errors=$(sql "SELECT sum(value) FROM system.errors WHERE name = 'UNKNOWN_TABLE'")
+    sql "SYSTEM RESTART REPLICA $db.t" &
+    wait_for "SELECT sum(value) > $errors FROM system.errors WHERE name = 'UNKNOWN_TABLE'"
+    sql "SYSTEM DISABLE FAILPOINT restart_replica_fail_after_detach"
+    wait
+    show_reports
+    sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
+    wait_for_report
+    show_reports
+    wait_for "SELECT count() FROM $db.t"
+    sql "SELECT k FROM $db.t"
+done
 
 echo "-- another statement was reported and still waits for its mutation. It does not stop the queue"
 sql "CREATE TABLE $db.slow (k UInt64, v UInt64) ENGINE = ReplicatedMergeTree ORDER BY k"

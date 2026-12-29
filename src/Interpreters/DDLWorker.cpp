@@ -826,12 +826,26 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
                     /// It's not CREATE DATABASE
                     table_id = context->tryResolveStorageID(*query_with_table, Context::ResolveOrdinary);
                     storage = DatabaseCatalog::instance().tryGetTable(table_id, context);
+                    /// `SYSTEM RESTART REPLICA` takes the table away and holds this guard until it is back. Without the table, nobody would
+                    /// see that only one replica of the shard may execute the task.
+                    if (!storage && !table_id.database_name.empty() && canBeExecutedOnLeader(task.query))
+                    {
+                        const auto guard = DatabaseCatalog::instance().getDDLGuard(table_id.database_name, table_id.table_name, nullptr);
+                        storage = DatabaseCatalog::instance().tryGetTable(table_id, context);
+                    }
                 }
 
                 task.execute_on_single_replica = storage && taskShouldBeExecutedOnLeader(task.query, storage) && !task.is_circular_replicated;
             }
 
-            if (task.execute_on_single_replica)
+            if (isAlreadyExecuted(task, *zookeeper))
+            {
+                LOG_DEBUG(log, "Task {} has already been executed, only its report is missing", task.entry_name);
+                task.execution_status = ExecutionStatus(0);
+                if (auto op = task.getOpToUpdateLogPointer())
+                    task.ops.push_back(op);
+            }
+            else if (task.execute_on_single_replica)
             {
                 retriable = !tryExecuteQueryOnSingleReplica(task, storage, task.entry_path, zookeeper, execute_on_single_replica_lock);
             }
@@ -957,7 +971,17 @@ void DDLWorker::waitForDurability(DDLTaskBase & task, const StorageID & table_id
 }
 
 
-bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage)
+bool DDLWorker::isAlreadyExecuted(const DDLTaskBase & task, zkutil::ZooKeeper & zookeeper) const
+{
+    if (task.is_committed_by_this_host)
+        return true;
+    /// Otherwise `tryExecuteQueryOnSingleReplica` looks. An `Alias` or a materialized view does not say that it is replicated as long as its
+    /// target is away.
+    return !task.is_initial_query && !task.execute_on_single_replica && dynamic_cast<const DatabaseReplicatedTask *>(&task)
+        && canBeExecutedOnLeader(task.query) && zookeeper.exists(zkutil::joinZooKeeperPath(task.getShardNodePath(), "executed"));
+}
+
+bool DDLWorker::canBeExecutedOnLeader(const ASTPtr & ast_ddl)
 {
     /// Pure DROP queries have to be executed on each node separately
     if (auto * query = ast_ddl->as<ASTDropQuery>(); query && query->kind != ASTDropQuery::Kind::Truncate)
@@ -989,16 +1013,28 @@ bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const Stora
             alter->isCommentAlter() ||
             alter->isSettingsOrCommentAlter())
             return false;
+    }
 
-        /// A materialized view hands the mutations of an `ALTER` to its inner table, so for an `ALTER` made of mutations
-        /// only, the inner table's replication decides where it runs.
-        auto is_mutation = [](const ASTPtr & child)
-        {
-            const auto * command = child->as<ASTAlterCommand>();
-            return command->type != ASTAlterCommand::EXECUTE_COMMAND && !AlterCommand::parse(command) && !PartitionCommand::parse(command);
-        };
-        if (auto view = castStorage<StorageMaterializedView>(storage, DeferredTable::Load); view && view->hasInnerTable()
-            && alter->command_list && std::ranges::all_of(alter->command_list->children, is_mutation))
+    return true;
+}
+
+bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage)
+{
+    if (!canBeExecutedOnLeader(ast_ddl))
+        return false;
+
+    /// A materialized view hands a `TRUNCATE` and the mutations of an `ALTER` to its inner table, so for a `TRUNCATE` and for an `ALTER`
+    /// made of mutations only, the inner table's replication decides where it runs.
+    auto is_mutation = [](const ASTPtr & child)
+    {
+        const auto * command = child->as<ASTAlterCommand>();
+        return command->type != ASTAlterCommand::EXECUTE_COMMAND && !AlterCommand::parse(command) && !PartitionCommand::parse(command);
+    };
+    const auto * alter = ast_ddl->as<ASTAlterQuery>();
+    if (ast_ddl->as<ASTDropQuery>()
+        || (alter && alter->command_list && std::ranges::all_of(alter->command_list->children, is_mutation)))
+    {
+        if (auto view = castStorage<StorageMaterializedView>(storage, DeferredTable::Load); view && view->hasInnerTable())
         {
             auto target = view->tryGetTargetTable();
             return target && target->supportsReplication();

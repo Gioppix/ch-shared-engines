@@ -1,0 +1,10 @@
+-- the table is being restarted on one replica of each shard
+s1_r1	[2]
+s1_r2	[2]
+s2_r1	[3]
+s2_r2	[3]
+-- the statement names a materialized view, and one replica of each shard is away
+s1_r1	[2]
+s1_r2	[2]
+s2_r1	[3]
+s2_r2	[3]

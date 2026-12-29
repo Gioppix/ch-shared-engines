@@ -149,6 +149,12 @@ protected:
 
     /// Check that query should be executed on leader replica only
     static bool taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage);
+    /// Whether that depends on the table at all.
+    static bool canBeExecutedOnLeader(const ASTPtr & ast_ddl);
+
+    /// Whether this host, or another replica of its shard, has executed a task of a `Replicated` database already. The table can have new
+    /// rows since then, so a second execution would lose them.
+    bool isAlreadyExecuted(const DDLTaskBase & task, zkutil::ZooKeeper & zookeeper) const;
 
     /// Executes query only on leader replica in case of replicated table.
     /// Queries like TRUNCATE/ALTER .../OPTIMIZE have to be executed only on one node of shard.
