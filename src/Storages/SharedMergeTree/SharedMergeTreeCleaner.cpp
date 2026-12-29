@@ -34,6 +34,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_cleaner_many_entries_is_ten[];
     extern const char smt_cleaner_pause_after_entry[];
     extern const char smt_finish_cleaning_zk_fail_after_op[];
     extern const char smt_slow_deletion_of_objects[];
@@ -66,11 +67,17 @@ constexpr UInt64 max_referenced_age_ms = 3600 * 1000;
 constexpr size_t entries_worth_a_round = 100;
 /// ... or if one of them could have gone for so many periods. The time between two looks in vain does not get longer either.
 constexpr UInt64 max_delay_periods = 10;
-/// If so many entries wait, the replica looks in each period.
-constexpr size_t many_entries = 1000;
 /// A table that waits for something gets a round at least that often, in case a look overlooks what it waits for.
 constexpr UInt64 max_periods_without_round = 120;
 constexpr std::string_view lost_writes_message = "Keeper has lost writes of this table, so nothing of it is deleted";
+
+/// If so many entries wait, the replica looks in each period.
+bool isMany(size_t entries)
+{
+    size_t limit = 1000;
+    fiu_do_on(FailPoints::smt_cleaner_many_entries_is_ten, { limit = 10; });
+    return entries > limit;
+}
 
 }
 
@@ -388,7 +395,7 @@ bool SharedMergeTreeCleaner::isRoundNeeded(const Joined & current)
     must_run = must_run || look->is_deleting || look->epochs != last_look->epochs || look->retired_pzxid != last_look->retired_pzxid
         || std::ranges::any_of(look->inactive_epochs, [&](const auto & epoch) { return !observed_epochs.contains(epoch); });
     const auto estimate = estimateWork(&*look);
-    const bool has_many_entries = look->log.size() > many_entries;
+    const bool has_many_entries = isMany(look->log.size());
     const bool is_everybody_active = look->inactive_epochs.empty();
     last_look = std::move(look);
     if (must_run || estimate.is_worth_a_round)
