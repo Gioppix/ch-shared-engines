@@ -263,6 +263,9 @@ private:
     void initializeOverlay(const String & relative_data_path_);
     void checkDefinition(const StorageInMemoryMetadata & metadata_, const MergeTreeSettings & settings) const;
 
+    /// Nothing if the database of the table has another engine.
+    DatabasePtr getReplicatedDatabase() const;
+
     SharedMergeTreeSession::Definition getDefinition() const;
     /// Throws if this server would read another place than the other replicas, or if a new replica has another structure.
     void checkTable(const SharedMergeTreeKeeper::OpenResult & table, bool is_create) const;

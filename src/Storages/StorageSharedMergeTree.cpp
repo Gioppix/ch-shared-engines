@@ -165,17 +165,6 @@ std::function<void()> getCheckCancelled()
     };
 }
 
-/// Nothing if the database of the table has another engine.
-DatabasePtr getReplicatedDatabase(const StorageID & table_id)
-{
-    /// `RENAME DATABASE` changes the catalog before the name in this table, so the name can lead to nothing for a moment.
-    /// The UUID leads to the database as soon as the table is attached, and no database is renamed before that.
-    auto database = table_id.hasUUID() ? DatabaseCatalog::instance().tryGetByUUID(table_id.uuid).first : nullptr;
-    if (!database)
-        database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
-    return database->getEngineName() == "Replicated" ? database : nullptr;
-}
-
 SharedMergeTreeSession::Identity getIdentity(const TableZnodeInfo & info, const StorageID & table_id, const ContextPtr & context)
 {
     return {
@@ -269,7 +258,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
             .check_database_replica = [this]
             {
-                const auto database = getReplicatedDatabase(getStorageID());
+                const auto database = getReplicatedDatabase();
                 if (!database)
                     return;
                 if (isReplicatedDatabaseReplicaRegistered(database))
@@ -286,7 +275,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             },
             .get_database_replica = [this]() -> std::optional<DatabaseReplica>
             {
-                const auto database = getReplicatedDatabase(getStorageID());
+                const auto database = getReplicatedDatabase();
                 if (!database)
                     return {};
                 return DatabaseReplica{
@@ -299,6 +288,17 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     /// Before the definition is written on this server: `ATTACH` never takes a name that it does not find.
     if (!expectsExistingState(mode))
         session->create(getDefinition(), create_query_zookeeper_retries_info);
+}
+
+DatabasePtr StorageSharedMergeTree::getReplicatedDatabase() const
+{
+    const auto table_id = getStorageID();
+    /// `RENAME DATABASE` changes the catalog before the name in this table, so the name can lead to nothing for a moment.
+    /// The UUID leads to the database as soon as the table is attached, and no database is renamed before that.
+    auto database = table_id.hasUUID() ? DatabaseCatalog::instance().tryGetByUUID(table_id.uuid).first : nullptr;
+    if (!database)
+        database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
+    return database->getEngineName() == "Replicated" ? database : nullptr;
 }
 
 StorageSharedMergeTree::~StorageSharedMergeTree()
@@ -516,7 +516,7 @@ void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult 
     /// A `Replicated` database repeats a `CREATE` from its log when other replicas have already executed a later `ALTER`. And it creates a table
     /// from the newest definition when this shard has not executed the last `ALTER` yet. Only what no `ALTER` can change has to be equal.
     if (loading_mode == LoadingStrictnessLevel::SECONDARY_CREATE
-        || (expectsExistingState(loading_mode) && getReplicatedDatabase(getStorageID())))
+        || (expectsExistingState(loading_mode) && getReplicatedDatabase()))
     {
         checkSchema({.metadata = table.metadata, .columns = table.columns, .version = table.metadata_version});
         return;
