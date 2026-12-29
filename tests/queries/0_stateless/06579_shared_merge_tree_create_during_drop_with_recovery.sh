@@ -26,8 +26,8 @@ function create()
         SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1"
 }
 
+# Without rows, because the audit after the test does not wait until the objects of a dropped table are deleted.
 create 1
-sql "INSERT INTO r1 VALUES (1)"
 
 sql "SYSTEM ENABLE FAILPOINT smt_create_table_pause_before_recovery_check"
 create 2 &
