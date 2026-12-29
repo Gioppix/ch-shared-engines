@@ -204,6 +204,8 @@ public:
     String replica_zk_path;
     bool is_drop_whole_replica{};
     bool if_exists = false;
+    /// SYSTEM RESTORE REPLICA t FORCE
+    bool is_restore_forced = false;
     bool distributed_cache_drop_connections = false;
     bool with_tables{false};
 

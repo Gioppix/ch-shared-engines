@@ -69,10 +69,11 @@ class Side:
 
     {"hosts": ["address:port", ...], "secure": false, "user": "default", "password_env": "NAME", "database": "compare",
      "cluster": "name for clusterAllReplicas", "on_cluster": true, "expect_engine": "SharedMergeTree", "engine": "...", "table_settings": {},
-     "settings": {}, "empty_caches": ["command", "argument"], "other_caches": ["DISTRIBUTED CACHE"], "parts_limit": 1000000}
+     "settings": {}, "empty_caches": ["command", "argument"], "pin_cores": ["command"], "unpin_cores": ["command"], "limits": ["command"], "other_caches": ["DISTRIBUTED CACHE"], "parts_limit": 1000000}
 
     `on_cluster` is false where the database replicates DDL itself. `{table}` in `engine` is replaced. `empty_caches` is a command that brings
-    all replicas into the cold state in the steps `restart` and `fresh_replicas`, and returns when they answer. `parts_limit` is the largest value of
+    all replicas into the cold state in the steps `restart` and `fresh_replicas`, and returns when they answer. `limits` prints one line of JSON for
+    each server, from `limits.py show`. `parts_limit` is the largest value of
     `parts_to_delay_insert` and `parts_to_throw_insert` that the side accepts. The smaller one of both sides is used for both.
     """
 

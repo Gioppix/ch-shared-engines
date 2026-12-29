@@ -1,0 +1,135 @@
+"""Keeper loses everything, and `SYSTEM RESTORE REPLICA` brings the table back from the object storage."""
+
+import concurrent.futures
+import time
+
+import pytest
+from kazoo.exceptions import NoNodeError, NotEmptyError
+
+from helpers.cluster import ClickHouseCluster
+
+cluster = ClickHouseCluster(__file__)
+
+for replica in (1, 2):
+    cluster.add_instance(
+        f"node{replica}",
+        main_configs=["configs/storage.xml"],
+        macros={"replica": str(replica)},
+        with_minio=True,
+        with_zookeeper=True,
+        keeper_required_feature_flags=["multi_read", "check_not_exists", "create_if_not_exists", "check_stat"],
+        stay_alive=True,
+    )
+
+node1 = cluster.instances["node1"]
+node2 = cluster.instances["node2"]
+
+ROWS = "SELECT p, k, v, extra FROM t ORDER BY ALL"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def started_cluster():
+    try:
+        cluster.start()
+        yield cluster
+    finally:
+        cluster.shutdown()
+
+
+def lose_keeper():
+    keepers = ["zoo1", "zoo2", "zoo3"]
+    for node in (node1, node2):
+        node.stop_clickhouse(kill=True)
+    for keeper in keepers:
+        cluster.exec_in_container(cluster.get_container_id(keeper), ["bash", "-c", "rm -rf /var/lib/clickhouse-keeper/*"], user="root")
+    cluster.kill_zookeeper_nodes(keepers)
+    cluster.start_zookeeper_nodes(keepers)
+    cluster.wait_zookeeper_nodes_to_start(keepers)
+    for node in (node1, node2):
+        node.start_clickhouse()
+
+
+def delete_nodes(zk, path):
+    """The servers go on writing below it, also between the list of the children and the deletion of their parent."""
+    deadline = time.monotonic() + 120
+    while zk.exists(path):
+        try:
+            zk.delete(path, recursive=True)
+        except (NoNodeError, NotEmptyError):
+            assert time.monotonic() < deadline, f"{path} is still there"
+
+
+def lose_nodes():
+    """The servers keep running, although the runbook says to stop them. An empty Keeper refuses their sessions, because they have seen newer
+    transactions, so this one only loses its nodes."""
+    zk = cluster.get_kazoo_client("zoo1")
+    for name in zk.get_children("/"):
+        if name not in ("keeper", "zookeeper"):
+            delete_nodes(zk, f"/{name}")
+    zk.stop()
+    zk.close()
+    for node in (node1, node2):
+        # The nodes do not go all at once, so the server can have seen some of them, and then it names another reason.
+        readonly = "SELECT is_readonly FROM system.replicas WHERE table = 't'"
+        assert node.query_with_retry(readonly, check_callback=lambda result: result == "1\n", retry_count=200, sleep_time=0.5) == "1\n"
+        assert "Nothing was recovered" in node.query_and_get_error("SYSTEM RESTORE REPLICA t FORCE")
+        node.query("DETACH TABLE t")
+        node.query("ATTACH TABLE t")
+
+
+def restore():
+    """The servers have stopped less than five minutes ago, and both restore the table at the same time."""
+    for node in (node1, node2):
+        assert "TABLE_IS_READ_ONLY" in node.query_and_get_error("INSERT INTO t VALUES (9, 9, '', 0)")
+    assert "It seems to be there under another Keeper" in node1.query_and_get_error("SYSTEM RESTORE REPLICA t")
+    assert node1.query("SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = 't'", ignore_error=True) in ("", "0\n")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        for result in [pool.submit(node.query, "SYSTEM RESTORE REPLICA t FORCE") for node in (node1, node2)]:
+            result.result()
+
+
+def test_keeper_is_lost_twice():
+    for node in (node1, node2):
+        node.query(
+            "CREATE TABLE t (p UInt8, k UInt64, v String) ENGINE = SharedMergeTree('/clickhouse/tables/t', '{replica}') "
+            "PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 1, "
+            "enable_block_number_column = 1, enable_block_offset_column = 1"
+        )
+    insert = "INSERT INTO t (p, k, v) SELECT 1, number, 'a' FROM numbers(10)"
+    node1.query(insert, settings={"insert_deduplication_token": "first"})
+    node2.query("INSERT INTO t SELECT 1, number + 10, 'b' FROM numbers(10)")
+    node1.query("INSERT INTO t SELECT 2, number, 'c' FROM numbers(10)")
+    node1.query("OPTIMIZE TABLE t PARTITION 1 FINAL")
+    node1.query("ALTER TABLE t DETACH PARTITION 2")
+    node1.query("INSERT INTO t SELECT 3, number, 'd' FROM numbers(10)")
+    node1.query("ALTER TABLE t ADD COLUMN extra UInt64 DEFAULT 5")
+    node1.query("ALTER TABLE t DELETE WHERE k = 3", settings={"mutations_sync": 2})
+    # It returns when the object storage has everything before it, too.
+    node1.query("ALTER TABLE t MODIFY COLUMN extra UInt64 DEFAULT 6", settings={"alter_sync": 2})
+    expected = node1.query(ROWS)
+    assert expected.count("\n") == 28
+
+    for attempt, lose in enumerate((lose_keeper, lose_nodes)):
+        lose()
+        restore()
+        for node in (node1, node2):
+            node.query_with_retry("SYSTEM SYNC REPLICA t", retry_count=60, sleep_time=1)
+            assert node.query(ROWS) == expected
+            assert node.query("SELECT partition_id, count() FROM system.detached_parts WHERE table = 't' GROUP BY ALL") == "2\t1\n"
+
+        # The tokens are still known, and everything that changes the table works.
+        node2.query(insert, settings={"insert_deduplication_token": "first"})
+        assert node2.query(ROWS) == expected
+        # Another block each time, otherwise it is a duplicate of the one before the second loss.
+        node2.query(f"INSERT INTO t VALUES (3, 100, 'f', {attempt})")
+        # The other columns stay where they are, in the objects of the table before.
+        node1.query("ALTER TABLE t UPDATE extra = extra WHERE 1", settings={"mutations_sync": 2})
+        assert node2.query(f"{ROWS.replace('ORDER', 'WHERE k != 100 ORDER')}") == expected
+        node1.query("OPTIMIZE TABLE t FINAL", settings={"alter_sync": 2})
+        node1.query("ALTER TABLE t UPDATE v = 'g' WHERE k = 100", settings={"mutations_sync": 2})
+        assert node1.query("SELECT v FROM t WHERE k = 100") == "g\n"
+        node1.query("ALTER TABLE t DELETE WHERE k = 100", settings={"mutations_sync": 2})
+        assert node1.query(ROWS) == expected
+
+    node2.query("ALTER TABLE t ATTACH PARTITION 2")
+    assert node2.query("SELECT count() FROM t WHERE p = 2") == "10\n"

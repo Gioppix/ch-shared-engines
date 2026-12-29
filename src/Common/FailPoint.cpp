@@ -135,6 +135,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_block_numbers) \
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_commit) \
     PAUSEABLE_ONCE(smt_move_partition_pause_after_copy) \
+    PAUSEABLE_ONCE(smt_move_partition_pause_before_last_look) \
     PAUSEABLE_ONCE(smt_move_partition_pause_before_commit) \
     REGULAR(smt_drop_partition_in_small_chunks) \
     PAUSEABLE_ONCE(smt_backup_pause_before_open) \
@@ -150,6 +151,7 @@ namespace DB
     REGULAR(smt_dropped_table_throw_after_chain) \
     REGULAR(smt_dropped_table_throw_after_marker) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
+    REGULAR(smt_cleaner_many_entries_is_ten) \
     ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \

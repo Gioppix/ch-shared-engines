@@ -15,8 +15,8 @@ belongs to another table
 Run this on another server
 5	15
 -- the table was dropped, and then another one was created with the same definition
-(NOT_IMPLEMENTED)
-is not supported yet
+(BAD_ARGUMENTS)
+Neither Keeper nor the object storage has a table with the path
 (TABLE_IS_READ_ONLY)
 another one was created at the same path
 1
