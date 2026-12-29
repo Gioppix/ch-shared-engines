@@ -13,7 +13,8 @@
 namespace DB
 {
 
-/// Loads what the analysis of data parts needs, for example their primary indexes, ahead of the threads that analyze them.
+/// Loads what the analysis of data parts needs, for example their primary indexes, ahead of the threads that analyze them. A merge
+/// uses it in the same way for the statistics of its source parts, there with one thread.
 ///
 /// The number of these threads is limited by the CPU: `max_threads`, the slots of `use_concurrency_control`, and
 /// `max_threads_min_free_memory_per_thread`. But a thread that loads from object storage only waits. Without this class a
