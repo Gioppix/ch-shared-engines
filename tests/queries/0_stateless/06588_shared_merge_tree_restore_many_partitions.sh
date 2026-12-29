@@ -19,7 +19,9 @@ function sql()
 
 sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') PARTITION BY k ORDER BY k
     SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000"
-sql "INSERT INTO t SELECT number FROM numbers(100) SETTINGS max_partitions_per_insert_block = 100"
+sql "INSERT INTO t SELECT number FROM numbers(101) SETTINGS max_partitions_per_insert_block = 101"
+# It returns when the object storage has everything before it.
+sql "ALTER TABLE t DROP PARTITION 100"
 
 $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path' 1000"
 sql "DETACH TABLE t"

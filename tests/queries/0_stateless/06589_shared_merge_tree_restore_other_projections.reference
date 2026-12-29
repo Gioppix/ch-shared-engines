@@ -1,18 +1,20 @@
 -- add, packed
 0
-all_1_1_0	unconfirmed
-1	a
+1	unconfirmed
+2	unconfirmed
+9	unconfirmed
 -- drop, packed
 UNKNOWN_STATUS_OF_INSERT
 0
-all_1_1_0	unconfirmed
+2	unconfirmed
 1	a
 -- add, full
 0
-all_1_1_0	unconfirmed
-1	a
+1	unconfirmed
+2	unconfirmed
+9	unconfirmed
 -- drop, full
 UNKNOWN_STATUS_OF_INSERT
 0
-all_1_1_0	unconfirmed
+2	unconfirmed
 1	a
