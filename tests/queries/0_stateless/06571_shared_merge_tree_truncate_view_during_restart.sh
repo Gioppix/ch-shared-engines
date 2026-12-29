@@ -25,6 +25,8 @@ trap 'http "SYSTEM DISABLE FAILPOINT restart_replica_fail_after_detach"' EXIT
 
 # Of the views.
 database="$CLICKHOUSE_DATABASE"
+# Without a random granularity, which would differ in a Replicated database.
+settings="storage_policy = 's3_cache', index_granularity = 8192, index_granularity_bytes = 10485760"
 
 function count_inner()
 {
@@ -36,7 +38,7 @@ function count_inner()
 # a table that was dropped with rows are still there then. So a view that is dropped has none.
 function create_and_restart()
 {
-    sql "SET distributed_ddl_output_mode = 'none'; CREATE MATERIALIZED VIEW $database.$1 ENGINE = SharedMergeTree ORDER BY n SETTINGS storage_policy = 's3_cache'
+    sql "SET distributed_ddl_output_mode = 'none'; CREATE MATERIALIZED VIEW $database.$1 ENGINE = SharedMergeTree ORDER BY n SETTINGS $settings
         AS SELECT n FROM source"
     inner=".inner_id.$(sql "SELECT uuid FROM system.tables WHERE database = '$database' AND name = '$1'")"
     sql "INSERT INTO source SELECT number FROM numbers(${2:-10})"
@@ -138,5 +140,5 @@ sql "SELECT name FROM system.zookeeper WHERE path = '$database_path/log/$entry/s
 # Another replica stays for the merge gate.
 path=$(sql "SELECT zookeeper_path FROM system.replicas WHERE database = '$database'")
 [[ $path == /clickhouse/tables/* ]] || exit 1
-sql "CREATE TABLE kept (n UInt64) ENGINE = SharedMergeTree('$path', 'kept') ORDER BY n SETTINGS storage_policy = 's3_cache'"
+sql "CREATE TABLE kept (n UInt64) ENGINE = SharedMergeTree('$path', 'kept') ORDER BY n SETTINGS $settings"
 sql "DROP DATABASE $database SYNC"
