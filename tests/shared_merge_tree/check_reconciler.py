@@ -1127,6 +1127,8 @@ class AuditTest(unittest.TestCase):
             self.audit(late_join=log)
         for invalid in (
             value.replace("-i0", "-m0"),
+            # Only in a table that was recovered.
+            value.replace("-i0", "-c0"),
             value.replace("-i0", f"-i{1 << 64}"),
             value.replace(EPOCH, "d" * 32),
             value.replace("block: 1", "block: 2"),
@@ -2980,10 +2982,12 @@ class AuditTest(unittest.TestCase):
             }
 
         # Written after an `ALTER` that was lost.
-        newer = part.replace("metadata version: 0", "metadata version: 9")
-        self.assertNotEqual(newer, part)
+        newer = part.replace("metadata version: 0", "metadata version: 9").replace("open\t5\n", "open\t5\t0\n")
         with patch.dict(self.objects, add(newer)), patch.dict(self.nodes, {f"/t/detached/{uid}": newer}):
             self.assertEqual(self.audit_recovered(), (0, ""))
+        for wrong in (newer.replace("open\t5\t0\n", "open\t5\n"), newer.replace("open\t5\t0\n", "open\t5\t8\n")):
+            with patch.dict(self.objects, add(wrong)), patch.dict(self.nodes, {f"/t/detached/{uid}": wrong}):
+                self.assertIn(f"p_3_3_0 does not say that {INC} had the metadata version 0", self.audit_recovered()[1])
         with patch.dict(self.objects, add(part)):
             self.assertEqual(self.audit_recovered(), (0, ""))
             with patch.dict(self.objects):
@@ -3025,6 +3029,8 @@ class AuditTest(unittest.TestCase):
             read_part(lines(encode(part.replace("unconfirmed: open", f"unconfirmed: {status}"))))
         for before, after in (
             ("unconfirmed: open", "unconfirmed: perhaps"),
+            ("open\t5\n", "open\t5\t0\n"),
+            ("open\t5\n", "open\n"),
             ("p_3_3_0", "p_3_4_0"),
             ("p_3_3_0", "p_3_3_1"),
             ("-c1\n", "-m1\n"),
@@ -3034,6 +3040,28 @@ class AuditTest(unittest.TestCase):
             self.assertNotEqual(changed, part)
             with self.subTest(after=after), self.assertRaises(ValueError):
                 read_part(lines(encode(changed)))
+
+        # The next recovery makes a clone, and only marks an insert that was repeated since.
+        clone = part.replace(uid, f"{AUTHOR}-c1").replace("own blobs: 1", "own blobs: 0").replace(f"own bytes: {size}", "own bytes: 0")
+        clone = clone.replace("unconfirmed: ", f"dep: {uid}\t{NEXT}\t1\t{size}\nunconfirmed: ")
+        schema = {"metadata": "", "columns": "", "metadata version": 0}
+        state = {"metadata": "", "columns": "", "metadata version": "0", "next": "0", "mutation": []}
+        for before, after, is_expected in (
+            ("open", "open", True),
+            ("open", "duplicate", True),
+            ("duplicate", "duplicate", True),
+            ("open", "closed", False),
+            ("duplicate", "open", False),
+        ):
+            old = read_part(lines(encode(part.replace("unconfirmed: open", f"unconfirmed: {before}"))))
+            new = read_part(lines(encode(clone.replace("unconfirmed: open", f"unconfirmed: {after}"))))
+            audit = SimpleNamespace(
+                final_states={NEXT: ({uid: ("detached", old)}, schema, {})}, first_states={INC: (state, {f"{AUTHOR}-c1": ("detached", new)})}, errors=[]
+            )
+            with self.subTest(before=before, after=after):
+                Audit.compare_with_successor(audit, NEXT, INC)
+                wrong = f"unconfirmed p_3_3_0 was {before} in {NEXT}, but is {after} in the first state of {INC}"
+                self.assertEqual(audit.errors, [] if is_expected else [wrong])
 
     def test_recovery_bases(self):
         texts = self.write_deltas()

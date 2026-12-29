@@ -352,9 +352,11 @@ template <> struct Codec<Token>
         io.field("name", r.name);
         io.field("uid", r.uid);
         io.field("block", r.block);
-        /// A merge leaves the deduplication token of the original insert intact.
+        /// A merge leaves the deduplication token of the original insert intact. A token of the kind `c` belongs to an insert that a
+        /// recovery has found, and that was attached after that.
         const auto info = parsePartName(r.name);
-        require(AttemptID::parse(r.uid).kind == 'i' && !info.isPatch(), "token owner");
+        const auto kind = AttemptID::parse(r.uid).kind;
+        require((kind == 'i' || kind == 'c') && !info.isPatch(), "token owner");
         require(info.min_block == r.block && info.max_block == r.block && info.level <= 1 && !info.mutation, "token block");
     }
 };

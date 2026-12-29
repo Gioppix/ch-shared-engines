@@ -269,6 +269,9 @@ public:
 
     /// Empty if the replica has joined.
     String getReadonlyReason() const;
+    /// Whether it is certain that `DROP TABLE` would only remove the local table, see `leave`. Asks Keeper. If the statement also goes to the
+    /// other replicas, that has to be true for all of them: then it is not enough that the name of this one is missing.
+    bool isOnlyLocal(bool on_all_replicas) const;
     time_t getReadonlyStartTime() const;
 
     const Identity & getIdentity() const { return identity; }

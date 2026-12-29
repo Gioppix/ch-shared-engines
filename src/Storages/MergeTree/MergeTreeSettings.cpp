@@ -3221,9 +3221,9 @@ contain none of them.
 )", 0, \
         {"27.1", 16384, 16384, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_bytes_of_new_part_to_load, 4 * 1024 * 1024, R"(
-For `SharedMergeTree` only. A part that another server has inserted is visible as soon as this server knows it, but its data is only in
-object storage. So the first query that needs it waits for a request. If the part has packed storage and at most this many bytes, it
-is loaded into the filesystem cache in the background as soon as it is visible.
+For `SharedMergeTree` only. The data of a part that another server has inserted is only in object storage. So the first query that needs
+it would wait for a request. If the part has packed storage and at most this many bytes, it is loaded into the filesystem cache in the
+background as soon as this server knows it. Queries do not see it before that, see `shared_merge_tree_max_loading_delay_ms`.
 
 This costs one request to object storage for each new part and server, so with many small inserts one for each insert and server. So it is
 only done if a query has read the table on this server in the last five minutes, and only if the disk has a filesystem cache. Parts that
@@ -3232,6 +3232,21 @@ merges have made are not loaded.
 `0` loads no parts.
 )", 0, \
         {"27.1", 0, 4 * 1024 * 1024, "New setting. New parts of other servers are loaded into the filesystem cache in the background."}) \
+    DECLARE(UInt64, shared_merge_tree_max_loading_delay_ms, 1000, R"(
+For `SharedMergeTree` only. While parts that another server has inserted are being loaded into the filesystem cache, a `SELECT` sees the
+table as it was before that insert, instead of waiting for the parts. This is the longest time for that, in milliseconds. Usually it is
+the time of one request to object storage. Then the insert becomes visible in any case, and queries wait for its parts.
+
+Queries always see a state that the table had, without gaps: inserts become visible in their order. They see all inserts at once
+- after an insert into the table on the same server, and after any other change of the table except merges that keep all rows,
+- after `SYSTEM SYNC REPLICA`,
+- with `select_sequential_consistency`,
+- in statements that are not a plain `SELECT`, for example `INSERT SELECT`. But if such a statement reads the table on another server, for
+  example with `remote`, that server runs a plain `SELECT` for it.
+
+`0` makes each insert visible at once. Without `shared_merge_tree_max_bytes_of_new_part_to_load`, the setting has no effect.
+)", 0, \
+        {"27.1", 0, 1000, "New setting. Inserts of other servers become visible when their parts are in the filesystem cache."}) \
     DECLARE(UInt64, shared_merge_tree_recovery_period_seconds, 0, R"(
 For `SharedMergeTree` only. If it is not `0` when a table is created, the table writes its state to the object storage at least this
 often, in seconds, so that it can be recovered if ClickHouse Keeper loses all of its data. The object storage has to support conditional
@@ -3250,9 +3265,11 @@ wait. If Keeper has lost entries that the object storage has, the table is reado
 The rows of inserts of about the last period before the loss are not in the recovered table, because nobody knows whether these inserts were
 confirmed. They become detached parts with the reason `unconfirmed`, `unconfirmed-closed` or `unconfirmed-duplicate` in
 `system.detached_parts`. For the last one, the table knows the deduplication tokens, so it probably has the rows already.
+`ALTER TABLE ... ATTACH PART` with the query setting `allow_attach_unconfirmed_parts` brings one back. Look for rows that are
+there twice after that, because the client can have repeated the insert since.
 
-This is not finished. These detached parts cannot be attached yet, and nothing deletes the objects that a recovered table does not use. A
-table that is created with it can only be used by this version: later ones refuse it. Drop it before you update the server.
+This is not finished. Nothing deletes the objects that a recovered table does not use. A table that is created with it can only be used by
+this version: later ones refuse it. Drop it before you update the server.
 )", 0, \
         {"27.1", 0, 0, "New setting"}) \
     \
