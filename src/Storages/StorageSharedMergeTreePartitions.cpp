@@ -296,6 +296,9 @@ public:
     /// it is proven that the commit is not in the log, its step takes the parts back at its beginning, and sends them with other numbers.
     void takeBack(CopiedParts & copies);
 
+    /// The table that the statement names, if it is not the one that gets the parts.
+    void setNamedTable(const StorageSharedMergeTree & table) { named_table = &table; }
+
     /// For a statement from the log of a `Replicated` database. Its last commit also finishes the entry of the database. Otherwise a server
     /// that dies between the two would leave an entry that another replica executes again. Each commit before that checks that this
     /// replica still executes the entry: after the end of a session, another one can have finished it, and new rows would be removed.
@@ -318,6 +321,8 @@ public:
     {
         has_last_commit = false;
         repeat(what, step, after_unknown_outcome);
+        if (finishes_entry && !has_last_commit)
+            SharedMergeTreeDatabaseEntry::markWithoutCommit(on_cluster_entry, *named_table->session->getJoined());
         /// A statement that is repeated can find nothing to do, because the first one was committed. But that one was not confirmed, so the
         /// object storage may not have its entry yet. After the last commit, the statement has waited for that already.
         if (is_report_deferred)
@@ -662,6 +667,7 @@ private:
 
     ZooKeeperMetadataTransactionPtr database_transaction;
     const std::shared_ptr<const OnClusterEntry> on_cluster_entry;
+    const StorageSharedMergeTree * named_table = &storage;
     /// Whether the last commit is the last one of the whole statement.
     bool finishes_entry = true;
     /// The worker of the database waits for the object storage, and then it reports the entry. The operations that stop a second execution
@@ -832,16 +838,7 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
 
     if (partition_ids.empty())
     {
-        /// So that another server does not remove what is inserted from now on.
-        if (const auto entry = query_context->getOnClusterEntry())
-        {
-            const auto joined = session->getJoined();
-            Coordination::Responses responses;
-            const auto code = joined->keeper->tryMulti(
-                ZooKeeperMetadataTransaction::makeExecutedTableRequests(entry->path, joined->table->getMarker().incarnation), responses);
-            if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
-                throw Coordination::Exception::fromPath(code, entry->path);
-        }
+        SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *session->getJoined());
         const auto transaction = query_context->getZooKeeperMetadataTransaction();
         commitBeforeReport(transaction);
         /// See `PartitionStatement::run`.
@@ -1870,6 +1867,7 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
     checkHasSameDerivedData(*metadata_snapshot, source, *source_metadata_snapshot, command);
 
     PartitionStatement statement(*this, query_context);
+    statement.setNamedTable(source);
     statement.setDatabaseTransaction(query_context, /*finishes_entry=*/ true);
     CopiedParts copies;
     SCOPE_EXIT_MEMORY_SAFE({ statement.discardCopies(copies); });

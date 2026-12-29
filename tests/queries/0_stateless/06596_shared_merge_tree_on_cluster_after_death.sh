@@ -98,11 +98,15 @@ for recovery in 0 10000; do
     show $t
 done
 
-echo "-- a table without partitions"
+echo "-- statements that find nothing to change are marked too, because rows can come before the second attempt"
 create empty 0
-forget_and_run "TRUNCATE TABLE empty $cluster"
+for statement in "TRUNCATE TABLE empty $cluster" "ALTER TABLE empty $cluster DROP PARTITION 9" "ALTER TABLE empty $cluster DETACH PARTITION 9" \
+    "ALTER TABLE empty $cluster MOVE PARTITION 9 TO TABLE source_t0" "ALTER TABLE empty $cluster REPLACE PARTITION 9 FROM source_t0" \
+    "ALTER TABLE empty $cluster ADD COLUMN IF NOT EXISTS v UInt64"; do
+    forget_and_run "$statement"
+done
 sql "SELECT count() FROM system.zookeeper WHERE path IN (SELECT '/clickhouse/task_queue/ddl/' || entry || '/executed_tables'
-    FROM system.distributed_ddl_queue WHERE query LIKE '%TRUNCATE TABLE $CLICKHOUSE_DATABASE.empty %')"
+    FROM system.distributed_ddl_queue WHERE query LIKE '% TABLE $CLICKHOUSE_DATABASE.empty %')"
 
 echo "-- the table looks itself"
 sql "SYSTEM ENABLE FAILPOINT ddl_worker_does_not_ask_the_table"

@@ -82,6 +82,19 @@ bool SharedMergeTreeDatabaseEntry::isContained(const DistributedQueryEntry & que
     return joined.keeper->exists(ZooKeeperMetadataTransaction::getExecutedTablePath(entry_path, marker.incarnation));
 }
 
+void SharedMergeTreeDatabaseEntry::markWithoutCommit(
+    const std::shared_ptr<const OnClusterEntry> & on_cluster_entry, const SharedMergeTreeSession::Joined & joined)
+{
+    if (!on_cluster_entry)
+        return;
+    const auto requests = ZooKeeperMetadataTransaction::makeExecutedTableRequests(on_cluster_entry->path, joined.table->getMarker().incarnation);
+    Coordination::Responses responses;
+    const auto code = joined.keeper->tryMulti(requests, responses);
+    /// An earlier attempt or another server was faster.
+    if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
+        throw Coordination::Exception::fromPath(code, on_cluster_entry->path);
+}
+
 void SharedMergeTreeDatabaseEntry::checkIsNotOnCluster(const ContextPtr & context, const String & what)
 {
     if (context->getOnClusterEntry())

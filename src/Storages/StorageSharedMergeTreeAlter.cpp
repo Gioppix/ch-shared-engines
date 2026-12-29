@@ -449,6 +449,7 @@ void StorageSharedMergeTree::alterSchema(
         ddl_guard.reset();
         if (!entry)
         {
+            SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *session->getJoined());
             /// An earlier statement can have done everything without being confirmed.
             if (const auto transaction = query_context->getZooKeeperMetadataTransaction())
                 commitBeforeReport(transaction);

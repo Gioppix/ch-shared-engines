@@ -16,8 +16,8 @@ mutation, mutation, alter, replace, replace, detach, attach, drop, move out
 1	5
 mutation, mutation, alter, replace, replace, detach, attach, drop
 2	30
--- a table without partitions
-1
+-- statements that find nothing to change are marked too, because rows can come before the second attempt
+6
 -- the table looks itself
 3	31
 -- refused, because it would have several commits

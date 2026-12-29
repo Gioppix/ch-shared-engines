@@ -30,6 +30,10 @@ public:
     /// Whether the table contains this entry already: it was created from a definition with the entry, or another server has executed it.
     static bool isContained(const DistributedQueryEntry & query, const SharedMergeTreeSession::Joined & joined);
 
+    /// For a statement with `ON CLUSTER` that has found nothing to change, so it has no commit. Another server must not execute it later either,
+    /// because it would change what was added since. Does nothing without `ON CLUSTER`.
+    static void markWithoutCommit(const std::shared_ptr<const OnClusterEntry> & on_cluster_entry, const SharedMergeTreeSession::Joined & joined);
+
     /// For a statement with several commits that must not be executed again from its beginning.
     static void checkIsNotOnCluster(const ContextPtr & context, const String & what);
 
