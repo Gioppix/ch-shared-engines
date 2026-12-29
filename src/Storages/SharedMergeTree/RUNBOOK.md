@@ -205,22 +205,40 @@ SELECT database, table, count() AS parts, sum(rows) AS rows FROM system.parts WH
 ```
 
     `rows` can be smaller if a merge or a mutation has removed rows since. `count()` can be smaller too, because it leaves out rows of a lightweight `DELETE`. **This shows only that the list of the parts is complete, not that the objects are there:** `CHECK TABLE db.table` reads all of them, which takes as long as reading the whole table. Mutations that were running go on by themselves.
-11. **Inserts of about the last 30 seconds before the loss are not in the table,** because nobody knows whether their clients got an answer. They are detached parts:
+11. **Decide about the last inserts, before the clients write again.** Inserts of about the last 30 seconds before the loss are not in the table, because nobody knows whether their clients got an answer. They are detached parts. If an `ALTER` was lost (step 8), repeat it first.
 
 ```sql
-SELECT database, table, partition_id, name, reason, modification_time, bytes_on_disk FROM system.detached_parts WHERE reason LIKE 'unconfirmed%';
+SELECT database, table, partition_id, name, reason, modification_time, bytes_on_disk
+FROM system.detached_parts WHERE reason LIKE 'unconfirmed%' ORDER BY modification_time;
 ```
 
-    If the clients still have the data, let them repeat these inserts first. Then attach the parts one by one:
+| `reason` | It means | What to do |
+|---|---|---|
+| `unconfirmed` | the server of the insert was still working when Keeper was lost. Most of these inserts were confirmed | attach the part, then look whether its rows are there twice |
+| `unconfirmed-closed` | the server of the insert had stopped or was cut off before the loss. Most of these inserts have failed, and their clients have repeated them | the same, but expect that many rows are there twice |
+| `unconfirmed-duplicate` | the table had an insert with the same data already | most likely the rows are there, so drop the part. They are only missing if somebody has inserted the same data twice on purpose, with more time in between than `replicated_deduplication_window_seconds` (one hour). Then use `deduplicate_insert = 'disable'` instead of the setting below |
 
 ```sql
-ALTER TABLE db.table ATTACH PART 'name';
+ALTER TABLE db.table ATTACH PART 'name' SETTINGS allow_attach_unconfirmed_parts = 1;
 ALTER TABLE db.table DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
 ```
 
-    - A part whose insert was repeated is refused with `INSERT_WAS_DEDUPLICATED`. Drop it.
-    - **This needs deduplication, and it works only while the tokens are kept** (`replicated_deduplication_window`, `replicated_deduplication_window_seconds`). Otherwise look at the rows of the table before you attach a part, or they are there twice. **A repeated `INSERT ... SELECT` is not recognized by default,** only with `ORDER BY ALL` or a token of its own (`insert_deduplication_token`).
-    - `unconfirmed-closed`: the server of the insert had stopped before the loss. Most of these inserts have failed, and their clients have repeated them.
+    - **The setting is your confirmation that you look for double rows yourself.** The table forgets after a time which inserts were repeated. A detached part cannot be read, so attach first and look then. Before that, run `SYSTEM STOP MERGES db.table` on every server, otherwise a merge can take in the attached part, and you cannot take it out again. This query shows which parts have the same rows (put in a time shortly before the first of the parts):
+
+```sql
+SELECT parts, count() AS rows_twice FROM
+(
+    SELECT *, count() AS copies, arraySort(groupUniqArray(_part)) AS parts
+    FROM db.table WHERE time >= '2026-12-29 10:00:00' GROUP BY ALL HAVING copies > 1
+)
+GROUP BY parts ORDER BY rows_twice DESC;
+```
+
+      If all rows of an attached part are there twice, take it out with `ALTER TABLE db.table DETACH PART 'its new name'` and drop it. The attached part is the one with the higher block number, the second number in its name. Rows that your source has twice are shown too. At the end, run `SYSTEM START MERGES db.table` on every server.
+    - **`INSERT_WAS_DEDUPLICATED`** means that the table has the rows already. Drop the part. Never put `deduplicate_insert = 'disable'` into a script for all parts: it attaches these too, and their rows are there twice.
+    - **If a client repeats its insert after the part was attached,** the table recognizes it, as long as it keeps the tokens (`replicated_deduplication_window`, 10,000 inserts, and `replicated_deduplication_window_seconds`, one hour). If clients have written already, the other order works as well, for the same time.
+    - **Never recognized:** a repeated `INSERT ... SELECT` without `ORDER BY ALL` or a token of its own (`insert_deduplication_token`), an insert without deduplication, and a client that puts the rows into other blocks when it repeats them. There, only comparing the rows helps.
+    - **Inserts whose objects are missing or damaged** are not offered. The log of the server that has run `SYSTEM RESTORE REPLICA` names them: look for "Leaving out the insert". What is left of them stays in the bucket.
     - Nothing here can name an insert that never reached the bucket. So compare the newest rows with their source.
 
 ### Finish

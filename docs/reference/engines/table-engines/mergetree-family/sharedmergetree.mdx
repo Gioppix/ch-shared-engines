@@ -332,16 +332,32 @@ SELECT partition_id, name, reason, modification_time, bytes_on_disk FROM system.
 
 - `unconfirmed`: the server of the insert was still working when ClickHouse Keeper lost its data. Most of these inserts were confirmed.
 - `unconfirmed-closed`: the server had stopped or was cut off before the loss. Most of these inserts have failed, and their clients have repeated them.
+- `unconfirmed-duplicate`: the table had an insert with the same data already, so most likely it has the rows. They are only missing if somebody has inserted the same data twice on purpose, after `replicated_deduplication_window_seconds`.
 
-If the clients can repeat their last inserts, let them do that first. Then attach the parts one by one:
+Do this before the clients write again. A detached part cannot be read, so attach the parts one by one, and then look for rows that are there twice. The setting is your confirmation that you do that:
 
 ```sql
-ALTER TABLE events ATTACH PART 'name';
+ALTER TABLE events ATTACH PART 'name' SETTINGS allow_attach_unconfirmed_parts = 1;
 ALTER TABLE events DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
 ```
 
-- **A part whose insert was repeated is refused with `INSERT_WAS_DEDUPLICATED`.** Drop it. An insert that is repeated after its part was attached is recognized too.
-- **This needs deduplication.** If the insert was made without it, if its token is not kept any more (`replicated_deduplication_window`), or if the client has put the rows into other blocks, the rows appear twice. Look at the rows of the table before you attach such a part. A repeated `INSERT ... SELECT` is not recognized by default, only with `ORDER BY ALL` or an `insert_deduplication_token`.
+Run `SYSTEM STOP MERGES events` on every server before that, and `SYSTEM START MERGES events` at the end. Otherwise a merge can take in the attached part. This query shows which parts have the same rows:
+
+```sql
+SELECT parts, count() AS rows_twice FROM
+(
+    SELECT *, count() AS copies, arraySort(groupUniqArray(_part)) AS parts
+    FROM events WHERE time >= '2026-12-29 10:00:00' GROUP BY ALL HAVING copies > 1
+)
+GROUP BY parts ORDER BY rows_twice DESC;
+```
+
+If all rows of an attached part are there twice, take it out again with `ALTER TABLE events DETACH PART 'its new name'`, and drop it.
+
+- **A part is refused with `INSERT_WAS_DEDUPLICATED` if the table knows that it has the rows.** Drop it. `deduplicate_insert = 'disable'` attaches it nevertheless, and the rows can be there twice.
+- An insert that is repeated after its part was attached is recognized, as long as the table keeps its token (`replicated_deduplication_window` and `replicated_deduplication_window_seconds`).
+- **This needs deduplication.** If the insert was made without it, or if the client puts the rows into other blocks when it repeats them, the table cannot tell. The same holds for a repeated `INSERT ... SELECT` without `ORDER BY ALL` or an `insert_deduplication_token`.
+- An insert whose objects are missing or damaged is not offered. The server log names it ("Leaving out the insert").
 - `ATTACH PARTITION` leaves these parts out.
 - If an `ALTER` was lost too, repeat it first. A part that was written after it is refused until then.
 
