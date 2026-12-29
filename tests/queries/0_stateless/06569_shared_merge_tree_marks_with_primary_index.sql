@@ -49,7 +49,7 @@ SELECT * FROM conditions WHERE k = 555 AND v < 5000 AND s != 'x' SETTINGS log_co
 SELECT * FROM projections WHERE k = 555 AND v < 5000 AND s != 'x' SETTINGS log_comment = '3 projections';
 SELECT * FROM without WHERE k = 555 SETTINGS log_comment = '4 the setting is off', load_primary_index_asynchronously = 0;
 SELECT * FROM plain WHERE k = 555 SETTINGS log_comment = '5 another engine';
-EXPLAIN indexes = 1 SELECT * FROM explained WHERE k = 555 SETTINGS log_comment = '6 explain' FORMAT Null;
+SELECT count() > 0 FROM (EXPLAIN indexes = 1 SELECT * FROM explained WHERE k = 555) SETTINGS log_comment = '6 explain';
 
 -- The primary index is in memory, so nothing is loaded together with it. The marks of the first query are still in the cache.
 SELECT * FROM t WHERE k = 777 SETTINGS log_comment = '7 the second query';
