@@ -315,7 +315,7 @@ def test_shards_with_one_table():
     sync_database(node2, "one_table")
     node2.query("DETACH DATABASE one_table")
     node1.query(
-        "CREATE TABLE one_table.t (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{one}', '{replica}') ORDER BY k "
+        "CREATE TABLE one_table.t (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{one}', '{replica}') PARTITION BY k ORDER BY k "
         "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000",
         settings={"database_replicated_allow_replicated_engine_arguments": 1, "distributed_ddl_task_timeout": 0},
     )
@@ -350,11 +350,19 @@ def test_shards_with_one_table():
     for node, expected in zip(nodes, ("2\t3\t5\t6\n", "2\t3\t5\t6\n", "3\t3\t5\t6\n")):
         wait_for(node, "SELECT * FROM one_table.t", expected)
 
-    node3.query("TRUNCATE TABLE one_table.t", settings=settings)
-    node1.query("INSERT INTO one_table.t (k, v) VALUES (4, 0)")
-    for node, expected in zip(nodes, ("4\t0\t5\t6\n", "4\t0\t5\t6\n", "")):
-        sync_database(node, "one_table")
-        wait_for(node, "SELECT * FROM one_table.t", expected)
+    # The first shard stops before the first of its two commits, and goes on when the second one has finished the statement.
+    node1.query("INSERT INTO one_table.t (k, v) VALUES (4, 4)")
+    node1.query("SYSTEM ENABLE FAILPOINT smt_drop_partition_pause_before_commit")
+    node3.query("TRUNCATE TABLE one_table.t", settings={"distributed_ddl_task_timeout": 0})
+    node1.query("SYSTEM WAIT FAILPOINT smt_drop_partition_pause_before_commit PAUSE")
+    entry = node3.query(f"SELECT max(name) FROM system.zookeeper WHERE path = '{log}'").strip()
+    reports = f"SELECT name FROM system.zookeeper WHERE path = '{log}/{entry}/finished' ORDER BY name"
+    wait_for(node1, reports, "s2|2\ns3|3\n")
+    node2.query("INSERT INTO one_table.t (k, v) VALUES (2, 0), (4, 0)")
+    node1.query("SYSTEM DISABLE FAILPOINT smt_drop_partition_pause_before_commit")
+    wait_for(node1, reports, "s1|1\ns2|2\ns3|3\n")
+    for node, expected in zip(nodes, ("2\t0\t5\t6\n4\t0\t5\t6\n", "2\t0\t5\t6\n4\t0\t5\t6\n", "")):
+        wait_for(node, "SELECT * FROM one_table.t ORDER BY k", expected)
 
 
 def test_replica_repeats_statements_that_are_older_than_the_table():

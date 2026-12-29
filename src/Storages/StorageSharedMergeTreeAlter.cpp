@@ -296,7 +296,8 @@ void StorageSharedMergeTree::alterSchema(
 
     const auto joined = session->getJoined();
     /// Here, so that it is also in the entry if there is nothing to do.
-    SharedMergeTreeDatabaseEntry::begin(query_context->getZooKeeperMetadataTransaction(), *joined);
+    if (!beginStatement(joined, query_context, check_cancelled))
+        return;
     updater->waitForHead(joined, check_cancelled);
 
     /// The interpreter has checked the commands against the metadata that the query saw first. They must not be applied to another one.

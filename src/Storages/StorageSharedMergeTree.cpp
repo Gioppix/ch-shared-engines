@@ -1186,12 +1186,20 @@ ReplicatedQueryState StorageSharedMergeTree::getReplicatedQueryState(const Repli
     const auto joined = session->tryGetJoined();
     if (!joined)
         return ReplicatedQueryState::Unknown;
-    /// The table can be newer than the query, although this replica has executed an old `CREATE`: another one was faster, and it had a newer
-    /// definition.
-    const auto & created = joined->table->getMarker().database_entry;
-    if (created && created->zookeeper_path == query.zookeeper_path && created->czxid == query.czxid && query.number <= created->number)
-        return ReplicatedQueryState::Contained;
-    return SharedMergeTreeDatabaseEntry::isExecuted(query, *joined) ? ReplicatedQueryState::Contained : ReplicatedQueryState::Needed;
+    return SharedMergeTreeDatabaseEntry::isContained(query, *joined) ? ReplicatedQueryState::Contained : ReplicatedQueryState::Needed;
+}
+
+bool StorageSharedMergeTree::beginStatement(
+    const SharedMergeTreeSession::JoinedPtr & joined, const ContextPtr & query_context, const CheckCancelled & check_cancelled) const
+{
+    const auto transaction = query_context->getZooKeeperMetadataTransaction();
+    if (SharedMergeTreeDatabaseEntry::begin(transaction, *joined))
+        return true;
+    LOG_INFO(log, "The table contains the statement {} of the database already, so it is only reported", transaction->getTaskZooKeeperPath());
+    /// A replica that reports a statement has its change.
+    updater->waitForHead(joined, check_cancelled);
+    commitBeforeReport(transaction);
+    return false;
 }
 
 void StorageSharedMergeTree::waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped)

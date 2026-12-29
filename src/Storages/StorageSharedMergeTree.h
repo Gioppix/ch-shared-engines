@@ -412,6 +412,10 @@ private:
     /// For a statement of a `Replicated` database that has found nothing to do, maybe because an earlier one was not confirmed. The worker of
     /// the database waits before it reports the statement. Does nothing if there is no transaction, or if it was committed.
     void commitBeforeReport(const ZooKeeperMetadataTransactionPtr & transaction) const;
+    /// Before the first commit of a statement that one replica of each shard executes, see `SharedMergeTreeDatabaseEntry::begin`. Returns false if
+    /// the table contains it already, and then the statement is over. `DDLWorker` asks for that too, but there are ways around it, for example a
+    /// view whose inner table is just restarting.
+    bool beginStatement(const SharedMergeTreeSession::JoinedPtr & joined, const ContextPtr & query_context, const CheckCancelled & check_cancelled) const;
     /// After the commit of an `ALTER` or a mutation, when this replica has applied its entry. Returns when the object storage has it, and the
     /// database knows that the statement is executed. Returns false if nobody waits for the rest of the statement, see
     /// `SharedMergeTreeDatabaseEntry::finish`.

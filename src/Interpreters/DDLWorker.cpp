@@ -99,6 +99,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char ddl_worker_does_not_ask_the_table[];
     extern const char ddl_worker_short_wait_for_durability[];
 }
 
@@ -1154,7 +1155,8 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
 
             /// The initial query is newer than all definitions.
             const auto database_entry = task.is_initial_query ? std::nullopt : task.getDatabaseEntry(zookeeper);
-            const auto state = database_entry ? storage->getReplicatedQueryState(*database_entry) : ReplicatedQueryState::NotTracked;
+            auto state = database_entry ? storage->getReplicatedQueryState(*database_entry) : ReplicatedQueryState::NotTracked;
+            fiu_do_on(FailPoints::ddl_worker_does_not_ask_the_table, { state = ReplicatedQueryState::NotTracked; });
             if (state == ReplicatedQueryState::Unknown)
                 throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
                     "The table {} has no session with Keeper, so it is not known whether it contains the query already",

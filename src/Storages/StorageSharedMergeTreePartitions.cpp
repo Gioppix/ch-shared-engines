@@ -759,10 +759,13 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::dropPartitions");
     Strings partition_ids;
+    bool is_contained = false;
     PartitionStatement search(*this, query_context);
     search.repeat("the search for partitions", [&](const JoinedPtr & joined)
     {
-        SharedMergeTreeDatabaseEntry::begin(query_context->getZooKeeperMetadataTransaction(), *joined);
+        is_contained = !beginStatement(joined, query_context, [&] { search.checkCancelled(); });
+        if (is_contained)
+            return true;
         partition_ids.clear();
         if (partition_id)
             partition_ids.push_back(*partition_id);
@@ -777,6 +780,8 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
                 fmt::format("DETACH PARTITION {}", partition_id.value_or("ALL")));
         return true;
     });
+    if (is_contained)
+        return;
 
     Strings finished;
     for (const auto & id : partition_ids)
@@ -1838,8 +1843,9 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
         if (source_joined->table->getMarker().incarnation == joined->table->getMarker().incarnation)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "{} and {} are replicas of the same table",
                 source.getStorageID().getNameForLogs(), getStorageID().getNameForLogs());
-        /// The statement names the source, so `DDLWorker` asks that one whether it is executed.
-        SharedMergeTreeDatabaseEntry::begin(query_context->getZooKeeperMetadataTransaction(), *source_joined);
+        /// The statement names the source, so that one knows whether it is executed.
+        if (!source.beginStatement(source_joined, query_context, check_cancelled))
+            return true;
         /// The state of each table in the object storage goes on separately, so after a recovery the rows could be in none of them or in both.
         /// The commit checks it again, but nothing has to be copied before that.
         if (source_joined->table->hasRecovery() || joined->table->hasRecovery())

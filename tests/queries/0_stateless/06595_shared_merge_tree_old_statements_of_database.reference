@@ -1,0 +1,12 @@
+-- a new replica makes the tables from the newest definitions
+-- the old one comes back
+truncated	2	30
+truncated_with_recovery	2	30
+deleted	2	30
+updated	2	30
+moved	2	30
+target	2	30
+-- and has reported all statements
+1	0
+-- a new statement is executed
+32

@@ -21,11 +21,13 @@ public:
 
     /// Before the first commit of a statement that one replica of each shard executes. The last commit then says in the entry that this table
     /// contains the statement. Shards can have the same table, also through an `Alias`, and then `UPDATE v = v + 1` must not add twice.
-    /// Throws if the table is in another Keeper cluster than the database, because one multi cannot reach both.
-    static void begin(const ZooKeeperMetadataTransactionPtr & transaction, const SharedMergeTreeSession::Joined & joined);
+    /// Returns false if the table contains the statement already. Then nothing may be changed. Throws if the table is in another Keeper cluster than
+    /// the database, because one multi cannot reach both.
+    static bool begin(const ZooKeeperMetadataTransactionPtr & transaction, const SharedMergeTreeSession::Joined & joined);
 
-    /// Whether the table contains a statement already, because another shard with the same table has executed it.
-    static bool isExecuted(const ReplicatedDatabaseEntry & query, const SharedMergeTreeSession::Joined & joined);
+    /// Whether the table contains this entry of a database already: it was created from a definition with the entry, or another shard with the
+    /// same table has executed it.
+    static bool isContained(const ReplicatedDatabaseEntry & query, const SharedMergeTreeSession::Joined & joined);
 
     /// Changes the copy of the definition that the database has for its new replicas. Only the replica that got the statement does that, for all
     /// shards. It is the first one, so nobody else can put an older definition there later.
