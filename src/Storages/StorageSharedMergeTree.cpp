@@ -1471,8 +1471,14 @@ VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInsert
 
     VectorWithMemoryTracking<PartRecord> result;
     for (auto & record : records)
-        if (record)
-            result.push_back(std::move(*record));
+    {
+        if (!record)
+            continue;
+        /// A later recovery keeps it, and the ones that it finds without it need none: the table never goes back to an older version than this.
+        if (record->metadata_version > lost.metadata_version)
+            record->unconfirmed->recovered_version = lost.metadata_version;
+        result.push_back(std::move(*record));
+    }
     LOG_INFO(log, "The table {} has {} inserts that are newer than its last state. Offering {} of them as detached parts",
         reservation.source, inserts.size(), result.size());
     return result;

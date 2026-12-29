@@ -1280,7 +1280,7 @@ class Audit:
             content = sorted((key, repr(value)) for key, value in part.metadata.items() if key not in own)
             if "unconfirmed" in part.metadata:
                 # The recovery changes the status if the client has repeated the insert since.
-                content.append(("unconfirmed", part.metadata["unconfirmed"][1]))
+                content.append(("unconfirmed", part.metadata["unconfirmed"][1:]))
             return kind, part.name, sorted(deps.items()), content
 
         expected = []
@@ -1296,6 +1296,11 @@ class Audit:
                 # The copy of an insert that the chain does not have.
                 if kind != "detached" or part.info.first <= newest[part.info.partition]:
                     self.errors.append(f"unconfirmed {part.name} is in {kind} of the first state of {successor}, but {inc} had newer parts")
+                # With another ALTER than the lost one, its indexes and projections can have other expressions than those of the table.
+                version = schema["metadata version"]
+                expected_version = [str(version)] if number(part.metadata["metadata version"]) > version else []
+                if list(part.metadata["unconfirmed"][2:]) != expected_version:
+                    self.errors.append(f"unconfirmed {part.name} does not say that {inc} had the metadata version {version}")
                 continue
             if uid[33] != "c" or part.count:
                 self.errors.append(f"{uid} in the first state of {successor} is no clone")

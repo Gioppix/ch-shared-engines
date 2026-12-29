@@ -98,6 +98,21 @@ private:
     }
 };
 
+/// The last column of a row.
+template <typename T>
+void optionalColumn(Columns & columns, std::optional<T> & value)
+{
+    if (!columns.done())
+        columns(value.emplace());
+}
+
+template <typename T>
+void optionalColumn(Row & row, const std::optional<T> & value)
+{
+    if (value)
+        row(*value);
+}
+
 /// A fixed number of passes over the lines, independent of the number of repeated values.
 /// Views point into the caller's input. Nothing in a returned record refers to the input.
 class Reader
