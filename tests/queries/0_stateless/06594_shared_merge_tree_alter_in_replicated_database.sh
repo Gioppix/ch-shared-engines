@@ -121,11 +121,15 @@ for recovery in 0 10000; do
     sql "ALTER TABLE $db.t ADD COLUMN x UInt8, MODIFY COMMENT 'other'" | grep -o -m1 SUPPORT_IS_DISABLED
     sql "SELECT count() FROM system.columns WHERE database = '$db' AND table = 't' AND name = 'x'"
 
+    echo "-- through a table of another database"
+    sql "CREATE TABLE alias$recovery ENGINE = Alias('$db', 't')"
+    sql "ALTER TABLE alias$recovery ADD COLUMN x UInt8" | grep -o -m1 SUPPORT_IS_DISABLED
+    sql "DROP TABLE alias$recovery"
+
     echo "-- an ALTER that waits for its mutation does not stop the other statements"
     sql "ALTER TABLE $db.t MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 1"
     query_id="${CLICKHOUSE_DATABASE}_waits_$recovery"
-    result="${CLICKHOUSE_TMP}/$query_id.txt"
-    sql "ALTER TABLE $db.t MODIFY COLUMN v UInt64" --query_id "$query_id" > "$result" &
+    { sql "ALTER TABLE $db.t MODIFY COLUMN v UInt64" --query_id "$query_id" | grep -o -m1 "The ALTER was committed nevertheless"; } &
     wait_for "SELECT type = 'UInt64' FROM system.columns WHERE database = '$db' AND table = 't' AND name = 'v'"
     sql "CREATE TABLE $db.next (k UInt64) ENGINE = MergeTree ORDER BY k" --database_replicated_initial_query_timeout_sec 30
     sql "DROP TABLE $db.next" --database_replicated_initial_query_timeout_sec 30
@@ -134,14 +138,12 @@ for recovery in 0 10000; do
     digest=$(get_digest)
     sql "DETACH DATABASE $db"
     wait
-    grep -o -m1 "The ALTER was committed nevertheless" "$result"
     sql "ATTACH DATABASE $db"
     wait_for "SELECT count() FROM system.zookeeper WHERE path = '$db_path/replicas/s1|r1' AND name = 'active'"
     [[ $(get_digest) == "$digest" ]] || echo "another digest"
     sql "ALTER TABLE $db.t MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0"
     wait_for "SELECT count() = 0 FROM system.mutations WHERE database = '$db' AND table = 't' AND NOT is_done"
     sql "SELECT * FROM $db.t"
-    rm "$result"
 
     # The audit after the test reads the table of a replica outside of the database.
     sql "CREATE TABLE t$recovery (k UInt64, v UInt64, d UInt64 DEFAULT v COMMENT 'a comment')
