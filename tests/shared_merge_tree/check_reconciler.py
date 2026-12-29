@@ -1078,6 +1078,15 @@ class AuditTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.audit()
 
+    def test_metadata_version_of_part(self):
+        """A part with a version above the one of the table, which is 2 here, would be read as if it had the next `ALTER`s already."""
+        for version, expected in (("2", ""), ("3", "metadata version 3 of /t/parts/p_1_1_1 above the one of the table, 2")):
+            part = PART.replace("metadata version: 0", f"metadata version: {version}")
+            nodes = {path: text.replace(PART, part) for path, text in self.nodes.items() if isinstance(text, str) and PART in text}
+            self.assertEqual(len(nodes), 2)
+            with self.subTest(version=version), patch.dict(self.nodes, nodes):
+                self.assertEqual(self.audit(), (int(bool(expected)), expected))
+
     def test_set_fields(self):
         for path, line in (
             ("/t/format", "feature: future"),

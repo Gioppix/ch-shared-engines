@@ -90,6 +90,7 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_attach_pause_before_commit[];
+    extern const char smt_too_high_metadata_version[];
     extern const char smt_drop_partition_pause_before_commit[];
     extern const char smt_drop_partition_in_small_chunks[];
     extern const char smt_move_partition_pause_after_copy[];
@@ -721,6 +722,8 @@ bool StorageSharedMergeTree::tryDropPartition(
             {
                 clones.push_back({statement.startClone(joined), nullptr});
                 entry.detached.push_back(clones.back().attempt->makeClone(*part.record));
+                /// As in the versions that had this fault, see `SharedMergeTreePartsUpdater::repairMetadataVersion`.
+                fiu_do_on(FailPoints::smt_too_high_metadata_version, { entry.detached.back().metadata_version += 100; });
             }
         }
         entry.void_ranges.push_back({{0, is_last ? drop->blockNumber() - 1 : parts.back().info.max_block}, partition_id});

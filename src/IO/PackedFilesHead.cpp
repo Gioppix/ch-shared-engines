@@ -2,6 +2,7 @@
 
 #include <Disks/IDisk.h>
 #include <IO/PackedFilesReader.h>
+#include <IO/ReadBufferFromEmptyFile.h>
 #include <IO/ReadBufferFromFileView.h>
 #include <IO/ReadBufferFromMemory.h>
 #include <IO/ReadPipeline.h>
@@ -73,6 +74,10 @@ std::unique_ptr<ReadBufferFromFileBase> PackedFilesHead::readFile(const String &
     if (!contains(location))
         throw Exception(ErrorCodes::LOGICAL_ERROR, "File {} at offset {} with size {} is not in the first {} bytes of the archive",
             file_name, location.offset, location.size, data.size());
+
+    /// The other buffer would copy nothing to a null pointer, which is undefined behaviour.
+    if (location.size == 0)
+        return std::make_unique<ReadBufferFromEmptyFile>();
 
     return std::make_unique<ReadBufferFromOwnMemoryFile>(file_name, getData().substr(location.offset, location.size));
 }
