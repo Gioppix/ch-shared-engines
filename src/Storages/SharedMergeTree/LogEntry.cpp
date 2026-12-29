@@ -192,6 +192,11 @@ void checkEntry(const LogEntry & entry)
         require(AttemptID::parse(entry.cross->fence).isFence(), "cross");
     }
 
+    for (const auto & added : entry.added)
+        require(!added.part.unconfirmed, "unconfirmed part");
+    for (const auto & part : entry.detached)
+        require(!part.unconfirmed, "unconfirmed part");
+
     require(entry.tokens.empty() || type == "insert", "token");
     for (const auto & token : entry.tokens)
         checkName(token);

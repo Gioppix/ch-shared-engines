@@ -13,6 +13,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeHints.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeNewPartsLoader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsCollector.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
@@ -35,6 +36,13 @@ namespace DB
 {
 
 class SharedMergeTreeRecovery;
+namespace SharedMergeTree
+{
+struct DataLocation;
+struct Recovering;
+struct TableState;
+struct UncertainInsert;
+}
 
 class DiskObjectStorage;
 class IBackup;
@@ -125,6 +133,8 @@ public:
     /// Waits for the inserts that were acknowledged on this replica and for the parts that are not open yet.
     std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr, SharedMergeTreeMutationsPtr, DataPartsVectorPtr>
     getPartsForStorageSnapshot(ContextPtr local_context) const override;
+    /// Waits for the same.
+    DataPartsVector getDataPartsVectorForIntrospection(DataPartsKinds kinds, ContextPtr local_context) const override;
 
     bool supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
     std::optional<UInt64> totalRows(ContextPtr query_context) const override;
@@ -262,8 +272,10 @@ private:
     void checkDefinition(const StorageInMemoryMetadata & metadata_, const MergeTreeSettings & settings) const;
 
     SharedMergeTreeSession::Definition getDefinition() const;
+    /// Not at the start of a server, and not if the default in its configuration has changed: a table that exists has to work.
+    void checkLifetimeWithRecovery(const MergeTreeSettings & settings) const;
     /// Throws if this server would read another place than the other replicas, or if a new replica has another structure.
-    void checkTable(const SharedMergeTreeKeeper::OpenResult & table, bool is_create) const;
+    void checkTable(const SharedMergeTreeKeeper::OpenResult & table, SharedMergeTreeSession::StructureCheck check) const;
     /// The first part of this: throws if the disk of this table is not the place where that table has its objects.
     void checkObjectStorage(const SharedMergeTreeKeeper & table) const;
 
@@ -279,7 +291,8 @@ private:
     /// cannot read it, or if it differs in something that no `ALTER` can change.
     SchemaChange getMetadataWithSchema(const Schema & schema, const StorageMetadataPtr & current) const;
     void checkSchema(const Schema & schema) const;
-    /// Called only by the updater, in the order of the log. With `is_new` it comes from an `alter` entry, otherwise from a join.
+    /// Called only by the updater, in the order of the log, and by a recovery before the table is there. With `is_new` it comes from an
+    /// `alter` entry, otherwise from a join or a recovery.
     void applySchema(const Schema & schema, bool is_new);
     /// Writes the definition of the table on this server after it was changed in memory by `applySchema`.
     void writeDefinition();
@@ -288,6 +301,9 @@ private:
     void alterLocally(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder);
     void alterSchema(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard);
     /// Throws if an unfinished mutation, as this replica knows them, needs something that the `ALTER` changes.
+    /// Until this replica has the state that the query needs. The parts need not be open after that.
+    void waitForStateOfQuery(const ContextPtr & local_context, const CheckCancelled & check_cancelled) const;
+
     using CheckMutations = std::function<void()>;
     /// Commits the entry and returns its number.
     Int64 commitAlter(
@@ -415,11 +431,26 @@ private:
     /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
     /// object storage. For a part with full storage they are its manifest. Each projection of a packed part needs a request of its own.
     /// The caller has compared the small files with the hash in the record.
-    MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files);
+    /// With `load_archive`, the whole archive is loaded into the filesystem cache before that, see `SharedMergeTreeNewPartsLoader`.
+    MutableDataPartPtr openPart(
+        const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files, bool load_archive = false);
     /// Reads the beginning of a mounted file and compares it with its hash. The files that it has are not compressed and have no
     /// checksums of their own, so nothing may parse them before that.
     PackedFilesHeadPtr readMetadata(const SharedMergeTree::PartRecord & record, const std::string & path, size_t size, const String & hash) const;
+    /// Compares the object of a tiny part or projection with its archive in the memory of this server. Does nothing for others.
+    void checkArchiveInMemory(const IMergeTreeDataPart & part) const;
     SharedMergeTree::Manifest readManifest(const SharedMergeTree::PartRecord & record) const;
+    /// As the join does it later. Before that, because this server reads the uncertain inserts with its own definition of the table, and the
+    /// first state of the new table, which contains their partitions, is written only once. Throws if the definition is the one of another table.
+    void takeSchemaOfLostTable(const SharedMergeTree::TableState & lost);
+    /// See `SharedMergeTreeRestore::Callbacks`.
+    VectorWithMemoryTracking<SharedMergeTree::PartRecord> copyUncertainInserts(
+        const SharedMergeTree::TableState & lost, const SharedMergeTree::Recovering & reservation, const String & epoch,
+        const CheckCancelled & check_cancelled);
+    /// Returns nothing if there is nothing to offer, and says why in the log. The name in the record has no block number yet.
+    std::optional<SharedMergeTree::PartRecord> copyUncertainInsert(
+        const SharedMergeTree::DataLocation & source, const SharedMergeTree::UncertainInsert & insert, const SharedMergeTree::DataLocation & target,
+        const String & uid, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens);
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
     static void forgetPart(MutableDataPartPtr part);
     /// The same for all parts that were removed from the table and are not used any more. The setting `old_parts_lifetime` has no
@@ -624,6 +655,8 @@ private:
     /// The detached parts that a statement names, in the order of their blocks. Throws if one is named that does not exist.
     using DetachedRecords = VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>>;
     DetachedRecords selectDetachedParts(const ASTPtr & partition, bool part, bool part_like, const ContextPtr & query_context) const;
+    /// Removes the unconfirmed ones from the parts to attach. Throws if they were named, or if there are no others.
+    void checkUnconfirmedParts(DetachedRecords & records, bool is_part) const;
     DetachedPartsInfo getDetachedParts() const override;
     void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr query_context) override;
     PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;
@@ -687,6 +720,8 @@ private:
     /// Declared first: the updater tells it about new deduplication tokens.
     std::unique_ptr<SharedMergeTreeCleaner> cleaner;
     std::unique_ptr<SharedMergeTreeRecovery> recovery;
+    /// The updater gives it the new parts.
+    std::unique_ptr<SharedMergeTreeNewPartsLoader> new_parts_loader;
     std::unique_ptr<SharedMergeTreePartsUpdater> updater;
     /// Declared last: its task calls the updater and `checkTable`.
     std::unique_ptr<SharedMergeTreeSession> session;

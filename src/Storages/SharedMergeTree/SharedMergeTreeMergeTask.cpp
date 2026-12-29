@@ -46,6 +46,7 @@ namespace FailPoints
     extern const char smt_merge_pause_before_commit[];
     extern const char smt_merge_memory_limit[];
     extern const char smt_merge_lose_rows[];
+    extern const char smt_too_high_metadata_version[];
     extern const char smt_merge_resolve_fail[];
 }
 
@@ -239,7 +240,8 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
 {
     const auto & joined = selected.attempt->getJoined();
     LogEntry entry;
-    entry.type = selected.job.type;
+    /// A `mutate` always adds a part. If a mutation adds none, its entry is the one of a merge without rows.
+    entry.type = new_part ? selected.job.type : "merge";
     entry.epoch = joined.epoch.epoch;
     entry.id = selected.attempt->uid();
     entry.replica = storage.session->getIdentity().replica;
@@ -252,6 +254,12 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
             ? selected.attempt->makeRecord(*new_part, selected.mutation->source.get(), selected.mutation->alter_version)
             : selected.attempt->makeRecord(*new_part);
         selected.attempt->checkPart(*new_part);
+        /// Readers would take each `ALTER` up to this version for done, and a renamed column would be read as defaults.
+        if (added.part.metadata_version > selected.metadata_snapshot->getMetadataVersion())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The {} has the metadata version {}, but it was made with the version {}",
+                describe(), added.part.metadata_version, selected.metadata_snapshot->getMetadataVersion());
+        /// As in the versions that had this fault.
+        fiu_do_on(FailPoints::smt_too_high_metadata_version, { added.part.metadata_version += 100; });
         added.small_files = selected.attempt->takeSmallFiles();
     }
     entry.resolved = joined.attempts->getResolved();
@@ -307,6 +315,10 @@ void SharedMergeTreeMergeTask::finishPart()
     if (mutate_task)
     {
         new_part = mutate_task->takeResultPart();
+        /// It was read from the copied files. They can be from before an `ALTER` that has only raised the version in the record, or from another
+        /// table, if the part was moved or copied to this one.
+        if (mutate_task->isClone())
+            new_part->setMetadataVersion(selected.mutation->source->metadata_version);
     }
     else
     {
@@ -314,11 +326,13 @@ void SharedMergeTreeMergeTask::finishPart()
         checkRows();
     }
     new_part->getDataPartStorage().commitTransaction();
-    if (mutate_task)
+    /// If a merge leaves no rows, or a mutation that has applied a TTL, no part is added. The mutation can have deleted its objects already.
+    /// After another mutation, for example a `DELETE`, the empty part stays as long as `remove_empty_parts` and `empty_parts_lifetime` say.
+    const bool adds_part = new_part->rows_count || (mutate_task && mutate_task->keepsTTLBounds());
+    if (mutate_task && adds_part)
         selected.attempt->copySharedObjects(*new_part);
     StorageSharedMergeTree::moveToFinalDirectory(*new_part, selected.attempt->uid());
-    /// The entry of a mutation always adds a part. A merge removes an empty one later.
-    if (!mutate_task && !new_part->rows_count)
+    if (!adds_part)
         StorageSharedMergeTree::forgetPart(std::exchange(new_part, nullptr));
     else
         new_part->setTTLHashes(getTTLHashesOfNewPart());

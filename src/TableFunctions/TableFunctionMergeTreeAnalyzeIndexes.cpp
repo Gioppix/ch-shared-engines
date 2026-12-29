@@ -429,7 +429,8 @@ StoragePtr TableFunctionMergeTreeAnalyzeIndexes::executeImpl(
         std::move(columns),
         parts,
         predicate,
-        vector_search_parameters);
+        vector_search_parameters,
+        context);
     res->startup();
     return res;
 }

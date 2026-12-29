@@ -309,7 +309,8 @@ StorageMergeTreeIndex::StorageMergeTreeIndex(
     const StorageMetadataPtr & source_metadata_snapshot_,
     const ColumnsDescription & columns,
     bool with_marks_,
-    bool with_minmax_)
+    bool with_minmax_,
+    ContextPtr context)
     : StorageWithCommonVirtualColumns(table_id_)
     , source_table(source_table_)
     , with_marks(with_marks_)
@@ -320,7 +321,7 @@ StorageMergeTreeIndex::StorageMergeTreeIndex(
     if (!merge_tree)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Storage MergeTreeIndex expected MergeTree table, got: {}", source_table->getName());
 
-    data_parts = merge_tree->getDataPartsVectorForInternalUsage();
+    data_parts = merge_tree->getDataPartsVectorForIntrospection({MergeTreeData::DataPartKind::Regular}, context);
     std::erase_if(data_parts, [](const MergeTreeData::DataPartPtr & part) { return part->isEmpty(); });
 
     key_sample_block = std::make_shared<const Block>(source_metadata_snapshot->getPrimaryKey().sample_block);

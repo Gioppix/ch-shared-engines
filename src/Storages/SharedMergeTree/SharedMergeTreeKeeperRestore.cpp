@@ -220,7 +220,8 @@ SharedMergeTreeKeeper::BuildResult SharedMergeTreeKeeper::buildRecoveredTree(
         Strings paths{recoveringPath()};
         size_t end = start;
         size_t bytes = 0;
-        while (end < tree.nodes.size() && paths.size() < zkutil::MULTI_BATCH_SIZE && bytes < max_bytes_in_multi)
+        while (end < tree.nodes.size()
+            && (tree.nodes[end].is_with_previous || (paths.size() < zkutil::MULTI_BATCH_SIZE && bytes < max_bytes_in_multi)))
         {
             const auto & node = tree.nodes[end++];
             paths.push_back(joinZooKeeperPath(tablePath(), node.path));

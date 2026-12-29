@@ -380,6 +380,7 @@ namespace ServerSetting
     extern const ServerSettingsDouble unique_key_sst_reader_cache_size_ratio;
     extern const ServerSettingsUInt64 max_fetch_partition_thread_pool_size;
     extern const ServerSettingsUInt64 max_active_parts_loading_thread_pool_size;
+    extern const ServerSettingsUInt64 max_shared_merge_tree_cache_hints_thread_pool_size;
     extern const ServerSettingsUInt64 max_backups_io_thread_pool_free_size;
     extern const ServerSettingsUInt64 max_backups_io_thread_pool_size;
     extern const ServerSettingsUInt64 max_concurrent_insert_queries;
@@ -1867,6 +1868,13 @@ try
         0, // We don't need any threads once all the parts will be loaded
         server_settings[ServerSetting::max_active_parts_loading_thread_pool_size]);
 
+    /// The queue has room for the new parts of many tables. A part that does not fit is not loaded in advance.
+    static constexpr size_t shared_merge_tree_cache_hints_queue_size = 10'000;
+    getSharedMergeTreeCacheHintsThreadPool().initialize(
+        server_settings[ServerSetting::max_shared_merge_tree_cache_hints_thread_pool_size],
+        /*max_free_threads=*/ 0,
+        shared_merge_tree_cache_hints_queue_size);
+
     getOutdatedPartsLoadingThreadPool().initialize(
         server_settings[ServerSetting::max_outdated_parts_loading_thread_pool_size],
         0, // We don't need any threads once all the parts will be loaded
@@ -3191,6 +3199,11 @@ try
                 new_server_settings[ServerSetting::max_active_parts_loading_thread_pool_size],
                 0, // We don't need any threads once all the parts will be loaded
                 new_server_settings[ServerSetting::max_active_parts_loading_thread_pool_size]);
+
+            getSharedMergeTreeCacheHintsThreadPool().reloadConfiguration(
+                new_server_settings[ServerSetting::max_shared_merge_tree_cache_hints_thread_pool_size],
+                /*max_free_threads=*/ 0,
+                shared_merge_tree_cache_hints_queue_size);
 
             getOutdatedPartsLoadingThreadPool().reloadConfiguration(
                 new_server_settings[ServerSetting::max_outdated_parts_loading_thread_pool_size],

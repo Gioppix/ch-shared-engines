@@ -18,7 +18,8 @@ namespace DB::ErrorCodes
 namespace DB::SharedMergeTree
 {
 
-FoldedState makeRecoveredState(FoldedState && lost, const Recovering & reservation, const RecoveryWriter & writer)
+FoldedState makeRecoveredState(
+    FoldedState && lost, const Recovering & reservation, const RecoveryWriter & writer, VectorWithMemoryTracking<PartRecord> && unconfirmed)
 {
     if (lost.state.incarnation != reservation.source || lost.state.segments)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected the complete state of the table {}", reservation.source);
@@ -46,6 +47,19 @@ FoldedState makeRecoveredState(FoldedState && lost, const Recovering & reservati
             part.uid = record.uid;
         }
     }
+
+    for (auto & record : unconfirmed)
+    {
+        auto info = RecordIO::parsePartName(record.name);
+        auto partition = std::ranges::find(state.partitions, info.getPartitionId(), &TableState::Partition::id);
+        if (partition == state.partitions.end())
+            partition = state.partitions.insert(partition, {info.getPartitionId(), -1});
+        info.min_block = info.max_block = ++partition->last_block;
+        record.name = info.getPartNameV1();
+        state.detached.push_back({record.name, record.uid, TableState::no_segment});
+        result.records.push_back(std::move(record));
+    }
+    std::ranges::sort(state.partitions, {}, &TableState::Partition::id);
 
     state.incarnation = reservation.incarnation;
     state.generation = 1;
@@ -110,7 +124,7 @@ RecoveredTree makeRecoveredTree(
     {
         /// Keeper counts from 0 again. The numbers of the unfinished mutations are below, too.
         add("block_numbers/" + partition.id, serializeRecord(BlockNumbers{.base = partition.last_block + 1, .void_ranges = {}, .extensions = {}}));
-        add("jobs/" + partition.id);
+        add("jobs/" + partition.id).is_with_previous = true;
     }
     add("mutations", serializeRecord(Mutations{.next = state.next_mutation, .altered = state.altered, .extensions = {}}));
     for (const auto & mutation : state.mutations)

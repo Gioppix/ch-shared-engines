@@ -21,7 +21,12 @@ struct RecoveryWriter
 
 /// The first state of the new table: every part of the lost one keeps its name and gets a new uid with a reference to the old one, whose
 /// objects stay where they are. `lost` has all records and no segments, see `readRecoveryState`, and so has the result.
-FoldedState makeRecoveredState(FoldedState && lost, const Recovering & reservation, const RecoveryWriter & writer);
+///
+/// `unconfirmed` are the copies of uncertain inserts, in the order in which they were written. They become detached parts. Only the partition
+/// in their names is right: the block number is given here, above all that the lost table has shown, so no other part ever had such a name.
+/// The counters in their uids begin with the number of parts, live and detached, of `lost`.
+FoldedState makeRecoveredState(
+    FoldedState && lost, const Recovering & reservation, const RecoveryWriter & writer, VectorWithMemoryTracking<PartRecord> && unconfirmed);
 
 /// Everything below the path of the new table except its marker.
 ///
@@ -45,6 +50,8 @@ struct RecoveredTree
         String data;
         /// They are created and removed together with the node.
         VectorWithMemoryTracking<Reference> references;
+        /// Created in the same transaction as the node before it.
+        bool is_with_previous = false;
     };
     /// The reservation has written `format` before anybody knew the state. The table gets this one when it is published.
     String format;

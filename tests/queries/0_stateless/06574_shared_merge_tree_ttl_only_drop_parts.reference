@@ -1,0 +1,12 @@
+-- compact: the TTL is longer now, and an UPDATE of another column does not calculate it
+longer_compact	5	15
+-- compact: a mutation that comes after MATERIALIZE TTL, and is done by another job, saves the rows
+saved_compact	5	15
+-- compact: MATERIALIZE TTL alone still drops the part
+expired_compact	0	0
+-- wide: the TTL is longer now, and an UPDATE of another column does not calculate it
+longer_wide	5	15
+-- wide: a mutation that comes after MATERIALIZE TTL, and is done by another job, saves the rows
+saved_wide	5	15
+-- wide: MATERIALIZE TTL alone still drops the part
+expired_wide	0	0
