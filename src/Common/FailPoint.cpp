@@ -649,6 +649,7 @@ namespace DB
     REGULAR(smt_new_part_loses_stream) \
     ONCE(smt_write_manifest_fail) \
     ONCE(smt_assign_job_conflict) \
+    PAUSEABLE(smt_assignment_pause_before_slot) \
     ONCE(smt_partition_fail_after_acknowledge) \
     PAUSEABLE_ONCE(smt_metadata_update_pause_before_apply) \
     PAUSEABLE(mt_pause_before_register_mutation) \

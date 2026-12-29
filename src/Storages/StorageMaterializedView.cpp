@@ -744,6 +744,7 @@ void StorageMaterializedView::drop()
     /// DDLGuard does not protect from that, because RESTART REPLICA acquires DDLGuard for the inner table name,
     /// but DROP acquires DDLGuard for the name of MV. And we cannot acquire second DDLGuard for the inner name in DROP,
     /// because it may lead to lock-order-inversion (DDLGuards must be acquired in lexicographical order).
+    /// This second look can come too early, during the same restart. For `SharedMergeTree`, `executeDropQuery` waits for the restart.
     dropInnerTableIfAny(/* sync */ false, getContext());
 }
 
@@ -770,10 +771,9 @@ void StorageMaterializedView::dropInnerTableIfAny(bool sync, ContextPtr local_co
         /// (I'm not the author of this code and don't know for sure, just commenting).
         /// (Why not reverse DDLGuard locking order everywhere? Because in another place we lock
         /// DDLGuard for table "<name><suffix>" while holding DDLGuard for table "<name>".)
-        auto table_exists = DatabaseCatalog::instance().tryGetTable(inner_table_id, getContext()) != nullptr;
-        if (table_exists)
-            InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind::Drop, local_context, inner_table_id,
-                                                   sync, /* ignore_sync_setting */ true, /*need_ddl_guard*/ false);
+        /// This does nothing if the table does not exist.
+        InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind::Drop, local_context, inner_table_id,
+                                               sync, /* ignore_sync_setting */ true, /*need_ddl_guard*/ false);
     }
 }
 
@@ -802,9 +802,9 @@ void StorageMaterializedView::checkTableSizeBelowDropLimit(ContextPtr query_cont
 
     for (const StorageID & inner_id : to_check)
     {
-        /// On a race (e.g. `SYSTEM RESTART REPLICA` detached the inner table),
-        /// `dropInnerTableIfAny` is a no-op too, so we mirror its tolerance.
-        if (auto inner = DatabaseCatalog::instance().tryGetTable(inner_id, getContext()))
+        /// If the inner table is not in the catalog (e.g. it is detached), `dropInnerTableIfAny` is a no-op too, so we
+        /// mirror its tolerance. If a restart of a `SharedMergeTree` has taken it out, both wait for that.
+        if (auto inner = InterpreterDropQuery::tryGetOwnedTableToDrop(inner_id, getContext()))
             inner->checkTableSizeBelowDropLimit(query_context);
     }
 }

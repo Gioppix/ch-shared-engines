@@ -13,6 +13,7 @@
 #include <Interpreters/Cluster.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLWorker.h>
+#include <Interpreters/InterpreterDropQuery.h>
 #include <Interpreters/executeDDLQueryOnCluster.h>
 #include <Interpreters/getNamedCollectionsOfQuery.h>
 #include <Interpreters/DatabaseCatalog.h>
@@ -851,7 +852,7 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
                     }
                 }
 
-                task.execute_on_single_replica = storage && taskShouldBeExecutedOnLeader(task.query, storage) && !task.is_circular_replicated;
+                task.execute_on_single_replica = storage && taskShouldBeExecutedOnLeader(task.query, storage, context) && !task.is_circular_replicated;
             }
 
             if (isAlreadyExecuted(task, *zookeeper))
@@ -1046,7 +1047,7 @@ bool DDLWorker::canBeExecutedOnLeader(const ASTPtr & ast_ddl)
     return true;
 }
 
-bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage)
+bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage, const ContextPtr & context)
 {
     if (!canBeExecutedOnLeader(ast_ddl))
         return false;
@@ -1064,7 +1065,9 @@ bool DDLWorker::taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const Stora
     {
         if (auto view = castStorage<StorageMaterializedView>(storage, DeferredTable::Load); view && view->hasInnerTable())
         {
-            auto target = view->tryGetTargetTable();
+            /// `SYSTEM RESTART REPLICA` of a `SharedMergeTree` takes it out of the catalog for some time, and the statement waits for it too.
+            /// Without it, the entry would not say that this shard has executed the task, and another server would truncate the table again later.
+            auto target = InterpreterDropQuery::tryGetOwnedTableToDrop(view->getTargetTableId(), context);
             return target && target->supportsReplication();
         }
     }

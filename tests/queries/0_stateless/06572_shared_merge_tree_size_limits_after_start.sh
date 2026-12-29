@@ -49,7 +49,7 @@ error "TRUNCATE TABLE t"
 sql "DROP TABLE t SYNC SETTINGS max_table_size_to_drop = 0"
 sql "EXISTS TABLE t"
 sql "SYSTEM DISABLE FAILPOINT smt_join_throw_before_request"
-sql "SELECT count() FROM kept"
+sql "SYSTEM SYNC REPLICA kept; SELECT count() FROM kept"
 
 echo "-- the name of the replica was removed, so there is only the local table"
 sql "CREATE TABLE t (n UInt64) ENGINE = SharedMergeTree('$path/u', '1') ORDER BY n SETTINGS storage_policy = 's3_cache'"
