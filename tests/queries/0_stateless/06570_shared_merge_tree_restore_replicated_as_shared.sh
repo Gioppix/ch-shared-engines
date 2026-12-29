@@ -58,3 +58,20 @@ restore v
 show v "uniqExact(k)"
 sql "INSERT INTO source SELECT number FROM numbers(10)"
 show v "uniqExact(k)"
+
+echo "-- the view names the granularity of its table, although the statement did not"
+sql "SELECT uniqExact(g), min(g) != '' FROM (SELECT extract(create_table_query, 'index_granularity = ([0-9]+)') AS g
+    FROM system.tables WHERE database = currentDatabase() AND (name = 'v' OR name LIKE '.inner%'))"
+
+echo "-- so a part that does not say how many rows a mark has can be restored"
+sql "CREATE TABLE plain (n UInt64) ENGINE = MergeTree ORDER BY n SETTINGS storage_policy = 's3_cache', index_granularity = 1000, index_granularity_bytes = 0"
+sql "INSERT INTO plain SELECT number FROM numbers(10000)"
+sql "CREATE MATERIALIZED VIEW p ENGINE = ReplicatedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/p', '1') ORDER BY n
+    SETTINGS storage_policy = 's3_cache', index_granularity = 1000 AS SELECT n FROM source"
+inner=".inner_id.$(sql "SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = 'p'")"
+sql "ALTER TABLE \`$inner\` ATTACH PARTITION tuple() FROM plain"
+sql "BACKUP TABLE p TO $(backup p)" | cut -f 2
+sql "DROP TABLE p SYNC"
+restore p
+sql "SELECT count(), sum(n) FROM p"
+sql "SELECT count(), sum(n) FROM p WHERE n BETWEEN 4321 AND 5432"
