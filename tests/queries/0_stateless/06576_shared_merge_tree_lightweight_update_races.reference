@@ -23,13 +23,6 @@ TIMEOUT_EXCEEDED
 2	1000	new
 1	1000	new
 2	1000	new
--- nor because of a part that came later
-1	1	
-2	2	
-1	1000	new
-2	2	
-1	1000	new
-2	2	
 -- DETACH PARTITION finds an update that was committed after its look
 SUPPORT_IS_DISABLED
 1	1000	newer

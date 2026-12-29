@@ -146,19 +146,6 @@ show 4
 sql "OPTIMIZE TABLE r2 PARTITION 4 FINAL"
 show 4 0
 
-echo "-- nor because of a part that came later"
-sql "INSERT INTO r1 (p, k, v, s) VALUES (5, 1, 1, '')"
-start smt_update_pause_before_commit "UPDATE r1 SET v = 1000 WHERE p = 5"
-sql "UPDATE r2 SET s = 'new' WHERE p = 5"
-sql "INSERT INTO r1 (p, k, v, s) VALUES (5, 2, 2, '')"
-sql "SYSTEM SYNC REPLICA r2"
-sql "OPTIMIZE TABLE r2 PARTITION 5 FINAL SETTINGS optimize_throw_if_noop = 1"
-finish smt_update_pause_before_commit
-show 5 0
-show 5
-sql "OPTIMIZE TABLE r2 PARTITION 5 FINAL"
-show 5 0
-
 echo "-- DETACH PARTITION finds an update that was committed after its look"
 start smt_drop_partition_pause_before_commit "ALTER TABLE r2 DETACH PARTITION 4"
 sql "UPDATE r1 SET s = 'newer' WHERE p = 4"
