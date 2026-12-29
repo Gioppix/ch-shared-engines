@@ -77,6 +77,7 @@ The statements work as for [other engines](/reference/statements/alter/partition
 - All replicas share the detached parts too. A part that was detached on one replica can be attached on another one, and `system.detached_parts` shows the same parts on every replica.
 - Nothing is copied. A detached part keeps its objects in the object storage until `DROP DETACHED`, or until the whole table is dropped. There is no `detached` directory, so files cannot be put there by hand.
 - More than 1,000 parts are detached in several steps. If the statement fails in between, some parts are detached and others are not. Run it again to detach the rest.
+- `TRUNCATE`, `DROP PARTITION ALL` and `DETACH PARTITION ALL` commit one partition after the other. If the server stops in between, some partitions are still there, and you get an error or no answer. Run the statement again.
 - `ATTACH` adds the parts one by one, each with a new block number. A damaged part is refused and stays detached.
 - `DETACH` is refused while an `UPDATE`, `DELETE` or another mutation has not reached all of the parts, because it would never change the detached ones. Wait until it is done, see `system.mutations`, or give it up with `KILL MUTATION`. The same holds for the statements below that copy or move a partition. If a table gets new mutations all the time, pause them for these statements.
 
