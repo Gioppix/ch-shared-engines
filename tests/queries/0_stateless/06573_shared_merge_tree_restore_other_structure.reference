@@ -1,0 +1,18 @@
+-- other keys: the partition of an uncertain insert would be wrong
+(METADATA_MISMATCH)
+Nothing was recovered yet
+(METADATA_MISMATCH)
+Nothing was recovered yet
+-- the server has applied an ALTER that was lost
+Then repeat this ALTER
+[('p','UInt8'),('k','UInt64')]
+1	unconfirmed
+2	unconfirmed
+-- a server that has not applied it, and another one that has
+0
+Then repeat this ALTER
+[('p','UInt8'),('k','UInt64')]
+[('p','UInt8'),('k','UInt64')]
+-- whoever writes a CREATE wants what it says
+(INCOMPATIBLE_COLUMNS)
+3	3	1

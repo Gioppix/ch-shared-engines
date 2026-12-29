@@ -268,7 +268,7 @@ private:
 
     SharedMergeTreeSession::Definition getDefinition() const;
     /// Throws if this server would read another place than the other replicas, or if a new replica has another structure.
-    void checkTable(const SharedMergeTreeKeeper::OpenResult & table, bool is_create) const;
+    void checkTable(const SharedMergeTreeKeeper::OpenResult & table, SharedMergeTreeSession::StructureCheck check) const;
     /// The first part of this: throws if the disk of this table is not the place where that table has its objects.
     void checkObjectStorage(const SharedMergeTreeKeeper & table) const;
 
@@ -284,7 +284,8 @@ private:
     /// cannot read it, or if it differs in something that no `ALTER` can change.
     SchemaChange getMetadataWithSchema(const Schema & schema, const StorageMetadataPtr & current) const;
     void checkSchema(const Schema & schema) const;
-    /// Called only by the updater, in the order of the log. With `is_new` it comes from an `alter` entry, otherwise from a join.
+    /// Called only by the updater, in the order of the log, and by a recovery before the table is there. With `is_new` it comes from an
+    /// `alter` entry, otherwise from a join or a recovery.
     void applySchema(const Schema & schema, bool is_new);
     /// Writes the definition of the table on this server after it was changed in memory by `applySchema`.
     void writeDefinition();
@@ -417,6 +418,9 @@ private:
     /// checksums of their own, so nothing may parse them before that.
     PackedFilesHeadPtr readMetadata(const SharedMergeTree::PartRecord & record, const std::string & path, size_t size, const String & hash) const;
     SharedMergeTree::Manifest readManifest(const SharedMergeTree::PartRecord & record) const;
+    /// As the join does it later. Before that, because this server reads the uncertain inserts with its own definition of the table, and the
+    /// first state of the new table, which contains their partitions, is written only once. Throws if the definition is the one of another table.
+    void takeSchemaOfLostTable(const SharedMergeTree::TableState & lost);
     /// See `SharedMergeTreeRestore::Callbacks`.
     VectorWithMemoryTracking<SharedMergeTree::PartRecord> copyUncertainInserts(
         const SharedMergeTree::TableState & lost, const SharedMergeTree::Recovering & reservation, const String & epoch,
