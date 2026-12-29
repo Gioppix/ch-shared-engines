@@ -18,7 +18,7 @@ For the person who operates servers with `SharedMergeTree` tables. Each part say
 - **The clocks of the Keeper nodes** have to be synchronized. The time for which removed data stays is measured with them.
 - **The bucket:** all servers use the same bucket and prefix, and nothing else writes there. Prepare a policy that denies `DeleteObject` for this prefix, so that you can switch it on within a minute. Versioning of the bucket is the only way back for an object that was deleted.
 - **`background_schedule_pool_size`** stays at its default of 512 or above. With 16 threads and 1,000 tables, merges of all engines on the server fall behind (measured 2026-12-27).
-- **Many tables on a server:** from some hundred tables on, set `tables_loader_foreground_pool_size` and `tables_loader_background_pool_size` to 32. A server starts only as many tables at once as these pools have threads, by default one for each CPU, and a table of this engine spends its start waiting for Keeper. The numbers are in "Start, stop and update".
+- **Many tables on a server:** from some hundred tables on, set `tables_loader_foreground_pool_size`, `tables_loader_background_pool_size` and `database_catalog_shutdown_table_concurrency` to 32. A server starts and stops only as many tables at once as these pools have threads, by default one for each CPU, and a table of this engine spends this time waiting for Keeper. The numbers are in "Start, stop and update".
 - **No `compatibility` below 26.9 in the profile of the users.** It turns off `load_marks_asynchronously`, and below 27.1 also `load_primary_index_asynchronously`. Then queries that are not in the cache wait for one request after the other. Measured on 2026-12-27 with 26 ms for each request: 4.4 s instead of 0.4 s for a query over many columns. If an older `compatibility` is needed, set both to `1` explicitly.
 - **Monitoring:** the alerts of the next part.
 
@@ -47,7 +47,7 @@ The times and the 300 seconds are a proposal and have not been tried in operatio
 
 ## Start, stop and update
 
-- **Stop a server** with `SIGTERM` (`systemctl stop`), not with `SIGKILL`. Then it leaves all tables properly, and the next start has nothing to wait for. Give it 120 seconds before anything kills it, for example with `terminationGracePeriodSeconds` in Kubernetes, where the default is 30. With 1,000 tables on one server with 8 CPUs, 27 of 28 stops took 1.1 to 2.8 s and one took 7.6 s (measured 2026-12-29, release build). A stop writes to Keeper for each table, so a slow Keeper makes it longer. Several servers were not measured.
+- **Stop a server** with `SIGTERM` (`systemctl stop`), not with `SIGKILL`. Then it leaves all tables properly, and the next start has nothing to wait for. Give it 120 seconds before anything kills it, for example with `terminationGracePeriodSeconds` in Kubernetes, where the default is 30. With 1,000 tables on one server with 8 CPUs, 35 stops took 1.1 to 7.6 s (measured 2026-12-29, release build, two shared machines). On one of the machines the median was 3.1 s with the default of `database_catalog_shutdown_table_concurrency` (7 stops) and 1.3 s with 32 (8 stops). A stop writes to Keeper for each table, so a slow Keeper makes it longer. Several servers were not measured.
 - **After a crash or `SIGKILL`:** start it again on the same machine with the same data directory. It loses nothing and takes its tables back. If the machine was restarted, or the data directory is on another machine, each table first makes sure that the old process is gone, which takes up to 40 seconds with the default session timeout.
 - **It is ready** when this returns 0:
 
@@ -55,12 +55,12 @@ The times and the 300 seconds are a proposal and have not been tried in operatio
 SELECT count() FROM system.replicas WHERE engine LIKE 'Shared%' AND (is_readonly OR absolute_delay > 10);
 ```
 
-  With 1,000 tables it took about 2.5 minutes after a `kill -9` until all of them took inserts again (measured 2026-12-27 on a machine under high load). After an orderly stop it is much shorter. Seconds from the start of the process until all 1,000 tables could be written (measured 2026-12-29, one server with 8 CPUs, release build, Keeper on the same machine, which others used too):
+  With 1,000 tables it took about 2.5 minutes after a `kill -9` until all of them took inserts again (measured 2026-12-27 on a machine under high load). After an orderly stop it is much shorter. Seconds from the start of the process until all 1,000 tables could be written, median, smallest and largest value (measured 2026-12-29, one server with 8 CPUs, release build, Keeper on the same machine, two machines that others used too):
 
-| `tables_loader_*_pool_size` | no merges | merges begin at the same time |
+| `tables_loader_*_pool_size` | merges are switched off | merges are on |
 |---|---|---|
-| default, here 8 | 9.1, 10.2 | 12.9, 18.3, 18.5 |
-| 32 | 5.1, 6.6 | 8.1, 12.6, 17.2 |
+| default, here 8 | 11.5 (6.2 to 20.5, 14 starts) | 13.6 (10.3 to 32.2, 12 starts) |
+| 32 | 6.3 (3.9 to 10.4, 5 starts) | 12.6 (8.1 to 17.2, 3 starts) |
 
 - **Several servers:** one after the other. Go on with the next one when the last one is ready.
 - **A server that is away for more than 10 minutes** (`shared_merge_tree_inactive_replica_cutoff_seconds`) does not hold up the others any more. When it comes back, it reads the whole list of parts again. Nothing is lost.
