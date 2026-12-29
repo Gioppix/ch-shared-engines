@@ -80,7 +80,7 @@ constexpr size_t pinned_position_period_ms = 100;
 /// How often a waiting query looks whether it was cancelled.
 constexpr auto cancellation_period = std::chrono::milliseconds(100);
 /// How long a task of the background schedule pool waits for another thread that applies the log.
-constexpr auto max_background_wait = std::chrono::seconds(5);
+constexpr UInt64 max_background_wait_ms = 5000;
 
 size_t getRetryDelay(size_t failures)
 {
@@ -762,10 +762,15 @@ void SharedMergeTreePartsUpdater::applyLog()
             }
             oldest_unapplied_time = 0;
 
-            if (read->entries.size() < max_entries && (isWatchingNextEntry() || !watchNextEntry(*current)))
+            if (read->entries.size() < max_entries)
             {
+                /// The end of the log, so everything that was there when this run began is applied.
                 if (!std::exchange(has_reached_head, true))
                     storage.session->onLogApplied();
+                /// Under steady inserts there is always a newer entry by now. The next run applies it. Otherwise a run would never end, and
+                /// until then nobody else gets the lock, nobody who waits for the head gets an answer, and no position is written.
+                if (!isWatchingNextEntry() && watchNextEntry(*current))
+                    task->schedule();
                 break;
             }
             max_entries = getNextReadSize(max_entries, *read);
@@ -1263,11 +1268,22 @@ SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::applyToHeadIn
 
     {
         FailPointInjection::pauseFailPoint(FailPoints::smt_updater_pause);
-        std::unique_lock apply_lock(apply_mutex, max_background_wait);
-        if (!apply_lock)
-            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
-                "Another thread has been applying the log of the table for more than {} seconds", max_background_wait.count());
-        applyLog();
+        /// Under steady inserts the task of the updater runs again and again, and could take the lock before this thread every time. But
+        /// each run that begins after the request answers it.
+        std::unique_lock apply_lock(apply_mutex, std::defer_lock);
+        auto is_answered = [&] { return completed >= request || failed >= request || joined != joined_; };
+        Stopwatch watch;
+        while (!apply_lock.try_lock())
+        {
+            std::unique_lock lock(state_mutex);
+            if (state_changed.wait_for(lock, cancellation_period, is_answered))
+                break;
+            if (watch.elapsedMilliseconds() >= max_background_wait_ms)
+                throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
+                    "Another thread has been applying the log of the table for more than {} ms", max_background_wait_ms);
+        }
+        if (apply_lock)
+            applyLog();
     }
 
     {
