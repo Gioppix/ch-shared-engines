@@ -159,7 +159,6 @@ public:
         ContextPtr query_context) const override;
 
     void mutate(const MutationCommands & commands, ContextPtr query_context) override;
-    std::expected<void, PreformattedMessage> supportsLightweightUpdate() const override;
     QueryPipeline updateLightweight(const MutationCommands & commands, ContextPtr query_context) override;
 
     CancellationCode killMutation(const String & mutation_id) override;
@@ -251,6 +250,7 @@ private:
     friend class SharedMergeTreePartsUpdater;
     friend class SharedMergeTreeRecovery;
     friend class SharedMergeTreeSink;
+    friend class SharedMergeTreeSinkPatch;
 
     void initializeOverlay(const String & relative_data_path_);
     void checkDefinition(const StorageInMemoryMetadata & metadata_, const MergeTreeSettings & settings) const;
@@ -317,7 +317,14 @@ private:
     };
     /// The partitions in which the commands can change something. The others of `view` get no block number.
     Strings getPartitionsToMutate(
-        const SharedMergeTreeKeeper::MutationsView & view, const MutationCommands & commands, const ContextPtr & query_context) const;
+        const SharedMergeTreeKeeper::MutationsView & view, const MutationCommands & commands, const ContextPtr & query_context,
+        bool commands_run_in_background) const;
+    /// Builds the pipeline of a lightweight `UPDATE`. Its sink calls this again after a try that was in vain.
+    QueryPipeline startLightweightUpdate(const MutationCommands & commands, const ContextPtr & query_context, size_t failed_tries);
+    /// Returns nothing if the table was altered in between. An empty pipeline means that no row can change.
+    std::optional<QueryPipeline> tryStartLightweightUpdate(
+        const SharedMergeTreeSession::JoinedPtr & joined, const MutationCommands & commands, const ContextPtr & query_context, size_t failed_tries,
+        const CheckCancelled & check_cancelled);
     /// Waits for the mutations that this replica knows, or throws because of them. Returns false if there was nothing to wait for.
     using WaitForMutations = std::function<bool()>;
     /// Commits the mutation and returns the number of its log entry. With `schema`, it is the mutation of an `ALTER`, and the same entry
@@ -648,6 +655,7 @@ private:
     mutable std::mutex ttl_holders_mutex;
     mutable Int32 ttl_holders_version = -1;
     mutable SharedMergeTreeMutationsPtr ttl_holders_mutations;
+    mutable UInt64 ttl_holders_patches = 0;
     mutable UnorderedMapWithMemoryTracking<String, Int64> ttl_holders;
 
     std::mutex shutdown_mutex;

@@ -1320,16 +1320,6 @@ void StorageSharedMergeTree::checkAlterPartitionIsPossible(
     MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, query_context);
 }
 
-std::expected<void, PreformattedMessage> StorageSharedMergeTree::supportsLightweightUpdate() const
-{
-    return std::unexpected(PreformattedMessage::create("{} does not support lightweight updates yet", getName()));
-}
-
-QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &, ContextPtr)
-{
-    throwNotImplemented("lightweight updates");
-}
-
 IStorage::DataValidationTasksPtr StorageSharedMergeTree::getCheckTaskList(const CheckTaskFilter & check_task_filter, ContextPtr query_context)
 {
     /// Throws if the table has no parts to show, because that does not mean that they are fine.

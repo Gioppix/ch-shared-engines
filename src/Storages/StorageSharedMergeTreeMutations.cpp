@@ -242,19 +242,21 @@ void addCommandsForDependentData(const StorageInMemoryMetadata & metadata, Mutat
 /// The order of a TTL and a mutation matters if one of them reads what the other one writes. A TTL that deletes rows writes nothing that stays,
 /// so only a mutation that writes one of its inputs holds it back. The TTL of a column changes values, and `GROUP BY` changes rows. The
 /// predicate of a mutation can read them: a row that the user has deleted would stay, because its value was cleared first. So every mutation
-/// holds back such a TTL.
+/// holds back such a TTL. A patch part that is not applied yet counts like a mutation.
 bool StorageSharedMergeTree::isTTLHeldBack(const MergeTreePartInfo & info, const StorageInMemoryMetadata & metadata) const
 {
     /// Also for a projection, whose metadata has no version.
     if (!metadata.hasAnyTTL())
         return false;
     auto mutations = updater->getMutations();
-    if (mutations->empty())
+    /// Before the patches.
+    const auto patches_generation = updater->getPatchesGeneration();
+    if (mutations->empty() && !updater->getPatchesCount())
         return false;
 
     const auto version = metadata.getMetadataVersion();
     std::lock_guard lock(ttl_holders_mutex);
-    if (ttl_holders_version != version || ttl_holders_mutations != mutations)
+    if (ttl_holders_version != version || ttl_holders_mutations != mutations || ttl_holders_patches != patches_generation)
     {
         const bool changes_rows = metadata.hasAnyColumnTTL() || metadata.hasAnyGroupByTTL();
         SharedMergeTree::ReadColumns inputs(metadata.getColumns());
@@ -276,19 +278,33 @@ bool StorageSharedMergeTree::isTTLHeldBack(const MergeTreePartInfo & info, const
                 last = std::max(last, block_number);
             }
         }
+        if (updater->getPatchesCount())
+        {
+            for (const auto & patch : updater->getSnapshot().patches)
+            {
+                /// As long as it is not open, nobody knows its columns.
+                if (!changes_rows && patch.part
+                    && std::ranges::none_of(patch.part->getColumns(), [&](const auto & column) { return inputs.get().contains(column.name); }))
+                    continue;
+                auto & last = holders[patch.info.getOriginalPartitionId()];
+                last = std::max(last, patch.info.getDataVersion());
+            }
+        }
         ttl_holders = std::move(holders);
         ttl_holders_version = version;
         ttl_holders_mutations = std::move(mutations);
+        ttl_holders_patches = patches_generation;
     }
     const auto it = ttl_holders.find(info.getPartitionId());
     return it != ttl_holders.end() && it->second > info.getDataVersion();
 }
 
 Strings StorageSharedMergeTree::getPartitionsToMutate(
-    const SharedMergeTreeKeeper::MutationsView & view, const MutationCommands & commands, const ContextPtr & query_context) const
+    const SharedMergeTreeKeeper::MutationsView & view, const MutationCommands & commands, const ContextPtr & query_context,
+    bool commands_run_in_background) const
 {
     std::unordered_set<String> analyzed;
-    const auto affected = getPartitionIdsAffectedByCommands(commands, query_context, /*commands_run_in_background=*/ true, &analyzed);
+    const auto affected = getPartitionIdsAffectedByCommands(commands, query_context, commands_run_in_background, &analyzed);
     if (!affected)
         return view.partitions;
 
@@ -338,7 +354,7 @@ Int64 StorageSharedMergeTree::commitMutation(
             if (wait_for_mutations())
                 continue;
         }
-        const auto partitions = getPartitionsToMutate(view, mutation.commands, query_context);
+        const auto partitions = getPartitionsToMutate(view, mutation.commands, query_context, /*commands_run_in_background=*/ true);
         const auto fence = session->makeFence(*joined);
         const auto commit = table.allocateMutation(
             std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper), joined->epoch, view, partitions, fence);

@@ -130,7 +130,8 @@ public:
         String partition_id,
         PatchPartIndex patch_part_index,
         ContextPtr context,
-        bool may_have_leftover = true);
+        bool may_have_leftover = true,
+        const std::function<void(const String &)> & on_directory = {});
 
     [[nodiscard]] MergeTreeData::MergingParams::Mode getMergingMode() const
     {

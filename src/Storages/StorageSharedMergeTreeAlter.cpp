@@ -653,12 +653,12 @@ Int32 StorageSharedMergeTree::getMetadataVersionForCommit(
     /// its block number is higher.
     if (written_with.getMetadataVersion() < updater->getMutations()->getAltered())
         throw Exception(ErrorCodes::METADATA_MISMATCH,
-            "Columns of the table were changed during the insert. Repeat the query");
+            "Columns of the table were changed while the query was running. Repeat the query");
     /// Otherwise the part is as good as every older one, except that nobody would apply a new TTL to it, and rows can have been removed by
     /// the old one.
     if (getTTLs(written_with) != getTTLs(*current))
         throw Exception(ErrorCodes::METADATA_MISMATCH,
-            "The TTL of the table was changed during the insert. Repeat the query");
+            "The TTL of the table was changed while the query was running. Repeat the query");
     return current->getMetadataVersion();
 }
 

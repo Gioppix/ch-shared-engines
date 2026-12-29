@@ -287,11 +287,11 @@ std::expected<MergeTreeData::DataPartsVector, PreformattedMessage> StorageShared
     {
         if (get_version(patch) <= lowest || get_version(patch) > version)
             continue;
-        /// Whoever reads the result takes this patch for applied, because it has a lower version.
+        /// Whoever reads the result takes this patch for applied, because it has a lower version. This happens if one of the sources has a
+        /// mutation that was killed before it has reached the others.
         if (!chosen.contains(patch.record->name))
-            throw Exception(ErrorCodes::LOGICAL_ERROR,
-                "The merge of the parts from {} to {} would get the version {}, but it does not apply the patch part {}",
-                range.front().name, range.back().name, version, patch.record->name);
+            return std::unexpected(PreformattedMessage::create(
+                "The patch part {} has to be applied, but an operation with a lower block number is not finished yet", patch.record->name));
         if (!patch.part)
             return std::unexpected(PreformattedMessage::create("The patch part {} is not open yet", patch.record->name));
         res.push_back(patch.part);
@@ -530,6 +530,8 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
         Int64 max_block = 0;
         UInt32 max_level = 0;
         Int32 metadata_version = 0;
+        /// Of the newest patch part.
+        Int64 patch_version = 0;
         time_t time = 0;
     };
     std::optional<FirstLook> first;
@@ -571,6 +573,8 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
                     first->max_block = std::max(first->max_block, part.info.max_block);
                     first->max_level = std::max(first->max_level, part.info.level);
                 }
+                for (const auto & patch : snapshot->patches)
+                    first->patch_version = std::max(first->patch_version, patch.info.getDataVersion());
             }
 
             auto old_parts = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>();
@@ -586,6 +590,7 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
             is_done = !options.deduplicate && !options.cleanup && snapshot->parts.size() == 1
                 && snapshot->parts.front().info.level > first->max_level
                 && snapshot->parts.front().record->metadata_version >= first->metadata_version
+                && (snapshot->parts.front().info.getDataVersion() >= first->patch_version || candidates.snapshot->patches.empty())
                 && (!candidates.metadata_snapshot->hasAnyTTL()
                     || (snapshot->parts.front().part
                         && !hasExpiredData(*snapshot->parts.front().part, candidates.metadata_snapshot, first->time)));

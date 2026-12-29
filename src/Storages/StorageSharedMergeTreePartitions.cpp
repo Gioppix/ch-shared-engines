@@ -151,6 +151,23 @@ MapWithMemoryTracking<String, Int64> getLowestVersions(const Parts & parts, GetI
     return result;
 }
 
+/// Throws if a lightweight `UPDATE` is not applied to one of the parts yet. A part that is detached or copied gets a new block number later, and
+/// after that nobody would apply the patch to it. All of them belong to one partition.
+template <typename Parts, typename Patches, typename GetInfo>
+void checkHasNoPatches(const Parts & parts, const Patches & patches, GetInfo && get_info, const String & command, const StorageID & table_id)
+{
+    const auto newest = std::ranges::max_element(patches, {}, [&](const auto & patch) { return get_info(patch).getDataVersion(); });
+    if (newest == patches.end())
+        return;
+    const MergeTreePartInfo & patch = get_info(*newest);
+    for (const auto & part : parts)
+        if (const MergeTreePartInfo & info = get_info(part); info.getDataVersion() < patch.getDataVersion())
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                "Cannot execute {}, because the lightweight UPDATE of the patch part {} is not applied to the part {} of {} yet, and would be lost. "
+                "Run ALTER TABLE {} APPLY PATCHES IN PARTITION ID '{}' SETTINGS mutations_sync = 2 first, and no other update meanwhile",
+                command, patch.getPartNameV1(), info.getPartNameV1(), table_id.getNameForLogs(), table_id.getFullTableName(), info.getPartitionId());
+}
+
 constexpr auto get_info_of_state = [](const SharedMergeTreePartsUpdater::PartState & part) -> const MergeTreePartInfo & { return part.info; };
 constexpr auto get_info_of_part = [](const MergeTreeData::DataPartPtr & part) -> const MergeTreePartInfo & { return part->info; };
 
@@ -575,6 +592,16 @@ public:
                     "again. Wait until the mutation is done, see system.mutations. If it was killed, run OPTIMIZE TABLE ... PARTITION ... FINAL. "
                     "If it fails for this part each time, detach the part with DETACH PART",
                     command, part.record->name, storage.getStorageID().getNameForLogs());
+
+        std::map<String, VectorWithMemoryTracking<SharedMergeTreePartsUpdater::PartState>> parts;
+        std::map<String, VectorWithMemoryTracking<SharedMergeTreePartsUpdater::PartState>> patches;
+        for (const auto & patch : snapshot.patches)
+            patches[patch.info.getOriginalPartitionId()].push_back(patch);
+        for (const auto & part : snapshot.parts)
+            if (patches.contains(part.info.getPartitionId()))
+                parts[part.info.getPartitionId()].push_back(part);
+        for (const auto & [partition_id, in_partition] : parts)
+            checkHasNoPatches(in_partition, patches.at(partition_id), get_info_of_state, command, storage.getStorageID());
     }
 
     void discard(NewParts & new_parts)
@@ -679,15 +706,22 @@ bool StorageSharedMergeTree::tryDropPartition(
         auto snapshot = updater->applyToHead(joined, {partition_id}, [&] { statement.checkCancelled(); });
         auto & parts = snapshot.parts;
         std::erase_if(parts, [&](const auto & part) { return part.info.max_block >= drop->blockNumber(); });
+        /// The rows of these updates are all below the block number, and the list is complete too. `DETACH` is refused as long as one of them is
+        /// needed. The others stay until they are cleaned up.
+        auto & patches = snapshot.patches;
+        std::erase_if(patches, [&](const auto & patch) { return detach || patch.info.getDataVersion() >= drop->blockNumber(); });
         if (detach && parts.empty())
             return true;
         if (detach)
             statement.checkCanBeDetached(snapshot, fmt::format("DETACH PARTITION {}", partition_id));
         std::ranges::sort(parts, {}, [](const auto & part) { return part.info.min_block; });
 
-        const bool is_last = parts.size() <= max_parts;
-        if (!is_last)
+        /// The patches go last, because the parts that are left still need them.
+        const bool is_last = parts.size() + patches.size() <= max_parts;
+        if (parts.size() > max_parts)
             parts.resize(max_parts);
+        if (parts.size() + patches.size() > max_parts)
+            patches.resize(max_parts - parts.size());
 
         auto entry = statement.makeEntry(*joined, detach ? "detach" : "drop");
         PartitionStatement::NewParts clones;
@@ -700,7 +734,10 @@ bool StorageSharedMergeTree::tryDropPartition(
                 entry.detached.push_back(clones.back().attempt->makeClone(*part.record));
             }
         }
-        entry.void_ranges.push_back({{0, is_last ? drop->blockNumber() - 1 : parts.back().info.max_block}, partition_id});
+        for (const auto & patch : patches)
+            entry.removed.push_back(*patch.record);
+        if (is_last || !parts.empty())
+            entry.void_ranges.push_back({{0, is_last ? drop->blockNumber() - 1 : parts.back().info.max_block}, partition_id});
 
         FailPointInjection::pauseFailPoint(FailPoints::smt_drop_partition_pause_before_commit);
 
@@ -746,7 +783,9 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
             partition_ids.push_back(*partition_id);
         else
             for (const auto & [id, view] : joined->table->readAllPartitions(*joined->keeper, joined->epoch))
-                partition_ids.push_back(id);
+                /// Patch parts go together with the partition whose rows they change.
+                if (!isPatchPartitionId(id))
+                    partition_ids.push_back(id);
         /// All partitions before the first commit. Also before the block numbers, which take the ones of running inserts away, because a statement
         /// that is refused can be repeated often. Each commit looks again.
         if (detach)
@@ -798,9 +837,11 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::dropPart");
     const auto info = MergeTreePartInfo::fromPartName(part_name, format_version);
-    /// It refers to rows by the block numbers of their parts, so nobody could attach it again.
-    if (detach && info.isPatch())
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot detach the patch part {}", part_name);
+    /// Without it, an update that was acknowledged would be lost. And it refers to rows by the block numbers of their parts, so nobody could
+    /// attach it again.
+    if (info.isPatch())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "Cannot {} the patch part {}, because its UPDATE would be lost. ALTER TABLE ... APPLY PATCHES applies it", detach ? "detach" : "drop", part_name);
     const auto partition_id = info.getPartitionId();
     PartitionStatement statement(*this, query_context);
     statement.run(fmt::format("the {} of the part {}", detach ? "detach" : "drop", part_name), [&](const JoinedPtr & joined)
@@ -816,7 +857,11 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
         if (part == parts.end())
             throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "There is no part {} in {}. It can have been merged", part_name, getStorageID().getNameForLogs());
         if (detach)
-            checkHasAcceptedMutations({{partition_id, part->info.getDataVersion()}}, *snapshot.mutations, "DETACH PART " + part_name);
+        {
+            const auto command = "DETACH PART " + part_name;
+            checkHasAcceptedMutations({{partition_id, part->info.getDataVersion()}}, *snapshot.mutations, command);
+            checkHasNoPatches(std::span(&*part, 1), snapshot.patches, get_info_of_state, command, getStorageID());
+        }
 
         auto entry = statement.makeEntry(*joined, detach ? "detach" : "drop");
         entry.removed.push_back(*part->record);
@@ -1419,9 +1464,14 @@ bool StorageSharedMergeTree::tryReplacePartition(
         if (commit->blockNumber())
         {
             /// From now on only merges change the parts below the block number, so this list is complete.
-            for (const auto & part : updater->applyToHead(joined, {partition_id}, [&] { statement.checkCancelled(); }).parts)
+            const auto snapshot = updater->applyToHead(joined, {partition_id}, [&] { statement.checkCancelled(); });
+            for (const auto & part : snapshot.parts)
                 if (part.info.max_block < commit->blockNumber())
                     entry.removed.push_back(*part.record);
+            /// As for `DROP PARTITION`.
+            for (const auto & patch : snapshot.patches)
+                if (patch.info.getDataVersion() < commit->blockNumber())
+                    entry.removed.push_back(*patch.record);
             if (entry.removed.size() > max_parts_of_drop)
                 throw Exception(ErrorCodes::LIMIT_EXCEEDED,
                     "Cannot replace the {} parts of the partition {} in one transaction, the limit is {}. Wait until they are merged",
@@ -1485,13 +1535,14 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
         /// parts, some of them could have a mutation that is not in the list. A mutation that comes later counts as executed after the statement,
         /// even if the copy takes hours.
         SharedMergeTreeMutationsPtr source_mutations;
+        MapWithMemoryTracking<String, DataPartsVector> patches;
         for (const auto & part : shared_source->updater->getOpenedParts(check_cancelled, only_partition_id, &source_mutations))
-            partitions[part->info.getPartitionId()].push_back(part);
+            (part->info.isPatch() ? patches : partitions)[part->info.getOriginalPartitionId()].push_back(part);
         shared_source->updater->checkReadable();
         for (const auto & [partition_id, parts] : partitions)
         {
             shared_source->checkHasAcceptedMutations(getLowestVersions(parts, get_info_of_part), *source_mutations, get_command(partition_id));
-            source.assertNoPatchesForParts(parts, /*patches=*/ {}, get_command(partition_id));
+            checkHasNoPatches(parts, patches[partition_id], get_info_of_part, get_command(partition_id), source.getStorageID());
             shared_source->checkCanBeCopied(parts, source_metadata_snapshot->getMetadataVersion(), get_command(partition_id));
         }
     }
@@ -1616,6 +1667,8 @@ bool StorageSharedMergeTree::tryMovePartition(
             if (std::ranges::all_of(parts, [](const auto & part) { return part.part != nullptr; }))
             {
                 source.checkHasAcceptedMutations(getLowestVersions(parts, get_info_of_state), *snapshot.mutations, command);
+                /// Also one that is newer than the block number: it has read these parts, because they are still there.
+                checkHasNoPatches(parts, snapshot.patches, get_info_of_state, command, source.getStorageID());
                 return std::move(parts);
             }
         }
@@ -1626,7 +1679,6 @@ bool StorageSharedMergeTree::tryMovePartition(
         DataPartsVector data_parts;
         for (const auto & part : parts)
             data_parts.push_back(part.part);
-        source.assertNoPatchesForParts(data_parts, /*patches=*/ {}, command);
         source.checkCanBeCopied(data_parts, source_metadata_snapshot->getMetadataVersion(), command);
         source.assertNoUnappliedMetadataMutationsForParts(data_parts, source_metadata_snapshot, command);
         checkHasSameDefaults(*metadata_snapshot, source, *source_metadata_snapshot, data_parts, command);
