@@ -33,9 +33,9 @@ function wait_for()
 # Each round takes the lease, and each look at Keeper reads the node `retired`.
 function count_requests()
 {
-    sql "SYSTEM FLUSH LOGS aggregated_zookeeper_log"
-    sql "SELECT sumIf(count, operation = 'Create'), sumIf(count, operation = 'Exists') FROM system.aggregated_zookeeper_log
-        WHERE parent_path = '$path' AND component = 'SharedMergeTreeCleaner::run' FORMAT TSV"
+    sql "SYSTEM FLUSH LOGS zookeeper_log"
+    sql "SELECT countIf(op_num = 'Create' AND path = '$path/cleaner'), countIf(op_num = 'Exists' AND path = '$path/retired') FROM system.zookeeper_log
+        WHERE type = 'Request' AND startsWith(path, '$path/') FORMAT TSV"
 }
 
 for i in 1 2; do
@@ -52,16 +52,18 @@ sql "BACKUP TABLE r2 TO Disk('backups', '$CLICKHOUSE_TEST_UNIQUE_NAME')" > "$CLI
 timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_backup_pause_before_open PAUSE"
 sql "OPTIMIZE TABLE r1 SETTINGS optimize_throw_if_noop = 1"
 
-echo "-- only the merge and an empty entry are left"
-entries="SELECT count() FROM system.zookeeper WHERE path = '$path/log'"
-wait_for "$entries" 2
+echo "-- only the merge is left"
+# It is the newest entry until it can go. Then a cleaner adds an empty one.
+merge=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
+entries="SELECT count(), countIf(name = '$merge') FROM system.zookeeper WHERE path = '$path/log' FORMAT CSV"
+wait_for "$entries" 1,1
 sql "$entries"
 # The last round and the next look, which still see changes.
 sleep 5
 read -r rounds_before looks_before < <(count_requests)
 sleep 25
 read -r rounds looks < <(count_requests)
-echo "rounds: $((rounds - rounds_before <= 2)), looks: $((looks - looks_before <= 12))"
+echo "rounds: $((rounds - rounds_before <= 2)), looks: $((looks > looks_before && looks - looks_before <= 12))"
 sql "$entries"
 
 echo "-- the backup is done"
@@ -69,6 +71,6 @@ sql "SYSTEM DISABLE FAILPOINT smt_backup_pause_before_open"
 wait
 cut -f2 "$CLICKHOUSE_TMP/$CLICKHOUSE_TEST_UNIQUE_NAME.log"
 rm "$CLICKHOUSE_TMP/$CLICKHOUSE_TEST_UNIQUE_NAME.log"
-wait_for "$entries" 1
+wait_for "$entries" 1,0
 sql "$entries"
 sql "SELECT arraySort(groupArray(k)) FROM r2"

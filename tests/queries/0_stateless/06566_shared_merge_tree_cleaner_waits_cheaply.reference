@@ -1,8 +1,8 @@
--- only the merge and an empty entry are left
-2
+-- only the merge is left
+1,1
 rounds: 1, looks: 1
-2
+1,1
 -- the backup is done
 BACKUP_CREATED
-1
+1,0
 [1,2]
