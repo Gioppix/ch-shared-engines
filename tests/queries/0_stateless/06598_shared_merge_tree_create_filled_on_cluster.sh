@@ -51,7 +51,7 @@ refused "CREATE MATERIALIZED VIEW view $cluster TO target POPULATE AS SELECT k F
 
 echo "-- Replicated database"
 sql "CREATE DATABASE $replicated ENGINE = Replicated('$path/replicated', 's1', 'r1')"
-refused "CREATE MATERIALIZED VIEW $replicated.view ENGINE = SharedMergeTree('$path/view', '1') $shared POPULATE
+refused "CREATE MATERIALIZED VIEW $replicated.view ENGINE = SharedMergeTree $shared POPULATE
     AS SELECT k FROM $CLICKHOUSE_DATABASE.source" --database_replicated_allow_heavy_create 1
 refused "CREATE MATERIALIZED VIEW $replicated.view TO $CLICKHOUSE_DATABASE.target POPULATE AS SELECT k FROM $CLICKHOUSE_DATABASE.source"
 
