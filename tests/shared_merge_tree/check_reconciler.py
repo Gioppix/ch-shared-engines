@@ -2942,8 +2942,15 @@ class AuditTest(unittest.TestCase):
         with patch.dict(self.objects):
             for key in (f"recovery/{NEXT}/table", f"recovery/{NEXT}/predecessors", first):
                 self.objects[key.replace(NEXT, other)] = self.objects[key].replace(NEXT.encode(), other.encode())
+            copy = f"00/{other}/{WRITER}/c1/0"
+            self.objects[copy] = self.objects[BLOB]
             self.assertEqual(self.audit_recovered(), (0, ""))
             self.assertIn(f"lost attempt {other}", self.output.getvalue())
+            self.assertIn(f"pending copy of a lost attempt {copy}", self.output.getvalue())
+            # A recovery writes nothing else.
+            insert = copy.replace("/c1/", "/i1/")
+            self.objects[insert] = self.objects[BLOB]
+            self.assertIn(f"orphan {insert}", self.audit_recovered()[1])
         # Without the lost table as its predecessor, it is a table that nobody knows.
         with patch.dict(self.objects):
             for key in (f"recovery/{NEXT}/table", first):

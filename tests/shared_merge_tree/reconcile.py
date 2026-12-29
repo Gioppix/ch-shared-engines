@@ -1762,6 +1762,7 @@ class Audit:
             if inc not in self.tables and self.is_attempt(inc):
                 print(f"lost attempt {inc}")
                 self.attempts.add(inc)
+                self.shards[inc] = number(fields["shards"])
                 continue
             if inc not in self.tables:
                 table = fields["T"]
@@ -1833,6 +1834,10 @@ class Audit:
                         self.errors.append(f"unknown epoch {inc}/{uid[:32]} for {path}")
                         continue
                     if inc in self.shards and shard == self.shard(inc, uid):
+                        if inc in self.attempts and uid[33] == "c":
+                            # It had copied the uncertain inserts. Nothing deletes them yet, either.
+                            print(f"pending copy of a lost attempt {path}")
+                            continue
                         if inc in self.lost:
                             # Those that no part uses any more stay, too. Nothing deletes them yet.
                             self.lost_blobs[inc, uid][index] = size
