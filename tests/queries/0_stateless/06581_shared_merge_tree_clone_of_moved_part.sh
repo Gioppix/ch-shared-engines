@@ -44,7 +44,7 @@ sql "ALTER TABLE dst REPLACE PARTITION 2 FROM src"
 sql "ALTER TABLE src MOVE PARTITION 1 TO TABLE dst"
 
 create restored
-sql "RESTORE TABLE src AS restored FROM $backup SETTINGS allow_non_empty_tables = 1 FORMAT Null"
+sql "RESTORE TABLE src AS restored FROM $backup SETTINGS allow_different_table_def = 1 FORMAT Null"
 
 for table in dst restored; do
     echo "-- $table"
