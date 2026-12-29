@@ -571,6 +571,8 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
     /// Everything here can be repeated, because a late `startup` can overtake the first call.
     if (session)
         session->stop();
+    if (new_parts_loader)
+        new_parts_loader->stop();
     if (updater)
         updater->stop();
     /// Leaving the table closes the epoch too, and while it is open, nobody can take the name in between.

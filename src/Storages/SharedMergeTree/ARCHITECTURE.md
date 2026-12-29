@@ -1145,7 +1145,7 @@ A sweep begins once in `shared_merge_tree_sweep_period` (1 day by default, 0 for
 - It has a pool of its own, because queries wait for the pool that opens parts. If too many parts wait, new ones are left out.
 - Not for the parts of a join, and not for merged parts, see "After a merge" below.
 - After a merge of such a part, its archive is dropped from the filesystem cache when nobody on this server uses it any more. Only the server that deletes the object does this otherwise, and the others would fill their caches with merged parts. Not if the part was removed in another way: then a clone often uses the same object.
-- `DROP` and shutdown wait for no request of it, because the object storage can hang. The jobs own what they use, and those that have not begun end without a request.
+- `DROP` and shutdown wait for no request of it, because the object storage can hang. The jobs own what they use, and those that have not begun end without a request. The end of the server has to wait for the threads, so a request that fails after the table was shut down is not repeated. That is at most the time limit of one request, 30 s by default.
 
 **Every cache of the content of a part is keyed by its uid, never by its name alone.** The caches of the disk are, because they use the key of the object. The ones in memory are not: marks, marks of indexes, primary index, statistics and vector indexes take the path with the **name** of the part (`getRelativePathOfActivePart`), the columns cache and the query condition cache the table UUID and the name. In this engine a name can stand for two contents on one server:
 
