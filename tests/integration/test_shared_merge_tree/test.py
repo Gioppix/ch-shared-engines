@@ -89,6 +89,42 @@ def test_server_dies_before_the_commit_of_its_merge():
     assert node2.query(content) == "4\t6\t['all_0_3_2']\n"
 
 
+def test_truncate_of_a_view_while_its_inner_table_restarts():
+    """One of the two servers executes a TRUNCATE with ON CLUSTER. `SYSTEM RESTART REPLICA` has taken the inner table out of the catalog of the
+    other one, which must not truncate it once more when the table is back. The view stays for the audit."""
+    node1.query("CREATE TABLE source ON CLUSTER both (k UInt64) ENGINE = MergeTree ORDER BY k")
+    node1.query(
+        "CREATE MATERIALIZED VIEW v ON CLUSTER both ENGINE = SharedMergeTree('/clickhouse/tables/view/v', '{replica}') ORDER BY k "
+        "SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, "
+        "shared_merge_tree_disable_merges_and_mutations_assignment = 1 AS SELECT k FROM source"
+    )
+    inner = ".inner_id." + node1.query("SELECT uuid FROM system.tables WHERE database = 'default' AND name = 'v'").strip()
+    node2.query("INSERT INTO source VALUES (1)")
+
+    def wait_for(node, query, expected):
+        end = time.monotonic() + 60
+        while node.http_query(query) != expected:
+            assert time.monotonic() < end
+            time.sleep(0.05)
+
+    # The restart gives up after ten seconds, so there is no start of a client until its end.
+    failpoint = "FAILPOINT restart_replica_fail_after_detach"
+    node1.query(f"SYSTEM ENABLE {failpoint}")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        restart = pool.submit(node1.http_query, f"SYSTEM RESTART REPLICA `{inner}`", method="POST")
+        wait_for(node1, f"SELECT count() FROM system.tables WHERE database = 'default' AND name = '{inner}'", "0\n")
+        truncate = pool.submit(node2.http_query, "TRUNCATE TABLE v ON CLUSTER both", method="POST")
+        wait_for(node2, "SELECT count() FROM v", "0\n")
+        node2.http_query("INSERT INTO source VALUES (2), (3)", method="POST")
+        node1.http_query(f"SYSTEM DISABLE {failpoint}", method="POST")
+        restart.result()
+        truncate.result()
+
+    for node in (node1, node2):
+        node.query(f"SYSTEM SYNC REPLICA `{inner}`")
+        assert node.query("SELECT k FROM v ORDER BY k") == "2\n3\n"
+
+
 def test_server_dies_during_restore():
     """The table is there without rows, because one commit adds all parts. The three objects that were uploaded belong to the epoch of
     the dead server, and the RESTORE can be repeated."""

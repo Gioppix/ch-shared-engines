@@ -12,6 +12,7 @@
 (UNKNOWN_TABLE)
 was not dropped together
 1
+-- an inner table of another engine that is detached: TRUNCATE does not wait or fail, as before
 -- DROP during a restart
 0
 -- DROP SYNC during a restart

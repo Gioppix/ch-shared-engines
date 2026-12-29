@@ -89,6 +89,17 @@ sql "SET send_logs_level = 'warning'; DROP TABLE w SYNC" | grep -oE "was not dro
 sql "ATTACH TABLE \`$inner\`"
 sql "SELECT count() FROM \`$inner\`"
 
+echo "-- an inner table of another engine that is detached: TRUNCATE does not wait or fail, as before"
+# With ON CLUSTER, because the worker for it looks for the inner table too. A database of its own, since a Replicated one ignores ON CLUSTER.
+other="${CLICKHOUSE_DATABASE}_other"
+sql "CREATE DATABASE $other ENGINE = Atomic"
+sql "CREATE MATERIALIZED VIEW $other.m ENGINE = MergeTree ORDER BY n AS SELECT n FROM source"
+inner=".inner_id.$(sql "SELECT uuid FROM system.tables WHERE database = '$other' AND name = 'm'")"
+sql "DETACH TABLE $other.\`$inner\` PERMANENTLY SYNC"
+sql "TRUNCATE TABLE $other.m" | grep -oE "\([A-Z_]+\)$"
+sql "TRUNCATE TABLE $other.m ON CLUSTER test_shard_localhost SETTINGS distributed_ddl_output_mode = 'throw' FORMAT Null" | grep -oE "\([A-Z_]+\)$"
+sql "DROP DATABASE $other SYNC"
+
 echo "-- DROP during a restart"
 create_and_restart x 0
 run_during_restart "DROP TABLE x"
