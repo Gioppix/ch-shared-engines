@@ -5,6 +5,7 @@
 
 using namespace DB;
 using SharedMergeTree::Job;
+using Work = SharedMergeTreeMergeHints::Work;
 
 namespace
 {
@@ -50,18 +51,19 @@ TEST(SharedMergeTreeMergeHints, PartsOfJobsArePostponed)
 TEST(SharedMergeTreeMergeHints, PartitionWithNothingToSelectIsAskedLater)
 {
     SharedMergeTreeMergeHints hints;
-    hints.onNothingSelected("all", start);
+    hints.onNothingSelected("all", start, Work::Merge);
     /// Commits wake the replicas also during the pause.
     hints.removeExpired(start + 999);
-    EXPECT_TRUE(hints.isPartitionPostponed("all", start + 999));
-    EXPECT_FALSE(hints.isPartitionPostponed("all", start + 1'000));
+    EXPECT_TRUE(hints.isPartitionPostponed("all", start + 999, Work::Merge));
+    EXPECT_FALSE(hints.isPartitionPostponed("all", start + 1'000, Work::Merge));
     /// Other partitions have no pause.
-    EXPECT_FALSE(hints.isPartitionPostponed("other", start));
-    /// And its parts can still be mutated.
-    EXPECT_FALSE(hints.isPartitionPostponed("all", start, /*for_mutations=*/ true));
-    hints.onNothingSelected("other", start, /*for_mutations=*/ true);
-    EXPECT_TRUE(hints.isPartitionPostponed("other", start, /*for_mutations=*/ true));
-    EXPECT_FALSE(hints.isPartitionPostponed("other", start));
+    EXPECT_FALSE(hints.isPartitionPostponed("other", start, Work::Merge));
+    /// And its parts can still be mutated, or removed if they are empty.
+    EXPECT_FALSE(hints.isPartitionPostponed("all", start, Work::Mutation));
+    EXPECT_FALSE(hints.isPartitionPostponed("all", start, Work::RemovalOfEmptyPart));
+    hints.onNothingSelected("other", start, Work::Mutation);
+    EXPECT_TRUE(hints.isPartitionPostponed("other", start, Work::Mutation));
+    EXPECT_FALSE(hints.isPartitionPostponed("other", start, Work::Merge));
 }
 
 TEST(SharedMergeTreeMergeHints, FailedMergesPauseLongerEachTime)

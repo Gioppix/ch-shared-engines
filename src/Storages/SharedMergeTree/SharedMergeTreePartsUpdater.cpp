@@ -125,14 +125,16 @@ SharedMergeTreePartsUpdater::SharedMergeTreePartsUpdater(StorageSharedMergeTree 
         CurrentMetrics::MergeTreePartsLoaderThreadsScheduled,
         max_opening_threads, /*max_free_threads=*/ 0, /*queue_size=*/ 0)
 {
+    /// Tasks of the common pool wait for what these do, so they need threads that nobody else can take.
+    auto own_pool = context_->getSharedMergeTreeSchedulePool();
     auto pool = context_->getSchedulePool();
-    opening_task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater, opening)", [this] { scheduleAllOpenings(); });
+    opening_task = own_pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater, opening)", [this] { scheduleAllOpenings(); });
     opening_task->deactivate();
     resolving_task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater, resolving)", [this] { resolveCommits(); });
     resolving_task->deactivate();
     forgetting_task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater, removed parts)", [this] { forgetRemovedParts(); });
     forgetting_task->deactivate();
-    task = pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater)", [this]
+    task = own_pool->createTask(table_id, table_id.getFullTableName() + " (SharedMergeTreePartsUpdater)", [this]
     {
         FailPointInjection::pauseFailPoint(FailPoints::smt_updater_task_pause);
         run();
