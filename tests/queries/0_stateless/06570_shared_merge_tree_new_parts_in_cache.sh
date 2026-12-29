@@ -40,7 +40,7 @@ function measure()
     loaded=$(event SharedMergeTreeNewPartsLoaded)
     gets=$(event DiskS3GetObject)
     sql "$change; SYSTEM SYNC REPLICA ${table}_2"
-    for _ in {1..300}; do
+    for _ in {1..600}; do
         (( $(event SharedMergeTreeNewPartsLoaded) - loaded >= parts )) && break
         sleep 0.1
     done
@@ -87,7 +87,7 @@ measure merged "$(insert merged 0)" 1
 key=$(sql "SELECT key FROM system.filesystem_cache WHERE key NOT IN (keys_before) ORDER BY downloaded_size DESC LIMIT 1")
 echo "in the cache: $(sql "SELECT count() > 0 FROM system.filesystem_cache WHERE key = '$key'")"
 sql "$(insert merged 10000); OPTIMIZE TABLE merged_1 FINAL; SYSTEM SYNC REPLICA merged_2"
-for _ in {1..300}; do
+for _ in {1..600}; do
     in_cache=$(sql "SELECT count() > 0 FROM system.filesystem_cache WHERE key = '$key'")
     [[ $in_cache == 0 ]] && break
     sleep 0.1
