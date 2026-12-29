@@ -744,6 +744,7 @@ void StorageMaterializedView::drop()
     /// DDLGuard does not protect from that, because RESTART REPLICA acquires DDLGuard for the inner table name,
     /// but DROP acquires DDLGuard for the name of MV. And we cannot acquire second DDLGuard for the inner name in DROP,
     /// because it may lead to lock-order-inversion (DDLGuards must be acquired in lexicographical order).
+    /// For `SharedMergeTree`, `executeDropQuery` waits for the restart. With `SYNC` this second look would come too early.
     dropInnerTableIfAny(/* sync */ false, getContext());
 }
 
@@ -770,10 +771,9 @@ void StorageMaterializedView::dropInnerTableIfAny(bool sync, ContextPtr local_co
         /// (I'm not the author of this code and don't know for sure, just commenting).
         /// (Why not reverse DDLGuard locking order everywhere? Because in another place we lock
         /// DDLGuard for table "<name><suffix>" while holding DDLGuard for table "<name>".)
-        auto table_exists = DatabaseCatalog::instance().tryGetTable(inner_table_id, getContext()) != nullptr;
-        if (table_exists)
-            InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind::Drop, local_context, inner_table_id,
-                                                   sync, /* ignore_sync_setting */ true, /*need_ddl_guard*/ false);
+        /// This does nothing if the table does not exist.
+        InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind::Drop, local_context, inner_table_id,
+                                               sync, /* ignore_sync_setting */ true, /*need_ddl_guard*/ false);
     }
 }
 

@@ -82,6 +82,7 @@ namespace ErrorCodes
     extern const int TOO_MANY_SIMULTANEOUS_QUERIES;
     extern const int ASYNC_LOAD_CANCELED;
     extern const int TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT;
+    extern const int CANNOT_GET_CREATE_TABLE_QUERY;
 }
 
 namespace ActionLocks
@@ -1321,16 +1322,30 @@ AccessRightsElements InterpreterDropQuery::getRequiredAccessForDDLOnCluster() co
     return required_access;
 }
 
-/// By the stored definition, which is also there while `SYSTEM RESTART REPLICA` has taken the table out of the catalog.
-static bool isDefinedAsSharedMergeTree(const StorageID & table_id, ContextPtr context)
+/// Also for a table that is not in the catalog, by its stored definition: `SYSTEM RESTART REPLICA` takes a table out for some time.
+static bool isSharedMergeTree(const StorageID & table_id, ContextPtr context)
 {
+    auto is_shared = [](const String & engine) { return engine.starts_with("Shared") && engine.ends_with("MergeTree"); };
+    if (const auto table = DatabaseCatalog::instance().tryGetTable(table_id, context))
+        return is_shared(table->getName());
+
     const auto database = DatabaseCatalog::instance().tryGetDatabase(table_id.database_name);
-    const auto definition = database ? database->tryGetCreateTableQuery(table_id.table_name, context) : nullptr;
-    const auto * create = definition ? definition->as<ASTCreateQuery>() : nullptr;
-    if (!create || !create->storage || !create->storage->engine)
+    if (!database)
         return false;
-    const auto & engine = create->storage->engine->name;
-    return engine.starts_with("Shared") && engine.ends_with("MergeTree");
+    const auto definition = database->tryGetCreateTableQuery(table_id.table_name, context);
+    if (!definition)
+    {
+        const auto path = database->getObjectMetadataPath(table_id.table_name);
+        if (path.empty() || !database->getDisk()->existsFile(path))
+            return false;
+        throw Exception(ErrorCodes::CANNOT_GET_CREATE_TABLE_QUERY, "Cannot read the definition of the table {}", table_id.getNameForLogs());
+    }
+
+    const auto & create = definition->as<const ASTCreateQuery &>();
+    /// Another table can have got the name.
+    if (table_id.hasUUID() && create.uuid != table_id.uuid)
+        return false;
+    return isTableWithEngine(create) && is_shared(create.storage->engine->name);
 }
 
 void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr current_context,
@@ -1356,10 +1371,26 @@ void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr 
         if (guarded_id.database_name != target_table_id.database_name || guarded_id.table_name != target_table_id.table_name)
             return;
     }
-    /// `SYSTEM RESTART REPLICA` takes the table out of the catalog for some time. A `TRUNCATE` that left it out then would be confirmed with
-    /// all rows still there. The query below waits for the `DDLGuard` that the restart holds, and throws if the table does not come back.
-    const bool must_exist = kind == ASTDropQuery::Kind::Truncate && isDefinedAsSharedMergeTree(target_table_id, current_context);
-    if (must_exist || catalog.tryGetTable(target_table_id, current_context))
+    /// `SYSTEM RESTART REPLICA` takes the table out of the catalog for some time, and the query below waits for its `DDLGuard`. Without that, a
+    /// `TRUNCATE` would be confirmed with all rows still there, and a `DROP` would leave the table behind. If the table does not come back,
+    /// `TRUNCATE` throws. `DROP` does not, because one must be able to drop a view without its table.
+    const bool is_drop = kind == ASTDropQuery::Kind::Drop;
+    auto is_shared_merge_tree = [&]
+    {
+        try
+        {
+            return isSharedMergeTree(target_table_id, current_context);
+        }
+        catch (...)
+        {
+            if (!is_drop)
+                throw;
+            tryLogCurrentException(getLogger("InterpreterDropQuery"), "The table is only dropped if it is in the catalog", LogsLevel::warning);
+            return false;
+        }
+    };
+    const bool is_shared = (is_drop || kind == ASTDropQuery::Kind::Truncate) && is_shared_merge_tree();
+    if (is_shared || catalog.tryGetTable(target_table_id, current_context))
     {
         /// We create and execute `drop` query for internal table.
         auto drop_query = make_intrusive<ASTDropQuery>();
@@ -1367,7 +1398,7 @@ void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr 
         drop_query->setTable(target_table_id.table_name);
         drop_query->kind = kind;
         drop_query->sync = sync;
-        drop_query->if_exists = !must_exist;
+        drop_query->if_exists = is_drop || !is_shared;
         /// The DDLGuard for this exact name is already held above, and it is not recursive.
         drop_query->no_ddl_lock = need_ddl_guard;
         /// The table belongs to the table the caller operates on, and the caller has authorized the operation on that one.
@@ -1399,6 +1430,11 @@ void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr 
         }
         InterpreterDropQuery drop_interpreter(ast_drop_query, drop_context);
         drop_interpreter.execute();
+
+        if (is_drop && is_shared && is_shared_merge_tree())
+            LOG_WARNING(getLogger("InterpreterDropQuery"),
+                "The table {} was not dropped together with the table or view it belongs to, because it is detached or its restart has failed. "
+                "If nobody needs its data, attach it and drop it", target_table_id.getNameForLogs());
     }
 }
 

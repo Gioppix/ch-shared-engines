@@ -1,12 +1,18 @@
--- the restart succeeds in the end
+-- TRUNCATE during a restart
 0
 1
 0
 1
--- the restart fails, so the table does not come back
+-- TRUNCATE after a restart that has failed
 (FAULT_INJECTED)
 (UNKNOWN_TABLE)
 10
 0
--- the view is dropped during the restart
+-- the inner table is detached permanently: TRUNCATE fails, DROP leaves it and says so
+(UNKNOWN_TABLE)
+was not dropped together
+1
+-- DROP during a restart
+0
+-- DROP SYNC during a restart
 0
