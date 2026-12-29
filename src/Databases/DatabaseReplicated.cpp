@@ -2298,7 +2298,8 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
             const auto missing = DatabaseReplicatedDDLWorker::tryGetQueryMissingInShard(*this, current_zookeeper, entry_name);
             if (missing)
                 LOG_ERROR(log, "This replica skips the entry {}, but no replica of the shard {} has executed this query for the table {}. If no "
-                               "other one does it later, the shard never gets the change. The entry is not marked as finished. The query: {}",
+                               "other one does it later, the shard never gets the change. If one does, the query also changes or removes the rows "
+                               "that were inserted until then. The entry is not marked as finished. The query: {}",
                           entry_name, shard_name, missing->table_id.getNameForLogs(), missing->query);
             return missing.has_value();
         };

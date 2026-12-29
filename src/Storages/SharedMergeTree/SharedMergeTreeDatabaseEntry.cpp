@@ -19,16 +19,16 @@ namespace ErrorCodes
 }
 
 SharedMergeTreeDatabaseEntry::SharedMergeTreeDatabaseEntry(
-    const ContextPtr & context, const String & table_database_path_, bool is_report_deferred_)
-    : transaction(context->getZooKeeperMetadataTransaction()), table_database_path(table_database_path_), is_report_deferred(is_report_deferred_)
+    const ContextPtr & context, const TableReplica & table_replica_, bool is_report_deferred_)
+    : transaction(context->getZooKeeperMetadataTransaction()), table_replica(table_replica_), is_report_deferred(is_report_deferred_)
 {
 }
 
-void SharedMergeTreeDatabaseEntry::checkTable(
-    const ZooKeeperMetadataTransactionPtr & transaction, const String & table_database_path, const SharedMergeTreeSession::Joined & joined)
+Strings SharedMergeTreeDatabaseEntry::checkTable(
+    const ZooKeeperMetadataTransactionPtr & transaction, const TableReplica & table_replica, const SharedMergeTreeSession::Joined & joined)
 {
     if (!transaction || transaction->isExecuted())
-        return;
+        return {};
     const auto & database_cluster = transaction->getZooKeeper()->getArgs().zookeeper_name;
     const auto & table_cluster = joined.keeper->getArgs().zookeeper_name;
     if (database_cluster != table_cluster)
@@ -36,7 +36,8 @@ void SharedMergeTreeDatabaseEntry::checkTable(
             "The table is in the Keeper cluster '{}', but its Replicated database is in '{}', so the statement cannot be one transaction",
             table_cluster, database_cluster);
 
-    if (const auto database_path = transaction->getDatabaseZooKeeperPath(); database_path != table_database_path)
+    const auto database_path = transaction->getDatabaseZooKeeperPath();
+    if (!table_replica || table_replica->path != database_path)
     {
         /// The entry is in the log already. A shard that is added later begins after it, or this sees the shard.
         joined.keeper->sync(database_path);
@@ -49,36 +50,48 @@ void SharedMergeTreeDatabaseEntry::checkTable(
                 "they lead to the same table, it would be changed more than once. Execute the statement on the table itself and not through "
                 "this database",
                 joined.table->tablePath(), database_path, shards.size());
-        return;
+        return {};
     }
 
     /// A replica executes a statement only after it has joined the table, so of two shards at least one sees the other here.
     const auto & table_path = joined.table->tablePath();
     joined.keeper->sync(table_path);
     const auto members = joined.table->readDatabaseReplicas(*joined.keeper);
-    const std::pair<const String, SharedMergeTree::DatabaseReplica> * first = nullptr;
-    for (const auto & member : members)
+    Strings other_shards;
+    for (const auto & [name, replica] : members)
     {
-        if (member.second.path != transaction->getDatabaseZooKeeperPath())
+        if (replica.path != database_path || replica.shard == table_replica->shard || std::ranges::contains(other_shards, replica.shard))
             continue;
-        if (!first)
-            first = &member;
-        if (member.second.shard != first->second.shard)
+        if (transaction->isInitialQuery())
             throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-                "The replicas '{}' and '{}' of the table at {} belong to the shards '{}' and '{}' of the Replicated database. Each shard would "
-                "execute this statement, so it would change the table more than once. Every shard needs a table with a path of its own, for example "
-                "with the macro {{shard}}. If the configuration of a server has a macro `shard`, that one is used and not the shard of the database",
-                first->first, member.first, table_path, first->second.shard, member.second.shard);
+                "The table at {} belongs to the shards '{}' and '{}' of the Replicated database, because of its replica '{}'. Each shard would "
+                "execute this statement, so it would change the table more than once. Every shard needs a table with a path of its own, for "
+                "example with the macro {{shard}}. If the configuration of a server has a macro `shard`, that one is used and not the shard of "
+                "the database",
+                table_path, table_replica->shard, replica.shard, name);
+        other_shards.push_back(replica.shard);
     }
+    return other_shards;
+}
+
+void SharedMergeTreeDatabaseEntry::takeRequests(
+    ZooKeeperMetadataTransaction & transaction, const Strings & other_shards, bool is_report_deferred, Coordination::Requests & requests)
+{
+    for (const auto & shard : other_shards)
+        transaction.markAsExecutedInShard(shard);
+    if (is_report_deferred)
+        transaction.moveOpsBeforeReportTo(requests);
+    else
+        transaction.moveOpsTo(requests);
 }
 
 bool SharedMergeTreeDatabaseEntry::isExecutedByAnyShard(
-    const ReplicatedDatabaseEntry & query, const String & table_database_path, const SharedMergeTreeSession::Joined & joined)
+    const ReplicatedDatabaseEntry & query, const TableReplica & table_replica, const SharedMergeTreeSession::Joined & joined)
 {
     const auto shards_path = zkutil::joinZooKeeperPath(
         query.zookeeper_path, "log", DDLTaskBase::getLogEntryName(static_cast<UInt32>(query.number)), "shards");
     Strings shards;
-    if (query.zookeeper_path == table_database_path)
+    if (table_replica && table_replica->path == query.zookeeper_path)
     {
         for (const auto & [_, replica] : joined.table->readDatabaseReplicas(*joined.keeper))
             if (replica.path == query.zookeeper_path)
@@ -95,7 +108,7 @@ bool SharedMergeTreeDatabaseEntry::isExecutedByAnyShard(
 
 bool SharedMergeTreeDatabaseEntry::needsDefinition() const
 {
-    return transaction && transaction->isInitialQuery() && transaction->getDatabaseZooKeeperPath() == table_database_path;
+    return transaction && transaction->isInitialQuery() && table_replica && table_replica->path == transaction->getDatabaseZooKeeperPath();
 }
 
 void SharedMergeTreeDatabaseEntry::setDefinition(const String & table_name, const String & definition)
@@ -108,11 +121,7 @@ const Coordination::Requests & SharedMergeTreeDatabaseEntry::getRequests(const S
 {
     if (transaction && !has_requests)
     {
-        checkTable(transaction, table_database_path, joined);
-        if (is_report_deferred)
-            transaction->moveOpsBeforeReportTo(requests);
-        else
-            transaction->moveOpsTo(requests);
+        takeRequests(*transaction, checkTable(transaction, table_replica, joined), is_report_deferred, requests);
         has_requests = true;
     }
     return requests;

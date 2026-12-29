@@ -290,6 +290,11 @@ public:
     /// As long as this ephemeral node exists, no other replica executes the task. Empty if there is no task.
     String getActiveNodePath() const { return active_node_path; }
 
+    /// As soon as this node exists, no replica of the shard executes the task any more.
+    String getExecutedNodePath(const String & shard) const { return zkutil::joinZooKeeperPath(task_path, "shards", shard, "executed"); }
+    /// For a query that is executed once for several shards. If another shard is faster, the commit fails, and the task is found executed.
+    void markAsExecutedInShard(const String & shard);
+
     ZooKeeperPtr getZooKeeper() const { return current_zookeeper; }
 
     void setIsCreateOrReplaceQuery() { is_create_or_replace_query = true; }

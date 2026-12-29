@@ -16,20 +16,29 @@ using ZooKeeperMetadataTransactionPtr = std::shared_ptr<ZooKeeperMetadataTransac
 class SharedMergeTreeDatabaseEntry
 {
 public:
-    /// `table_database_path_` is the path of the `Replicated` database that contains the table, or empty. It is another one than that of the
-    /// entry if the statement came through an `Alias`.
+    using TableReplica = std::optional<SharedMergeTree::DatabaseReplica>;
+
+    /// `table_replica_` is this server in the `Replicated` database that contains the table, or nothing. It can be another database than the one
+    /// of the entry if the statement came through an `Alias`.
     /// With `is_report_deferred_`, the database reports the statement only when the object storage has it, see `IStorage::waitForDurability`.
-    SharedMergeTreeDatabaseEntry(const ContextPtr & context, const String & table_database_path_, bool is_report_deferred_);
+    SharedMergeTreeDatabaseEntry(const ContextPtr & context, const TableReplica & table_replica_, bool is_report_deferred_);
 
     /// Throws if the table is in another Keeper cluster than the database, because one multi cannot reach both. And if replicas of several shards
     /// of the database are in this table: each shard would execute the statement, so `UPDATE v = v + 1` would add twice. A table outside of the
     /// database does not know from which shards its statements come, so there the database must not have several.
-    static void checkTable(const ZooKeeperMetadataTransactionPtr & transaction, const String & table_database_path,
+    ///
+    /// The server that got the statement can belong to a shard with a table of its own. Then the statement is in the log already, and the queues
+    /// of the shards that share a table must not stand still there for ever. So this returns the other shards, for which this one executes it too.
+    static Strings checkTable(const ZooKeeperMetadataTransactionPtr & transaction, const TableReplica & table_replica,
         const SharedMergeTreeSession::Joined & joined);
+
+    /// Takes the operations of the database for the last commit of the statement.
+    static void takeRequests(ZooKeeperMetadataTransaction & transaction, const Strings & other_shards, bool is_report_deferred,
+        Coordination::Requests & requests);
 
     /// Whether one of the shards whose replicas are in this table has executed a query. It can be in the log from before the second shard has
     /// joined the table. That one must not execute it again, and its queue must not stand still there for ever.
-    static bool isExecutedByAnyShard(const ReplicatedDatabaseEntry & query, const String & table_database_path,
+    static bool isExecutedByAnyShard(const ReplicatedDatabaseEntry & query, const TableReplica & table_replica,
         const SharedMergeTreeSession::Joined & joined);
 
     /// The database has a copy of the definition of each of its tables for its new replicas. The replica that got the statement changes it for
@@ -47,7 +56,7 @@ public:
 
 private:
     ZooKeeperMetadataTransactionPtr transaction;
-    const String table_database_path;
+    const TableReplica table_replica;
     const bool is_report_deferred;
     bool has_requests = false;
     Coordination::Requests requests;

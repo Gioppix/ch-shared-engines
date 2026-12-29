@@ -275,8 +275,8 @@ private:
 
     /// Nothing if the database of the table has another engine.
     DatabasePtr getReplicatedDatabase() const;
-    /// Empty if the database of the table has another engine.
-    String getReplicatedDatabasePath() const;
+    /// This server in that database.
+    std::optional<SharedMergeTree::DatabaseReplica> getDatabaseReplica() const;
 
     SharedMergeTreeSession::Definition getDefinition() const;
     /// Not at the start of a server, and not if the default in its configuration has changed: a table that exists has to work.

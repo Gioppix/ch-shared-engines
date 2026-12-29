@@ -207,7 +207,7 @@ void StorageSharedMergeTree::alterLocally(
 
     /// This replica writes the definition that new replicas of the database get. It must not take a structure back that is newer than the one it
     /// has applied.
-    if (SharedMergeTreeDatabaseEntry(query_context, getReplicatedDatabasePath(), hasRecovery()).needsDefinition())
+    if (SharedMergeTreeDatabaseEntry(query_context, getDatabaseReplica(), hasRecovery()).needsDefinition())
     {
         const auto query_status = query_context->getProcessListElementSafe();
         updater->waitForHead(session->getJoined(), [&]
@@ -347,7 +347,7 @@ void StorageSharedMergeTree::alterSchema(
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "CLEAR ... IN PARTITION cannot be in one ALTER with a change of the structure. Use two statements");
 
-    SharedMergeTreeDatabaseEntry database_entry(query_context, getReplicatedDatabasePath(), hasRecovery());
+    SharedMergeTreeDatabaseEntry database_entry(query_context, getDatabaseReplica(), hasRecovery());
     /// For example, `ADD COLUMN IF NOT EXISTS` can have nothing to do.
     std::optional<Int64> entry;
     if (changes_structure || !mutation.commands.empty())
