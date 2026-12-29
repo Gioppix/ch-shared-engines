@@ -134,8 +134,8 @@ private:
     bool closeLostEpochs(const Joined & current);
     void compactClosedEpochs(const Joined & current);
     /// Returns false if something is left, also if it only has to wait.
-    /// `is_complete`: this round has seen everything that nobody needs any more.
-    bool removeGarbage(const Joined & current, bool & is_complete);
+    /// `has_seen_all`: this round has read everything that nobody needs any more.
+    bool removeGarbage(const Joined & current, bool & has_seen_all);
     enum class Outcome
     {
         Done,

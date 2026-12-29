@@ -518,10 +518,10 @@ void SharedMergeTreeCleaner::run()
     });
     run_step("remove unused parts", [&]
     {
-        bool is_complete = false;
-        const bool is_finished = removeGarbage(*current, is_complete);
-        must_repeat_round |= !is_complete;
-        return is_finished && is_complete;
+        bool has_seen_all = false;
+        const bool is_finished = removeGarbage(*current, has_seen_all);
+        must_repeat_round |= !has_seen_all;
+        return is_finished && has_seen_all;
     });
     /// The last one, because it can take long.
     run_step("sweep the objects that belong to nobody", [&] { return sweep(current); });
@@ -669,7 +669,7 @@ void SharedMergeTreeCleaner::compactClosedEpochs(const Joined & current)
             "The replicas of this table restart very often");
 }
 
-bool SharedMergeTreeCleaner::removeGarbage(const Joined & current, bool & is_complete)
+bool SharedMergeTreeCleaner::removeGarbage(const Joined & current, bool & has_seen_all)
 {
     auto & keeper = *current.keeper;
     const auto & table = *current.table;
@@ -752,7 +752,7 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current, bool & is_com
                 appendEmptyEntry(current, found.newest_entry);
                 has_removed_something = true;
             }
-            is_complete = found.is_complete && !found.newly_held;
+            has_seen_all = found.is_complete && !found.newly_held;
             return found.is_finished;
         }
 
