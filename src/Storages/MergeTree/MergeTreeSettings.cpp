@@ -3237,8 +3237,8 @@ wait. If Keeper has lost entries that the object storage has, the table is reado
 The rows of inserts of about the last period before the loss are not in the recovered table, because nobody knows whether these inserts were
 confirmed. They become detached parts with the reason `unconfirmed`, `unconfirmed-closed` or `unconfirmed-duplicate` in
 `system.detached_parts`. For the last one, the table knows the deduplication tokens, so it probably has the rows already.
-`ALTER TABLE ... ATTACH PART` with the query setting `allow_attach_unconfirmed_parts` brings one back. Compare the rows first, because the
-client can have repeated the insert since.
+`ALTER TABLE ... ATTACH PART` with the query setting `allow_attach_unconfirmed_parts` brings one back. Look for rows that are
+there twice after that, because the client can have repeated the insert since.
 
 This is not finished. Nothing deletes the objects that a recovered table does not use. A table that is created with it can only be used by
 this version: later ones refuse it. Drop it before you update the server.

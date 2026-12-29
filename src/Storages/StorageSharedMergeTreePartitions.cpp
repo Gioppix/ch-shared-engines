@@ -450,13 +450,14 @@ public:
                 throw Exception(ErrorCodes::INSERT_WAS_DEDUPLICATED,
                     "The table probably has rows of the detached part {} already: when Keeper was lost, it knew all deduplication tokens of this "
                     "insert. It can also be a second insert of the same data, if that came after `replicated_deduplication_window_seconds`. "
-                    "Compare the rows, and the time in system.detached_parts. Then drop the part, or attach it with SETTINGS "
-                    "deduplicate_insert = 'disable', which can double rows", detached.name);
+                    "Drop the part, or attach it with SETTINGS deduplicate_insert = 'disable', which can double rows. It cannot be read before that. "
+                    "So stop the merges on every replica first, and detach the part again if its rows are there twice", detached.name);
             if (!settings[Setting::allow_attach_unconfirmed_parts])
                 throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
                     "The detached part {} is an insert from before the table was recovered, and nobody knows whether the client has repeated it. "
-                    "The table does not know its deduplication tokens, but it forgets them after a time. Compare the rows. If they are missing, "
-                    "attach the part with SETTINGS allow_attach_unconfirmed_parts = 1", detached.name);
+                    "The table does not know its deduplication tokens, but it forgets them after a time. A detached part cannot be read. So stop the "
+                    "merges on every replica, attach the part with SETTINGS allow_attach_unconfirmed_parts = 1, and detach it again if its rows are "
+                    "there twice", detached.name);
         };
 
         String text;
@@ -483,10 +484,17 @@ public:
             else
                 entry.tokens.push_back(token.hash);
         }
+        if (known == view.tokens.size() && is_deduplicated)
+            throw Exception(ErrorCodes::INSERT_WAS_DEDUPLICATED,
+                "The table has the rows of the detached part {} already, because it knows all of its deduplication tokens ({}). Probably the client "
+                "has repeated the insert. Drop the part, or attach it with SETTINGS deduplicate_insert = 'disable', which can double rows",
+                detached.name, known);
+        /// For example an asynchronous insert of several clients, and only some of them have repeated theirs.
         if (known && is_deduplicated)
             throw Exception(ErrorCodes::INSERT_WAS_DEDUPLICATED,
-                "The table has rows of the detached part {} already, because it knows {} of its {} deduplication tokens. Probably the client "
-                "has repeated the insert. Drop the part, or attach it with SETTINGS deduplicate_insert = 'disable', which can double rows",
+                "The table has some rows of the detached part {} already, because it knows {} of its {} deduplication tokens. The other rows can be "
+                "from other clients, and then they are only in this part, so do not drop it. Stop the merges on every replica, attach it with "
+                "SETTINGS deduplicate_insert = 'disable', and delete the rows that are there twice",
                 detached.name, known, view.tokens.size());
         check_confirmed();
         return view;
@@ -1006,7 +1014,8 @@ void StorageSharedMergeTree::checkHasMutationsOfAlters(const PartRecord & detach
     if (const auto version = metadata_snapshot->getMetadataVersion(); detached.metadata_version > version)
         throw Exception(ErrorCodes::METADATA_MISMATCH,
             "The detached part {} was written with the metadata version {}, but the table has only the version {}, because an ALTER was lost "
-            "together with Keeper. Repeat this ALTER, then the part can be attached",
+            "together with Keeper. Repeat this ALTER exactly as it was, then the part can be attached. Its columns are compared, but not the "
+            "expressions of its skip indexes, projections and statistics, and with other ones queries can miss rows",
             detached.name, detached.metadata_version, version);
     if (const auto altered = updater->getMutations()->getAltered(); detached.metadata_version < altered)
         throw Exception(ErrorCodes::METADATA_MISMATCH,

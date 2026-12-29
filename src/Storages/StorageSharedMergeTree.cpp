@@ -708,7 +708,7 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
     {
         if (const auto structure = describe_structure(); structure != old_structure)
             LOG_WARNING(log, "The definition of the table on this server was not the one of the table in Keeper, which counts from now on. If "
-                "Keeper has lost its data, probably an ALTER was lost with it. Then repeat this ALTER. Detached parts that were written after it "
+                "Keeper has lost its data, probably an ALTER was lost with it. Then repeat this ALTER exactly as it was. Detached parts that were written after it "
                 "can only be attached then. Before:\n{}\nNow:\n{}", old_structure, structure);
     };
     /// A statement that fails can have changed it already, and the next one would not see that.
@@ -1490,7 +1490,7 @@ void StorageSharedMergeTree::markIfRepeated(PartRecord & record, const Unordered
     {
         if (isQueryCancellation(std::current_exception()))
             throw;
-        /// The other parts are not read here, either. Without the mark, somebody still has to compare the rows before attaching this one.
+        /// The other parts are not read here, either. Without the mark, somebody still has to look for double rows after attaching this one.
         LOG_WARNING(log, "Cannot find out whether the insert in the detached part {} was repeated: {}",
             record.name, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
     }
