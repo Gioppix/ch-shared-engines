@@ -3,6 +3,7 @@
 #include <Core/BackgroundSchedulePool.h>
 #include <Core/Settings.h>
 #include <Databases/DatabaseOnDisk.h>
+#include <Databases/DatabaseReplicated.h>
 #include <Databases/DatabaseReplicatedHelpers.h>
 #include <Databases/DatabasesCommon.h>
 #include <Databases/IDatabase.h>
@@ -30,6 +31,7 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Common/escapeForFileName.h>
 #include <Common/logger_useful.h>
 
 
@@ -153,6 +155,32 @@ void StorageSharedMergeTree::alter(
         alterSchema(commands, query_context, table_lock_holder, ddl_guard);
 }
 
+void StorageSharedMergeTree::checkDefinitionInDatabase(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const
+{
+    const auto transaction = query_context->getZooKeeperMetadataTransaction();
+    if (!transaction || !transaction->isInitialQuery())
+        return;
+
+    const auto table_id = getStorageID();
+    const auto database = DatabaseCatalog::instance().getDatabase(table_id.database_name);
+    const auto database_path = transaction->getDatabaseZooKeeperPath();
+    const auto text = transaction->getZooKeeper()->get(
+        zkutil::joinZooKeeperPath(database_path, "metadata", escapeForFileName(table_id.table_name)));
+    const auto stored = DatabaseReplicated::parseQueryFromMetadataInZooKeeper(
+        getContext(), table_id.database_name, database_path, table_id.table_name, text);
+    /// The second look is for texts of an older version, which can have written the same structure in another way.
+    if (hasStructure(stored, metadata) || haveSameStructure(stored, database->getCreateTableQuery(table_id.table_name, query_context)))
+        return;
+
+    const auto own = stored->clone();
+    applyMetadataChangesToCreateQuery(own, metadata, getContext(), /*validate_new_create_query=*/ false);
+    throw Exception(ErrorCodes::METADATA_MISMATCH,
+        "The table {} has another structure in the shard {} than in the definition of the Replicated database, so the shard has missed an ALTER. "
+        "This statement would remove the missed change from the definition, too, and a new shard would never get it. First repeat the missed "
+        "ALTER with IF NOT EXISTS or IF EXISTS on a server of a shard that has it. The definition of the database: {}. The one of this shard: {}",
+        table_id.getNameForLogs(), getReplicatedDatabaseShardName(database), stored->formatForErrorMessage(), own->formatForErrorMessage());
+}
+
 void StorageSharedMergeTree::alterLocally(
     const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder)
 {
@@ -178,6 +206,8 @@ void StorageSharedMergeTree::alterLocally(
             if (query_status)
                 query_status->checkTimeLimit(OverflowMode::THROW);
         });
+        const auto current = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+        checkDefinitionInDatabase(*current, query_context);
     }
 
     StorageInMemoryMetadata old_metadata;
@@ -319,6 +349,7 @@ void StorageSharedMergeTree::alterSchema(
         checkMetadataDoesNotExceedMaxQuerySize(getStorageID(), change.metadata, query_context);
         if (database_entry.needsDefinition())
         {
+            checkDefinitionInDatabase(*old_metadata, query_context);
             const auto table_id = getStorageID();
             const auto definition = DatabaseCatalog::instance().getDatabase(table_id.database_name)->getCreateTableQuery(table_id.table_name, query_context);
             applyMetadataChangesToCreateQuery(definition, change.metadata, query_context);

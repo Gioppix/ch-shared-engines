@@ -1843,6 +1843,31 @@ static UUID getTableUUIDIfReplicated(const String & metadata, ContextPtr context
     return create.uuid;
 }
 
+void DatabaseReplicated::reportEntriesRemovedFromLog(
+    const ZooKeeperPtr & current_zookeeper, UInt32 first_entry, UInt32 last_entry, const NameSet & created_tables) const
+{
+    Strings tables;
+    for (auto it = getTablesIterator(getContext(), {}, /*skip_not_loaded=*/ false); it->isValid(); it->next())
+        if (it->table() && !created_tables.contains(it->name()) && it->table()->needsReplicatedQuery(/*query_time_ms=*/ 0, /*is_new=*/ false))
+            tables.push_back(it->table()->getStorageID().getNameForLogs());
+    if (tables.empty())
+        return;
+
+    /// Another replica of the shard that is further has executed them, or it has written this error itself.
+    const auto replicas_path = zkutil::joinZooKeeperPath(zookeeper_path, "replicas");
+    for (const auto & name : current_zookeeper->getChildren(replicas_path))
+    {
+        String log_ptr;
+        if (name != getFullReplicaName() && parseFullReplicaName(name).first == shard_name
+            && current_zookeeper->tryGet(zkutil::joinZooKeeperPath(replicas_path, name, "log_ptr"), log_ptr)
+            && parse<UInt32>(log_ptr) >= last_entry)
+            return;
+    }
+    LOG_ERROR(log, "The entries {} to {} were removed from the log of the database before any replica of the shard {} has executed them. If one of "
+                   "them was a TRUNCATE, an ALTER of the structure or a mutation of one of these tables, the shard has lost it: {}",
+              first_entry, last_entry, shard_name, fmt::join(tables, ", "));
+}
+
 void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeeper, UInt32 our_log_ptr, UInt32 & max_log_ptr,
                                             int64_t expected_max_log_ptr_czxid)
 {
@@ -2258,9 +2283,40 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
         Strings all_nodes = current_zookeeper->getChildren(zkutil::joinZooKeeperPath(zookeeper_path, "log"));
         std::erase_if(all_nodes, [] (const String & s) { return !startsWith(s, "query-"); });
         auto oldest_node = std::min_element(all_nodes.begin(), all_nodes.end());
+
+        auto report_if_missing_in_shard = [&](const String & entry_name, const NameSet & new_tables)
+        {
+            const auto missing = DatabaseReplicatedDDLWorker::tryGetQueryMissingInShard(*this, current_zookeeper, entry_name, new_tables);
+            if (missing)
+                LOG_ERROR(log, "This replica skips the entry {}, but no replica of the shard {} has executed this query for the table {}. If no "
+                               "other one does it later, the shard never gets the change. The entry is not marked as finished. The query: {}",
+                          entry_name, shard_name, missing->table_id.getNameForLogs(), missing->query);
+            return missing.has_value();
+        };
+
         if (oldest_node != all_nodes.end())
         {
             UInt32 oldest_entry = DDLTaskBase::getLogEntryNumber(*oldest_node);
+            if (new_replica)
+            {
+                /// It can be the successor of others, and their tables can have missed more than the last entry. What is older than such a table
+                /// was not missed, see `IStorage::needsReplicatedQuery`.
+                NameSet all_tables;
+                for (const auto & [_, table_name] : zk_replicated_id_to_name)
+                    all_tables.insert(table_name);
+                Coordination::Stat last_entry;
+                const bool has_older_table = current_zookeeper->exists(
+                        zkutil::joinZooKeeperPath(zookeeper_path, "log", DDLTaskBase::getLogEntryName(first_entry_to_mark_finished)), &last_entry)
+                    && std::ranges::any_of(all_tables, [&](const auto & table_name)
+                    {
+                        const auto table = tryGetTable(table_name, getContext());
+                        return table && table->needsReplicatedQuery(last_entry.ctime, /*is_new=*/ true);
+                    });
+                for (UInt32 ptr = oldest_entry; has_older_table && ptr < first_entry_to_mark_finished; ++ptr)
+                    report_if_missing_in_shard(DDLTaskBase::getLogEntryName(ptr), all_tables);
+            }
+            else if (our_log_ptr + 1 < oldest_entry)
+                reportEntriesRemovedFromLog(current_zookeeper, our_log_ptr + 1, oldest_entry - 1, created_tables);
             first_entry_to_mark_finished = std::max(oldest_entry, first_entry_to_mark_finished);
         }
 
@@ -2271,13 +2327,8 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
         {
             auto entry_name = DDLTaskBase::getLogEntryName(ptr);
 
-            if (const auto missing = DatabaseReplicatedDDLWorker::tryGetQueryMissingInShard(*this, current_zookeeper, entry_name, created_tables))
-            {
-                LOG_ERROR(log, "This replica skips the entry {}, but no replica of the shard {} has executed this query for the table {}. If no "
-                               "other one does it later, the shard never gets the change. The entry is not marked as finished. The query: {}",
-                          entry_name, shard_name, missing->table_id.getNameForLogs(), missing->query);
+            if (report_if_missing_in_shard(entry_name, created_tables))
                 continue;
-            }
 
             const String log_entry_path = zkutil::joinZooKeeperPath(zookeeper_path, "log", entry_name);
             const String finished = zkutil::joinZooKeeperPath(log_entry_path, "finished", getFullReplicaName());
