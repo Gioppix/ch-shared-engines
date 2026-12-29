@@ -46,6 +46,7 @@ namespace FailPoints
     extern const char smt_merge_pause_before_commit[];
     extern const char smt_merge_memory_limit[];
     extern const char smt_merge_lose_rows[];
+    extern const char smt_too_high_metadata_version[];
     extern const char smt_merge_resolve_fail[];
 }
 
@@ -252,6 +253,12 @@ LogEntry SharedMergeTreeMergeTask::makeEntry() const
             ? selected.attempt->makeRecord(*new_part, selected.mutation->source.get(), selected.mutation->alter_version)
             : selected.attempt->makeRecord(*new_part);
         selected.attempt->checkPart(*new_part);
+        /// Readers would take each `ALTER` up to this version for done, and a renamed column would be read as defaults.
+        if (added.part.metadata_version > selected.metadata_snapshot->getMetadataVersion())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The {} has the metadata version {}, but it was made with the version {}",
+                describe(), added.part.metadata_version, selected.metadata_snapshot->getMetadataVersion());
+        /// As in the versions that had this fault.
+        fiu_do_on(FailPoints::smt_too_high_metadata_version, { added.part.metadata_version += 100; });
         added.small_files = selected.attempt->takeSmallFiles();
     }
     entry.resolved = joined.attempts->getResolved();
@@ -307,6 +314,10 @@ void SharedMergeTreeMergeTask::finishPart()
     if (mutate_task)
     {
         new_part = mutate_task->takeResultPart();
+        /// It was read from the copied files. They can be from before an `ALTER` that has only raised the version in the record, or from another
+        /// table, if the part was moved or copied to this one.
+        if (mutate_task->isClone())
+            new_part->setMetadataVersion(selected.mutation->source->metadata_version);
     }
     else
     {
