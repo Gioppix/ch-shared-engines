@@ -774,10 +774,17 @@ MergeTreeData::MutationsSnapshotPtr StorageSharedMergeTree::getMutationsSnapshot
     {
         /// For the mutation of a part. The patches that it needs were there when it was selected, and they stay as long as the part is there.
         /// If the part is gone, the mutation cannot be committed.
-        for (const auto & [partition_id, _] : *params.max_mutation_versions)
+        for (const auto & [partition_id, version] : *params.max_mutation_versions)
             for (auto & part : updater->getOpenedParts(getCheckCancelled(), partition_id))
-                if (part->info.isPatch())
-                    patches.push_back(std::move(part));
+            {
+                if (!part->info.isPatch())
+                    continue;
+                /// Patch parts are merged over the number of a mutation only after it was killed, and then its jobs are stopped.
+                if (const auto & index = part->getPatchPartIndex();
+                    index.getMinDataVersion() <= static_cast<UInt64>(version) && index.getMaxDataVersion() > static_cast<UInt64>(version))
+                    throw Exception(ErrorCodes::ABORTED, "The mutation with the block number {} was killed, and the patch part {} is newer", version, part->name);
+                patches.push_back(std::move(part));
+            }
     }
     /// An `ALTER` that all parts have passed can still be missing in a patch.
     Int64 min_metadata_version = std::min(params.min_part_metadata_version, params.min_patch_metadata_version);

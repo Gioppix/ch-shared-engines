@@ -509,6 +509,10 @@ private:
 
     void dropPartsNoWaitNoThrow(const Strings & part_names) override;
     void dropPart(const String & part_name, bool detach, ContextPtr query_context) override;
+    /// The patch parts that all live parts have applied. Once a patch is one of them, it stays so.
+    VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>> getUnusedPatches() const;
+    /// Returns false if some of them can be left.
+    bool removeUnusedPatches();
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context) override;
     /// These are in `StorageSharedMergeTreePartitions.cpp`. Without an id all partitions, one after the other.
     void dropPartitions(const std::optional<String> & partition_id, bool detach, const ContextPtr & query_context);

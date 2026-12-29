@@ -885,6 +885,50 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
     });
 }
 
+VectorWithMemoryTracking<std::shared_ptr<const PartRecord>> StorageSharedMergeTree::getUnusedPatches() const
+{
+    /// Only live parts count, and never the running jobs: the sources of a job are live until its commit, so they keep the patches that it needs.
+    const auto snapshot = updater->getSnapshot();
+    MapWithMemoryTracking<String, Int64> lowest_versions;
+    for (const auto & part : snapshot.parts)
+    {
+        const auto version = part.info.getDataVersion();
+        auto & lowest = lowest_versions.try_emplace(part.info.getPartitionId(), version).first->second;
+        lowest = std::min(lowest, version);
+    }
+
+    VectorWithMemoryTracking<std::shared_ptr<const PartRecord>> result;
+    for (const auto & patch : snapshot.patches)
+        if (const auto it = lowest_versions.find(patch.info.getOriginalPartitionId());
+            it == lowest_versions.end() || patch.info.getDataVersion() <= it->second)
+            result.push_back(patch.record);
+    return result;
+}
+
+bool StorageSharedMergeTree::removeUnusedPatches()
+{
+    bool is_done = true;
+    PartitionStatement statement(*this, getContext());
+    statement.repeat("the removal of patch parts that all parts have applied", [&](const JoinedPtr & joined)
+    {
+        /// The position of this replica is enough, and the commit has nothing to check but the patches themselves. The result of a merge or a
+        /// mutation has at least the version of its sources. A part that is added with a lower block number has rows that the `UPDATE` has not
+        /// seen: it has read only committed parts.
+        const auto patches = getUnusedPatches();
+        if (patches.empty())
+            return true;
+        auto entry = statement.makeEntry(*joined, "drop");
+        for (const auto & patch : patches | std::views::take(max_parts_of_drop))
+            entry.removed.push_back(*patch);
+        auto attempt = joined->table->createAttempt(
+            std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper), joined->epoch, SharedMergeTree::AttemptID::parse(entry.id), entry.type);
+        /// Refused if another replica or a `DROP PARTITION` was faster. This one has to apply their entry before it looks again.
+        is_done = !statement.send(*joined, attempt, entry, /*views=*/ {}, /*new_parts=*/ {}, /*is_last=*/ true) && patches.size() <= max_parts_of_drop;
+        return true;
+    });
+    return is_done;
+}
+
 DetachedPartsInfo StorageSharedMergeTree::getDetachedParts() const
 {
     DetachedPartsInfo res;

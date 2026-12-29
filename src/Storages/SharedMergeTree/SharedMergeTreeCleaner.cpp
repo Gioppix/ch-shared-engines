@@ -44,6 +44,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 cleanup_delay_period;
     extern const MergeTreeSettingsUInt64 cleanup_delay_period_random_add;
     extern const MergeTreeSettingsSeconds old_parts_lifetime;
+    extern const MergeTreeSettingsBool remove_unused_patch_parts;
     extern const MergeTreeSettingsSeconds shared_merge_tree_dropped_parts_lifetime;
     extern const MergeTreeSettingsSeconds shared_merge_tree_inactive_replica_cutoff_seconds;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_deleted_objects_per_hour;
@@ -290,6 +291,7 @@ void SharedMergeTreeCleaner::run()
     run_step("remove old deduplication tokens", [&] { return removeOldTokens(*current); });
     /// Afterwards, because a range goes when its last token is gone.
     run_step("remove void ranges", [&] { return removeVoidRanges(*current); });
+    run_step("remove patch parts that all parts have applied", [&] { return removeUnusedPatches(*current); });
     run_step("remove unused parts", [&] { return removeGarbage(*current); });
     /// The last one, because it can take long.
     run_step("sweep the objects that belong to nobody", [&] { return sweep(current); });
@@ -771,6 +773,21 @@ bool SharedMergeTreeCleaner::removeOldTokens(const Joined & current)
     }
     LOG_DEBUG(log, "Removed {} old deduplication tokens", old.size());
     return true;
+}
+
+bool SharedMergeTreeCleaner::removeUnusedPatches(const Joined & current)
+{
+    if (!storage.updater->getPatchesCount() || !(*storage.getSettings())[MergeTreeSetting::remove_unused_patch_parts]
+        || storage.getUnusedPatches().empty())
+        return true;
+
+    checkStopped();
+    /// Only so that the replicas do not all try the same.
+    const auto lease = takeLease(current);
+    if (!lease)
+        return false;
+    SCOPE_EXIT({ giveUpLease(current, *lease); });
+    return storage.removeUnusedPatches();
 }
 
 bool SharedMergeTreeCleaner::removeVoidRanges(const Joined & current)

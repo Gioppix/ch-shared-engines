@@ -214,13 +214,21 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::tryReadMergeCand
     const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
     bool in_schedule_pool, bool for_mutations) const
 {
-    auto to_state = [](const SharedMergeTreePartsUpdater::Snapshot & snapshot)
+    const bool merges_patches = isPatchPartitionId(partition_id);
+    const auto original_partition_id = merges_patches ? getOriginalPartitionIdOfPatch(partition_id) : partition_id;
+    auto to_state = [&](const SharedMergeTreePartsUpdater::Snapshot & snapshot)
     {
         SharedMergeTreeMergePredicate::State res{{}, snapshot.mutations};
         for (const auto & part : snapshot.parts)
             res.parts.add(part.info, part.record->name);
         for (const auto & patch : snapshot.patches)
+        {
             res.patches.push_back(patch.info);
+            if (patch.info.getPartitionId() != partition_id)
+                continue;
+            res.parts.add(patch.info, patch.record->name);
+            res.metadata_versions_of_patches.emplace(patch.record->name, patch.record->metadata_version);
+        }
         return res;
     };
 
@@ -231,7 +239,7 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::tryReadMergeCand
     /// This session has seen all entries that these parts come from, so what is read in it from now on is newer. A join reads the
     /// parts in the new session. If a new session goes on with the epoch, `SharedMergeTreePartsUpdater::resume` has checked that its
     /// log reaches as far as the parts. If the session changes now, `applyToHead` throws.
-    const NameSet partition_ids{partition_id};
+    const NameSet partition_ids{original_partition_id};
     auto before = to_state(updater->getSnapshot(partition_ids));
     auto apply_log = [&](zkutil::ZooKeeper &, const Strings &)
     {
@@ -239,11 +247,19 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::tryReadMergeCand
         auto now = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>(in_schedule_pool
             ? updater->applyToHeadInBackground(joined, partition_ids)
             : updater->applyToHead(joined, partition_ids, check_cancelled));
+        auto state = to_state(*now);
+        if (merges_patches)
+        {
+            /// From here on they are the parts to merge.
+            now->parts = std::exchange(now->patches, {});
+            std::erase_if(now->parts, [&](const auto & patch) { return patch.info.getPartitionId() != partition_id; });
+        }
         res.snapshot = now;
-        return to_state(*now);
+        return state;
     };
     res.predicate = std::make_shared<SharedMergeTreeMergePredicate>(
-        *joined->keeper, SharedMergeTreeJobs(joined->table), std::move(before), apply_log, Strings{partition_id}, for_mutations);
+        *joined->keeper, SharedMergeTreeJobs(joined->table), std::move(before), apply_log,
+        merges_patches ? Strings{partition_id, original_partition_id} : Strings{partition_id}, for_mutations);
     /// After the log was applied, so that no source is newer than the structure of the merge.
     auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
     res.metadata_snapshot = metadata_snapshot;
@@ -270,11 +286,15 @@ std::expected<MergeTreeData::DataPartsVector, PreformattedMessage> StorageShared
     const Int64 lowest = std::ranges::min(range | std::views::transform(get_version));
     Int64 version = std::ranges::max(range | std::views::transform(get_version));
 
+    /// Without them, the mutation of the `ALTER` could never be forgotten.
+    const bool has_old_patches = std::ranges::any_of(
+        patches, [&](const auto & patch) { return patch.record->metadata_version < candidates.snapshot->mutations->getAltered(); });
+    const bool applies_newer_patches = has_old_patches || (*getSettings())[MergeTreeSetting::apply_patches_on_merge];
     UnorderedSetWithMemoryTracking<String> chosen;
     for (const auto & patch : candidates.predicate->getPatchesToApplyOnMerge(range))
     {
         /// The result has at least the version of its newest source, so the older sources need all patches up to it in any case.
-        if (get_version(patch) > version && !(*getSettings())[MergeTreeSetting::apply_patches_on_merge])
+        if (get_version(patch) > version && !applies_newer_patches)
             continue;
         chosen.insert(patch.name);
     }
@@ -442,8 +462,7 @@ scope_guard StorageSharedMergeTree::registerMerge(SharedMergeTreeMergeTask & mer
     /// Whatever was applied before the merge was in the list has not stopped it.
     const auto joined = session->tryGetJoined();
     size_t live_inputs = 0;
-    for (const auto & part : updater->getSnapshot({merge.getPartitionId()}).parts)
-        live_inputs += merge.hasInput(part.record->uid);
+    updater->getSnapshot({merge.getOriginalPartitionId()}).forEachPart([&](const auto & part) { live_inputs += merge.hasInput(part.record->uid); });
     /// One of them can have been killed.
     const auto mutations = updater->getMutations();
     const bool has_all_mutations = std::ranges::all_of(merge.getMutationIDs(), [&](const auto & id) { return mutations->getEntries().contains(id); });
@@ -891,7 +910,9 @@ StorageSharedMergeTree::PartitionsToMerge StorageSharedMergeTree::getPartitionsT
 {
     const auto now = SharedMergeTreeMergeHints::getTime();
     merge_hints.removeExpired(now);
-    const auto snapshot = std::make_shared<const SharedMergeTreePartsUpdater::Snapshot>(updater->getSnapshot());
+    const auto snapshot = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>(updater->getSnapshot());
+    /// Patch parts are merged in partitions of their own.
+    std::ranges::move(std::exchange(snapshot->patches, {}), std::back_inserter(snapshot->parts));
     const auto may_be_merged = merger_mutator.getPartitionsThatMayBeMerged(
         std::make_shared<SharedMergeTreePartsCollector>(
             snapshot, [&](const auto & name, const auto &) { return checkNotPostponed(merge_hints, name, now); }),

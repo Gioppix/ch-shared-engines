@@ -88,7 +88,8 @@ public:
     bool isCommitted() const { return committed_entry.has_value(); }
     /// Whether it was wrong to select it. A merge that was stopped has not failed.
     bool hasFailed() const { return has_failed; }
-    String getPartitionId() const;
+    /// For patch parts the partition whose rows they change.
+    String getOriginalPartitionId() const;
     const SharedMergeTree::Job & getJob() const { return selected.job; }
     /// A merge of an epoch that is closed cannot be committed. A new session of the same epoch does not end it.
     bool isOf(const SharedMergeTreeSession::Joined & joined) const { return joined.epoch.epoch == epoch; }
