@@ -335,7 +335,7 @@ private:
         Closed,
         HasRecoveryProblem,
     };
-    /// One request, and no watch: these were set after the join.
+    /// One request, and no watch: `join` and `reconnect` have set these.
     Look look(const Joined & current) const;
     /// Whether `active` of the epoch `held` belongs to this session. Then others see that the process is there, and nothing has to be
     /// written for that.

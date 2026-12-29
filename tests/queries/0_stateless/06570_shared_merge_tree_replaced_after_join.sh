@@ -51,9 +51,16 @@ generation: 1
     sql "INSERT INTO $1 VALUES (1)" | grep -o -m1 TABLE_IS_READ_ONLY
 }
 
-echo "-- after a join"
-create joined
-replace joined
+echo "-- after a CREATE"
+create created
+replace created
+
+echo "-- after an ATTACH"
+create attached
+sql "DETACH TABLE attached"
+sql "ATTACH TABLE attached"
+wait_for_readonly attached 0 60
+replace attached
 
 echo "-- after a new session"
 create connected
@@ -63,4 +70,4 @@ wait_for_readonly connected 0 60
 replace connected
 
 # They are empty, and a table that was replaced can only be dropped.
-sql "DROP TABLE joined SYNC; DROP TABLE connected SYNC"
+sql "DROP TABLE created SYNC; DROP TABLE attached SYNC; DROP TABLE connected SYNC"

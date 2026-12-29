@@ -831,6 +831,9 @@ std::optional<UInt64> SharedMergeTreeSession::join(
     /// The node lives as long as the epoch. A new session does not find the watch, but it always joins again.
     if (!keeper->existsWatch(table->epochPath(epoch), nullptr, task->getWatchCallback()))
         throw Coordination::Exception::fromPath(Error::ZNONODE, table->epochPath(epoch));
+    /// Here and not in the task, because `CREATE` joins without it.
+    if (can_write && watchReplaced(*result))
+        task->schedule();
 
     /// The position exists from now on, so a replica of an idle table does not hold back the cleaning of the log.
     Position position;
@@ -975,6 +978,8 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::reconnec
     const auto epoch_path = current->table->epochPath(current->epoch.epoch);
     if (!keeper->existsWatch(epoch_path, nullptr, task->getWatchCallback()))
         throw Coordination::Exception::fromPath(Error::ZNONODE, epoch_path);
+    /// If it is there already, the check below finds it.
+    watchReplaced(*current);
 
     /// Before the updater goes on: it asks Keeper about the commits whose outcome is unknown, and deletes the objects of those that
     /// Keeper does not have. If Keeper has lost entries, the state in the object storage can contain such a commit.
@@ -1459,9 +1464,6 @@ void SharedMergeTreeSession::run()
         {
             failures = 0;
             next_run_ms = check_period_ms;
-            /// Now, because nobody would see it until the next look. The join has set the watch of the epoch.
-            if (const auto now = tryGetJoined(); now && watchReplaced(*now))
-                next_run_ms = min_retry_ms;
         }
     }
     catch (...)
