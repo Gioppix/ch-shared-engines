@@ -80,6 +80,7 @@ namespace ErrorCodes
     extern const int CANNOT_RESTORE_TABLE;
     extern const int FAULT_INJECTED;
     extern const int LIMIT_EXCEEDED;
+    extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
     extern const int NO_SUCH_DATA_PART;
     extern const int NOT_IMPLEMENTED;
@@ -617,6 +618,9 @@ private:
     {
         if (!database_transaction || database_transaction->isExecuted())
             return;
+        /// Another shard with the same table would execute the statement once more.
+        if (database_transaction->getExecutedTablePath().empty())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The commit does not mark the statement of the database as executed in the table");
         if (is_report_deferred)
             database_transaction->moveOpsBeforeReportTo(database_ops);
         else

@@ -1117,6 +1117,7 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
     bool extra_attempt_for_replicated_database = false;
     bool max_tries_exceeded = false;
     const bool is_replicated_database_task = dynamic_cast<DatabaseReplicatedTask *>(&task) != nullptr;
+    const auto report = task.ops;
 
     /// Defensive programming. One hour is more than enough to execute almost all DDL queries.
     /// If it will be very long query like ALTER DELETE for a huge table it's still will be executed,
@@ -1160,8 +1161,8 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
                     storage->getStorageID().getNameForLogs());
             if (state == ReplicatedQueryState::Contained)
             {
-                LOG_INFO(log, "Task {} is older than the table {} of this shard and is not executed. The table was created from a definition that "
-                              "contains it", task.entry_name, storage->getStorageID().getNameForLogs());
+                LOG_INFO(log, "Task {} is not executed, because the table {} contains it already. The table was created from a newer definition, or "
+                              "another shard with the same table was faster", task.entry_name, storage->getStorageID().getNameForLogs());
                 task.execution_status = ExecutionStatus(0);
                 task.ops.push_back(create_shard_flag);
                 if (auto op = task.getOpToUpdateLogPointer())
@@ -1200,6 +1201,11 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
             if (extra_attempt_for_replicated_database)
                 break;
         }
+
+        /// In a `Replicated` database, the failed attempt has taken the report away with its transaction. Whoever ends the task now has to send
+        /// it, or the client would wait in vain. If the attempt was committed together with the report, nothing is missing.
+        if (task.ops.empty() && !zookeeper->exists(task.getFinishedNodePath()))
+            task.ops = report;
 
         /// Waiting for someone who will execute query and change is_executed_path node
         if (event->tryWait(std::uniform_int_distribution<int>(0, 1000)(rng)))
