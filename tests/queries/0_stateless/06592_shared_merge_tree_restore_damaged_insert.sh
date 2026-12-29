@@ -32,7 +32,7 @@ key=$(sql "SELECT min(remote_path) FROM system.blob_storage_log WHERE event_date
     AND position(remote_path, '/$incarnation/') > 0 AND match(remote_path, '/i[0-9]+/0$')")
 # The part has several objects, and its manifest names the size of each one.
 sql "INSERT INTO FUNCTION s3('$url$key', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
-    SETTINGS s3_truncate_on_insert = 1 SELECT 'an object with another size'"
+    SETTINGS s3_truncate_on_insert = 1 SELECT repeat('longer than before', 100)"
 sql "INSERT INTO t VALUES (2)"
 
 $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path' 1000"
