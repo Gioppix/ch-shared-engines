@@ -24,7 +24,7 @@ function show()
         FROM system.shared_merge_tree_recoverable WHERE path IN ('$path/t', '$path/empty', '$path/without', '$path/gone') ORDER BY name"
 }
 
-settings="storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+settings="storage_policy = 's3_cache'"
 sql "CREATE TABLE t (p UInt8, k UInt64, d Date COMMENT 'a day', INDEX i k TYPE minmax) ENGINE = SharedMergeTree('$path/t', '1') PARTITION BY p ORDER BY k
     SETTINGS $settings, shared_merge_tree_recovery_period_seconds = 1000 COMMENT 'it''s a comment'"
 sql "CREATE TABLE empty (k UInt64) ENGINE = SharedMergeTree('$path/empty', '1') ORDER BY k

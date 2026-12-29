@@ -28,6 +28,9 @@ FoldedState makeRecoveredState(FoldedState && lost, const Recovering & reservati
     UnorderedMapWithMemoryTracking<String, PartRecord *> records;
     for (auto & record : result.records)
         records.emplace(record.uid, &record);
+    /// These uids belong to an epoch that is closed already. Everywhere else, a sweep takes the uids of a closed epoch that Keeper does not
+    /// name as garbage, and nothing may commit one later. That is safe here, and only here: no cleaner and no sweep of this incarnation
+    /// runs before `table-<incarnation>` exists, and then the tree is complete.
     UInt64 counter = 0;
     for (auto * parts : {&state.parts, &state.detached})
     {
