@@ -239,12 +239,13 @@ protected:
         EXPECT_EQ(stat.version, attempt.tree.metadata_version);
     }
 
-    void removePath(const Attempt & attempt) const
+    /// `references_left`: those that other tables hold.
+    void removePath(const Attempt & attempt, size_t references_left = 0) const
     {
         ASSERT_TRUE(SharedMergeTreeKeeper::abandonRecovery(*zk, attempt.table->tablePath(), attempt.reservation));
         SharedMergeTreeKeeper::finishAbandoning(*zk, attempt.table->tablePath(), read(attempt.table->tablePath()).value());
         EXPECT_FALSE(zk->exists(attempt.table->tablePath()));
-        EXPECT_EQ(countReferences(), 0);
+        EXPECT_EQ(countReferences(), references_left);
     }
 
     /// `run` has to pass on its argument as the callback between two requests. The call with the number `moment` does `action`. Returns
@@ -623,7 +624,7 @@ TEST_F(SharedMergeTreeRestoreTest, OwnerDropped)
     EXPECT_EQ(attempt.table->findReferences(*zk, Strings(owners.begin(), owners.end()), source).size(), owners.size());
     EXPECT_TRUE(attempt.table->findReferences(*zk, Strings(owners.begin(), owners.end()), other).empty());
     EXPECT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::Complete);
-    removePath(attempt);
+    removePath(attempt, /*references_left=*/ owners.size());
 }
 
 TEST_F(SharedMergeTreeRestoreTest, ReservedPath)
