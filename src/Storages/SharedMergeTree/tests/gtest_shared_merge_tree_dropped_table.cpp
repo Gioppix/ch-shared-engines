@@ -81,7 +81,7 @@ protected:
     {
         Coordination::Stat stat;
         const auto data = zk->get(node(), &stat);
-        return SharedMergeTreeDroppedTable("/smt", incarnation, parseRecord<RegistryEntry>(data), stat);
+        return SharedMergeTreeDroppedTable("/smt", root.root_id, incarnation, parseRecord<RegistryEntry>(data), stat);
     }
 
     static String uid(char digit, UInt64 counter) { return AttemptID{String(32, digit), 'i', counter}.toString(); }
@@ -97,9 +97,11 @@ protected:
         return serializeRecord(Reference{referrer_incarnation, "/t", 1, 100, {}});
     }
 
-    std::set<String> findUnused(const UIDs & uids) const
+    static bool nobodyHasGivenUp(const String &, bool) { return false; }
+
+    std::set<String> findUnused(const UIDs & uids, const SharedMergeTreeDroppedTable::HasGivenUp & has_given_up = nobodyHasGivenUp) const
     {
-        const auto found = open().findUnused(*zk, uids);
+        const auto found = open().findUnused(*zk, uids, has_given_up);
         return {found.begin(), found.end()};
     }
 
@@ -147,7 +149,7 @@ TEST_F(SharedMergeTreeDroppedTableTest, OnlyACompletelyDroppedTable)
     const auto table = open();
     zk->remove(node());
     zk->create(node(), serializeRecord(registry), zkutil::CreateMode::Persistent);
-    EXPECT_EQ(errorOf([&] { table.findUnused(*zk, uids); }), ErrorCodes::METADATA_MISMATCH);
+    EXPECT_EQ(errorOf([&] { table.findUnused(*zk, uids, nobodyHasGivenUp); }), ErrorCodes::METADATA_MISMATCH);
 
     auto wrong = registry;
     wrong.incarnation = String(32, 'e');
@@ -183,6 +185,62 @@ TEST_F(SharedMergeTreeDroppedTableTest, ReferencesOfOthersKeepObjects)
     /// The other table does not need it any more.
     zk->remove("/smt/refs/" + shared + "/" + uid('2', 0));
     EXPECT_EQ(findUnused(uids), (std::set<String>{free, own, shared, empty}));
+}
+
+TEST_F(SharedMergeTreeDroppedTableTest, TableOfAnotherRoot)
+{
+    auto foreign = registry;
+    foreign.root_id = String(32, 'd');
+    zk->set(node(), serializeRecord(foreign));
+    EXPECT_EQ(errorOf([&] { open(); }), ErrorCodes::METADATA_MISMATCH);
+    foreign.foreign = 1;
+    zk->set(node(), serializeRecord(foreign));
+    EXPECT_EQ(findUnused({uid('1', 0)}), std::set<String>{uid('1', 0)});
+}
+
+TEST_F(SharedMergeTreeDroppedTableTest, ReferencesThatWereGivenUp)
+{
+    const String table(32, 'd');
+    const String dropped(32, 'e');
+    const String gone(32, 'f');
+    zk->create("/smt/tables/" + table, "", zkutil::CreateMode::Persistent);
+    zk->create("/smt/dropped_tables/" + dropped, "", zkutil::CreateMode::Persistent);
+    addReference(uid('1', 0), uid('2', 0), referenceOf(table));
+    addReference(uid('1', 1), uid('2', 1), referenceOf(dropped));
+    addReference(uid('1', 2), uid('2', 2), referenceOf(gone));
+    addReference(uid('1', 3), uid('2', 3), referenceOf(gone));
+    addReference(uid('1', 3), uid('2', 4), referenceOf(table));
+
+    const UIDs uids{uid('1', 0), uid('1', 1), uid('1', 2), uid('1', 3)};
+    std::set<std::pair<String, bool>> asked;
+    EXPECT_EQ(findUnused(uids, [&](const String & other, bool is_registered)
+    {
+        asked.emplace(other, is_registered);
+        return other == gone;
+    }), std::set<String>{uid('1', 2)});
+    /// Nobody asks about a table that is in use, so it does not matter what is missing in the object storage.
+    EXPECT_EQ(asked, (std::set<std::pair<String, bool>>{{dropped, true}, {gone, false}}));
+    EXPECT_EQ(zk->getChildren("/smt/refs/" + uid('1', 3)), Strings{uid('2', 4)});
+    EXPECT_EQ(findUnused(uids, [](const String &, bool) { return true; }), (std::set<String>{uid('1', 1), uid('1', 2)}));
+}
+
+TEST_F(SharedMergeTreeDroppedTableTest, RegisterOthers)
+{
+    auto other = registry;
+    other.incarnation = String(32, 'e');
+    other.foreign = 1;
+    const auto table = open();
+    for (size_t i = 0; i < 2; ++i)
+        table.registerOthers(*zk, {other});
+    EXPECT_EQ(zk->get("/smt/dropped_tables/" + other.incarnation), serializeRecord(other));
+
+    zk->remove("/smt/dropped_tables/" + other.incarnation);
+    zk->create("/smt/tables/" + other.incarnation, "", zkutil::CreateMode::Persistent);
+    EXPECT_NE(errorOf([&] { table.registerOthers(*zk, {other}); }), 0);
+    zk->remove("/smt/tables/" + other.incarnation);
+    zk->remove(node());
+    EXPECT_NE(errorOf([&] { table.registerOthers(*zk, {other}); }), 0);
+    EXPECT_FALSE(zk->exists("/smt/dropped_tables/" + other.incarnation));
 }
 
 TEST_F(SharedMergeTreeDroppedTableTest, ReferenceIsHandedOnMeanwhile)

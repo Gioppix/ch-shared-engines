@@ -658,6 +658,12 @@ bool ParserSystemQuery::parseImpl(IParser::Pos & pos, ASTPtr & node, Expected & 
             res->is_restore_forced = ParserKeyword(Keyword::FORCE).ignore(pos, expected);
             break;
         }
+        case Type::RELEASE_LOST_TABLE:
+        {
+            if (!parseQueryWithOnClusterAndMaybeTable(res, pos, expected, /* require table = */ true, /* allow_string_literal = */ false))
+                return false;
+            break;
+        }
         case Type::RESTORE_DATABASE_REPLICA:
         {
             if (!parseQueryWithOnCluster(res, pos, expected))
@@ -2381,6 +2387,18 @@ If the path in ClickHouse Keeper was written by hand, another table with the sam
 
 If the database is `Replicated` and this server is not registered there any more, use [`SYSTEM RESTORE DATABASE REPLICA`](#restore-database-replica) first.
 
+### SYSTEM RELEASE LOST TABLE {#release-lost-table}
+
+Only for a `SharedMergeTree` table that [`SYSTEM RESTORE REPLICA`](#restore-replica) has created again after ClickHouse Keeper had lost it. The new table uses objects of the lost one, and all other objects of the lost one stay in the object storage until this statement releases them.
+
+```sql
+SYSTEM RELEASE LOST TABLE [db.]table_name [ON CLUSTER cluster_name]
+```
+
+The statement names the recovered table. It releases every table that this one has replaced, one after the other. They appear in `system.shared_merge_tree_dropped`, and after the same time as the objects of a dropped table, the servers delete all objects of theirs that no other table uses. The statement returns at once and can be repeated.
+
+**What is lost for good:** data that is only in the lost table. That is what was inserted there in the last seconds before the loss and is not in the recovered table, and what servers have written that still use the old ClickHouse Keeper. Check the recovered table before you release the lost one. If the recovered table itself is dropped, its lost tables are released after the lifetime of the dropped table.
+
 ### SYSTEM RESTORE DATABASE REPLICA {#restore-database-replica}
 
 Restores a replica if data is [possibly] present but Zookeeper metadata is lost.
@@ -2747,6 +2765,7 @@ SYSTEM SCHEDULE MERGE [db.]name PARTS 'part_name' [, ...]
 SYSTEM SYNC REPLICA | DATABASE REPLICA | TRANSACTION LOG | FILE CACHE | FILESYSTEM CACHE | MERGES
 SYSTEM RESTART REPLICA [db.]name
 SYSTEM RESTORE REPLICA [db.]name [FORCE]
+SYSTEM RELEASE LOST TABLE [db.]name
 SYSTEM REFRESH VIEW | WAIT VIEW | CANCEL VIEW [db.]name
 SYSTEM WAIT QUERY RUNNER [db.]name
 SYSTEM UNFREEZE WITH NAME 'backup_name'

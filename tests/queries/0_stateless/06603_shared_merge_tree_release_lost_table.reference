@@ -1,0 +1,21 @@
+3	6
+was not recovered, so it has not replaced a lost table
+-- the lost table keeps its objects until it is released
+3	6
+4
+0
+3	6
+3 1
+attempt delta end first start table
+predecessors
+-- lost again, and what it uses belongs to a table that was released
+4	10
+4	10
+3 1 1 1
+-- dropped, so nothing is left but what was decided
+1
+0 attempt end generation start
+0 end generation predecessors start
+0 after end predecessors start
+0
+0

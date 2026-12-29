@@ -93,6 +93,7 @@ public:
     void syncReplicatedDatabase(ASTSystemQuery & query);
     void syncTransactionLog();
     void restoreReplica(bool is_forced);
+    void releaseLostTable();
     void restoreDatabaseReplica(ASTSystemQuery & query);
     void stopReplicatedDDLQueries();
     void startReplicatedDDLQueries();
@@ -126,6 +127,17 @@ void ReplicationCommands::restoreReplica(bool is_forced)
 
     getContext()->onQueryExecutionStarted();
     table_replicated_ptr->restoreMetadataInZooKeeper(retries_info, false);
+}
+
+void ReplicationCommands::releaseLostTable()
+{
+    getContext()->checkAccess(AccessType::SYSTEM_RELEASE_LOST_TABLE, table_id);
+
+    const auto shared = castStorage<StorageSharedMergeTree>(DatabaseCatalog::instance().getTable(table_id, getContext()), DeferredTable::Load);
+    if (!shared)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "SYSTEM RELEASE LOST TABLE is only for SharedMergeTree tables");
+    getContext()->onQueryExecutionStarted();
+    shared->releaseLostTables();
 }
 
 void ReplicationCommands::restoreDatabaseReplica(ASTSystemQuery & query)
@@ -680,6 +692,11 @@ void registerSystemCommandsReplication(SystemCommandFactory & factory)
     register_command(Type::RESTORE_REPLICA, tableAccessOnCluster(AccessType::SYSTEM_RESTORE_REPLICA), [](ASTSystemQuery & query, ReplicationCommands & commands)
     {
         commands.restoreReplica(query.is_restore_forced);
+    });
+
+    register_command(Type::RELEASE_LOST_TABLE, tableAccessOnCluster(AccessType::SYSTEM_RELEASE_LOST_TABLE), [](ASTSystemQuery &, ReplicationCommands & commands)
+    {
+        commands.releaseLostTable();
     });
 
     register_command(Type::RESTORE_DATABASE_REPLICA, databaseAccessOnCluster(AccessType::SYSTEM_RESTORE_DATABASE_REPLICA), [](ASTSystemQuery & query, ReplicationCommands & commands)

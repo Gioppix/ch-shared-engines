@@ -274,6 +274,7 @@ void ASTSystemQuery::formatImpl(WriteBuffer & ostr, const FormatSettings & setti
         }
         case Type::RESTART_REPLICA:
         case Type::RESTORE_REPLICA:
+        case Type::RELEASE_LOST_TABLE:
         case Type::SYNC_REPLICA:
         case Type::WAIT_LOADING_PARTS:
         case Type::WAIT_QUERY_RUNNER:
