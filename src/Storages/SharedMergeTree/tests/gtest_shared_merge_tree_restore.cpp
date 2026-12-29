@@ -1049,12 +1049,8 @@ TEST_F(SharedMergeTreeRestoreStatementTest, SameRoot)
 /// Keeper has gone back to a snapshot from the middle of an attempt that had succeeded afterwards.
 TEST_F(SharedMergeTreeRestoreStatementTest, KeeperGoesBackToTheAttempt)
 {
-    /// The last moment before the publication.
-    const auto moments = forEachMoment([&](const AtMoment & at_moment) { loseTable(); run(zk, [&] { at_moment([] {}); }); });
-    size_t moment = 0;
-    loseTable();
-    EXPECT_THROW(run(zk, [&] { if (++moment == moments) throw Stopped{}; }), Stopped);
-    ASSERT_TRUE(objects(source).tryRead<IncarnationEnd>("end"));
+    /// Right after the decision, and before the publication.
+    EXPECT_THROW(run(zk, [&] { if (objects(source).tryRead<IncarnationEnd>("end")) throw Stopped{}; }), Stopped);
     ASSERT_EQ(SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/smt").state, OpenState::Recovery);
     zk->removeRecursive("/t/log");
     zk->removeRecursive("/t/jobs");
