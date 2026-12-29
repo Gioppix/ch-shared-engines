@@ -2,6 +2,7 @@
 
 #include <Core/BackgroundSchedulePool.h>
 #include <Interpreters/Context.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
@@ -855,6 +856,7 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
         auto part = track(record.part);
         part->small_files = std::move(record.small_files);
         part->small_files_entry = number;
+        part->should_load = entry.type == "insert" && storage.new_parts_loader->shouldLoad(record.part);
         const auto info = part->info;
         added.emplace(info, std::move(part));
     }
@@ -886,6 +888,20 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
         for (const auto & [uid, record] : detached.added)
             if (detached_parts.contains(uid))
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} detaches the part {} ({}) again", number, record->name, uid);
+    }
+
+    if (entry.type == "merge")
+    {
+        std::lock_guard opening_lock(opening_mutex);
+        for (const auto & part : removed)
+        {
+            /// The storage forgets only parts that it knows, so those that are open.
+            if (!part->should_load || !part->part)
+                continue;
+            const auto archive = std::ranges::find(part->record->blobs, DataPartStorageOnDiskPacked::DATA_FILE_NAME, &Blob::path);
+            storage.new_parts_loader->onMerged(
+                StorageSharedMergeTree::getPartDirectory(part->record->name, part->record->uid), storage.getObjectPath(archive->key));
+        }
     }
 
     std::shared_ptr<SharedMergeTreeMutations> new_mutations;
@@ -1071,6 +1087,7 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
     MergeTreeData::MutableDataPartPtr opened;
     std::exception_ptr error;
     bool is_added = false;
+    bool should_schedule_loading = false;
     try
     {
         /// This is only a copy, so the part does not need it. But it can come from a defect of the writer.
@@ -1080,7 +1097,10 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
                 part->record->name, part->record->uid, part->small_files_entry);
             part->small_files.reset();
         }
-        opened = storage.openPart(*part->record, part->small_files);
+        /// Without the small files, a request is needed now, so it can be the one for the whole archive.
+        const bool load_archive = part->should_load && !part->small_files;
+        opened = storage.openPart(*part->record, part->small_files, load_archive);
+        should_schedule_loading = part->should_load && !load_archive;
         chassert(opened->getNameForCacheKey() == StorageSharedMergeTree::getPartDirectory(part->record->name, part->record->uid));
         part->small_files.reset();
 
@@ -1125,6 +1145,8 @@ void SharedMergeTreePartsUpdater::open(const TrackedPartPtr & part)
 
     if (opened && !is_added)
         storage.forgetPart(std::move(opened));
+    else if (opened && should_schedule_loading)
+        storage.new_parts_loader->schedule(opened);
 
     if (error)
     {
