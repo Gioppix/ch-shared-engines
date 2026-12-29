@@ -668,7 +668,7 @@ TEST_F(SharedMergeTreeRestoreTest, SignOfLife)
 {
     struct Server
     {
-        SharedMergeTreeSignOfLife::Turn turn{"/smt/alive/place"};
+        SharedMergeTreeSignOfLife::Turn turn{"/smt", "place"};
         size_t writes = 0;
         bool fails = false;
     };
@@ -683,6 +683,14 @@ TEST_F(SharedMergeTreeRestoreTest, SignOfLife)
             ++server.writes;
         });
     };
+
+    /// A server that has just started does not wait. Nobody else can know that the tables are in use again.
+    look(a);
+    EXPECT_EQ(a.writes, 1);
+    look(b);
+    EXPECT_EQ(b.writes, 1);
+    a.writes = 0;
+    b.writes = 0;
 
     /// One of them writes in each period.
     for (size_t period = 0; period < 10; ++period)
@@ -715,6 +723,27 @@ TEST_F(SharedMergeTreeRestoreTest, SignOfLife)
         look(writer);
     }
     EXPECT_GE(writer.writes, before + 3);
+}
+
+/// Keeper loses everything while the servers run.
+TEST_F(SharedMergeTreeRestoreTest, SignOfLifeWithoutRoot)
+{
+    size_t writes = 0;
+    SharedMergeTreeSignOfLife::Turn turn{"/smt", "place"};
+    turn.look(*zk, [&] { ++writes; });
+    EXPECT_EQ(writes, 1);
+
+    zk = makeKeeper();
+    for (size_t period = 0; period < 3; ++period)
+        turn.look(*zk, [&] { ++writes; });
+    EXPECT_EQ(writes, 1);
+    EXPECT_FALSE(zk->exists("/smt"));
+
+    /// The first table makes the root.
+    SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", root_id);
+    turn.look(*zk, [&] { ++writes; });
+    EXPECT_EQ(writes, 2);
+    EXPECT_TRUE(zk->exists("/smt/alive/place"));
 }
 
 /// The whole statement. The lost table was in another Keeper, and only the object storage still has it.
@@ -975,6 +1004,61 @@ TEST_F(SharedMergeTreeRestoreStatementTest, InUse)
     waitUntilNotInUse();
     run(zk);
     expectRecovered(*zk);
+}
+
+/// The attempt was interrupted, and then somebody has started the servers of the lost table again.
+TEST_F(SharedMergeTreeRestoreStatementTest, InUseAgain)
+{
+    size_t refused = 0;
+    forEachMoment([&](const AtMoment & at_moment)
+    {
+        loseTable();
+        try
+        {
+            run(zk, [&] { at_moment([] { throw Stopped{}; }); });
+        }
+        catch (const Stopped &) // Ok: the rest of the test goes on with the attempt
+        {
+        }
+        getDirectory("recovery_cross/" + lost_root_id).touch("alive");
+        /// After this, the table is readonly there anyway.
+        const bool is_closed = objects(source).tryRead<GenerationEnd>(getGenerationEndName(3)).has_value();
+        EXPECT_EQ(getError(zk), is_closed ? 0 : ErrorCodes::TABLE_IS_READ_ONLY);
+        if (!is_closed)
+        {
+            ++refused;
+            EXPECT_FALSE(objects(source).tryRead<GenerationEnd>(getGenerationEndName(3)));
+            EXPECT_EQ(getError(zk, /*is_forced=*/ true), 0);
+        }
+        expectRecovered(*zk);
+    });
+    EXPECT_GE(refused, 2);
+}
+
+/// Only the nodes of the table are gone. Its root is there, and still has it in the list of tables.
+TEST_F(SharedMergeTreeRestoreStatementTest, SameRoot)
+{
+    SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", lost_root_id);
+    zk->create("/smt/tables/" + source, "", zkutil::CreateMode::Persistent);
+    getDirectory("recovery_cross/" + lost_root_id).touch("alive");
+    EXPECT_EQ(getError(zk), ErrorCodes::TABLE_IS_READ_ONLY);
+    EXPECT_TRUE(zk->exists("/smt/tables/" + source));
+    EXPECT_EQ(getError(zk, /*is_forced=*/ true), 0);
+    EXPECT_NE(expectRecovered(*zk), source);
+}
+
+/// Keeper has gone back to a snapshot from the middle of an attempt that had succeeded afterwards.
+TEST_F(SharedMergeTreeRestoreStatementTest, KeeperGoesBackToTheAttempt)
+{
+    /// Right after the decision, and before the publication.
+    EXPECT_THROW(run(zk, [&] { if (objects(source).tryRead<IncarnationEnd>("end")) throw Stopped{}; }), Stopped);
+    ASSERT_EQ(SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/smt").state, OpenState::Recovery);
+    zk->removeRecursive("/t/log");
+    zk->removeRecursive("/t/jobs");
+
+    run(zk);
+    expectRecovered(*zk);
+    EXPECT_TRUE(zk->exists("/t/jobs/all"));
 }
 
 TEST_F(SharedMergeTreeRestoreStatementTest, Forced)

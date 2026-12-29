@@ -37,11 +37,21 @@ void SharedMergeTreeSignOfLife::Turn::look(zkutil::ZooKeeper & keeper, const std
     Coordination::Stat stat;
     if (!keeper.exists(path, &stat))
     {
-        keeper.createAncestors(path);
-        keeper.createIfNotExists(path, "");
-        return;
+        /// A root without its id is neither free nor usable. Nobody could create or recover a table in it.
+        for (const auto & node : {root + "/alive", path})
+        {
+            const Coordination::Requests ops{
+                zkutil::makeCheckRequest(root + "/id", -1), zkutil::makeCreateRequest(node, "", zkutil::CreateMode::Persistent)};
+            Coordination::Responses responses;
+            const auto code = keeper.tryMulti(ops, responses);
+            if (code == Coordination::Error::ZNONODE)
+                return;
+            if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
+                throw Coordination::Exception::fromPath(code, node);
+        }
+        stat = {};
     }
-    if (seen_version != stat.version)
+    else if (seen_version && *seen_version != stat.version)
     {
         seen_version = stat.version;
         return;
@@ -72,7 +82,7 @@ SharedMergeTreeSignOfLife::SharedMergeTreeSignOfLife(
     , storage(std::move(storage_))
     , prefix(std::move(prefix_))
     , log(getLogger("SharedMergeTreeSignOfLife"))
-    , turn(zkutil::joinZooKeeperPath(root, "alive", sipHash128String(place)))
+    , turn(root, sipHash128String(place))
 {
     task = context->getSchedulePool()->createTask(StorageID::createEmpty(), "SharedMergeTreeSignOfLife", [this] { run(); });
     task->activateAndSchedule();

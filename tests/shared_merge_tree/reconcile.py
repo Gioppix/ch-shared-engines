@@ -1094,6 +1094,10 @@ class Audit:
         graph.prepare()
         for pair in expected.keys() | self.refs.keys():
             if expected.get(pair) != self.refs.get(pair):
+                if pair not in expected and self.refs[pair][0] in self.lost:
+                    # Only the nodes of the table were lost, and not its root. This only keeps objects longer.
+                    print(f"pending reference {pair} of the lost table {self.refs[pair][0]}")
+                    continue
                 self.errors.append(
                     f"reference mismatch {pair} expected {expected.get(pair)}, found {self.refs.get(pair)}"
                 )
