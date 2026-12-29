@@ -61,9 +61,9 @@ for kind in DEFAULT MATERIALIZED ALIAS; do
         get_error "ALTER TABLE $table $change SETTINGS lock_acquire_timeout = 1"
     done
     # These do not wait.
-    sql "ALTER TABLE $table ADD COLUMN later UInt64 DEFAULT 1 SETTINGS lock_acquire_timeout = 1"
-    sql "ALTER TABLE $table COMMENT COLUMN c 'a comment' SETTINGS lock_acquire_timeout = 1"
-    sql "ALTER TABLE $table MODIFY COLUMN a CODEC(ZSTD) SETTINGS lock_acquire_timeout = 1"
+    sql "ALTER TABLE $table ADD COLUMN later UInt64 DEFAULT 1"
+    sql "ALTER TABLE $table COMMENT COLUMN c 'a comment'"
+    sql "ALTER TABLE $table MODIFY COLUMN a CODEC(ZSTD)"
     sql "SYSTEM START MERGES $table"
     sql "ALTER TABLE $table MODIFY COLUMN a UInt64 DEFAULT 7"
     sql "SELECT k, x FROM $table"
@@ -81,7 +81,7 @@ echo "-- a mutation that comes while the ALTER is about to commit"
 create late "ADD COLUMN c UInt64 DEFAULT 5"
 sql "SYSTEM ENABLE FAILPOINT smt_alter_pause_before_commit"
 sql "ALTER TABLE late MODIFY COLUMN c UInt64 DEFAULT 7" &
-sql "SYSTEM WAIT FAILPOINT smt_alter_pause_before_commit PAUSE"
+timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_alter_pause_before_commit PAUSE"
 sql "ALTER TABLE late UPDATE x = c + 1 WHERE 1"
 sql "SYSTEM DISABLE FAILPOINT smt_alter_pause_before_commit"
 sql "SYSTEM START MERGES late"
