@@ -63,6 +63,16 @@ echo "-- a merge applies it"
 sql "OPTIMIZE TABLE r2 PARTITION 0 FINAL"
 show 0
 
+echo "-- a merge does not apply it if it must not"
+sql "CREATE TABLE without (k UInt64, v UInt64) ENGINE = SharedMergeTree('${path}_without', '1') ORDER BY k SETTINGS $settings, apply_patches_on_merge = 0"
+sql "INSERT INTO without VALUES (1, 1)"
+sql "UPDATE without SET v = 100 WHERE 1"
+sql "INSERT INTO without VALUES (2, 2)"
+sql "OPTIMIZE TABLE without FINAL"
+sql "SELECT count() FROM system.parts WHERE database = currentDatabase() AND table = 'without' AND active AND partition_id = 'all'"
+sql "SELECT sum(v) FROM without SETTINGS apply_patch_parts = 0"
+sql "SELECT sum(v) FROM without"
+
 echo "-- a mutation applies it before its own commands"
 sql "ALTER TABLE r1 UPDATE v = v * 2 WHERE 1 SETTINGS mutations_sync = 2"
 show 0
