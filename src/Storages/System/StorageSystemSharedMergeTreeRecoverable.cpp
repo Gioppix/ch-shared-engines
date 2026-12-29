@@ -228,8 +228,8 @@ ColumnsDescription StorageSystemSharedMergeTreeRecoverable::getColumnsDescriptio
         {"uses_data_of", make_intrusive<DataTypeArray>(make_intrusive<DataTypeString>()),
             "The incarnations of other tables whose objects this table uses. After a recovery, it is the lost one."},
         {"attach_query", make_intrusive<DataTypeString>(),
-            "A proposal for the `ATTACH TABLE` statement if no server has a definition of the table any more. Secrets are hidden, and the "
-            "name and the settings are the ones of the replica that has written the state."},
+            "A proposal for the `ATTACH TABLE` statement if no server has a definition of the table any more. Secrets are hidden as in "
+            "`SHOW CREATE TABLE`, and the name and the settings are the ones of the replica that has written the state."},
         {"last_error", make_intrusive<DataTypeString>(), "Why the state or the statement cannot be read."},
     };
 }
