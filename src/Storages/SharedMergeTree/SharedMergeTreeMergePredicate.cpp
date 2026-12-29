@@ -120,7 +120,7 @@ std::expected<void, PreformattedMessage> SharedMergeTreeMergePredicate::canMerge
     /// committed. The number of another one between the two patches was given out before the newer patch was committed. So its block was open when
     /// the open blocks were read, or it is committed by now, or it will never exist.
     const auto partition_id = left.info.getOriginalPartitionId();
-    const auto [from, to] = std::minmax(left.info.getDataVersion(), right.info.getDataVersion());
+    const auto [from, to] = std::minmax({left.info.getDataVersion(), right.info.getDataVersion()});
     if (const auto blocks = committing_blocks.find(partition_id); blocks != committing_blocks.end())
         if (const auto block = std::ranges::find_if(blocks->second, [&](const auto & open) { return open.number > from && open.number < to; });
             block != blocks->second.end())
