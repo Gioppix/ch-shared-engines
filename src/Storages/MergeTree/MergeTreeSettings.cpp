@@ -3221,8 +3221,9 @@ For `SharedMergeTree` only. A part that another server has inserted is visible a
 object storage. So the first query that needs it waits for a request. If the part has packed storage and at most this many bytes, it
 is loaded into the filesystem cache in the background as soon as it is visible.
 
-This costs one request to object storage for each new part and server. So it is only done if a query has read the table on this server in the
-last five minutes, and only if the disk has a filesystem cache. Parts that merges have made are not loaded.
+This costs one request to object storage for each new part and server, so with many small inserts one for each insert and server. So it is
+only done if a query has read the table on this server in the last five minutes, and only if the disk has a filesystem cache. Parts that
+merges have made are not loaded.
 
 `0` loads no parts.
 )", 0, \
