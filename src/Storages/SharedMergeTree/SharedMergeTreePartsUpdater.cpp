@@ -246,7 +246,9 @@ std::optional<SharedMergeTreePartsUpdater::LogRead> SharedMergeTreePartsUpdater:
             throw Coordination::Exception::fromPath(responses[i].error, paths[i]);
         const Int64 number = last + static_cast<Int64>(i - first_entry + 1);
         const auto & stat = responses[i].stat;
-        result.entries.push_back({number, parseRecord<LogEntry>(responses[i].data), stat.czxid, stat.ctime});
+        auto entry = parseRecord<LogEntry>(responses[i].data);
+        checkCanApply(entry);
+        result.entries.push_back({number, std::move(entry), stat.czxid, stat.ctime});
         result.bytes += responses[i].data.size();
     }
     return result;
@@ -322,7 +324,9 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
     state.mutations.setAltered(parseRecord<SharedMergeTree::Mutations>(get_node(6).data).altered.value_or(0));
     for (const auto & name : get_names(1))
         state.position = std::max(state.position, SharedMergeTreeKeeper::parseLogName(name));
-    state.last_entry_id = parseRecord<LogEntry>(joined_.keeper->get(table.logPath(state.position))).id;
+    const auto head = parseRecord<LogEntry>(joined_.keeper->get(table.logPath(state.position)));
+    checkCanApply(head);
+    state.last_entry_id = head.id;
 
     /// Returns the nodes that do not exist any more.
     auto read_records = [&](const Strings & names, const String & parent, String PartRecord::* node_name, const auto & add)
@@ -358,6 +362,7 @@ Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
 
     auto missing = read_records(get_names(0), table.partsPath(), &PartRecord::name, [&](PartRecord record)
     {
+        checkCanApplyPart(record.name);
         auto part = track(record);
         const auto info = part->info;
         state.parts.emplace(info, std::move(part));
