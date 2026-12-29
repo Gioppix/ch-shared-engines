@@ -5,6 +5,7 @@
 #include <Storages/SharedMergeTree/RecoveryIndex.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRestore.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeSignOfLife.h>
 #include <Common/Exception.h>
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -489,6 +490,59 @@ TEST_F(SharedMergeTreeRestoreTest, NoAnswerToTheReservation)
     EXPECT_FALSE(zk->exists("/other"));
 }
 
+TEST_F(SharedMergeTreeRestoreTest, SignOfLife)
+{
+    struct Server
+    {
+        SharedMergeTreeSignOfLife::Turn turn{"/smt/alive/place"};
+        size_t writes = 0;
+        bool fails = false;
+    };
+    Server a;
+    Server b;
+    auto look = [&](Server & server)
+    {
+        server.turn.look(*zk, [&]
+        {
+            if (server.fails)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "No object storage");
+            ++server.writes;
+        });
+    };
+
+    /// One of them writes in each period.
+    for (size_t period = 0; period < 10; ++period)
+    {
+        look(a);
+        look(b);
+    }
+    EXPECT_GE(a.writes + b.writes, 7);
+    EXPECT_TRUE(a.writes == 0 || b.writes == 0);
+    auto & writer = a.writes ? a : b;
+    auto & another = a.writes ? b : a;
+
+    /// It stops.
+    for (size_t period = 0; period < 2; ++period)
+        look(another);
+    EXPECT_GE(another.writes, 1);
+
+    /// It can still write to Keeper, but not to the object storage.
+    another.fails = true;
+    const auto before = writer.writes;
+    for (size_t period = 0; period < 5; ++period)
+    {
+        try
+        {
+            look(another);
+        }
+        catch (const Exception &) // Ok: the task logs it
+        {
+        }
+        look(writer);
+    }
+    EXPECT_GE(writer.writes, before + 3);
+}
+
 /// The whole statement. The lost table was in another Keeper, and only the object storage still has it.
 class SharedMergeTreeRestoreStatementTest : public SharedMergeTreeRestoreTest
 {
@@ -723,7 +777,7 @@ TEST_F(SharedMergeTreeRestoreStatementTest, RecoveredTableIsInUse)
 TEST_F(SharedMergeTreeRestoreStatementTest, InUse)
 {
     const auto cross = "recovery_cross/" + lost_root_id;
-    getDirectory(cross).write("alive", RootID{lost_root_id, {}});
+    getDirectory(cross).touch("alive");
     EXPECT_EQ(getError(zk), ErrorCodes::TABLE_IS_READ_ONLY);
     EXPECT_FALSE(zk->exists("/t"));
     EXPECT_FALSE(objects(source).tryRead<GenerationEnd>(getGenerationEndName(3)));
@@ -750,7 +804,7 @@ TEST_F(SharedMergeTreeRestoreStatementTest, InUse)
 
 TEST_F(SharedMergeTreeRestoreStatementTest, Forced)
 {
-    getDirectory("recovery_cross/" + lost_root_id).write("alive", RootID{lost_root_id, {}});
+    getDirectory("recovery_cross/" + lost_root_id).touch("alive");
     EXPECT_EQ(getError(zk, /*is_forced=*/ true), 0);
     expectRecovered(*zk);
 }

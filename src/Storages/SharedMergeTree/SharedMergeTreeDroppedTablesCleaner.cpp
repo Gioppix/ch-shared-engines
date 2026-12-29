@@ -6,6 +6,7 @@
 #include <Interpreters/Context.h>
 #include <Parsers/StorageID.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeSignOfLife.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -421,6 +422,16 @@ void SharedMergeTreeDroppedTablesCleaner::add(
         workers.emplace(location, std::make_shared<Worker>(context, location, object_storage));
 }
 
+void SharedMergeTreeDroppedTablesCleaner::addSignOfLife(
+    const ContextPtr & context, const Location & location, const ObjectStoragePtr & object_storage)
+{
+    std::lock_guard lock(mutex);
+    if (!is_shut_down && !signs_of_life.contains(location))
+        signs_of_life.emplace(location, std::make_shared<SharedMergeTreeSignOfLife>(
+            context, location.zookeeper_name, location.root, location.endpoint + "\n" + location.bucket + "\n" + location.prefix,
+            object_storage, (std::filesystem::path(location.prefix) / "").string()));
+}
+
 void SharedMergeTreeDroppedTablesCleaner::wakeup()
 {
     std::lock_guard lock(mutex);
@@ -431,13 +442,17 @@ void SharedMergeTreeDroppedTablesCleaner::wakeup()
 void SharedMergeTreeDroppedTablesCleaner::shutdown()
 {
     decltype(workers) stopping;
+    decltype(signs_of_life) stopping_signs;
     {
         std::lock_guard lock(mutex);
         is_shut_down = true;
         stopping.swap(workers);
+        stopping_signs.swap(signs_of_life);
     }
     for (const auto & [_, worker] : stopping)
         worker->stop();
+    for (const auto & [_, sign] : stopping_signs)
+        sign->stop();
 }
 
 void SharedMergeTreeDroppedTablesCleaner::setLifetime(UInt64 seconds)

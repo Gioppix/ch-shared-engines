@@ -9,6 +9,7 @@
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeHints.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
@@ -358,6 +359,10 @@ private:
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
+    /// Other Keepers can see from now on that the tables of this root are in use.
+    void showSignOfLife() const;
+    /// Where the tables of this root have their data.
+    SharedMergeTreeDroppedTablesCleaner::Location getLocation() const;
     /// The objects of all tables below this root in Keeper.
     SharedMergeTreeRecoveryObjects getRootObjects(const String & root_id) const;
     /// One object for each table with recovery that has ever had this path in Keeper, and maybe for others.

@@ -39,6 +39,9 @@ public:
         writeContent(name, SharedMergeTree::serializeRecord(record));
     }
 
+    /// Only its time matters. The only object that is written again and again.
+    void touch(const String & name) const { writeContent(name, {}); }
+
     template <typename T>
     std::optional<T> tryRead(const String & name) const
     {

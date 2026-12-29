@@ -180,6 +180,7 @@ Everything is under `T`, except references between parts, which are global so th
 | `<root>/tables/<incarnation>` | persistent | every existing table: `T`, bucket and prefix, number of shards |
 | `<root>/dropped_tables/<incarnation>` | persistent | the same data for dropped tables whose blobs are not all deleted |
 | `<root>/dropped_tables/<incarnation>/cleaner` | ephemeral | lease of the server that deletes them. It only saves double work, and its `ctime` is the time of Keeper |
+| `<root>/alive/<hash>` | persistent, empty | whose turn it is to write the object `alive` of `RECOVERY.md`. Its version is raised before each write. The hash is of the place in the object storage |
 
 A fence id is `<epoch>-f<counter>`. Each kind of an epoch has its own counter.
 

@@ -537,13 +537,23 @@ void StorageSharedMergeTree::startup()
     background_operations_assignee.start();
 
     /// It goes on after this table is dropped, because this can be the last one of the server.
+    SharedMergeTreeDroppedTablesCleaner::instance().add(getContext(), getLocation(), overlay_disk->getObjectStorage());
+}
+
+SharedMergeTreeDroppedTablesCleaner::Location StorageSharedMergeTree::getLocation() const
+{
     const auto storage = overlay_disk->getObjectStorage();
-    SharedMergeTreeDroppedTablesCleaner::instance().add(getContext(), {
+    return {
         .zookeeper_name = zookeeper_info.zookeeper_name,
         .root = getContext()->getServerSettings()[ServerSetting::shared_merge_tree_root_path],
         .endpoint = storage->getDescription(),
         .bucket = storage->getObjectsNamespace(),
-        .prefix = storage->getCommonKeyPrefix()}, storage);
+        .prefix = storage->getCommonKeyPrefix()};
+}
+
+void StorageSharedMergeTree::showSignOfLife() const
+{
+    SharedMergeTreeDroppedTablesCleaner::instance().addSignOfLife(getContext(), getLocation(), overlay_disk->getObjectStorage());
 }
 
 void StorageSharedMergeTree::shutdown(bool is_drop)
