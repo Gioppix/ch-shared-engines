@@ -2,6 +2,7 @@
 
 #include <Disks/IDisk.h>
 #include <IO/PackedFilesReader.h>
+#include <IO/ReadBufferFromEmptyFile.h>
 #include <IO/ReadBufferFromFileView.h>
 #include <IO/ReadBufferFromMemory.h>
 #include <IO/ReadPipeline.h>
@@ -10,6 +11,7 @@
 namespace CurrentMetrics
 {
     extern const Metric PackedPartHeadBytes;
+    extern const Metric PackedPartArchiveBytes;
 }
 
 namespace DB
@@ -63,6 +65,21 @@ PackedFilesHeadPtr PackedFilesHead::create(std::string_view data)
     return makeServerOwned<PackedFilesHead>(data);
 }
 
+bool PackedFilesHead::hasRoomForWholeArchive(size_t size) noexcept
+{
+    static constexpr CurrentMetrics::Value max_bytes_of_archives = 128 * 1024 * 1024;
+    return CurrentMetrics::get(CurrentMetrics::PackedPartArchiveBytes) + static_cast<CurrentMetrics::Value>(size) <= max_bytes_of_archives;
+}
+
+bool PackedFilesHead::tryKeepWholeArchive() const noexcept
+{
+    /// Several threads can pass this at the same time, and then it is a bit more.
+    if (!hasRoomForWholeArchive(data.size()))
+        return false;
+    metric_increment = CurrentMetrics::Increment(CurrentMetrics::PackedPartArchiveBytes, static_cast<CurrentMetrics::Value>(data.size()));
+    return true;
+}
+
 bool PackedFilesHead::contains(const PackedFilesIO::FileOffset & location) const
 {
     return location.offset <= data.size() && location.size <= data.size() - location.offset;
@@ -73,6 +90,10 @@ std::unique_ptr<ReadBufferFromFileBase> PackedFilesHead::readFile(const String &
     if (!contains(location))
         throw Exception(ErrorCodes::LOGICAL_ERROR, "File {} at offset {} with size {} is not in the first {} bytes of the archive",
             file_name, location.offset, location.size, data.size());
+
+    /// The other buffer would copy nothing to a null pointer, which is undefined behaviour.
+    if (location.size == 0)
+        return std::make_unique<ReadBufferFromEmptyFile>();
 
     return std::make_unique<ReadBufferFromOwnMemoryFile>(file_name, getData().substr(location.offset, location.size));
 }

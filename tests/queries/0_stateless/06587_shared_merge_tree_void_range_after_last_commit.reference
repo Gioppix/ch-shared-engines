@@ -1,0 +1,7 @@
+-- a round has removed all entries that can go. The range stays, because its token is still there
+2	2
+-- the row is inserted again, and the range goes
+2
+1	1
+2	1
+3	1

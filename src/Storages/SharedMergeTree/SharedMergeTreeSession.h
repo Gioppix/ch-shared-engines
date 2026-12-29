@@ -106,11 +106,22 @@ public:
         SharedMergeTreeKeeper::JoinedEpoch epoch;
     };
 
+    /// Which differences between the definition on this server and the table are allowed.
+    enum class StructureCheck
+    {
+        /// Everything that an `ALTER` can change, because the replica can have missed one. It takes the structure from Keeper.
+        Immutable,
+        /// None: whoever creates a replica has just written what they want.
+        Equal,
+        /// None, because the table was never altered. Except if it was recovered: then its first `ALTER` can have been lost together with Keeper.
+        EqualUnlessRecovered,
+    };
+
     /// How the storage takes part in joining.
     struct Callbacks
     {
-        /// Throws if the disk of this server does not fit the table, or for a new replica its definition.
-        std::function<void(const SharedMergeTreeKeeper::OpenResult &, bool is_create)> check_table;
+        /// Throws if the disk of this server does not fit the table, or its definition.
+        std::function<void(const SharedMergeTreeKeeper::OpenResult &, StructureCheck)> check_table;
         /// For a table with the feature `Format::recovery`.
         std::function<SharedMergeTreeRecoveryObjects(const String & incarnation)> get_recovery_objects;
         /// Even a CREATE with recovery off must look for a previous table that can be recovered.
