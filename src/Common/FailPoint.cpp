@@ -98,6 +98,7 @@ namespace DB
     ONCE(smt_join_throw_before_confirmation) \
     ONCE(smt_join_lose_reply) \
     REGULAR(smt_open_part_fail) \
+    PAUSEABLE_ONCE(smt_open_part_pause) \
     REGULAR(smt_epoch_status_fail) \
     REGULAR(smt_explain_missing_object_fail) \
     PAUSEABLE_ONCE(smt_select_pause_before_read) \
@@ -124,6 +125,7 @@ namespace DB
     REGULAR(smt_drop_table_throw_before_cleanup) \
     PAUSEABLE_ONCE(smt_attach_pause_before_commit) \
     PAUSEABLE_ONCE(smt_drop_partition_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_replace_partition_pause_before_parts) \
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_block_numbers) \
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_commit) \
     PAUSEABLE_ONCE(smt_move_partition_pause_after_copy) \
@@ -138,6 +140,9 @@ namespace DB
     PAUSEABLE_ONCE(smt_sweep_pause_before_delete) \
     PAUSEABLE_ONCE(smt_dropped_table_pause_before_delete) \
     REGULAR(smt_dropped_tables_have_no_lifetime) \
+    REGULAR(smt_dropped_table_throw_after_index) \
+    REGULAR(smt_dropped_table_throw_after_chain) \
+    REGULAR(smt_dropped_table_throw_after_marker) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
     ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \
@@ -612,7 +617,7 @@ namespace DB
     PAUSEABLE(transaction_commit_pause_before_csn_cas) \
     PAUSEABLE(kill_mutation_pause_after_transaction_resolve) \
     PAUSEABLE_ONCE(smt_merge_commit_pause_after_state_swap) \
-    PAUSEABLE_ONCE(smt_apply_log_pause_before_entry) \
+    PAUSEABLE(smt_apply_log_pause_before_entry) \
     PAUSEABLE_ONCE(smt_merge_pause_before_commit) \
     PAUSEABLE_ONCE(smt_alter_pause_before_commit) \
     PAUSEABLE_ONCE(smt_mutation_pause_before_commit) \

@@ -1736,6 +1736,18 @@ std::vector<std::pair<String, const ColumnDescription *>> IMergeTreeDataPart::ge
     return files_to_load;
 }
 
+size_t IMergeTreeDataPart::getStatisticsSizeOnDisk(const NameSet & required_columns) const
+{
+    /// Which columns the archive has is only known from its index, so this is the size of all of them.
+    if (const auto it = checksums.files.find(String(ColumnsStatistics::FILENAME)); it != checksums.files.end())
+        return it->second.file_size;
+
+    size_t size = 0;
+    for (const auto & [filename, _] : getStatisticsFilesToLoad(required_columns, /*packed_reader=*/ nullptr))
+        size += checksums.files.at(filename).file_size;
+    return size;
+}
+
 ColumnsStatistics IMergeTreeDataPart::loadStatistics(const NameSet & required_columns, StatisticsCache * cache) const
 {
     auto component_guard = Coordination::setCurrentComponent("IMergeTreeDataPart::loadStatistics");

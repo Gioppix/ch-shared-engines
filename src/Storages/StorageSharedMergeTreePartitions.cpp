@@ -96,6 +96,7 @@ namespace FailPoints
     extern const char smt_move_partition_pause_before_commit[];
     extern const char smt_partition_fail_after_acknowledge[];
     extern const char smt_replace_partition_pause_before_block_numbers[];
+    extern const char smt_replace_partition_pause_before_parts[];
     extern const char smt_replace_partition_pause_before_commit[];
     extern const char smt_restore_pause_before_definition[];
 }
@@ -134,6 +135,97 @@ constexpr size_t max_parts_of_replace = 1000;
 constexpr size_t max_copy_threads = 16;
 /// A packed part of another engine is kept in memory until it is written. Several of them together need no more than one large part does.
 constexpr size_t max_bytes_of_copies_in_memory = 1_GiB;
+
+/// By partitions, the lowest version of the data in these parts.
+template <typename Parts, typename GetInfo>
+MapWithMemoryTracking<String, Int64> getLowestVersions(const Parts & parts, GetInfo && get_info)
+{
+    MapWithMemoryTracking<String, Int64> result;
+    for (const auto & part : parts)
+    {
+        const MergeTreePartInfo & info = get_info(part);
+        const auto [it, inserted] = result.emplace(info.getPartitionId(), info.getDataVersion());
+        if (!inserted)
+            it->second = std::min(it->second, info.getDataVersion());
+    }
+    return result;
+}
+
+constexpr auto get_info_of_state = [](const SharedMergeTreePartsUpdater::PartState & part) -> const MergeTreePartInfo & { return part.info; };
+constexpr auto get_info_of_part = [](const MergeTreeData::DataPartPtr & part) -> const MergeTreePartInfo & { return part->info; };
+
+/// These commands only build something that a part can also do without. All others count, also one that is added later: a list of the
+/// dangerous ones would miss it, and a change would be lost without a message.
+bool isOptionalForPart(const MutationCommand & command)
+{
+    using Type = MutationCommand::Type;
+    return command.type == Type::MATERIALIZE_INDEX || command.type == Type::MATERIALIZE_PROJECTION
+        || command.type == Type::MATERIALIZE_STATISTICS || command.type == Type::MATERIALIZE_TTL;
+}
+
+struct AcceptedMutation
+{
+    String id;
+    /// By partitions. An empty name stands for all of them.
+    std::map<String, Int64> block_numbers;
+    String command;
+    String error;
+};
+using AcceptedMutations = VectorWithMemoryTracking<AcceptedMutation>;
+
+/// The mutations have to be in their order.
+void checkHasMutations(
+    const MapWithMemoryTracking<String, Int64> & lowest_versions, const AcceptedMutations & mutations, const StorageID & table,
+    const String & command)
+{
+    const AcceptedMutation * oldest = nullptr;
+    size_t count = 0;
+    for (const auto & mutation : mutations)
+    {
+        const bool is_missing = std::ranges::any_of(lowest_versions, [&](const auto & partition)
+        {
+            auto number = mutation.block_numbers.find(partition.first);
+            if (number == mutation.block_numbers.end())
+                number = mutation.block_numbers.find("");
+            return number != mutation.block_numbers.end() && partition.second < number->second;
+        });
+        if (is_missing && !count++)
+            oldest = &mutation;
+    }
+    if (!oldest)
+        return;
+
+    throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+        "Cannot execute {}, because mutations of {} were accepted and have not reached all of these parts yet: {}, the oldest one is {} {}{}. "
+        "Nothing would execute them after this statement. Wait until they are done, see system.mutations, or give them up with KILL MUTATION. "
+        "If there is always a new one, pause the statements that create them",
+        command, table.getNameForLogs(), count, oldest->id, oldest->command, oldest->error.empty() ? "" : ", it has failed with: " + oldest->error);
+}
+
+/// Of a table with another engine. Before its parts are taken, the ones that are done do not matter: the parts will have them. After that they
+/// do, because one can have been accepted and done in between.
+AcceptedMutations getAcceptedMutations(const MergeTreeData & table, bool with_done)
+{
+    const auto statuses = table.getMutationsStatus();
+    const auto unfinished = table.getUnfinishedMutationCommands();
+    AcceptedMutations result;
+    for (const auto & status : statuses)
+    {
+        /// One for each command.
+        if ((status.is_done && !with_done) || (!result.empty() && result.back().id == status.id))
+            continue;
+        const auto commands = unfinished.find(status.id);
+        /// `assertNoUnappliedMetadataMutationsForParts` is responsible for the ones of an `ALTER`.
+        const auto does_not_count = [](const MutationCommand & command)
+        {
+            return isOptionalForPart(command) || command.type == MutationCommand::Type::READ_COLUMN || (command.isDropOrRename() && !command.clear);
+        };
+        const bool is_done = commands == unfinished.end();
+        if (is_done ? with_done : !std::ranges::all_of(commands->second, does_not_count))
+            result.push_back({status.id, status.block_numbers, status.command, status.latest_fail_reason});
+    }
+    return result;
+}
 
 /// A statement with several commits calls it before the first of them, because only the last one contains the operations of the database.
 void checkKeeperOfDatabase(const ZooKeeperMetadataTransactionPtr & database_transaction, const SharedMergeTreeSession::Joined & joined)
@@ -179,6 +271,8 @@ public:
         const SharedMergeTreeSession::Joined & joined;
         SharedMergeTreeKeeper::Commit::MoveSource commit;
         Coordination::Requests checks;
+        /// As `mutations_version` of `send`, for the table that the parts leave.
+        Int32 mutations_version;
     };
 
     PartitionStatement(StorageSharedMergeTree & storage_, const ContextPtr & context)
@@ -336,19 +430,27 @@ public:
     }
 
     /// Returns nothing if it was committed. Keeps the commit if nobody knows, and then throws.
-    /// See `SharedMergeTreeKeeper::Commit::send` for `metadata_version`.
+    /// See `SharedMergeTreeKeeper::Commit::send` for `metadata_version`. With `mutations_version` it is refused if there is another mutation
+    /// since this version of `mutations` was read.
     std::optional<Refused> send(
         const SharedMergeTreeSession::Joined & joined, std::unique_ptr<SharedMergeTreeKeeper::Commit> & commit, const LogEntry & entry,
         const SharedMergeTreeKeeper::PartitionViews & views, NewParts && new_parts, bool is_last, bool keep_refused_parts = false,
-        Source * source = nullptr, std::optional<Int32> metadata_version = {})
+        Source * source = nullptr, std::optional<Int32> metadata_version = {}, std::optional<Int32> mutations_version = {})
     {
         const String source_id = source ? source->commit.entry.id : "";
+        std::optional<size_t> mutations_index;
         std::optional<size_t> index_of_empty_table;
         const auto result = [&]
         {
             try
             {
                 auto extra = source ? source->checks : Coordination::Requests{};
+                if (source || mutations_version)
+                {
+                    mutations_index = extra.size();
+                    extra.push_back(zkutil::makeCheckRequest(
+                        (source ? source->joined : joined).table->mutationsPath(), source ? source->mutations_version : *mutations_version));
+                }
                 if (needs_empty_table)
                 {
                     index_of_empty_table = extra.size();
@@ -412,12 +514,15 @@ public:
         else
             discard(new_parts);
 
-        const auto & refused = std::get<Refused>(result);
+        auto refused = std::get<Refused>(result);
+        if (mutations_index && refused.extra_index == mutations_index && refused.code == Coordination::Error::ZBADVERSION)
+            refused.reason = Refused::Reason::Mutations;
         if (index_of_empty_table && refused.extra_index == index_of_empty_table)
             throwHasForeignRows(storage.getStorageID());
         switch (refused.reason)
         {
             case Refused::Reason::MissingInput:
+            case Refused::Reason::Mutations:
             case Refused::Reason::Partition:
             case Refused::Reason::Fence:
                 /// In a session that is over, the next step would end in the same way.
@@ -457,6 +562,20 @@ public:
         const SharedMergeTreeKeeper::PartitionViews & views, CopiedParts & copies, Source * source = nullptr);
     /// Deletes the objects of all copies from `first` on.
     void discardCopies(CopiedParts & copies, size_t first = 0);
+
+    /// Throws if a mutation has not reached one of these parts, or if they could not be attached again.
+    void checkCanBeDetached(const SharedMergeTreePartsUpdater::Snapshot & snapshot, const String & command) const
+    {
+        storage.checkHasAcceptedMutations(getLowestVersions(snapshot.parts, get_info_of_state), *snapshot.mutations, command);
+        /// `DETACH PART` stays possible: it is the way out if the mutation of an `ALTER` fails for one part each time.
+        for (const auto & part : snapshot.parts)
+            if (part.record->metadata_version < snapshot.mutations->getAltered())
+                throw Exception(ErrorCodes::METADATA_MISMATCH,
+                    "Cannot execute {}, because the part {} of {} does not have the structure of the last ALTER yet, so it could not be attached "
+                    "again. Wait until the mutation is done, see system.mutations. If it was killed, run OPTIMIZE TABLE ... PARTITION ... FINAL. "
+                    "If it fails for this part each time, detach the part with DETACH PART",
+                    command, part.record->name, storage.getStorageID().getNameForLogs());
+    }
 
     void discard(NewParts & new_parts)
     {
@@ -552,11 +671,18 @@ bool StorageSharedMergeTree::tryDropPartition(
     while (true)
     {
         statement.checkCancelled();
+        /// Before the log, so that the look below sees every mutation up to this version. With a newer one, the commit is refused.
+        std::optional<Int32> mutations_version;
+        if (detach)
+            mutations_version = table.readMutationsVersion(*joined->keeper);
         /// From now on only merges change the parts below the block number, so this list is complete.
-        auto parts = updater->applyToHead(joined, {partition_id}, [&] { statement.checkCancelled(); }).parts;
+        auto snapshot = updater->applyToHead(joined, {partition_id}, [&] { statement.checkCancelled(); });
+        auto & parts = snapshot.parts;
         std::erase_if(parts, [&](const auto & part) { return part.info.max_block >= drop->blockNumber(); });
         if (detach && parts.empty())
             return true;
+        if (detach)
+            statement.checkCanBeDetached(snapshot, fmt::format("DETACH PARTITION {}", partition_id));
         std::ranges::sort(parts, {}, [](const auto & part) { return part.info.min_block; });
 
         const bool is_last = parts.size() <= max_parts;
@@ -581,14 +707,18 @@ bool StorageSharedMergeTree::tryDropPartition(
         std::optional<Refused> refused;
         if (is_last)
         {
-            refused = statement.send(*joined, drop, entry, views, std::move(clones), is_last);
+            refused = statement.send(
+                *joined, drop, entry, views, std::move(clones), is_last, /*keep_refused_parts=*/ false, /*source=*/ nullptr, /*metadata_version=*/ {},
+                mutations_version);
             if (!refused)
                 return true;
         }
         else
         {
             auto attempt = table.createAttempt(client, joined->epoch, SharedMergeTree::AttemptID::parse(entry.id), entry.type);
-            refused = statement.send(*joined, attempt, entry, views, std::move(clones), is_last);
+            refused = statement.send(
+                *joined, attempt, entry, views, std::move(clones), is_last, /*keep_refused_parts=*/ false, /*source=*/ nullptr,
+                /*metadata_version=*/ {}, mutations_version);
             if (!refused)
             {
                 /// The block number is still there, so no part can have appeared below it since.
@@ -597,8 +727,8 @@ bool StorageSharedMergeTree::tryDropPartition(
             }
         }
 
-        /// After a merge, the list has to be read again. Everything else needs a new block number.
-        if (refused->reason != Refused::Reason::MissingInput)
+        /// After a merge or with a new mutation, the list has to be read again. Everything else needs a new block number.
+        if (refused->reason != Refused::Reason::MissingInput && refused->reason != Refused::Reason::Mutations)
             return false;
     }
 }
@@ -607,7 +737,8 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::dropPartitions");
     Strings partition_ids;
-    PartitionStatement(*this, query_context).repeat("the search for partitions", [&](const JoinedPtr & joined)
+    PartitionStatement search(*this, query_context);
+    search.repeat("the search for partitions", [&](const JoinedPtr & joined)
     {
         checkKeeperOfDatabase(query_context->getZooKeeperMetadataTransaction(), *joined);
         partition_ids.clear();
@@ -616,6 +747,12 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
         else
             for (const auto & [id, view] : joined->table->readAllPartitions(*joined->keeper, joined->epoch))
                 partition_ids.push_back(id);
+        /// All partitions before the first commit. Also before the block numbers, which take the ones of running inserts away, because a statement
+        /// that is refused can be repeated often. Each commit looks again.
+        if (detach)
+            search.checkCanBeDetached(
+                updater->applyToHead(joined, NameSet(partition_ids.begin(), partition_ids.end()), [&] { search.checkCancelled(); }),
+                fmt::format("DETACH PARTITION {}", partition_id.value_or("ALL")));
         return true;
     });
 
@@ -625,8 +762,19 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
         /// If the server dies before that, another replica begins again. This removes also what was inserted since, but until then
         /// nobody was told that the statement is finished.
         statement.setDatabaseTransaction(query_context, /*finishes_entry=*/ id == partition_ids.back());
-        statement.run(fmt::format("the {} of the partition {}", detach ? "detach" : "drop", id),
-            [&](const JoinedPtr & joined) { return tryDropPartition(joined, id, detach, statement); });
+        try
+        {
+            statement.run(fmt::format("the {} of the partition {}", detach ? "detach" : "drop", id),
+                [&](const JoinedPtr & joined) { return tryDropPartition(joined, id, detach, statement); });
+        }
+        catch (Exception & e)
+        {
+            /// A partition with many parts needs several commits, and for example a new mutation can stop the next one.
+            if (statement.hasCommitted())
+                e.addMessage("Parts of the partition {} were {} already before the error. Run the statement again for the rest",
+                    id, detach ? "detached" : "removed");
+            throw;
+        }
     }
 }
 
@@ -659,10 +807,16 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
     {
         /// Before the parts, so that another statement which is committed in between is noticed.
         const auto views = joined->table->readPartitions(*joined->keeper, joined->epoch, {partition_id});
-        const auto parts = updater->applyToHead(joined, {partition_id}, [&] { statement.checkCancelled(); }).parts;
+        std::optional<Int32> mutations_version;
+        if (detach)
+            mutations_version = joined->table->readMutationsVersion(*joined->keeper);
+        const auto snapshot = updater->applyToHead(joined, {partition_id}, [&] { statement.checkCancelled(); });
+        const auto & parts = snapshot.parts;
         const auto part = std::ranges::find(parts, part_name, [](const auto & state) -> const String & { return state.record->name; });
         if (part == parts.end())
             throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "There is no part {} in {}. It can have been merged", part_name, getStorageID().getNameForLogs());
+        if (detach)
+            checkHasAcceptedMutations({{partition_id, part->info.getDataVersion()}}, *snapshot.mutations, "DETACH PART " + part_name);
 
         auto entry = statement.makeEntry(*joined, detach ? "detach" : "drop");
         entry.removed.push_back(*part->record);
@@ -676,7 +830,9 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
         entry.void_ranges.push_back({{info.min_block, info.max_block}, partition_id});
         auto attempt = joined->table->createAttempt(
             std::make_shared<ZooKeeperWithFaultInjection>(joined->keeper), joined->epoch, SharedMergeTree::AttemptID::parse(entry.id), entry.type);
-        return !statement.send(*joined, attempt, entry, views, std::move(clones), /*is_last=*/ true);
+        return !statement.send(
+            *joined, attempt, entry, views, std::move(clones), /*is_last=*/ true, /*keep_refused_parts=*/ false, /*source=*/ nullptr,
+            /*metadata_version=*/ {}, mutations_version);
     });
 }
 
@@ -1004,6 +1160,27 @@ void StorageSharedMergeTree::checkCanBeCopied(const DataPartsVector & parts, Int
     }
 }
 
+void StorageSharedMergeTree::checkHasAcceptedMutations(
+    const MapWithMemoryTracking<String, Int64> & lowest_versions, const SharedMergeTreeMutations & mutations, const String & command) const
+{
+    if (mutations.empty())
+        return;
+    AcceptedMutations accepted;
+    {
+        std::lock_guard lock(mutation_statuses_mutex);
+        for (const auto & [id, entry] : mutations.getEntries())
+        {
+            if (entry->isAlterMutation() || std::ranges::all_of(entry->commands, isOptionalForPart))
+                continue;
+            const auto status = mutation_statuses.find(id);
+            accepted.push_back({
+                id, entry->block_numbers, std::ranges::find_if_not(entry->commands, isOptionalForPart)->ast_text,
+                status == mutation_statuses.end() ? "" : status->second.latest_fail_reason});
+        }
+    }
+    checkHasMutations(lowest_versions, accepted, getStorageID(), command);
+}
+
 struct StorageSharedMergeTree::CopiedPart
 {
     PartitionStatement::NewPart new_part;
@@ -1303,11 +1480,17 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
         if (!source_joined)
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table {} is in readonly mode at the moment", source.getStorageID().getNameForLogs());
         shared_source->updater->waitForHead(source_joined, check_cancelled);
-        for (const auto & part : shared_source->updater->getOpenedParts(check_cancelled, only_partition_id))
+        FailPointInjection::pauseFailPoint(FailPoints::smt_replace_partition_pause_before_parts);
+        /// Both from one state, which has everything that was accepted before the statement began, also on other servers. With a newer state of the
+        /// parts, some of them could have a mutation that is not in the list. A mutation that comes later counts as executed after the statement,
+        /// even if the copy takes hours.
+        SharedMergeTreeMutationsPtr source_mutations;
+        for (const auto & part : shared_source->updater->getOpenedParts(check_cancelled, only_partition_id, &source_mutations))
             partitions[part->info.getPartitionId()].push_back(part);
         shared_source->updater->checkReadable();
         for (const auto & [partition_id, parts] : partitions)
         {
+            shared_source->checkHasAcceptedMutations(getLowestVersions(parts, get_info_of_part), *source_mutations, get_command(partition_id));
             source.assertNoPatchesForParts(parts, /*patches=*/ {}, get_command(partition_id));
             shared_source->checkCanBeCopied(parts, source_metadata_snapshot->getMetadataVersion(), get_command(partition_id));
         }
@@ -1318,12 +1501,22 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
             for (const auto & partition_id : source.getAllPartitionIds())
                 if (!isPatchPartitionId(partition_id))
                     partitions[partition_id];
-        const auto parts_lock = source.lockParts();
-        for (auto & [partition_id, parts] : partitions)
+        /// As above, but only what this server knows: a replica of `ReplicatedMergeTree` can lag behind with its mutations as with its inserts.
+        const auto mutations_before = getAcceptedMutations(source, /*with_done=*/ false);
+        FailPointInjection::pauseFailPoint(FailPoints::smt_replace_partition_pause_before_parts);
         {
-            parts = source.getVisibleDataPartsVectorInPartition(query_context, partition_id, parts_lock);
-            source.assertNoPatchesForParts(parts, source.getPatchPartsVectorForPartition(partition_id, parts_lock), get_command(partition_id));
+            const auto parts_lock = source.lockParts();
+            for (auto & [partition_id, parts] : partitions)
+            {
+                parts = source.getVisibleDataPartsVectorInPartition(query_context, partition_id, parts_lock);
+                source.assertNoPatchesForParts(parts, source.getPatchPartsVectorForPartition(partition_id, parts_lock), get_command(partition_id));
+            }
         }
+        /// Again, because one that was accepted since can have reached only some of the parts.
+        const auto mutations_after = getAcceptedMutations(source, /*with_done=*/ true);
+        for (const auto & [partition_id, parts] : partitions)
+            for (const auto * mutations : {&mutations_before, &mutations_after})
+                checkHasMutations(getLowestVersions(parts, get_info_of_part), *mutations, source.getStorageID(), get_command(partition_id));
     }
     for (const auto & [partition_id, parts] : partitions)
     {
@@ -1405,13 +1598,15 @@ bool StorageSharedMergeTree::tryMovePartition(
     const PartitionStatement source_statement(source, query_context);
 
     /// The parts below this block number, opened, in the order of their blocks. As long as they are held, nobody deletes their objects.
+    /// Throws if one of them does not have an accepted mutation yet.
     auto get_parts = [&](Int64 end)
     {
         while (true)
         {
             check_cancelled();
             const auto opened = source.updater->getOpenedParts(check_cancelled, partition_id);
-            auto parts = source.updater->applyToHead(source_joined, {partition_id}, check_cancelled).parts;
+            auto snapshot = source.updater->applyToHead(source_joined, {partition_id}, check_cancelled);
+            auto & parts = snapshot.parts;
             source.updater->checkReadable();
             std::erase_if(parts, [&](const auto & part) { return part.info.max_block >= end; });
             if (parts.size() > max_parts_of_replace)
@@ -1419,7 +1614,10 @@ bool StorageSharedMergeTree::tryMovePartition(
                     "Cannot move {} parts in one transaction, the limit is {}. Wait until they are merged", parts.size(), max_parts_of_replace);
             std::ranges::sort(parts, {}, [](const auto & part) { return part.info.min_block; });
             if (std::ranges::all_of(parts, [](const auto & part) { return part.part != nullptr; }))
-                return parts;
+            {
+                source.checkHasAcceptedMutations(getLowestVersions(parts, get_info_of_state), *snapshot.mutations, command);
+                return std::move(parts);
+            }
         }
     };
     /// Returns false if all of them were copied before. Afterwards the first copies are the ones of `parts`, in the same order.
@@ -1457,7 +1655,10 @@ bool StorageSharedMergeTree::tryMovePartition(
 
     while (true)
     {
-        /// Only merges change the parts below the block number now, and each of them leaves fewer parts, so this comes to an end.
+        /// Before the parts, as in `tryDropPartition`.
+        const auto mutations_version = source_table.readMutationsVersion(*source_joined->keeper);
+        /// Only merges and mutations change the parts below the block number now. Each merge leaves fewer parts, and this throws if a mutation has
+        /// not reached one of them. So this comes to an end.
         const auto parts = get_parts(drop->blockNumber());
         if (parts.empty())
             return true;
@@ -1479,11 +1680,14 @@ bool StorageSharedMergeTree::tryMovePartition(
 
         PartitionStatement::Source other{
             source, *source_joined,
-            {std::move(drop), std::move(out), source.pinFloorForMove(), views, source_metadata_snapshot->getMetadataVersion()}, checks};
+            {std::move(drop), std::move(out), source.pinFloorForMove(), views, source_metadata_snapshot->getMetadataVersion()}, checks,
+            mutations_version};
         const auto refused = statement.sendCopies(*joined, commit, in, /*views=*/ {}, copies, &other);
         if (!refused)
             return true;
         drop = std::move(other.commit.commit);
+        if (refused->reason == Refused::Reason::Mutations)
+            continue;
         /// After a merge in the source, or if a drop in this table has taken the new block numbers away.
         const auto expected = refused->is_in_source ? Refused::Reason::MissingInput : Refused::Reason::Fence;
         if (refused->reason != expected)

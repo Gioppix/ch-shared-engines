@@ -1,0 +1,29 @@
+-- something does not fit, so everything stays
+no_end 2	1	delta first start table
+successor 2	1	delta end first start table
+other_root 2	1	delta end first start table
+damaged_end 2	1	delta end first start table
+predecessors 2	1	delta end first predecessors start table
+attempt 2	1	attempt delta end first start table
+unknown 2	1	delta end first start table
+-- without the obstacle, everything goes, except for what was decided
+no_end 0	0	end start
+successor 0	0	end start
+other_root 0	0	end start
+damaged_end 0	0	end start
+predecessors 0	0	end start
+attempt 0	0	end start
+unknown 0	0	end start
+-- another table uses an object, so the log stays, too
+1	1	delta end first start table
+-- the server stops between the last steps
+0	0	delta end first start table
+0	0	end start table
+0	0	end start
+1
+0	0	end start
+-- the drop was interrupted: another server goes on only if the object storage has the whole log
+1	1	first start table
+1
+0	0	end start
+0

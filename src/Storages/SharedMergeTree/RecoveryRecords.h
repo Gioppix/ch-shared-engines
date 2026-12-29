@@ -39,6 +39,8 @@ struct RecoveryIndexEntry
     bool operator==(const RecoveryIndexEntry &) const = default;
 };
 
+inline constexpr auto incarnation_end_name = "end";
+
 /// `end`: how an incarnation ended.
 struct IncarnationEnd
 {
@@ -96,5 +98,22 @@ String getGenerationEndName(UInt64 generation);
 String getGenerationStartName(UInt64 generation);
 /// The object contains the `RootID` of the attempt.
 String getRecoveryAttemptName(const String & incarnation);
+
+/// What an object in `recovery/<incarnation>/` means for whoever cleans up the dropped table.
+enum class RecoveryObjectKind
+{
+    /// `table`. Every table has it, also without recovery.
+    Table,
+    /// `end`, `start-...` and `generation-...` are never deleted.
+    Decision,
+    /// The states and the log: `first-...`, `base-...`, `segment-...` and `delta-...`. Also a `scratch-...` that was left behind.
+    Chain,
+    /// `predecessors` and `attempt-...`: parts of this table can belong to another incarnation, too, or the other way round.
+    Relative,
+    /// Written by another version, or by somebody else.
+    Unknown,
+};
+
+RecoveryObjectKind getRecoveryObjectKind(std::string_view name);
 
 }

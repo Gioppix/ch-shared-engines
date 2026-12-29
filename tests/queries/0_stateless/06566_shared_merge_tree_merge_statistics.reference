@@ -1,0 +1,10 @@
+full_storage	Full	19
+packed_storage	Packed	19
+a	full_storage	['Uniq','MinMax']	0	100000	901
+a	packed_storage	['Uniq','MinMax']	0	100000	901
+a	plain	['Uniq','MinMax']	0	100000	901
+b	full_storage	['Uniq']	\N	\N	301
+b	packed_storage	['Uniq']	\N	\N	301
+b	plain	['Uniq']	\N	\N	301
+1900	15663700	301
+1900	15663700	301

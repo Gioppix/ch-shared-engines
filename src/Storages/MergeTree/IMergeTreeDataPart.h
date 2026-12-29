@@ -304,6 +304,8 @@ public:
     /// With a cache, the statistics of a column are read from disk only when they are not cached, and the
     /// returned objects are shared with other callers, so they must not be modified.
     ColumnsStatistics loadStatistics(const NameSet & required_columns = {}, StatisticsCache * cache = nullptr) const;
+    /// About how much `loadStatistics(required_columns)` reads. Zero if the part has none for these columns. It never reads from disk.
+    size_t getStatisticsSizeOnDisk(const NameSet & required_columns) const;
     /// Loads the statistics of all columns into the cache (prewarming), unless the cache is already filled up to
     /// `statistics_cache_prewarm_ratio`. Best-effort: an error is logged, not thrown.
     void loadStatisticsToCache(StatisticsCache & cache) const;

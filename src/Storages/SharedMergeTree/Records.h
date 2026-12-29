@@ -254,7 +254,7 @@ struct Cleaning
     Extensions extensions;
 };
 
-/// The file `insert_tokens.txt` in an inserted part of a table with the feature `recovery`. If Keeper is lost before the state of the table
+/// The file `insert_tokens.txt` in an inserted part of a table with the recovery feature. If Keeper is lost before the state of the table
 /// contains the insert, nothing else tells its deduplication tokens.
 struct InsertTokens
 {
