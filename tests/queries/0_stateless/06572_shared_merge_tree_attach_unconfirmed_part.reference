@@ -1,0 +1,50 @@
+-- packed
+(UNKNOWN_STATUS_OF_INSERT)
+1	2
+2	1
+3	1
+-- two attempts of one insert
+(INSERT_WAS_DEDUPLICATED)
+1	[100]
+-- the client repeats the insert after the ATTACH
+1	[100]
+2	[200]
+-- the client has repeated the insert before the ATTACH
+(INSERT_WAS_DEDUPLICATED)
+1	[100]
+2	[200]
+3	[300]
+-- its rows were dropped since
+1	[100]
+2	[200]
+3	[300]
+-- without deduplication
+1	[100,100]
+2	[200]
+3	[300]
+0
+-- full
+(UNKNOWN_STATUS_OF_INSERT)
+1	2
+2	1
+3	1
+-- two attempts of one insert
+(INSERT_WAS_DEDUPLICATED)
+1	[100]
+-- the client repeats the insert after the ATTACH
+1	[100]
+2	[200]
+-- the client has repeated the insert before the ATTACH
+(INSERT_WAS_DEDUPLICATED)
+1	[100]
+2	[200]
+3	[300]
+-- its rows were dropped since
+1	[100]
+2	[200]
+3	[300]
+-- without deduplication
+1	[100,100]
+2	[200]
+3	[300]
+0

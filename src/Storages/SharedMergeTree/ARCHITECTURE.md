@@ -1455,7 +1455,7 @@ Required: all except `partition` and `minmax` (both absent without a partition k
 | `recovered` | `SYSTEM RESTORE REPLICA`, always entry 0, only with the recovery feature | `metadata`, `columns`, `metadata version`, `first`: the name of the state with which the table begins (`RECOVERY.md`) |
 | `insert` | insert | one `add`, `token` |
 | `update` | lightweight update | `add`: 1 to 1,000 patch parts, several of them can belong to the same original partition |
-| `attach` | `ATTACH` | one `add`, and `remove` of the detached record if there was one |
+| `attach` | `ATTACH` | one `add`, and `remove` of the detached record if there was one. `token` only for an unconfirmed insert from before a recovery (`RECOVERY.md`) |
 | `merge` | merge, TTL merge, `OPTIMIZE` | `remove`, and one `add`, or none if no row is left |
 | `mutate` | mutation of one part | one `add`, one `remove` |
 | `drop` | `DROP` and `TRUNCATE`, `DROP DETACHED` | `remove`, `void` |

@@ -101,7 +101,15 @@ def test_keeper_is_lost_twice():
         node.query("SYSTEM ENABLE FAILPOINT smt_recovery_task_pause")
         node.query("SYSTEM WAIT FAILPOINT smt_recovery_task_pause PAUSE", timeout=60)
     node1.query("INSERT INTO t SELECT 1, number, 'h', 7 FROM numbers(10)")
-    node2.query("INSERT INTO t SELECT 4, number, 'i', 8 FROM numbers(10)")
+    unconfirmed = "INSERT INTO t (p, k, v, extra) SETTINGS insert_deduplication_token = 'unconfirmed' SELECT 4, number, 'i', 8 FROM numbers(10)"
+    node2.query(unconfirmed)
+    # This `ALTER` never returns, but the other server uses its column already.
+    alter = "ALTER TABLE t ADD COLUMN late UInt8 DEFAULT 1"
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    unfinished = pool.submit(node1.query_and_get_error, alter)
+    has_column = "SELECT count() FROM system.columns WHERE table = 't' AND name = 'late'"
+    assert node2.query_with_retry(has_column, check_callback=lambda result: result == "1\n", retry_count=120, sleep_time=0.5) == "1\n"
+    node2.query("INSERT INTO t SELECT 5, number, 'j', 9, 2 FROM numbers(10)")
 
     for attempt, lose in enumerate((lose_keeper, lose_nodes)):
         lose()
@@ -111,7 +119,7 @@ def test_keeper_is_lost_twice():
             assert node.query(ROWS) == expected
             # Also after the second loss, although nothing knows their epochs any more. The copies of the slower server are not among them.
             detached = "SELECT partition_id, reason, count() FROM system.detached_parts WHERE table = 't' GROUP BY ALL ORDER BY ALL"
-            assert node.query(detached) == "1\tunconfirmed\t1\n2\t\t1\n4\tunconfirmed\t1\n"
+            assert node.query(detached) == "1\tunconfirmed\t1\n2\t\t1\n4\tunconfirmed\t1\n5\tunconfirmed\t1\n"
 
         # The tokens are still known, and everything that changes the table works.
         node2.query(insert, settings={"insert_deduplication_token": "first"})
@@ -127,5 +135,20 @@ def test_keeper_is_lost_twice():
         node1.query("ALTER TABLE t DELETE WHERE k = 100", settings={"mutations_sync": 2})
         assert node1.query(ROWS) == expected
 
+    unfinished.result()
+    pool.shutdown()
     node2.query("ALTER TABLE t ATTACH PARTITION 2")
     assert node2.query("SELECT count() FROM t WHERE p = 2") == "10\n"
+
+    def attach(partition):
+        name = node1.query(f"SELECT name FROM system.detached_parts WHERE table = 't' AND partition_id = '{partition}'").strip()
+        return f"ALTER TABLE t ATTACH PART '{name}'"
+
+    node1.query(attach(4))
+    # The client repeats it only now.
+    node1.query(unconfirmed)
+    assert node1.query("SELECT count(), sum(extra) FROM t WHERE p = 4") == "10\t80\n"
+    assert "because an ALTER was lost" in node1.query_and_get_error(attach(5))
+    node1.query(alter)
+    node1.query(attach(5))
+    assert node1.query("SELECT count(), sum(late) FROM t WHERE p = 5") == "10\t20\n"

@@ -492,7 +492,8 @@ LOG_KEYS = {
     "recovered": {"metadata", "columns", "metadata version", "first"},
     "insert": {"add", "token"},
     "update": {"add"},
-    "attach": {"add", "remove"},
+    # With tokens for an insert from before a recovery that nobody knew to be confirmed.
+    "attach": {"add", "remove", "token"},
     "merge": {"add", "remove"},
     "mutate": {"add", "remove"},
     "drop": {"remove", "void"},

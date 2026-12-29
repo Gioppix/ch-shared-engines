@@ -607,7 +607,9 @@ TEST(SharedMergeTreeRecords, TokensDescribeTheOriginalInsert)
     };
     EXPECT_EQ(read("all_7_7_0", "i0").block, 7);
     EXPECT_EQ(read("all_7_7_1", "i1").block, 7);
-    for (const auto * uid : {"c1", "u1", "m1", "f1"})
+    /// An insert that a recovery has found, attached after it.
+    EXPECT_EQ(read("all_7_7_0", "c1").block, 7);
+    for (const auto * uid : {"u1", "m1", "f1"})
         EXPECT_THROW(read("all_7_7_0", uid), Exception);
     for (const auto * name : {"patch-x-all_7_7_0", "all_7_7_0_2", "all_7_8_1", "all_6_7_1", "all_8_8_0", "all_7_7_2"})
         EXPECT_THROW(read(name, "i1"), Exception);
@@ -1144,9 +1146,13 @@ TEST(SharedMergeTreeRecords, CloneKinds)
     expectInvalidRecord(entry);
     entry.added.front().part = clone;
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+    entry.tokens = {"all_1"};
+    expectInvalidRecord(entry);
     entry.type = "attach";
     entry.cross.reset();
     entry.id = clone.uid;
+    EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+    entry.tokens.clear();
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
 
     /// Only a recovery clones patch parts, and the log does not show that.

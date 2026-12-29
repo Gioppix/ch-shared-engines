@@ -536,8 +536,11 @@ private:
     /// Both return false if they have to begin again with a new block number.
     bool tryDropPartition(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool detach, PartitionStatement & statement);
-    /// Throws if the detached part has missed a mutation that changed the structure of all others.
+    /// Throws if the detached part has missed a mutation that changed the structure of all others, or if it is from before a recovery that
+    /// has lost the `ALTER` with the structure of the part.
     void checkHasMutationsOfAlters(const SharedMergeTree::PartRecord & detached) const;
+    /// The `ALTER` that was repeated after a recovery can be another one than the lost one.
+    static void checkHasColumnsOfPart(const DataPartPtr & part, const StorageInMemoryMetadata & metadata);
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
@@ -622,8 +625,8 @@ private:
     /// The detached parts that a statement names, in the order of their blocks. Throws if one is named that does not exist.
     using DetachedRecords = VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>>;
     DetachedRecords selectDetachedParts(const ASTPtr & partition, bool part, bool part_like, const ContextPtr & query_context) const;
-    /// Removes the unconfirmed ones from the parts to attach. Throws if they were named, or if there are no others.
-    void checkUnconfirmedParts(DetachedRecords & records, bool is_part) const;
+    /// Removes the unconfirmed ones from the parts to attach. Throws if there are no others.
+    void leaveOutUnconfirmedParts(DetachedRecords & records) const;
     DetachedPartsInfo getDetachedParts() const override;
     void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr query_context) override;
     PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;

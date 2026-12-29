@@ -1118,6 +1118,8 @@ class AuditTest(unittest.TestCase):
             self.audit(late_join=log)
         for invalid in (
             value.replace("-i0", "-m0"),
+            # Only in a table that was recovered.
+            value.replace("-i0", "-c0"),
             value.replace("-i0", f"-i{1 << 64}"),
             value.replace(EPOCH, "d" * 32),
             value.replace("block: 1", "block: 2"),

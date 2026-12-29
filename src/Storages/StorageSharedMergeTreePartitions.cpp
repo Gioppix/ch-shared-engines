@@ -4,6 +4,7 @@
 #include <Backups/IBackup.h>
 #include <Backups/IRestoreCoordination.h>
 #include <Backups/RestorerFromBackup.h>
+#include <Core/DeduplicateInsert.h>
 #include <Core/Settings.h>
 #include <DataTypes/IDataType.h>
 #include <Disks/SingleDiskVolume.h>
@@ -78,6 +79,7 @@ namespace ErrorCodes
     extern const int BAD_DATA_PART_NAME;
     extern const int CANNOT_RESTORE_TABLE;
     extern const int FAULT_INJECTED;
+    extern const int INSERT_WAS_DEDUPLICATED;
     extern const int LIMIT_EXCEEDED;
     extern const int METADATA_MISMATCH;
     extern const int NO_SUCH_DATA_PART;
@@ -430,6 +432,39 @@ public:
         return entry;
     }
 
+    /// For an insert from before a recovery that nobody knew to be confirmed: puts its tokens into the entry, so that a client that repeats
+    /// it later does not double its rows. Throws if the table has one of them already, unless the statement has turned deduplication off.
+    SharedMergeTreeKeeper::TokenView addTokens(const SharedMergeTreeSession::Joined & joined, const IMergeTreeDataPart & part, LogEntry & entry) const
+    {
+        String text;
+        readStringUntilEOF(text, *part.getDataPartStorage().readFile(SharedMergeTree::InsertTokens::file_name, getReadSettings(), std::nullopt));
+        const auto hashes = SharedMergeTree::parseRecord<SharedMergeTree::InsertTokens>(text).tokens;
+        if (hashes.empty())
+            return {};
+
+        auto view = joined.table->readTokens(*joined.keeper, joined.epoch, part.info.getPartitionId(), hashes, /*uid=*/ {});
+        if (!view.epoch_open)
+        {
+            storage.updater->handleClosedEpoch(joined);
+            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The replica has lost its epoch {}", joined.epoch.epoch);
+        }
+        size_t known = 0;
+        for (const auto & token : view.tokens)
+        {
+            /// A `Void` one is replaced: the rows of that insert were dropped, so they do not count, as for an insert.
+            if (token.state == SharedMergeTreeKeeper::TokenState::Duplicate)
+                ++known;
+            else
+                entry.tokens.push_back(token.hash);
+        }
+        if (known && isDeduplicationEnabledForInsert(/*is_async_insert=*/ false, settings))
+            throw Exception(ErrorCodes::INSERT_WAS_DEDUPLICATED,
+                "The table has rows of the detached part {} already, because it knows {} of its {} deduplication tokens. Probably the client "
+                "has repeated the insert. Drop the part, or attach it with SETTINGS deduplicate_insert = 'disable', which can double rows",
+                entry.removed.front().name, known, view.tokens.size());
+        return view;
+    }
+
     /// The uid of a part that is made of the objects of another one.
     SharedMergeTreePartAttemptPtr startClone(const JoinedPtr & joined) const
     {
@@ -443,7 +478,8 @@ public:
     std::optional<Refused> send(
         const SharedMergeTreeSession::Joined & joined, std::unique_ptr<SharedMergeTreeKeeper::Commit> & commit, const LogEntry & entry,
         const SharedMergeTreeKeeper::PartitionViews & views, NewParts && new_parts, bool is_last, bool keep_refused_parts = false,
-        Source * source = nullptr, std::optional<Int32> metadata_version = {}, std::optional<Int32> mutations_version = {})
+        Source * source = nullptr, std::optional<Int32> metadata_version = {}, std::optional<Int32> mutations_version = {},
+        const SharedMergeTreeKeeper::TokenView * tokens = nullptr)
     {
         const String source_id = source ? source->commit.entry.id : "";
         std::optional<size_t> mutations_index;
@@ -489,7 +525,7 @@ public:
                     attempt->setSent();
                 }
                 return commit->send(
-                    entry, storage.updater->pinFloor(), extra, /*tokens=*/ nullptr, &views, metadata_version,
+                    entry, storage.updater->pinFloor(), extra, tokens, &views, metadata_version,
                     source ? &source->commit : nullptr);
             }
             catch (...)
@@ -532,6 +568,7 @@ public:
             case Refused::Reason::MissingInput:
             case Refused::Reason::Mutations:
             case Refused::Reason::Partition:
+            case Refused::Reason::Token:
             case Refused::Reason::Fence:
                 /// In a session that is over, the next step would end in the same way.
                 if (refused.code == Coordination::Error::ZSESSIONEXPIRED)
@@ -936,12 +973,33 @@ void StorageSharedMergeTree::dropDetached(const ASTPtr & partition, bool part, b
 /// time. But a mutation never reaches a part with a later block number, and it can be forgotten already.
 void StorageSharedMergeTree::checkHasMutationsOfAlters(const PartRecord & detached) const
 {
+    const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+    if (const auto version = metadata_snapshot->getMetadataVersion(); detached.metadata_version > version)
+        throw Exception(ErrorCodes::METADATA_MISMATCH,
+            "The detached part {} was written with the metadata version {}, but the table has only the version {}, because an ALTER was lost "
+            "together with Keeper. Repeat this ALTER, then the part can be attached",
+            detached.name, detached.metadata_version, version);
     if (const auto altered = updater->getMutations()->getAltered(); detached.metadata_version < altered)
         throw Exception(ErrorCodes::METADATA_MISMATCH,
             "The detached part {} has the structure of the metadata version {}, but the ALTER with the version {} has changed all existing parts. "
             "It was not there, so it can only be attached to a table with the structure that it had. "
             "Other parts can get the present structure by OPTIMIZE TABLE ... PARTITION ... FINAL before they are detached",
             detached.name, detached.metadata_version, altered);
+}
+
+void StorageSharedMergeTree::checkHasColumnsOfPart(const DataPartPtr & part, const StorageInMemoryMetadata & metadata)
+{
+    for (const auto & column : part->getColumns())
+    {
+        const auto in_table = metadata.getColumns().tryGetPhysical(column.name);
+        if (in_table && in_table->type->getName() == column.type->getName())
+            continue;
+        throw Exception(ErrorCodes::METADATA_MISMATCH,
+            "The detached part has the column {} with the type {}, but the table {}. The part is from before the table was recovered, and it can "
+            "only be attached to a table that has all of its columns with the same types",
+            backQuote(column.name), column.type->getName(),
+            in_table ? "has the type " + in_table->type->getName() + " for it" : String("does not have it"));
+    }
 }
 
 bool StorageSharedMergeTree::tryAttachPart(
@@ -975,14 +1033,21 @@ bool StorageSharedMergeTree::tryAttachPart(
     entry.added.push_back({attempt->makeAttached(detached, new_name, std::move(manifest)), {}});
     /// A damaged part is refused here. In the table it would make queries fail.
     part = openPart(entry.added.front().part, /*small_files=*/ {});
+    SharedMergeTreeKeeper::TokenView tokens;
+    if (detached.unconfirmed)
+    {
+        checkHasColumnsOfPart(part, *metadata_snapshot);
+        tokens = statement.addTokens(*joined, *part, entry);
+    }
     FailPointInjection::pauseFailPoint(FailPoints::smt_attach_pause_before_commit);
-    /// Refused if another statement has taken the detached part, if a drop of the partition has taken the block number away, or after an `ALTER`.
+    /// Refused if another statement has taken the detached part, if a drop of the partition has taken the block number away, after an
+    /// `ALTER`, or if an insert has created one of the tokens.
     return !statement.send(*joined, attach, entry, /*views=*/ {}, std::move(new_parts), /*is_last=*/ true, /*keep_refused_parts=*/ false,
-        /*source=*/ nullptr, metadata_version);
+        /*source=*/ nullptr, metadata_version, /*mutations_version=*/ {}, &tokens);
 }
 
 /// Nobody knows whether the client has got an answer to such an insert, or has repeated it since. So a person has to decide about each one.
-void StorageSharedMergeTree::checkUnconfirmedParts(DetachedRecords & records, bool is_part) const
+void StorageSharedMergeTree::leaveOutUnconfirmedParts(DetachedRecords & records) const
 {
     Strings names;
     std::erase_if(records, [&](const auto & record)
@@ -994,10 +1059,6 @@ void StorageSharedMergeTree::checkUnconfirmedParts(DetachedRecords & records, bo
     });
     if (names.empty())
         return;
-    if (is_part)
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
-            "The detached part {} is an insert that nobody knows to be confirmed, from the time before the table was recovered. "
-            "To attach such a part is not supported yet", names.front());
     if (records.empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "All {} selected detached parts are inserts that nobody knows to be confirmed, from the time before the table was recovered. "
@@ -1019,7 +1080,8 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     {
         updater->waitForHead(joined, [&] { search.checkCancelled(); });
         records = selectDetachedParts(command.partition, command.part, /*part_like=*/ false, query_context);
-        checkUnconfirmedParts(records, command.part);
+        if (!command.part)
+            leaveOutUnconfirmedParts(records);
         /// Before the first one is attached.
         for (const auto & record : records)
             checkHasMutationsOfAlters(*record);

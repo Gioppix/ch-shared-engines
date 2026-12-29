@@ -740,8 +740,10 @@ class Audit:
         require(not self.k.was_rewritten(path), f"rewritten token {path}")
         # Only an insert in this incarnation can own a token, or one in an earlier incarnation of a recovered table.
         uid = fields["uid"]
-        epoch, counter = match(rf"({HEX})-i({NUMBER})", uid)
+        epoch, kind, counter = match(rf"({HEX})-([ic])({NUMBER})", uid)
         number(counter)
+        # Or an insert that a recovery has found, and that was attached after it.
+        require(kind == "i" or inc in self.predecessors, f"token of an attached part in {path}")
         require(epoch in self.epochs[inc] or inc in self.predecessors, f"unknown token epoch in {path}")
         name = fields["name"]
         info = part_name(name)
@@ -811,7 +813,7 @@ class Audit:
                 capacity.append(seq - previous - 1)
             previous, previous_id = seq, zxid
             for part in entry.additions:
-                if part.uid[33] == "i":
+                if part.uid[33] == "i" or entry.tokens:
                     inserts[part.uid] = part.name, seq
             for token in entry.tokens:
                 latest[token] = seq

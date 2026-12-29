@@ -2161,12 +2161,12 @@ void SharedMergeTreeKeeper::Commit::check(const LogEntry & entry, const Floor & 
     if (entry.epoch != joined.epoch || entry.type == "create" || entry.type == "recovered" || entry.type == "close epoch")
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong SharedMergeTree entry for {}", epoch_path);
     if (!entry.tokens.empty() && kind != Kind::Block)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Only an insert can have deduplication tokens, not {}", fence);
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Only an insert or an attach can have deduplication tokens, not {}", fence);
 
     if (kind == Kind::Block)
     {
         const bool is_attach = entry.type == "attach";
-        if ((entry.type != "insert" && !is_attach) || entry.added.size() != 1 || (is_attach && !entry.tokens.empty()))
+        if ((entry.type != "insert" && !is_attach) || entry.added.size() != 1 || (is_attach && !entry.tokens.empty() && !has_recovery))
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an insert or an attach for {}", fence);
         const auto & part = entry.added.front().part;
         /// With `optimize_on_insert`, `MergeTreeDataWriter` can merge the block
