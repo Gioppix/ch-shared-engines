@@ -2,7 +2,7 @@
 
 For the person who operates servers with `SharedMergeTree` tables. Each part says what you see, what it means, and what to do. The statements themselves are explained on the page for users, `docs/reference/engines/table-engines/mergetree-family/sharedmergetree.mdx`. The reasons are in `ARCHITECTURE.md`.
 
-**State on 2026-12-27.** The engine is not finished. The formats are not frozen, so an update of the server can make existing tables unreadable. A table cannot be restored yet if ClickHouse Keeper has lost its data. The parts of this text about recovery and backup follow when they work. Numbers without a source are defaults of settings. Measured ones say when and how.
+**State on 2026-12-27.** The engine is not finished. The formats are frozen, except for tables that were created with recovery (`shared_merge_tree_recovery_period_seconds` above 0, it is 0 by default): later versions refuse them. A table cannot be restored yet if ClickHouse Keeper has lost its data. The parts of this text about recovery and backup follow when they work. Numbers without a source are defaults of settings. Measured ones say when and how.
 
 ## Never do this
 
@@ -57,7 +57,7 @@ SELECT count() FROM system.replicas WHERE engine LIKE 'Shared%' AND (is_readonly
   With 1,000 tables it took about 2.5 minutes after a `kill -9` until all of them took inserts again (measured 2026-12-27 on a machine under high load).
 - **Several servers:** one after the other. Go on with the next one when the last one is ready.
 - **A server that is away for more than 10 minutes** (`shared_merge_tree_inactive_replica_cutoff_seconds`) does not hold up the others any more. When it comes back, it reads the whole list of parts again. Nothing is lost.
-- **Update:** read the release notes first. As long as the formats are not frozen, try it with a copy of the data and not with the only one.
+- **Update and downgrade:** servers with an older and a newer version can use the same tables, so update one after the other. **You can go back** as long as nobody has used a new feature of the engine that needs another format. The first use adds it to `T/format`, and it needs a setting. After that an older server refuses the table with `UNKNOWN_FORMAT_VERSION` and the name of the feature, and changes nothing. So update all servers and wait some days before you use such a feature. **The files of the parts are not covered by that.** All replicas share them, and for them the rules of ClickHouse for an update and a downgrade apply, as for `MergeTree`. A newer version can write them in a way that the older one cannot read, only because the default of a setting has changed, for example of `serialization_info_version` or `string_serialization_version`, and nothing warns you before. So look for such changes in the release notes before the update, and keep the old values in the section `replicated_merge_tree` of the server configuration, which counts for this engine, until you do not need the way back any more. **Tables that were created with recovery** have to be dropped before the update, with the version that has made them. `SELECT value FROM system.zookeeper WHERE path = '<path of the table>' AND name = 'format'` shows `feature: recovery draft` for them.
 
 ## Add, remove and replace a server
 
@@ -98,7 +98,7 @@ FROM system.replicas WHERE engine LIKE 'Shared%' ORDER BY absolute_delay DESC LI
 ```
 
 - **`last_queue_update_exception` is not empty:** the server cannot apply an entry, for example because it does not know a function in the structure of the table. Update it, or bring its configuration in line with the others. It goes on by itself, no entry is skipped.
-- **It is empty, and all tables are behind:** the server or Keeper is overloaded. Look at the threads of `BackgroundSchedulePool` and at the latency of Keeper.
+- **It is empty, and all tables are behind:** the server or Keeper is overloaded. Look at the threads of the pool that applies the logs (metrics `BackgroundSharedMergeTreeSchedulePoolTask` and `BackgroundSharedMergeTreeSchedulePoolSize`) and at the latency of Keeper.
 - A query that has to see all acknowledged rows can ask for it with `select_sequential_consistency = 1`.
 
 ## Keeper is away
@@ -119,6 +119,7 @@ This means: all nodes lost their disks, or Keeper was restored from an older sna
 2. **Stop all servers** with these tables. Do not drop anything, also not later.
 3. Keep everything as it is: the bucket, the disks of the servers, and what is left of Keeper.
 4. **There is no tool yet that restores the tables.** The objects are still there, but the list of the parts is not. Ask somebody who knows the engine before you go on.
+5. If you need a new, empty table in the meantime, give it another path. `CREATE TABLE` refuses the old path if the lost table was created with recovery. Without recovery, it accepts the path, and then the old table is hard to find.
 
 An older snapshot is no help on its own: it does not know the newest parts, and it names parts whose objects are deleted already.
 
@@ -227,5 +228,4 @@ After that:
 
 - Recovery after Keeper has lost data (R5 and R6 of the plan), with the order in which servers and Keeper are started again.
 - `BACKUP` and `RESTORE`.
-- Update and downgrade, after the formats are frozen.
 - Numbers for memory, disk and Keeper, from the runs of perf and verify.

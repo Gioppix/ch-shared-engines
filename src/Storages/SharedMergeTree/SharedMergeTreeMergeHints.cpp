@@ -42,10 +42,10 @@ bool SharedMergeTreeMergeHints::isPostponed(const String & part_name, UInt64 now
     return it != postponed_parts.end() && now < it->second;
 }
 
-bool SharedMergeTreeMergeHints::isPartitionPostponed(const String & partition_id, UInt64 now, bool for_mutations) const
+bool SharedMergeTreeMergeHints::isPartitionPostponed(const String & partition_id, UInt64 now, Work work) const
 {
     std::lock_guard lock(mutex);
-    const auto & partitions = postponed_partitions[for_mutations];
+    const auto & partitions = postponed_partitions[static_cast<size_t>(work)];
     const auto it = partitions.find(partition_id);
     return it != partitions.end() && now < it->second;
 }
@@ -97,10 +97,10 @@ void SharedMergeTreeMergeHints::onFailed(const Job & job, UInt64 now)
         postponed_parts[input] = now + pause;
 }
 
-void SharedMergeTreeMergeHints::onNothingSelected(const String & partition_id, UInt64 now, bool for_mutations)
+void SharedMergeTreeMergeHints::onNothingSelected(const String & partition_id, UInt64 now, Work work)
 {
     std::lock_guard lock(mutex);
-    postponed_partitions[for_mutations][partition_id] = now + nothing_selected_period_ms;
+    postponed_partitions[static_cast<size_t>(work)][partition_id] = now + nothing_selected_period_ms;
 }
 
 }
