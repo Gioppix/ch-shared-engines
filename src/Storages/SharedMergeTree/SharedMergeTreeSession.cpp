@@ -588,6 +588,7 @@ void SharedMergeTreeSession::createTable(
     marker.root = identity.root;
     marker.root_id = root_id;
     marker.shards = definition.shards;
+    marker.database_entry = definition.database_entry;
 
     auto registry = definition.location;
     registry.table_path = identity.table_path;
@@ -1835,6 +1836,35 @@ bool SharedMergeTreeSession::removeMember(
             case RemoveResult::Removed:
                 return true;
         }
+    }
+}
+
+bool SharedMergeTreeSession::isOnlyLocal(bool on_all_replicas) const
+{
+    using OpenState = SharedMergeTreeKeeper::OpenState;
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSession::isOnlyLocal");
+    if (!has_uuid)
+        return true;
+    const auto opened = open(*getKeeper());
+    switch (opened.state)
+    {
+        case OpenState::Missing:
+        case OpenState::Empty:
+        case OpenState::Foreign:
+        /// Another statement has dropped it.
+        case OpenState::Dropping:
+            return true;
+        /// Nobody has joined the table yet that a recovery makes, and `leave` changes nothing. But by the time when another server of a `Replicated`
+        /// database drops it too, the recovery can be finished.
+        /// Not covered, as for a missing table: a `SYSTEM RESTORE REPLICA` of the same table on this server that ends between this check and the
+        /// shutdown. Then this can be the only replica, and the table is dropped without a check of its size.
+        case OpenState::Recovery:
+            return !on_all_replicas;
+        case OpenState::Damaged:
+            return false;
+        /// The name can also belong to a copy of this server, but only an observation would tell.
+        case OpenState::Table:
+            return !on_all_replicas && (!opened.member || !belongsTo(*opened.member, identity));
     }
 }
 

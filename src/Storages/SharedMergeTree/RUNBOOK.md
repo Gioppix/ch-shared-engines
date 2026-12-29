@@ -73,6 +73,8 @@ SELECT count() FROM system.replicas WHERE engine LIKE 'Shared%' AND (is_readonly
 
 - **Add:** create the table on the new server with the same UUID, see "Create a table" on the page for users. No data is copied. Queries are slower until the cache is filled.
 - **Remove a server that still runs:** `DROP TABLE` on this server. **Not on the last replica:** that drops the table with its data. So look at `active_replicas` in `system.replicas` first, directly before each `DROP`: it has to be above 1. `total_replicas` is no help here, because the name of a dropped replica stays for 8 minutes (`database_atomic_delay_before_drop_table_sec`), so after the first of two servers it still shows 2. **Not in a `Replicated` database:** there, `DROP TABLE` drops the table on all servers. Stop the server instead, and treat it like one that is gone for good.
+- **`DROP TABLE` says that the size cannot be checked:** the replica has not read its parts since the server was started, and the error names the reason. Remove that first if you can. If the table has to go anyway, add `SETTINGS max_table_size_to_drop = 0`. If no other replica is left, this drops the data, too.
+- **`DROP TABLE` or `TRUNCATE` in a `Replicated` database with several shards ends with a timeout:** each shard checks its own data against `max_table_size_to_drop`. If another shard refuses, the client only sees the timeout, and the reason is in the log of the servers of that shard. After a while their database goes on without the statement. After `TRUNCATE`, the rows of that shard are still there: repeat it with `SETTINGS max_table_size_to_drop = 0`. After `DROP TABLE`, the table is in the database `<db>_broken_replicated_tables` on each server of that shard and keeps its storage until it is dropped there on each of them, with the same setting.
 - **A server that is gone for good:** on another server, first look, then remove it from all tables at once. Otherwise a `DROP TABLE` on the other servers never frees the storage:
 
 ```sql
@@ -112,6 +114,19 @@ FROM system.replicas WHERE engine LIKE 'Shared%' ORDER BY absolute_delay DESC LI
 - **`last_queue_update_exception` is not empty:** the server cannot apply an entry, for example because it does not know a function in the structure of the table. Update it, or bring its configuration in line with the others. It goes on by itself, no entry is skipped.
 - **It is empty, and all tables are behind:** the server or Keeper is overloaded. Look at the threads of the pool that applies the logs (metrics `BackgroundSharedMergeTreeSchedulePoolTask` and `BackgroundSharedMergeTreeSchedulePoolSize`) and at the latency of Keeper.
 - A query that has to see all acknowledged rows can ask for it with `select_sequential_consistency = 1`.
+
+## The queue of a `Replicated` database stands still
+
+```sql
+SELECT database, shard_name, replica_name, max_log_ptr - log_ptr AS entries FROM system.database_replicas WHERE max_log_ptr > log_ptr;
+```
+
+If this stays the same for some minutes, look in the log of that server for `The queue of the database stands still at the entry`. The message names the statement, the table and the error. All later statements of the database wait behind it on this server. The entry is not skipped, because no replica of the shard has executed it, and the shard would lose the change.
+
+- **`The ALTER has to wait for the ... mutation`:** wait for this mutation, or remove it with `KILL MUTATION` on a server of the shard.
+- **The table is readonly:** see "A table is readonly".
+- **The statement can never succeed there:** stop the server, run `SYSTEM DROP DATABASE REPLICA` on another one, **without `WITH TABLES`**, start the server, and run `SYSTEM RESTORE DATABASE REPLICA` there. The tables keep their data. The shard does not have the change then, so repeat an `ALTER` with `IF NOT EXISTS` or `IF EXISTS` on a server of a shard that has it. Until then an `ALTER` of this table on a server of the shard is refused.
+- **You have removed the mutation of a `MODIFY COLUMN` with `KILL MUTATION`, because its values cannot be converted:** the table has the new type, but its parts still have the old one, and every later mutation of these parts fails. Repeat the missed statements first, for example the `DROP COLUMN` of this column, and only then use the next `UPDATE` or `DELETE`.
 
 ## Keeper is away
 

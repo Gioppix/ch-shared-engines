@@ -91,6 +91,34 @@ An `ALTER` that rewrites parts waits until all earlier mutations of the table ar
 ALTER TABLE events RENAME COLUMN message TO text SETTINGS lock_acquire_timeout = 3600;
 ```
 
+### In a Replicated database {#changes-in-a-replicated-database}
+
+One replica of each shard executes an `ALTER` of the structure. If the database has several shards, the same holds for `UPDATE` and `DELETE`. With `alter_sync` or `mutations_sync`, the statement waits for the mutation in the shard of the server that got it, not for the mutations of the other shards. `KILL MUTATION` also reaches only one shard, so run it on one server of each shard.
+
+A statement takes effect in a shard when a replica of this shard executes it. If all of them are down, this happens later, and then the statement also changes or removes the rows that were inserted into this shard in the meantime, for example on a new replica. So do not insert before the statement has ended without an error. By default, it fails after `distributed_ddl_task_timeout` if a shard has not executed it.
+
+Each shard should have a table with a path of its own. The default path contains `{shard}`, which is the shard of the database. But if the configuration of a server has a macro with the name `shard`, that one is used. If two shards have the same table, a statement is executed only once in it, but a query over the cluster of the database reads each row twice.
+
+Every replica executes a change of settings or comments, so an `ALTER` that also changes the structure is refused with `QUERY_IS_PROHIBITED`. Use two statements:
+
+```sql
+ALTER TABLE events ADD COLUMN source String;
+ALTER TABLE events MODIFY SETTING old_parts_lifetime = 600;
+```
+
+A shard cannot always execute the statement at once, for example because an earlier mutation is not done there. Then its replicas try again until it works, and all later statements of the database wait on these servers. In `system.database_replicas`, `log_ptr` stays behind `max_log_ptr` then, and after some time the log of the server names the statement and the error: `The queue of the database stands still at the entry ...`. Remove the cause, for example with `KILL MUTATION`. If the statement can never succeed there, all entries of the queue can be skipped on such a server. Its tables keep their data:
+
+1. Stop the server.
+2. Run `SYSTEM DROP DATABASE REPLICA '<shard>|<replica>' FROM DATABASE <database>` on another server, without `WITH TABLES`.
+3. Start the server and run `SYSTEM RESTORE DATABASE REPLICA <database>` there.
+
+If no replica of a shard has executed a statement when it is skipped, the shard does not have the change. This can also happen without these steps, if all replicas of a shard were down for more than `logs_to_keep` statements (a setting of the database, 1000 by default). The log of the server has an error with each of these statements that is still known, and the numbers of those that are not. Until the structure is the same again, an `ALTER` of the table on a server of this shard is refused with `METADATA_MISMATCH`. On a server of a shard that has the change, repeat an `ALTER` so that it changes nothing in the shards that have it already:
+
+```sql
+ALTER TABLE events ADD COLUMN IF NOT EXISTS source String;
+ALTER TABLE events DROP COLUMN IF EXISTS message;
+```
+
 ### One change for each column {#one-change-for-each-column}
 
 One `ALTER` can change a column only once. It also cannot drop an index, a projection or statistics and add new ones with the same name. Use two statements:
