@@ -12,9 +12,9 @@ Keeper with three nodes survives the loss of one. This document is about losing 
 |---|---|
 | Inserts up to the recovery position | back, automatically |
 | Inserts acknowledged after it, normally those of about the last 30 s | the blobs are found and offered as detached parts. The operator decides |
-| `DROP`, `TRUNCATE`, `DETACH`, `ATTACH`, `RESTORE`, `REPLACE`, `ALTER`, mutations, `KILL MUTATION`, lightweight updates and deletes, `DROP TABLE` | an acknowledged statement is never undone |
+| `DROP`, `TRUNCATE`, `DETACH`, `ATTACH`, `RESTORE`, `REPLACE`, `ALTER`, mutations, `KILL MUTATION`, lightweight updates and deletes, `DROP TABLE`, `OPTIMIZE` | an acknowledged statement is never undone. A statement that has waited for its mutation or merge returns when the object storage has the result, too |
 | `MOVE PARTITION TO TABLE` | the same, and it happens in both tables or in neither |
-| Merges and mutations of single parts after the position | run again, their sources are still there. With a function that is not deterministic, a repeated mutation can give another result than queries saw before |
+| Merges and mutations of single parts after the position, if nobody has waited for them | run again, their sources are still there. With a function that is not deterministic, a repeated mutation can give another result than queries saw before |
 
 **What it costs**
 
@@ -22,7 +22,7 @@ Keeper with three nodes survives the loss of one. This document is about losing 
 |---|---|
 | Insert of a part with one object, the normal case of packed storage | none |
 | Insert of a part with several objects, for example with projections | 1 `PUT` for a manifest, unless the part has one anyway |
-| A statement of the third row | 1 `PUT` and 1 `GET` before it returns |
+| A statement of the third row | 1 `PUT` and 1 `GET` before it returns, and the same again if it has waited for a mutation (`mutations_sync`, `alter_sync`, `lightweight_deletes_sync`) |
 | A move between two tables | up to 2 deltas, 1 `op` object and 1 `GET` |
 | In the background | 1 `PUT` and 1 `GET` for each period with commits, a base now and then, and 1 `PUT` for each period and `<root>` (`alive`) |
 | Joining, and each new session of a process that writes deltas | 1 `LIST`, 1 `GET` for the newest delta or the head of the newest base |
@@ -464,7 +464,9 @@ An object of an earlier step that still exists after one of a later step is miss
 | R6 | Cleaning up after a recovery: the release, lost attempts, references of the recovered table | R5, M8, sweeps (M7), `DETACH` and `ATTACH` (M10) |
 | R7 | Turning recovery on and off for a table that exists, and `op` objects for moves | R4, features in `T/format` (M14), moves (M10) |
 
-Recovery is off by default (`shared_merge_tree_recovery_period_seconds` = 0). The last change of recovery, after R6, turns it on (30) and gives the feature in `T/format` its final name. Until R6 is merged, the objects of a dropped table with the feature `recovery` are not deleted by anybody.
+**Until these formats are complete, the feature is called `recovery draft` in `T/format` and in the epochs.** A server that knows only a part of them would take the rest for damage, for example the tokens in an `attach` entry of a recovered table (found by judge-opus). The draft promises nothing between two versions, also not between two states of `master`: a table with it has to be dropped with the version that has made it.
+
+**Recovery stays off by default** (`shared_merge_tree_recovery_period_seconds` = 0) until its formats are frozen, after R5 and all of R6. One change does everything together: it gives the feature the name `recovery` (`Format::recovery`), which no version before has ever named as supported, it no longer accepts the draft, and it sets the default to 30. Until R6 is merged, the objects of a dropped table with this feature are not deleted by anybody.
 
 ## Open questions
 

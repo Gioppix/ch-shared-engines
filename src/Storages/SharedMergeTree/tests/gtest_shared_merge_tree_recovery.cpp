@@ -28,6 +28,7 @@ namespace DB::ErrorCodes
     extern const int NETWORK_ERROR;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int UNKNOWN_FORMAT_VERSION;
 }
 
 namespace DB::SharedMergeTree
@@ -1060,6 +1061,42 @@ TEST(SharedMergeTreeRecoveryState, UnexpectedEntries)
 
     StateFold fold({}, window);
     EXPECT_THROW(fold.apply(1, Log().fence("empty")), Exception);
+}
+
+/// The formats have them already, but a server without the feature would take the rows of a patch part for ordinary ones.
+TEST(SharedMergeTreeRecoveryState, LightweightUpdatesAreNotSupported)
+{
+    auto check = [](auto action)
+    {
+        try
+        {
+            action();
+            ADD_FAILURE() << "Applied a lightweight update";
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), ErrorCodes::UNKNOWN_FORMAT_VERSION) << e.message();
+        }
+    };
+    const String name = "patch-" + epoch_a + "-all_1_1_0_5";
+    const auto patch = Log::makePart(name, epoch_a + "-u0");
+
+    Log log;
+    log.schema("create", 0);
+    auto state = log.fold().state;
+
+    log.fence("update").added.emplace_back(patch, std::nullopt);
+    /// An audit and the writer of the recovery can still read it.
+    EXPECT_EQ(parseRecord<LogEntry>(serializeRecord(log.entries.back())).added.size(), 1);
+    check([&] { log.fold(); });
+
+    log.entries.pop_back();
+    log.fence("drop").removed = {Log::removed(name, patch.uid)};
+    check([&] { log.fold(); });
+
+    state.parts.emplace_back(name, patch.uid, 0);
+    state.segments = 1;
+    check([&] { StateFold fold(state, window); });
 }
 
 TEST(SharedMergeTreeRecoveryState, Formats)
