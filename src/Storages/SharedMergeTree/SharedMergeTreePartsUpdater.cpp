@@ -207,10 +207,11 @@ void SharedMergeTreePartsUpdater::repairMetadataVersion(
     if (record->metadata_version <= table_version)
         return;
 
-    /// Only a mutation that had nothing to do in the part has made this mistake, and only as long as nothing has written the files of the part
-    /// again since it was copied. So the part does not have any `ALTER` whose mutation has a higher number than the last one of the part. It has
-    /// all others: it was copied with the structure of its time, and the numbers of their mutations are below its own. An `ALTER` is not
-    /// forgotten as long as such a part is there.
+    /// Only mutations have given such a version to a part: first one that had nothing to do in it, and later ones have kept it. A merge writes
+    /// the right one. So the number of the last mutation tells what the part has. It has each `ALTER` with a mutation up to this number, because
+    /// no command is ever skipped because of the version: it only decides how a part is read, and if a renamed column would be lost, the mutation
+    /// fails. And it has none with a higher number, because such an `ALTER` is not committed before all earlier mutations are done. An `ALTER` is
+    /// not forgotten as long as a part does not have its mutation, except by `KILL MUTATION`.
     Int32 version = table_version;
     const auto info = MergeTreePartInfo::fromPartName(record->name, storage.format_version);
     if (const auto in_partition = known_mutations.getByPartition().find(info.getPartitionId());
