@@ -1458,6 +1458,8 @@ VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInsert
     const DataLocation source{storage, getObjectPath(""), reservation.source, reservation.shards};
     const DataLocation target{storage, getObjectPath(""), reservation.incarnation, reservation.shards};
     takeSchemaOfLostTable(lost);
+    /// The same statement can look for them several times.
+    damaged = 0;
     const auto inserts = findUncertainInserts(source, lost, check_cancelled);
 
     /// Without those whose rows were dropped, because the state forgets them together with the rows.

@@ -268,7 +268,9 @@ void applyMetadataChangesToCreateQuery(const ASTPtr & query, const StorageInMemo
 
             if (metadata.primary_key.definition_ast)
                 storage_ast.set(storage_ast.primary_key, metadata.primary_key.definition_ast);
-            else if (storage_ast.primary_key != nullptr) /// It is ORDER BY again, because `SharedMergeTree` has recovered an older structure
+            else if (metadata.hasPrimaryKey() && storage_ast.primary_key != nullptr)
+                /// It is the same as ORDER BY again, because `SharedMergeTree` has recovered an older structure. Other engines, such as `Redis`,
+                /// have the clause but no primary key in their metadata.
                 storage_ast.reset(storage_ast.primary_key);
 
             /// A partition key cannot change in `MergeTree`, but in a data lake (`Iceberg`) its source column can be renamed.
