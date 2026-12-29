@@ -258,6 +258,7 @@ disable_failpoints
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '${table_path%/*}' AND name = 'reuse'"
 show_reports
 sql "DROP DATABASE $db SYNC"
+# The view has the row that was inserted after its `TRUNCATE`.
 for table in t view; do
     sql "SYSTEM SYNC REPLICA ${table}_replica"
     sql "SELECT count() FROM ${table}_replica"
