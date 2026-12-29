@@ -1230,7 +1230,7 @@ SharedMergeTreeSession::Look SharedMergeTreeSession::look(const Joined & current
     Strings paths{current.table->epochPath(current.epoch.epoch)};
     if (current.table->hasRecovery())
         paths.push_back(current.table->replacedPath());
-    const auto found = current.keeper->exists(paths);
+    auto found = current.keeper->exists(paths);
     if (found[0].error != Error::ZOK)
         return Look::Closed;
     const bool is_replaced = paths.size() > 1 && found[1].error == Error::ZOK;
