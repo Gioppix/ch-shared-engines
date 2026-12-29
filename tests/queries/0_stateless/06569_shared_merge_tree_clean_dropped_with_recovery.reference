@@ -22,12 +22,15 @@ unknown 0	0	after end start
 0	0	after end start
 1
 0	0	after end start
--- the drop was interrupted: the cleaner writes the rest of the log and the end, unless the table was recovered
+-- the drop was interrupted: the cleaner writes the rest of the log and the end, unless the table was recovered or this is another service
 1	1	first start table
 1	1	end first start table
+1	1	first start
 1	1	delta end first start table
-log	1
-log	1
+1	1	first start
+3
+1	1	delta end first start table
+0	0	after end start
 0	0	after end start
 0	0	after end start
 0

@@ -181,14 +181,18 @@ sql "SYSTEM DISABLE FAILPOINT smt_dropped_table_throw_after_marker"
 wait_until_gone
 show_objects
 
-echo "-- the drop was interrupted: the cleaner writes the rest of the log and the end, unless the table was recovered"
+echo "-- the drop was interrupted: the cleaner writes the rest of the log and the end, unless the table was recovered or this is another service"
 # The server that drops the tables stops before it writes anything to the object storage, and the cleaner stops after that.
 sql "SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_cleanup"
-for name in interrupted recovered; do
+for name in interrupted recovered other_service; do
     create "$name"
     incarnations[$name]=$incarnation
     sql "INSERT INTO $name VALUES (1)"
     [[ $name == recovered ]] && write_object end "format version: 1\ndecision: successor\nroot id: $other\nsuccessor: $other\n"
+    if [[ $name == other_service ]]; then
+        table_object=$(sql "SELECT x FROM s3('${url}recovery/$incarnation/table', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') FORMAT TSV")
+        delete_object table
+    fi
     show_objects
     sql "DROP TABLE $name SYNC" &
 done
@@ -197,11 +201,17 @@ wait_for_error "Injected failure before the nodes"
 show_objects
 incarnation=${incarnations[recovered]}
 wait_for_error "was recovered as $other"
-sql "SELECT name, numChildren > 0 FROM system.zookeeper WHERE path IN ('$path/interrupted', '$path/recovered') AND name = 'log'"
 write_object end "format version: 1\ndecision: dropped\nroot id: $root_id\n"
+incarnation=${incarnations[other_service]}
+wait_for_error "table is missing or describes another table"
+show_objects
+sql "SELECT count() FROM system.zookeeper WHERE path IN ('$path/interrupted', '$path/recovered', '$path/other_service') AND name = 'log' AND numChildren > 0"
+write_object table "$table_object"
+wait_for_error "Injected failure before the nodes"
+show_objects
 sql "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_cleanup"
 wait
-for name in interrupted recovered; do
+for name in interrupted recovered other_service; do
     incarnation=${incarnations[$name]}
     wait_until_gone
     show_objects
