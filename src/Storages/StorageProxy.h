@@ -37,6 +37,10 @@ public:
         getNested()->waitForDurability(timeout_ms, check_stopped);
     }
     bool needsReplicatedQuery(Int64 query_time_ms, bool is_new) const override { return getNested()->needsReplicatedQuery(query_time_ms, is_new); }
+    bool hasStructureOfReplicatedDefinition(const ASTPtr & create_query) const override
+    {
+        return getNested()->hasStructureOfReplicatedDefinition(create_query);
+    }
     bool supportsSampling() const override { return getNested()->supportsSampling(); }
     bool supportsFinal() const override { return getNested()->supportsFinal(); }
     bool supportsStreaming() const override { return getNested()->supportsStreaming(); }

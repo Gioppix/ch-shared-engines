@@ -106,7 +106,7 @@ A shard cannot always execute the statement at once, for example because an earl
 2. Run `SYSTEM DROP DATABASE REPLICA '<shard>|<replica>' FROM DATABASE <database>` on another server, without `WITH TABLES`.
 3. Start the server and run `SYSTEM RESTORE DATABASE REPLICA <database>` there.
 
-If no replica of a shard has executed a statement when it is skipped, the shard does not have the change. This can also happen without these steps, if all replicas of a shard were down for more than `logs_to_keep` statements (a setting of the database, 1000 by default). The log of the server has an error with each of these statements that is still known. Repeat an `ALTER` so that it changes nothing in the shards that have it already:
+If no replica of a shard has executed a statement when it is skipped, the shard does not have the change. This can also happen without these steps, if all replicas of a shard were down for more than `logs_to_keep` statements (a setting of the database, 1000 by default). The log of the server has an error with each of these statements that is still known, and one for each table whose structure differs from the definition in the database (`has another structure in the shard`). Repeat an `ALTER` so that it changes nothing in the shards that have it already:
 
 ```sql
 ALTER TABLE events ADD COLUMN IF NOT EXISTS source String;

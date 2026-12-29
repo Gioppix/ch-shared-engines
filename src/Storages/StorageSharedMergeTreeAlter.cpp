@@ -12,7 +12,9 @@
 #include <Interpreters/MutationsInterpreter.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/ASTAlterQuery.h>
+#include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTIdentifier.h>
+#include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTSetQuery.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -592,6 +594,25 @@ StorageSharedMergeTree::SchemaChange StorageSharedMergeTree::getMetadataWithSche
     const auto statistics_types = getNewImplicitStatisticsTypes(result.metadata, *getSettings()).first;
     addImplicitStatistics(result.metadata.columns, statistics_types);
     return result;
+}
+
+bool StorageSharedMergeTree::hasStructureOfReplicatedDefinition(const ASTPtr & create_query) const
+{
+    const auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::hasStructureOfReplicatedDefinition");
+    /// The session of the table can still be missing after a start.
+    const auto keeper = getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_info.zookeeper_name);
+    keeper->sync(zookeeper_info.path);
+    const auto responses = keeper->multi({
+        zkutil::makeGetRequest(zkutil::joinZooKeeperPath(zookeeper_info.path, "metadata")),
+        zkutil::makeGetRequest(zkutil::joinZooKeeperPath(zookeeper_info.path, "columns"))});
+    const auto & metadata_node = dynamic_cast<const Coordination::GetResponse &>(*responses.at(0));
+    const auto & columns_node = dynamic_cast<const Coordination::GetResponse &>(*responses.at(1));
+
+    const Schema schema{.metadata = metadata_node.data, .columns = columns_node.data, .version = metadata_node.stat.version};
+    auto metadata = getMetadataWithSchema(schema, getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true)).metadata;
+    const auto & create = create_query->as<const ASTCreateQuery &>();
+    metadata.comment = create.comment ? create.comment->as<ASTLiteral &>().value.safeGet<String>() : "";
+    return hasStructure(create_query, metadata);
 }
 
 void StorageSharedMergeTree::checkSchema(const Schema & schema) const

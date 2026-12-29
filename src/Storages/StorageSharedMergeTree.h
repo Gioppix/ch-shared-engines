@@ -157,6 +157,7 @@ public:
     /// Also waits until this replica has applied the entries of the statement, so that the next query of the database finds the new structure.
     void waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped) override;
     bool needsReplicatedQuery(Int64 query_time_ms, bool is_new) const override;
+    bool hasStructureOfReplicatedDefinition(const ASTPtr & create_query) const override;
 
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;

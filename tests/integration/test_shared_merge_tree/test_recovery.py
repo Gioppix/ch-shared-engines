@@ -230,6 +230,9 @@ def test_shard_cannot_execute_an_alter_yet():
     node2.query("SYSTEM RESTORE DATABASE REPLICA obstacle")
     sync_database(node2, "obstacle")
     assert node2.contains_in_log(f"This replica skips the entry {entry}, but no replica of the shard s2 has executed this query")
+    # Also if the entry is not in the log of the database any more.
+    differs = "has another structure in the shard s2 than in the definition of the database"
+    assert node2.count_in_log(differs) == "1\n"
     reports = f"SELECT name FROM system.zookeeper WHERE path = '{path}/log/{entry}/finished' ORDER BY name"
     assert node2.query(reports) == "s1|1\n"
     assert node2.query("SELECT * FROM obstacle.t") == "1\t1\n"
@@ -253,12 +256,14 @@ def test_shard_cannot_execute_an_alter_yet():
     sync_database(node2, "new_shard")
     assert node2.query("SELECT groupArray(name) FROM system.columns WHERE database = 'new_shard'") == "['k','v','c','d']\n"
     assert not node2.contains_in_log("no replica of the shard s3 has executed this query")
+    assert not node2.contains_in_log("has another structure in the shard s3")
     node2.query("DROP DATABASE new_shard SYNC")
 
     # A new server in the old shard finds the old table there.
     node2.query(f"CREATE DATABASE obstacle ENGINE = Replicated('{path}', 's2', 'successor')")
     sync_database(node2, "obstacle")
     assert node2.contains_in_log(f"This replica skips the entry {entry}, but no replica of the shard s2 has executed this query")
+    assert node2.count_in_log(differs) == "2\n"
     assert node2.query("SELECT * FROM obstacle.t") == "1\t1\t7\n"
     node1.query("ALTER TABLE obstacle.t ADD COLUMN IF NOT EXISTS d UInt64 DEFAULT 8")
     for node in (node1, node2):

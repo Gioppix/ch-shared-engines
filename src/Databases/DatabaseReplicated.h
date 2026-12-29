@@ -222,6 +222,10 @@ private:
     void checkTableEngine(const ASTCreateQuery & query, ASTStorage & storage, ContextPtr query_context) const;
 
 
+    /// Writes an error if the shard has another structure of the table than `definition`, which was read at the entry `max_log_ptr`.
+    void checkStructureAfterRecovery(
+        const ZooKeeperPtr & current_zookeeper, const String & table_name, const String & definition, UInt32 max_log_ptr) const;
+
     /// `expected_max_log_ptr_czxid` lets the caller pin the database identity it observed in the
     /// pre-read of `/max_log_ptr` (in `DatabaseReplicatedWorker`) so that a `DROP`+recreate at the
     /// same Keeper path between that read and the snapshot inside this call is rejected with
