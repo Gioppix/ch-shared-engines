@@ -45,6 +45,8 @@ struct Mutation
 
 /// All patch parts of one lightweight `UPDATE` are in one entry, so that it is visible at once and as a whole.
 constexpr size_t max_parts_of_update = 1000;
+/// Of the entry. The records of the parts are in the multi twice.
+constexpr size_t max_bytes_of_update = 4 << 20;
 
 struct LogEntry
 {

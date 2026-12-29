@@ -362,6 +362,8 @@ private:
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
+    /// The present one, for `SharedMergeTree::TableState::definition`.
+    String getDefinitionWithoutSecrets() const;
     /// One object for each table with recovery that has ever had this path in Keeper, and maybe for others.
     SharedMergeTreeRecoveryObjects getRecoveryIndex(const String & table_path) const;
     /// With 0, a replica could never have an entry that it has not applied yet.
@@ -614,8 +616,7 @@ private:
     bool persistsTTLMergeTimes(const MergeTreeSettings &) const override { return true; }
 
     const TableZnodeInfo zookeeper_info;
-    /// The definition with which the table was created or loaded. Later changes of the settings or of the name are not in it. Only for
-    /// `SharedMergeTree::TableState::definition`.
+    /// The definition with which the table was created or loaded, for `getDefinitionWithoutSecrets`.
     const String create_query_without_secrets;
     MergeTreeDataWriter writer;
     MergeTreeDataMergerMutator merger_mutator;

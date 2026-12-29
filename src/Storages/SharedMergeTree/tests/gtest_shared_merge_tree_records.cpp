@@ -583,7 +583,8 @@ TEST(SharedMergeTreeRecords, PartKindAfterRetirement)
     EXPECT_NO_THROW(read(patch, "u0"));
     EXPECT_NO_THROW(read(patch, "m0"));
     EXPECT_THROW(read(patch, "i0"), Exception);
-    EXPECT_THROW(read(patch, "c0"), Exception);
+    /// Of a recovered table.
+    EXPECT_NO_THROW(read(patch, "c0"));
     EXPECT_THROW(read(regular, "u0"), Exception);
     auto part = checkFixture<PartRecord>(packed_record);
     auto bytes = serializeRecord(part);
@@ -1098,6 +1099,21 @@ TEST(SharedMergeTreeRecords, CloneKinds)
     entry.cross.reset();
     entry.id = clone.uid;
     EXPECT_NO_THROW(parseRecord<LogEntry>(serializeRecord(entry)));
+
+    /// Only a recovery clones patch parts, and the log does not show that.
+    const String patch = "patch-x-all_2_2_0_5";
+    entry.added.front().part.name = patch;
+    expectInvalidRecord(entry);
+    entry.type = "replace";
+    expectInvalidRecord(entry);
+    entry.type = "move in";
+    entry.cross = CrossTableMove{entry.id, incarnation};
+    expectInvalidRecord(entry);
+    entry = checkFixture<LogEntry>(detach_record);
+    entry.removed.front().name = entry.detached.front().name = patch;
+    entry.removed.front().uid = String(epoch) + "-u0";
+    entry.detached.front().deps.front().uid = entry.removed.front().uid;
+    expectInvalidRecord(entry);
 }
 
 TEST(SharedMergeTreeRecords, OwnerInventoryAcrossLogEntry)

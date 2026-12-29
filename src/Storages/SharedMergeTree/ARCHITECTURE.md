@@ -386,7 +386,7 @@ Tokens grow with the number of inserts and not with the data, so they have to be
 - **The age** is the difference between the `ctime` of the token and that of the newest one. Both come from the leader of Keeper, so no clock of a ClickHouse server is used. After a change of the leader the window can move by the difference of two clocks, as in `ReplicatedMergeTree`. The last tokens of an idle table stay, and it needs no rounds.
 - **The removal** is a multi that checks the marker and each token by its `czxid`. A remove by the bare path could hit the new token with which a retry has replaced a void one, and the next retry would insert the rows a second time. The version does not help, because it is 0 in both nodes. If a check fails, these tokens are read again.
 - **The cost.** A token is created in the same multi as its log entry, so both have the same `czxid` and `ctime`. A replica that applies the log knows all new tokens from it, without a request. Only for the ones from before, it lists `deduplication_hashes` once and reads their stats in multi-reads. What it remembers can be out of date, which is harmless because of the check.
-- **One replica at a time** does this, under the lease `T/cleaner` (section 10), at most once in each `cleanup_delay_period`, and only if tokens were created since the last round.
+- **One replica at a time** does this, under the lease `T/cleaner` (section 10), in the rounds of the cleaner (section 10), and only if tokens were created since the last round.
 
 ### `DROP PARTITION`
 
@@ -1036,6 +1036,20 @@ A `retired` node is checked again later. There can be 100,000 of them for months
 
 **Cost of positions.** A replica writes its position node, at most once in each period with jitter, if entries wait for cleaning and its answer changed, **if a discard is pending**, or once at the end of a join. For each kind, the replica remembers the highest counter it discarded, until a position write or log entry with a mark **above** that counter is confirmed. While it is pending, each progress of the mark is a reason to write. One write is not always enough: if attempt 1 is discarded while attempt 0 is still open, the mark stays at 0 and passes 1 only after 0 is resolved. Without this, a late `PUT` of attempt 1 on an idle table would never become final. An idle table without a pending discard causes no writes.
 
+### When a round is worth it
+
+A round needs more than ten requests: `sync`, lists, reads, the lease and its return, `T/last_cleaning`. With 1,000 tables, one round for each table in every `cleanup_delay_period` was the largest load on Keeper, although most of them only found that a replica still needs the parts. So a replica first finds out whether a round could do something:
+
+1. **Without any request.** It remembers number, `ctime` and kind of each log entry that it has applied. A round is worth it if at least 100 entries can go, or if one of them could have gone for 10 x `cleanup_delay_period` (5 minutes by default). An entry that has removed parts can go when it is old enough, any other as soon as it is not the newest one. One that is older than the epoch and that no round could read yet counts as one that can go, also if it is the newest one.
+2. **With one multi-read**, if the entries would be worth it: the lists `T/epochs` and `T/log`, the stat of `T/retired`, `T/recovery`, `T/cleaning`, and `position` and `active` of each epoch of the last look. Now only the entries count that all have passed and nobody uses. A round also runs if there is another set of epochs, another `pzxid` of `T/retired`, a uid in `T/cleaning`, or an epoch without `active` that nobody observes yet.
+3. **If the look was in vain**, the time until the next one doubles, up to 10 x `cleanup_delay_period`. The same holds after a round that has removed nothing, for example because another replica has the lease. It is short again after a round that has removed something, and while more than 1,000 entries wait. If a load begins while the next look is far away, the replica knows it from the entries that it applies: with more than 1,000 of them, or a new epoch, the look is brought forward to one period from now, once for each scheduled look. Otherwise the log could grow for 5 minutes. The cutoff of a lost epoch ends with a round, however long the time is.
+
+**This only decides not to look closer.** The multi-read has no `sync`, and nothing that it shows allows a deletion: the round reads all of it again, in the order of the proof above. If the look fails, the round runs. So a mistake here can only delay the cleaning.
+
+**A replica becomes quiet only after a complete round.** A round that had an error, got no lease or ended early is repeated. After any other round that has left something, there is a complete one after 120 x `cleanup_delay_period` (1 hour) in any case, also if the replica knows of nothing that waits. A round also follows `SYSTEM START CLEANUP`, a new epoch, a sweep that is due, and an entry that closes an epoch, because the lost replica can have released the last reference to a part without deleting it. `SharedMergeTreeMaxTimeSinceCleaning` goes on counting while an entry waits for longer than 10 periods, and not while entries are only too young.
+
+*Target:* with 1,000 idle tables at most 10 requests a second for each server, and with 1,000 tables that get 100 inserts a second in all at most 100 for cleaner and positions together.
+
 ### Stopping and undoing a deletion
 
 A deleted object is the one thing here that nobody can repair. So these nets are required before production (section 17). None of them proves anything: only the conditions above allow a delete, and the nets hold it back or delay it.
@@ -1164,6 +1178,7 @@ Counts from the design, for one partition and a packed part. To be verified by c
 | Index and marks of a new part, in the background | 1 `GET` for each replica, together with the open if that needs one | 0 |
 | Merge | reads of the sources, 1 `PUT` | 1 assignment, 1 commit, and about 2 requests more for each other replica that wanted the same merge (section 9). Measured in all: 6 for each merge with 2 replicas, 14 to 20 with 12 |
 | Position of a replica | 0 | at most 1 write for each period, only if entries wait for cleaning or a discard is pending |
+| Look of the cleaner that finds nothing to do | 0 | 0, or 1 multi-read while entries wait for another replica (section 10) |
 | Cleaning cycle | bulk deletes | 1 write, and 1 multi for each group of entries |
 | Sweep, once a day | 1 `LIST` for each 1,000 objects | a few reads |
 | Remove a merged source | 1 key in a bulk delete | shares 1 multi for each log entry |
@@ -1197,7 +1212,7 @@ Joining a table with 100,000 parts: about 40 MB from Keeper and 100,000 `GET` re
 | `is_leader`, `can_become_leader` | the replica has joined; always 1 |
 | `is_readonly`, `readonly_start_time`, `zookeeper_exception` | not joined, since when, and why |
 | `log_pointer`, `log_max_index` | position + 1; head of the log |
-| `absolute_delay` | age of the oldest entry that is not applied, 0 at the head. Without a session, the time since the last answer of Keeper |
+| `absolute_delay` | age of the oldest entry that is not applied, 0 at the head. If nobody has read it yet, the time since the watch on it has fired, so it also grows if the updater gets no thread. Without a session, the time since the last answer of Keeper |
 | `queue_size` | live parts that are not opened yet |
 | `last_queue_update`, `last_queue_update_exception` | when the last entry was applied; why the position does not move, for example a schema that this server cannot read |
 | `replica_path`, `columns_version` | `T/members/<replica>`; the version of `metadata` |

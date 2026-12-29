@@ -26,6 +26,8 @@ columns="p UInt8, k UInt64, v String, skp_idx_v UInt64,
 
 function show()
 {
+    # `system.parts` has the part of another replica only when it is open. A query that reads the data waits for that.
+    sql "SELECT * FROM $1 FORMAT Null"
     sql "SELECT '$1', name, rows, part_type, part_storage_type, secondary_indices_compressed_bytes > 0 AS indexes,
             (SELECT count() FROM system.projection_parts AS pp WHERE pp.database = parts.database AND pp.table = parts.table
                 AND pp.parent_name = parts.name AND pp.active) AS projections
