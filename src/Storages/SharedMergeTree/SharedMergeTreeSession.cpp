@@ -85,8 +85,11 @@ using Coordination::Error;
 namespace
 {
 
-/// How often the task looks at the session. A closed epoch and the end of the session wake it up at once.
-constexpr size_t check_period_ms = 60'000;
+/// How often the task looks at the session, in case a watch was lost. A closed epoch, the end of the session and `T/replaced` wake it up at
+/// once. With many tables, most of the requests of an idle server come from this.
+constexpr size_t check_period_ms = 300'000;
+/// How often it looks whether another process still uses the epoch of this replica.
+constexpr size_t check_owner_period_ms = 60'000;
 constexpr size_t min_retry_ms = 100;
 /// How often a statement that waits for the task looks whether it was cancelled.
 constexpr size_t check_cancelled_period_ms = 100;
@@ -833,6 +836,9 @@ std::optional<UInt64> SharedMergeTreeSession::join(
     /// The node lives as long as the epoch. A new session does not find the watch, but it always joins again.
     if (!keeper->existsWatch(table->epochPath(epoch), nullptr, task->getWatchCallback()))
         throw Coordination::Exception::fromPath(Error::ZNONODE, table->epochPath(epoch));
+    /// Here and not in the task, because `CREATE` joins without it.
+    if (can_write && watchReplaced(*result))
+        task->schedule();
 
     /// The position exists from now on, so a replica of an idle table does not hold back the cleaning of the log.
     Position position;
@@ -977,6 +983,8 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::reconnec
     const auto epoch_path = current->table->epochPath(current->epoch.epoch);
     if (!keeper->existsWatch(epoch_path, nullptr, task->getWatchCallback()))
         throw Coordination::Exception::fromPath(Error::ZNONODE, epoch_path);
+    /// If it is there already, the check below finds it.
+    watchReplaced(*current);
 
     /// Before the updater goes on: it asks Keeper about the commits whose outcome is unknown, and deletes the objects of those that
     /// Keeper does not have. If Keeper has lost entries, the state in the object storage can contain such a commit.
@@ -1183,7 +1191,7 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
             if (epoch == found_epoch)
             {
                 keeper->existsWatch(opened.table->activePath(epoch), nullptr, task->getWatchCallback());
-                obstacle.retry_ms = check_period_ms;
+                obstacle.retry_ms = check_owner_period_ms;
             }
             return obstacle;
         }
@@ -1221,12 +1229,26 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::findReco
         .reason = std::move(problem->reason), .retry_ms = max_retry_ms, .can_read = true, .ends_by_itself = problem->ends_by_itself};
 }
 
-bool SharedMergeTreeSession::isRecoveryGood(const Joined & current)
+bool SharedMergeTreeSession::watchReplaced(const Joined & current)
 {
-    if (!current.table->hasRecovery())
-        return true;
-    return !callbacks.has_recovery_problem()
-        && !current.keeper->existsWatch(current.table->replacedPath(), nullptr, task->getWatchCallback());
+    return current.table->hasRecovery()
+        && current.keeper->existsWatch(current.table->replacedPath(), nullptr, task->getWatchCallback());
+}
+
+SharedMergeTreeSession::Look SharedMergeTreeSession::look(const Joined & current) const
+{
+    Strings paths{current.table->epochPath(current.epoch.epoch)};
+    if (current.table->hasRecovery())
+        paths.push_back(current.table->replacedPath());
+    auto found = current.keeper->exists(paths);
+    /// Only an absent node proves something. After any other error the epoch can still be open.
+    for (size_t i = 0; i < paths.size(); ++i)
+        if (found[i].error != Error::ZOK && found[i].error != Error::ZNONODE)
+            throw Coordination::Exception::fromPath(found[i].error, paths[i]);
+    if (found[0].error == Error::ZNONODE)
+        return Look::Closed;
+    const bool is_replaced = paths.size() > 1 && found[1].error == Error::ZOK;
+    return is_replaced || (current.table->hasRecovery() && callbacks.has_recovery_problem()) ? Look::HasRecoveryProblem : Look::Good;
 }
 
 void SharedMergeTreeSession::holdFoundEpoch(const zkutil::ZooKeeperPtr & keeper, const OpenResult & opened)
@@ -1377,9 +1399,8 @@ void SharedMergeTreeSession::run()
     try
     {
         auto current = tryGetJoined();
-        const bool is_joined
-            = current && !current->keeper->expired() && current->keeper->exists(current->table->epochPath(current->epoch.epoch));
-        if (is_joined && isRecoveryGood(*current))
+        const auto found = current && !current->keeper->expired() ? look(*current) : Look::Closed;
+        if (found == Look::Good)
         {
             failures = 0;
             answerRestore(request, {});
@@ -1396,7 +1417,7 @@ void SharedMergeTreeSession::run()
             setReadonly("The session in Keeper has expired", /*can_read=*/ true, /*ends_by_itself=*/ true);
             since_last_sign.emplace();
         }
-        else if (is_joined)
+        else if (found == Look::HasRecoveryProblem)
         {
             setReadonly("The recovery of the table has to be checked", /*can_read=*/ true, /*ends_by_itself=*/ true);
             since_last_sign.emplace();
