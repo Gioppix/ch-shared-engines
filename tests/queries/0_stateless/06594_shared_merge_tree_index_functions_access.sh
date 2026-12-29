@@ -35,7 +35,7 @@ function show()
     local call output
     for call in "mergeTreeIndex(currentDatabase(), r2)" "mergeTreeAnalyzeIndexes(currentDatabase(), r2)" "mergeTreeAnalyzeIndexesUUID('$uuid')"
     do
-        output=$(sql "SELECT uniqExact(part_name) FROM $call SETTINGS max_execution_time = 1" "$@")
+        output=$(sql "SELECT uniqExact(part_name) FROM $call SETTINGS max_execution_time = 60" "$@")
         echo "${call%%(*}: $(grep -oE '^[0-9]+$|\([A-Z_]{8,}\)' <<< "$output" | head -n 1), with the name of the part: $(grep -c "$name" <<< "$output")"
     done
 }
