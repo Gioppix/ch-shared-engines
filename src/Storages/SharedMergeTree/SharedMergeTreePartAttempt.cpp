@@ -441,7 +441,7 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(
 {
     auto record = describePart(part);
     record.uid = id_string;
-    /// A copy has the file of its source, and that can be older than what the record of the source says.
+    /// If a mutation has only calculated a TTL, the part has the version of its source, although all parts have to get the one of an `ALTER`.
     record.metadata_version = std::max({record.metadata_version, source ? source->metadata_version : 0, min_metadata_version});
     part.setMetadataVersion(record.metadata_version);
     const bool is_packed = record.storage == "packed";

@@ -139,6 +139,9 @@ public:
         /// The epoch goes on in a new session, so the parts are still the right ones. Returns why this is not possible, if Keeper
         /// does not have everything that it has confirmed before.
         std::function<std::optional<String>(const JoinedPtr &)> resume;
+        /// After `activate` or `resume`, as soon as `tryGetJoined` returns the new session. For tasks that have found none and sleep until
+        /// there is one. If they were started any earlier, they could find none again, and nobody would start them after that.
+        std::function<void()> wake;
         /// See the setting `shared_merge_tree_max_log_entries`.
         std::function<UInt64()> get_max_log_entries;
         /// Before a join with a new epoch. Returns which entries of the log are missing although this process knows them.

@@ -3283,6 +3283,7 @@ struct MutationContext
     bool commit_records_removal = false;
     bool changes_storage_type{};
     ExecuteTTLType execute_ttl_type{ExecuteTTLType::NONE};
+    bool is_clone = false;
     bool recalculate_ttl_only = false;
     /// The mutation removes `_block_number` and `_block_offset` from the source part, see `hasClearOfBlockColumns`.
     bool clears_block_columns = false;
@@ -5741,6 +5742,7 @@ bool MutateTask::prepare()
         }
 
         ProfileEvents::increment(ProfileEvents::MutationUntouchedParts);
+        ctx->is_clone = true;
         setResultPart(std::move(part));
         return false;
     }
@@ -6195,6 +6197,11 @@ bool MutateTask::prepare()
 MergeTreeData::MutableDataPartPtr MutateTask::getUnfinishedPart() const
 {
     return ctx->new_data_part;
+}
+
+bool MutateTask::isClone() const
+{
+    return ctx->is_clone;
 }
 
 bool MutateTask::keepsTTLBounds() const

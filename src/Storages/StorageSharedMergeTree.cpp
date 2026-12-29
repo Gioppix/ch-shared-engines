@@ -265,6 +265,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
             .resume = [this](const auto & joined) { return updater->resume(joined); },
+            .wake = [this] { mutations_task->schedule(); },
             .get_max_log_entries = [this] { return getMaxLogEntries(); },
             .find_lost_entries = [this](auto & keeper, const auto & table) { return updater->findLostEntries(keeper, table); },
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
@@ -917,10 +918,10 @@ void StorageSharedMergeTree::reportBrokenPart(DataPartPtr data_part) const
 
 time_t StorageSharedMergeTree::getAbsoluteDelay() const
 {
-    /// A readonly replica does not learn about new parts.
-    time_t since = session->getReadonlyStartTime();
-    if (!since)
-        since = updater->getOldestUnappliedTime() / 1000;
+    /// A readonly replica does not learn about new parts. It can have been behind before that already.
+    time_t since = updater->getOldestUnappliedTime() / 1000;
+    if (const time_t readonly_since = session->getReadonlyStartTime(); readonly_since && (!since || readonly_since < since))
+        since = readonly_since;
     return since ? std::max<time_t>(0, time(nullptr) - since) : 0;
 }
 
