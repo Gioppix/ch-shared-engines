@@ -162,98 +162,90 @@ VectorWithMemoryTracking<UncertainInsert> findUncertainInserts(
     return result;
 }
 
-std::optional<CopiedInsert> copyUncertainInsert(
-    const DataLocation & lost, const UncertainInsert & insert, const DataLocation & recovered, const String & uid, const LoggerPtr & log)
+std::optional<Manifest> readUncertainInsert(const DataLocation & lost, const UncertainInsert & insert, const LoggerPtr & log)
 {
     /// Every insert waits for its last object, so nobody has got an answer to one that has not finished.
-    auto leave_out_unfinished = [&](const String & reason) -> std::optional<CopiedInsert>
+    auto leave_out_unfinished = [&](const String & reason) -> std::optional<Manifest>
     {
         LOG_INFO(log, "Leaving out the insert {}, which has not finished: {}", insert.uid, reason);
         return {};
     };
-    auto leave_out_damaged = [&](const String & reason) -> std::optional<CopiedInsert>
+    auto leave_out_damaged = [&](const String & reason) -> std::optional<Manifest>
     {
         LOG_WARNING(log, "Leaving out the insert {}, although it has finished: {}", insert.uid, reason);
         return {};
     };
 
     const auto last = insert.sizes.rbegin()->first;
-    CopiedInsert result;
-    auto & manifest = result.manifest;
-    try
+    const StoredObject last_object(lost.getPath(insert.uid, last), "", insert.sizes.at(last));
+    Manifest manifest;
+    if (last == 0)
     {
-        const StoredObject last_object(lost.getPath(insert.uid, last), "", insert.sizes.at(last));
-        if (last == 0)
-        {
-            if (const auto problem = findProblemOfArchive(*lost.storage, last_object); !problem.empty())
-                return leave_out_unfinished(problem);
-            manifest.blobs.push_back(
-                {last_object.remote_path.substr(lost.key_prefix.size()), last_object.bytes_size, DataPartStorageOnDiskPacked::DATA_FILE_NAME});
-        }
-        else
-        {
-            if (readBeginning(*lost.storage, last_object, beginning_of_record.size()) != beginning_of_record)
-                return leave_out_unfinished(fmt::format("its {} objects have no manifest", insert.sizes.size()));
+        if (const auto problem = findProblemOfArchive(*lost.storage, last_object); !problem.empty())
+            return leave_out_unfinished(problem);
+        manifest.blobs.push_back(
+            {last_object.remote_path.substr(lost.key_prefix.size()), last_object.bytes_size, DataPartStorageOnDiskPacked::DATA_FILE_NAME});
+    }
+    else
+    {
+        if (readBeginning(*lost.storage, last_object, beginning_of_record.size()) != beginning_of_record)
+            return leave_out_unfinished(fmt::format("its {} objects have no manifest", insert.sizes.size()));
 
-            const auto text = readBeginning(*lost.storage, last_object, last_object.bytes_size);
-            try
-            {
-                manifest = parseRecord<Manifest>(text);
-            }
-            catch (const Exception & e)
-            {
-                if (!isDamagedRecord(e))
-                    throw;
-                return leave_out_damaged(fmt::format("its manifest {} is damaged: {}", last_object.remote_path, e.message()));
-            }
-        }
-
-        UnorderedMapWithMemoryTracking<String, UInt64> numbers;
-        for (UInt64 number = 0; number <= last; ++number)
+        const auto text = readBeginning(*lost.storage, last_object, last_object.bytes_size);
+        try
         {
-            const auto path = lost.getPath(insert.uid, number);
-            if (!insert.sizes.contains(number))
-                return leave_out_damaged(fmt::format("the object {} is missing, so either it was lost or somebody was deleting the insert", path));
-            numbers.emplace(path.substr(lost.key_prefix.size()), number);
+            manifest = parseRecord<Manifest>(text);
         }
-        for (auto & blob : manifest.blobs)
+        catch (const Exception & e)
         {
-            const auto it = numbers.find(blob.key);
-            if (it == numbers.end() || blob.size != insert.sizes.at(it->second))
-                return leave_out_damaged(fmt::format("the object {} is not the one with {} bytes that the manifest names",
-                    lost.key_prefix + blob.key, blob.size));
-            blob.key = recovered.getPath(uid, it->second).substr(recovered.key_prefix.size());
-        }
-        manifest.uid = uid;
-
-        for (const auto & [number, size] : insert.sizes)
-        {
-            /// The manifest names the objects, so the copy needs another one.
-            if (last != 0 && number == last)
-                continue;
-            /// Also an object that is no file any more, because a file was written twice: the numbers of a part have no gap.
-            recovered.storage->copyObject(
-                StoredObject(lost.getPath(insert.uid, number), "", size), StoredObject(recovered.getPath(uid, number), "", size),
-                getReadSettings(), getWriteSettings());
-            ++result.own_blobs;
-            result.own_bytes += size;
+            if (!isDamagedRecord(e))
+                throw;
+            return leave_out_damaged(fmt::format("its manifest {} is damaged: {}", last_object.remote_path, e.message()));
         }
     }
-    catch (...)
+
+    UnorderedMapWithMemoryTracking<String, UInt64> sizes;
+    for (UInt64 number = 0; number <= last; ++number)
     {
-        /// A server of the lost table can have sent the requests to delete a failed insert before it stopped.
-        const bool is_being_deleted = std::ranges::any_of(insert.sizes, [&](const auto & object)
-        {
-            return !lost.storage->tryGetObjectMetadata(lost.getPath(insert.uid, object.first), /*with_tags=*/ false);
-        });
-        if (!is_being_deleted)
-            throw;
-        return leave_out_unfinished("its objects are being deleted");
+        const auto path = lost.getPath(insert.uid, number);
+        const auto size = insert.sizes.find(number);
+        if (size == insert.sizes.end())
+            return leave_out_damaged(fmt::format("the object {} is missing, so either it was lost or somebody was deleting the insert", path));
+        sizes.emplace(path.substr(lost.key_prefix.size()), size->second);
+    }
+    for (const auto & blob : manifest.blobs)
+        if (const auto it = sizes.find(blob.key); it == sizes.end() || blob.size != it->second)
+            return leave_out_damaged(fmt::format("the object {} is not the one with {} bytes that the manifest names",
+                lost.key_prefix + blob.key, blob.size));
+    return manifest;
+}
+
+CopiedInsert copyUncertainInsert(
+    const DataLocation & lost, const UncertainInsert & insert, Manifest && manifest, const DataLocation & recovered, const String & uid)
+{
+    CopiedInsert result;
+    result.manifest = std::move(manifest);
+    const auto last = insert.sizes.rbegin()->first;
+    for (const auto & [number, size] : insert.sizes)
+    {
+        /// The manifest names the objects, so the copy needs another one.
+        if (last != 0 && number == last)
+            continue;
+        /// Also an object that is no file any more, because a file was written twice: the numbers of a part have no gap.
+        const auto from = lost.getPath(insert.uid, number);
+        const auto to = recovered.getPath(uid, number);
+        recovered.storage->copyObject(StoredObject(from, "", size), StoredObject(to, "", size), getReadSettings(), getWriteSettings());
+        for (auto & blob : result.manifest.blobs)
+            if (lost.key_prefix + blob.key == from)
+                blob.key = to.substr(recovered.key_prefix.size());
+        ++result.own_blobs;
+        result.own_bytes += size;
     }
 
     if (last != 0)
     {
-        result.manifest_text = serializeRecord(manifest);
+        result.manifest.uid = uid;
+        result.manifest_text = serializeRecord(result.manifest);
         const auto size = result.manifest_text.size();
         auto out = recovered.storage->writeObject(
             StoredObject(recovered.getPath(uid, last), "", size), WriteMode::Rewrite, /*attributes=*/ {}, size, getWriteSettings());
@@ -263,6 +255,14 @@ std::optional<CopiedInsert> copyUncertainInsert(
         result.own_bytes += size;
     }
     return result;
+}
+
+bool isBeingDeleted(const DataLocation & lost, const UncertainInsert & insert)
+{
+    return std::ranges::any_of(insert.sizes, [&](const auto & object)
+    {
+        return !lost.storage->tryGetObjectMetadata(lost.getPath(insert.uid, object.first), /*with_tags=*/ false);
+    });
 }
 
 }
