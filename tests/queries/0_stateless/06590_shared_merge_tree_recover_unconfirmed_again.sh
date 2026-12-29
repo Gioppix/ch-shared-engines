@@ -36,6 +36,7 @@ for kind in packed full; do
     sql "INSERT INTO $kind VALUES (2)"
     recover
     sql "INSERT INTO $kind VALUES (1)"
+    sql "INSERT INTO $kind VALUES (9)"
     # It returns when the object storage has everything before it.
     sql "ALTER TABLE $kind DROP PARTITION 9"
     recover

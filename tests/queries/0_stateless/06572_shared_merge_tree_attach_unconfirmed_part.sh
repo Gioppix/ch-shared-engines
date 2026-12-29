@@ -65,6 +65,7 @@ for kind in packed full; do
     sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_before_op"
     insert lost known "4, 400" | grep -oE "\([A-Z_]{4,}\)" | tail -n 1
     insert lost known "4, 400"
+    insert lost other "9, 900"
     # It returns when the object storage has everything before it.
     sql "ALTER TABLE lost_$kind DROP PARTITION 9"
     sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_before_op"
