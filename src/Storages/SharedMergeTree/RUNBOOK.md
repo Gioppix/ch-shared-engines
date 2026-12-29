@@ -119,6 +119,7 @@ This means: all nodes lost their disks, or Keeper was restored from an older sna
 2. **Stop all servers** with these tables. Do not drop anything, also not later.
 3. Keep everything as it is: the bucket, the disks of the servers, and what is left of Keeper.
 4. **There is no tool yet that restores the tables.** The objects are still there, but the list of the parts is not. Ask somebody who knows the engine before you go on.
+5. If you need a new, empty table in the meantime, give it another path. `CREATE TABLE` refuses the old path if the lost table was created with recovery. Without recovery, it accepts the path, and then the old table is hard to find.
 
 An older snapshot is no help on its own: it does not know the newest parts, and it names parts whose objects are deleted already.
 
