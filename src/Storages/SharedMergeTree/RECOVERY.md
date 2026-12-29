@@ -248,7 +248,7 @@ The blobs of the old incarnation are not deleted at first, because the engine ne
 
 It refuses while another table that is not yet recovered refers to their blobs.
 
-**`start-1` must never become optional.** Until R6, a dropped table is cleaned only if `recovery/<incarnation>/` has no object but `table` (section 7 of the architecture, `DROP TABLE`, step 4). So `start-1` is written before anybody can join a table with this feature, and it is never deleted. Without it, the data of a table that was recovered under another Keeper could be deleted by the old one.
+**`start-1` must never become optional.** A dropped table whose `recovery/<incarnation>/` has no object but `table` counts as one without recovery, and is cleaned without a look at `end` (section 7 of the architecture, `DROP TABLE`, step 4). So `start-1` is written before anybody can join a table with this feature, and it is never deleted. Without it, the data of a table that was recovered under another Keeper could be deleted by the old one.
 
 **Who may delete.** Before a worker deletes a blob or releases a reference, it looks, after its last read from Keeper, whether it still has the right. It needs only permanent objects for that, so the right cannot get lost when something is cleaned up:
 
@@ -429,7 +429,7 @@ A removal that is not cleaned yet has no key: after a recovery the old incarnati
 | Step | Deleted | What an audit can still compare afterwards |
 |---|---|---|
 | 1 | the entry in the index | everything else |
-| 2 | bases, deltas, segments | the node with `table` and the permanent objects |
+| 2 | bases, deltas, segments, first states, and a `scratch-...` that was left behind. The directory is listed again until none is left | the node with `table` and the permanent objects |
 | 3 | `table`. A real incarnation has an `end` by now, a lost attempt has none | the node with the permanent objects |
 | 4 | the node | the permanent objects |
 
@@ -448,12 +448,13 @@ An object of an earlier step that still exists after one of a later step is miss
 | R3 | Tables that are **created** with recovery on: `T/recovery`, the feature, `start-1`, `T/replaced` in each commit, `insert_tokens.txt` and the manifest. `MOVE` between two such tables is refused | R1, R2 |
 | R4 | In three parts, each of which can be used alone. The writer of deltas, the comparison with Keeper, statements that wait, `T/replaced`, the look of the cleaner before it deletes ("Who may delete"). Then bases and segments, without which the number of deltas grows. Then the last delta and `end` in `DROP TABLE`, and the entry in the index by path | R3, section 10 |
 | R5 | `SYSTEM RESTORE REPLICA`, uncertain inserts, the check in `CREATE`, `system.shared_merge_tree_recoverable`, a drill in the tests that wipes Keeper. **Before the statement exists:** the writer of `alive`, and the limit of four minutes for the last look of a replica. The code has only the ten periods so far (`periods_between_looks`), so with a period of one hour a replica would commit for ten hours | R4 |
-| R6 | Cleaning up after a recovery: the release, lost attempts, references of the recovered table | R5, M8, sweeps (M7), `DETACH` and `ATTACH` (M10) |
+| R6a | Cleaning up a table that was dropped and never recovered: `end` says `dropped`, and there is no `predecessors` and no `attempt-...`. Everything else stays | R4, dropped tables (M7) |
+| R6b | Cleaning up after a recovery: the release, lost attempts, references of the recovered table, `foreign`. The way back after a `DROP TABLE` by mistake, within `shared_merge_tree_dropped_tables_lifetime` | R5, M8, sweeps (M7), `DETACH` and `ATTACH` (M10) |
 | R7 | Turning recovery on and off for a table that exists, and `op` objects for moves | R4, features in `T/format` (M14), moves (M10) |
 
 **Until these formats are complete, the feature is called `recovery draft` in `T/format` and in the epochs.** A server that knows only a part of them would take the rest for damage, for example the tokens in an `attach` entry of a recovered table (found by judge-opus). The draft promises nothing between two versions, also not between two states of `master`: a table with it has to be dropped with the version that has made it.
 
-**Recovery stays off by default** (`shared_merge_tree_recovery_period_seconds` = 0) until its formats are frozen, after R5 and all of R6. One change does everything together: it gives the feature the name `recovery` (`Format::recovery`), which no version before has ever named as supported, it no longer accepts the draft, and it sets the default to 30. Until R6 is merged, the objects of a dropped table with this feature are not deleted by anybody.
+**Recovery stays off by default** (`shared_merge_tree_recovery_period_seconds` = 0) until its formats are frozen, after R5 and all of R6. One change does everything together: it gives the feature the name `recovery` (`Format::recovery`), which no version before has ever named as supported, it no longer accepts the draft, and it sets the default to 30. Until R6b is merged, the objects of a table that was recovered, or that somebody has tried to recover, are not deleted by anybody.
 
 ## Open questions
 
