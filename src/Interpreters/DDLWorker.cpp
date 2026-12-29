@@ -633,6 +633,18 @@ bool DDLWorker::tryExecuteQuery(DDLTaskBase & task, const ZooKeeperPtr & zookeep
             rejectPartitionValuesWithoutInitiatorUser(*task.query);
         }
 
+        const auto metadata_transaction = query_context->getZooKeeperMetadataTransaction();
+        if (metadata_transaction)
+            metadata_transaction->setReporter([this, &task, &transaction = *metadata_transaction, &zookeeper]
+            {
+                reportBeforeEnd(task, transaction, zookeeper);
+            });
+        /// The context can live longer than the task.
+        SCOPE_EXIT({
+            if (metadata_transaction)
+                metadata_transaction->setReporter({});
+        });
+
         chassert(!query_context->getCurrentTransaction());
         if (query_context->getSettingsRef()[Setting::implicit_transaction])
         {
@@ -818,7 +830,7 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
             LOG_DEBUG(log, "Executing query: {}", task.query_for_logging);
 
             StoragePtr storage;
-            auto table_id = StorageID::createEmpty();
+            auto & table_id = task.table_id;
             if (auto * query_with_table = dynamic_cast<ASTQueryWithTableAndOutput *>(task.query.get()); query_with_table)
             {
                 if (query_with_table->table)
@@ -859,7 +871,7 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
             /// If this replica has committed the task together with its report, nothing is left. Otherwise the engine has deferred the report,
             /// or another replica has executed the task.
             if (task.execution_status.code == 0 && !task.ops.empty() && dynamic_cast<DatabaseReplicatedTask *>(&task))
-                waitForDurability(task, table_id);
+                waitForDurability(task);
         }
         catch (const Coordination::Exception &)
         {
@@ -887,6 +899,7 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
 
             if (status_written_by_table_or_db || is_replicated_database_task || retriable)
             {
+                last_execution_error_code = task.execution_status.code;
                 throw Exception(ErrorCodes::UNFINISHED, "Unexpected error: {}", task.execution_status.message);
             }
 
@@ -926,7 +939,18 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
     subsequent_errors_count = 0;
 }
 
-void DDLWorker::waitForDurability(DDLTaskBase & task, const StorageID & table_id)
+void DDLWorker::reportBeforeEnd(DDLTaskBase & task, ZooKeeperMetadataTransaction & transaction, const ZooKeeperPtr & zookeeper)
+{
+    for (auto & op : transaction.takeDeferredReport())
+        task.ops.push_back(std::move(op));
+    if (task.ops.empty())
+        return;
+    waitForDurability(task);
+    zookeeper->multi(task.ops);
+    task.ops.clear();
+}
+
+void DDLWorker::waitForDurability(DDLTaskBase & task)
 {
     /// The default of `distributed_ddl_task_timeout`: after that, the client has given up.
     UInt64 max_wait_ms = 180'000;
@@ -945,7 +969,7 @@ void DDLWorker::waitForDurability(DDLTaskBase & task, const StorageID & table_id
         {
             check_stopped();
             const UInt64 elapsed_ms = std::min(timeout_ms, watch.elapsedMilliseconds());
-            DatabaseCatalog::instance().getTable(table_id, context)->waitForDurability(timeout_ms - elapsed_ms, check_stopped);
+            DatabaseCatalog::instance().getTable(task.table_id, context)->waitForDurability(timeout_ms - elapsed_ms, check_stopped);
             return;
         }
         catch (Exception & e)
@@ -956,7 +980,7 @@ void DDLWorker::waitForDurability(DDLTaskBase & task, const StorageID & table_id
             if (task.is_initial_query || stop_flag)
                 throw;
             tryLogCurrentException(log, fmt::format("The entry {} is not reported as finished{}, because the change of the table {} is not safe yet",
-                task.entry_name, is_too_late ? "" : " so far", table_id.getNameForLogs()));
+                task.entry_name, is_too_late ? "" : " so far", task.table_id.getNameForLogs()));
             if (is_too_late)
             {
                 task.is_reported = false;
@@ -1093,6 +1117,7 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
     bool extra_attempt_for_replicated_database = false;
     bool max_tries_exceeded = false;
     const bool is_replicated_database_task = dynamic_cast<DatabaseReplicatedTask *>(&task) != nullptr;
+    const auto report = task.ops;
 
     /// Defensive programming. One hour is more than enough to execute almost all DDL queries.
     /// If it will be very long query like ALTER DELETE for a huge table it's still will be executed,
@@ -1127,6 +1152,25 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
                 break;
             }
 
+            /// The initial query is newer than all definitions.
+            const auto database_entry = task.is_initial_query ? std::nullopt : task.getDatabaseEntry(zookeeper);
+            const auto state = database_entry ? storage->getReplicatedQueryState(*database_entry) : ReplicatedQueryState::NotTracked;
+            if (state == ReplicatedQueryState::Unknown)
+                throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                    "The table {} has no session with Keeper, so it is not known whether it contains the query already",
+                    storage->getStorageID().getNameForLogs());
+            if (state == ReplicatedQueryState::Contained)
+            {
+                LOG_INFO(log, "Task {} is not executed, because the table {} contains it already. The table was created from a newer definition, or "
+                              "another shard with the same table was faster", task.entry_name, storage->getStorageID().getNameForLogs());
+                task.execution_status = ExecutionStatus(0);
+                task.ops.push_back(create_shard_flag);
+                if (auto op = task.getOpToUpdateLogPointer())
+                    task.ops.push_back(op);
+                executed_by_us = true;
+                break;
+            }
+
             /// Checking and incrementing counter exclusively.
             size_t counter = parse<int>(zookeeper->get(tries_to_execute_path));
             if (counter > MAX_TRIES_TO_EXECUTE)
@@ -1157,6 +1201,11 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
             if (extra_attempt_for_replicated_database)
                 break;
         }
+
+        /// In a `Replicated` database, the failed attempt has taken the report away with its transaction. Whoever ends the task now has to send
+        /// it, or the client would wait in vain. If the attempt was committed together with the report, nothing is missing.
+        if (task.ops.empty() && !zookeeper->exists(task.getFinishedNodePath()))
+            task.ops = report;
 
         /// Waiting for someone who will execute query and change is_executed_path node
         if (event->tryWait(std::uniform_int_distribution<int>(0, 1000)(rng)))

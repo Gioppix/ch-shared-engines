@@ -2,6 +2,7 @@
 
 #include <Common/StringUtils.h>
 #include <Common/VectorWithMemoryTracking.h>
+#include <Databases/ReplicatedDatabaseEntry.h>
 #include <base/types.h>
 
 #include <algorithm>
@@ -62,6 +63,10 @@ struct TableMarker
     String root;
     String root_id;
     UInt64 shards = 0;
+    /// Only if the table was created in a `Replicated` database: the definition contains all entries of its log up to this one. It is the entry
+    /// of the `CREATE`, or the last one before a new replica has read all definitions. A replica that comes to older entries later must not
+    /// execute them in this table. An older server accepts the key, but does not look at it.
+    std::optional<ReplicatedDatabaseEntry> database_entry;
     Extensions extensions;
 };
 

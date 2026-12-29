@@ -53,6 +53,8 @@ namespace FailPoints
     extern const char smt_commit_write_zk_fail_before_op[];
     extern const char smt_commit_write_zk_fail_after_op[];
     extern const char smt_commit_merge_mutate_zk_fail_before_op[];
+    extern const char smt_commit_alter_zk_fail_after_op[];
+    extern const char smt_commit_alter_zk_fail_before_op[];
     extern const char smt_commit_merge_mutate_zk_fail_after_op[];
     extern const char smt_commit_partition_zk_fail_before_op[];
     extern const char smt_commit_mutation_zk_fail_after_op[];
@@ -2111,7 +2113,8 @@ void SharedMergeTreeKeeper::allocatePatches(Update & update, Strings partitions)
     update.new_partitions = std::move(partitions);
 }
 
-SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(const LogEntry & entry, Floor floor_, Int32 metadata_version)
+SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(
+    const LogEntry & entry, Floor floor_, Int32 metadata_version, const Requests & other_requests)
 {
     if (!entry.mutation || entry.mutation->id != mutation_id)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected an entry with the mutation {} for {}", mutation_id, fence);
@@ -2134,11 +2137,13 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(const 
     const size_t partitions_index = extra.size();
     if (is_alter)
         extra.emplace_back(partitions_check);
+    const size_t others_index = extra.size();
+    extra.insert(extra.end(), other_requests.begin(), other_requests.end());
 
     /// The `set` checks the version already, and after it the version is another one.
     auto result = Commit::send(entry, std::move(floor_), extra, /*tokens=*/ nullptr, /*partitions=*/ nullptr,
         is_alter ? std::nullopt : std::optional(metadata_version));
-    if (auto * refused = std::get_if<Refused>(&result); refused && refused->extra_index)
+    if (auto * refused = std::get_if<Refused>(&result); refused && refused->extra_index && *refused->extra_index < others_index)
     {
         if (*refused->extra_index == 0 || *refused->extra_index == partitions_index)
             refused->reason = Refused::Reason::Mutations;
@@ -2532,6 +2537,8 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
             fiu_do_on(FailPoints::smt_commit_merge_mutate_zk_fail_before_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
         else if (kind == Kind::Drop || kind == Kind::Replace)
             fiu_do_on(FailPoints::smt_commit_partition_zk_fail_before_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
+        else if (kind == Kind::Mutation || entry.type == "alter")
+            fiu_do_on(FailPoints::smt_commit_alter_zk_fail_before_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
 
         auto code = tryWrite(*session, ops, responses, client.get());
 
@@ -2541,8 +2548,11 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
             fiu_do_on(FailPoints::smt_commit_merge_mutate_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
         else if (kind == Kind::Drop || kind == Kind::Replace)
             fiu_do_on(FailPoints::smt_commit_partition_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
-        else if (kind == Kind::Mutation)
+        else if (kind == Kind::Mutation || entry.type == "alter")
+        {
             fiu_do_on(FailPoints::smt_commit_mutation_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
+            fiu_do_on(FailPoints::smt_commit_alter_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
+        }
 
         if (code != Error::ZOK)
         {

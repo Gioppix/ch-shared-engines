@@ -1,12 +1,15 @@
 #pragma once
 
 #include <Core/Types.h>
+#include <Databases/ReplicatedDatabaseEntry.h>
 #include <Interpreters/Cluster.h>
+#include <Parsers/StorageID.h>
 #include <Common/OpenTelemetryTracingContext.h>
 #include <Common/SettingsChanges.h>
 #include <Common/ZooKeeper/Types.h>
 #include <Common/ZooKeeper/ZooKeeperPathUtils.h>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -132,6 +135,8 @@ struct DDLTaskBase
     Coordination::Requests ops;
     ExecutionStatus execution_status;
     bool was_executed = false;
+    /// The one that the query names, if any.
+    StorageID table_id = StorageID::createEmpty();
 
     /// Only for `DatabaseReplicated`, see `DDLWorker::waitForDurability`. This host has executed the query already, only the report is missing.
     bool is_committed_by_this_host = false;
@@ -159,6 +164,8 @@ struct DDLTaskBase
     virtual Coordination::RequestPtr getOpToUpdateLogPointer() { return nullptr; }
 
     virtual void createSyncedNodeIfNeed(const ZooKeeperPtr & /*zookeeper*/) {}
+    /// Only for `DatabaseReplicated`.
+    virtual std::optional<ReplicatedDatabaseEntry> getDatabaseEntry(const ZooKeeperPtr & /*zookeeper*/) const { return {}; }
 
     String getActiveNodePath() const { return zkutil::joinZooKeeperPath(entry_path, "active", host_id_str); }
     String getFinishedNodePath() const { return zkutil::joinZooKeeperPath(entry_path, "finished", host_id_str); }
@@ -205,6 +212,7 @@ struct DatabaseReplicatedTask : public DDLTaskBase
     ContextMutablePtr makeQueryContext(ContextPtr from_context, const ZooKeeperPtr & zookeeper) override;
     Coordination::RequestPtr getOpToUpdateLogPointer() override;
     void createSyncedNodeIfNeed(const ZooKeeperPtr & zookeeper) override;
+    std::optional<ReplicatedDatabaseEntry> getDatabaseEntry(const ZooKeeperPtr & zookeeper) const override;
 
     /// The node that `SYSTEM STOP REPLICATED DDL QUERIES` creates in the replica path of every `Replicated` database
     /// to fence the initial DDL entries of this server that are already queued. It is located in the replica path,
@@ -237,10 +245,14 @@ class ZooKeeperMetadataTransaction
     bool is_initial_query;
     String task_path;
     String active_node_path;
+    String executed_table_path;
+    std::optional<ReplicatedDatabaseEntry> entry_of_definition;
     Coordination::Requests ops;
     /// The operations at these paths report the query to others, see `moveOpsBeforeReportTo`.
     Strings report_paths;
     bool is_report_deferred = false;
+
+    std::function<void()> reporter;
 
     using FinalizerCallback = std::function<void()>;
     FinalizerCallback finalizer;
@@ -271,8 +283,20 @@ public:
 
     String getTaskZooKeeperPath() const { return task_path; }
 
+    /// The definition of a table that is created with this transaction contains all entries of the log up to this one: the entry of the query, or a
+    /// later one if a replica recovers and has read the newest definitions.
+    ReplicatedDatabaseEntry getEntryOfDefinition() const;
+    void setEntryOfDefinition(ReplicatedDatabaseEntry entry) { entry_of_definition = std::move(entry); }
+
     /// As long as this ephemeral node exists, no other replica executes the task. Empty if there is no task.
     String getActiveNodePath() const { return active_node_path; }
+
+    /// Each shard executes the query. For an engine whose table can be the same in several shards, this adds a node for the table to the task, which
+    /// is created together with the change. If another shard is faster, the commit fails. A second call for the same table does nothing.
+    void markAsExecutedInTable(const String & table);
+    static String getExecutedTablePath(const String & task_path, const String & table) { return zkutil::joinZooKeeperPath(task_path, "executed_tables", table); }
+    /// Empty before `markAsExecutedInTable`.
+    const String & getExecutedTablePath() const { return executed_table_path; }
 
     ZooKeeperPtr getZooKeeper() const { return current_zookeeper; }
 
@@ -317,6 +341,12 @@ public:
 
     /// Empty if the report was sent together with everything else.
     Coordination::Requests takeDeferredReport();
+
+    /// For an engine that has called `moveOpsBeforeReportTo` and committed, but still has to wait for something else, like an `ALTER` for its
+    /// mutation. It reports the query now, as `DDLWorker` would do after the end of the query. Otherwise all entries of the database behind it
+    /// would wait too. Does nothing if there is no deferred report.
+    void reportBeforeEnd();
+    void setReporter(std::function<void()> reporter_) { reporter = std::move(reporter_); }
 
     void commit();
 

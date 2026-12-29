@@ -181,14 +181,25 @@ std::pair<SharedMergeTreePartsUpdater::HeldParts, StorageMetadataPtr> StorageSha
 
 bool StorageSharedMergeTree::hasStructure(const ASTPtr & create_query, const StorageInMemoryMetadata & metadata_snapshot) const
 {
-    const auto original = create_query->clone();
     const auto expected = create_query->clone();
     applyMetadataChangesToCreateQuery(expected, metadata_snapshot, getContext(), /*validate_new_create_query=*/ false);
-    /// Each replica has its own settings, and no part depends on them.
-    for (const auto & query : {original, expected})
-        if (auto * definition = query->as<ASTCreateQuery &>().storage; definition && definition->settings)
-            definition->reset(definition->settings);
-    return BackupUtils::compareRestoredTableDef(*expected, *original, getContext()->getGlobalContext());
+    return haveSameStructure(expected, create_query);
+}
+
+bool StorageSharedMergeTree::haveSameStructure(const ASTPtr & left, const ASTPtr & right) const
+{
+    const auto left_copy = left->clone();
+    const auto right_copy = right->clone();
+    for (const auto & query : {left_copy, right_copy})
+    {
+        auto & create = query->as<ASTCreateQuery &>();
+        create.attach = false;
+        /// Each replica has its own settings and its own comment of the table, and no part depends on them.
+        create.reset(create.comment);
+        if (create.storage && create.storage->settings)
+            create.storage->reset(create.storage->settings);
+    }
+    return BackupUtils::compareRestoredTableDef(*left_copy, *right_copy, getContext()->getGlobalContext());
 }
 
 void StorageSharedMergeTree::checkDefinitionInBackup(
