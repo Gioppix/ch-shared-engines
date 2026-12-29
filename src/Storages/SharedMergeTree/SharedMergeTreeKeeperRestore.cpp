@@ -206,10 +206,18 @@ SharedMergeTreeKeeper::BuildResult SharedMergeTreeKeeper::buildRecoveredTree(
         return {};
     };
 
+    /// Without the reservation, these nodes belong to a table that is in use, or to nobody. So everything is read together with it, and it
+    /// is the first path. False if it has gone.
+    auto is_reserved = [&](const auto & read)
+    {
+        checkRead(read, recoveringPath());
+        return read.error == Error::ZOK && read.stat.czxid == reservation.czxid;
+    };
+
     for (size_t start = 0; start < tree.nodes.size();)
     {
         check();
-        Strings paths;
+        Strings paths{recoveringPath()};
         size_t end = start;
         size_t bytes = 0;
         while (end < tree.nodes.size() && paths.size() < zkutil::MULTI_BATCH_SIZE && bytes < max_bytes_in_multi)
@@ -226,9 +234,11 @@ SharedMergeTreeKeeper::BuildResult SharedMergeTreeKeeper::buildRecoveredTree(
 
         /// One request, so a node and its references are from the same moment.
         auto reads = keeper.tryGet(paths);
+        if (!is_reserved(reads[0]))
+            return BuildResult::NoReservation;
         Requests ops{checkIdentity(recoveringPath(), reservation.czxid)};
         SetWithMemoryTracking<std::string_view> owners;
-        size_t next = 0;
+        size_t next = 1;
         for (size_t i = start; i < end; ++i)
         {
             const auto & node = tree.nodes[i];
@@ -279,16 +289,22 @@ SharedMergeTreeKeeper::BuildResult SharedMergeTreeKeeper::buildRecoveredTree(
     while (true)
     {
         check();
-        Coordination::Stat stat;
-        checkContent(metadataPath(), keeper.get(metadataPath(), &stat), tree.nodes.front().data);
-        if (stat.version == tree.metadata_version)
+        const Strings paths{recoveringPath(), metadataPath()};
+        auto reads = keeper.tryGet(paths);
+        if (!is_reserved(reads[0]))
+            return BuildResult::NoReservation;
+        if (reads[1].error != Error::ZOK)
+            throw Coordination::Exception::fromPath(reads[1].error, paths[1]);
+        checkContent(metadataPath(), reads[1].data, tree.nodes.front().data);
+        const auto current = reads[1].stat.version;
+        if (current == tree.metadata_version)
             break;
-        if (stat.version > tree.metadata_version)
+        if (current > tree.metadata_version)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The node {} has the version {}, which is above {}",
-                metadataPath(), stat.version, tree.metadata_version);
+                metadataPath(), current, tree.metadata_version);
         Requests ops{checkIdentity(recoveringPath(), reservation.czxid)};
         size_t bytes = 0;
-        for (Int32 version = stat.version; version < tree.metadata_version && ops.size() <= zkutil::MULTI_BATCH_SIZE && bytes < max_bytes_in_multi; ++version)
+        for (Int32 version = current; version < tree.metadata_version && ops.size() <= zkutil::MULTI_BATCH_SIZE && bytes < max_bytes_in_multi; ++version)
         {
             ops.emplace_back(makeSetRequest(metadataPath(), tree.nodes.front().data, version));
             bytes += tree.nodes.front().data.size();
@@ -315,15 +331,17 @@ SharedMergeTreeKeeper::BuildResult SharedMergeTreeKeeper::buildRecoveredTree(
     while (true)
     {
         check();
-        const Strings paths{logPath(), logPath(0)};
+        const Strings paths{recoveringPath(), logPath(), logPath(0)};
         auto reads = keeper.tryGet(paths);
-        for (size_t i = 0; i < paths.size(); ++i)
+        if (!is_reserved(reads[0]))
+            return BuildResult::NoReservation;
+        for (size_t i = 1; i < paths.size(); ++i)
             checkRead(reads[i], paths[i]);
-        if (reads[0].error == Error::ZOK)
+        if (reads[1].error == Error::ZOK)
         {
-            if (reads[1].error == Error::ZNONODE)
-                throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", paths[1]);
-            checkContent(paths[1], reads[1].data, tree.first_entry);
+            if (reads[2].error == Error::ZNONODE)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", paths[2]);
+            checkContent(paths[2], reads[2].data, tree.first_entry);
             return BuildResult::Complete;
         }
         Requests ops{checkIdentity(recoveringPath(), reservation.czxid)};

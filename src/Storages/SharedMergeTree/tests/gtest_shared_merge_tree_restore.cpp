@@ -251,8 +251,9 @@ TEST_F(SharedMergeTreeRestoreTest, WorkerStopsAndAnotherGoesOn)
         }
         catch (const Stopped &)
         {
-            /// The marker is still the one of the reservation.
-            EXPECT_THROW(attempt.table->publishRecoveredTable(*zk, attempt.reservation), Exception);
+            /// The log is the last node, so nobody publishes a part of the tree.
+            if (!zk->exists(attempt.table->logPath()))
+                EXPECT_THROW(attempt.table->publishRecoveredTable(*zk, attempt.reservation), Exception);
             EXPECT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::Complete);
         }
         expectComplete(attempt, "recovering");
@@ -305,6 +306,31 @@ TEST_F(SharedMergeTreeRestoreTest, GivenUpWhileAnotherBuilds)
     });
 }
 
+/// The table is in use when the slower worker goes on, so its nodes change.
+TEST_F(SharedMergeTreeRestoreTest, PublishedWhileAnotherBuilds)
+{
+    size_t number = 0;
+    forEachMoment([&](const AtMoment & at_moment)
+    {
+        const auto attempt = start("/t" + std::to_string(number++));
+        bool is_published = false;
+        const auto result = attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree, [&]
+        {
+            at_moment([&]
+            {
+                ASSERT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::Complete);
+                ASSERT_TRUE(attempt.table->publishRecoveredTable(*zk, attempt.reservation));
+                for (const auto * node : {"metadata", "recovery", "cleaning", "parts/all_7_7_0", "log/log-0000000000"})
+                    zk->set(attempt.table->tablePath() + "/" + node, "changed");
+                zk->remove(attempt.table->partsPath() + "/all_200_200_0");
+                is_published = true;
+            });
+        });
+        EXPECT_EQ(result, is_published ? BuildResult::NoReservation : BuildResult::Complete);
+        EXPECT_EQ(zk->exists(attempt.table->partsPath() + "/all_200_200_0"), !is_published);
+    });
+}
+
 TEST_F(SharedMergeTreeRestoreTest, Publish)
 {
     const auto attempt = start();
@@ -316,7 +342,7 @@ TEST_F(SharedMergeTreeRestoreTest, Publish)
     /// Other workers of the attempt come too late.
     EXPECT_FALSE(read());
     EXPECT_FALSE(attempt.table->publishRecoveredTable(*zk, attempt.reservation));
-    EXPECT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, start("/late").tree), BuildResult::NoReservation);
+    EXPECT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::NoReservation);
     EXPECT_FALSE(SharedMergeTreeKeeper::abandonRecovery(*zk, "/t", attempt.reservation));
 
     const auto opened = SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/smt", "r1");
