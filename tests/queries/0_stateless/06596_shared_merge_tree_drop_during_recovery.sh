@@ -50,3 +50,9 @@ sql "EXISTS TABLE other"
 echo "-- and the recovery goes on"
 sql "SYSTEM RESTORE REPLICA $db.t FORCE" > /dev/null
 sql "SELECT count() FROM $db.t"
+
+# The merge gate compares the table with the object storage after the test, so another replica stays.
+sql "CREATE TABLE kept (k UInt64) ENGINE = SharedMergeTree('$path', 'kept') ORDER BY k SETTINGS $settings"
+sql "SYSTEM SYNC REPLICA kept"
+sql "DROP DATABASE $db SYNC SETTINGS max_table_size_to_drop = 0"
+sql "SELECT count() FROM kept"
