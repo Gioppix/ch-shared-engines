@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Interpreters/Context_fwd.h>
+#include <base/types.h>
 
 #include <functional>
 
@@ -18,6 +19,8 @@ namespace DB
   * An `ALTER` can have several kinds of commands, such as `UPDATE` and `DROP PARTITION`, which the interpreter gives to the table one after the
   * other. It is repeated as a whole. So this is around the whole statement, because an error between two of them does not come from the table.
   *
+  * An error of `CREATE TABLE ... AS SELECT` after an insert is not repeated either, if the query runs in this thread. The table exists already then.
+  *
   * Not covered: a server that dies between the commit and the report to `DDLWorker`. Another replica executes the statement again then.
   */
 class SharedMergeTreeOnClusterStatement
@@ -28,10 +31,11 @@ public:
 
     /// For `SharedMergeTreeKeeper::Commit`, except for the results of merges and mutations, which may be repeated. They only matter in the thread
     /// of such a statement.
-    static void setSent();
-    static void setCommitted();
-    /// It is proven that the last commit is not in the log and never will be.
-    static void setNotCommitted();
+    /// `id`: of the log entry. When a table shuts down, it also resolves the commits of other statements in this thread, and those do not count.
+    static void setSent(const String & id);
+    static void setCommitted(const String & id);
+    /// It is proven that this commit is not in the log and never will be.
+    static void setNotCommitted(const String & id);
 };
 
 }

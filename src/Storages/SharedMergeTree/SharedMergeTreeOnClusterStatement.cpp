@@ -25,7 +25,8 @@ namespace
 
 struct State
 {
-    bool is_sent = false;
+    /// The commit whose outcome is not known yet.
+    String sent_id;
     bool has_committed = false;
 };
 
@@ -33,20 +34,23 @@ thread_local State state;
 
 }
 
-void SharedMergeTreeOnClusterStatement::setSent()
+void SharedMergeTreeOnClusterStatement::setSent(const String & id)
 {
-    state.is_sent = true;
+    state.sent_id = id;
 }
 
-void SharedMergeTreeOnClusterStatement::setCommitted()
+void SharedMergeTreeOnClusterStatement::setCommitted(const String & id)
 {
-    state.is_sent = false;
+    if (state.sent_id != id)
+        return;
+    state.sent_id.clear();
     state.has_committed = true;
 }
 
-void SharedMergeTreeOnClusterStatement::setNotCommitted()
+void SharedMergeTreeOnClusterStatement::setNotCommitted(const String & id)
 {
-    state.is_sent = false;
+    if (state.sent_id == id)
+        state.sent_id.clear();
 }
 
 void SharedMergeTreeOnClusterStatement::run(const ContextPtr & query_context, const std::function<void()> & execute)
@@ -70,7 +74,7 @@ void SharedMergeTreeOnClusterStatement::run(const ContextPtr & query_context, co
     }
     catch (...)
     {
-        if (!state.is_sent && !state.has_committed)
+        if (state.sent_id.empty() && !state.has_committed)
             throw;
         /// Without memory for the message, the error would be one that is repeated.
         LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
