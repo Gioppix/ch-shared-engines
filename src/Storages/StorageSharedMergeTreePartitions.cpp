@@ -268,6 +268,7 @@ public:
 
     PartitionStatement(StorageSharedMergeTree & storage_, const ContextPtr & context)
         : storage(storage_), settings(context->getSettingsRef()), query_status(context->getProcessListElementSafe())
+        , on_cluster_entry(context->getOnClusterEntry())
     {
     }
 
@@ -298,6 +299,7 @@ public:
     /// For a statement from the log of a `Replicated` database. Its last commit also finishes the entry of the database. Otherwise a server
     /// that dies between the two would leave an entry that another replica executes again. Each commit before that checks that this
     /// replica still executes the entry: after the end of a session, another one can have finished it, and new rows would be removed.
+    /// The last commit of a statement with `ON CLUSTER` marks its entry too, and each one before it checks that nobody has done that.
     void setDatabaseTransaction(const ContextPtr & context, bool finishes_entry_)
     {
         database_transaction = context->getZooKeeperMetadataTransaction();
@@ -460,17 +462,27 @@ public:
                         .czxid = -1, .mzxid = -1, .ctime = -1, .mtime = -1, .version = -1, .cversion = -1,
                         .aversion = -1, .ephemeralOwner = -1, .dataLength = -1, .numChildren = 0, .pzxid = -1}));
                 }
+                String executed_table_path = database_transaction ? database_transaction->getExecutedTablePath() : "";
+                /// Of the table that the statement names.
+                const auto & incarnation = (source ? source->joined : joined).table->getMarker().incarnation;
+                if (on_cluster_entry)
+                    executed_table_path = ZooKeeperMetadataTransaction::getExecutedTablePath(on_cluster_entry->path, incarnation);
                 if (is_last && finishes_entry)
                 {
                     takeDatabaseOperations();
                     extra.insert(extra.end(), database_ops.begin(), database_ops.end());
+                    if (on_cluster_entry)
+                        std::ranges::move(ZooKeeperMetadataTransaction::makeExecutedTableRequests(on_cluster_entry->path, incarnation),
+                            std::back_inserter(extra));
                 }
-                else if (!active_node_path.empty())
+                else
                 {
-                    extra.push_back(zkutil::makeCheckRequest(active_node_path, -1));
-                    /// Another shard with the same table does not wait for this one. If it has finished the statement, new rows stay.
-                    if (const auto & path = database_transaction->getExecutedTablePath(); !path.empty())
-                        extra.push_back(zkutil::makeCheckRequest(path, -1, /*not_exists=*/ true));
+                    if (!active_node_path.empty())
+                        extra.push_back(zkutil::makeCheckRequest(active_node_path, -1));
+                    /// Another server does not always wait for this one, for example in a shard with the same table. If it has finished the
+                    /// statement, new rows stay.
+                    if ((on_cluster_entry || !active_node_path.empty()) && !executed_table_path.empty())
+                        extra.push_back(zkutil::makeCheckRequest(executed_table_path, -1, /*not_exists=*/ true));
                 }
                 /// Whoever has to clean up after a RESTORE that has ended half-way needs the names, also if the outcome is not known.
                 if (is_restore)
@@ -649,7 +661,9 @@ private:
     bool has_removed_parts = false;
 
     ZooKeeperMetadataTransactionPtr database_transaction;
-    bool finishes_entry = false;
+    const std::shared_ptr<const OnClusterEntry> on_cluster_entry;
+    /// Whether the last commit is the last one of the whole statement.
+    bool finishes_entry = true;
     /// The worker of the database waits for the object storage, and then it reports the entry. The operations that stop a second execution
     /// cannot wait for that, so they are in the last commit.
     bool is_report_deferred = false;
@@ -818,6 +832,16 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
 
     if (partition_ids.empty())
     {
+        /// So that another server does not remove what is inserted from now on.
+        if (const auto entry = query_context->getOnClusterEntry())
+        {
+            const auto joined = session->getJoined();
+            Coordination::Responses responses;
+            const auto code = joined->keeper->tryMulti(
+                ZooKeeperMetadataTransaction::makeExecutedTableRequests(entry->path, joined->table->getMarker().incarnation), responses);
+            if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNODEEXISTS)
+                throw Coordination::Exception::fromPath(code, entry->path);
+        }
         const auto transaction = query_context->getZooKeeperMetadataTransaction();
         commitBeforeReport(transaction);
         /// See `PartitionStatement::run`.
@@ -853,6 +877,8 @@ void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, Con
     PartitionStatement statement(*this, query_context);
     statement.run(fmt::format("the {} of the part {}", detach ? "detach" : "drop", part_name), [&](const JoinedPtr & joined)
     {
+        if (!beginStatement(joined, query_context, [&] { statement.checkCancelled(); }))
+            return true;
         /// Before the parts, so that another statement which is committed in between is noticed.
         const auto views = joined->table->readPartitions(*joined->keeper, joined->epoch, {partition_id});
         std::optional<Int32> mutations_version;
@@ -937,6 +963,8 @@ void StorageSharedMergeTree::dropDetached(const ASTPtr & partition, bool part, b
     PartitionStatement statement(*this, query_context);
     statement.run("the drop of detached parts", [&](const JoinedPtr & joined)
     {
+        if (!beginStatement(joined, query_context, [&] { statement.checkCancelled(); }))
+            return true;
         updater->waitForHead(joined, [&] { statement.checkCancelled(); });
         auto records = selectDetachedParts(partition, part, part_like, query_context);
         if (records.empty())
@@ -1038,9 +1066,13 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
 
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::attachPartition");
     DetachedRecords records;
+    bool is_contained = false;
     PartitionStatement search(*this, query_context);
     search.repeat("the search for detached parts", [&](const JoinedPtr & joined)
     {
+        is_contained = !beginStatement(joined, query_context, [&] { search.checkCancelled(); });
+        if (is_contained)
+            return true;
         updater->waitForHead(joined, [&] { search.checkCancelled(); });
         records = selectDetachedParts(command.partition, command.part, /*part_like=*/ false, query_context);
         checkUnconfirmedParts(records, command.part);
@@ -1049,6 +1081,8 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
             checkHasMutationsOfAlters(*record);
         return true;
     });
+    if (is_contained)
+        return {};
     /// An earlier statement can have attached them without being confirmed, as in `run`.
     if (records.empty())
         waitForRecovery(updater->getPosition());
@@ -1059,6 +1093,7 @@ PartitionCommandsResultInfo StorageSharedMergeTree::attachPartition(
     {
         String new_name;
         PartitionStatement statement(*this, query_context);
+        statement.setDatabaseTransaction(query_context, /*finishes_entry=*/ record == records.back());
         try
         {
             statement.run(fmt::format("the attach of the part {}", record->name),
@@ -1527,10 +1562,15 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
     if (is_all && replace)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "REPLACE PARTITION ALL FROM is not supported. Replace each partition by itself");
 
+    if (is_all)
+        SharedMergeTreeDatabaseEntry::checkIsNotOnCluster(query_context, "ATTACH PARTITION ALL FROM");
+
     const auto shared_source = castStorage<StorageSharedMergeTree>(source_table, DeferredTable::Load);
     const bool is_same_engine = shared_source != nullptr;
     const PartitionStatement search(*this, query_context);
     const auto check_cancelled = [&] { search.checkCancelled(); };
+    if (!beginStatement(session->getJoined(), query_context, check_cancelled))
+        return;
     const auto metadata_snapshot = getNewestMetadata(check_cancelled);
     const auto source_metadata_snapshot = shared_source
         ? shared_source->getNewestMetadata(check_cancelled) : source_table->getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);

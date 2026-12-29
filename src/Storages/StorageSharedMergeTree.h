@@ -166,7 +166,8 @@ public:
     void onActionLockRemove(StorageActionBlockType action_type) override;
     /// Also waits until this replica has applied the entries of the statement, so that the next query of the database finds the new structure.
     void waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped) override;
-    ReplicatedQueryState getReplicatedQueryState(const ReplicatedDatabaseEntry & query) const override;
+    ReplicatedQueryState getReplicatedQueryState(const DistributedQueryEntry & query) const override;
+    void checkSeveralAlterCommandsArePossible(const ContextPtr & query_context) const override;
 
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;

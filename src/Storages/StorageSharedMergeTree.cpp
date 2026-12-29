@@ -1181,7 +1181,7 @@ void StorageSharedMergeTree::commitBeforeReport(const ZooKeeperMetadataTransacti
         transaction->getZooKeeper()->multi(ops, /*check_session_valid=*/ true);
 }
 
-ReplicatedQueryState StorageSharedMergeTree::getReplicatedQueryState(const ReplicatedDatabaseEntry & query) const
+ReplicatedQueryState StorageSharedMergeTree::getReplicatedQueryState(const DistributedQueryEntry & query) const
 {
     const auto joined = session->tryGetJoined();
     if (!joined)
@@ -1192,13 +1192,17 @@ ReplicatedQueryState StorageSharedMergeTree::getReplicatedQueryState(const Repli
 bool StorageSharedMergeTree::beginStatement(
     const SharedMergeTreeSession::JoinedPtr & joined, const ContextPtr & query_context, const CheckCancelled & check_cancelled) const
 {
-    const auto transaction = query_context->getZooKeeperMetadataTransaction();
-    if (SharedMergeTreeDatabaseEntry::begin(transaction, *joined))
+    if (SharedMergeTreeDatabaseEntry::begin(query_context, *joined))
         return true;
-    LOG_INFO(log, "The table contains the statement {} of the database already, so it is only reported", transaction->getTaskZooKeeperPath());
+    const auto transaction = query_context->getZooKeeperMetadataTransaction();
+    LOG_INFO(log, "The table contains the statement {} already, so it is only reported",
+        transaction ? transaction->getTaskZooKeeperPath() : query_context->getOnClusterEntry()->path);
     /// A replica that reports a statement has its change.
     updater->waitForHead(joined, check_cancelled);
-    commitBeforeReport(transaction);
+    if (transaction)
+        commitBeforeReport(transaction);
+    else
+        waitForRecovery(updater->getPosition());
     return false;
 }
 
@@ -1697,7 +1701,14 @@ void StorageSharedMergeTree::checkAlterPartitionIsPossible(
     if (commands.size() > 1 && query_context->getZooKeeperMetadataTransaction())
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
             "Several commands for partitions in one ALTER are not supported in a Replicated database. Use one ALTER for each of them");
+    if (commands.size() > 1)
+        checkSeveralAlterCommandsArePossible(query_context);
     MergeTreeData::checkAlterPartitionIsPossible(commands, metadata_snapshot, settings, query_context);
+}
+
+void StorageSharedMergeTree::checkSeveralAlterCommandsArePossible(const ContextPtr & query_context) const
+{
+    SharedMergeTreeDatabaseEntry::checkIsNotOnCluster(query_context, "An ALTER with several commands of different kinds, or with several partitions,");
 }
 
 std::expected<void, PreformattedMessage> StorageSharedMergeTree::supportsLightweightUpdate() const

@@ -16,17 +16,37 @@ namespace ErrorCodes
     extern const int UNFINISHED;
 }
 
+static constexpr std::string_view not_needed_on_cluster
+    = "ON CLUSTER is not needed for it, because all replicas of the table share the data. Run it on one server of each shard";
+
 SharedMergeTreeDatabaseEntry::SharedMergeTreeDatabaseEntry(const ContextPtr & context, bool is_report_deferred_)
-    : transaction(context->getZooKeeperMetadataTransaction()), is_report_deferred(is_report_deferred_)
+    : transaction(context->getZooKeeperMetadataTransaction()), on_cluster_entry(context->getOnClusterEntry()), is_report_deferred(is_report_deferred_)
 {
 }
 
-bool SharedMergeTreeDatabaseEntry::begin(const ZooKeeperMetadataTransactionPtr & transaction, const SharedMergeTreeSession::Joined & joined)
+bool SharedMergeTreeDatabaseEntry::begin(const ContextPtr & context, const SharedMergeTreeSession::Joined & joined)
 {
+    return begin(context->getZooKeeperMetadataTransaction(), context->getOnClusterEntry(), joined);
+}
+
+bool SharedMergeTreeDatabaseEntry::begin(
+    const ZooKeeperMetadataTransactionPtr & transaction, const std::shared_ptr<const OnClusterEntry> & on_cluster_entry,
+    const SharedMergeTreeSession::Joined & joined)
+{
+    const auto & table_cluster = joined.keeper->getArgs().zookeeper_name;
+    if (on_cluster_entry)
+    {
+        if (on_cluster_entry->zookeeper_name != table_cluster)
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                "The table is in the Keeper cluster '{}', but the queue of ON CLUSTER is in '{}', so a server that dies could make another one "
+                "execute the statement again. {}",
+                table_cluster, on_cluster_entry->zookeeper_name, not_needed_on_cluster);
+        return !isContained(*on_cluster_entry, joined);
+    }
+
     if (!transaction || transaction->isExecuted())
         return true;
     const auto & database_cluster = transaction->getZooKeeper()->getArgs().zookeeper_name;
-    const auto & table_cluster = joined.keeper->getArgs().zookeeper_name;
     if (database_cluster != table_cluster)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
             "The table is in the Keeper cluster '{}', but its Replicated database is in '{}', so the statement cannot be one transaction",
@@ -38,16 +58,36 @@ bool SharedMergeTreeDatabaseEntry::begin(const ZooKeeperMetadataTransactionPtr &
     return true;
 }
 
-bool SharedMergeTreeDatabaseEntry::isContained(const ReplicatedDatabaseEntry & query, const SharedMergeTreeSession::Joined & joined)
+bool SharedMergeTreeDatabaseEntry::isContained(const DistributedQueryEntry & query, const SharedMergeTreeSession::Joined & joined)
 {
-    /// The table can be newer than the query, although this replica has executed an old `CREATE`: another one was faster, and it had a newer
-    /// definition.
-    const auto & created = joined.table->getMarker().database_entry;
-    if (created && created->zookeeper_path == query.zookeeper_path && created->czxid == query.czxid && query.number <= created->number)
-        return true;
-    const auto entry_path = zkutil::joinZooKeeperPath(
-        query.zookeeper_path, "log", DDLTaskBase::getLogEntryName(static_cast<UInt32>(query.number)));
-    return joined.keeper->exists(ZooKeeperMetadataTransaction::getExecutedTablePath(entry_path, joined.table->getMarker().incarnation));
+    const auto & marker = joined.table->getMarker();
+    String entry_path;
+    if (const auto * on_cluster = std::get_if<OnClusterEntry>(&query))
+    {
+        /// Such a statement is refused.
+        if (on_cluster->zookeeper_name != joined.keeper->getArgs().zookeeper_name)
+            return false;
+        entry_path = on_cluster->path;
+    }
+    else
+    {
+        const auto & entry = std::get<ReplicatedDatabaseEntry>(query);
+        /// The table can be newer than the query, although this replica has executed an old `CREATE`: another one was faster, and it had a newer
+        /// definition.
+        const auto & created = marker.database_entry;
+        if (created && created->zookeeper_path == entry.zookeeper_path && created->czxid == entry.czxid && entry.number <= created->number)
+            return true;
+        entry_path = zkutil::joinZooKeeperPath(entry.zookeeper_path, "log", DDLTaskBase::getLogEntryName(static_cast<UInt32>(entry.number)));
+    }
+    return joined.keeper->exists(ZooKeeperMetadataTransaction::getExecutedTablePath(entry_path, marker.incarnation));
+}
+
+void SharedMergeTreeDatabaseEntry::checkIsNotOnCluster(const ContextPtr & context, const String & what)
+{
+    if (context->getOnClusterEntry())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "{} cannot be executed ON CLUSTER, because it has several commits. If the server dies between them, another one would begin again. {}",
+            what, not_needed_on_cluster);
 }
 
 void SharedMergeTreeDatabaseEntry::setDefinition(const String & table_name, const String & definition)
@@ -58,12 +98,14 @@ void SharedMergeTreeDatabaseEntry::setDefinition(const String & table_name, cons
 
 const Coordination::Requests & SharedMergeTreeDatabaseEntry::getRequests(const SharedMergeTreeSession::Joined & joined)
 {
-    if (transaction && !has_requests)
+    if ((transaction || on_cluster_entry) && !has_requests)
     {
-        /// A statement looks at its beginning too, but another shard can have been faster since. The next attempt finds nothing to do.
-        if (!begin(transaction, joined))
-            throw Exception(ErrorCodes::UNFINISHED, "Another shard has executed the statement of the database in the meantime");
-        if (is_report_deferred)
+        /// A statement looks at its beginning too, but another server can have been faster since. The next attempt finds nothing to do.
+        if (!begin(transaction, on_cluster_entry, joined))
+            throw Exception(ErrorCodes::UNFINISHED, "Another server has executed the statement in the meantime");
+        if (on_cluster_entry)
+            requests = ZooKeeperMetadataTransaction::makeExecutedTableRequests(on_cluster_entry->path, joined.table->getMarker().incarnation);
+        else if (is_report_deferred)
             transaction->moveOpsBeforeReportTo(requests);
         else
             transaction->moveOpsTo(requests);

@@ -645,6 +645,10 @@ bool DDLWorker::tryExecuteQuery(DDLTaskBase & task, const ZooKeeperPtr & zookeep
             if (metadata_transaction)
                 metadata_transaction->setReporter({});
         });
+        /// Also if this server takes the table for one that is not replicated, for example because the inner table of a view is just away.
+        if (!metadata_transaction && task.query && canBeExecutedOnLeader(task.query))
+            query_context->setOnClusterEntry(
+                std::make_shared<const OnClusterEntry>(OnClusterEntry{zookeeper->getArgs().zookeeper_name, task.entry_path}));
 
         chassert(!query_context->getCurrentTransaction());
         if (query_context->getSettingsRef()[Setting::implicit_transaction])
@@ -1154,17 +1158,28 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
             }
 
             /// The initial query is newer than all definitions.
-            const auto database_entry = task.is_initial_query ? std::nullopt : task.getDatabaseEntry(zookeeper);
-            auto state = database_entry ? storage->getReplicatedQueryState(*database_entry) : ReplicatedQueryState::NotTracked;
+            auto state = ReplicatedQueryState::NotTracked;
+            if (!is_replicated_database_task)
+                state = storage->getReplicatedQueryState(OnClusterEntry{zookeeper->getArgs().zookeeper_name, task.entry_path});
+            else if (!task.is_initial_query)
+                state = storage->getReplicatedQueryState(*task.getDatabaseEntry(zookeeper));
             fiu_do_on(FailPoints::ddl_worker_does_not_ask_the_table, { state = ReplicatedQueryState::NotTracked; });
-            if (state == ReplicatedQueryState::Unknown)
+            /// Without a `Replicated` database, the query itself fails with such an error, and that one is tried again.
+            if (state == ReplicatedQueryState::Unknown && is_replicated_database_task)
                 throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
                     "The table {} has no session with Keeper, so it is not known whether it contains the query already",
                     storage->getStorageID().getNameForLogs());
             if (state == ReplicatedQueryState::Contained)
             {
                 LOG_INFO(log, "Task {} is not executed, because the table {} contains it already. The table was created from a newer definition, or "
-                              "another shard with the same table was faster", task.entry_name, storage->getStorageID().getNameForLogs());
+                              "another server has executed it", task.entry_name, storage->getStorageID().getNameForLogs());
+                /// Whoever has executed it can have died before the change was safe. `processTask` waits only for a `Replicated` database.
+                if (!is_replicated_database_task)
+                    storage->waitForDurability(180'000, [this]
+                    {
+                        if (stop_flag)
+                            throw Exception(ErrorCodes::UNFINISHED, "The server is shutting down");
+                    });
                 task.execution_status = ExecutionStatus(0);
                 task.ops.push_back(create_shard_flag);
                 if (auto op = task.getOpToUpdateLogPointer())
