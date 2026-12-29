@@ -314,6 +314,15 @@ def test_shards_with_one_table():
         settings={"database_replicated_allow_replicated_engine_arguments": 1},
     )
     node1.query("INSERT INTO one_table.t VALUES (1, 0)")
+    # The second shard is late. It would remove the rows that were inserted in the meantime.
+    node2.query("DETACH DATABASE one_table")
+    node1.query("TRUNCATE TABLE one_table.t", settings={"distributed_ddl_task_timeout": 0}, ignore_error=True)
+    node1.query("INSERT INTO one_table.t VALUES (2, 0)")
+    node2.query("ATTACH DATABASE one_table")
+    sync_database(node2, "one_table")
+    node1.query("SYSTEM SYNC REPLICA one_table.t")
+    assert "2\t0\n" in node1.query("SELECT * FROM one_table.t")
+
     for statement in (
         "ALTER TABLE one_table.t UPDATE v = v + 1 WHERE 1",
         "DELETE FROM one_table.t WHERE 1",
@@ -325,7 +334,7 @@ def test_shards_with_one_table():
     node1.query("ALTER TABLE one_table.t MODIFY COMMENT 'one table'")
     for node in (node1, node2):
         sync_database(node, "one_table")
-        wait_for(node, "SELECT * FROM one_table.t", "1\t0\n")
+        wait_for(node, "SELECT * FROM one_table.t ORDER BY k", "1\t0\n2\t0\n")
         assert node.query("SELECT count() FROM system.mutations WHERE database = 'one_table'") == "0\n"
 
 
