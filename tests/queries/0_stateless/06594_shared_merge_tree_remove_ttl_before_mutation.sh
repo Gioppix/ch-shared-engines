@@ -6,7 +6,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-# `REMOVE TTL` does not wait for a mutation that calculates the TTL. The mutation has to end then, although there is no TTL any more.
+# `REMOVE TTL` does not wait for `MATERIALIZE TTL`. The mutation has to end then, although there is no TTL any more.
 # The tables are not dropped at the end: the merge gate compares them with the object storage after the test.
 
 function sql()
@@ -43,21 +43,21 @@ sql "SYSTEM START MERGES materialized"
 wait_for_mutations materialized
 sql "SELECT count(), sum(v) FROM materialized"
 
-echo "-- MODIFY TTL: the part reaches the version of the ALTER, so it can be detached, attached and backed up"
-create modified "1 YEAR"
-sql "ALTER TABLE modified MODIFY TTL d + INTERVAL 2 YEAR"
-sql "ALTER TABLE modified REMOVE TTL"
-sql "SYSTEM START MERGES modified"
-wait_for_mutations modified
+echo "-- MATERIALIZE TTL alone changes nothing then, and the part can be backed up, detached and attached"
+create alone "1 YEAR"
+sql "ALTER TABLE alone MATERIALIZE TTL"
+sql "ALTER TABLE alone REMOVE TTL"
+sql "SYSTEM START MERGES alone"
+wait_for_mutations alone
 backup="Disk('backups', '$CLICKHOUSE_TEST_UNIQUE_NAME')"
-sql "BACKUP TABLE modified TO $backup FORMAT Null"
+sql "BACKUP TABLE alone TO $backup FORMAT Null"
 sql "CREATE TABLE restored (d DateTime, id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id"
-sql "RESTORE TABLE modified AS restored FROM $backup SETTINGS allow_different_table_def = 1 FORMAT Null"
+sql "RESTORE TABLE alone AS restored FROM $backup SETTINGS allow_different_table_def = 1 FORMAT Null"
 sql "SELECT count(), sum(v) FROM restored"
-sql "ALTER TABLE modified DETACH PARTITION ID 'all'"
-sql "SELECT count() FROM modified"
-sql "ALTER TABLE modified ATTACH PARTITION ID 'all'"
-sql "SELECT count(), sum(v) FROM modified"
+sql "ALTER TABLE alone DETACH PARTITION ID 'all'"
+sql "SELECT count() FROM alone"
+sql "ALTER TABLE alone ATTACH PARTITION ID 'all'"
+sql "SELECT count(), sum(v) FROM alone"
 sql "DROP TABLE restored SYNC"
 
 echo "-- the same TTL again: the bounds from before the UPDATE do not count"

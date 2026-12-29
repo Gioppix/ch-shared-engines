@@ -1,6 +1,6 @@
 -- MATERIALIZE TTL, and a later mutation does not wait for ever
 5	15
--- MODIFY TTL: the part reaches the version of the ALTER, so it can be detached, attached and backed up
+-- MATERIALIZE TTL alone changes nothing then, and the part can be backed up, detached and attached
 5	10
 0
 5	10
