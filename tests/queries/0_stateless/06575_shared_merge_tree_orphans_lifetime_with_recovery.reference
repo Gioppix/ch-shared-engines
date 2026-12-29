@@ -1,0 +1,23 @@
+r1 recovery: shared_merge_tree_recovery_period_seconds = 1000, shared_merge_tree_orphaned_objects_lifetime = 86399
+(BAD_ARGUMENTS)
+`shared_merge_tree_orphaned_objects_lifetime` is 86399, but
+r1 recovery: shared_merge_tree_recovery_period_seconds = 1000, shared_merge_tree_orphaned_objects_lifetime = 86400
+OK
+-- the table has recovery, also if the statement for another replica does not say so
+r2 recovery: shared_merge_tree_orphaned_objects_lifetime = 0
+(BAD_ARGUMENTS)
+`shared_merge_tree_orphaned_objects_lifetime` is 0, but
+r2 recovery: index_granularity = 8192
+OK
+other other: shared_merge_tree_orphaned_objects_lifetime = 0
+OK
+-- ALTER
+(BAD_ARGUMENTS)
+`shared_merge_tree_orphaned_objects_lifetime` is 3600, but
+(BAD_ARGUMENTS)
+`shared_merge_tree_orphaned_objects_lifetime` is 3600, but
+OK
+OK
+OK
+OK
+1

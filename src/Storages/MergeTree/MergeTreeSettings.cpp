@@ -2210,7 +2210,10 @@ tables if the object storage is under load.
     DECLARE(Seconds, shared_merge_tree_orphaned_objects_lifetime, 3 * 24 * 60 * 60, R"(
 For `SharedMergeTree` only. A sweep leaves objects that belong to no part alone
 until they are that old, in seconds. What may be deleted does not depend on it.
-It only gives time to notice a mistake.
+It only gives time to notice a mistake. A table that can be recovered from the
+object storage (`shared_merge_tree_recovery_period_seconds`) needs at least one
+day, because the last inserts before a loss of ClickHouse Keeper look like this
+too.
 )", 0, \
         {"27.1", 3 * 24 * 60 * 60, 3 * 24 * 60 * 60, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_orphaned_parts_in_sweep, 1000, R"(

@@ -267,6 +267,8 @@ private:
     void checkDefinition(const StorageInMemoryMetadata & metadata_, const MergeTreeSettings & settings) const;
 
     SharedMergeTreeSession::Definition getDefinition() const;
+    /// Not at the start of a server, and not if the default in its configuration has changed: a table that exists has to work.
+    void checkLifetimeWithRecovery(const MergeTreeSettings & settings) const;
     /// Throws if this server would read another place than the other replicas, or if a new replica has another structure.
     void checkTable(const SharedMergeTreeKeeper::OpenResult & table, SharedMergeTreeSession::StructureCheck check) const;
     /// The first part of this: throws if the disk of this table is not the place where that table has its objects.
