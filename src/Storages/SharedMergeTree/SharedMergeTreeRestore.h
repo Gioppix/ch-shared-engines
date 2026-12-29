@@ -58,6 +58,7 @@ private:
     /// Returns true at the end. Otherwise something has changed, and the next look at the path decides how to go on.
     bool goOn(zkutil::ZooKeeper & keeper);
     void reserve(zkutil::ZooKeeper & keeper);
+    SharedMergeTreeKeeper::OpenState look(zkutil::ZooKeeper & keeper) const;
     /// The only incarnation with this path that can be recovered.
     SharedMergeTree::TableObject findSource() const;
     void checkNotInUse(const SharedMergeTree::TableObject & source) const;

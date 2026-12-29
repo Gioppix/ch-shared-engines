@@ -37,6 +37,11 @@ constexpr time_t seconds_until_not_in_use = 300;
 
 const String end_name = "end";
 
+bool isFree(OpenState state)
+{
+    return state == OpenState::Missing || state == OpenState::Empty;
+}
+
 String describeEnd(const IncarnationEnd & end, const String & source)
 {
     if (end.successor)
@@ -91,8 +96,8 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
     const auto reservation = SharedMergeTreeKeeper::readReservation(keeper, target.table_path, target.root);
     if (!reservation)
     {
-        const auto state = SharedMergeTreeKeeper::tryOpen(keeper, target.table_path, target.root, {}, callbacks.check_cancelled).state;
-        if (state != OpenState::Missing && state != OpenState::Empty)
+        const auto state = look(keeper);
+        if (!isFree(state))
             return state != OpenState::Recovery;
         reserve(keeper);
         return false;
@@ -168,11 +173,27 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
     return false;
 }
 
+OpenState SharedMergeTreeRestore::look(zkutil::ZooKeeper & keeper) const
+{
+    return SharedMergeTreeKeeper::tryOpen(keeper, target.table_path, target.root, {}, callbacks.check_cancelled).state;
+}
+
 void SharedMergeTreeRestore::reserve(zkutil::ZooKeeper & keeper)
 {
-    const auto source = findSource();
-    if (!target.is_forced)
-        checkNotInUse(source);
+    TableObject source;
+    try
+    {
+        source = findSource();
+        if (!target.is_forced)
+            checkNotInUse(source);
+    }
+    catch (...)
+    {
+        /// Another server can have recovered the table in this Keeper since the look at the path. Then this is about the new one.
+        if (isFree(look(keeper)))
+            throw;
+        return;
+    }
     callbacks.get_recovery_objects(source.incarnation).checkConditionalWrites();
     callbacks.check_cancelled();
 
