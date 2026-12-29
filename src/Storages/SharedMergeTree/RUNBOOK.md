@@ -162,15 +162,14 @@ SELECT path, state, last_write_time, parts, rows, detached_parts, last_error, at
 
 ### Recover the tables
 
-Do steps 7 and 8 on **one server**, and only then step 9 on the others. Begin with a server that has all tables.
+Do steps 7 and 8 on **one server**, and only then step 9 on the others. **If there are `Replicated` databases, choose the server with the newest list of tables for the start.** Its list counts from then on, and the other servers are changed to fit it. With several shards, begin with one server in the same way, and then each shard recovers its own tables. Tried on 2026-12-29 with two servers, as two replicas and as two shards.
 
-7. **For each `Replicated` database:** it has lost its nodes too. Without them its tables cannot join.
+7. **For each `Replicated` database,** once on this server, before its tables. It has lost its nodes too, and without them `SYSTEM RESTORE REPLICA` is refused.
 
 ```sql
 SYSTEM RESTORE DATABASE REPLICA db;
 ```
 
-   The first server decides which tables the database has. If another one has more, they are moved to the database `db_broken_replicated_tables` there. They are not lost.
 8. **For each table:** this query writes the statements.
 
 ```sql
@@ -182,7 +181,11 @@ FROM system.replicas WHERE engine LIKE 'Shared%' AND is_readonly;
    - **If it says that the table seems to be in use,** five minutes have not passed yet, or this server has the wrong Keeper in its configuration. Find out which. **Do not add `FORCE` to save time:** wherever the table is in use, it is readonly for good afterwards.
    - **If it was interrupted,** repeat it, on any server.
    - **If it warns that the definition was not the one of the table in Keeper,** the last `ALTER` was lost. The message shows both. Repeat this `ALTER` before step 11.
-9. **On every other server, one after the other:** steps 7 and 8. No data is copied. A server that was not restarted since the loss refuses until you restart it, or use `DETACH TABLE` and `ATTACH TABLE`.
+9. **On every other server, one after the other:** steps 7 and 8. No data is copied.
+   - A server that was not restarted since the loss refuses until you restart it, or use `DETACH TABLE` and `ATTACH TABLE`.
+   - A `Replicated` database creates the tables that this server did not know yet, and they join by themselves. For these, "is not readonly, so there is nothing to restore" is a good answer.
+   - "Cannot create a table at ..., because the object storage still has the data" means that this table was not recovered on the first server yet. Do that. The database tries again every 5 seconds, and nothing is lost.
+   - **Look for the database `db_broken_replicated_tables` before you restart this server.** Tables that the first server did not know were moved there: newer ones, or some that were dropped in the meantime. They are readonly, and their data is still there. If `{shard}` or `{replica}` in their path is not defined in the config of the server, but only by the `Replicated` database, define it there first. Otherwise these tables cannot be loaded after the restart, and queries on `system.replicas` fail. If you need such a table, recover it there with `SYSTEM RESTORE REPLICA`, create it again in the right database with another path, and copy the rows with `ATTACH PARTITION ALL FROM`. *These last steps were not tried yet.*
 
 ### Compare, and decide about the last inserts
 
