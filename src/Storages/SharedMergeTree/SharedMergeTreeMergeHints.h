@@ -21,12 +21,20 @@ namespace DB
 class SharedMergeTreeMergeHints
 {
 public:
+    /// Often a partition has nothing to do for one of them, but a lot for another one. So each has pauses of its own.
+    enum class Work : uint8_t
+    {
+        Merge,
+        RemovalOfEmptyPart,
+        Mutation,
+    };
+
     static UInt64 getTime();
 
     /// Whether a merge of this part would probably be refused or fail again.
     bool isPostponed(const String & part_name, UInt64 now) const;
-    /// Whether Keeper has said a moment ago that nothing can be merged there, or mutated.
-    bool isPartitionPostponed(const String & partition_id, UInt64 now, bool for_mutations = false) const;
+    /// Whether Keeper has said a moment ago that nothing of this kind can be done there.
+    bool isPartitionPostponed(const String & partition_id, UInt64 now, Work work) const;
     void removeExpired(UInt64 now);
 
     /// Somebody has a job for these parts. For a foreign one nobody says when it ends without a result, so it is asked again later.
@@ -38,8 +46,8 @@ public:
     void onStopped(const SharedMergeTree::Job & job);
     /// A merge that fails is tried again after a pause, which gets longer each time.
     void onFailed(const SharedMergeTree::Job & job, UInt64 now);
-    /// According to Keeper nothing can be merged there, for example because an insert has not ended yet. Asks again a bit later.
-    void onNothingSelected(const String & partition_id, UInt64 now, bool for_mutations = false);
+    /// According to Keeper nothing can be done there, for example because an insert has not ended yet. Asks again a bit later.
+    void onNothingSelected(const String & partition_id, UInt64 now, Work work);
 
 private:
     struct Failure
@@ -51,8 +59,8 @@ private:
     void postpone(const SharedMergeTree::Job & job, UInt64 until);
 
     mutable std::mutex mutex;
-    /// The second one is for mutations: often a partition has nothing to merge, but many parts to mutate.
-    std::array<MapWithMemoryTracking<String, UInt64>, 2> postponed_partitions;
+    /// By `Work`.
+    std::array<MapWithMemoryTracking<String, UInt64>, 3> postponed_partitions;
     MapWithMemoryTracking<String, UInt64> postponed_parts;
     /// By the name of the part that the merge would have made.
     MapWithMemoryTracking<String, Failure> failures;

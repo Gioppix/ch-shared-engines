@@ -595,7 +595,7 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
     const auto uid = attempt.uid();
     const auto tokens = getTokens(new_part);
 
-    part->setTTLHash(storage.getTTLHash(*metadata_snapshot));
+    part->setTTLHashes(storage.getTTLHashes(*metadata_snapshot));
     auto record = attempt.makeRecord(*part);
     const auto small_files = attempt.takeSmallFiles();
 
