@@ -1,7 +1,9 @@
 -- the first state
-first	ordinary	1	0	0	1
+first	ordinary	1	0	0	0	1	0
 -- a new state
-base	ordinary	1	0	0	1
+base	renamed	1	0	0	0	1	1
 1
 -- a statement with a secret
-first	inline	1000	1	0	1
+first	inline	1000	1	0	0	1	0
+-- a statement that also fills the table
+first		1000	0	0	0	1	0

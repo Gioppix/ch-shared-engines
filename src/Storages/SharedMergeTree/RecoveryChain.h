@@ -31,6 +31,10 @@ struct RecoveryChain
     FoldedState fold(UInt64 token_window) &&;
 };
 
+/// The generation from which the table can be recovered: the newest one that has started, unless the table has turned its recovery off.
+/// A generation that has only candidates for its first state was never on. A closed one is being recovered, or this was given up.
+std::optional<UInt64> findRecoverableGeneration(const SharedMergeTreeRecoveryObjects & objects);
+
 /// The only function that decides which objects count. Recovery, new bases, the comparison with Keeper and audits have to agree on it, see
 /// "There is only one chain" in `RECOVERY.md`. Returns nothing if the generation has not started. Throws if something is missing or
 /// does not fit.
