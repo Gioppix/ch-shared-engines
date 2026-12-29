@@ -442,7 +442,7 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(
         }
         else
         {
-            std::tie(small_files, record.index_end) = takeHead(part, *disk, is_copy, is_copy ? 0 : max_bytes_of_tiny_archive);
+            std::tie(small_files, record.index_end) = takeHead(part, *disk, is_copy, is_copy ? 0 : max_bytes_of_small_files);
             record.metadata_end = small_files.size();
             record.metadata_hash = sipHash128String(small_files);
         }
@@ -458,7 +458,7 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(
                 record.projections.push_back(*it);
                 continue;
             }
-            const auto [metadata, _] = takeHead(*projection, *disk, is_copy, /*max_bytes_of_tiny_archive=*/ 0);
+            const auto [metadata, _] = takeHead(*projection, *disk, is_copy, is_copy ? 0 : max_bytes_of_small_files);
             record.projections.push_back({name, metadata.size(), sipHash128String(metadata)});
         }
     }
@@ -643,10 +643,10 @@ String SharedMergeTreePartAttempt::writeManifest(const Manifest & manifest, Part
 void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, UInt64 max_bytes)
 {
     max_bytes_of_small_files = std::min(max_bytes, max_bytes_of_small_files_in_entry);
-    /// The entry never has the archives of projections, so a replica would need requests for such a part anyway.
-    max_bytes_of_tiny_archive = part.getMetadataSnapshot()->hasProjections() ? 0 : max_bytes_of_small_files;
 
-    auto keep_head = [max_bytes_of_archive = max_bytes_of_tiny_archive](IMergeTreeDataPart & new_part)
+    /// The limit is the same for the part and its projections, and it depends on nothing else. `makeRecord` has to find the same ends later,
+    /// when the table can have been altered.
+    auto keep_head = [max_bytes_of_archive = max_bytes_of_small_files](IMergeTreeDataPart & new_part)
     {
         if (auto * storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&new_part.getDataPartStorage()))
             storage->keepWrittenHead([max_bytes_of_archive](const PackedFilesIO::Index & index)

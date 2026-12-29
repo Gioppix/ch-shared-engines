@@ -1492,6 +1492,8 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
     {
         /// Everything else is read from memory for a tiny part, but only its object lasts.
         checkArchiveInMemory(*part);
+        for (const auto & [_, projection] : part->getProjectionParts())
+            checkArchiveInMemory(*projection);
         bool is_broken_projection = false;
         checkDataPart(part, /*require_checksums=*/ true, is_broken_projection, /*is_cancelled=*/ [] { return false; }, /*throw_on_broken_projection=*/ true);
         return CheckResult(part->name, true, "");

@@ -62,6 +62,7 @@ sql "
 
     -- The second replica merges parts of the first one, and the new part is tiny, too.
     $(insert compact 1 1) SYSTEM SYNC REPLICA compact_2; OPTIMIZE TABLE compact_2 FINAL; $(check compact_1 merged)
+    $(insert projection 1 1) SYSTEM SYNC REPLICA projection_2; OPTIMIZE TABLE projection_2 FINAL; $(check projection_1 merged_projection)
 
     -- A copy that was damaged in Keeper does not count.
     $(create damaged "$two" "$compact") SYSTEM ENABLE FAILPOINT smt_updater_pause; $(insert damaged 0 1)"
