@@ -25,10 +25,11 @@ function sql()
         --optimize_throw_if_noop 1 --enable_parallel_replicas 0 --max_block_size 65536 --max_insert_block_size 65536 -q "$1"
 }
 
+# With a name, the longest delay, and optionally a TTL for the table and for the column `s`
 function create()
 {
     for replica in 1 2; do
-        echo "CREATE TABLE ${1}_$replica (p UInt8, k UInt64, s String) ENGINE = SharedMergeTree('$path/$1', '$replica') PARTITION BY p ORDER BY k
+        echo "CREATE TABLE ${1}_$replica (p UInt8, k UInt64, s String $4) ENGINE = SharedMergeTree('$path/$1', '$replica') PARTITION BY p ORDER BY k $3
             SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
                 shared_merge_tree_disable_merges_and_mutations_assignment = 1, shared_merge_tree_max_bytes_of_new_part_to_load = 4194304,
                 shared_merge_tree_max_loading_delay_ms = $2;"
@@ -66,11 +67,11 @@ function wait_for_rows()
     echo "$1 does not have $2 rows"
 }
 
-# A new table with the partition 1, which everybody sees. Then an insert whose first part is not loaded.
+# A new table with the partition 1, which everybody sees. Then an insert whose first part is not loaded. The rest is for `create`.
 function start()
 {
     echo "-- $2"
-    sql "$(create "$1" 600000) $(insert "${1}_1" 1); SYSTEM SYNC REPLICA ${1}_2; SELECT count() FROM ${1}_2 FORMAT Null;
+    sql "$(create "$1" 600000 "$4" "$5") $(insert "${1}_1" 1); SYSTEM SYNC REPLICA ${1}_2; SELECT count() FROM ${1}_2 FORMAT Null;
         SYSTEM ENABLE FAILPOINT smt_load_new_part_pause; $3; SYSTEM WAIT FAILPOINT smt_load_new_part_pause PAUSE"
 }
 
@@ -191,6 +192,22 @@ sql "ALTER TABLE r_2 MODIFY SETTING shared_merge_tree_max_loading_delay_ms = 0"
 sql "$(insert r_1 3)"
 wait_for_parts r_2 3
 show r_2 after
+finish
+
+# Half of the rows have expired, and the merge removes them. Without the insert, nobody has seen the table like that.
+expired_half="TTL toDateTime(if(k < 500, 946684800, 4102444800))"
+start s "a merge that removes expired rows" "$(insert s_1 2)" "$expired_half"
+show s_2 before
+sql "OPTIMIZE TABLE s_1 PARTITION 1 FINAL"
+wait_for_rows s_2 1500
+show s_2 after
+finish
+
+start t "a merge that removes expired values, but no rows" "$(insert t_1 2)" "" "$expired_half"
+show t_2 before
+sql "OPTIMIZE TABLE t_1 PARTITION 1 FINAL"
+wait_for_rows t_2 1500
+show t_2 after
 finish
 
 echo "-- the loading fails"

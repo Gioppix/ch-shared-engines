@@ -1033,7 +1033,22 @@ void SharedMergeTreePartsUpdater::applyEntry(Int64 number, LogEntry & entry)
 
     LOG_TRACE(log, "Applying the log entry {} of the type '{}' from the replica {}: {} parts are added, {} are removed",
         number, entry.type, entry.replica, added.size(), removed.size());
-    const auto kind = entry.type == "insert" ? EntryKind::Insert : entry.type == "merge" ? EntryKind::Merge : EntryKind::Other;
+    auto kind = entry.type == "insert" ? EntryKind::Insert : EntryKind::Other;
+    if (entry.type == "merge")
+    {
+        UInt64 rows_before = 0;
+        UInt64 rows_after = 0;
+        for (const auto & part : removed)
+            rows_before += part->record->rows;
+        for (const auto & [info, part] : added)
+            rows_after += part->record->rows;
+        /// A merge can remove rows: expired ones, duplicates, or those that the engine combines. With a TTL for columns or with `GROUP BY`, and
+        /// in a table for Graphite, it can also change values and keep the number of rows.
+        const bool can_change_values = metadata_snapshot->hasAnyColumnTTL() || metadata_snapshot->hasAnyGroupByTTL()
+            || storage.merging_params.mode == MergeTreeData::MergingParams::Graphite;
+        if (rows_before == rows_after && !can_change_values)
+            kind = EntryKind::MergeWithSameRows;
+    }
     /// Before anything of this entry is visible. `change` does the rest in one step, but not the new structure.
     if (kind == EntryKind::Other)
         showAllInserts();
@@ -1102,9 +1117,9 @@ void SharedMergeTreePartsUpdater::change(
             && (!delayed_inserts.empty() || new_delayed_insert.front().isLoading());
 
         /// First the inserts that have to be visible before this entry. Nobody sees the state in between. These are all of them if this entry
-        /// becomes visible now, for whatever reason, except for a merge: it changes no row, so it only needs the inserts whose parts it removes.
+        /// becomes visible now, for whatever reason, except for a merge with the same rows: it only needs the inserts whose parts it removes.
         Int64 last_to_show = -1;
-        if (kind != EntryKind::Merge && !is_delayed)
+        if (kind != EntryKind::MergeWithSameRows && !is_delayed)
             last_to_show = std::numeric_limits<Int64>::max();
         for (const auto & part : removed)
             last_to_show = std::max(last_to_show, part->delayed_entry);

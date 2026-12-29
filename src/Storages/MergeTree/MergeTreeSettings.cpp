@@ -3237,10 +3237,11 @@ table as it was before that insert, instead of waiting for the parts. This is th
 the time of one request to object storage. Then the insert becomes visible in any case, and queries wait for its parts.
 
 Queries always see a state that the table had, without gaps: inserts become visible in their order. They see all inserts at once
-- after an insert into the table on the same server, and after any other change of the table except merges,
+- after an insert into the table on the same server, and after any other change of the table except merges that keep all rows,
 - after `SYSTEM SYNC REPLICA`,
 - with `select_sequential_consistency`,
-- in statements that are not a plain `SELECT`, for example `INSERT SELECT`.
+- in statements that are not a plain `SELECT`, for example `INSERT SELECT`. But if such a statement reads the table on another server, for
+  example with `remote`, that server runs a plain `SELECT` for it.
 
 `0` makes each insert visible at once. Without `shared_merge_tree_max_bytes_of_new_part_to_load`, the setting has no effect.
 )", 0, \

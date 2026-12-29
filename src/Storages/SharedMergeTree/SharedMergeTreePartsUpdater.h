@@ -313,7 +313,8 @@ private:
       * Queries never see a state that did not exist. They see the state after an older entry, so all inserts after the first one that is
       * delayed are delayed as well. Everything becomes visible in the order of the log, and all parts of an entry at once.
       *
-      * Only merges can become visible before an older insert, because they change no row. Every other entry shows all inserts before it.
+      * Only merges that keep all rows can become visible before an older insert. Every other entry shows all inserts before it. For example, if
+      * a merge removes an expired row, and the insert of the row that replaces it were still delayed, queries would see neither of them.
       */
     struct DelayedInsert
     {
@@ -329,7 +330,8 @@ private:
     enum class EntryKind : uint8_t
     {
         Insert,
-        Merge,
+        /// Queries get the same result before and after it.
+        MergeWithSameRows,
         Other,
     };
 
