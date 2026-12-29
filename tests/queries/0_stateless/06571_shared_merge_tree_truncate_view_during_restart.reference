@@ -1,0 +1,12 @@
+-- the restart succeeds in the end
+0
+1
+0
+1
+-- the restart fails, so the table does not come back
+(FAULT_INJECTED)
+(UNKNOWN_TABLE)
+10
+0
+-- the view is dropped during the restart
+0

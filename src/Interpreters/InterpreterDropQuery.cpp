@@ -1321,6 +1321,18 @@ AccessRightsElements InterpreterDropQuery::getRequiredAccessForDDLOnCluster() co
     return required_access;
 }
 
+/// By the stored definition, which is also there while `SYSTEM RESTART REPLICA` has taken the table out of the catalog.
+static bool isDefinedAsSharedMergeTree(const StorageID & table_id, ContextPtr context)
+{
+    const auto database = DatabaseCatalog::instance().tryGetDatabase(table_id.database_name);
+    const auto definition = database ? database->tryGetCreateTableQuery(table_id.table_name, context) : nullptr;
+    const auto * create = definition ? definition->as<ASTCreateQuery>() : nullptr;
+    if (!create || !create->storage || !create->storage->engine)
+        return false;
+    const auto & engine = create->storage->engine->name;
+    return engine.starts_with("Shared") && engine.ends_with("MergeTree");
+}
+
 void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr current_context,
                                             const StorageID & target_table_id, bool sync, bool ignore_sync_setting, bool need_ddl_guard,
                                             bool propagate_metadata_transaction)
@@ -1344,7 +1356,10 @@ void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr 
         if (guarded_id.database_name != target_table_id.database_name || guarded_id.table_name != target_table_id.table_name)
             return;
     }
-    if (catalog.tryGetTable(target_table_id, current_context))
+    /// `SYSTEM RESTART REPLICA` takes the table out of the catalog for some time. A `TRUNCATE` that left it out then would be confirmed with
+    /// all rows still there. The query below waits for the `DDLGuard` that the restart holds, and throws if the table does not come back.
+    const bool must_exist = kind == ASTDropQuery::Kind::Truncate && isDefinedAsSharedMergeTree(target_table_id, current_context);
+    if (must_exist || catalog.tryGetTable(target_table_id, current_context))
     {
         /// We create and execute `drop` query for internal table.
         auto drop_query = make_intrusive<ASTDropQuery>();
@@ -1352,7 +1367,7 @@ void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr 
         drop_query->setTable(target_table_id.table_name);
         drop_query->kind = kind;
         drop_query->sync = sync;
-        drop_query->if_exists = true;
+        drop_query->if_exists = !must_exist;
         /// The DDLGuard for this exact name is already held above, and it is not recursive.
         drop_query->no_ddl_lock = need_ddl_guard;
         /// The table belongs to the table the caller operates on, and the caller has authorized the operation on that one.
