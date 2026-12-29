@@ -15,7 +15,7 @@ ColumnsDescription StorageSystemBackgroundSchedulePool::getColumnsDescription()
 {
     return ColumnsDescription
     {
-        {"pool", make_intrusive<DataTypeString>(), "Pool name. Possible values: `schedule` (general purpose schedule pool), `buffer_flush` (pool for flushing Buffer table data), `distributed` (pool for distributed table operations), `message_broker` (pool for message broker operations), `streaming` (pool for streaming queries background jobs), `iceberg` (pool for Iceberg table metadata refresh)."},
+        {"pool", make_intrusive<DataTypeString>(), "Pool name. Possible values: `schedule` (general purpose schedule pool), `buffer_flush` (pool for flushing Buffer table data), `distributed` (pool for distributed table operations), `message_broker` (pool for message broker operations), `streaming` (pool for streaming queries background jobs), `iceberg` (pool for Iceberg table metadata refresh), `shared_merge_tree` (pool for sessions and logs of SharedMergeTree tables)."},
         {"database", make_intrusive<DataTypeString>(), "Database name."},
         {"table", make_intrusive<DataTypeString>(), "Table name."},
         {"table_uuid", make_intrusive<DataTypeUUID>(), "Table UUID."},
@@ -66,6 +66,7 @@ void StorageSystemBackgroundSchedulePool::fillData(MutableColumns & res_columns,
     fill_if_exists(context->getMessageBrokerSchedulePoolIfExists(), "message_broker");
     fill_if_exists(context->getStreamingSchedulePoolIfExists(), "streaming");
     fill_if_exists(context->getIcebergSchedulePoolIfExists(), "iceberg");
+    fill_if_exists(context->getSharedMergeTreeSchedulePoolIfExists(), "shared_merge_tree");
 }
 
 }
