@@ -304,11 +304,10 @@ std::optional<UInt64> SharedMergeTreePartsUpdater::tryGetLogLength() const
 
 Int64 SharedMergeTreePartsUpdater::getOldestUnappliedTime() const
 {
-    Int64 res = oldest_unapplied_time;
+    if (const Int64 since = oldest_unapplied_time)
+        return since;
     std::lock_guard lock(state_mutex);
-    if (const Int64 unread_since = has_unread_since ? has_unread_since->load() : 0; unread_since && (!res || unread_since < res))
-        res = unread_since;
-    return res;
+    return has_unread_since ? has_unread_since->load() : 0;
 }
 
 Int64 SharedMergeTreePartsUpdater::load(const Joined & joined_)
@@ -525,8 +524,8 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         }
         /// The entries before this position were not applied here, and their tokens are not known.
         storage.cleaner->onNewEpoch();
-        /// It belongs to the last session.
-        setNextEntryWatch({});
+        /// The last watch belongs to the last session, and until the first run nobody knows whether there are newer entries.
+        setNextEntryWatch(makeFiredWatch());
         oldest_unapplied_time = 0;
         has_reached_head = false;
         /// The session has written this at the end of the join.
@@ -584,8 +583,9 @@ std::optional<String> SharedMergeTreePartsUpdater::resume(const JoinedPtr & join
     }
     /// The last write can have lost its reply.
     is_published_known = false;
-    /// The last watch belongs to the last session, and until the first run nobody knows whether there are newer entries.
-    setNextEntryWatch(makeFiredWatch());
+    /// As in `activate`. If the watch has fired already, the replica has been behind since then, and not only since this session.
+    if (!next_entry_watch.fired_at || !*next_entry_watch.fired_at)
+        setNextEntryWatch(makeFiredWatch());
     state_changed.notify_all();
     task->schedule();
     resolving_task->schedule();
@@ -784,7 +784,6 @@ void SharedMergeTreePartsUpdater::applyLog()
                 applyEntry(number, entry);
                 storage.cleaner->onEntry(entry, czxid, ctime);
             }
-            oldest_unapplied_time = 0;
 
             if (read->entries.size() < max_entries)
             {
@@ -795,6 +794,8 @@ void SharedMergeTreePartsUpdater::applyLog()
                 /// until then nobody else gets the lock, nobody who waits for the head gets an answer, and no position is written.
                 if (!isWatchingNextEntry() && watchNextEntry(*current))
                     task->schedule();
+                /// Only now, because until then the watch still has the time from before this run.
+                oldest_unapplied_time = 0;
                 break;
             }
             max_entries = getNextReadSize(max_entries, *read);

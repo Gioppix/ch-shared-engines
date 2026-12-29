@@ -20,27 +20,47 @@ trap 'sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"' EXIT
 
 function get_delay()
 {
-    sql "SELECT absolute_delay FROM system.replicas WHERE database = currentDatabase() AND table = 'r2'"
+    sql "SELECT absolute_delay FROM system.replicas WHERE database = currentDatabase() AND table = '$1'"
 }
 
-for replica in 1 2; do
+function wait_for_delay()
+{
+    local table=$1 seconds=$2 delay
+    for _ in {1..300}; do
+        delay=$(get_delay "$table")
+        [[ $delay -ge $seconds ]] && return
+        sleep 0.1
+    done
+    echo "the delay of $table is only $delay"
+}
+
+for replica in 1 2 3; do
     sql "CREATE TABLE r$replica (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/t', '$replica') ORDER BY k
         SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 done
 sql "INSERT INTO r1 VALUES (1)"
 sql "SYSTEM SYNC REPLICA r2"
-echo "at the head: $(get_delay)"
+echo "at the head: $(get_delay r2)"
 
+sql "DETACH TABLE r3"
 sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
+sql "ATTACH TABLE r3"
 sql "INSERT INTO r1 VALUES (2)"
-for _ in {1..300}; do
-    delay=$(get_delay)
-    [[ $delay -ge 2 ]] && break
-    sleep 0.1
-done
-[[ $delay -ge 2 ]] && echo "the updater does not run: the delay grows" || echo "the updater does not run: $delay"
+wait_for_delay r2 2
+echo "the updater does not run any more: the delay grows"
+wait_for_delay r3 2
+echo "it has not run since the table was attached: the delay grows"
+
+wait_for_delay r2 5
+sql "SYSTEM RECONNECT ZOOKEEPER"
+# Works only in the new session.
+sql "INSERT INTO r2 VALUES (3)"
+delay=$(get_delay r2)
+[[ $delay -ge 5 ]] && echo "in a new session: the delay goes on" || echo "in a new session: $delay"
 
 sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
-sql "SYSTEM SYNC REPLICA r2"
-echo "at the head again: $(get_delay)"
-sql "SELECT count() FROM r2"
+for replica in 2 3; do
+    sql "SYSTEM SYNC REPLICA r$replica"
+    echo "at the head again: $(get_delay r$replica)"
+    sql "SELECT count() FROM r$replica"
+done

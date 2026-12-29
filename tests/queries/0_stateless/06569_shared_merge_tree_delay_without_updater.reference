@@ -1,4 +1,8 @@
 at the head: 0
-the updater does not run: the delay grows
+the updater does not run any more: the delay grows
+it has not run since the table was attached: the delay grows
+in a new session: the delay goes on
 at the head again: 0
-2
+3
+at the head again: 0
+3
