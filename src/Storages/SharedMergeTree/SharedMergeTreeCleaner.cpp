@@ -155,7 +155,7 @@ void SharedMergeTreeCleaner::start()
     /// An idle table keeps its tokens, so nothing has to be read for it. After a `CREATE` a round is due.
     std::lock_guard lock(mutex);
     if (!tokens.empty() || due)
-        scheduleNextRun();
+        scheduleNextRun(/*is_urgent=*/ false);
 }
 
 void SharedMergeTreeCleaner::stop()
@@ -180,8 +180,13 @@ void SharedMergeTreeCleaner::onEntry(Int64 number, const SharedMergeTree::LogEnt
 {
     try
     {
+        bool has_many_entries = false;
+        {
+            std::lock_guard lock(mutex);
+            has_many_entries = isMany(waiting.size());
+        }
         /// First, because the entry itself has to go one day, too.
-        scheduleNextRun();
+        scheduleNextRun(/*is_urgent=*/ has_many_entries);
 
         std::lock_guard lock(mutex);
         setDue();
@@ -215,7 +220,7 @@ void SharedMergeTreeCleaner::onNewEpoch()
     must_check_references = true;
     /// The table can have garbage that nobody has removed yet.
     setDue();
-    scheduleNextRun();
+    scheduleNextRun(/*is_urgent=*/ true);
 }
 
 void SharedMergeTreeCleaner::setDue()
@@ -245,25 +250,31 @@ UInt64 SharedMergeTreeCleaner::getRandomDelayMs() const
     return std::uniform_int_distribution<UInt64>(0, max_random_ms)(thread_local_rng);
 }
 
-void SharedMergeTreeCleaner::scheduleNextRun()
+void SharedMergeTreeCleaner::scheduleNextRun(bool is_urgent)
 {
     const UInt64 next_ms = getPeriodMs() + getRandomDelayMs();
     std::lock_guard lock(schedule_mutex);
-    task->scheduleAfter(next_ms, /*overwrite=*/ std::exchange(is_waiting_for_distant_run, false));
+    const bool is_brought_forward = next_run == NextRun::Distant || (is_urgent && next_run == NextRun::AfterLookInVain);
+    if (is_brought_forward)
+        next_run = NextRun::Soon;
+    task->scheduleAfter(next_ms, /*overwrite=*/ is_brought_forward);
 }
 
-void SharedMergeTreeCleaner::scheduleRun(UInt64 next_ms, bool is_distant)
+void SharedMergeTreeCleaner::scheduleRun(UInt64 next_ms, NextRun kind)
 {
     /// A lost epoch is closed as soon as its time is over.
     for (const auto & [_, observed] : observed_epochs)
         next_ms = std::min(next_ms, observed.wait_ms - std::min(observed.wait_ms, observed.watch.elapsedMilliseconds()));
     if (const auto sweep_delay_ms = getSweepDelayMs())
         next_ms = std::min(next_ms, *sweep_delay_ms);
-    next_ms = std::max(next_ms, getPeriodMs()) + getRandomDelayMs();
+    const UInt64 period_ms = getPeriodMs();
+    if (next_ms <= period_ms)
+        kind = NextRun::Soon;
+    next_ms = std::max(next_ms, period_ms) + getRandomDelayMs();
     std::lock_guard lock(schedule_mutex);
     /// Not if a new entry has scheduled a run already.
     if (task->scheduleAfter(next_ms, /*overwrite=*/ false))
-        is_waiting_for_distant_run = is_distant;
+        next_run = kind;
 }
 
 void SharedMergeTreeCleaner::scheduleDistantRun()
@@ -278,7 +289,7 @@ void SharedMergeTreeCleaner::scheduleDistantRun()
     std::lock_guard lock(schedule_mutex);
     /// Not if a new entry has scheduled a round already.
     if (task->scheduleAfter(std::max<Int64>(1000, *delay_ms), /*overwrite=*/ false))
-        is_waiting_for_distant_run = true;
+        next_run = NextRun::Distant;
 }
 
 void SharedMergeTreeCleaner::setKeeperTime(Int64 time_ms)
@@ -365,7 +376,7 @@ bool SharedMergeTreeCleaner::isRoundNeeded(const Joined & current)
             finish(estimate, estimate.is_finished && observed_epochs.empty());
             look_delay_ms = period_ms;
             if (estimate.wait_ms || !observed_epochs.empty() || getSweepDelayMs())
-                scheduleRun(estimate.wait_ms.value_or(std::numeric_limits<UInt32>::max()), /*is_distant=*/ true);
+                scheduleRun(estimate.wait_ms.value_or(std::numeric_limits<UInt32>::max()), NextRun::Distant);
             return false;
         }
     }
@@ -403,7 +414,7 @@ bool SharedMergeTreeCleaner::isRoundNeeded(const Joined & current)
 
     finish(estimate, estimate.is_finished && is_everybody_active);
     look_delay_ms = has_many_entries ? period_ms : std::min(2 * std::max(look_delay_ms, period_ms), max_delay_periods * period_ms);
-    scheduleRun(look_delay_ms, /*is_distant=*/ false);
+    scheduleRun(look_delay_ms, NextRun::AfterLookInVain);
     return false;
 }
 
@@ -412,7 +423,7 @@ void SharedMergeTreeCleaner::run()
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeCleaner::run");
     {
         std::lock_guard lock(schedule_mutex);
-        is_waiting_for_distant_run = false;
+        next_run = NextRun::Soon;
     }
     /// `wakeup` starts it again.
     if (isStopped())
@@ -496,14 +507,19 @@ void SharedMergeTreeCleaner::run()
         writeLastCleaning(*current);
     must_repeat_round |= !round_error.empty();
     const UInt64 period_ms = getPeriodMs();
-    if (is_done || has_removed_something || current_sweep)
+    bool has_many_entries = false;
+    {
+        std::lock_guard lock(mutex);
+        has_many_entries = isMany(waiting.size());
+    }
+    if (is_done || has_removed_something || has_many_entries || current_sweep)
         look_delay_ms = period_ms;
     else
         look_delay_ms = std::min(2 * std::max(look_delay_ms, period_ms), max_delay_periods * period_ms);
     if (is_done)
         scheduleDistantRun();
     else
-        scheduleRun(look_delay_ms, /*is_distant=*/ false);
+        scheduleRun(look_delay_ms, NextRun::AfterLookInVain);
     std::lock_guard lock(mutex);
     if (!had_lease && !is_done)
         is_full_round_requested |= was_requested;

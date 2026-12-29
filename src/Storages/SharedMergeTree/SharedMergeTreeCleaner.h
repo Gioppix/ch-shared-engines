@@ -101,9 +101,11 @@ private:
     };
 
     void run();
-    void scheduleNextRun();
-    /// `is_distant`: a new entry brings it forward.
-    void scheduleRun(UInt64 next_ms, bool is_distant);
+    /// In one period, unless a run is scheduled already. One that is far away is brought forward, see `NextRun`. `is_urgent`: many entries
+    /// wait, or the epoch is new.
+    void scheduleNextRun(bool is_urgent);
+    enum class NextRun : UInt8;
+    void scheduleRun(UInt64 next_ms, NextRun kind);
     UInt64 getPeriodMs() const;
     /// So that the replicas of a table do not all begin at the same time.
     UInt64 getRandomDelayMs() const;
@@ -266,8 +268,17 @@ private:
 
     /// Taken after `mutex`.
     std::mutex schedule_mutex;
-    /// The next round is far away, so a new entry has to bring it forward.
-    bool is_waiting_for_distant_run = false;
+    /// What brings the scheduled run forward to one period from now. Only once, otherwise each further entry would push it back again.
+    enum class NextRun : UInt8
+    {
+        /// Nothing, it comes soon.
+        Soon,
+        /// Many entries or a new epoch. The last look at Keeper was in vain, and a few entries more do not change that.
+        AfterLookInVain,
+        /// Any entry. Until then, nothing has to go.
+        Distant,
+    };
+    NextRun next_run = NextRun::Soon;
 
     /// The lease of another replica, as long as it is the same one. Used only by the task.
     struct ObservedLease
