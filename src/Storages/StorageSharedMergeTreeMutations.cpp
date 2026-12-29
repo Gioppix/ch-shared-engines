@@ -465,8 +465,13 @@ void StorageSharedMergeTree::waitForDoneMutation(const String & id, UInt64 mutat
             checkMutationStatus(status, {id});
             if (status->is_done)
                 break;
+            /// It reads the parts, and their lock is never taken after this one.
+            lock.unlock();
             throwIfHeldBack(id);
-            mutation_statuses_changed.wait_for(lock, std::chrono::milliseconds(max_wait_ms));
+            lock.lock();
+            /// It can have been done meanwhile, and nobody notifies again.
+            if (const auto own = mutation_statuses.find(id); own == mutation_statuses.end() || !own->second.is_done)
+                mutation_statuses_changed.wait_for(lock, std::chrono::milliseconds(max_wait_ms));
         }
     }
     /// Otherwise it would run again after a recovery, and until then queries would see the rows that it has deleted.
@@ -483,21 +488,42 @@ void StorageSharedMergeTree::throwIfHeldBack(const String & id) const
     if (own == entries.end())
         return;
     const auto & own_blocks = own->second->block_numbers;
-    for (const auto & [earlier_id, earlier] : entries)
+
+    struct Failure
     {
-        const auto it = mutation_statuses.find(earlier_id);
-        if (it == mutation_statuses.end() || it->second.is_done || it->second.latest_fail_reason.empty())
-            continue;
-        const auto & part = it->second.latest_failed_part;
-        const auto partition = MergeTreePartInfo::fromPartName(part, format_version).getPartitionId();
-        const auto own_block = own_blocks.find(partition);
-        const auto earlier_block = earlier->block_numbers.find(partition);
-        if (own_block == own_blocks.end() || earlier_block == earlier->block_numbers.end() || earlier_block->second >= own_block->second)
+        String mutation_id;
+        String part;
+        String partition;
+        String reason;
+    };
+    VectorWithMemoryTracking<Failure> failures;
+    {
+        std::lock_guard lock(mutation_statuses_mutex);
+        for (const auto & [earlier_id, earlier] : entries)
+        {
+            const auto it = mutation_statuses.find(earlier_id);
+            if (it == mutation_statuses.end() || it->second.is_done || it->second.latest_fail_reason.empty())
+                continue;
+            const auto & part = it->second.latest_failed_part;
+            const auto partition = MergeTreePartInfo::fromPartName(part, format_version).getPartitionId();
+            const auto own_block = own_blocks.find(partition);
+            const auto earlier_block = earlier->block_numbers.find(partition);
+            if (own_block != own_blocks.end() && earlier_block != earlier->block_numbers.end() && earlier_block->second < own_block->second)
+                failures.push_back({earlier_id, part, partition, it->second.latest_fail_reason});
+        }
+    }
+
+    for (const auto & failure : failures)
+    {
+        /// The status keeps the error until the whole mutation is done, also if another replica has mutated the part meanwhile, or if the part was
+        /// merged or dropped. Then it has another name or is gone, and the error does not hold anybody back.
+        const auto snapshot = updater->getSnapshot({failure.partition});
+        if (std::ranges::none_of(snapshot.parts, [&](const auto & part) { return part.record->name == failure.part; }))
             continue;
         throw Exception(ErrorCodes::UNFINISHED,
             "The mutation {} was accepted, but it has to wait for the earlier mutation {}, which fails for the part {}: {} "
             "The mutation {} is not lost and goes on when the earlier one is done, or was given up with KILL MUTATION. Do not repeat the statement, "
-            "otherwise it is applied twice", id, earlier_id, part, it->second.latest_fail_reason, id);
+            "otherwise it is applied twice", id, failure.mutation_id, failure.part, failure.reason, id);
     }
 }
 

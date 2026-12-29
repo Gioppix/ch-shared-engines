@@ -11,3 +11,7 @@ the first one fails
 -- after KILL MUTATION
 1	115
 2	115
+-- the failed part is gone, and the earlier mutation still runs in another partition
+11
+0000000000	0	1_0_0_0
+0000000001	1	
