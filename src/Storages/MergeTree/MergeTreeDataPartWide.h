@@ -54,15 +54,14 @@ public:
 
     void loadMarksToCache(const Names & column_names, MarkCache * mark_cache) const override;
 
-    /// Starts to load the marks of these columns into the mark cache, on the threads that also load them for the readers. Adds the
-    /// loaders to `loaders`, until there are `max_loaders` of them. The destructor of a loader waits, or cancels it if it has not begun.
-    void startLoadingMarks(
-        const Names & column_names,
-        MarkCache * mark_cache,
-        const MergeTreeReaderSettings & reader_settings,
-        ThreadPool & pool,
-        size_t max_loaders,
-        VectorWithMemoryTracking<std::unique_ptr<MergeTreeMarksLoader>> & loaders) const;
+    /// The streams of these columns whose marks a reader needs. Without columns with dynamic subcolumns: which of their streams are read is only
+    /// known after their prefix was read.
+    Names getStreamsWithMarks(const Names & column_names) const;
+
+    /// Starts to load the marks of the stream into the mark cache, on the threads that also load them for the readers. The destructor of the
+    /// loader waits, or cancels it if it has not begun.
+    std::unique_ptr<MergeTreeMarksLoader> startLoadingMarks(
+        const String & stream_name, MarkCache * mark_cache, const MergeTreeReaderSettings & reader_settings, ThreadPool & pool) const;
     void removeMarksFromCache(MarkCache * mark_cache) const override;
 
     static void loadIndexGranularityImpl(

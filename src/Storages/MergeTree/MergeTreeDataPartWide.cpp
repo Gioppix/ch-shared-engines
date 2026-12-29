@@ -495,20 +495,12 @@ void MergeTreeDataPartWide::loadMarksToCache(const Names & column_names, MarkCac
         loader->loadMarks();
 }
 
-void MergeTreeDataPartWide::startLoadingMarks(
-    const Names & column_names,
-    MarkCache * mark_cache,
-    const MergeTreeReaderSettings & reader_settings,
-    ThreadPool & pool,
-    size_t max_loaders,
-    VectorWithMemoryTracking<std::unique_ptr<MergeTreeMarksLoader>> & loaders) const
+Names MergeTreeDataPartWide::getStreamsWithMarks(const Names & column_names) const
 {
-    const auto info_for_read = std::make_shared<LoadedMergeTreeDataPartInfoForReader>(shared_from_this(), std::make_shared<AlterConversions>());
-
+    Names res;
     for (const auto & column_name : column_names)
     {
-        /// Virtual columns and columns that the part does not have need no marks. Which streams of a column with dynamic subcolumns
-        /// are read is only known after its prefix was read.
+        /// Virtual columns and columns that the part does not have need no marks.
         const auto column = tryGetColumn(column_name);
         if (!column || column->isSubcolumn() || column->type->hasDynamicSubcolumns())
             continue;
@@ -516,25 +508,30 @@ void MergeTreeDataPartWide::startLoadingMarks(
         forEachExistingStreamOfColumn(column_name, [&](const String & stream_name)
         {
             /// The reader does not need the marks of an empty file either.
-            if (loaders.size() >= max_loaders || !getFileSizeOrZero(stream_name + DATA_FILE_EXTENSION))
-                return;
-
-            auto loader = std::make_unique<MergeTreeMarksLoader>(
-                info_for_read,
-                mark_cache,
-                index_granularity_info.getMarksFilePath(stream_name),
-                index_granularity->getMarksCount(),
-                index_granularity_info,
-                /*save_marks_in_cache=*/ true,
-                reader_settings.read_settings,
-                &pool,
-                /*num_columns_in_mark=*/ 1,
-                reader_settings.use_streaming_marks_compression);
-
-            loader->startAsyncLoad();
-            loaders.push_back(std::move(loader));
+            if (getFileSizeOrZero(stream_name + DATA_FILE_EXTENSION))
+                res.push_back(stream_name);
         });
     }
+    return res;
+}
+
+std::unique_ptr<MergeTreeMarksLoader> MergeTreeDataPartWide::startLoadingMarks(
+    const String & stream_name, MarkCache * mark_cache, const MergeTreeReaderSettings & reader_settings, ThreadPool & pool) const
+{
+    auto loader = std::make_unique<MergeTreeMarksLoader>(
+        std::make_shared<LoadedMergeTreeDataPartInfoForReader>(shared_from_this(), std::make_shared<AlterConversions>()),
+        mark_cache,
+        index_granularity_info.getMarksFilePath(stream_name),
+        index_granularity->getMarksCount(),
+        index_granularity_info,
+        /*save_marks_in_cache=*/ true,
+        reader_settings.read_settings,
+        &pool,
+        /*num_columns_in_mark=*/ 1,
+        reader_settings.use_streaming_marks_compression);
+
+    loader->startAsyncLoad();
+    return loader;
 }
 
 void MergeTreeDataPartWide::removeMarksFromCache(MarkCache * mark_cache) const

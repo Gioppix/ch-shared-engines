@@ -446,22 +446,39 @@ MergeTreeDataSelectExecutor::MarksLoaders MergeTreeDataSelectExecutor::loadMarks
     if (!mark_cache || !mark_cache->maxSizeInBytes())
         return res;
 
-    auto & pool = context->getLoadMarksThreadpool();
-    const size_t max_threads = pool.getMaxThreads();
-    const size_t max_files = max_threads - std::min(max_threads, pool.active());
+    /// Requests that nobody needs must not cost much, neither money nor time. With more files, there usually are many parts, and then the query
+    /// waits for the slowest of them anyway.
+    static constexpr size_t max_files = 16;
+
+    VectorWithMemoryTracking<std::pair<const MergeTreeDataPartWide *, Names>> streams_of_parts;
+    size_t num_files = 0;
     for (const auto & part : parts)
     {
-        if (res.size() >= max_files)
-            break;
+        if (part.data_part->isIndexInMemory())
+            continue;
 
         /// The archive of a packed part begins with the primary index and the marks, so they come with one request anyway.
         const auto * wide_part = typeid_cast<const MergeTreeDataPartWide *>(part.data_part.get());
         if (!wide_part || wide_part->getDataPartStorage().getType() != MergeTreeDataPartStorageType::Full
-            || !wide_part->isStoredOnRemoteDisk() || wide_part->isIndexInMemory() || !wide_part->getIndexSizeFromFile().data_uncompressed)
+            || !wide_part->isStoredOnRemoteDisk() || !wide_part->getIndexSizeFromFile().data_uncompressed)
             continue;
 
-        wide_part->startLoadingMarks(columns, mark_cache.get(), reader_settings, pool, max_files, res);
+        auto streams = wide_part->getStreamsWithMarks(columns);
+        num_files += streams.size();
+        if (num_files > max_files)
+            return res;
+        streams_of_parts.emplace_back(wide_part, std::move(streams));
     }
+
+    /// Without free threads, the requests would not begin together with the one for the primary index.
+    auto & pool = context->getLoadMarksThreadpool();
+    if (pool.active() + num_files > pool.getMaxThreads())
+        return res;
+
+    res.reserve(num_files);
+    for (const auto & [part, streams] : streams_of_parts)
+        for (const auto & stream_name : streams)
+            res.push_back(part->startLoadingMarks(stream_name, mark_cache.get(), reader_settings, pool));
     return res;
 }
 

@@ -4,6 +4,7 @@
 555	1110	555
 555	1110	555
 1
+8
 777	1554	777
 2000	1498500	another part
 1 with the primary index	1	1
@@ -13,4 +14,5 @@
 5 another engine	1	0
 6 explain	0	0
 7 the second query	0	1
+8 many parts	0	0
 4	1

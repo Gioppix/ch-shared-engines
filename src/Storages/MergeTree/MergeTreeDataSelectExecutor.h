@@ -303,9 +303,9 @@ public:
     };
 
     /// Only for `SharedMergeTree`, and only for parts whose primary index is not in memory. It is in vain for a part that the primary index
-    /// excludes. So it never starts more files than the pool has free threads: then each request begins at once, together with the one
-    /// for the primary index, and the destructors of the loaders wait for one round of requests at most. The loaders have to live until
-    /// the primary index was used.
+    /// excludes. So nothing is loaded if all parts together have more than a few files, or if the pool has not enough free threads: then
+    /// each request begins at once, together with the one for the primary index, and the destructors of the loaders wait for one round of
+    /// requests at most. The loaders have to live until the primary index was used.
     static MarksLoaders loadMarksAhead(const RangesInDataParts & parts, const ReadAfterAnalysis * read);
 
     /// Whether fewer than `limit` marks of the parts are left to read after the primary key analysis.
