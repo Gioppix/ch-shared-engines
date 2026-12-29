@@ -14,9 +14,7 @@
 #include <Interpreters/MutationsInterpreter.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/ASTAlterQuery.h>
-#include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTIdentifier.h>
-#include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTSetQuery.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -646,10 +644,7 @@ bool StorageSharedMergeTree::hasStructureOfReplicatedDefinition(const ASTPtr & c
     const auto & columns_node = dynamic_cast<const Coordination::GetResponse &>(*responses.at(1));
 
     const Schema schema{.metadata = metadata_node.data, .columns = columns_node.data, .version = metadata_node.stat.version};
-    auto metadata = getMetadataWithSchema(schema, getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true)).metadata;
-    const auto & create = create_query->as<const ASTCreateQuery &>();
-    metadata.comment = create.comment ? create.comment->as<ASTLiteral &>().value.safeGet<String>() : "";
-    return hasStructure(create_query, metadata);
+    return hasStructure(create_query, getMetadataWithSchema(schema, getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true)).metadata);
 }
 
 void StorageSharedMergeTree::checkSchema(const Schema & schema) const

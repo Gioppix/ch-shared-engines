@@ -2301,8 +2301,11 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
     }
     LOG_INFO(log, "All tables are created successfully");
 
+    /// The table of a single shard is always right.
+    const auto cluster = tryGetCluster();
     for (const auto & [_, table_name] : zk_replicated_id_to_name)
-        checkStructureAfterRecovery(current_zookeeper, table_name, table_name_to_metadata.at(table_name), max_log_ptr);
+        if (!cluster || cluster->getShardsInfo().size() > 1)
+            checkStructureAfterRecovery(current_zookeeper, table_name, table_name_to_metadata.at(table_name), max_log_ptr);
 
     UInt32 first_entry_to_mark_finished = new_replica ? max_log_ptr_at_creation : our_log_ptr;
     /// NOTE first_entry_to_mark_finished can be 0 if our replica has crashed just after creating its nodes in ZK,
