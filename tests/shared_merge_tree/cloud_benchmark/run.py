@@ -26,6 +26,7 @@ import urllib.request
 import uuid
 
 from connection import ClickHouseError, Side, hidden
+from limits import differences
 
 HERE = Path(__file__).resolve().parent
 PINNED = "lookup_hot, our servers on as many cores"
@@ -186,7 +187,10 @@ class Session:
             if side.replicas != self.rig["replicas"] and not args.rehearsal:
                 raise ValueError(f"{side.name} has {side.replicas} replicas, the rig has {self.rig['replicas']}")
         self.sides["ours"].settings = {**self.list["settings"]["ours_only"], **self.sides["ours"].settings}
-        self.identity = {"workloads_sha256": hashlib.sha256(text).hexdigest(), "session": args.session, "rig": args.rig, "rehearsal": args.rehearsal}
+        # The way of measuring changes the numbers too, so report.py does not combine sessions of different versions.
+        driver = b"".join((HERE / name).read_bytes() for name in ("run.py", "connection.py"))
+        self.identity = {"workloads_sha256": hashlib.sha256(text).hexdigest(), "driver_sha256": hashlib.sha256(driver).hexdigest(),
+                         "session": args.session, "rig": args.rig, "rehearsal": args.rehearsal}
         self.seed = args.session
         versions = {name: side.client.value("SELECT version()") for name, side in self.sides.items()}
         older = min((tuple(map(int, version.split(".")[:2])) for version in versions.values()))
@@ -213,8 +217,7 @@ class Session:
         # The rule of the control queries can have lowered it.
         facts["ours"]["cpu_limit"] = sorted(float(row["value"]) for row in self.sides["ours"].everywhere("value", "system.asynchronous_metrics", "metric = 'CGroupMaxCPU'"))
         limits = self.limits()
-        if not all(server["accounts_kept"] for server in limits):
-            raise RuntimeError("limits.py does not run on all of our servers")
+        self.check_limits(limits)
         self.write([{"facts": facts, "limits": limits, "started": time.time(), "cold_step": args.cold_step}])
 
     def limits(self):
@@ -229,6 +232,13 @@ class Session:
             raise RuntimeError(f"the command `limits` answered for {len(servers)} servers")
         return servers
 
+    def check_limits(self, servers):
+        for number, server in enumerate(servers, 1):
+            if not server["accounts_kept"]:
+                raise RuntimeError(f"limits.py does not run on our server {number}")
+            if wrong := differences(server, self.rig):
+                raise RuntimeError(f"our server {number} does not have the limits of the rig: {', '.join(wrong)}")
+
     def read_finished(self):
         """The finished units. Removes the rest of an interrupted write."""
         if not self.path.exists():
@@ -239,8 +249,8 @@ class Session:
                 record = json.loads(line)
             except json.JSONDecodeError:
                 break
-            if {key: record[key] for key in self.identity} != self.identity:
-                raise RuntimeError(f"{self.path} belongs to another session, rig or version of workloads.json")
+            if {key: record.get(key) for key in self.identity} != self.identity:
+                raise RuntimeError(f"{self.path} belongs to another session, rig or version of workloads.json, run.py or connection.py")
             kept.append(line)
             if "unit" in record:
                 done.add(tuple(record["unit"]))
@@ -894,7 +904,10 @@ def main():
         parser.error(f"unknown classes {sorted(set(chosen) - set(known))}")
     for name in chosen:
         getattr(session, name)()
-    session.write([{"finished": chosen, "limits": session.limits(), "at": time.time()}])
+    limits = session.limits()
+    session.write([{"finished": chosen, "limits": limits, "at": time.time()}])
+    # The results stay, but report.py refuses them.
+    session.check_limits(limits)
 
 
 if __name__ == "__main__":

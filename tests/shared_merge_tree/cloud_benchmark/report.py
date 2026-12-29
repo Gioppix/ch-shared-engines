@@ -14,6 +14,8 @@ from pathlib import Path
 import statistics
 import sys
 
+from limits import differences
+
 HERE = Path(__file__).resolve().parent
 # Quantiles of the t distribution for 97.5 %, by degrees of freedom.
 T = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160,
@@ -50,14 +52,14 @@ def different_answers(records):
     return result
 
 
-def limits_kept(records):
-    """Whether limits.py ran on our servers from the start of each run of run.py to its end. Otherwise they may have had more network than the rig.
-    Between two runs it may be started again, for the rule of the control queries."""
+def limits_kept(records, rigs):
+    """Whether our servers had the limits of the rig, and limits.py ran on them, from the start of each run of run.py to its end. Otherwise they may
+    have had more than the rig. Between two runs it may be started again, for the rule of the control queries."""
     started, finished = None, False
     for record in records:
         if "limits" not in record:
             continue
-        now = [server["started"] for server in record["limits"] if server["accounts_kept"]]
+        now = [server["started"] for server in record["limits"] if server["accounts_kept"] and not differences(server, rigs[record["rig"]])]
         if not now or len(now) != len(record["limits"]) or (started and now != started):
             return False
         finished = "finished" in record
@@ -65,16 +67,20 @@ def limits_kept(records):
     return finished
 
 
-def read_session(folder, sha, rehearsal):
+def read_records(folder):
+    return [json.loads(line) for line in (folder / "results.jsonl").read_text().splitlines()]
+
+
+def read_session(folder, sha, rehearsal, rigs):
     """{class: {item: ratio, "failed by ours", "failed by cloud" or "failed by both"}}, the facts and the answers that differ."""
-    records = [json.loads(line) for line in (folder / "results.jsonl").read_text().splitlines()]
+    records = read_records(folder)
     for record in records:
         if record["workloads_sha256"] != sha:
             raise Refused(f"{folder} was measured with another version of workloads.json")
         if record["rehearsal"] and not rehearsal:
             raise Refused(f"{folder} is a rehearsal")
-    if not rehearsal and not limits_kept(records):
-        raise Refused(f"{folder}: the limits of our servers were not kept until the end")
+    if not rehearsal and not limits_kept(records, rigs):
+        raise Refused(f"{folder}: our servers did not have the limits of the rig from the start to the end")
     values = collections.defaultdict(lambda: collections.defaultdict(list))
     failed = collections.defaultdict(set)
     runs = collections.Counter()
@@ -156,6 +162,16 @@ def decide(first, second, name, rule):
     return ("met" if first_verdict(two, rule) == "met" and both[0] <= 1 else "not shown"), text
 
 
+def without_quota(sessions, clients, rule):
+    """Why lookup_hot is not met with our servers on as many cores as their quota has CPUs, or None. The kind of the CPU limit decides the percentiles
+    with many clients, so the claim has to say so. A round without a number for one of the items does not show anything."""
+    for name in (f"{count} clients, {percentile}" for count in clients for percentile in PERCENTILES["lookup_hot"]):
+        if any(isinstance(ratios.get(PINNED, {}).get(name, "not measured"), str) for ratios, _, _ in sessions):
+            return f"{name} has no number in at least one session"
+    values = scores(sessions, PINNED)
+    return None if first_verdict(values, rule) == "met" else "{:.3f} ({:.3f} to {:.3f})".format(*interval(values))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--first", type=Path, nargs="+", required=True)
@@ -168,7 +184,10 @@ def main():
     claim = not args.rehearsal and len(args.first) == count and len(args.second) in (0, count)
     if not claim and not args.rehearsal and len(args.first) != workloads["sessions"]["first"]["count"]:
         raise Refused(f"a series has {count} sessions")
-    first, second = ([read_session(folder, sha, args.rehearsal) for folder in folders] for folders in (args.first, args.second))
+    first, second = ([read_session(folder, sha, args.rehearsal, workloads["rigs"]) for folder in folders] for folders in (args.first, args.second))
+    drivers = {record.get("driver_sha256") for folder in [*args.first, *args.second] for record in read_records(folder)}
+    if claim and (len(drivers) != 1 or None in drivers):
+        raise Refused("the sessions were not all measured with the same version of run.py and connection.py")
     if not claim:
         print("NO DECISION: " + ("a rehearsal" if args.rehearsal else "the first small session") + ". The numbers only show that the scripts work.\n")
     print("| Class | Ours / Cloud, 95 % interval | Verdict |\n|---|---|---|")
@@ -210,11 +229,9 @@ def main():
         rest = {name: verdict for name, verdict in verdicts.items() if verdict != "met"}
         print(f"\nAt least as fast as Cloud in {len(good)} of {len(verdicts)} classes" + (f". Not: {', '.join(f'{name} ({verdict})' for name, verdict in rest.items())}" if rest else ", in all of them") + ".")
         print("Our servers had a CPU quota on larger machines, with the network and the disk of machines of the size of the rig.")
-        # The kind of the CPU limit decides the percentiles with many clients, so the claim has to stand without the quota, too.
-        pinned = scores(first + second, PINNED)
-        if verdicts.get("lookup_hot") == "met" and (isinstance(pinned, str) or first_verdict(pinned, rule) != "met"):
-            print("lookup_hot is not met with our servers on as many cores: "
-                  + (pinned if isinstance(pinned, str) else f"{math.exp(statistics.fmean(pinned)):.3f}") + ".")
+        clients = next(item["clients"] for item in workloads["classes"] if item["id"] == "lookup_hot")
+        if verdicts["lookup_hot"] == "met" and (reason := without_quota(first + second, clients, rule)):
+            print(f"lookup_hot is not met with our servers on as many cores: {reason}.")
 
 
 if __name__ == "__main__":
