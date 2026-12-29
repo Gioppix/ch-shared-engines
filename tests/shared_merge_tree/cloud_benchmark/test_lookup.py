@@ -19,7 +19,7 @@ class HotLookup(unittest.TestCase):
         def loop(clients, seconds, step):
             return ([100.0], errors, 10) if seconds == 10 else ([3.0], [], 30)
 
-        with patch("run.closed_loop", loop):
+        with patch("run.closed_loop_in_processes", loop):
             session.lookup_hot()
         return session.write.call_args.args[0][0]["results"]["ours"][0]
 

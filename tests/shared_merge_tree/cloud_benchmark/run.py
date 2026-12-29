@@ -12,6 +12,8 @@ import argparse
 import hashlib
 import json
 import math
+import multiprocessing
+import os
 from pathlib import Path
 import random
 import re
@@ -63,6 +65,49 @@ def build_options(side):
             if options.get(name) not in ("ON", "1"):
                 print(f"Warning: {name} is not enabled on replica {replica} of our server", file=sys.stderr)
     return builds
+
+
+def closed_loop_in_processes(count, seconds, step):
+    """The same as `closed_loop`, with one process for each core of this machine. The threads of one Python process send only about 3,000 requests per
+    second together, so most of 32 clients would wait for each other and not for the server. Nothing that `step` changes gets back to the caller."""
+    number = min(count, os.cpu_count())
+    context = multiprocessing.get_context("fork")
+    barrier, end = context.Barrier(count + 1), context.Value("d", 0.0)
+
+    def process(first, pipe):
+        times, errors = [], []
+
+        def loop(index):
+            barrier.wait()
+            while time.perf_counter() < end.value:
+                try:
+                    times.append(step(index) * 1000)
+                except Exception as error:
+                    errors.append(repr(error)[:300])
+                    return
+        threads = [threading.Thread(target=loop, args=(index,)) for index in range(first, count, number)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        pipe.send((times, errors))
+
+    pipes, processes = [], []
+    for first in range(number):
+        ours, theirs = context.Pipe(duplex=False)
+        processes.append(context.Process(target=process, args=(first, theirs), daemon=True))
+        processes[-1].start()
+        # So that a process that dies is an EOFError and not a wait for ever.
+        theirs.close()
+        pipes.append(ours)
+    start = time.perf_counter()
+    end.value = start + seconds
+    barrier.wait()
+    results = [pipe.recv() for pipe in pipes]
+    seconds = time.perf_counter() - start
+    for one in processes:
+        one.join()
+    return [value for times, _ in results for value in times], [error for _, errors in results for error in errors], seconds
 
 
 def closed_loop(count, seconds, step):
@@ -531,9 +576,7 @@ class Session:
 
                     def one(side):
                         connections = [side.connect(index) for index in range(clients)]
-                        seeds = [random.Random(f"{seed}-{index}") for index in range(clients)]
-
-                        prefix, counting = f"compare-{uuid.uuid4()}", [""]
+                        prefix, counting, seeds = f"compare-{uuid.uuid4()}", [""], []
 
                         def step(index):
                             row = seeds[index].randrange(rows)
@@ -542,11 +585,13 @@ class Session:
                             if body != f"{row}\n".encode():
                                 raise RuntimeError(f"wrong answer for {row}")
                             return seconds
-                        _, errors, _ = closed_loop(clients, self.small(10, 5), step)
+                        # Other rows than those that are measured.
+                        seeds[:] = [random.Random(f"{seed}-{index}-warm") for index in range(clients)]
+                        _, errors, _ = closed_loop_in_processes(clients, self.small(10, 5), step)
                         if errors:
                             raise ClickHouseError(f"lookup warm-up: {errors[0]}")
-                        counting[0] = prefix
-                        times, errors, seconds = closed_loop(clients, self.small(item["seconds"], 10), step)
+                        counting[0], seeds[:] = prefix, [random.Random(f"{seed}-{index}") for index in range(clients)]
+                        times, errors, seconds = closed_loop_in_processes(clients, self.small(item["seconds"], 10), step)
                         return self.latencies(times, errors, seconds, clients, self.server_times(side, prefix))
                     return self.alternate(rng, one)
                 self.unit(name, f"{clients} clients", number, measure)
@@ -789,7 +834,7 @@ class Session:
             def way(rng):
                 def one(side):
                     connections = [side.connect(index) for index in range(clients)]
-                    return self.latencies(*closed_loop(clients, self.small(10, 5), lambda index: connections[index].execute("SELECT 1")[1]), clients)
+                    return self.latencies(*closed_loop_in_processes(clients, self.small(10, 5), lambda index: connections[index].execute("SELECT 1")[1]), clients)
                 return self.alternate(rng, one)
             self.unit("way to the server", f"SELECT 1, {clients} clients", 0, way)
 
