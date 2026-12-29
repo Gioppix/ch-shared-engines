@@ -26,6 +26,7 @@ import uuid
 from connection import ClickHouseError, Side, hidden
 
 HERE = Path(__file__).resolve().parent
+PINNED = "lookup_hot, our servers on as many cores"
 CACHES = ["FILESYSTEM CACHE", "PAGE CACHE", "MARK CACHE", "PRIMARY INDEX CACHE", "UNCOMPRESSED CACHE", "INDEX MARK CACHE",
           "INDEX UNCOMPRESSED CACHE", "QUERY CONDITION CACHE", "QUERY CACHE"]
 COUNTERS = ["ReadBufferFromS3Bytes", "CachedReadBufferReadFromSourceBytes", "DiskS3GetObject", "DiskS3PutObject", "ZooKeeperTransactions",
@@ -144,6 +145,8 @@ class Session:
         facts = {name: side.client.rows("SELECT version() AS version, (SELECT value FROM system.settings WHERE name = 'max_threads') AS default_threads")[0]
                  | {"replicas": side.replicas} for name, side in self.sides.items()}
         facts["ours"]["build_options"] = build_options(self.sides["ours"])
+        # The rule of the control queries can have lowered it.
+        facts["ours"]["cpu_limit"] = sorted(float(row["value"]) for row in self.sides["ours"].everywhere("value", "system.asynchronous_metrics", "metric = 'CGroupMaxCPU'"))
         self.write([{"facts": facts, "started": time.time(), "cold_step": args.cold_step}])
 
     def read_finished(self):
@@ -535,7 +538,7 @@ class Session:
             return
         subprocess.run(config["pin_cores"], check=True)
         try:
-            self.lookup_hot("lookup_hot, our servers on as many cores", rounds=1)
+            self.lookup_hot(PINNED, rounds=1)
         finally:
             subprocess.run(config["unpin_cores"], check=True)
 

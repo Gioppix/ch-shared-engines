@@ -26,11 +26,24 @@ Our servers run on machines with 16 cores and have a quota of 4 or 7 CPUs. In th
 
 We measured this with our own engine and with `ReplicatedMergeTree` before the decision. For 32 clients with point lookups on servers with 4 CPUs, the median was 1.4 ms with a quota and 6.0 ms with 4 cores, the 99th percentile 63 and 18 ms, and the queries per second were the same within 3 %. Both engines behaved in the same way. So in `lookup_hot` the percentiles can compare two kinds of CPU limits instead of two engines.
 
+**The quota makes our own score better.** With 32 clients the median gets 4.4 times better and the 99th percentile 3.4 times worse, and both have the same weight. So the ratio of the whole class gets smaller by about 6 %, if nothing changes with one client. That is more than the 5 % for the noise, so it can decide the class.
+
+**The larger machines also have more network and disk**, by the list of AWS:
+
+| | `m7gd.xlarge` | `m7gd.2xlarge` | `m7gd.4xlarge` |
+|---|---:|---:|---:|
+| Used before for | the small rig | the full rig | |
+| Network, baseline, Gbps | 1.876 | 3.75 | 7.5 |
+| Local NVMe, random reads per second | 67,083 | 134,167 | 268,333 |
+
+So the small rig has four times as much as before and the full one twice as much, which can matter for cold reads, merges and inserts. We do not limit them to the old values. What Cloud has is not known, so any limit would be arbitrary, and for some minutes the small machines also reach much more than their baseline. For each read, the bytes that came from S3 are stored with the result, so everybody can compare them with these numbers. For merges and inserts they are not.
+
 **That Cloud has a quota is a guess from outside.** The times of its queries with many clients had the shape of a quota in the rehearsal. We do not know how it limits the CPU. So this is what keeps everybody able to judge the choice:
 
 - The `control` queries still decide how much CPU our servers get, and their ratio on all cores and on one core is a part of the claim.
 - The queries per second of `lookup_hot` are reported next to its percentiles.
-- One round of `lookup_hot` runs with our servers on as many cores as the quota has CPUs. It is reported and does not count.
+- One round of `lookup_hot` runs with our servers on as many cores as the quota has CPUs. It is reported and does not count. But if the class is met and this round is not, the sentence with the claim says so.
+- The claim also says that our servers had larger machines with a quota, and each result stores the limit that our servers had.
 
 This was decided before any measurement of Cloud with version 3 of `workloads.json`.
 

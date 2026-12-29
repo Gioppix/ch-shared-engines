@@ -21,6 +21,7 @@ T = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2
 # Classes whose items are percentiles. All others have one value for each item.
 PERCENTILES = {"lookup_hot": ("p50", "p99"), "small_insert": ("p50", "p99"), "insert_visible": ("p50", "p95"), "read_while_inserting": ("p50", "p95"),
                "clickbench_clients": ("value", "p95")}
+PINNED = "lookup_hot, our servers on as many cores"
 
 
 class Refused(Exception):
@@ -65,25 +66,31 @@ def read_session(folder, sha, rehearsal):
             continue
         for side, results in record["results"].items():
             for result in results:
+                invalid = result.get("invalid")
                 # A class that does not count has a comma after the name of the class that it repeats.
-                for name in PERCENTILES.get(record["class"].split(", ")[0], ("value",)):
-                    item = record["item"] if name == "value" else f"{record['item']}, {name}"
-                    invalid = result.get("invalid")
-                    runs[record["class"], item, "invalid" if invalid else "valid"] += 1
-                    if invalid and invalid.startswith("failed"):
-                        failed[record["class"], item].add(side)
-                    elif not invalid:
-                        values[record["class"], item][side].append(result[name])
-                if record["class"].startswith("lookup_hot") and not result.get("invalid"):
+                repeated = record["class"].split(", ")[0]
+                keys = [((record["class"], record["item"] if name == "value" else f"{record['item']}, {name}"), result.get(name))
+                        for name in PERCENTILES.get(repeated, ("value",))]
+                if repeated == "lookup_hot":
                     # The other way round than a time, so that below 1 still means that ours is better.
-                    values[record["class"] + ", queries per second", record["item"]][side].append(1 / result["per_second"])
+                    keys.append(((record["class"] + ", queries per second", record["item"]), None if invalid else 1 / result["per_second"]))
+                for key, value in keys:
+                    runs[(*key, "invalid" if invalid else "valid")] += 1
+                    if invalid and invalid.startswith("failed"):
+                        failed[key].add(side)
+                    elif not invalid:
+                        values[key][side].append(value)
     ratios = collections.defaultdict(dict)
-    for key in values.keys() | failed.keys():
+    for key in {key[:2] for key in runs}:
         name, item = key
         if failed[key]:
             ratios[name][item] = "failed by both" if len(failed[key]) == 2 else f"failed by {next(iter(failed[key]))}"
             continue
         if runs[(*key, "invalid")] > 0.2 * (runs[(*key, "invalid")] + runs[(*key, "valid")]):
+            if ", " in name:
+                # It does not count, so the session is good without it.
+                ratios[name][item] = "invalid"
+                continue
             raise Refused(f"{folder}: more than 20 % invalid runs of {name}, {item}, measure it again")
         ratios[name][item] = statistics.median(values[key]["ours"]) / statistics.median(values[key]["cloud"])
     facts = next(record["facts"] for record in records if "facts" in record)
@@ -172,11 +179,14 @@ def main():
             single = "; ".join(f"{item} {ratio if isinstance(ratio, str) else format(ratio, '.2f')}" for item, ratio in sorted(ratios[name].items()))
             print(f"Does not count: {name}: " + (f"{math.exp(statistics.fmean(numbers)):.3f} over {len(numbers)} items" if numbers else "failed")
                   + (f" ({single})" if len(ratios[name]) <= 4 else ""))
+        if PINNED not in ratios:
+            print(f"Does not count: {PINNED}: not measured")
     control = [ratios.get("control", {}) for ratios, _, _ in first + second]
     cores = [math.log(ratio) for items in control for name, ratio in items.items() if name != "one core" and not isinstance(ratio, str)]
     one = [math.log(items["one core"]) for items in control if not isinstance(items.get("one core", ""), str)]
     print("\nCPU, ours / Cloud: " + (f"all cores {math.exp(statistics.fmean(cores)):.3f}" if cores else "all cores not measured")
           + (f", one core {math.exp(statistics.fmean(one)):.3f}" if one else ", one core not measured"))
+    print("CPU limit of each of our servers: " + "; ".join(sorted({str(facts["ours"].get("cpu_limit", "not known")) for _, facts, _ in first + second})))
     print("Versions: " + "; ".join(sorted({json.dumps({side: fact["version"] for side, fact in facts.items()}) for _, facts, _ in first + second})))
     if claim:
         good = [name for name, verdict in verdicts.items() if verdict == "met"]
