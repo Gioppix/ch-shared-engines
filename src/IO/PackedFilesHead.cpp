@@ -10,6 +10,7 @@
 namespace CurrentMetrics
 {
     extern const Metric PackedPartHeadBytes;
+    extern const Metric PackedPartArchiveBytes;
 }
 
 namespace DB
@@ -61,6 +62,18 @@ PackedFilesHeadPtr PackedFilesHead::tryRead(const DiskPtr & disk, const String &
 PackedFilesHeadPtr PackedFilesHead::create(std::string_view data)
 {
     return makeServerOwned<PackedFilesHead>(data);
+}
+
+bool PackedFilesHead::tryKeepWholeArchive() const noexcept
+{
+    static constexpr CurrentMetrics::Value max_bytes_of_archives = 128 * 1024 * 1024;
+    const auto size = static_cast<CurrentMetrics::Value>(data.size());
+
+    /// Several threads can pass this at the same time, and then it is a bit more.
+    if (CurrentMetrics::get(CurrentMetrics::PackedPartArchiveBytes) + size > max_bytes_of_archives)
+        return false;
+    metric_increment = CurrentMetrics::Increment(CurrentMetrics::PackedPartArchiveBytes, size);
+    return true;
 }
 
 bool PackedFilesHead::contains(const PackedFilesIO::FileOffset & location) const

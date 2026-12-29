@@ -72,6 +72,7 @@
     M(TemporaryFilesForBackupPacks, "Number of temporary files with the pack objects of a packed backup downloaded by RESTORE") \
     M(PackedPartsBufferedBytes, "Amount of memory (bytes) allocated for the buffered data of packed data parts being written. The data moved to temporary files is not included.") \
     M(PackedPartHeadBytes, "Amount of memory (bytes) for the beginnings of packed data parts that are being opened. They are freed when the metadata of the part is loaded.") \
+    M(PackedPartArchiveBytes, "Amount of memory (bytes) for tiny data parts of SharedMergeTree tables that are completely in memory, so that queries read them without requests to object storage. At most 128 MiB.") \
     M(TemporaryFilesUnknown, "Number of temporary files created without known purpose") \
     M(Read, "Number of read (read, pread, io_getevents, etc.) syscalls in fly") \
     M(RemoteRead, "Number of read with remote reader in fly") \

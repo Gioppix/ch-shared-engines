@@ -112,13 +112,17 @@ PackedFilesReader::PackedFilesReader(
     bool is_exact)
     : index(readIndexFromHead(disk, data_file_name, archive_size, read_settings, *head_, is_exact))
     , head(std::move(head_))
+    , can_keep_head(is_exact && head->getData().size() == archive_size)
 {
 }
 
 void PackedFilesReader::releaseHead() const
 {
+    /// Freed without the lock.
     PackedFilesHeadPtr released;
     std::lock_guard lock(head_mutex);
+    if (std::exchange(is_released, true) || (can_keep_head && head->tryKeepWholeArchive()))
+        return;
     head.swap(released);
 }
 

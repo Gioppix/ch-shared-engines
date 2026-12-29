@@ -57,6 +57,9 @@ constexpr auto partition_file = "partition.dat";
 /// For one log entry, whatever the setting allows for a part. An entry of an insert or a merge adds one part. Every replica reads it.
 constexpr UInt64 max_bytes_of_small_files_in_entry = 256 * 1024;
 
+/// If an archive has at most this many bytes after the files that are read to open the part, the log entry gets the whole archive.
+constexpr UInt64 max_bytes_after_metadata_of_tiny_part = 4 * 1024;
+
 bool isMetadataFile(std::string_view name)
 {
     return std::ranges::contains(IMergeTreeDataPart::getCommonMetadataFiles(), name) || (name.starts_with("minmax_") && name.ends_with(".idx"))
@@ -90,7 +93,9 @@ void collectFiles(const IMetadataStorage & metadata, const std::string & directo
 /// primary index, and then by the data. Returns the ends of the first two groups.
 /// A copy can have its files in any order, for example if the other table has rewritten the archive. Then it takes more requests to
 /// open the part until it is merged.
-std::pair<UInt64, UInt64> getEndsOfHead(const PackedFilesIO::Index & index, bool is_copy)
+/// The head of a tiny part is its whole archive, so that other replicas can also read its data without a request to object storage. The
+/// archive must not be larger than `max_bytes_of_tiny_archive`.
+std::pair<UInt64, UInt64> getEndsOfHead(const PackedFilesIO::Index & index, bool is_copy, UInt64 max_bytes_of_tiny_archive)
 {
     struct File
     {
@@ -128,6 +133,11 @@ std::pair<UInt64, UInt64> getEndsOfHead(const PackedFilesIO::Index & index, bool
     UInt64 index_end = metadata_end;
     for (; it != files.end() && (it->name.starts_with("primary.") || is_marks(it->name) || it->name.ends_with(STATS_FILE_SUFFIX)); ++it)
         index_end = it->offset + it->size;
+
+    /// Nothing follows the last file.
+    const UInt64 archive_end = files.back().offset + files.back().size;
+    if (archive_end <= max_bytes_of_tiny_archive && archive_end - metadata_end <= max_bytes_after_metadata_of_tiny_part)
+        return {archive_end, archive_end};
     return {metadata_end, index_end};
 }
 
@@ -144,9 +154,9 @@ PackedFilesIO::Index getArchiveIndex(const IMergeTreeDataPart & part)
 
 /// The bytes at the beginning of the archive that are read to open the part, and the end of its index. The bytes are those that were
 /// written. They are not read again, because then the hash would fit whatever has changed them on the way.
-std::pair<String, UInt64> takeHead(IMergeTreeDataPart & part, const IDisk & disk, bool is_copy)
+std::pair<String, UInt64> takeHead(IMergeTreeDataPart & part, const IDisk & disk, bool is_copy, UInt64 max_bytes_of_tiny_archive)
 {
-    const auto [metadata_end, index_end] = getEndsOfHead(getArchiveIndex(part), is_copy);
+    const auto [metadata_end, index_end] = getEndsOfHead(getArchiveIndex(part), is_copy, max_bytes_of_tiny_archive);
     auto & storage = assert_cast<DataPartStorageOnDiskPacked &>(part.getDataPartStorage());
     String metadata;
     if (!is_copy)
@@ -432,7 +442,7 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(
         }
         else
         {
-            std::tie(small_files, record.index_end) = takeHead(part, *disk, is_copy);
+            std::tie(small_files, record.index_end) = takeHead(part, *disk, is_copy, is_copy ? 0 : max_bytes_of_tiny_archive);
             record.metadata_end = small_files.size();
             record.metadata_hash = sipHash128String(small_files);
         }
@@ -448,7 +458,7 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(
                 record.projections.push_back(*it);
                 continue;
             }
-            const auto [metadata, _] = takeHead(*projection, *disk, is_copy);
+            const auto [metadata, _] = takeHead(*projection, *disk, is_copy, /*max_bytes_of_tiny_archive=*/ 0);
             record.projections.push_back({name, metadata.size(), sipHash128String(metadata)});
         }
     }
@@ -633,11 +643,16 @@ String SharedMergeTreePartAttempt::writeManifest(const Manifest & manifest, Part
 void SharedMergeTreePartAttempt::keepSmallFiles(IMergeTreeDataPart & part, UInt64 max_bytes)
 {
     max_bytes_of_small_files = std::min(max_bytes, max_bytes_of_small_files_in_entry);
+    /// The entry never has the archives of projections, so a replica would need requests for such a part anyway.
+    max_bytes_of_tiny_archive = part.getMetadataSnapshot()->hasProjections() ? 0 : max_bytes_of_small_files;
 
-    auto keep_head = [](IMergeTreeDataPart & new_part)
+    auto keep_head = [max_bytes_of_archive = max_bytes_of_tiny_archive](IMergeTreeDataPart & new_part)
     {
         if (auto * storage = dynamic_cast<DataPartStorageOnDiskPacked *>(&new_part.getDataPartStorage()))
-            storage->keepWrittenHead([](const PackedFilesIO::Index & index) { return getEndsOfHead(index, /*is_copy=*/ false).first; });
+            storage->keepWrittenHead([max_bytes_of_archive](const PackedFilesIO::Index & index)
+            {
+                return getEndsOfHead(index, /*is_copy=*/ false, max_bytes_of_archive).first;
+            });
     };
     keep_head(part);
     /// An insert has written them by now, but not their archives. A merge creates them later, from the storage of the part.

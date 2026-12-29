@@ -67,6 +67,8 @@ public:
         std::optional<size_t> read_hint) const;
 
     /// Frees the first bytes of the archive. All files are read from the disk after that.
+    /// But if the head is exact and has the whole archive, it stays in memory if there is room for it, see
+    /// `PackedFilesHead::tryKeepWholeArchive`. Then no file is ever read from the disk.
     void releaseHead() const;
 
     [[nodiscard]] const PackedFilesIO::Index & getIndex() const { return index; }
@@ -87,6 +89,10 @@ private:
     /// Belongs to the reader, so that whoever replaces the reader of a rewritten archive cannot keep the old bytes.
     mutable std::mutex head_mutex;
     mutable PackedFilesHeadPtr head TSA_GUARDED_BY(head_mutex);
+    /// The head is the whole archive.
+    const bool can_keep_head = false;
+    /// `releaseHead` was called.
+    mutable bool is_released TSA_GUARDED_BY(head_mutex) = false;
 };
 
 }

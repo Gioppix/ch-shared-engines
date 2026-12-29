@@ -153,6 +153,8 @@ private:
     SharedMergeTreePartDirectories::WriterPtr writer;
     String id_string;
     size_t max_bytes_of_small_files = 0;
+    /// Up to this size, the head of a tiny part is its whole archive.
+    size_t max_bytes_of_tiny_archive = 0;
     /// The beginning of the archive up to `metadata_end`, or the manifest of a part with full storage.
     String small_files;
     State state = State::Writing;

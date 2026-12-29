@@ -3209,8 +3209,9 @@ How many seconds partition will be stored in keeper if it has no parts.
     DECLARE(UInt64, shared_merge_tree_max_bytes_of_small_files_in_log, 16 * 1024, R"(
 An insert or a merge in a `SharedMergeTree` table writes an entry to a log in ClickHouse Keeper. If the files that are read to open the new
 part, such as its checksums, columns and marks, have at most this many bytes together, the entry contains them. Then the other
-replicas open the part without a request to object storage. Every replica reads the entry from Keeper, so an entry never contains
-more than 256 KiB of these files. While the log has more than 10,000 entries, because a replica is far behind or was lost, new entries
+replicas open the part without a request to object storage. If not more than 4 KiB follow these files in a part with packed storage, the
+entry contains the whole part within the same limit, and the other replicas also read its data without a request to object storage.
+Every replica reads the entry from Keeper, so an entry never contains more than 256 KiB of these files. While the log has more than 10,000 entries, because a replica is far behind or was lost, new entries
 contain none of them.
 
 `0` never writes these files to Keeper.
