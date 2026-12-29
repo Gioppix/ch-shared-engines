@@ -6,6 +6,9 @@ EXCHANGE TABLES
 EXCHANGE TABLES
 without POPULATE
 without POPULATE
+-- the target is not loaded yet
+without POPULATE
+0
 -- Replicated database
 without POPULATE
 without POPULATE

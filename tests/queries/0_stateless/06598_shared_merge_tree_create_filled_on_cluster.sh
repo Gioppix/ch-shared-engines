@@ -14,6 +14,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
 replicated="${CLICKHOUSE_DATABASE}_replicated"
+lazy="${CLICKHOUSE_DATABASE}_lazy"
 cluster="ON CLUSTER test_shard_localhost"
 shared="ORDER BY k SETTINGS storage_policy = 's3_cache'"
 rows="SELECT number AS k FROM numbers(10)"
@@ -48,6 +49,15 @@ refused "CREATE OR REPLACE TABLE old $cluster ENGINE = SharedMergeTree('$path/{u
 refused "REPLACE TABLE old $cluster ENGINE = SharedMergeTree('$path/{uuid}', '1') $shared AS $rows"
 refused "CREATE MATERIALIZED VIEW view $cluster ENGINE = SharedMergeTree('$path/view', '1') $shared POPULATE AS SELECT k FROM source"
 refused "CREATE MATERIALIZED VIEW view $cluster TO target POPULATE AS SELECT k FROM source"
+
+echo "-- the target is not loaded yet"
+sql "CREATE DATABASE $lazy ENGINE = Atomic SETTINGS lazy_load_tables = 1"
+sql "CREATE TABLE $lazy.target (k UInt64) ENGINE = SharedMergeTree('$path/lazy', '1') $shared"
+sql "DETACH DATABASE $lazy"
+sql "ATTACH DATABASE $lazy"
+refused "CREATE MATERIALIZED VIEW view $cluster TO $lazy.target POPULATE AS SELECT k FROM source"
+sql "SELECT count() FROM $lazy.target"
+sql "DROP DATABASE $lazy SYNC"
 
 echo "-- Replicated database"
 sql "CREATE DATABASE $replicated ENGINE = Replicated('$path/replicated', 's1', 'r1')"
