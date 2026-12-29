@@ -1965,9 +1965,11 @@ TEST_F(SharedMergeTreeKeeperTest, CommitPassesOnObjectsOfAnotherTable)
     auto & source = merge.removed.front();
     auto & part = merge.added.front().part;
     const String predecessor(32, 'e');
-    auto owner_id = AttemptID::parse(source.uid);
-    owner_id.counter += 100;
+    const auto owner_id = AttemptID::parse(source.uid);
 
+    auto clone_id = owner_id;
+    clone_id.kind = 'c';
+    source.uid = clone_id.toString();
     source.deps.push_back({owner_id.toString(), predecessor, source.own_blobs, source.own_bytes});
     source.own_blobs = 0;
     source.own_bytes = 0;
