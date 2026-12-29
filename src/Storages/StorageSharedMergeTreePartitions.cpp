@@ -84,6 +84,7 @@ namespace ErrorCodes
     extern const int NOT_IMPLEMENTED;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
@@ -104,6 +105,8 @@ namespace FailPoints
 namespace Setting
 {
     extern const SettingsBool allow_replace_partition_from_empty_source;
+    extern const SettingsUInt64 max_partition_size_to_drop;
+    extern const SettingsUInt64 max_table_size_to_drop;
     extern const SettingsMaxThreads max_threads;
     extern const SettingsUInt64 keeper_max_retries;
     extern const SettingsUInt64 keeper_retry_initial_backoff_ms;
@@ -776,6 +779,105 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
             throw;
         }
     }
+}
+
+/// 0 if there is nothing to check.
+static size_t getDropLimit(const ContextPtr & query_context, const SettingFieldUInt64 & setting, size_t limit_of_server)
+{
+    /// The initiator has checked the same data. If the entry failed here, the `Replicated` database would stop at it on this server.
+    if (const auto txn = query_context->getZooKeeperMetadataTransaction(); txn && !txn->isInitialQuery())
+        return 0;
+    return setting.changed ? setting.value : limit_of_server;
+}
+
+void StorageSharedMergeTree::checkHasReadParts() const
+{
+    /// They are read before the replica has joined. After a lost session, the last ones are good enough to tell the size.
+    if (updater->getPosition() < 0)
+        session->getJoined();
+}
+
+void StorageSharedMergeTree::checkTableSizeBelowDropLimit(ContextPtr query_context) const
+{
+    const auto limit = getDropLimit(
+        query_context, query_context->getSettingsRef()[Setting::max_table_size_to_drop], getContext()->getMaxTableSizeToDrop());
+    if (!limit)
+        return;
+
+    const auto table_id = getStorageID();
+    try
+    {
+        checkHasReadParts();
+    }
+    catch (...)
+    {
+        const auto reason = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
+        bool is_only_local = false;
+        try
+        {
+            is_only_local = session->isOnlyLocal();
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Cannot find out whether the table has data", LogsLevel::warning);
+        }
+        if (is_only_local)
+            return;
+        throw Exception(ErrorCodes::TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT,
+            "The size of table {} cannot be checked against max_table_size_to_drop ({}) because its parts have not been read yet. "
+            "To drop it, set max_table_size_to_drop = 0 for this query. The reason: {}", table_id.getNameForLogs(), limit, reason);
+    }
+    getContext()->checkTableCanBeDropped(table_id.database_name, table_id.table_name, updater->getTotals().bytes, limit);
+}
+
+void StorageSharedMergeTree::checkPartitionCanBeDropped(const ASTPtr & partition, ContextPtr query_context)
+{
+    const auto limit = getDropLimit(
+        query_context, query_context->getSettingsRef()[Setting::max_partition_size_to_drop], getContext()->getMaxPartitionSizeToDrop());
+    if (!limit)
+        return;
+
+    checkHasReadParts();
+    const auto * partition_ast = partition->as<ASTPartition>();
+    const auto snapshot = partition_ast && partition_ast->all
+        ? updater->getSnapshot() : updater->getSnapshot(NameSet{getPartitionIDFromQuery(partition, query_context)});
+    size_t size = 0;
+    for (const auto & part : snapshot.parts)
+        size += part.record->bytes;
+    const auto table_id = getStorageID();
+    getContext()->checkPartitionCanBeDropped(table_id.database_name, table_id.table_name, size, limit);
+}
+
+void StorageSharedMergeTree::checkPartCanBeDropped(const String & part_name, ContextPtr query_context)
+{
+    const auto limit = getDropLimit(
+        query_context, query_context->getSettingsRef()[Setting::max_partition_size_to_drop], getContext()->getMaxPartitionSizeToDrop());
+    if (!limit)
+        return;
+
+    const auto partition_id = MergeTreePartInfo::fromPartName(part_name, format_version).getPartitionId();
+    auto check_cancelled = [query_status = query_context->getProcessListElementSafe()]
+    {
+        if (query_status)
+            query_status->checkTimeLimit(OverflowMode::THROW);
+    };
+    auto find_part = [&](const auto & parts)
+    {
+        return std::ranges::find(parts, part_name, [](const auto & state) -> const String & { return state.record->name; });
+    };
+    checkHasReadParts();
+    auto snapshot = updater->getSnapshot({partition_id});
+    auto part = find_part(snapshot.parts);
+    if (part == snapshot.parts.end())
+    {
+        /// Another replica can have added it a moment ago.
+        snapshot = updater->applyToHead(session->getJoined(), {partition_id}, check_cancelled);
+        part = find_part(snapshot.parts);
+    }
+    if (part == snapshot.parts.end())
+        throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "There is no part {} in {}. It can have been merged", part_name, getStorageID().getNameForLogs());
+    const auto table_id = getStorageID();
+    getContext()->checkPartitionCanBeDropped(table_id.database_name, table_id.table_name, part->record->bytes, limit);
 }
 
 void StorageSharedMergeTree::dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context)
