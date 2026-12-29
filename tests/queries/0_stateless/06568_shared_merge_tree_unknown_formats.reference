@@ -5,10 +5,10 @@ Unknown required SharedMergeTree feature 'future'
 (UNKNOWN_FORMAT_VERSION)
 2
 ['1','2']
--- an entry of the log with a patch part
+-- an entry of the log with a newer format
 refused: 1
 1
-the patch part
+Unknown format version 2
 (UNKNOWN_FORMAT_VERSION)
 -- as before
 [1,2]
