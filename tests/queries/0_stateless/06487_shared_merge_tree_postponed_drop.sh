@@ -51,19 +51,20 @@ record=$(sql "SELECT replaceRegexpOne(value, 'data directory: [0-9a-f]+', 'data 
 keeper "set '$path/epochs/$epoch' '$record
 '"
 
+# The replica has not read its parts, so the size of the table is unknown, and a drop with a limit would be refused.
 is_postponed="SELECT count() FROM system.dropped_tables WHERE database = currentDatabase() AND table = 'r1' AND table_dropped_time > now()"
 
 echo "-- meanwhile the table can come back"
 start=$(sql "SELECT now()")
 sql "ATTACH TABLE r1"
-sql "DROP TABLE r1 SYNC" &
+sql "DROP TABLE r1 SYNC SETTINGS max_table_size_to_drop = 0" &
 wait_for "$is_postponed"
 sql "UNDROP TABLE r1"
 wait
 sql "SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name"
 
 echo "-- the drop is repeated later"
-sql "DROP TABLE r1 SYNC" &
+sql "DROP TABLE r1 SYNC SETTINGS max_table_size_to_drop = 0" &
 wait_for "$is_postponed"
 
 echo "-- meanwhile another table is dropped"
