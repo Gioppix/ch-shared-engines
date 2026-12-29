@@ -6,6 +6,7 @@
 #include <Backups/RestorerFromBackup.h>
 #include <Core/Settings.h>
 #include <DataTypes/IDataType.h>
+#include <Databases/DatabaseReplicated.h>
 #include <Disks/SingleDiskVolume.h>
 #include <Disks/TemporaryFileOnDisk.h>
 #include <IO/Operators.h>
@@ -15,6 +16,7 @@
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLTask.h>
+#include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/InterpreterCreateQuery.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
@@ -44,9 +46,9 @@
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
 #include <Common/likePatternToRegexp.h>
-#include <Common/quoteString.h>
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
+#include <Common/formatReadable.h>
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
 #include <Common/quoteString.h>
@@ -58,7 +60,9 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <limits>
 #include <mutex>
+#include <optional>
 
 
 namespace CurrentMetrics
@@ -805,13 +809,14 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
     }
 }
 
-/// 0 if there is nothing to check.
-static size_t getDropLimit(const ContextPtr & query_context, const SettingFieldUInt64 & setting, size_t limit_of_server)
+/// The initiator has checked only the data of its own shard.
+static bool isInitiatorInOwnShard(const ZooKeeperMetadataTransaction & transaction, const String & database_name)
 {
-    /// The initiator has checked the same data. If the entry failed here, the `Replicated` database would stop at it on this server.
-    if (const auto txn = query_context->getZooKeeperMetadataTransaction(); txn && !txn->isInitialQuery())
-        return 0;
-    return setting.changed ? setting.value : limit_of_server;
+    const auto database = DatabaseCatalog::instance().tryGetDatabase(database_name);
+    const auto * replicated = dynamic_cast<const DatabaseReplicated *>(database.get());
+    String initiator;
+    return replicated && transaction.getZooKeeper()->tryGet(transaction.getTaskZooKeeperPath() + "/committed", initiator)
+        && DatabaseReplicated::parseFullReplicaName(initiator).first == replicated->getShardName();
 }
 
 void StorageSharedMergeTree::checkHasReadParts() const
@@ -823,19 +828,22 @@ void StorageSharedMergeTree::checkHasReadParts() const
 
 void StorageSharedMergeTree::checkTableSizeBelowDropLimit(ContextPtr query_context) const
 {
-    const auto limit = getDropLimit(
-        query_context, query_context->getSettingsRef()[Setting::max_table_size_to_drop], getContext()->getMaxTableSizeToDrop());
+    const auto & setting = query_context->getSettingsRef()[Setting::max_table_size_to_drop];
+    const size_t limit = setting.changed ? setting.value : getContext()->getMaxTableSizeToDrop();
     if (!limit)
         return;
 
     const auto table_id = getStorageID();
+    std::optional<size_t> size;
+    String reason;
     try
     {
         checkHasReadParts();
+        size = updater->getTotals().bytes;
     }
     catch (...)
     {
-        const auto reason = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
+        reason = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
         bool is_only_local = false;
         try
         {
@@ -847,17 +855,45 @@ void StorageSharedMergeTree::checkTableSizeBelowDropLimit(ContextPtr query_conte
         }
         if (is_only_local)
             return;
+    }
+    if (size && *size <= limit)
+        return;
+
+    const auto transaction = query_context->getZooKeeperMetadataTransaction();
+    const bool is_secondary = transaction && !transaction->isInitialQuery();
+    if (is_secondary && isInitiatorInOwnShard(*transaction, table_id.database_name))
+        return;
+
+    if (!size && !is_secondary)
         throw Exception(ErrorCodes::TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT,
             "The size of table {} cannot be checked against max_table_size_to_drop ({}) because its parts have not been read yet. "
             "To drop it, set max_table_size_to_drop = 0 for this query. The reason: {}", table_id.getNameForLogs(), limit, reason);
+
+    try
+    {
+        /// It also looks for the file that allows one big drop.
+        getContext()->checkTableCanBeDropped(
+            table_id.database_name, table_id.table_name, size.value_or(std::numeric_limits<size_t>::max()), limit);
     }
-    getContext()->checkTableCanBeDropped(table_id.database_name, table_id.table_name, updater->getTotals().bytes, limit);
+    catch (const Exception & e)
+    {
+        if (!is_secondary || e.code() != ErrorCodes::TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT)
+            throw;
+        LOG_WARNING(log, "Will not drop the data of this table, because {}",
+            size ? fmt::format("it has {}", formatReadableSizeWithBinarySuffix(*size)) : "its size is unknown: " + reason);
+        /// The database tries the entry again and counts how often it fails with the same text, before it goes on without it. So nothing
+        /// in the text can change between two attempts.
+        throw Exception(ErrorCodes::TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT,
+            "The data of table {} is not dropped in this shard. It is larger than max_table_size_to_drop ({}), or its size is unknown, "
+            "see the warning before this error. The server that has started the query belongs to another shard and could not check this. "
+            "To drop the data, set max_table_size_to_drop = 0 for the query", table_id.getNameForLogs(), limit);
+    }
 }
 
 void StorageSharedMergeTree::checkPartitionCanBeDropped(const ASTPtr & partition, ContextPtr query_context)
 {
-    const auto limit = getDropLimit(
-        query_context, query_context->getSettingsRef()[Setting::max_partition_size_to_drop], getContext()->getMaxPartitionSizeToDrop());
+    const auto & setting = query_context->getSettingsRef()[Setting::max_partition_size_to_drop];
+    const size_t limit = setting.changed ? setting.value : getContext()->getMaxPartitionSizeToDrop();
     if (!limit)
         return;
 
@@ -874,8 +910,8 @@ void StorageSharedMergeTree::checkPartitionCanBeDropped(const ASTPtr & partition
 
 void StorageSharedMergeTree::checkPartCanBeDropped(const String & part_name, ContextPtr query_context)
 {
-    const auto limit = getDropLimit(
-        query_context, query_context->getSettingsRef()[Setting::max_partition_size_to_drop], getContext()->getMaxPartitionSizeToDrop());
+    const auto & setting = query_context->getSettingsRef()[Setting::max_partition_size_to_drop];
+    const size_t limit = setting.changed ? setting.value : getContext()->getMaxPartitionSizeToDrop();
     if (!limit)
         return;
 

@@ -13,10 +13,11 @@ from helpers.cluster import ClickHouseCluster
 RETAINED = {
     "test_backup_of_replicas_at_different_positions": (2, 8),
     "test_replicated_database": (3, 11),
-    "test_drop_replica_of_a_database": (8, 20),
-    "test_deletion_is_switched_off": (9, 22),
-    "test_sweep_deletes_only_what_nobody_can_own": (10, 24),
-    "test_objects_of_dropped_tables_are_deleted": (12, 13),
+    "test_size_limits_in_a_database_with_shards": (7, 23),
+    "test_drop_replica_of_a_database": (12, 32),
+    "test_deletion_is_switched_off": (13, 34),
+    "test_sweep_deletes_only_what_nobody_can_own": (14, 36),
+    "test_objects_of_dropped_tables_are_deleted": (16, 17),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -188,6 +189,62 @@ def test_replicated_database():
 
     for node in (node1, node2):
         node.query("DROP DATABASE r SYNC")
+
+
+def test_size_limits_in_a_database_with_shards():
+    """The initiator knows only the size of its own shard, so another shard refuses to drop a big table by itself. Its database gives up
+    the entry after some attempts and goes on, although the table has another size at each of them."""
+    for node, shard in ((node1, "s1"), (node2, "s2")):
+        node.query(
+            f"CREATE DATABASE shards ENGINE = Replicated('/clickhouse/databases/shards', '{shard}', '1') "
+            "SETTINGS max_retries_before_automatic_recovery = 3"
+        )
+
+    def create(table):
+        node1.query(
+            f"CREATE TABLE shards.{table} (k UInt64, s String) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3', "
+            "cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        )
+        node1.query(f"INSERT INTO shards.{table} VALUES (0, '')")
+        node2.query(f"INSERT INTO shards.{table} SELECT number, randomString(1000) FROM numbers(1000)")
+
+    def wait_until(condition):
+        end = time.monotonic() + 180
+        while not condition():
+            assert time.monotonic() < end
+            time.sleep(0.2)
+
+    def refuse(statement, next_table):
+        """node1 executes the statement and creates a table. node2 gets there without executing the statement."""
+        attempts = [f"Unexpected error ({number} times in a row)" for number in (1, 2)]
+        before = [int(node2.count_in_log(line)) for line in attempts]
+        settings = {"distributed_ddl_task_timeout": 0}
+        node1.query(f"{statement} SETTINGS max_table_size_to_drop = 100000", settings=settings)
+        node1.query(f"CREATE TABLE shards.{next_table} (k UInt64) ENGINE = MergeTree ORDER BY k", settings=settings)
+        for line, count in zip(attempts, before):
+            wait_until(lambda: int(node2.count_in_log(line)) > count)
+            node2.query("INSERT INTO shards.t SELECT number, randomString(1000) FROM numbers(100)")
+        wait_until(lambda: node2.query(f"EXISTS TABLE shards.{next_table}") == "1\n")
+
+    create("t")
+    refuse("TRUNCATE TABLE shards.t", "after_truncate")
+    assert node1.query("SELECT count() FROM shards.t") == "0\n"
+    assert node2.query("SELECT count() FROM shards.t") == "1200\n"
+
+    refuse("DROP TABLE shards.t", "after_drop")
+    assert node1.query("EXISTS TABLE shards.t") == "0\n"
+    assert node2.query("EXISTS TABLE shards.t") == "0\n"
+    kept = node2.query("SHOW TABLES FROM shards_broken_replicated_tables").strip()
+    assert node2.query(f"SELECT count() FROM shards_broken_replicated_tables.{kept}") == "1400\n"
+    node2.query(f"DROP TABLE shards_broken_replicated_tables.{kept} SYNC SETTINGS max_table_size_to_drop = 0")
+
+    create("t2")
+    node1.query("DROP TABLE shards.t2 SYNC SETTINGS max_table_size_to_drop = 0")
+    assert node2.query("EXISTS TABLE shards.t2") == "0\n"
+
+    node2.query("DROP DATABASE shards_broken_replicated_tables SYNC")
+    for node in (node1, node2):
+        node.query("DROP DATABASE shards SYNC")
 
 
 def test_drop_replica_of_a_database():
