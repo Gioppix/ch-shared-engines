@@ -1,0 +1,29 @@
+compact	1	0	32	1
+wide	1	0	32	1
+ten_columns	1	0	32	1
+larger	1000	499500	32000	1
+projection	1	0	32	1
+disabled	1	0	32	1
+merged	2	1	64	1
+merged_projection	2	1	64	1
+damaged	1	0	32	1
+-- requests to object storage for opening the part
+compact_2	0
+damaged_2	1
+disabled_2	1
+larger_2	0
+projection_2	1
+ten_columns_2	0
+wide_2	0
+-- does the first query need requests
+compact	0
+damaged	0
+disabled	1
+larger	1
+merged	0
+merged_projection	0
+projection	0
+ten_columns	0
+wide	0
+-- requests of the merge
+2	0

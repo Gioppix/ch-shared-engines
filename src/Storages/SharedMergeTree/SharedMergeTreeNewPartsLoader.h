@@ -7,6 +7,7 @@
 #include <Common/UnorderedMapWithMemoryTracking.h>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -16,11 +17,12 @@ namespace DB
 
 /** Loads new parts of other servers into the filesystem cache of this one, in the background.
   *
-  * A part that another server has inserted is visible here as soon as its log entry is applied. But its data is only in object storage, so the
-  * first query that meets it waits for a request. While somebody inserts all the time, that is nearly every query.
+  * The data of a part that another server has inserted is only in object storage, so the first query that meets it would wait for a request.
+  * While somebody inserts all the time, that would be nearly every query.
   *
-  * Nothing depends on this class. It holds back neither the log nor the visibility of a part, and if it fails, the query reads the
-  * part itself. A query that comes while a part is being loaded waits for that request in the filesystem cache and sends no other one.
+  * The parts are visible to queries when they are loaded, but at the latest after `shared_merge_tree_max_loading_delay_ms`, see
+  * `SharedMergeTreePartsUpdater::DelayedInsert`. If this class fails, the query reads the part itself. A query that comes while a part is
+  * being loaded waits for that request in the filesystem cache and sends no other one.
   *
   * One request for each new part costs money, so only the parts of tables are loaded that somebody queries on this server.
   */
@@ -36,14 +38,15 @@ public:
 
     /// Loads the archive of an open part. Returns at once. If too many parts of the table are waiting already, the part is left out.
     /// `DROP` and the shutdown of the table do not wait for this, because the object storage can hang. So a job uses nothing of the table.
-    void schedule(const MergeTreeData::DataPartPtr & part) noexcept;
+    /// `on_end` runs here or in another thread, also if the loading fails or the part is left out. The table can be gone by then.
+    void schedule(const MergeTreeData::DataPartPtr & part, std::function<void()> on_end) noexcept;
 
     /// The same in this thread, for a part that is not open yet. `path` is on the disk of the table.
     void load(const String & path, size_t size) const noexcept;
 
     /// A merge has removed a part that was loaded here. When nobody uses it any more, `onForgotten` drops its archive from the filesystem cache.
     /// Only the server that deletes the object does this otherwise, and the others would fill their caches with merged parts, with all their
-    /// columns. Not for parts that were removed in another way, because then a clone often uses the same object.
+    /// columns. Not for parts that were removed in another way, because then a clone can use the same object.
     void onMerged(const String & part_directory, const String & object_path);
     void onForgotten(const String & part_directory) noexcept;
 

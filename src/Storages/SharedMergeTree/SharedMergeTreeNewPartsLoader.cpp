@@ -2,11 +2,13 @@
 
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Disks/IDisk.h>
+#include <IO/PackedFilesHead.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/SharedThreadPools.h>
 #include <Interpreters/Context.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
 #include <Common/Stopwatch.h>
 #include <Common/ThreadGroupSwitcher.h>
@@ -29,6 +31,13 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int ABORTED;
+    extern const int FAULT_INJECTED;
+}
+
+namespace FailPoints
+{
+    extern const char smt_load_new_part_fail[];
+    extern const char smt_load_new_part_pause[];
 }
 
 namespace MergeTreeSetting
@@ -83,8 +92,10 @@ bool SharedMergeTreeNewPartsLoader::shouldLoad(const PartRecord & record) const
         return false;
 
     const auto archive = std::ranges::find(record.blobs, DataPartStorageOnDiskPacked::DATA_FILE_NAME, &SharedMergeTree::Blob::path);
-    /// If the first bytes are the whole archive, nothing is left to load after the part is open.
-    return archive != record.blobs.end() && archive->size <= max_bytes && record.metadata_end < archive->size;
+    if (archive == record.blobs.end() || archive->size > max_bytes)
+        return false;
+    /// The whole archive of a tiny part stays in memory after the part was opened, as long as there is room for it.
+    return record.metadata_end < archive->size || !PackedFilesHead::hasRoomForWholeArchive(archive->size);
 }
 
 static ReadSettings getSettingsToLoad(const MergeTreeData & storage)
@@ -100,6 +111,12 @@ static void loadFile(const IDisk & disk, const String & path, size_t size, const
 {
     try
     {
+        FailPointInjection::pauseFailPoint(FailPoints::smt_load_new_part_pause);
+        fiu_do_on(FailPoints::smt_load_new_part_fail,
+        {
+            throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while a new part is loaded");
+        });
+
         if (!settings.enable_filesystem_cache)
             return;
 
@@ -116,7 +133,7 @@ static void loadFile(const IDisk & disk, const String & path, size_t size, const
     }
 }
 
-void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & part) noexcept
+void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & part, std::function<void()> on_end) noexcept
 {
     bool is_scheduled = false;
     if (jobs->fetch_add(1) < max_jobs_of_table)
@@ -126,9 +143,13 @@ void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & 
             const auto path = std::filesystem::path(part->getDataPartStorage().getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
             is_scheduled = getSharedMergeTreeCacheHintsThreadPool().get().trySchedule(
                 [jobs_of_table = jobs, disk_of_table = disk, weak_part = std::weak_ptr(part), archive_path = path.string(),
-                    size = disk->getFileSize(path), settings = getSettingsToLoad(storage), table_log = log, group = thread_group, stopped = is_stopped]
+                    size = disk->getFileSize(path), settings = getSettingsToLoad(storage), table_log = log, group = thread_group, stopped = is_stopped,
+                    on_end]
             {
-                SCOPE_EXIT({ --*jobs_of_table; });
+                SCOPE_EXIT({
+                    --*jobs_of_table;
+                    on_end();
+                });
                 ThreadGroupSwitcher switcher(group, ThreadName::MERGETREE_PREWARM_CACHE);
                 /// It can be merged by now, or the table is gone. The pointer is not locked, because the part must not outlive the table.
                 if (!stopped->load() && !weak_part.expired())
@@ -145,6 +166,7 @@ void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & 
     {
         ProfileEvents::increment(ProfileEvents::SharedMergeTreeNewPartsNotLoaded);
         --*jobs;
+        on_end();
     }
 }
 

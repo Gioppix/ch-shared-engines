@@ -431,6 +431,8 @@ private:
     /// Reads the beginning of a mounted file and compares it with its hash. The files that it has are not compressed and have no
     /// checksums of their own, so nothing may parse them before that.
     PackedFilesHeadPtr readMetadata(const SharedMergeTree::PartRecord & record, const std::string & path, size_t size, const String & hash) const;
+    /// Compares the object of a tiny part or projection with its archive in the memory of this server. Does nothing for others.
+    void checkArchiveInMemory(const IMergeTreeDataPart & part) const;
     SharedMergeTree::Manifest readManifest(const SharedMergeTree::PartRecord & record) const;
     /// As the join does it later. Before that, because this server reads the uncertain inserts with its own definition of the table, and the
     /// first state of the new table, which contains their partitions, is written only once. Throws if the definition is the one of another table.
