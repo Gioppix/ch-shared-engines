@@ -213,6 +213,7 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
             deltas_after_base = chain->deltas;
             position = read.recovery.position;
             generation = read.recovery.generation;
+            storage.showSignOfLife();
             return {};
         }
     };
