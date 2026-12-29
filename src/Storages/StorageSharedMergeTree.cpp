@@ -245,6 +245,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     mutations_task->deactivate();
     cleaner = std::make_unique<SharedMergeTreeCleaner>(*this, table_id_, getContext());
     recovery = std::make_unique<SharedMergeTreeRecovery>(*this, table_id_, getContext());
+    new_parts_loader = std::make_unique<SharedMergeTreeNewPartsLoader>(*this, overlay_disk, log.load());
     updater = std::make_unique<SharedMergeTreePartsUpdater>(*this, table_id_, getContext());
     session = std::make_unique<SharedMergeTreeSession>(
         getContext(), table_id_, getIdentity(zookeeper_info, table_id_, getContext()),
@@ -643,6 +644,8 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
     /// Everything here can be repeated, because a late `startup` can overtake the first call.
     if (session)
         session->stop();
+    if (new_parts_loader)
+        new_parts_loader->stop();
     if (updater)
         updater->stop();
     /// Leaving the table closes the epoch too, and while it is open, nobody can take the name in between.
@@ -708,7 +711,7 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
     {
         if (const auto structure = describe_structure(); structure != old_structure)
             LOG_WARNING(log, "The definition of the table on this server was not the one of the table in Keeper, which counts from now on. If "
-                "Keeper has lost its data, probably an ALTER was lost with it. Then repeat this ALTER. Detached parts that were written after it "
+                "Keeper has lost its data, probably an ALTER was lost with it. Then repeat this ALTER exactly as it was. Detached parts that were written after it "
                 "can only be attached then. Before:\n{}\nNow:\n{}", old_structure, structure);
     };
     /// A statement that fails can have changed it already, and the next one would not see that.
@@ -1234,6 +1237,16 @@ static void mountDirectory(
     assert_cast<MetadataStorageFromMemory &>(*disk.getMetadataStorage()).mountDirectory(directory, std::move(files));
 }
 
+static ReadSettings disableCaches(ReadSettings settings)
+{
+    settings.enable_filesystem_cache = false;
+    settings.use_page_cache_for_disks_without_file_cache = false;
+    settings.use_page_cache_with_distributed_cache = false;
+    settings.use_page_cache_for_object_storage = false;
+    settings.use_page_cache_for_local_disks = false;
+    return settings;
+}
+
 PackedFilesHeadPtr StorageSharedMergeTree::readMetadata(const PartRecord & record, const std::string & path, size_t size, const String & hash) const
 {
     auto try_read = [&](const ReadSettings & settings)
@@ -1249,12 +1262,7 @@ PackedFilesHeadPtr StorageSharedMergeTree::readMetadata(const PartRecord & recor
     /// The bytes can come from a cache of this server. If its copy stayed there, each later attempt would find it again.
     const auto object = overlay_disk->getStorageObjects(path).front().remote_path;
     overlay_disk->getObjectStorage()->removeCacheIfExists(object);
-    settings.enable_filesystem_cache = false;
-    settings.use_page_cache_for_disks_without_file_cache = false;
-    settings.use_page_cache_with_distributed_cache = false;
-    settings.use_page_cache_for_object_storage = false;
-    settings.use_page_cache_for_local_disks = false;
-    auto res = try_read(settings);
+    auto res = try_read(disableCaches(settings));
     if (!res)
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "The object {} of the part {} ({}) is damaged: the hash of its first {} bytes is not {}, as its record in Keeper says",
@@ -1313,7 +1321,8 @@ void StorageSharedMergeTree::moveToFinalDirectory(IMergeTreeDataPart & part, con
     part.renameTo(directory_name, /*remove_new_dir_if_exists=*/ false);
 }
 
-MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRecord & record, const std::optional<String> & small_files)
+MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(
+    const PartRecord & record, const std::optional<String> & small_files, bool load_archive)
 {
     Stopwatch watch;
     ProfileEvents::Counters counters;
@@ -1346,6 +1355,12 @@ MergeTreeData::MutableDataPartPtr StorageSharedMergeTree::openPart(const PartRec
         {
             throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while the part {} is opened", record.name);
         });
+
+        if (load_archive)
+        {
+            const auto path = directory / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
+            new_parts_loader->load(path, overlay_disk->getFileSize(path));
+        }
 
         const auto volume = std::make_shared<SingleDiskVolume>("volume_" + record.name, overlay_disk, 0);
         auto builder = [&]
@@ -1451,8 +1466,14 @@ VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInsert
 
     VectorWithMemoryTracking<PartRecord> result;
     for (auto & record : records)
-        if (record)
-            result.push_back(std::move(*record));
+    {
+        if (!record)
+            continue;
+        /// A later recovery keeps it, and the ones that it finds without it need none: the table never goes back to an older version than this.
+        if (record->metadata_version > lost.metadata_version)
+            record->unconfirmed->recovered_version = lost.metadata_version;
+        result.push_back(std::move(*record));
+    }
     LOG_INFO(log, "The table {} has {} inserts that are newer than its last state. Offering {} of them as detached parts",
         reservation.source, inserts.size(), result.size());
     return result;
@@ -1470,7 +1491,7 @@ void StorageSharedMergeTree::markIfRepeated(PartRecord & record, const Unordered
     {
         if (isQueryCancellation(std::current_exception()))
             throw;
-        /// The other parts are not read here, either. Without the mark, somebody still has to compare the rows before attaching this one.
+        /// The other parts are not read here, either. Without the mark, somebody still has to look for double rows after attaching this one.
         LOG_WARNING(log, "Cannot find out whether the insert in the detached part {} was repeated: {}",
             record.name, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
     }
@@ -1582,25 +1603,64 @@ void StorageSharedMergeTree::forgetPart(MutableDataPartPtr part)
 bool StorageSharedMergeTree::removeUnusedParts()
 {
     if (const auto unused_parts = grabOldParts(/*force=*/ true); !unused_parts.empty())
+    {
         clearPartsFromFilesystemAndRollbackIfError(unused_parts, "unused");
+        for (const auto & part : unused_parts)
+            new_parts_loader->onForgotten(part->getDataPartStorage().getPartDirectory());
+    }
 
     auto lock = readLockParts();
     return !getDataPartsStateRange(DataPartState::Outdated).empty();
 }
 
-std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr, SharedMergeTreeMutationsPtr>
-StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) const
+namespace
 {
-    auto check_cancelled = [query_status = local_context->getProcessListElementSafe()]
+
+/// Only a plain `SELECT` may leave out inserts that are still being loaded, as if it had come a moment earlier. A statement like
+/// `INSERT SELECT` writes down what it has read. A replica that reads for another one has to know the parts that the other one names.
+bool needsAllInserts(const Context & context)
+{
+    const auto query_status = context.getProcessListElementSafe();
+    return !query_status || query_status->getQueryKind() != IAST::QueryKind::Select || context.canUseParallelReplicasOnFollower();
+}
+
+}
+
+static std::function<void()> getCheckOfTimeLimit(const ContextPtr & local_context)
+{
+    return [query_status = local_context->getProcessListElementSafe()]
     {
         if (query_status)
             query_status->checkTimeLimit(OverflowMode::THROW);
     };
+}
 
+void StorageSharedMergeTree::waitForStateOfQuery(const ContextPtr & local_context, const CheckCancelled & check_cancelled) const
+{
     const bool is_sequential = local_context->getSettingsRef()[Setting::select_sequential_consistency];
     /// With the reason, if there is no state to read or if only the newest one is allowed.
     const auto joined = is_sequential || !updater->isReadable() ? session->getJoined() : nullptr;
-    updater->waitForQuery(is_sequential, joined, check_cancelled);
+    updater->waitForQuery(is_sequential, needsAllInserts(*local_context), joined, check_cancelled);
+}
+
+MergeTreeData::DataPartsVector StorageSharedMergeTree::getDataPartsVectorForIntrospection(DataPartsKinds kinds, ContextPtr local_context) const
+{
+    const auto check_cancelled = getCheckOfTimeLimit(local_context);
+    waitForStateOfQuery(local_context, check_cancelled);
+    auto parts = updater->getOpenedParts(check_cancelled);
+    updater->checkReadable();
+    std::erase_if(parts, [&](const auto & part) { return !std::ranges::contains(kinds, part->info.getKind()); });
+    return parts;
+}
+
+std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr, SharedMergeTreeMutationsPtr>
+StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) const
+{
+    const auto check_cancelled = getCheckOfTimeLimit(local_context);
+    /// A mutation in the background takes its parts here too, also on a server that nobody queries.
+    if (local_context->getProcessListElementSafe())
+        new_parts_loader->onQuery();
+    waitForStateOfQuery(local_context, check_cancelled);
 
     /// After the wait, so that no mutation that the client knows is missing, and before the parts: a mutation that is added later is newer
     /// than this query, but one that is removed later can be needed for the parts.
@@ -1618,7 +1678,7 @@ StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) con
         }
     }
 
-    auto parts = updater->getOpenedParts(check_cancelled);
+    auto parts = updater->getVisibleParts(check_cancelled);
     updater->checkReadable();
     auto ranges = std::make_shared<const RangesInDataParts>(parts);
     return {std::move(ranges), std::make_shared<const DataPartsVector>(std::move(parts)), std::move(mutations)};
@@ -1678,6 +1738,19 @@ std::exception_ptr StorageSharedMergeTree::explainMissingObject(const IMergeTree
         fmt::format("{} of the table {}", part.name, getStorageID().getNameForLogs()), updater->tryGetProtector(part));
 }
 
+void StorageSharedMergeTree::checkArchiveInMemory(const IMergeTreeDataPart & part) const
+{
+    const auto * packed = dynamic_cast<const DataPartStorageOnDiskPacked *>(&part.getDataPartStorage());
+    const auto archive = packed ? packed->getArchiveInMemory() : nullptr;
+    if (!archive)
+        return;
+
+    const auto path = std::filesystem::path(packed->getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
+    const auto object = PackedFilesHead::tryRead(overlay_disk, path, disableCaches(getReadSettings()), archive->getData().size());
+    if (!object || object->getData() != archive->getData())
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object of the part {} is not the same as the copy in the memory of this server", part.name);
+}
+
 std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationTasksPtr & check_task_list)
 {
     auto & tasks = assert_cast<PartValidationTasks &>(*check_task_list);
@@ -1689,6 +1762,10 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
     const auto & part = tasks.parts[index];
     try
     {
+        /// Everything else is read from memory for a tiny part, but only its object lasts.
+        checkArchiveInMemory(*part);
+        for (const auto & [_, projection] : part->getProjectionParts())
+            checkArchiveInMemory(*projection);
         bool is_broken_projection = false;
         checkDataPart(part, /*require_checksums=*/ true, is_broken_projection, /*is_cancelled=*/ [] { return false; }, /*throw_on_broken_projection=*/ true);
         return CheckResult(part->name, true, "");
@@ -1725,7 +1802,10 @@ bool StorageSharedMergeTree::waitForProcessingQueue(UInt64 max_wait_milliseconds
 {
     /// All modes are the same here: there is no queue between the log and the parts, and which replica has written an entry
     /// makes no difference.
-    return updater->waitForHead(session->getJoined(), getCheckCancelled(), max_wait_milliseconds);
+    if (!updater->waitForHead(session->getJoined(), getCheckCancelled(), max_wait_milliseconds))
+        return false;
+    updater->show(updater->getPosition());
+    return true;
 }
 
 PartitionIdToMaxBlock StorageSharedMergeTree::getMaxAddedBlocks() const

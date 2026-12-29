@@ -417,6 +417,8 @@ class Audit:
         self.running = {}
         # The tables that have changed since they were read, with the reason. None stands for anything else.
         self.changed = {}
+        # The objects that show that a root is in use. Only their time changes.
+        self.signs_of_life = set()
         # Findings of earlier readings that nothing has made doubtful.
         self.kept = {}
 
@@ -1280,13 +1282,18 @@ class Audit:
             content = sorted((key, repr(value)) for key, value in part.metadata.items() if key not in own)
             if "unconfirmed" in part.metadata:
                 # The recovery changes the status if the client has repeated the insert since.
-                content.append(("unconfirmed", part.metadata["unconfirmed"][1]))
+                content.append(("unconfirmed", part.metadata["unconfirmed"][1:]))
             return kind, part.name, sorted(deps.items()), content
 
         expected = []
+        statuses = {}
         for uid, (kind, part) in lost.items():
             own = {uid: (inc, part.count, part.size)} if part.count else {}
-            expected.append(describe(kind, part, part.deps | own))
+            deps = part.deps | own
+            expected.append(describe(kind, part, deps))
+            if "unconfirmed" in part.metadata:
+                # Its objects belong to one owner, see read_part.
+                statuses[next(iter(deps))] = part.metadata["unconfirmed"][0]
         found = []
         newest = defaultdict(lambda: -1)
         for _, part in lost.values():
@@ -1296,9 +1303,18 @@ class Audit:
                 # The copy of an insert that the chain does not have.
                 if kind != "detached" or part.info.first <= newest[part.info.partition]:
                     self.errors.append(f"unconfirmed {part.name} is in {kind} of the first state of {successor}, but {inc} had newer parts")
+                # With another ALTER than the lost one, its indexes and projections can have other expressions than those of the table.
+                version = schema["metadata version"]
+                expected_version = [str(version)] if number(part.metadata["metadata version"]) > version else []
+                if list(part.metadata["unconfirmed"][2:]) != expected_version:
+                    self.errors.append(f"unconfirmed {part.name} does not say that {inc} had the metadata version {version}")
                 continue
             if uid[33] != "c" or part.count:
                 self.errors.append(f"{uid} in the first state of {successor} is no clone")
+            if "unconfirmed" in part.metadata:
+                status, before = part.metadata["unconfirmed"][0], statuses.get(next(iter(part.deps), None))
+                if status not in ("duplicate", before):
+                    self.errors.append(f"unconfirmed {part.name} was {before} in {inc}, but is {status} in the first state of {successor}")
             found.append(describe(kind, part, part.deps))
         for missing in sorted(part for part in expected if part not in found):
             self.errors.append(f"{missing[1]} was in {missing[0]} of {inc}, but the first state of {successor} does not have it")
@@ -1815,6 +1831,7 @@ class Audit:
                     continue
                 alive = re.fullmatch(ALIVE_KEY, key)
                 if alive and not size and alive[1] in {self.root_id, *self.root_ids.values()}:
+                    self.signs_of_life.add(path)
                     if not self.tables:
                         # One for each root, and nobody deletes it. Without a table, nothing else explains it.
                         print(f"sign of life {path}")
@@ -1973,7 +1990,9 @@ class Audit:
         """Fill and return `changed`. What was seen once stays there, because a node can come and go."""
         if self.inventory is not None:
             objects, uploads = self.bucket.inventory()
-            keys = [path for path, _ in self.inventory[0].items() ^ objects.items()]
+            keys = {path for path, _ in self.inventory[0].items() ^ objects.items()}
+            # A server writes the sign of life again every 30 seconds. An audit of a large table takes longer.
+            keys = [path for path in keys if not (path in self.signs_of_life and objects.get(path, [1])[0] == 0)]
             keys += [path for (path, _), _ in self.inventory[1].items() ^ uploads.items()]
             for path in keys:
                 owner = self.owner_of_key(path.removeprefix(self.prefix))

@@ -6143,13 +6143,18 @@ Possible values:
 Allow ALTER TABLE ... DROP DETACHED PART[ITION] ... queries
 )", 0) \
     DECLARE(Bool, allow_attach_unconfirmed_parts, false, R"(
-Allows `ALTER TABLE ... ATTACH PART` for a detached part of a `SharedMergeTree` table with the reason `unconfirmed` or `unconfirmed-closed` in
-`system.detached_parts`.
+Allows `ALTER TABLE ... ATTACH PART` for a detached part of a `SharedMergeTree` table with the reason `unconfirmed`, `unconfirmed-closed` or
+`unconfirmed-duplicate` in `system.detached_parts`.
 
 Such a part is an insert from the last seconds before ClickHouse Keeper lost its data. Nobody knows whether the client has got an answer, and it
-can have repeated the insert. The table recognizes that only for a time, by the deduplication tokens. So compare the rows of the part with those of the
-table first. If the table still knows a token of the insert, the statement is refused with this setting, too, because the table has the rows
-already. `deduplicate_insert = 'disable'` attaches the part without any check, and then rows can appear twice.
+can have repeated the insert. The table recognizes that only for a time, by the deduplication tokens. This setting confirms that you look for rows
+that are there twice yourself. A detached part cannot be read, so attach it first, and detach it again if the table had its rows already. Before that,
+stop the merges of the table on every replica, because a part that was merged cannot be taken out again.
+
+If the table still knows a token of the part, the statement is refused with this setting, too. If it knows all of them, it has the rows already.
+If it knows only some of them, do not drop the part: an asynchronous insert can have the rows of several clients, and those of the clients that have
+not repeated their insert are only there. Together with `deduplicate_insert = 'disable'`, this setting attaches the part also in these cases, and
+then rows can appear twice.
 )", 0, \
         {"27.1", false, false, "New setting"}) \
     DECLARE(Bool, allow_replace_partition_from_empty_source, false, R"(

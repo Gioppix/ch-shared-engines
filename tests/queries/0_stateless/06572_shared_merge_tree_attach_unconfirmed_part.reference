@@ -7,6 +7,7 @@
 3	unconfirmed	1
 4	unconfirmed-duplicate	1
 6	unconfirmed	1
+7	unconfirmed	1
 -- two attempts of one insert
 (SUPPORT_IS_DISABLED)
 (INSERT_WAS_DEDUPLICATED)
@@ -27,11 +28,21 @@
 2	[200]
 3	[300]
 4	[400]
--- without deduplication
+-- without deduplication, which can be off in a profile, the confirmation is needed, too
+(SUPPORT_IS_DISABLED)
+(SUPPORT_IS_DISABLED)
 1	[100,100]
 2	[200]
 3	[300]
 4	[400]
+-- only one of the two clients has repeated its insert before the ATTACH
+knows 1 of its 2 deduplication tokens
+so do not drop it
+1	[100,100]
+2	[200]
+3	[300]
+4	[400]
+7	[700,700,701]
 -- the client has repeated the insert, and the table has forgotten its token
 (SUPPORT_IS_DISABLED)
 (INSERT_WAS_DEDUPLICATED)
@@ -41,6 +52,7 @@
 4	[400,400]
 5	[500]
 6	[600]
+7	[700,700,701]
 6	1
 -- full
 (UNKNOWN_STATUS_OF_INSERT)
@@ -51,6 +63,7 @@
 3	unconfirmed	1
 4	unconfirmed-duplicate	1
 6	unconfirmed	1
+7	unconfirmed	1
 -- two attempts of one insert
 (SUPPORT_IS_DISABLED)
 (INSERT_WAS_DEDUPLICATED)
@@ -71,11 +84,21 @@
 2	[200]
 3	[300]
 4	[400]
--- without deduplication
+-- without deduplication, which can be off in a profile, the confirmation is needed, too
+(SUPPORT_IS_DISABLED)
+(SUPPORT_IS_DISABLED)
 1	[100,100]
 2	[200]
 3	[300]
 4	[400]
+-- only one of the two clients has repeated its insert before the ATTACH
+knows 1 of its 2 deduplication tokens
+so do not drop it
+1	[100,100]
+2	[200]
+3	[300]
+4	[400]
+7	[700,700,701]
 -- the client has repeated the insert, and the table has forgotten its token
 (SUPPORT_IS_DISABLED)
 (INSERT_WAS_DEDUPLICATED)
@@ -85,4 +108,5 @@
 4	[400,400]
 5	[500]
 6	[600]
+7	[700,700,701]
 6	1

@@ -82,6 +82,12 @@ sql "SELECT count() FROM system.zookeeper WHERE path = '$path/log' AND position(
 sql "SYSTEM RECONNECT ZOOKEEPER"
 sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
 wait_for "SELECT count() = 1 FROM system.zookeeper WHERE path = '$path/log' AND position(value, '$uid') > 0"
+# The other replica has lost its session too, and it can need more time to join again.
+end=$((SECONDS + 60))
+until sql "SYSTEM SYNC REPLICA r2" > /dev/null; do
+    ((SECONDS < end)) || { echo "timeout"; break; }
+    sleep 0.1
+done
 show 1
 
 # If only the reply was lost, the log has the new part, and the merge must not delete its objects.

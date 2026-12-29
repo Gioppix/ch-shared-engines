@@ -20,6 +20,7 @@ trap '
 # ATTACH PART needs a confirmation. It brings the deduplication tokens of the insert with it, and is refused if the table has one of them.
 
 confirmed="SETTINGS allow_attach_unconfirmed_parts = 1"
+not_deduplicated="SETTINGS deduplicate_insert = 'disable'"
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 
@@ -36,6 +37,18 @@ function get_error()
 function insert()
 {
     sql "INSERT INTO $1_$kind SETTINGS insert_deduplication_token = '$2' VALUES ($3)"
+}
+
+# By several clients, whose rows become one part with a token for each of them.
+function insert_together()
+{
+    local table=$1_$kind k
+    shift
+    for k in "$@"; do
+        $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 1 --wait_for_async_insert 0 \
+            --async_insert_use_adaptive_busy_timeout 0 --async_insert_busy_timeout_max_ms 600000 -q "INSERT INTO $table VALUES (7, $k)" 2>&1
+    done
+    sql "SYSTEM FLUSH ASYNC INSERT QUEUE $table"
 }
 
 # The parts of a partition in the order of their inserts.
@@ -74,6 +87,7 @@ for kind in packed full; do
     insert lost once "2, 200"
     insert lost repeated "3, 300"
     insert lost forgotten "6, 600"
+    insert_together lost 700 701
 
     $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/$kind' 1000"
     sql "ATTACH TABLE found_$kind UUID '$(sql "SELECT generateUUIDv4()")' (p UInt8, k UInt64)
@@ -103,8 +117,17 @@ for kind in packed full; do
     insert found repeated "3, 300"
     show_rows
 
-    echo "-- without deduplication"
-    sql "$(attach 1 0) SETTINGS deduplicate_insert = 'disable'"
+    echo "-- without deduplication, which can be off in a profile, the confirmation is needed, too"
+    get_error "$(attach 1 0) $not_deduplicated"
+    get_error "$(attach 4 0) $not_deduplicated"
+    sql "$(attach 1 0) $confirmed, deduplicate_insert = 'disable'"
+    show_rows
+
+    echo "-- only one of the two clients has repeated its insert before the ATTACH"
+    insert_together found 700
+    sql "$(attach 7 0) $confirmed" | grep -oE "knows [0-9]+ of its [0-9]+ deduplication tokens|so do not drop it" | sort -u
+    sql "$(attach 7 0) $confirmed, deduplicate_insert = 'disable'"
+    insert_together found 701
     show_rows
 
     echo "-- the client has repeated the insert, and the table has forgotten its token"
@@ -118,7 +141,7 @@ for kind in packed full; do
     done
     get_error "$(attach 6 0)"
     get_error "$(attach 4 0) $confirmed"
-    sql "$(attach 4 0) SETTINGS deduplicate_insert = 'disable'"
+    sql "$(attach 4 0) $confirmed, deduplicate_insert = 'disable'"
     show_rows
     sql "SELECT partition_id, count() FROM system.detached_parts WHERE database = currentDatabase() AND table = 'found_$kind' GROUP BY ALL"
 done

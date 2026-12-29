@@ -369,8 +369,8 @@ void StorageMergeTreeCodecBlockCounts::read(
             source_storage_id.getNameForLogs());
 
     /// `system.parts_columns` lists patch parts, so this function does too.
-    auto data_parts = merge_tree->getDataPartsVectorForInternalUsage(
-        {MergeTreeData::DataPartState::Active}, {MergeTreeData::DataPartKind::Regular, MergeTreeData::DataPartKind::Patch});
+    auto data_parts = merge_tree->getDataPartsVectorForIntrospection(
+        {MergeTreeData::DataPartKind::Regular, MergeTreeData::DataPartKind::Patch}, context);
     std::erase_if(data_parts, [](const MergeTreeData::DataPartPtr & part) { return part->isEmpty(); });
 
     auto sample_block = std::make_shared<const Block>(storage_snapshot->getSampleBlockForColumns(column_names));

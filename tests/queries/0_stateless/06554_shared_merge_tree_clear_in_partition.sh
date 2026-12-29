@@ -82,6 +82,8 @@ sql "ALTER TABLE indexed_1 CLEAR INDEX i IN PARTITION 1 SETTINGS alter_sync = 0"
 sql "ALTER TABLE indexed_1 MATERIALIZE INDEX i SETTINGS mutations_sync = 0"
 for i in 1 2; do sql "SYSTEM START MERGES indexed_$i"; done
 sql "ALTER TABLE indexed_1 DELETE WHERE k = 100"
+# `system.parts` has the part of another replica only when it is open. A query that reads the data waits for that.
+sql "SELECT * FROM indexed_1 FORMAT Null"
 sql "SELECT partition, secondary_indices_uncompressed_bytes > 0 FROM system.parts WHERE database = currentDatabase() AND table = 'indexed_1' AND active ORDER BY partition"
 
 echo "-- an UPDATE of the column is faster"

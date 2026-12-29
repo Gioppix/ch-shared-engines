@@ -9,9 +9,12 @@ sides.json has the keys "ours" and "cloud", see `Side` in connection.py. Start t
 each unit (one item in one round, on both sides) is written when it is finished, and finished units are skipped.
 """
 import argparse
+import collections
 import hashlib
 import json
 import math
+import multiprocessing
+import os
 from pathlib import Path
 import random
 import re
@@ -24,12 +27,18 @@ import urllib.request
 import uuid
 
 from connection import ClickHouseError, Side, hidden
+from limits import differences
 
 HERE = Path(__file__).resolve().parent
+WRONG_REPLICA = "the query or an insert ran on the wrong replica"
+# These need connections to a certain replica.
+CHOOSE_REPLICAS = {"read_while_inserting", "large_insert"}
+PINNED = "lookup_hot, our servers on as many cores"
 CACHES = ["FILESYSTEM CACHE", "PAGE CACHE", "MARK CACHE", "PRIMARY INDEX CACHE", "UNCOMPRESSED CACHE", "INDEX MARK CACHE",
           "INDEX UNCOMPRESSED CACHE", "QUERY CONDITION CACHE", "QUERY CACHE"]
 COUNTERS = ["ReadBufferFromS3Bytes", "CachedReadBufferReadFromSourceBytes", "DiskS3GetObject", "DiskS3PutObject", "ZooKeeperTransactions",
             "OSCPUVirtualTimeMicroseconds", "SelectedParts"]
+SECONDS_FOR_THE_LAST_REQUEST = 60
 NO_MERGES = {"max_bytes_to_merge_at_max_space_in_pool": 1, "max_bytes_to_merge_at_min_space_in_pool": 1}
 
 
@@ -62,6 +71,68 @@ def build_options(side):
             if options.get(name) not in ("ON", "1"):
                 print(f"Warning: {name} is not enabled on replica {replica} of our server", file=sys.stderr)
     return builds
+
+
+def closed_loop_in_processes(count, phases, step):
+    """Like `closed_loop`, but with one process for each core of this machine. The threads of one Python process send only about 3,000 requests per
+    second together, so most of 32 clients would wait for each other and not for the server.
+
+    `phases` are the seconds of each phase, for example a warm-up and the measurement. A client goes through all of them in the same process and calls
+    step(client, phase), so it keeps its connection. That matters behind a balancer, where a new connection can lead to a replica that is not warmed
+    up. Nothing that `step` changes gets back to the caller. Returns (milliseconds of each call, errors, seconds) for each phase. After an error, only
+    this client stops, but then no later phase does anything."""
+    number = min(count, os.cpu_count())
+    context = multiprocessing.get_context("fork")
+    # Everybody comes twice before each phase: first all have ended the last one, then all begin. If a process dies, nobody waits for ever.
+    barrier, longest_wait = context.Barrier(count + 1), max(phases) + SECONDS_FOR_THE_LAST_REQUEST
+    ends, failed = context.Array("d", len(phases)), context.Value("b", 0)
+
+    def process(first, pipe):
+        results = [([], []) for _ in phases]
+
+        def loop(index):
+            for phase, (times, errors) in enumerate(results):
+                barrier.wait(longest_wait)
+                # Between the two, nobody changes it.
+                runs = not failed.value
+                barrier.wait(longest_wait)
+                while runs and time.perf_counter() < ends[phase]:
+                    try:
+                        times.append(step(index, phase) * 1000)
+                    except Exception as error:
+                        errors.append(repr(error)[:300])
+                        runs, failed.value = False, 1
+            barrier.wait(longest_wait)
+        threads = [threading.Thread(target=loop, args=(index,)) for index in range(first, count, number)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        pipe.send(results)
+
+    pipes, processes, seconds = [], [], []
+    try:
+        for first in range(number):
+            ours, theirs = context.Pipe(duplex=False)
+            processes.append(context.Process(target=process, args=(first, theirs), daemon=True))
+            processes[-1].start()
+            # So that a process that dies at the end is an EOFError.
+            theirs.close()
+            pipes.append(ours)
+        barrier.wait(longest_wait)
+        for phase, length in enumerate(phases):
+            start = time.perf_counter()
+            ends[phase] = start + length
+            barrier.wait(longest_wait)
+            barrier.wait(longest_wait)
+            seconds.append(time.perf_counter() - start)
+        found = [pipe.recv() for pipe in pipes]
+    finally:
+        for one in processes:
+            one.terminate()
+            one.join()
+    return [([value for results in found for value in results[phase][0]], [error for results in found for error in results[phase][1]], seconds[phase])
+            for phase in range(len(phases))]
 
 
 def closed_loop(count, seconds, step):
@@ -120,12 +191,16 @@ class Session:
             if side.replicas != self.rig["replicas"] and not args.rehearsal:
                 raise ValueError(f"{side.name} has {side.replicas} replicas, the rig has {self.rig['replicas']}")
         self.sides["ours"].settings = {**self.list["settings"]["ours_only"], **self.sides["ours"].settings}
-        self.identity = {"workloads_sha256": hashlib.sha256(text).hexdigest(), "session": args.session, "rig": args.rig, "rehearsal": args.rehearsal}
+        # The way of measuring changes the numbers too, so report.py does not combine sessions of different versions.
+        driver = b"".join((HERE / name).read_bytes() for name in ("run.py", "connection.py"))
+        self.identity = {"workloads_sha256": hashlib.sha256(text).hexdigest(), "driver_sha256": hashlib.sha256(driver).hexdigest(),
+                         "session": args.session, "rig": args.rig, "rehearsal": args.rehearsal}
         self.seed = args.session
         versions = {name: side.client.value("SELECT version()") for name, side in self.sides.items()}
         older = min((tuple(map(int, version.split(".")[:2])) for version in versions.values()))
         self.settings = {**self.list["settings"]["all"], "max_threads": self.rig["cpus"],
                          "max_memory_usage": int(self.rig["memory_gib"] * 0.8 * 2**30), "compatibility": f"{older[0]}.{older[1]}"}
+        self.check_settings()
         self.merges_run, self.one_address = args.merges_cannot_be_stopped, args.replicas_cannot_be_asked
         limit = min(side.config.get("parts_limit", 1000000) for side in self.sides.values())
         self.many_parts_allowed = {"parts_to_delay_insert": limit, "parts_to_throw_insert": limit}
@@ -142,9 +217,48 @@ class Session:
         self.path = args.out / "results.jsonl"
         self.done = self.read_finished()
         facts = {name: side.client.rows("SELECT version() AS version, (SELECT value FROM system.settings WHERE name = 'max_threads') AS default_threads")[0]
-                 | {"replicas": side.replicas} for name, side in self.sides.items()}
+                 | {"replicas": side.replicas, "settings": side.config.get("settings", {}), "table_settings": side.table_settings}
+                 for name, side in self.sides.items()}
         facts["ours"]["build_options"] = build_options(self.sides["ours"])
-        self.write([{"facts": facts, "started": time.time(), "cold_step": args.cold_step}])
+        # The rule of the control queries can have lowered it.
+        facts["ours"]["cpu_limit"] = sorted(float(row["value"]) for row in self.sides["ours"].everywhere("value", "system.asynchronous_metrics", "metric = 'CGroupMaxCPU'"))
+        limits = self.limits()
+        self.check_limits(limits)
+        self.write([{"facts": facts, "limits": limits, "started": time.time(), "cold_step": args.cold_step}])
+
+    def limits(self):
+        """The limits of each of our servers. report.py refuses a session in which nobody kept them."""
+        command = self.sides["ours"].config.get("limits")
+        if not command:
+            if not self.rehearsal:
+                raise ValueError("the side ours needs the command `limits`")
+            return []
+        servers = [json.loads(line) for line in subprocess.run(command, check=True, capture_output=True, text=True).stdout.splitlines()]
+        if len(servers) != self.sides["ours"].replicas:
+            raise RuntimeError(f"the command `limits` answered for {len(servers)} servers")
+        return servers
+
+    def check_settings(self):
+        """What workloads.json sets, sides.json may not change for our side."""
+        fixed = {*self.settings, *self.list["settings"]["ours_only"], "default_compression_codec",
+                 *(name for item in self.list["classes"] for name in (*item.get("settings", {}), *item.get("table_settings", {})))}
+        config = self.sides["ours"].config
+        if changed := sorted(fixed & {*config.get("settings", {}), *config.get("table_settings", {})}):
+            raise ValueError(f"sides.json changes settings of workloads.json for our side: {', '.join(changed)}")
+
+    def check_replicas(self):
+        """Before hours of measurement: whether the connections of both sides lead to every replica."""
+        for side in self.sides.values():
+            found = set()
+            while len(found) < side.replicas:
+                found.add(side.connect_to(lambda number: number not in found, first=len(found))[1])
+
+    def check_limits(self, servers):
+        for number, server in enumerate(servers, 1):
+            if not server["accounts_kept"]:
+                raise RuntimeError(f"limits.py does not run on our server {number}")
+            if wrong := differences(server, self.rig):
+                raise RuntimeError(f"our server {number} does not have the limits of the rig: {', '.join(wrong)}")
 
     def read_finished(self):
         """The finished units. Removes the rest of an interrupted write."""
@@ -156,8 +270,8 @@ class Session:
                 record = json.loads(line)
             except json.JSONDecodeError:
                 break
-            if {key: record[key] for key in self.identity} != self.identity:
-                raise RuntimeError(f"{self.path} belongs to another session, rig or version of workloads.json")
+            if {key: record.get(key) for key in self.identity} != self.identity:
+                raise RuntimeError(f"{self.path} belongs to another session, rig or version of workloads.json, run.py or connection.py")
             kept.append(line)
             if "unit" in record:
                 done.add(tuple(record["unit"]))
@@ -169,11 +283,13 @@ class Session:
             file.write("".join(json.dumps({**self.identity, **record}) + "\n" for record in records))
 
     def server_times(self, side, prefix):
-        """Times in the server in ms. The time in the client has the way through the balancer of Cloud in it."""
+        """Of the queries whose id begins with the prefix: the times in the server in ms, and how many each replica has executed. The time in the
+        client has the way through the balancer of Cloud in it, and the balancer decides about the replica."""
         side.system("FLUSH LOGS")
-        rows = side.everywhere("dateDiff('microsecond', query_start_time_microseconds, event_time_microseconds) / 1000 AS ms", "system.query_log",
-                               f"type = 'QueryFinish' AND is_initial_query AND event_date >= today() - 1 AND startsWith(query_id, '{prefix}')")
-        return [row["ms"] for row in rows]
+        rows = side.everywhere("_shard_num AS replica, dateDiff('microsecond', query_start_time_microseconds, event_time_microseconds) / 1000 AS ms",
+                               "system.query_log", "type = 'QueryFinish' AND is_initial_query AND event_date >= today() - 1 "
+                                                   f"AND startsWith(query_id, '{prefix}')")
+        return [row["ms"] for row in rows], dict(collections.Counter(str(row["replica"]) for row in rows))
 
     def small(self, number, factor=100, least=1):
         """The number itself, or a small part of it in a rehearsal."""
@@ -239,7 +355,8 @@ class Session:
         side.system("FLUSH LOGS")
         ids = ", ".join(f"'{record['query_id']}'" for record in records)
         found = {row["id"]: row for row in side.everywhere(
-            "initial_query_id AS id, max(is_initial_query) AS initial, maxIf(query_duration_ms, is_initial_query) AS server_ms, "
+            "initial_query_id AS id, max(is_initial_query) AS initial, "
+            "maxIf(dateDiff('microsecond', query_start_time_microseconds, event_time_microseconds), is_initial_query) / 1000 AS server_ms, "
             + ", ".join(f"sum(ProfileEvents['{name}']) AS {name}" for name in COUNTERS), "system.query_log",
             f"type = 'QueryFinish' AND event_date >= today() - 1 AND initial_query_id IN ({ids}) GROUP BY id")}
         for record in records:
@@ -258,8 +375,9 @@ class Session:
         _, seconds = side.client.execute(sql + " FORMAT Null", {**self.settings, **settings, **side.settings}, query_id)
         return {"value": seconds * 1000, "query_id": query_id}
 
-    def reads(self, name, table, queries, state, runs, settings, rows=1):
-        """Each query `runs` times on both sides in turn. {n} is a random row, the same on both sides."""
+    def reads(self, name, table, queries, state, runs, settings, rows=1, in_server=False):
+        """Each query `runs` times on both sides in turn. {n} is a random row, the same on both sides. With `in_server` the time in the server
+        decides, and that of the client is kept next to it."""
         if state == "cold" and self.cold_step != "drop":
             return self.cold_passes(name, table, queries, runs, settings, rows)
         for item, sql in queries.items():
@@ -296,6 +414,8 @@ class Session:
                         records[side_name] = [{"value": None, "invalid": failed[side_name]}]
                     else:
                         self.add_counters(side, records[side_name], state)
+                        for record in records[side_name] if in_server else ():
+                            record |= {"client_value": record["value"], "value": record.get("server_ms")}
                 return records
             self.unit(name, item, 0, measure)
 
@@ -345,17 +465,25 @@ class Session:
         side.create(table, columns)
 
     def load_hits(self, side, table, replicas):
-        """The files divided between the first `replicas` replicas."""
+        """The files divided between so many replicas. Returns the seconds, the inserts that each replica has executed, and why the run is invalid."""
         source = self.hits_source or self.list["data"]["hits"]["source"]
         files = self.rehearsal_files if self.rehearsal else 100
-        groups = [range(files)[index::replicas] for index in range(replicas)]
+        groups = [group for index in range(replicas) if (group := range(files)[index::replicas])]
+        prefix, clients, used = f"compare-{uuid.uuid4()}", [], set()
+        for index in range(len(groups)):
+            client, replica = side.connect_to(lambda number: number not in used, first=index)
+            clients.append(client)
+            used.add(replica)
 
         def insert(index):
             names = ",".join(map(str, groups[index]))
             address = source.replace("{0..99}", "{" + names + "}" if len(groups[index]) > 1 else names)
-            side.connect(index).execute(f"INSERT INTO {table} SELECT * FROM url('{address}', 'Parquet')",
-                                        {"async_insert": 0, "max_memory_usage": self.settings["max_memory_usage"], **side.settings})
-        together([lambda index=index: insert(index) for index in range(replicas) if groups[index]])
+            clients[index].execute(f"INSERT INTO {table} SELECT * FROM url('{address}', 'Parquet')",
+                                   {"async_insert": 0, "max_memory_usage": self.settings["max_memory_usage"], **side.settings}, f"{prefix}-{index}")
+        start = time.perf_counter()
+        together([lambda index=index: insert(index) for index in range(len(groups))])
+        seconds, found = time.perf_counter() - start, self.server_times(side, prefix)[1]
+        return seconds, found, None if len(found) == len(groups) else f"the inserts ran on {len(found)} replicas instead of {len(groups)}"
 
     def freeze(self, side, table):
         end = time.monotonic() + 3600
@@ -369,13 +497,16 @@ class Session:
                     raise
         if not self.merges_run:
             side.system("STOP MERGES", f"{side.config['database']}.{table}")
-            return
-        # Neither side stops merges if one cannot. The reads start when the number of parts has been the same for 10 minutes.
-        parts, since = side.parts(table), time.monotonic()
-        while time.monotonic() - since < self.small(600, 60):
+
+    def wait_for_same_parts(self, table):
+        """Neither side stops merges if one cannot. The reads start when the number of parts has been the same for 10 minutes on both. The list of a
+        session that makes no claim can have a shorter time."""
+        count = lambda: {name: side.parts(table) for name, side in self.sides.items()}
+        parts, since = count(), time.monotonic()
+        while time.monotonic() - since < self.small(self.list["data"].get("seconds_with_the_same_parts", 600), 60):
             time.sleep(1)
-            if side.parts(table) != parts:
-                parts, since = side.parts(table), time.monotonic()
+            if (now := count()) != parts:
+                parts, since = now, time.monotonic()
 
     def prepare(self, table, load):
         """A table for the reads, on both sides with the same rows. A finished one stays for the next start of the session."""
@@ -386,6 +517,9 @@ class Session:
                 if not (self.reuse_tables and side.client.value(found)):
                     load(side)
                 self.freeze(side, table)
+            if self.merges_run:
+                self.wait_for_same_parts(table)
+            for name, side in self.sides.items():
                 results[name] = [{"value": 0, "parts": side.parts(table), **side.fingerprint(table)}]
             if len({(rows[0]["rows"], rows[0]["hash"]) for rows in results.values()}) != 1:
                 raise RuntimeError(f"{table} differs: {results}")
@@ -482,14 +616,16 @@ class Session:
                 orders = [rng.sample(lines, len(lines)) for _ in range(item["clients"])]
 
                 def one(side):
-                    times, connections = [], [side.connect(index) for index in range(item["clients"])]
+                    times, connections, prefix = [], [side.connect(index) for index in range(item["clients"])], f"compare-{uuid.uuid4()}"
 
                     def client(index):
                         for sql in orders[index]:
-                            times.append(connections[index].execute(sql + " FORMAT Null", {**self.settings, **side.settings})[1] * 1000)
+                            times.append(connections[index].execute(
+                                sql + " FORMAT Null", {**self.settings, **side.settings}, f"{prefix}{uuid.uuid4()}")[1] * 1000)
                     start = time.perf_counter()
                     together([lambda index=index: client(index) for index in range(item["clients"])])
-                    return [{"value": (time.perf_counter() - start) * 1000, "p95": percentile(times, 0.95)}]
+                    seconds = time.perf_counter() - start
+                    return [{"value": seconds * 1000, "p95": percentile(times, 0.95), "replicas": self.server_times(side, prefix)[1]}]
                 return self.alternate(rng, one)
             self.unit("clickbench_clients", f"{item['clients']} clients", number, measure)
 
@@ -498,45 +634,57 @@ class Session:
         self.reads("lookup_cold", "lookup", {f"L{number}": sql for number, sql in enumerate(item["items"])}, "cold",
                    self.small(item["runs_per_session"], 5, 2), {}, rows)
 
-    def lookup_hot(self):
+    def lookup_hot(self, name="lookup_hot", rounds=None):
         item, rows = self.classes["lookup_hot"], self.prepare_lookup()
         for clients in item["clients"]:
-            for number in range(self.small(item["rounds_per_session"], 3)):
+            for number in range(rounds or self.small(item["rounds_per_session"], 3)):
                 def measure(rng):
                     seed = rng.random()
 
                     def one(side):
                         connections = [side.connect(index) for index in range(clients)]
-                        seeds = [random.Random(f"{seed}-{index}") for index in range(clients)]
+                        prefix = f"compare-{uuid.uuid4()}"
+                        # The warm-up reads other rows than the measurement, and its queries do not count.
+                        seeds = [[random.Random(f"{seed}-{index}{phase}") for index in range(clients)] for phase in ("-warm", "")]
 
-                        prefix, counting = f"compare-{uuid.uuid4()}", [""]
-
-                        def step(index):
-                            row = seeds[index].randrange(rows)
+                        def step(index, phase):
+                            row = seeds[phase][index].randrange(rows)
                             body, seconds = connections[index].execute(item["query"].replace("{table}", "lookup").replace("{n}", str(row)) + " FORMAT TSV",
-                                                                       {**self.settings, "max_threads": 1, **side.settings}, f"{counting[0]}{uuid.uuid4()}")
+                                                                       {**self.settings, "max_threads": 1, **side.settings}, f"{prefix if phase else ''}{uuid.uuid4()}")
                             if body != f"{row}\n".encode():
                                 raise RuntimeError(f"wrong answer for {row}")
                             return seconds
-                        _, errors, _ = closed_loop(clients, self.small(10, 5), step)
-                        if errors:
-                            raise ClickHouseError(f"lookup warm-up: {errors[0]}")
-                        counting[0] = prefix
-                        times, errors, seconds = closed_loop(clients, self.small(item["seconds"], 10), step)
-                        return self.latencies(times, errors, seconds, clients, self.server_times(side, prefix))
+                        (_, warm_up_errors, _), measured = closed_loop_in_processes(
+                            clients, [self.small(10, 5), self.small(item["seconds"], 10)], step)
+                        if warm_up_errors:
+                            raise ClickHouseError(f"lookup warm-up: {warm_up_errors[0]}")
+                        return self.latencies(*measured, clients, self.server_times(side, prefix))
                     return self.alternate(rng, one)
-                self.unit("lookup_hot", f"{clients} clients", number, measure)
+                self.unit(name, f"{clients} clients", number, measure)
+
+    def pinned_cores(self):
+        """One round of lookup_hot with our servers on as many cores as their quota has CPUs, because with many clients the kind of the limit
+        decides the percentiles. It does not count."""
+        config = self.sides["ours"].config
+        if "pin_cores" not in config:
+            return
+        subprocess.run(config["pin_cores"], check=True)
+        try:
+            self.lookup_hot(PINNED, rounds=1)
+        finally:
+            subprocess.run(config["unpin_cores"], check=True)
 
     @staticmethod
-    def latencies(times, errors, seconds, clients, in_server=None):
-        """`in_server` decides if it is given. The times of the client are kept next to it."""
+    def latencies(times, errors, seconds, clients, server=None):
+        """The times of `server_times` decide if they are given. Those of the client are kept next to them."""
+        in_server, replicas = server or (None, None)
         invalid = f"failed: {errors[0]}" if errors else None if times else "failed: no answer in time"
         if in_server is not None and not invalid and len(in_server) != len(times):
             invalid = f"{len(in_server)} of {len(times)} queries are in the query log"
         decides = times if in_server is None else in_server
         record = {f"p{level}": percentile(decides, level / 100) if decides else None for level in (50, 95, 99)}
         if in_server is not None:
-            record |= {f"client_p{level}": percentile(times, level / 100) if times else None for level in (50, 95, 99)}
+            record |= {f"client_p{level}": percentile(times, level / 100) if times else None for level in (50, 95, 99)} | {"replicas": replicas}
         return [{"value": record["p50"], **record, "per_second": len(times) / seconds, "count": len(times), "clients": clients, "invalid": invalid}]
 
     def large_insert(self):
@@ -545,15 +693,17 @@ class Session:
             for number in range(self.small(self.classes["large_insert"]["rounds_per_session"], 3)):
                 def measure(rng):
                     def one(side):
-                        self.hits_table(side, "hits_load")
-                        start = time.perf_counter()
-                        self.load_hits(side, "hits_load", count)
-                        seconds = time.perf_counter() - start
-                        rows = side.fingerprint("hits_load")
-                        side.drop("hits_load")
-                        return [{"value": seconds * 1000, **rows}]
+                        records = []
+                        # An invalid run is measured again.
+                        while not records or (records[-1]["invalid"] and len(records) < 3):
+                            self.hits_table(side, "hits_load")
+                            seconds, found, invalid = self.load_hits(side, "hits_load", count)
+                            records.append({"value": seconds * 1000, **side.fingerprint("hits_load"), "replicas": found, "invalid": invalid})
+                            side.drop("hits_load")
+                        return records
                     results = self.alternate(rng, one)
-                    if len({rows[0].get("hash") for rows in results.values() if not rows[0].get("invalid")}) > 1:
+                    # The last run of each side is the one that counts.
+                    if len({rows[-1].get("hash") for rows in results.values() if not rows[-1].get("invalid")}) > 1:
                         raise RuntimeError(f"the rows differ: {results}")
                     return results
                 self.unit("large_insert", item, number, measure)
@@ -609,7 +759,13 @@ class Session:
                 side.drop("visible")
                 side.create("visible", self.list["data"]["small"]["columns"].replace(", ORDER BY", ", PRIMARY KEY"))
                 writers, times = [side.connect(index) for index in range(len(side.hosts))], []
-                way = statistics.median(side.client.execute("SELECT 1")[1] for _ in range(50)) * 1000
+
+                def way_to_the_server(index):
+                    """With one address for all replicas, each question has a new connection."""
+                    start = time.perf_counter()
+                    (side.connect(index) if self.one_address else side.client).execute("SELECT 1")
+                    return (time.perf_counter() - start) * 1000
+                way = statistics.median(way_to_the_server(index) for index in range(50))
                 for number in range(1, count + 1):
                     writers[number % len(writers)].execute("INSERT INTO visible FORMAT TSV", {"async_insert": 0, **side.settings},
                                                            data=f"{number}\t2026-01-01 00:00:00.000\t1\t1\tx\n".encode())
@@ -617,14 +773,18 @@ class Session:
                     in_a_row = 0
                     while True:
                         if self.one_address:
-                            in_a_row = in_a_row + 1 if side.connect().value(f"SELECT count() FROM visible WHERE id = {number}") else 0
+                            # One after the other on our side, by the balancer on the other one. The first of the 20 answers has the time.
+                            in_a_row = in_a_row + 1 if side.connect(in_a_row).value(f"SELECT count() FROM visible WHERE id = {number}") else 0
+                            if in_a_row == 1:
+                                end = time.perf_counter()
                             if in_a_row == 20:
                                 break
                         elif len(side.everywhere("_shard_num AS replica, count() AS c", f"{side.config['database']}.visible", f"id = {number} GROUP BY replica")) == side.replicas:
+                            end = time.perf_counter()
                             break
                         if time.perf_counter() - start > 60:
                             raise ClickHouseError(f"row {number} is not on all replicas after 60 s")
-                    times.append(max(0.0, (time.perf_counter() - start) * 1000 - way))
+                    times.append(max(0.0, (end - start) * 1000 - way))
                 side.drop("visible")
                 return self.latencies(times, [], sum(times) / 1000, 1)
             return self.alternate(rng, one)
@@ -691,7 +851,7 @@ class Session:
             self.unit("prepare", table, 0, load)
             query = {f"{parts} parts": self.classes["lookup_hot"]["query"]}
             runs = self.small(15, 5, 2)
-            self.reads("many_parts", table, {f"{key}, hot": sql for key, sql in query.items()}, "hot", runs, {}, rows)
+            self.reads("many_parts", table, {f"{key}, hot": sql for key, sql in query.items()}, "hot", runs, {}, rows, in_server=True)
             self.reads("many_parts", table, {f"{key}, cold": sql for key, sql in query.items()}, "cold", runs, {}, rows)
             self.unit("parts after the reads", table, 0, lambda rng: {name: [{"value": 0, "parts": side.parts(table)}] for name, side in self.sides.items()})
 
@@ -707,7 +867,12 @@ class Session:
                     self.fill_lookup(side, "mixed", rows)
                     side.sync("mixed")
                     stop, first, lock, failed = threading.Event(), [rows], threading.Lock(), []
-                    answer = side.client.execute(sql, {**self.settings, **side.settings})[0]
+                    of_query, of_inserts = f"compare-{uuid.uuid4()}", f"compare-{uuid.uuid4()}"
+                    # The query runs on the replica that is warm, and all inserts on one other replica.
+                    reader, at = side.connect_to(lambda _: True)
+                    answer = reader.execute(sql, {**self.settings, **side.settings})[0]
+                    writer, target = side.connect_to(lambda number: number != at or side.replicas == 1, len(side.hosts) - 1)
+                    clients = [writer, *(side.connect_to(lambda number: number == target, len(side.hosts) - 1)[0] for _ in range(3))]
 
                     def insert(client):
                         while not stop.is_set():
@@ -715,17 +880,17 @@ class Session:
                                 offset, first[0] = first[0], first[0] + 10000
                             try:
                                 client.execute("INSERT INTO mixed " + self.list["data"]["lookup"]["select"].format(first=offset, count=10000),
-                                               {"async_insert": 0, "max_threads": 1, **side.settings})
+                                               {"async_insert": 0, "max_threads": 1, **side.settings}, f"{of_inserts}{uuid.uuid4()}")
                             except Exception as error:
                                 failed.append(repr(error)[:300])
                                 return
 
                     def step(_):
-                        body, seconds = side.client.execute(sql, {**self.settings, **side.settings})
+                        body, seconds = reader.execute(sql, {**self.settings, **side.settings}, f"{of_query}{uuid.uuid4()}")
                         if body != answer:
                             raise RuntimeError(f"the answer has changed from {answer} to {body}")
                         return seconds
-                    writers = [threading.Thread(target=insert, args=(side.connect(len(side.hosts) - 1),)) for _ in range(4)]
+                    writers = [threading.Thread(target=insert, args=(client,)) for client in clients]
                     for writer in writers:
                         writer.start()
                     times, errors, seconds = closed_loop(1, self.small(item["seconds"], 10), step)
@@ -733,8 +898,20 @@ class Session:
                     for writer in writers:
                         writer.join()
                     side.drop("mixed")
-                    return [{**self.latencies(times, errors + failed, seconds, 1)[0], "inserted_rows": first[0] - rows}]
-                return self.alternate(rng, one)
+                    record = {**self.latencies(times, errors + failed, seconds, 1)[0], "inserted_rows": first[0] - rows,
+                              "replicas_of_query": self.server_times(side, of_query)[1], "replicas_of_inserts": self.server_times(side, of_inserts)[1]}
+                    # With a third replica, a new connection of the reader could lead to one that is not warm.
+                    if not record["invalid"] and side.replicas > 1 and (
+                            record["replicas_of_query"].keys() != {str(at)} or str(at) in record["replicas_of_inserts"]):
+                        record["invalid"] = WRONG_REPLICA
+                    return record
+
+                def until_valid(side):
+                    records = [one(side)]
+                    while records[-1]["invalid"] == WRONG_REPLICA and len(records) < 3:
+                        records.append(one(side))
+                    return records
+                return self.alternate(rng, until_valid)
             self.unit("read_while_inserting", "scan", number, measure)
 
     def control(self):
@@ -753,7 +930,7 @@ class Session:
             def way(rng):
                 def one(side):
                     connections = [side.connect(index) for index in range(clients)]
-                    return self.latencies(*closed_loop(clients, self.small(10, 5), lambda index: connections[index].execute("SELECT 1")[1]), clients)
+                    return self.latencies(*closed_loop_in_processes(clients, [self.small(10, 5)], lambda index, _: connections[index].execute("SELECT 1")[1])[0], clients)
                 return self.alternate(rng, one)
             self.unit("way to the server", f"SELECT 1, {clients} clients", 0, way)
 
@@ -788,13 +965,18 @@ def main():
     parser.add_argument("--replicas-cannot-be-asked", action="store_true", help="the second way of insert_visible, for both sides")
     args = parser.parse_args()
     session = Session(args)
-    known = ["control", "noise", "answers", *session.classes, "defaults", "after_restart"]
+    known = ["control", "noise", "answers", *session.classes, "defaults", "pinned_cores", "after_restart"]
     chosen = args.only.split(",") if args.only else known
     if set(chosen) - set(known):
         parser.error(f"unknown classes {sorted(set(chosen) - set(known))}")
+    if CHOOSE_REPLICAS & set(chosen):
+        session.check_replicas()
     for name in chosen:
         getattr(session, name)()
-    session.write([{"finished": chosen, "at": time.time()}])
+    limits = session.limits()
+    session.write([{"finished": chosen, "limits": limits, "at": time.time()}])
+    # The results stay, but report.py refuses them.
+    session.check_limits(limits)
 
 
 if __name__ == "__main__":

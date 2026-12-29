@@ -1853,6 +1853,9 @@ The server successfully detected this situation and will download merged part fr
     M(SharedMergeTreeSnapshotPartsCleanerPartsMicroseconds, "How long time SnapshotCleanerThread takes to clean parts", ValueType::Number) \
     M(SharedMergeTreeSnapshotDeadLocksReclaimed, "How many Keeper nodes or subtrees of no longer live lightweight snapshots were reclaimed", ValueType::Number) \
     \
+    M(SharedMergeTreeNewPartsLoaded, "Number of new parts of other servers that were loaded into the filesystem cache in the background", ValueType::Number) \
+    M(SharedMergeTreeNewPartsNotLoaded, "Number of new parts of other servers that were not loaded into the filesystem cache, because too many of them were waiting", ValueType::Number) \
+    M(SharedMergeTreeInsertsShownBeforeLoaded, "Number of inserts of other servers that became visible before their parts were in the filesystem cache, because `shared_merge_tree_max_loading_delay_ms` was over", ValueType::Number) \
     M(SharedMergeTreeDataPartsFetchAttempt, "How many times we tried to fetch data parts", ValueType::Number) \
     M(SharedMergeTreeDataPartsFetchFromPeer, "How many times we fetch data parts from peer", ValueType::Number) \
     M(SharedMergeTreeDataPartsFetchFromPeerMicroseconds, "Data parts fetch from peer microseconds", ValueType::Number) \

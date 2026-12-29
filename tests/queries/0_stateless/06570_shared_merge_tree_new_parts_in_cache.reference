@@ -1,0 +1,36 @@
+-- nobody has read the table on this replica
+5000	12497500	160000
+loaded: 0
+the query sends requests: 1
+-- somebody has read it
+10000	74995000	320000
+loaded: 1
+requests: 1
+the query sends requests: 0
+-- the part was merged
+10000	74995000	320000
+loaded: 0
+the query sends requests: 1
+-- the log entry has no small files, so opening the part needs a request
+0
+5000	12497500	160000
+loaded: 1
+requests: 1
+the query sends requests: 0
+-- the part is larger than the limit
+0
+5000	12497500	160000
+loaded: 0
+the query sends requests: 1
+-- the setting is off
+0
+5000	12497500	160000
+loaded: 0
+the query sends requests: 1
+-- after a merge, the archive is not in the cache any more, although nobody has deleted the object
+5000	12497500	160000
+loaded: 1
+requests: 1
+the query sends requests: 0
+in the cache: 1
+in the cache: 0
