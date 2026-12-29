@@ -114,7 +114,7 @@ FROM system.replicas WHERE engine LIKE 'Shared%' ORDER BY absolute_delay DESC LI
 ## The queue of a `Replicated` database stands still
 
 ```sql
-SELECT database, database_shard_name, database_replica_name, max_log_ptr - log_ptr AS entries FROM system.database_replicas WHERE max_log_ptr > log_ptr;
+SELECT database, shard_name, replica_name, max_log_ptr - log_ptr AS entries FROM system.database_replicas WHERE max_log_ptr > log_ptr;
 ```
 
 If this stays the same for some minutes, look in the log of that server for `The queue of the database stands still at the entry`. The message names the statement, the table and the error. All later statements of the database wait behind it on this server. The entry is not skipped, because no replica of the shard has executed it, and the shard would lose the change.
