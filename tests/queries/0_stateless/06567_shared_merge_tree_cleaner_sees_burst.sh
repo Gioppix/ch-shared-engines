@@ -55,12 +55,20 @@ wait_for "SYSTEM FLUSH LOGS zookeeper_log;
     FROM system.zookeeper_log WHERE event_time >= toDateTime($start) AND type = 'Request' AND op_num = 'Exists' AND path = '$path/retired'"
 
 sql "SYSTEM ENABLE FAILPOINT smt_cleaner_many_entries_is_ten"
-burst=$SECONDS
 sql "INSERT INTO t SELECT number FROM numbers(120) SETTINGS max_block_size = 1, min_insert_block_size_rows = 1, max_insert_threads = 1"
-sql "SELECT count() > 100 FROM system.zookeeper WHERE path = '$path/log'"
-# The merge and the newest entry stay.
+# The merge and the newest entry stay. An entry can go when the replica has written that it has passed it, which can take 20 seconds.
 wait_for "SELECT count() <= 10 FROM system.zookeeper WHERE path = '$path/log'"
-echo "soon: $((SECONDS - burst <= 16))"
+
+# The longest time without a look, from the 15th entry on until the first one is removed. It does not depend on how long the INSERT takes.
+sql "SYSTEM FLUSH LOGS zookeeper_log"
+sql "WITH
+        (SELECT assumeNotNull(arraySort(groupArray(event_time))[15]) FROM system.zookeeper_log
+            WHERE event_time >= toDateTime($start) AND type = 'Request' AND op_num = 'Create' AND path = '$path/log/log-') AS many_entries,
+        (SELECT min(event_time) FROM system.zookeeper_log WHERE event_time > many_entries AND type = 'Request' AND op_num = 'Remove'
+            AND startsWith(path, '$path/log/log-')) AS removed
+    SELECT 'soon:', arrayMax(arrayDifference(arraySort(arrayConcat(
+        [toUnixTimestamp64Milli(assumeNotNull(many_entries))], groupArray(toUnixTimestamp64Milli(event_time)), [toUnixTimestamp64Milli(assumeNotNull(removed))])))) <= 10000
+    FROM system.zookeeper_log WHERE event_time BETWEEN many_entries AND removed AND type = 'Request' AND op_num = 'Exists' AND path = '$path/retired' FORMAT TSV"
 
 sql "SYSTEM DISABLE FAILPOINT smt_backup_pause_before_open"
 wait
