@@ -9,8 +9,6 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # With restore_replicated_merge_tree_to_shared_merge_tree, RESTORE creates a SharedMergeTree table for a ReplicatedMergeTree one.
 
-path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
-
 function sql()
 {
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1 < /dev/null
@@ -33,7 +31,7 @@ function restore()
 }
 
 echo "-- a table"
-sql "CREATE TABLE t (k UInt64, s UInt64) ENGINE = ReplicatedMergeTree('$path/t', '1') PARTITION BY k % 2 ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "CREATE TABLE t (k UInt64, s UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t', '1') PARTITION BY k % 2 ORDER BY k SETTINGS storage_policy = 's3_cache'"
 sql "INSERT INTO t SELECT number, number FROM numbers(10)"
 sql "BACKUP TABLE t TO $(backup t)" | cut -f 2
 sql "DROP TABLE t SYNC"
@@ -51,7 +49,7 @@ show t
 
 echo "-- a view with its table"
 sql "CREATE TABLE source (n UInt64) ENGINE = MergeTree ORDER BY n"
-sql "CREATE MATERIALIZED VIEW v ENGINE = ReplicatedSummingMergeTree('$path/v', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'
+sql "CREATE MATERIALIZED VIEW v ENGINE = ReplicatedSummingMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/v', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'
     AS SELECT n % 3 AS k, sum(n) AS s FROM source GROUP BY k"
 sql "INSERT INTO source SELECT number FROM numbers(10)"
 sql "BACKUP TABLE v TO $(backup v)" | cut -f 2
