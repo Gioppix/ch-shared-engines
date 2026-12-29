@@ -52,7 +52,13 @@ wait_for_delay r3 2
 echo "it has not run since the table was attached: the delay grows"
 
 wait_for_delay r2 5
-sql "SYSTEM RECONNECT ZOOKEEPER"
+smallest=1000
+for _ in {1..20}; do
+    # Often the table is still readonly here.
+    delay=$(sql "SYSTEM RECONNECT ZOOKEEPER; SELECT absolute_delay FROM system.replicas WHERE database = currentDatabase() AND table = 'r2'")
+    [[ $delay -lt $smallest ]] && smallest=$delay
+done
+[[ $smallest -ge 5 ]] && echo "between two sessions: the delay goes on" || echo "between two sessions: $smallest"
 # Works only in the new session.
 sql "INSERT INTO r2 VALUES (3)"
 delay=$(get_delay r2)

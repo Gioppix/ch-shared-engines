@@ -805,10 +805,10 @@ void StorageSharedMergeTree::reportBrokenPart(DataPartPtr data_part) const
 
 time_t StorageSharedMergeTree::getAbsoluteDelay() const
 {
-    /// A readonly replica does not learn about new parts.
-    time_t since = session->getReadonlyStartTime();
-    if (!since)
-        since = updater->getOldestUnappliedTime() / 1000;
+    /// A readonly replica does not learn about new parts. It can have been behind before that already.
+    time_t since = updater->getOldestUnappliedTime() / 1000;
+    if (const time_t readonly_since = session->getReadonlyStartTime(); readonly_since && (!since || readonly_since < since))
+        since = readonly_since;
     return since ? std::max<time_t>(0, time(nullptr) - since) : 0;
 }
 
