@@ -63,3 +63,8 @@ patches	0
 2	2
 3	50
 4	60
+-- in a Replicated database with one shard, the table still knows which entry has created it
+2
+-- with several shards it is refused
+lightweight updates in a Replicated database
+1

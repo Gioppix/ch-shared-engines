@@ -150,3 +150,33 @@ sql "SYSTEM START MERGES r2"
 sql "ALTER TABLE r1 APPLY PATCHES SETTINGS mutations_sync = 2"
 sql "SYSTEM SYNC REPLICA r2"
 sql "SELECT k, w FROM r2 ORDER BY k SETTINGS apply_patch_parts = 0"
+
+echo "-- in a Replicated database with one shard, the table still knows which entry has created it"
+db="${CLICKHOUSE_DATABASE}_one_shard"
+db_path="/test/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/one_shard"
+ddl="--distributed_ddl_output_mode none"
+sql "CREATE DATABASE $db ENGINE = Replicated('$db_path', 's1', 'r1')"
+$CLICKHOUSE_CLIENT $ddl -q "CREATE TABLE $db.t (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS $settings"
+sql "INSERT INTO $db.t VALUES (1, 1)"
+marker="SELECT value FROM system.zookeeper WHERE name LIKE 'table-%'
+    AND path = (SELECT zookeeper_path FROM system.replicas WHERE database = '$db' AND table = 't')"
+before=$(sql "$marker")
+[[ $before == *"x-database entry: $db_path"* ]] || echo "no entry: $before"
+sql "UPDATE $db.t SET v = 2 WHERE 1"
+sql "SELECT v FROM $db.t"
+after=$(sql "$marker")
+[[ $after == "$before" ]] || echo "another marker: $after"
+sql "DROP DATABASE $db SYNC"
+
+echo "-- with several shards it is refused"
+db="${CLICKHOUSE_DATABASE}_two_shards"
+for i in 1 2; do sql "CREATE DATABASE ${db}_$i ENGINE = Replicated('/test/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/two_shards', 's$i', 'r1')"; done
+# One server cannot have the table of both shards.
+sql "DETACH DATABASE ${db}_2"
+$CLICKHOUSE_CLIENT $ddl --distributed_ddl_task_timeout 0 -q "CREATE TABLE ${db}_1.t (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS $settings"
+sql "INSERT INTO ${db}_1.t VALUES (1, 1)"
+sql "UPDATE ${db}_1.t SET v = 2 WHERE 1" 2>&1 | grep -o -m1 "lightweight updates in a Replicated database"
+sql "SELECT v FROM ${db}_1.t"
+sql "DROP DATABASE ${db}_1 SYNC"
+sql "ATTACH DATABASE ${db}_2"
+sql "DROP DATABASE ${db}_2 SYNC"
