@@ -7,7 +7,7 @@ OK
 r2 recovery: shared_merge_tree_orphaned_objects_lifetime = 0
 (BAD_ARGUMENTS)
 `shared_merge_tree_orphaned_objects_lifetime` is 0, but
-r2 recovery: index_granularity = 8192
+r2 recovery: merge_max_block_size = 8192
 OK
 other other: shared_merge_tree_orphaned_objects_lifetime = 0
 OK

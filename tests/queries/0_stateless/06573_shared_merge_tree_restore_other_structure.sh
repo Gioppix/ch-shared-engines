@@ -12,7 +12,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # attached the table with a wrong statement.
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
-settings="storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000"
+settings="storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000, index_granularity = 8192, index_granularity_bytes = 10485760"
 
 function sql()
 {
@@ -67,7 +67,7 @@ get_error "CREATE TABLE fourth (p UInt8, k UInt64, late UInt8 DEFAULT 1) ENGINE 
     SETTINGS $settings"
 
 echo "-- the table was dropped, not lost, after this replica had lost its name"
-dropped="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/dropped"
+dropped="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/gone"
 for i in 1 2; do
     sql "CREATE TABLE dropped_$i (k UInt64) ENGINE = SharedMergeTree('$dropped', '$i') ORDER BY k SETTINGS $settings"
 done
