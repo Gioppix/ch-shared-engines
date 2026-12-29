@@ -173,7 +173,7 @@ show_objects
 # A writer that was stalled.
 write_object "delta-0000000001-00000000000000000777" "x"
 sql "SYSTEM DISABLE FAILPOINT smt_dropped_table_throw_after_chain"
-wait_for "SELECT count() = 0 FROM $(objects "recovery/$incarnation/table")"
+wait_for "SELECT count() = 0 FROM $(objects "recovery/$incarnation/tabl*")"
 show_objects
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/dropped_tables' AND name = '$incarnation'"
 sql "SYSTEM DISABLE FAILPOINT smt_dropped_table_throw_after_marker"
