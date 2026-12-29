@@ -29,11 +29,13 @@ done
 # The mutations wait.
 sql "INSERT INTO source SELECT 1 + number % 5, number, 1 FROM numbers(50); SYSTEM STOP MERGES source"
 
+function show_error() { grep -oE '\([A-Z_]{8,}\)|These partitions were .*: [0-9, ]+'; }
+
 # The statement $2 stops at the failpoint $1 while a mutation of the partition $3 is accepted.
 function with_mutation()
 {
     sql "SYSTEM ENABLE FAILPOINT $1"
-    sql "$2" | grep -oE '\([A-Z_]{8,}\)|These partitions were .*: [0-9, ]+' &
+    sql "$2" | show_error &
     sql "SYSTEM WAIT FAILPOINT $1 PAUSE"
     sql "ALTER TABLE source UPDATE v = 2 IN PARTITION $3 WHERE 1"
     sql "SYSTEM DISABLE FAILPOINT $1"
@@ -53,3 +55,12 @@ with_mutation smt_move_partition_pause_before_last_look "ALTER TABLE source MOVE
 echo "-- a mutation of a later partition stops DETACH PARTITION ALL in the middle"
 sql "KILL MUTATION WHERE database = currentDatabase() AND table = 'source' FORMAT Null"
 with_mutation smt_drop_partition_pause_before_commit "ALTER TABLE source DETACH PARTITION ALL" 4
+
+echo "-- TRUNCATE is stopped after the partition 1, which was empty before, so it names none"
+sql "SYSTEM ENABLE FAILPOINT smt_drop_partition_pause_before_commit"
+$CLICKHOUSE_CLIENT --query_id "$CLICKHOUSE_DATABASE-truncate" -q "TRUNCATE TABLE source" 2>&1 | show_error &
+sql "SYSTEM WAIT FAILPOINT smt_drop_partition_pause_before_commit PAUSE"
+sql "KILL QUERY WHERE query_id = '$CLICKHOUSE_DATABASE-truncate' FORMAT Null"
+sql "SYSTEM DISABLE FAILPOINT smt_drop_partition_pause_before_commit"
+wait
+sql "SELECT arraySort(groupUniqArray(p)) FROM source"

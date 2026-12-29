@@ -283,6 +283,8 @@ public:
 
     /// At least once, also if the statement fails after that.
     bool hasCommitted() const { return has_committed; }
+    /// A `DROP` of an empty partition commits too, but removes nothing.
+    bool hasRemovedParts() const { return has_removed_parts; }
 
     void checkCancelled() const
     {
@@ -358,6 +360,7 @@ public:
                         has_last_commit = resolved.is_last;
                         if (resolved.is_last)
                             database_ops.clear();
+                        has_removed_parts |= resolved.removes_parts;
                         setCommitted(*sequence, resolved.id, std::move(resolved.new_parts));
                         if (const auto source_sequence = resolved.commit->getSourceSequence())
                             resolved.source->updater->acknowledge(*source_sequence, resolved.source_id);
@@ -497,6 +500,7 @@ public:
             has_last_commit = is_last;
             if (is_last)
                 database_ops.clear();
+            has_removed_parts |= !entry.removed.empty();
             setCommitted(committed->sequence, entry.id, std::exchange(new_parts, {}));
             if (source)
                 source->storage.updater->acknowledge(committed->source_sequence.value(), source_id);
@@ -506,7 +510,8 @@ public:
         }
         if (const auto * unknown = std::get_if<SharedMergeTreeKeeper::Unknown>(&result))
         {
-            sent.emplace(std::move(commit), std::exchange(new_parts, {}), entry.id, is_last, source ? &source->storage : nullptr, source_id);
+            sent.emplace(
+                std::move(commit), std::exchange(new_parts, {}), entry.id, is_last, !entry.removed.empty(), source ? &source->storage : nullptr, source_id);
             std::rethrow_exception(unknown->error);
         }
         if (keep_refused_parts)
@@ -599,6 +604,7 @@ private:
         NewParts new_parts;
         String id;
         bool is_last = false;
+        bool removes_parts = false;
         /// Only of a move.
         StorageSharedMergeTree * source = nullptr;
         String source_id;
@@ -631,6 +637,7 @@ private:
     const QueryStatusPtr query_status;
 
     bool has_committed = false;
+    bool has_removed_parts = false;
 
     ZooKeeperMetadataTransactionPtr database_transaction;
     bool finishes_entry = false;
@@ -772,15 +779,21 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
         catch (Exception & e)
         {
             /// A partition with many parts needs several commits, and for example a new mutation can stop the next one.
-            if (statement.hasCommitted())
+            if (statement.hasRemovedParts())
                 e.addMessage("Parts of the partition {} were {} already before the error. Run the statement again for the rest",
                     id, detach ? "detached" : "removed");
             if (!finished.empty())
-                e.addMessage("These partitions were {} before the error: {}", detach ? "detached" : "removed", fmt::join(finished, ", "));
+            {
+                /// The message also goes to the log and to `system.query_log`.
+                const size_t named = std::min<size_t>(finished.size(), 100);
+                e.addMessage("These partitions were {} before the error: {}{}", detach ? "detached" : "removed",
+                    fmt::join(finished.begin(), finished.begin() + named, ", "),
+                    named < finished.size() ? fmt::format(" and {} more", finished.size() - named) : "");
+            }
             throw;
         }
         /// Not one that was empty.
-        if (statement.hasCommitted())
+        if (statement.hasRemovedParts())
             finished.push_back(id);
     }
 }
