@@ -463,7 +463,7 @@ Int64 StorageSharedMergeTree::commitAlter(
             zkutil::makeSetRequest(table.metadataPath(), schema.metadata, schema.version - 1),
             zkutil::makeSetRequest(table.columnsPath(), schema.columns, -1),
             zkutil::makeCheckRequest(table.mutationsPath(), view.version)};
-        const auto & database_requests = database_entry.getRequests(*joined->keeper);
+        const auto & database_requests = database_entry.getRequests(*joined);
         extra.insert(extra.end(), database_requests.begin(), database_requests.end());
         const auto result = commit->send(entry, updater->pinFloor(), extra);
 

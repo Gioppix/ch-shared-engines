@@ -265,6 +265,31 @@ def test_shard_cannot_execute_an_alter_yet():
         wait_for(node, "SELECT * FROM obstacle.t", "1\t1\t7\t8\n")
 
 
+def test_shards_with_one_table():
+    """If the path of the table is the same in both shards, each of them would execute a statement, and `v + 1` would be added twice."""
+    for shard, node in enumerate((node1, node2), start=1):
+        node.query(f"CREATE DATABASE one_table ENGINE = Replicated('/clickhouse/databases/one_table', 's{shard}', '{{replica}}')")
+    node1.query(
+        "CREATE TABLE one_table.t (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/one_table', '{replica}') ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000",
+        settings={"database_replicated_allow_replicated_engine_arguments": 1},
+    )
+    node1.query("INSERT INTO one_table.t VALUES (1, 0)")
+    for statement in (
+        "ALTER TABLE one_table.t UPDATE v = v + 1 WHERE 1",
+        "DELETE FROM one_table.t WHERE 1",
+        "ALTER TABLE one_table.t ADD COLUMN c UInt64",
+        "TRUNCATE TABLE one_table.t",
+    ):
+        assert "belong to the shards 's1' and 's2'" in node1.query_and_get_error(statement), statement
+    # Nothing got into the log of the database, so the queue of the other shard goes on.
+    node1.query("ALTER TABLE one_table.t MODIFY COMMENT 'one table'")
+    for node in (node1, node2):
+        sync_database(node, "one_table")
+        wait_for(node, "SELECT * FROM one_table.t", "1\t0\n")
+        assert node.query("SELECT count() FROM system.mutations WHERE database = 'one_table'") == "0\n"
+
+
 def test_replica_executes_the_create_after_an_alter():
     """The database repeats the `CREATE` on a replica that was down, when the others have altered the table already."""
     path = "/clickhouse/databases/late"

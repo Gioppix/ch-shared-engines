@@ -93,6 +93,8 @@ ALTER TABLE events RENAME COLUMN message TO text SETTINGS lock_acquire_timeout =
 
 One replica of each shard executes an `ALTER` of the structure. If the database has several shards, the same holds for `UPDATE` and `DELETE`. With `alter_sync` or `mutations_sync`, the statement waits for the mutation in the shard of the server that got it, not for the mutations of the other shards. `KILL MUTATION` also reaches only one shard, so run it on one server of each shard.
 
+Each shard needs a table with a path of its own. The default path contains `{shard}`, which is the shard of the database. But if the configuration of a server has a macro with the name `shard`, that one is used. If two shards share a table, each of them would execute a statement, so `ALTER` of the structure, `UPDATE`, `DELETE`, `TRUNCATE` and `MOVE PARTITION` are refused with `SUPPORT_IS_DISABLED`. If this happens because of a lost replica that once belonged to another shard, remove it with `SYSTEM DROP REPLICA`.
+
 Every replica executes a change of settings or comments, so an `ALTER` that also changes the structure is refused with `QUERY_IS_PROHIBITED`. Use two statements:
 
 ```sql

@@ -20,16 +20,35 @@ SharedMergeTreeDatabaseEntry::SharedMergeTreeDatabaseEntry(const ContextPtr & co
 {
 }
 
-void SharedMergeTreeDatabaseEntry::checkKeeper(const ZooKeeperMetadataTransactionPtr & transaction, const zkutil::ZooKeeper & keeper)
+void SharedMergeTreeDatabaseEntry::checkTable(const ZooKeeperMetadataTransactionPtr & transaction, const SharedMergeTreeSession::Joined & joined)
 {
     if (!transaction || transaction->isExecuted())
         return;
     const auto & database_cluster = transaction->getZooKeeper()->getArgs().zookeeper_name;
-    const auto & table_cluster = keeper.getArgs().zookeeper_name;
+    const auto & table_cluster = joined.keeper->getArgs().zookeeper_name;
     if (database_cluster != table_cluster)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
             "The table is in the Keeper cluster '{}', but its Replicated database is in '{}', so the statement cannot be one transaction",
             table_cluster, database_cluster);
+
+    /// A replica executes a statement only after it has joined the table, so of two shards at least one sees the other here.
+    const auto & table_path = joined.table->tablePath();
+    joined.keeper->sync(table_path);
+    const auto members = joined.table->readDatabaseReplicas(*joined.keeper);
+    const std::pair<const String, SharedMergeTree::DatabaseReplica> * first = nullptr;
+    for (const auto & member : members)
+    {
+        if (member.second.path != transaction->getDatabaseZooKeeperPath())
+            continue;
+        if (!first)
+            first = &member;
+        if (member.second.shard != first->second.shard)
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                "The replicas '{}' and '{}' of the table at {} belong to the shards '{}' and '{}' of the Replicated database. Each shard would "
+                "execute this statement, so it would change the table more than once. Every shard needs a table with a path of its own, for example "
+                "with the macro {{shard}}. If the configuration of a server has a macro `shard`, that one is used and not the shard of the database",
+                first->first, member.first, table_path, first->second.shard, member.second.shard);
+    }
 }
 
 bool SharedMergeTreeDatabaseEntry::needsDefinition() const
@@ -43,11 +62,11 @@ void SharedMergeTreeDatabaseEntry::setDefinition(const String & table_name, cons
         zkutil::joinZooKeeperPath(transaction->getDatabaseZooKeeperPath(), "metadata", escapeForFileName(table_name)), definition, -1));
 }
 
-const Coordination::Requests & SharedMergeTreeDatabaseEntry::getRequests(const zkutil::ZooKeeper & keeper)
+const Coordination::Requests & SharedMergeTreeDatabaseEntry::getRequests(const SharedMergeTreeSession::Joined & joined)
 {
     if (transaction && !has_requests)
     {
-        checkKeeper(transaction, keeper);
+        checkTable(transaction, joined);
         if (is_report_deferred)
             transaction->moveOpsBeforeReportTo(requests);
         else

@@ -1,12 +1,8 @@
 #pragma once
 
 #include <Interpreters/Context_fwd.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Common/ZooKeeper/IKeeper.h>
-
-namespace zkutil
-{
-class ZooKeeper;
-}
 
 namespace DB
 {
@@ -23,8 +19,9 @@ public:
     /// With `is_report_deferred_`, the database reports the statement only when the object storage has it, see `IStorage::waitForDurability`.
     SharedMergeTreeDatabaseEntry(const ContextPtr & context, bool is_report_deferred_);
 
-    /// Throws if the table is in another Keeper cluster than the database, because one multi cannot reach both.
-    static void checkKeeper(const ZooKeeperMetadataTransactionPtr & transaction, const zkutil::ZooKeeper & keeper);
+    /// Throws if the table is in another Keeper cluster than the database, because one multi cannot reach both. And if replicas of several shards
+    /// of the database are in this table: each shard would execute the statement, so `UPDATE v = v + 1` would add twice.
+    static void checkTable(const ZooKeeperMetadataTransactionPtr & transaction, const SharedMergeTreeSession::Joined & joined);
 
     /// The database has a copy of the definition for its new replicas. The replica that got the statement changes it for all shards. It is the
     /// first one, so nobody else can put an older definition there later.
@@ -32,7 +29,7 @@ public:
     void setDefinition(const String & table_name, const String & definition);
 
     /// They go to the end of the commit. They are the same for each attempt, because a commit that was refused is sent again with them.
-    const Coordination::Requests & getRequests(const zkutil::ZooKeeper & keeper);
+    const Coordination::Requests & getRequests(const SharedMergeTreeSession::Joined & joined);
 
     /// After the commit. Reports the statement to the database, which would otherwise wait with all later entries for the end of the statement,
     /// for example until a mutation is done. Returns false if nobody waits for this execution, because it only repeats a statement that

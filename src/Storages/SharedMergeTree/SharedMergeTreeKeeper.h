@@ -362,6 +362,8 @@ public:
     /// The names whose last owner was this replica of a `Replicated` database. There can be more than one, if its server got another
     /// name by its config and has created the table again. Throws if a record is damaged, because it can be one of them.
     Strings findMembers(zkutil::ZooKeeper & keeper, const SharedMergeTree::DatabaseReplica & database_replica) const;
+    /// For each name whose last owner was in a `Replicated` database, the replica of the database.
+    MapWithMemoryTracking<String, SharedMergeTree::DatabaseReplica> readDatabaseReplicas(zkutil::ZooKeeper & keeper) const;
 
     /// The table exists, but nobody uses it. This is only possible after `removeMember`.
     bool hasNoMembers(zkutil::ZooKeeper & keeper) const;
