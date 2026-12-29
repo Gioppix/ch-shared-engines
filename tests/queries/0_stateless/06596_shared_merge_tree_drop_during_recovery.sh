@@ -29,12 +29,14 @@ function get_error()
 sql "CREATE DATABASE $db ENGINE = Replicated('/test/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/db', 's1', 'r1')"
 sql "CREATE TABLE $db.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS $settings"
 sql "INSERT INTO $db.t SELECT number FROM numbers(1000)"
+# It returns when the object storage has the log up to it. Otherwise the insert could be too new for the recovery and become a detached part.
+sql "ALTER TABLE $db.t ADD COLUMN v UInt8"
 path=$(sql "SELECT zookeeper_path FROM system.replicas WHERE database = '$db' AND table = 't'")
 [[ $path == /clickhouse/tables/* ]] || exit 1
 $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path' 1000"
 
 echo "-- a restore with a wrong definition leaves the recovery unfinished"
-sql "ATTACH TABLE other UUID '$(sql "SELECT generateUUIDv4()")' (k UInt64) ENGINE = SharedMergeTree('$path', 'other') PARTITION BY k ORDER BY k SETTINGS $settings"
+sql "ATTACH TABLE other UUID '$(sql "SELECT generateUUIDv4()")' (k UInt64, v UInt8) ENGINE = SharedMergeTree('$path', 'other') PARTITION BY k ORDER BY k SETTINGS $settings"
 get_error "SYSTEM RESTORE REPLICA other FORCE"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name LIKE 'recovering-%'"
 
@@ -52,7 +54,7 @@ sql "SYSTEM RESTORE REPLICA $db.t FORCE" > /dev/null
 sql "SELECT count() FROM $db.t"
 
 # The merge gate compares the table with the object storage after the test, so another replica stays.
-sql "CREATE TABLE kept (k UInt64) ENGINE = SharedMergeTree('$path', 'kept') ORDER BY k SETTINGS $settings"
+sql "CREATE TABLE kept (k UInt64, v UInt8) ENGINE = SharedMergeTree('$path', 'kept') ORDER BY k SETTINGS $settings"
 sql "SYSTEM SYNC REPLICA kept"
 sql "DROP DATABASE $db SYNC SETTINGS max_table_size_to_drop = 0"
 sql "SELECT count() FROM kept"
