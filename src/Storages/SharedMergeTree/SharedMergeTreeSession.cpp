@@ -66,6 +66,7 @@ namespace FailPoints
     extern const char smt_create_table_throw_after_join[];
     extern const char smt_create_table_throw_before_recovery_is_on[];
     extern const char smt_create_table_throw_before_recovery_starts[];
+    extern const char smt_create_table_pause_before_recovery_check[];
     extern const char smt_drop_replica_pause_before_removal[];
     extern const char smt_disconnect_like_crash[];
     extern const char smt_epoch_status_fail[];
@@ -510,9 +511,15 @@ void SharedMergeTreeSession::createOrJoin(
             startRecovery(*keeper, definition, opened);
             continue;
         }
+        FailPointInjection::pauseFailPoint(FailPoints::smt_create_table_pause_before_recovery_check);
         /// A new replica of a table that goes on in another Keeper would only be a mistake.
         if (const auto problem = callbacks.check_recovery(*keeper, *opened.table, opened.marker_czxid))
+        {
+            /// Another server can have dropped the table since it was opened.
+            if (const auto now = open(*keeper); now.state != opened.state || now.marker_czxid != opened.marker_czxid)
+                continue;
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Cannot create a replica of the table at {}. {}", identity.table_path, problem->reason);
+        }
         rememberFirstLook(opened);
 
         auto mode = JoinMode::Create;

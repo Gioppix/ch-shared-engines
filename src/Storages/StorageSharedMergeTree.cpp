@@ -934,6 +934,11 @@ UInt64 StorageSharedMergeTree::getSecondsSinceCleaningIsDue() const
     return cleaner->getSecondsSinceDue().value_or(0);
 }
 
+UInt64 StorageSharedMergeTree::getRecoveryDelaySeconds() const
+{
+    return recovery->getDelaySeconds();
+}
+
 StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() const
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::getEpochsStatus");
@@ -949,6 +954,12 @@ StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() c
         res.replicas = joined->table->readReplicas(*joined->keeper, joined->epoch);
         res.last_cleaning = joined->table->readLastCleaning(*joined->keeper);
         res.log_head = joined->table->findLogHead(*joined->keeper, joined->epoch, position);
+        if (joined->table->hasRecovery())
+        {
+            const auto recovery_record = parseRecord<Recovery>(joined->keeper->get(joined->table->recoveryPath()));
+            const auto since = joined->table->findTimeOfEntryAfter(*joined->keeper, recovery_record.position);
+            res.recovery_delay = since ? SharedMergeTreeRecovery::getSecondsSince(*since) : 0;
+        }
     }
     catch (const Coordination::Exception & e)
     {

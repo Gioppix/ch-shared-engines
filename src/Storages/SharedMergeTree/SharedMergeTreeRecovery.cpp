@@ -540,6 +540,20 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
     }
 }
 
+UInt64 SharedMergeTreeRecovery::getSecondsSince(Int64 time_ms)
+{
+    return std::max<Int64>(0, timeInMilliseconds(std::chrono::system_clock::now()) - time_ms) / 1000;
+}
+
+UInt64 SharedMergeTreeRecovery::getDelaySeconds() const
+{
+    const Int64 since_ms = missing_since_ms;
+    /// Nobody writes without a session, and then the table is readonly.
+    if (!since_ms || position >= missing_entry || !storage.session->tryGetJoined())
+        return 0;
+    return getSecondsSince(since_ms);
+}
+
 void SharedMergeTreeRecovery::run()
 {
     if (stopped || !generation)
@@ -565,6 +579,12 @@ void SharedMergeTreeRecovery::run()
             Coordination::Stat stat;
             const auto recovery = parseRecord<Recovery>(current->keeper->get(current->table->recoveryPath(), &stat));
             position = recovery.position;
+            /// Before the attempt to write, which can take long if the object storage does not answer.
+            if (missing_entry != recovery.position + 1 || !missing_since_ms)
+            {
+                missing_since_ms = current->table->findTimeOfEntryAfter(*current->keeper, recovery.position).value_or(0);
+                missing_entry = recovery.position + 1;
+            }
             /// Every replica looks at this, and the first one that sees no progress for a whole period writes. After that, the others
             /// see progress, so it is always the same one as long as it lives.
             if (seen_version != stat.version)

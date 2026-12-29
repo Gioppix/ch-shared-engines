@@ -84,6 +84,7 @@ public:
     /// For the asynchronous metrics.
     UInt64 getObjectsDeletedInLastHour() const;
     UInt64 getSecondsSinceCleaningIsDue() const;
+    UInt64 getRecoveryDelaySeconds() const;
 
     bool supportsReplication() const override { return true; }
     bool supportsDeduplication() const override { return true; }
@@ -215,6 +216,8 @@ public:
         /// Nothing if the epoch was closed in the meantime.
         std::optional<Int64> log_head;
         std::optional<SharedMergeTree::LastCleaning> last_cleaning;
+        /// For how many seconds the object storage lacks an entry of the log. Nothing for a table without recovery.
+        std::optional<UInt64> recovery_delay;
         /// Why there is nothing from Keeper. Then the only replica is the one of this server, without its state.
         String exception;
     };

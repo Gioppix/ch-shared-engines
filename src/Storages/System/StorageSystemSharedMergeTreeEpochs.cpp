@@ -73,6 +73,10 @@ ColumnsDescription StorageSystemSharedMergeTreeEpochs::getColumnsDescription()
         {"last_sweep_error", make_intrusive<DataTypeString>(),
             "Why the last search for objects that belong to nobody has deleted none of them, for example because it has found too many. "
             "Empty if it had no error. The search is repeated later."},
+        {"recovery_delay", nullable(make_intrusive<DataTypeUInt64>()),
+            "For how many seconds the object storage already lacks an entry of the log of the table. If ClickHouse Keeper loses its data, everything since then "
+            "is lost or uncertain. A bit more than `shared_merge_tree_recovery_period_seconds` is normal, and 0 means that nothing is missing. "
+            "The same for all replicas. NULL if the table cannot be recovered."},
         {"exception", make_intrusive<DataTypeString>(),
             "What is wrong with the records of the replica, or why ClickHouse Keeper could not be asked. "
             "In that case, the only row of the table is the replica of this server."},
@@ -125,6 +129,7 @@ void StorageSystemSharedMergeTreeEpochs::fillData(
             res_columns[i++]->insert(cleaning ? cleaning->replica : "");
             res_columns[i++]->insert(cleaning && cleaning->error ? *cleaning->error : "");
             res_columns[i++]->insert(cleaning && cleaning->sweep_error ? *cleaning->sweep_error : "");
+            res_columns[i++]->insert(status.recovery_delay ? Field(*status.recovery_delay) : Field());
             res_columns[i++]->insert(status.exception.empty() ? replica.exception : status.exception);
         }
     }
