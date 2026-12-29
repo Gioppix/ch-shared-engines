@@ -64,7 +64,7 @@ SharedMergeTreeNewPartsLoader::SharedMergeTreeNewPartsLoader(const MergeTreeData
 
 SharedMergeTreeNewPartsLoader::~SharedMergeTreeNewPartsLoader()
 {
-    wait();
+    stop();
 }
 
 void SharedMergeTreeNewPartsLoader::onQuery() noexcept
@@ -78,7 +78,11 @@ bool SharedMergeTreeNewPartsLoader::shouldLoad(const PartRecord & record) const
     const UInt64 last_query = last_query_time.load(std::memory_order_relaxed);
     if (!max_bytes || !last_query || last_query + max_time_since_query_ms < getTime())
         return false;
-    if (record.storage != "packed" || !disk->supportsCache() || !getSharedMergeTreeCacheHintsThreadPool().isInitialized())
+    if (record.storage != "packed" || !disk->supportsCache())
+        return false;
+    /// Without threads the jobs would wait for ever.
+    auto & pool = getSharedMergeTreeCacheHintsThreadPool();
+    if (!pool.isInitialized() || !pool.get().getMaxThreads())
         return false;
 
     const auto archive = std::ranges::find(record.blobs, DataPartStorageOnDiskPacked::DATA_FILE_NAME, &SharedMergeTree::Blob::path);
@@ -88,37 +92,40 @@ bool SharedMergeTreeNewPartsLoader::shouldLoad(const PartRecord & record) const
 
 void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & part, std::function<void()> on_end) noexcept
 {
-    bool is_full = false;
+    bool is_scheduled = false;
     {
-        std::lock_guard lock(mutex);
-        is_full = jobs >= max_jobs_of_table;
-        if (!is_full)
-            ++jobs;
+        std::lock_guard lock(jobs->mutex);
+        if (jobs->stopped)
+            return;
+        is_scheduled = jobs->waiting + jobs->running < max_jobs_of_table;
+        if (is_scheduled)
+            ++jobs->waiting;
     }
-    if (is_full)
+    if (!is_scheduled)
     {
         ProfileEvents::increment(ProfileEvents::SharedMergeTreeNewPartsNotLoaded);
         on_end();
         return;
     }
 
-    auto end_job = [this]
-    {
-        /// Under the lock, because `wait` can destroy this object right after it.
-        std::lock_guard lock(mutex);
-        --jobs;
-        job_ended.notify_all();
-    };
-
-    bool is_scheduled = false;
     try
     {
-        is_scheduled = getSharedMergeTreeCacheHintsThreadPool().get().trySchedule([this, end_job, on_end, weak_part = std::weak_ptr(part)]
+        is_scheduled = getSharedMergeTreeCacheHintsThreadPool().get().trySchedule([this, table_jobs = jobs, on_end, weak_part = std::weak_ptr(part)]
         {
+            {
+                /// `this` and the part are only there if the table was not stopped.
+                std::lock_guard lock(table_jobs->mutex);
+                --table_jobs->waiting;
+                if (table_jobs->stopped)
+                    return;
+                ++table_jobs->running;
+            }
             /// The part goes before the job ends, because it uses the table.
             SCOPE_EXIT({
                 on_end();
-                end_job();
+                std::lock_guard lock(table_jobs->mutex);
+                --table_jobs->running;
+                table_jobs->job_ended.notify_all();
             });
             setThreadName(ThreadName::MERGETREE_PREWARM_CACHE);
             /// It can be merged by now. The state is `Temporary` as long as the table does not have it.
@@ -131,6 +138,7 @@ void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & 
     }
     catch (...)
     {
+        is_scheduled = false;
         tryLogCurrentException(log, "Cannot load a new part in the background", LogsLevel::information);
     }
 
@@ -138,7 +146,8 @@ void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & 
     {
         ProfileEvents::increment(ProfileEvents::SharedMergeTreeNewPartsNotLoaded);
         on_end();
-        end_job();
+        std::lock_guard lock(jobs->mutex);
+        --jobs->waiting;
     }
 }
 
@@ -172,10 +181,11 @@ void SharedMergeTreeNewPartsLoader::load(const String & path, size_t size) const
     }
 }
 
-void SharedMergeTreeNewPartsLoader::wait()
+void SharedMergeTreeNewPartsLoader::stop()
 {
-    std::unique_lock lock(mutex);
-    job_ended.wait(lock, [this] { return jobs == 0; });
+    std::unique_lock lock(jobs->mutex);
+    jobs->stopped = true;
+    jobs->job_ended.wait(lock, [this] { return jobs->running == 0; });
 }
 
 }

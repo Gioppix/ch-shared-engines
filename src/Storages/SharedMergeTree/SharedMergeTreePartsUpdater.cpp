@@ -212,7 +212,7 @@ void SharedMergeTreePartsUpdater::stop()
     opening_task->deactivate();
     opening_pool.wait();
     /// It gets new parts from the pool, and tells this class when they are loaded.
-    storage.new_parts_loader->wait();
+    storage.new_parts_loader->stop();
     showing_task->deactivate();
     try
     {

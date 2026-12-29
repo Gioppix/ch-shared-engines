@@ -78,3 +78,18 @@ measure too_large "$(insert too_large 0)" 0
 echo "-- the setting is off"
 sql "SELECT count() FROM disabled_2"
 measure disabled "$(insert disabled 0)" 0
+
+echo "-- after a merge, the archive is not in the cache any more, although nobody has deleted the object"
+sql "$(create merged "shared_merge_tree_max_bytes_of_new_part_to_load = 4194304") SELECT count() FROM merged_2 FORMAT Null"
+sql "CREATE TABLE keys_before ENGINE = Memory AS SELECT DISTINCT key FROM system.filesystem_cache"
+measure merged "$(insert merged 0)" 1
+# No other test runs, so the largest new file is the part.
+key=$(sql "SELECT key FROM system.filesystem_cache WHERE key NOT IN (keys_before) ORDER BY downloaded_size DESC LIMIT 1")
+echo "in the cache: $(sql "SELECT count() > 0 FROM system.filesystem_cache WHERE key = '$key'")"
+sql "$(insert merged 10000); OPTIMIZE TABLE merged_1 FINAL; SYSTEM SYNC REPLICA merged_2"
+for _ in {1..300}; do
+    in_cache=$(sql "SELECT count() > 0 FROM system.filesystem_cache WHERE key = '$key'")
+    [[ $in_cache == 0 ]] && break
+    sleep 0.1
+done
+echo "in the cache: $in_cache"

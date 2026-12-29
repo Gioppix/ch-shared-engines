@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 
 
@@ -15,8 +16,8 @@ namespace DB
 
 /** Loads new parts of other servers into the filesystem cache of this one, in the background.
   *
-  * A part that another server has inserted is visible here as soon as its log entry is applied. But its data is only in object storage, so the
-  * first query that meets it waits for a request. While somebody inserts all the time, that is nearly every query.
+  * The data of a part that another server has inserted is only in object storage, so the first query that meets it would wait for a request.
+  * While somebody inserts all the time, that would be nearly every query.
   *
   * The parts are visible to queries when they are loaded, but at the latest after `shared_merge_tree_max_loading_delay_ms`, see
   * `SharedMergeTreePartsUpdater::DelayedInsert`. If this class fails, the query reads the part itself. A query that comes while a part is
@@ -36,14 +37,15 @@ public:
     bool shouldLoad(const SharedMergeTree::PartRecord & record) const;
 
     /// Loads the archive of an open part. Returns at once. If too many parts of the table are waiting already, the part is left out.
-    /// `on_end` runs in any case, here or in another thread: when the part is loaded, when that has failed, and when it is left out.
+    /// `on_end` runs here or in another thread: when the part is loaded, when that has failed, and when it is left out. Not after `stop`.
     void schedule(const MergeTreeData::DataPartPtr & part, std::function<void()> on_end) noexcept;
 
     /// The same in this thread, for a part that is not open yet. `path` is on the disk of the table.
     void load(const String & path, size_t size) const noexcept;
 
-    /// The jobs use the table, so it must not go before them.
-    void wait();
+    /// No job uses the table after that, and no new one begins. Waits only for those that are loading a part at the moment. The others can
+    /// stand behind those of all other tables, and end without a request when it is their turn.
+    void stop();
 
 private:
     const MergeTreeData & storage;
@@ -53,9 +55,16 @@ private:
     /// Milliseconds of a monotonic clock. Zero if there was none.
     std::atomic<UInt64> last_query_time = 0;
 
-    std::mutex mutex;
-    std::condition_variable job_ended;
-    size_t jobs = 0;
+    /// Shared with the jobs, because those that have not begun can outlive the table.
+    struct Jobs
+    {
+        std::mutex mutex;
+        std::condition_variable job_ended;
+        size_t waiting = 0;
+        size_t running = 0;
+        bool stopped = false;
+    };
+    const std::shared_ptr<Jobs> jobs = std::make_shared<Jobs>();
 };
 
 }
