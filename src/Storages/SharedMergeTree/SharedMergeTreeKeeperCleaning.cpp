@@ -74,6 +74,72 @@ UnorderedSetWithMemoryTracking<String> toSet(const auto & uids)
 
 }
 
+SharedMergeTreeKeeper::CleaningLook SharedMergeTreeKeeper::lookBeforeCleaning(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Strings & epochs) const
+{
+    Requests requests{
+        zkutil::makeGetRequest(markerPath()),
+        zkutil::makeListRequest(tablePath() + "/epochs"),
+        zkutil::makeListRequest(logPath()),
+        zkutil::makeExistsRequest(tablePath() + "/retired"),
+        zkutil::makeGetRequest(recoveryPath()),
+        zkutil::makeGetRequest(cleaningPath())};
+    const size_t first_epoch = requests.size();
+    for (const auto & epoch : epochs)
+    {
+        requests.push_back(zkutil::makeGetRequest(positionPath(epoch)));
+        requests.push_back(zkutil::makeExistsRequest(activePath(epoch)));
+    }
+    /// The returned code only repeats the first error of a single read. These are checked below.
+    Responses responses;
+    keeper.tryMulti(requests, responses);
+    if (responses.at(0)->error == Error::ZNONODE)
+        throwDropped(tablePath());
+    auto get = [&]<typename Response>(size_t index, std::type_identity<Response>) -> const Response &
+    {
+        const auto & response = *responses.at(index);
+        if (response.error == Error::ZNONODE)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", requests[index]->getPath());
+        if (response.error != Error::ZOK)
+            throw Coordination::Exception::fromPath(response.error, requests[index]->getPath());
+        return dynamic_cast<const Response &>(response);
+    };
+    constexpr std::type_identity<Coordination::GetResponse> data;
+    constexpr std::type_identity<Coordination::ListResponse> list;
+    constexpr std::type_identity<Coordination::ExistsResponse> node;
+
+    if (get(0, data).stat.czxid != joined.marker_czxid)
+        throwDropped(tablePath());
+
+    CleaningLook res;
+    const auto & open_epochs = get(1, list).names;
+    res.epochs.assign(open_epochs.begin(), open_epochs.end());
+    std::ranges::sort(res.epochs);
+    for (const auto & name : get(2, list).names)
+        res.log.push_back(parseLogName(name));
+    std::ranges::sort(res.log);
+    res.retired_pzxid = get(3, node).stat.pzxid;
+    res.passed_by_all = std::numeric_limits<Int64>::max();
+    if (const auto recovery = parseRecord<Recovery>(get(4, data).data); recovery.state != "off")
+        res.passed_by_all = recovery.position;
+    res.is_deleting = !parseRecord<Cleaning>(get(5, data).data).uids.empty();
+    for (size_t i = 0; i < epochs.size(); ++i)
+    {
+        /// All of this is one moment, so the nodes of an open epoch are there.
+        if (!std::ranges::binary_search(res.epochs, epochs[i]))
+            continue;
+        const auto position = parseRecord<Position>(get(first_epoch + 2 * i, data).data);
+        res.passed_by_all = std::min(res.passed_by_all, position.applied);
+        res.in_use.insert(position.in_use.begin(), position.in_use.end());
+        const size_t active = first_epoch + 2 * i + 1;
+        if (responses.at(active)->error == Error::ZNONODE)
+            res.inactive_epochs.push_back(epochs[i]);
+        else
+            get(active, node);
+    }
+    return res;
+}
+
 SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
     zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries, Holding & holding) const
 {
@@ -147,7 +213,6 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
     VectorWithMemoryTracking<Int64> selected;
     size_t unused_entries = 0;
     size_t used_entries = 0;
-    bool is_newest_empty = false;
     for (const auto sequence : sequences)
     {
         if (sequence > passed_by_all)
@@ -162,7 +227,10 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
         }
         auto & count = is_used ? used_entries : unused_entries;
         if (count == max_entries)
+        {
+            result.is_complete &= is_used;
             continue;
+        }
         ++count;
         selected.push_back(sequence);
     }
@@ -192,7 +260,7 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
             if (garbage.parts.empty())
             {
                 if (is_newest)
-                    is_newest_empty = true;
+                    result.is_newest_empty = true;
                 else
                     result.empty_entries.push_back(*garbage.sequence);
             }
@@ -211,7 +279,7 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
 
     /// These parts have waited already before their entry has gone.
     auto & retired = lists[1].names;
-    result.is_finished = sequences.size() == result.held + is_newest_empty && !(holding.holds_all && result.held + retired.size());
+    result.is_finished = sequences.size() == result.held + result.is_newest_empty && !(holding.holds_all && result.held + retired.size());
     if (holding.holds_all)
     {
         result.held += retired.size();
@@ -256,7 +324,10 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
     if (being_deleted.size() > max_uids_in_list)
     {
         if (std::erase_if(result.garbage, [&](const auto & garbage) { return !is_begun(garbage); }))
+        {
             result.is_finished = false;
+            result.is_complete = false;
+        }
     }
     else
         std::ranges::stable_partition(result.garbage, is_begun);

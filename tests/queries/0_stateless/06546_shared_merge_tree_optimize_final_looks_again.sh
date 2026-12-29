@@ -36,6 +36,8 @@ function run_between()
     sql "$2"
     sql "SYSTEM DISABLE FAILPOINT smt_merge_predicate_pause_before_log"
     wait
+    # `system.parts` has the part of another replica only when it is open. A query that reads the data waits for that.
+    sql "SELECT * FROM r2 SETTINGS select_sequential_consistency = 1 FORMAT Null"
     sql "SELECT name, rows FROM system.parts WHERE database = currentDatabase() AND table = 'r2' AND active AND partition = '$1' ORDER BY name"
 }
 

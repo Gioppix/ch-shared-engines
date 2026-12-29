@@ -109,6 +109,7 @@ namespace DB
     REGULAR(smt_log_limit_for_small_files_is_three) \
     REGULAR(smt_insert_memory_limit_after_commit) \
     PAUSEABLE(smt_session_pause) \
+    PAUSEABLE(smt_session_pause_before_joined) \
     REGULAR(smt_updater_fail_at_request) \
     PAUSEABLE(smt_updater_pause) \
     PAUSEABLE(smt_updater_task_pause) \
@@ -147,6 +148,7 @@ namespace DB
     REGULAR(smt_dropped_table_throw_after_chain) \
     REGULAR(smt_dropped_table_throw_after_marker) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
+    REGULAR(smt_cleaner_many_entries_is_ten) \
     ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \

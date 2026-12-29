@@ -21,6 +21,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLTask.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Parsers/ASTCreateQuery.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Interpreters/PartLog.h>
 #include <Interpreters/ProcessList.h>
@@ -40,6 +41,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeGarbageReader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
+#include <Storages/SharedMergeTree/getAttachQuery.h>
 #include <Storages/SharedMergeTree/getTTLHashes.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
@@ -257,6 +259,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
             .resume = [this](const auto & joined) { return updater->resume(joined); },
+            .wake = [this] { mutations_task->schedule(); },
             .get_max_log_entries = [this] { return getMaxLogEntries(); },
             .find_lost_entries = [this](auto & keeper, const auto & table) { return updater->findLostEntries(keeper, table); },
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
@@ -371,6 +374,20 @@ SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryIndex(const St
     return {
         overlay_disk->getObjectStorage(), getObjectPath(fmt::format("recovery_index/{}/", getRecoveryIndexName(table_path))),
         getContext()->getReadSettings(), getContext()->getWriteSettings()};
+}
+
+String StorageSharedMergeTree::getDefinitionWithoutSecrets() const
+{
+    const auto table_id = getStorageID();
+    if (const auto database = DatabaseCatalog::instance().tryGetDatabase(table_id.database_name))
+    {
+        const auto query = database->tryGetCreateTableQuery(table_id.table_name, getContext());
+        /// Another table can have taken the name in the meantime.
+        if (const auto * create = query ? query->as<ASTCreateQuery>() : nullptr; create && create->uuid == table_id.uuid)
+            return SharedMergeTree::getDefinition(*create);
+    }
+    /// A `CREATE`, `DROP` or `RENAME` is running.
+    return create_query_without_secrets;
 }
 
 SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryObjects(const String & incarnation) const
@@ -806,10 +823,10 @@ void StorageSharedMergeTree::reportBrokenPart(DataPartPtr data_part) const
 
 time_t StorageSharedMergeTree::getAbsoluteDelay() const
 {
-    /// A readonly replica does not learn about new parts.
-    time_t since = session->getReadonlyStartTime();
-    if (!since)
-        since = updater->getOldestUnappliedTime() / 1000;
+    /// A readonly replica does not learn about new parts. It can have been behind before that already.
+    time_t since = updater->getOldestUnappliedTime() / 1000;
+    if (const time_t readonly_since = session->getReadonlyStartTime(); readonly_since && (!since || readonly_since < since))
+        since = readonly_since;
     return since ? std::max<time_t>(0, time(nullptr) - since) : 0;
 }
 
