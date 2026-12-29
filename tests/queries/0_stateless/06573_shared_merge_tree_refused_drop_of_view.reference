@@ -1,0 +1,4 @@
+['v']
+after DROP TABLE	[1,2]
+after DROP VIEW	[1,2,3]
+tables	['source']

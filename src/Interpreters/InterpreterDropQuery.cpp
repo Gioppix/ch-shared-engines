@@ -284,6 +284,8 @@ static void reportRemainingDependents(
             removed_table, fmt::join(dependents, ", "));
 }
 
+static bool isSharedMergeTreeToDrop(const StorageID & table_id, ContextPtr context);
+
 BlockIO InterpreterDropQuery::executeToTableImpl(
     const ContextPtr & context_, ASTDropQuery & query, DatabasePtr & db, UUID & uuid_to_wait,
     const std::unordered_set<String> * tables_left_to_drop)
@@ -565,6 +567,21 @@ BlockIO InterpreterDropQuery::executeToTableImpl(
             DatabaseCatalog::instance().checkTableCanBeRemovedOrRenamed(table_id, check_ref_deps, check_loading_deps, is_drop_or_detach_database);
             StorageMaterializedView::checkTableIsNotIncrementalRefreshSource(table_id, context_, is_drop_or_detach_database);
 
+            /// The shutdown disconnects a view from its source. If a size limit refused the inner table after that, the view would stay, and
+            /// later inserts into the source would be confirmed without reaching it. So the inner table is checked before the shutdown, and not
+            /// again when it is dropped: the check can use up `force_drop_table`, and the table can have grown.
+            /// The other engines are still checked only when the inner table is dropped.
+            ContextPtr drop_context = context_;
+            if (const auto view = castStorage<StorageMaterializedView>(table, DeferredTable::Load);
+                view && view->hasInnerTable() && isSharedMergeTreeToDrop(view->getTargetTableId(), context_))
+            {
+                view->checkTableSizeBelowDropLimit(context_);
+                auto context_without_limits = Context::createCopy(context_);
+                context_without_limits->setSetting("max_table_size_to_drop", Field(UInt64{0}));
+                context_without_limits->setSetting("max_partition_size_to_drop", Field(UInt64{0}));
+                drop_context = context_without_limits;
+            }
+
             context_->onQueryExecutionStarted();
             table->flushAndShutdown(true);
 
@@ -600,7 +617,7 @@ BlockIO InterpreterDropQuery::executeToTableImpl(
                     {
                         throw Exception(ErrorCodes::FAULT_INJECTED, "Injecting fault before dropping the metadata of table {}", table_id.getNameForLogs());
                     });
-                database->dropTable(context_, table_id.table_name, query.sync);
+                database->dropTable(drop_context, table_id.table_name, query.sync);
                 if (!DatabaseCatalog::isPredefinedDatabase(table_id.database_name))
                     fiu_do_on(FailPoints::drop_table_fail_after_metadata_drop,
                     {
