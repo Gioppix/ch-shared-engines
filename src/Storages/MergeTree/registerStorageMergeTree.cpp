@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/MergeTree/UniqueKey/UniqueKeyEncoding.h>
 #include <Storages/MergeTree/extractZooKeeperPathFromReplicatedTableDef.h>
+#include <Storages/SharedMergeTree/getAttachQuery.h>
 #include <Storages/StorageFactory.h>
 #include <Storages/StorageMergeTree.h>
 #include <Storages/StorageReplicatedMergeTree.h>
@@ -1516,7 +1517,7 @@ static StoragePtr create(const StorageFactory::Arguments & args)
                 merging_params,
                 std::move(storage_settings),
                 create_query_zk_retries_info,
-                args.query.formatForLogging());
+                SharedMergeTree::getDefinition(args.query));
 
         bool need_check_table_structure = true;
         if (auto txn = args.getLocalContext()->getZooKeeperMetadataTransaction())

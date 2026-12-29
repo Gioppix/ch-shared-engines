@@ -21,6 +21,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLTask.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Parsers/ASTCreateQuery.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Interpreters/PartLog.h>
 #include <Interpreters/ProcessList.h>
@@ -41,6 +42,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRestore.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
+#include <Storages/SharedMergeTree/getAttachQuery.h>
 #include <Storages/SharedMergeTree/getTTLHashes.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
@@ -378,6 +380,20 @@ SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRootObjects(const Stri
     return {
         overlay_disk->getObjectStorage(), getObjectPath(fmt::format("recovery_cross/{}/", root_id)),
         getContext()->getReadSettings(), getContext()->getWriteSettings()};
+}
+
+String StorageSharedMergeTree::getDefinitionWithoutSecrets() const
+{
+    const auto table_id = getStorageID();
+    if (const auto database = DatabaseCatalog::instance().tryGetDatabase(table_id.database_name))
+    {
+        const auto query = database->tryGetCreateTableQuery(table_id.table_name, getContext());
+        /// Another table can have taken the name in the meantime.
+        if (const auto * create = query ? query->as<ASTCreateQuery>() : nullptr; create && create->uuid == table_id.uuid)
+            return SharedMergeTree::getDefinition(*create);
+    }
+    /// A `CREATE`, `DROP` or `RENAME` is running.
+    return create_query_without_secrets;
 }
 
 SharedMergeTreeRecoveryObjects StorageSharedMergeTree::getRecoveryObjects(const String & incarnation) const
