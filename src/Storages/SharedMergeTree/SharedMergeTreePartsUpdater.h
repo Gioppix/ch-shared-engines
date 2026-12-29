@@ -9,6 +9,7 @@
 #include <Common/ListWithMemoryTracking.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/ThreadPool.h>
+#include <Common/ThreadStatus.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 
 #include <atomic>
@@ -544,7 +545,10 @@ private:
     /// Taken after the lock of the parts.
     mutable std::mutex opening_mutex;
     std::condition_variable part_opened;
-    bool opening_stopped = true;
+    /// Changes under `opening_mutex`.
+    std::atomic<bool> opening_stopped = true;
+    /// The threads that open parts belong to it. After each failed request, a read asks the group of its thread whether it was cancelled.
+    const ThreadGroupPtr opening_group;
     ThreadPool opening_pool;
 
     /// Held while commits are resolved. Taken before all others.

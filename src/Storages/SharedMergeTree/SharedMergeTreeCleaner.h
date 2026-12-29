@@ -34,6 +34,8 @@ public:
     void clear() { nodes.clear(); }
     bool empty() const { return nodes.empty(); }
     bool contains(const String & hash) const { return nodes.contains(hash); }
+    /// The token that has replaced this one, or null.
+    const TokenNode * findNewer(const TokenNode & node) const;
 
     /// In the order of creation: all except for the last `window` ones, and all that are more than `window_seconds` older than the
     /// last one. The time is the one of Keeper, so an idle table keeps its tokens.
@@ -231,6 +233,8 @@ private:
     UInt64 generation = 0;
     /// Whether there can be a void range that `range_tokens` does not know.
     bool must_check_ranges = true;
+    /// In the time of Keeper, the first entry that brought such a range. 0 if it was no entry.
+    Int64 unchecked_ranges_time = 0;
     /// While each of them exists, no void range can go. So the tokens do not have to be read again.
     TokenNodes range_tokens;
     /// Whether a replica was lost, which can have released the last reference of a part without deleting it.
