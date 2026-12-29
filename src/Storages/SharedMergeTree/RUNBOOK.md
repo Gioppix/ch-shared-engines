@@ -98,7 +98,7 @@ FROM system.replicas WHERE engine LIKE 'Shared%' ORDER BY absolute_delay DESC LI
 ```
 
 - **`last_queue_update_exception` is not empty:** the server cannot apply an entry, for example because it does not know a function in the structure of the table. Update it, or bring its configuration in line with the others. It goes on by itself, no entry is skipped.
-- **It is empty, and all tables are behind:** the server or Keeper is overloaded. Look at the threads of `BackgroundSchedulePool` and at the latency of Keeper.
+- **It is empty, and all tables are behind:** the server or Keeper is overloaded. Look at the threads of the pool that applies the logs (metrics `BackgroundSharedMergeTreeSchedulePoolTask` and `BackgroundSharedMergeTreeSchedulePoolSize`) and at the latency of Keeper.
 - A query that has to see all acknowledged rows can ask for it with `select_sequential_consistency = 1`.
 
 ## Keeper is away
@@ -119,6 +119,7 @@ This means: all nodes lost their disks, or Keeper was restored from an older sna
 2. **Stop all servers** with these tables. Do not drop anything, also not later.
 3. Keep everything as it is: the bucket, the disks of the servers, and what is left of Keeper.
 4. **There is no tool yet that restores the tables.** The objects are still there, but the list of the parts is not. Ask somebody who knows the engine before you go on.
+5. If you need a new, empty table in the meantime, give it another path. `CREATE TABLE` refuses the old path if the lost table was created with recovery. Without recovery, it accepts the path, and then the old table is hard to find.
 
 An older snapshot is no help on its own: it does not know the newest parts, and it names parts whose objects are deleted already.
 
