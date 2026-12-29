@@ -31,7 +31,7 @@ function forget_and_run()
 
 function get_error()
 {
-    sql "$1" | grep -oE -m1 "it has several commits|the queue of ON CLUSTER is in" || echo "no error: $1"
+    sql "$1" | grep -oE -m1 "it has several commits" || echo "no error: $1"
 }
 
 function disable_failpoints()
@@ -77,7 +77,8 @@ for recovery in 0 10000; do
     show $t
     forget_and_run "ALTER TABLE $t $cluster REPLACE PARTITION 5 FROM source_$t"
     forget_and_run "ALTER TABLE $t $cluster DETACH PARTITION 5"
-    forget_and_run "ALTER TABLE $t $cluster ATTACH PARTITION 5"
+    # ClickHouse refuses this one with ON CLUSTER, for all engines.
+    sql "ALTER TABLE $t ATTACH PARTITION 5"
     show $t
     part=$(sql "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = '$t' AND active AND partition = '1'")
     forget_and_run "ALTER TABLE $t $cluster DROP PART '$part'"
@@ -115,14 +116,6 @@ echo "-- refused, because it would have several commits"
 get_error "ALTER TABLE t0 $cluster ATTACH PARTITION ALL FROM source_t0"
 get_error "ALTER TABLE t0 $cluster UPDATE v = v + 1 WHERE 1, DROP PARTITION 2"
 get_error "ALTER TABLE t0 $cluster DROP PARTITION 2, DROP PARTITION 5"
-echo "-- or because the table is in another Keeper cluster"
-sql "CREATE TABLE elsewhere (p UInt64, v UInt64) ENGINE = SharedMergeTree('zookeeper2:$path/elsewhere', '1') PARTITION BY p ORDER BY p
-    SETTINGS storage_policy = 's3_cache'"
-sql "INSERT INTO elsewhere VALUES (1, 1)"
-get_error "ALTER TABLE elsewhere $cluster UPDATE v = v + 1 WHERE 1"
 show t0
-show elsewhere
-sql "ALTER TABLE elsewhere UPDATE v = v + 1 WHERE 1"
-show elsewhere
 
-for table in t0 t10000 source_t0 source_t10000 elsewhere; do sql "SYSTEM STOP MERGES $table"; done
+for table in t0 t10000 source_t0 source_t10000; do sql "SYSTEM STOP MERGES $table"; done

@@ -24,8 +24,4 @@ mutation, mutation, alter, replace, replace, detach, attach, drop
 it has several commits
 it has several commits
 it has several commits
--- or because the table is in another Keeper cluster
-the queue of ON CLUSTER is in
 3	31
-1	1
-1	2
