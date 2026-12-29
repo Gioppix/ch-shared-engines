@@ -39,6 +39,15 @@ function show_columns()
 
 sql "CREATE TABLE lost (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path', '1') PARTITION BY p ORDER BY k SETTINGS $settings"
 sql "INSERT INTO lost VALUES (1, 1), (2, 2)"
+# This `ALTER` returns when the object storage has the log up to it. Without that object, it is lost like one that has not returned yet. The
+# next insert has its column already.
+sql "ALTER TABLE lost ADD COLUMN late UInt8 DEFAULT 1"
+sql "INSERT INTO lost VALUES (4, 4, 4)"
+directory=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/recovery/', name)
+    FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables'
+        AND name = (SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path' AND name LIKE 'table-%') FORMAT TSV" | sed -E 's|([^:])/+|\1/|g')
+curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" \
+    "$directory/delta-0000000001-00000000000000000000"
 $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path' 1000"
 
 echo "-- other keys: the partition of an uncertain insert would be wrong"
