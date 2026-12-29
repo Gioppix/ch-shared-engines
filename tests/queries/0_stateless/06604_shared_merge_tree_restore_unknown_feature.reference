@@ -2,7 +2,7 @@ recovery draft
 -- a feature that this version does not know
 recovery draft, future
 Unknown required SharedMergeTree feature 'future'
-Unknown required SharedMergeTree feature 'future'
+Unknown required SharedMergeTree feature \'future\'
 the objects are the same
 0
 -- without it
