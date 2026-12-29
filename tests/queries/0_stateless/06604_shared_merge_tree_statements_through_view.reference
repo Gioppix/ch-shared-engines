@@ -5,5 +5,9 @@
 0	10	40
 0	10	40
 1	5	25
+-- a replica executes MOVE PARTITION late, the rows that were inserted meanwhile stay
+0	1	1000
+1	5	25
+1
 -- a command that changes the view itself reaches all replicas
 2

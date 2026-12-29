@@ -12,7 +12,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # may execute such a statement. Otherwise `ATTACH PARTITION ... FROM` adds the rows once for each replica.
 
 database="${CLICKHOUSE_DATABASE}_replicated"
-settings="storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, index_granularity = 8192, index_granularity_bytes = 10485760"
+settings="storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, index_granularity = 8192, index_granularity_bytes = 10485760"
 
 function sql()
 {
@@ -42,6 +42,15 @@ sql "ALTER TABLE $database.v ATTACH PARTITION 0 FROM $CLICKHOUSE_DATABASE.data, 
 show
 sql "ALTER TABLE $database.v ATTACH PARTITION 1" > /dev/null
 show
+
+echo "-- a replica executes MOVE PARTITION late, the rows that were inserted meanwhile stay"
+sql "DETACH DATABASE ${database}_2"
+$CLICKHOUSE_CLIENT --distributed_ddl_output_mode none -q "ALTER TABLE $database.v MOVE PARTITION 0 TO TABLE $CLICKHOUSE_DATABASE.data"
+sql "INSERT INTO $database.source VALUES (0, 1000)"
+sql "ATTACH DATABASE ${database}_2"
+show
+path=$(sql "SELECT zookeeper_path FROM system.replicas WHERE database = '$database'")
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path/log' AND value LIKE '%type: move out%'"
 
 echo "-- a command that changes the view itself reaches all replicas"
 sql "ALTER TABLE $database.v MODIFY COMMENT 'new'" > /dev/null
