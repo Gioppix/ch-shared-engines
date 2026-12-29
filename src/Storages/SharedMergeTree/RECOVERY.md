@@ -447,7 +447,7 @@ An object of an earlier step that still exists after one of a later step is miss
 | R2 | Pure functions: `delta`, `base`, `first`, `segment`, the fold, reading a chain with the second list | nothing |
 | R3 | Tables that are **created** with recovery on: `T/recovery`, the feature, `start-1`, `T/replaced` in each commit, `insert_tokens.txt` and the manifest. `MOVE` between two such tables is refused | R1, R2 |
 | R4 | In three parts, each of which can be used alone. The writer of deltas, the comparison with Keeper, statements that wait, `T/replaced`, the look of the cleaner before it deletes ("Who may delete"). Then bases and segments, without which the number of deltas grows. Then the last delta and `end` in `DROP TABLE`, and the entry in the index by path | R3, section 10 |
-| R5 | `SYSTEM RESTORE REPLICA`, uncertain inserts, the check in `CREATE`, `system.shared_merge_tree_recoverable`, a drill in the tests that wipes Keeper. **Before the statement exists:** the writer of `alive`, and the limit of four minutes for the last look of a replica. The code has only the ten periods so far (`periods_between_looks`), so with a period of one hour a replica would commit for ten hours | R4 |
+| R5 | `SYSTEM RESTORE REPLICA`, uncertain inserts, the check in `CREATE`, `system.shared_merge_tree_recoverable`, a drill in the tests that wipes Keeper. **Before the statement exists:** the writer of `alive` | R4 |
 | R6 | Cleaning up after a recovery: the release, lost attempts, references of the recovered table | R5, M8, sweeps (M7), `DETACH` and `ATTACH` (M10) |
 | R7 | Turning recovery on and off for a table that exists, and `op` objects for moves | R4, features in `T/format` (M14), moves (M10) |
 
