@@ -284,7 +284,9 @@ def test_shard_is_down_for_too_many_statements():
         entries.append(node1.query(f"SELECT max(name) FROM system.zookeeper WHERE path = '{path}/log'").strip())
     # As the cleaner of the database does it after a while.
     keeper = cluster.get_kazoo_client("zoo1")
-    keeper.delete(f"{path}/log/{entries[0]}", recursive=True)
+    for entry in keeper.get_children(f"{path}/log"):
+        if entry <= entries[0]:
+            keeper.delete(f"{path}/log/{entry}", recursive=True)
     keeper.stop()
     node2.start_clickhouse()
     sync_database(node2, "missed")
