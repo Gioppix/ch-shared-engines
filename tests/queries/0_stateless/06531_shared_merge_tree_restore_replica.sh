@@ -99,7 +99,7 @@ create r5 1
 create r6 2
 remove_name_of_running_replica r6
 sql "DROP TABLE r5 SYNC"
-restore r6 "is not supported yet"
+restore r6 "Neither Keeper nor the object storage has a table with the path"
 create r5 1
 restore r6 "another one was created at the same path"
 sql "SELECT name FROM system.zookeeper WHERE path = '$path/members'"

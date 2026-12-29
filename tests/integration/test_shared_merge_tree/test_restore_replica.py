@@ -34,21 +34,29 @@ def started_cluster():
         cluster.shutdown()
 
 
-def lose_keeper(are_servers_running):
+def lose_keeper():
     keepers = ["zoo1", "zoo2", "zoo3"]
-    if not are_servers_running:
-        for node in (node1, node2):
-            node.stop_clickhouse(kill=True)
+    for node in (node1, node2):
+        node.stop_clickhouse(kill=True)
     for keeper in keepers:
         cluster.exec_in_container(cluster.get_container_id(keeper), ["bash", "-c", "rm -rf /var/lib/clickhouse-keeper/*"], user="root")
     cluster.kill_zookeeper_nodes(keepers)
     cluster.start_zookeeper_nodes(keepers)
     cluster.wait_zookeeper_nodes_to_start(keepers)
     for node in (node1, node2):
-        if not are_servers_running:
-            node.start_clickhouse()
-            continue
-        # The runbook says to stop them, but somebody will forget it.
+        node.start_clickhouse()
+
+
+def lose_nodes():
+    """The servers keep running, although the runbook says to stop them. An empty Keeper refuses their sessions, because they have seen newer
+    transactions, so this one only loses its nodes."""
+    zk = cluster.get_kazoo_client("zoo1")
+    for name in zk.get_children("/"):
+        if name not in ("keeper", "zookeeper"):
+            zk.delete(f"/{name}", recursive=True)
+    zk.stop()
+    zk.close()
+    for node in (node1, node2):
         readonly = "SELECT is_readonly AND zookeeper_exception LIKE '%There is no table%' FROM system.replicas WHERE table = 't'"
         node.query_with_retry(readonly, check_callback=lambda result: result == "1\n", retry_count=300, sleep_time=0.5)
         assert "Nothing was recovered" in node.query_and_get_error("SYSTEM RESTORE REPLICA t FORCE")
@@ -88,8 +96,8 @@ def test_keeper_is_lost_twice():
     expected = node1.query(ROWS)
     assert expected.count("\n") == 28
 
-    for attempt in range(2):
-        lose_keeper(are_servers_running=attempt == 1)
+    for attempt, lose in enumerate((lose_keeper, lose_nodes)):
+        lose()
         restore()
         for node in (node1, node2):
             node.query_with_retry("SYSTEM SYNC REPLICA t", retry_count=60, sleep_time=1)
