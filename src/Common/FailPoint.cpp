@@ -612,7 +612,7 @@ namespace DB
     PAUSEABLE(transaction_commit_pause_before_csn_cas) \
     PAUSEABLE(kill_mutation_pause_after_transaction_resolve) \
     PAUSEABLE_ONCE(smt_merge_commit_pause_after_state_swap) \
-    PAUSEABLE_ONCE(smt_apply_log_pause_before_entry) \
+    PAUSEABLE(smt_apply_log_pause_before_entry) \
     PAUSEABLE_ONCE(smt_merge_pause_before_commit) \
     PAUSEABLE_ONCE(smt_alter_pause_before_commit) \
     PAUSEABLE_ONCE(smt_mutation_pause_before_commit) \
