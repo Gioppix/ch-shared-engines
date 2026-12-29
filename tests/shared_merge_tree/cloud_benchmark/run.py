@@ -30,7 +30,9 @@ from connection import ClickHouseError, Side, hidden
 from limits import differences
 
 HERE = Path(__file__).resolve().parent
-WRONG_REPLICA = "inserts ran on a replica of the query"
+WRONG_REPLICA = "the query or an insert ran on the wrong replica"
+# These need connections to a certain replica.
+CHOOSE_REPLICAS = {"read_while_inserting", "large_insert"}
 PINNED = "lookup_hot, our servers on as many cores"
 CACHES = ["FILESYSTEM CACHE", "PAGE CACHE", "MARK CACHE", "PRIMARY INDEX CACHE", "UNCOMPRESSED CACHE", "INDEX MARK CACHE",
           "INDEX UNCOMPRESSED CACHE", "QUERY CONDITION CACHE", "QUERY CACHE"]
@@ -243,6 +245,13 @@ class Session:
         config = self.sides["ours"].config
         if changed := sorted(fixed & {*config.get("settings", {}), *config.get("table_settings", {})}):
             raise ValueError(f"sides.json changes settings of workloads.json for our side: {', '.join(changed)}")
+
+    def check_replicas(self):
+        """Before hours of measurement: whether the connections of both sides lead to every replica."""
+        for side in self.sides.values():
+            found = set()
+            while len(found) < side.replicas:
+                found.add(side.connect_to(lambda number: number not in found, first=len(found))[1])
 
     def check_limits(self, servers):
         for number, server in enumerate(servers, 1):
@@ -693,7 +702,8 @@ class Session:
                             side.drop("hits_load")
                         return records
                     results = self.alternate(rng, one)
-                    if len({rows[0].get("hash") for rows in results.values() if not rows[0].get("invalid")}) > 1:
+                    # The last run of each side is the one that counts.
+                    if len({rows[-1].get("hash") for rows in results.values() if not rows[-1].get("invalid")}) > 1:
                         raise RuntimeError(f"the rows differ: {results}")
                     return results
                 self.unit("large_insert", item, number, measure)
@@ -890,7 +900,9 @@ class Session:
                     side.drop("mixed")
                     record = {**self.latencies(times, errors + failed, seconds, 1)[0], "inserted_rows": first[0] - rows,
                               "replicas_of_query": self.server_times(side, of_query)[1], "replicas_of_inserts": self.server_times(side, of_inserts)[1]}
-                    if not record["invalid"] and side.replicas > 1 and record["replicas_of_query"].keys() & record["replicas_of_inserts"].keys():
+                    # With a third replica, a new connection of the reader could lead to one that is not warm.
+                    if not record["invalid"] and side.replicas > 1 and (
+                            record["replicas_of_query"].keys() != {str(at)} or str(at) in record["replicas_of_inserts"]):
                         record["invalid"] = WRONG_REPLICA
                     return record
 
@@ -957,6 +969,8 @@ def main():
     chosen = args.only.split(",") if args.only else known
     if set(chosen) - set(known):
         parser.error(f"unknown classes {sorted(set(chosen) - set(known))}")
+    if CHOOSE_REPLICAS & set(chosen):
+        session.check_replicas()
     for name in chosen:
         getattr(session, name)()
     limits = session.limits()

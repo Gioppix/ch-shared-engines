@@ -11,6 +11,10 @@ class ClickHouseError(RuntimeError):
     pass
 
 
+class CannotMeasure(Exception):
+    """Neither side has failed, but the scripts cannot measure what a class says. It ends the session, so that it never counts against one side."""
+
+
 # Text that must not get into the results, because they can be published, for example the address of a bucket: {text: what is shown}
 hidden = {}
 
@@ -103,13 +107,13 @@ class Side:
         return self.numbers[server]
 
     def connect_to(self, wanted, first=0):
-        """A connection to a replica for which wanted(number) is true, and this number."""
+        """A connection to a replica for which wanted(number) is true, and this number. Whether there is one depends on the balancer."""
         for index in range(first, first + 100):
             client = self.connect(index)
             replica = self.replica_of(client)
             if wanted(replica):
                 return client, replica
-        raise ClickHouseError(f"{self.name}: none of 100 connections leads to the replica that is needed")
+        raise CannotMeasure(f"{self.name}: none of 100 connections leads to the replica that is needed")
 
     @property
     def on_cluster(self):

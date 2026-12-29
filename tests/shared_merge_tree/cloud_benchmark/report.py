@@ -194,7 +194,7 @@ def print_way_and_replicas(records):
             for result in results:
                 if record["class"] == "way to the server" and not result.get("invalid"):
                     ways[record["item"]][side].append((result["p50"], result["p99"]))
-                if result.get("replicas") and result.get("clients", 2) > 1:
+                if result.get("replicas") and result.get("clients", 2) > 1 and record["item"] != "one replica":
                     shares[record["class"]][side].append(max(result["replicas"].values()) / sum(result["replicas"].values()))
     for item, sides in sorted(ways.items()):
         print(f"Way to the server, {item}, p50 and p99 in ms: " + ", ".join(
