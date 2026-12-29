@@ -935,6 +935,7 @@ class Audit:
             if altered > version:
                 self.errors.append(f"altered {altered} of {table} above metadata version {version}")
         ranges = defaultdict(list)
+        part_versions = []
         for kind in ("parts", "detached", "retired"):
             for name in self.k.children(f"{table}/{kind}"):
                 path = f"{table}/{kind}/{name}"
@@ -942,6 +943,9 @@ class Audit:
                 part = read_retired(data) if kind == "retired" else read_part(lines(data))
                 require(name == (part.name if kind == "parts" else part.uid), f"misnamed record {path}")
                 self.register(inc, kind, part)
+                # Nobody reads the version of a retired part.
+                if kind != "retired" and part.metadata is not None:
+                    part_versions.append((path, number(part.metadata["metadata version"])))
                 if kind == "detached":
                     require(part.uid[33] == "c", f"invalid detached uid {part.uid}")
                     require(not part.info.patch, f"detached patch {part.uid}")
@@ -949,6 +953,12 @@ class Audit:
                     self.reclaimable[part.uid] = self.k.created[path]
                 if kind == "parts":
                     ranges[part.info.partition].append((part.info.first, part.info.last, name))
+        # Read after the parts, for the same reason.
+        self.k.get(f"{table}/metadata")
+        version = self.k.data_versions[f"{table}/metadata"]
+        for path, part_version in part_versions:
+            if part_version > version:
+                self.errors.append(f"metadata version {part_version} of {path} above the one of the table, {version}")
         voids = defaultdict(list)
         partitions = self.k.children(f"{table}/block_numbers")
         self.jobs(table, partitions)

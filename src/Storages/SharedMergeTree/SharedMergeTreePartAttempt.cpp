@@ -409,7 +409,7 @@ PartRecord SharedMergeTreePartAttempt::makeRecord(
     record.rows = part.rows_count;
     record.bytes = part.getBytesOnDisk();
     record.uncompressed_bytes = part.getBytesUncompressedOnDisk();
-    /// A copy has the file of its source, and that can be older than what the record of the source says.
+    /// If a mutation has only calculated a TTL, the part has the version of its source, although all parts have to get the one of an `ALTER`.
     record.metadata_version = std::max({part.getMetadataVersion(), source ? source->metadata_version : 0, min_metadata_version});
     part.setMetadataVersion(record.metadata_version);
     if (const auto & hash = part.getTTLHashes().rows; !hash.empty())

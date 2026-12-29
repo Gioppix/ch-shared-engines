@@ -246,6 +246,8 @@ public:
         /// The copy from this log entry, until the part is open. Only used by whoever opens the part.
         std::optional<String> small_files;
         Int64 small_files_entry = -1;
+        /// Another server has inserted it, and its data goes into the filesystem cache in the background.
+        bool should_load = false;
 
         /// Guarded by `opening_mutex`.
         MergeTreeData::DataPartPtr part;
@@ -306,6 +308,12 @@ private:
     };
 
     TrackedPartPtr track(const SharedMergeTree::PartRecord & record) const;
+    /// An earlier version could give a part the metadata version of the table from which it was copied. Then readers took later `ALTER`s for done
+    /// that the part does not have. Replaces the record by one with the right version if this one is above the version of the table. Keeper gets
+    /// it with the next merge or mutation of the part.
+    void repairMetadataVersion(
+        std::shared_ptr<const SharedMergeTree::PartRecord> & record, bool is_detached, Int32 table_version,
+        const SharedMergeTreeMutations & known_mutations) const;
     /// With the partitions of the commands that name some. A query that applies mutations while it reads leaves out a command
     /// whose partitions are not known.
     SharedMergeTreeMutations::EntryPtr parseMutation(const SharedMergeTree::Mutation & mutation) const;

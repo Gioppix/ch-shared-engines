@@ -50,6 +50,9 @@ public:
     /// The part that is written, after the first step and before the last one. Null if the source part is cloned.
     [[nodiscard]] MergeTreeData::MutableDataPartPtr getUnfinishedPart() const;
 
+    /// Whether the mutation had nothing to do in the part, so the new one has copies of all its files.
+    [[nodiscard]] bool isClone() const;
+
     /// Whether the new part has the TTL bounds of its source. Otherwise some were calculated, or all of them, see
     /// `MergeTreeData::keepsDerivedDataExact`.
     [[nodiscard]] bool keepsTTLBounds() const;
