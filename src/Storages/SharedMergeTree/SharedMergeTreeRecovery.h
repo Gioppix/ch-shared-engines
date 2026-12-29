@@ -13,6 +13,7 @@
 namespace DB
 {
 
+class SharedMergeTreeRecoveryObjects;
 class StorageSharedMergeTree;
 
 /** Everything that a table with the feature `Format::recovery` does while it is in use, see `RECOVERY.md`:
@@ -58,6 +59,11 @@ public:
     /// nodes and objects belong to the new one, too, and nothing may be removed. This can be called again, also at the same time.
     bool finishDroppedTable(
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 dropping_czxid, const std::function<void()> & check_cancelled) const;
+    /// The same for a table with recovery that this server may not have. `objects` are the ones of its incarnation, and the caller has checked
+    /// that they are in the object storage of this table.
+    static bool writeEndOfDroppedTable(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 dropping_czxid, const SharedMergeTreeRecoveryObjects & objects,
+        const std::function<void()> & check_cancelled);
 
     /// After Keeper has refused a commit because of `T/replaced`.
     [[noreturn]] void throwReplaced();
